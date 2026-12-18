@@ -70,15 +70,48 @@ pub fn build_ui(
         .build();
 
     let header = HeaderBar::new();
-    let devices_popover = Popover::new();
+
+    // Proper Settings Dialog Window (Audio & Video | Background)
+    let settings_window = gtk4::Window::builder()
+        .title("Settings — Conflux")
+        .transient_for(&window)
+        .default_width(480)
+        .default_height(440)
+        .resizable(false)
+        .hide_on_close(true)
+        .build();
+    let settings_stack = Stack::builder()
+        .transition_type(StackTransitionType::Crossfade)
+        .build();
+    let settings_switcher = gtk4::StackSwitcher::builder()
+        .stack(&settings_stack)
+        .build();
+    let settings_header = HeaderBar::builder()
+        .title_widget(&settings_switcher)
+        .show_title_buttons(true)
+        .build();
+    settings_window.set_titlebar(Some(&settings_header));
+    settings_window.set_child(Some(&settings_stack));
+    {
+        let sw_esc = settings_window.clone();
+        let esc_ctrl = EventControllerKey::new();
+        esc_ctrl.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                sw_esc.set_visible(false);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        settings_window.add_controller(esc_ctrl);
+    }
+
     let devices_box = GtkBox::builder()
         .orientation(Orientation::Vertical)
-        .spacing(8)
-        .margin_top(10)
-        .margin_bottom(10)
-        .margin_start(12)
-        .margin_end(12)
-        .width_request(300)
+        .spacing(10)
+        .margin_top(18)
+        .margin_bottom(18)
+        .margin_start(20)
+        .margin_end(20)
         .build();
 
     let all_devices = conflux_media::list_devices();
@@ -129,18 +162,28 @@ pub fn build_ui(
     select_saved(&speaker_dropdown, &speaker_targets, loaded_settings.selected_speaker.as_deref());
     select_saved(&camera_dropdown, &camera_targets, loaded_settings.selected_camera.as_deref());
 
-    let bg_lbl = Label::builder()
-        .label("Background Effect")
+    let bg_page = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(10)
+        .margin_top(18)
+        .margin_bottom(18)
+        .margin_start(20)
+        .margin_end(20)
+        .build();
+    let bg_heading = Label::builder()
+        .label("Webcam Background")
+        .css_classes(["heading"])
         .xalign(0.0)
-        .margin_top(4)
+        .build();
+    let bg_desc = Label::builder()
+        .label("Apply real-time AI background blur or a virtual background to your camera preview and meeting video.")
+        .css_classes(["dim-label"])
+        .wrap(true)
+        .xalign(0.0)
+        .margin_bottom(4)
         .build();
     let initial_bg_effect = BackgroundEffect::from_key(&loaded_settings.background_effect);
-    let bg_grid = gtk4::Grid::builder()
-        .row_spacing(4)
-        .column_spacing(10)
-        .column_homogeneous(true)
-        .build();
-    let bg_off_radio = CheckButton::with_label("Off");
+    let bg_off_radio = CheckButton::with_label("Off (Original Background)");
     let bg_soft_radio = CheckButton::builder()
         .label("Soft Blur")
         .group(&bg_off_radio)
@@ -158,13 +201,21 @@ pub fn build_ui(
         .group(&bg_off_radio)
         .build();
     let bg_grad_radio = CheckButton::builder()
-        .label("Gradient")
+        .label("Minimal Gradient")
         .group(&bg_off_radio)
         .build();
+    let bg_custom_row = GtkBox::new(Orientation::Horizontal, 10);
     let bg_custom_radio = CheckButton::builder()
         .label("Custom Image")
         .group(&bg_off_radio)
+        .hexpand(true)
         .build();
+    let bg_browse_btn = Button::builder()
+        .label("Choose Image…")
+        .tooltip_text("Choose a virtual background image (PNG / JPEG / WebP)")
+        .build();
+    bg_custom_row.append(&bg_custom_radio);
+    bg_custom_row.append(&bg_browse_btn);
     match initial_bg_effect {
         BackgroundEffect::Off => bg_off_radio.set_active(true),
         BackgroundEffect::SoftBlur => bg_soft_radio.set_active(true),
@@ -174,20 +225,16 @@ pub fn build_ui(
         BackgroundEffect::Preset(BackgroundPreset::MinimalGradient) => bg_grad_radio.set_active(true),
         BackgroundEffect::Image(_) => bg_custom_radio.set_active(true),
     }
-    let bg_browse_btn = Button::builder()
-        .label("Choose Image…")
-        .tooltip_text("Choose a virtual background image (PNG / JPEG / WebP)")
-        .build();
-    bg_grid.attach(&bg_off_radio, 0, 0, 1, 1);
-    bg_grid.attach(&bg_soft_radio, 1, 0, 1, 1);
-    bg_grid.attach(&bg_strong_radio, 0, 1, 1, 1);
-    bg_grid.attach(&bg_office_radio, 1, 1, 1, 1);
-    bg_grid.attach(&bg_studio_radio, 0, 2, 1, 1);
-    bg_grid.attach(&bg_grad_radio, 1, 2, 1, 1);
-    bg_grid.attach(&bg_custom_radio, 0, 3, 1, 1);
-    bg_grid.attach(&bg_browse_btn, 1, 3, 1, 1);
-    devices_box.append(&bg_lbl);
-    devices_box.append(&bg_grid);
+    bg_page.append(&bg_heading);
+    bg_page.append(&bg_desc);
+    bg_page.append(&bg_off_radio);
+    bg_page.append(&bg_soft_radio);
+    bg_page.append(&bg_strong_radio);
+    bg_page.append(&Separator::new(Orientation::Horizontal));
+    bg_page.append(&bg_office_radio);
+    bg_page.append(&bg_studio_radio);
+    bg_page.append(&bg_grad_radio);
+    bg_page.append(&bg_custom_row);
 
     let mic_level_lbl = Label::builder()
         .label("Microphone Level")
@@ -216,14 +263,20 @@ pub fn build_ui(
     devices_box.append(&mic_level_bar);
     devices_box.append(&audio_test_row);
     devices_box.append(&test_video_btn);
-    devices_popover.set_child(Some(&devices_box));
 
-    let devices_btn = MenuButton::builder()
-        .label("Devices")
+    settings_stack.add_titled(&devices_box, Some("devices"), "Audio & Video");
+    settings_stack.add_titled(&bg_page, Some("background"), "Background");
+
+    let devices_btn = Button::builder()
         .icon_name("preferences-system-symbolic")
-        .popover(&devices_popover)
-        .tooltip_text("Audio & video devices")
+        .tooltip_text("Settings (Audio, Video & Background)")
         .build();
+    {
+        let sw = settings_window.clone();
+        devices_btn.connect_clicked(move |_| {
+            sw.present();
+        });
+    }
     header.pack_start(&devices_btn);
 
     // Layout Switcher Popover (hidden on Join/Lobby, visible only in Meeting)
@@ -1116,12 +1169,9 @@ pub fn build_ui(
         });
     }
 
-    // Wire device dropdown selections into MediaState + live mid-call hot-switching.
-    // Call devices_popover.popdown() after nested DropDown selection so GTK4 on Wayland
-    // never leaves the parent popover stuck open after the child popup steals grab.
+    // Wire device dropdown selections into MediaState + live mid-call hot-switching
     {
         let media = Rc::clone(&media);
-        let pop = devices_popover.clone();
         mic_dropdown.connect_selected_notify(move |dd| {
             let idx = dd.selected() as usize;
             let mut m = media.borrow_mut();
@@ -1131,14 +1181,10 @@ pub fn build_ui(
                 m.settings.save();
             }
             hot_switch_audio_devices(&mut m);
-            if pop.is_visible() {
-                pop.popdown();
-            }
         });
     }
     {
         let media = Rc::clone(&media);
-        let pop = devices_popover.clone();
         speaker_dropdown.connect_selected_notify(move |dd| {
             let idx = dd.selected() as usize;
             let mut m = media.borrow_mut();
@@ -1148,16 +1194,12 @@ pub fn build_ui(
                 m.settings.save();
             }
             hot_switch_audio_devices(&mut m);
-            if pop.is_visible() {
-                pop.popdown();
-            }
         });
     }
     {
         let media = Rc::clone(&media);
         let local_preview_pic_c = local_preview_picture.clone();
         let local_preview_frm_c = local_preview_frame.clone();
-        let pop = devices_popover.clone();
         camera_dropdown.connect_selected_notify(move |dd| {
             let idx = dd.selected() as usize;
             let mut m = media.borrow_mut();
@@ -1167,9 +1209,6 @@ pub fn build_ui(
                 m.settings.save();
             }
             hot_switch_camera_device(&mut m, &local_preview_pic_c, &local_preview_frm_c);
-            if pop.is_visible() {
-                pop.popdown();
-            }
         });
     }
     {
@@ -1216,11 +1255,9 @@ pub fn build_ui(
     }
     {
         let media = Rc::clone(&media);
-        let win_c = window.clone();
+        let win_c = settings_window.clone();
         let bg_custom_c = bg_custom_radio.clone();
-        let pop = devices_popover.clone();
         bg_browse_btn.connect_clicked(move |_| {
-            pop.popdown();
             let filter = gtk4::FileFilter::new();
             filter.set_name(Some("Images (PNG, JPEG, WebP)"));
             filter.add_mime_type("image/png");
