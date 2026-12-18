@@ -24,7 +24,9 @@ pub use media_negotiation::{
 };
 pub use meeting_url::MeetingUrl;
 pub use nice_ice::NiceIceSession;
-pub use srtp_xdata::{connect_appsharing_xdata, AppSharingXDataTransport, SrtpSession};
+pub use srtp_xdata::{
+    accept_appsharing_xdata, connect_appsharing_xdata, AppSharingXDataTransport, SrtpSession,
+};
 pub use turn::{
     allocate_mras_turn, allocate_turn_pseudo_tls, allocate_turn_udp,
     spawn_ms_turn_tcp_srtp_bridge, spawn_turn_udp_bridge, MsTurnTcpBridge, TurnAllocation,

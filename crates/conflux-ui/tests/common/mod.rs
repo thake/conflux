@@ -92,19 +92,36 @@ impl HeadlessDisplay {
     }
 
     /// Builds a `Command` configured to run `program` strictly inside this headless display
-    /// with an isolated `XDG_CONFIG_HOME` so real user settings are untouched.
+    /// with an isolated `XDG_CONFIG_HOME` and isolated D-Bus session so real user settings
+    /// and desktop notifications are untouched.
     pub fn command(&self, program: &str, args: &[&str]) -> Command {
+        let already_dbus = program.ends_with("dbus-run-session");
         let mut cmd = match &self.backend {
             HeadlessBackend::Xvfb => {
                 let mut c = Command::new("xvfb-run");
-                c.arg("-a").arg(program).args(args);
+                c.arg("-a");
+                if !already_dbus
+                    && let Some(dbus) = find_dbus_run_session()
+                {
+                    c.arg(dbus).arg("--");
+                }
+                c.arg(program).args(args);
                 c.env_remove("WAYLAND_DISPLAY");
                 c.env("GDK_BACKEND", "x11");
                 c
             }
             HeadlessBackend::GnomeHeadless { socket_name, .. } => {
-                let mut c = Command::new(program);
-                c.args(args);
+                let mut c = if !already_dbus
+                    && let Some(dbus) = find_dbus_run_session()
+                {
+                    let mut d = Command::new(dbus);
+                    d.arg("--").arg(program).args(args);
+                    d
+                } else {
+                    let mut p = Command::new(program);
+                    p.args(args);
+                    p
+                };
                 c.env_remove("DISPLAY");
                 c.env("WAYLAND_DISPLAY", socket_name);
                 c.env("GDK_BACKEND", "wayland");

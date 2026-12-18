@@ -9,6 +9,7 @@ async fn full_anonymous_meeting_lifecycle_against_mock_server() {
         MockServerConfig {
             lobby_admit_delay: Duration::from_millis(80),
             server_fqdn: "test-sfb2019.local".into(),
+            ..Default::default()
         },
     )
     .await
@@ -109,6 +110,7 @@ async fn two_clients_negotiate_add_audio_video_and_exchange_srtp_audio() {
         MockServerConfig {
             lobby_admit_delay: Duration::from_millis(50),
             server_fqdn: "av-test-sfb2019.local".into(),
+            ..Default::default()
         },
     )
     .await
@@ -232,6 +234,7 @@ async fn client_exercises_utf8_emoji_chat_typing_renegotiation_and_clean_leave()
         MockServerConfig {
             lobby_admit_delay: Duration::from_millis(60),
             server_fqdn: "test-sfb2019.local".into(),
+            ..Default::default()
         },
     )
     .await

@@ -472,6 +472,111 @@ pub async fn connect_appsharing_xdata(
     })
 }
 
+/// Server-side counterpart to [`connect_appsharing_xdata`] for local E2E testing:
+/// accepts a single RFC 4571 framed ICE-TCP connection on `listener`, responds to STUN Binding
+/// Requests with `XOR-MAPPED-ADDRESS` + `MESSAGE-INTEGRITY`, and encrypts/decrypts `x-data`
+/// (`PT=127`) RDP payloads using SDES-SRTP (`AES_CM_128_HMAC_SHA1_80`).
+pub async fn accept_appsharing_xdata(
+    listener: tokio::net::TcpListener,
+    local_pwd: String,
+    local_srtp_key: SrtpKeyMaterial,
+    remote_srtp_key: SrtpKeyMaterial,
+    mki_len: usize,
+) -> Result<AppSharingXDataTransport> {
+    let (stream, remote_tcp_peer) = listener.accept().await.map_err(|e| {
+        SfbError::MediaNegotiation(format!("AppSharing ICE-TCP accept failed: {e}"))
+    })?;
+    let local_addr = stream
+        .local_addr()
+        .unwrap_or_else(|_| "127.0.0.1:0".parse().unwrap());
+    let _ = stream.set_nodelay(true);
+
+    let (mut tcp_read, mut tcp_write) = stream.into_split();
+    let (app_tx, mut app_tx_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (app_rx_tx, app_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (wire_tx, mut wire_rx) = mpsc::channel::<Vec<u8>>(256);
+    let ice_connected = Arc::new(AtomicBool::new(false));
+    let ice_ok = Arc::clone(&ice_connected);
+    let prflx_addr = Arc::new(std::sync::Mutex::new(None));
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(pkt) = wire_rx.recv().await {
+            let len = (pkt.len() as u16).to_be_bytes();
+            if tcp_write.write_all(&len).await.is_err() || tcp_write.write_all(&pkt).await.is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let task = tokio::spawn(async move {
+        let mut srtp_tx = SrtpSession::new(&local_srtp_key, mki_len, 1);
+        let mut srtp_rx = SrtpSession::new(&remote_srtp_key, mki_len, 1);
+        let mut len_buf = [0u8; 2];
+
+        loop {
+            tokio::select! {
+                Some(plain) = app_tx_rx.recv() => {
+                    for chunk in plain.chunks(1200) {
+                        let srtp_pkt = srtp_tx.encrypt_xdata(chunk);
+                        if wire_tx.send(srtp_pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                res = tcp_read.read_exact(&mut len_buf) => {
+                    match res {
+                        Ok(_) => {
+                            let frame_len = u16::from_be_bytes(len_buf) as usize;
+                            let mut payload = vec![0u8; frame_len];
+                            if tcp_read.read_exact(&mut payload).await.is_err() {
+                                break;
+                            }
+                            if payload.is_empty() {
+                                continue;
+                            }
+                            let first = payload[0];
+                            if first < 2 {
+                                if let Some(msg) = parse_stun_message(&payload)
+                                    && msg.msg_type == MSG_BINDING_REQUEST
+                                {
+                                    let xaddr = encode_xor_address(remote_tcp_peer);
+                                    let resp = build_stun_message(
+                                        MSG_BINDING_SUCCESS,
+                                        msg.tx_id,
+                                        &[(ATTR_XOR_MAPPED_ADDRESS, xaddr)],
+                                        Some((local_pwd.as_bytes(), false)),
+                                    );
+                                    let _ = wire_tx.try_send(resp);
+                                    ice_ok.store(true, Ordering::Relaxed);
+                                }
+                            } else if (128..=191).contains(&first)
+                                && let Ok(Some((pt, data))) = srtp_rx.decrypt_rtp(&payload)
+                                && pt == XDATA_PAYLOAD_TYPE
+                                && !data.is_empty()
+                            {
+                                let _ = app_rx_tx.send(data).await;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        writer_task.abort();
+    });
+
+    Ok(AppSharingXDataTransport {
+        local_addr,
+        remote_addr: remote_tcp_peer,
+        tx: app_tx,
+        rx: app_rx,
+        ice_connected,
+        prflx_addr,
+        task,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

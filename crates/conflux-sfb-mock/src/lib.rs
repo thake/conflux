@@ -21,6 +21,9 @@ use uuid::Uuid;
 pub struct MockServerConfig {
     pub lobby_admit_delay: Duration,
     pub server_fqdn: String,
+    /// Optional `data:application/sdp;...` URI delivered as `mediaAnswer` when a client invokes
+    /// `addApplicationSharing` (enables full local RDP-over-ICE-TCP E2E testing).
+    pub appsharing_answer_href: Option<String>,
 }
 
 impl Default for MockServerConfig {
@@ -28,6 +31,7 @@ impl Default for MockServerConfig {
         Self {
             lobby_admit_delay: Duration::from_millis(1200),
             server_fqdn: "mock-sfb2019.local".into(),
+            appsharing_answer_href: None,
         }
     }
 }
@@ -45,6 +49,8 @@ struct AppState {
     base_url: String,
     config: MockServerConfig,
     sessions: RwLock<HashMap<String, SessionRecord>>,
+    appsharing_offer_sdp: RwLock<Option<String>>,
+    appsharing_offer_notify: Arc<Notify>,
 }
 
 #[derive(Deserialize)]
@@ -76,12 +82,29 @@ struct JoinMeetingBody {
 pub struct RunningMockServer {
     pub addr: SocketAddr,
     pub base_url: String,
+    state: Arc<AppState>,
     handle: tokio::task::JoinHandle<()>,
 }
 
 impl RunningMockServer {
     pub fn sample_meeting_url(&self) -> String {
         format!("{}/alice.organizer/MOCK1234", self.base_url)
+    }
+
+    /// Waits for a client to POST an `applicationSharing` SDP offer and returns its decoded SDP.
+    pub async fn wait_appsharing_offer_sdp(&self, timeout: Duration) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(sdp) = self.state.appsharing_offer_sdp.read().await.clone() {
+                return Some(sdp);
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let _ = tokio::time::timeout(remaining, self.state.appsharing_offer_notify.notified())
+                .await;
+        }
     }
 
     pub fn shutdown(self) {
@@ -106,9 +129,11 @@ pub async fn start_mock_server(
         base_url: base_url.clone(),
         config,
         sessions: RwLock::new(HashMap::new()),
+        appsharing_offer_sdp: RwLock::new(None),
+        appsharing_offer_notify: Arc::new(Notify::new()),
     });
 
-    let app = build_router(state);
+    let app = build_router(Arc::clone(&state));
     let handle = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             tracing::error!(error = %e, "mock server exited with error");
@@ -118,6 +143,7 @@ pub async fn start_mock_server(
     Ok(RunningMockServer {
         addr,
         base_url,
+        state,
         handle,
     })
 }
@@ -151,6 +177,14 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/ucwa/oauth/v1/applications/{sid}/communication/audioVideoInvitations",
             post(post_audio_video_invitation),
+        )
+        .route(
+            "/ucwa/oauth/v1/applications/{sid}/communication/applicationSharingInvitations",
+            post(post_application_sharing_invitation),
+        )
+        .route(
+            "/ucwa/oauth/v1/applications/{sid}/communication/applicationSharingSession/renegotiations",
+            post(post_application_sharing_renegotiation),
         )
         .route(
             "/ucwa/oauth/v1/applications/{sid}/communication/mediaRelayAccessToken",
@@ -421,6 +455,27 @@ async fn join_online_meeting(
                     }
                 }
             }));
+            if state_clone.config.appsharing_answer_href.is_some() {
+                rec.events.push(json!({
+                    "link": { "rel": "applicationSharing", "href": format!("/conversations/{sid_clone}/applicationSharing") },
+                    "type": "updated",
+                    "_embedded": {
+                        "applicationSharing": {
+                            "rel": "applicationSharing",
+                            "state": "Connected",
+                            "presenterName": "Alice Organizer (Mock Host)",
+                            "_links": {
+                                "addApplicationSharing": {
+                                    "href": format!("/ucwa/oauth/v1/applications/{sid_clone}/communication/applicationSharingInvitations?conversation={sid_clone}")
+                                },
+                                "applicationSharingSession": {
+                                    "href": format!("/ucwa/oauth/v1/applications/{sid_clone}/communication/applicationSharingSession")
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
             rec.events.push(json!({
                 "link": { "rel": "message", "href": format!("/messages/{}", Uuid::new_v4()) },
                 "type": "added",
@@ -666,6 +721,55 @@ async fn get_media_policies(
         })),
     )
         .into_response()
+}
+
+async fn post_application_sharing_invitation(
+    State(state): State<Arc<AppState>>,
+    Path(sid): Path<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let Some(answer_href) = state.config.appsharing_answer_href.clone() else {
+        return (StatusCode::NOT_FOUND, "applicationSharing disabled").into_response();
+    };
+    let offer_href = match body
+        .pointer("/_links/mediaOffer/href")
+        .and_then(Value::as_str)
+    {
+        Some(h) => h.to_string(),
+        None => {
+            return (StatusCode::BAD_REQUEST, "missing _links.mediaOffer.href").into_response();
+        }
+    };
+    if let Some(decoded) = conflux_sfb::ucwa::decode_data_uri_sdp(&offer_href) {
+        *state.appsharing_offer_sdp.write().await = Some(decoded);
+        state.appsharing_offer_notify.notify_waiters();
+    }
+    let mut sessions = state.sessions.write().await;
+    let Some(rec) = sessions.get_mut(&sid) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    rec.events.push(json!({
+        "link": { "rel": "applicationSharingNegotiation", "href": format!("/conversations/{sid}/applicationSharing/negotiation") },
+        "type": "completed",
+        "_embedded": {
+            "applicationSharingNegotiation": {
+                "state": "Connected",
+                "_links": {
+                    "mediaAnswer": { "href": answer_href },
+                    "renegotiations": {
+                        "href": format!("/ucwa/oauth/v1/applications/{sid}/communication/applicationSharingSession/renegotiations")
+                    }
+                }
+            }
+        }
+    }));
+    rec.notify.notify_waiters();
+    info!(%sid, "Answered mock addApplicationSharing invitation");
+    StatusCode::CREATED.into_response()
+}
+
+async fn post_application_sharing_renegotiation() -> impl IntoResponse {
+    StatusCode::CREATED
 }
 
 async fn delete_application(

@@ -56,7 +56,7 @@ pub fn build_ui(
     snapshot_dir: Option<std::path::PathBuf>,
 ) {
     load_app_css();
-    let persist_settings = !self_test && snapshot_dir.is_none();
+    let persist_settings = !self_test && !media_e2e_test && snapshot_dir.is_none();
     let loaded_settings = if persist_settings {
         UserSettings::load()
     } else {
@@ -2985,8 +2985,11 @@ pub fn build_ui(
         let join_btn_m = join_btn.clone();
         let mic_btn_m = mic_btn.clone();
         let leave_btn_m = leave_btn.clone();
+        let side_by_side_m = side_by_side_btn.clone();
+        let focus_m = focus_mode_btn.clone();
         let stack_m = stack.clone();
         let local_preview_pic_m = local_preview_picture.clone();
+        let video_picture_m = video_picture.clone();
         let media_m = Rc::clone(&media);
         let app_handle = app.clone();
 
@@ -2995,6 +2998,12 @@ pub fn build_ui(
                 error!("[media-e2e] FAILED: {msg}");
                 std::process::exit(1);
             };
+            let expected_streams: usize = std::env::var("CONFLUX_EXPECT_REMOTE_STREAMS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2);
+            let expect_screenshare =
+                std::env::var("CONFLUX_EXPECT_SCREENSHARE").ok().as_deref() == Some("1");
 
             info!("[media-e2e] Step 1: Enabling Soft Blur & starting simulated Pre-Join camera...");
             bg_soft_m.set_active(true);
@@ -3025,12 +3034,17 @@ pub fn build_ui(
                 fail("Did not transition to 'meeting' view");
             }
 
-            info!("[media-e2e] Step 3: Waiting for bidirectional G.722 audio + multi-SSRC H.264 video...");
+            info!(
+                expected_streams,
+                expect_screenshare,
+                "[media-e2e] Step 3: Waiting for bidirectional G.722 audio + multi-SSRC H.264 video..."
+            );
             let mut audio_rx_ok = false;
             let mut local_vad_ok = false;
             let mut local_video_tx_ok = false;
             let mut multi_remote_tiles_ok = false;
-            for _ in 0..250 {
+            let mut screenshare_ok = !expect_screenshare;
+            for _ in 0..300 {
                 glib::timeout_future(std::time::Duration::from_millis(100)).await;
                 let m = media_m.borrow();
                 if let Some(a) = m.srtp_audio.as_ref() {
@@ -3044,22 +3058,34 @@ pub fn build_ui(
                 if m.srtp_video_tx.is_some() && local_preview_pic_m.paintable().is_some() {
                     local_video_tx_ok = true;
                 }
-                if m.remote_tiles.len() >= 2 {
+                if m.remote_tiles.len() >= expected_streams {
                     multi_remote_tiles_ok = true;
                 }
-                if audio_rx_ok && local_vad_ok && local_video_tx_ok && multi_remote_tiles_ok {
+                if expect_screenshare
+                    && m.rdp_active
+                    && m.rdp_resolution.is_some()
+                    && video_picture_m.paintable().is_some()
+                {
+                    screenshare_ok = true;
+                }
+                if audio_rx_ok
+                    && local_vad_ok
+                    && local_video_tx_ok
+                    && multi_remote_tiles_ok
+                    && screenshare_ok
+                {
                     break;
                 }
             }
 
-            let (rx_frames, tile_count) = {
+            let (rx_frames, tile_count, rdp_res) = {
                 let m = media_m.borrow();
                 let rx = m
                     .srtp_audio
                     .as_ref()
                     .map(|a| a.rx_decoded_frames())
                     .unwrap_or(0);
-                (rx, m.remote_tiles.len())
+                (rx, m.remote_tiles.len(), m.rdp_resolution)
             };
             info!(
                 audio_rx_ok,
@@ -3068,6 +3094,8 @@ pub fn build_ui(
                 local_video_tx_ok,
                 multi_remote_tiles_ok,
                 tile_count,
+                screenshare_ok,
+                ?rdp_res,
                 "[media-e2e] Stream telemetry"
             );
 
@@ -3082,8 +3110,27 @@ pub fn build_ui(
             }
             if !multi_remote_tiles_ok {
                 fail(&format!(
-                    "Expected >= 2 concurrent remote gallery video tiles, got {tile_count}"
+                    "Expected >= {expected_streams} concurrent remote gallery video tiles, got {tile_count}"
                 ));
+            }
+            if !screenshare_ok {
+                fail(&format!(
+                    "Expected live encrypted RDP screen share frame, got rdp_resolution={rdp_res:?}"
+                ));
+            }
+
+            if expect_screenshare {
+                info!("[media-e2e] Step 3b: Testing Side-by-Side & Focus layouts with live screen share...");
+                side_by_side_m.set_active(true);
+                glib::timeout_future(std::time::Duration::from_millis(120)).await;
+                if media_m.borrow().layout_mode != LayoutMode::SideBySide {
+                    fail("Failed to switch to SideBySide layout with active screen share");
+                }
+                focus_m.set_active(true);
+                glib::timeout_future(std::time::Duration::from_millis(120)).await;
+                if media_m.borrow().layout_mode != LayoutMode::Focus {
+                    fail("Failed to switch to Focus layout with active screen share");
+                }
             }
 
             info!("[media-e2e] Step 4: Testing Mute / Unmute on live SRTP audio...");
