@@ -309,6 +309,13 @@ pub trait MeetingBackend: Send + Sync {
     async fn send_typing(&self) -> CoreResult<()>;
     async fn leave(&mut self) -> CoreResult<()>;
 
+    async fn set_raise_hand(&self, _raised: bool) -> CoreResult<()> {
+        Err(CoreError::UnsupportedCapability {
+            backend: self.protocol_id(),
+            capability: "raise_hand",
+        })
+    }
+
     fn breakouts(&self) -> Option<Arc<dyn BreakoutController>> {
         None
     }

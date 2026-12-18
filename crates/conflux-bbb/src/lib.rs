@@ -7,6 +7,7 @@
 pub mod client;
 pub mod error;
 pub mod mock_server;
+pub mod sfu;
 pub mod url;
 pub mod whiteboard;
 
@@ -17,5 +18,6 @@ pub use client::{
 };
 pub use error::{BbbError, Result};
 pub use mock_server::{start_bbb_mock_server, BbbMockConfig, RunningBbbMockServer};
+pub use sfu::{BbbSfuClient, SfuEvent, SfuMediaType, SfuRole};
 pub use url::BbbMeetingUrl;
 pub use whiteboard::{BbbColor, BbbWhiteboardShape, BbbWhiteboardShapeKind};

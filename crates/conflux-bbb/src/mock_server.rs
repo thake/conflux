@@ -12,7 +12,8 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Redirect};
-use axum::routing::get;
+use axum::routing::{get, post};
+use axum::Json;
 use axum::Router;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -97,8 +98,12 @@ pub async fn start_bbb_mock_server(
 
     let app = Router::new()
         .route("/b/{slug}", get(greenlight_redirect))
+        .route("/rooms/{slug}/join", get(|| async { "Greenlight v3 Room" }))
+        .route("/api/v1/rooms/{slug}/join.json", post(greenlight_v3_join))
         .route("/html5client/", get(|| async { "BigBlueButton 3.0 HTML5" }))
+        .route("/slides/1.svg", get(serve_demo_slide_svg))
         .route("/graphql", get(graphql_ws_handler))
+        .route("/bbb-webrtc-sfu", get(sfu_ws_handler))
         .with_state(Arc::clone(&state));
 
     let handle = tokio::spawn(async move {
@@ -113,6 +118,77 @@ pub async fn start_bbb_mock_server(
     })
 }
 
+async fn serve_demo_slide_svg() -> impl IntoResponse {
+    const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+  <rect width="1280" height="720" fill="#f8fafc"/>
+  <rect x="0" y="0" width="1280" height="92" fill="#1e293b"/>
+  <text x="48" y="58" font-family="Sans" font-size="34" font-weight="bold" fill="#f8fafc">Conflux — Multi-Protocol Architecture</text>
+  <rect x="64" y="140" width="520" height="480" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="2"/>
+  <text x="96" y="196" font-family="Sans" font-size="26" font-weight="bold" fill="#0f172a">Supported Backends</text>
+  <text x="96" y="254" font-family="Sans" font-size="22" fill="#334155">• Skype for Business 2019 (UCWA + ICE + SRTP)</text>
+  <text x="96" y="302" font-family="Sans" font-size="22" fill="#334155">• BigBlueButton 3.0+ (GraphQL WS + WebRTC)</text>
+  <text x="96" y="350" font-family="Sans" font-size="22" fill="#334155">• Capability-driven Breakouts &amp; Whiteboard</text>
+  <rect x="640" y="140" width="576" height="480" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="2"/>
+  <text x="676" y="196" font-family="Sans" font-size="26" font-weight="bold" fill="#0f172a">Media Pipeline</text>
+  <rect x="688" y="420" width="90" height="150" rx="6" fill="#3b82f6"/>
+  <rect x="818" y="340" width="90" height="230" rx="6" fill="#10b981"/>
+  <rect x="948" y="260" width="90" height="310" rx="6" fill="#8b5cf6"/>
+  <rect x="1078" y="300" width="90" height="270" rx="6" fill="#f59e0b"/>
+</svg>"##;
+    ([(header::CONTENT_TYPE, "image/svg+xml")], SVG)
+}
+
+async fn sfu_ws_handler(ws: WebSocketUpgrade) -> impl IntoResponse {
+    ws.on_upgrade(handle_sfu_ws)
+}
+
+async fn handle_sfu_ws(socket: WebSocket) {
+    let (mut sink, mut stream) = socket.split();
+    while let Some(Ok(msg)) = stream.next().await {
+        if let Message::Text(txt) = msg
+            && let Ok(v) = serde_json::from_str::<Value>(&txt)
+        {
+            match v.get("id").and_then(Value::as_str).unwrap_or("") {
+                "ping" => {
+                    let _ = sink
+                        .send(Message::Text(json!({ "id": "pong" }).to_string().into()))
+                        .await;
+                }
+                "start" => {
+                    let media_type = v.get("type").and_then(Value::as_str).unwrap_or("audio");
+                    let sdp_offer = v.get("sdpOffer").and_then(Value::as_str).unwrap_or("");
+                    // Echo a valid mock WebRTC answer SDP preserving media sections
+                    let sdp_answer = sdp_offer.replace("a=setup:actpass", "a=setup:active");
+                    let _ = sink
+                        .send(Message::Text(
+                            json!({
+                                "id": "startResponse",
+                                "type": media_type,
+                                "response": "accepted",
+                                "sdpAnswer": sdp_answer,
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                    let _ = sink
+                        .send(Message::Text(
+                            json!({
+                                "id": "playStart",
+                                "type": media_type,
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                }
+                "stop" => break,
+                _ => {}
+            }
+        }
+    }
+}
+
 async fn greenlight_redirect(
     State(state): State<Arc<RwLock<MockRoomState>>>,
     Path(slug): Path<String>,
@@ -120,6 +196,19 @@ async fn greenlight_redirect(
     let base = state.read().await.base_url.clone();
     let tok = format!("tok-{slug}-{}", Uuid::new_v4());
     Redirect::temporary(&format!("{base}/html5client/?sessionToken={tok}"))
+}
+
+async fn greenlight_v3_join(
+    State(state): State<Arc<RwLock<MockRoomState>>>,
+    Path(slug): Path<String>,
+) -> impl IntoResponse {
+    let base = state.read().await.base_url.clone();
+    let tok = format!("tok-gl3-{slug}-{}", Uuid::new_v4());
+    Json(json!({
+        "data": {
+            "joinUrl": format!("{base}/html5client/?sessionToken={tok}")
+        }
+    }))
 }
 
 async fn graphql_ws_handler(
@@ -265,7 +354,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                                         "presentationName": "Architecture Slides.pdf",
                                         "num": 1,
                                         "totalPages": 5,
-                                        "svgUrl": "",
+                                        "svgUrl": "/slides/1.svg",
                                         "width": 1280.0,
                                         "height": 720.0
                                     }]
@@ -350,6 +439,13 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                                 "id": id,
                                 "type": "next",
                                 "payload": { "data": { "userSetTyping": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("userSetRaiseHand") {
+                            let raised = vars.get("raiseHand").and_then(Value::as_bool).unwrap_or(false);
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "userSetRaiseHand": raised } }
                             }).to_string().into())).await;
                         } else if query.contains("breakoutRoomCreate") {
                             let dur_min = vars.get("durationInMinutes").and_then(Value::as_u64).unwrap_or(15) as u32;

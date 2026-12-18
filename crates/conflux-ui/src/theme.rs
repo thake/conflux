@@ -160,10 +160,10 @@ pub(crate) fn load_app_css() {
             background-color: rgba(24, 26, 32, 0.66);
             color: #f4f4f5;
             border-radius: 999px;
-            min-height: 36px;
-            padding: 0 12px;
+            min-height: 34px;
+            padding: 0 9px;
             border: 1px solid rgba(255, 255, 255, 0.16);
-            font-size: 13px;
+            font-size: 12px;
             font-weight: 500;
             box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
         }

@@ -194,3 +194,85 @@ async fn bbb_30_waiting_room_denial() {
     assert!(denied, "Expected Denied state from BBB 3.0 waiting room");
     server.shutdown();
 }
+
+#[tokio::test]
+async fn bbb_30_sfu_webrtc_signaling_svg_slide_and_raise_hand() {
+    let server = start_bbb_mock_server(
+        "127.0.0.1:0".parse().unwrap(),
+        BbbMockConfig {
+            lobby_delay: Duration::from_millis(40),
+            deny_lobby: false,
+            moderator: true,
+            include_initial_slide: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let client = BbbClient::new().unwrap();
+    let mut events = client.subscribe();
+    let gl3_url = format!("{}/rooms/demo-gl3/join", server.base_url);
+    client.join(&gl3_url, "WebRTC Tester").await.unwrap();
+
+    // Wait for Connected + SVG slide bytes fetched from `/slides/1.svg`
+    let mut got_svg_bytes = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && !got_svg_bytes {
+        if let Ok(Ok(BbbEvent::PresentationUpdated(sl))) =
+            tokio::time::timeout(Duration::from_millis(250), events.recv()).await
+            && let Some(bytes) = sl.image_bytes
+            && String::from_utf8_lossy(&bytes).contains("<svg")
+        {
+            got_svg_bytes = true;
+        }
+    }
+    assert!(got_svg_bytes, "Expected real SVG slide bytes from /slides/1.svg");
+
+    // Raise & lower hand via GraphQL mutation
+    client.set_raise_hand(true).await.unwrap();
+    client.set_raise_hand(false).await.unwrap();
+
+    // Connect to `/bbb-webrtc-sfu` and negotiate audio, video, and screenshare
+    let (sfu_url, token) = client.sfu_connection_info().await.unwrap();
+    let sfu = conflux_bbb::BbbSfuClient::connect(&sfu_url, &token)
+        .await
+        .expect("connect bbb-webrtc-sfu");
+    let dummy_offer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=setup:actpass\r\n";
+
+    let audio_ans = sfu
+        .start_media(
+            conflux_bbb::SfuMediaType::Audio,
+            conflux_bbb::SfuRole::SendRecv,
+            None,
+            dummy_offer,
+        )
+        .await
+        .expect("SFU audio start");
+    assert!(audio_ans.contains("a=setup:active"));
+
+    let video_ans = sfu
+        .start_media(
+            conflux_bbb::SfuMediaType::Video,
+            conflux_bbb::SfuRole::Share,
+            Some("cam-local-1"),
+            dummy_offer,
+        )
+        .await
+        .expect("SFU video start");
+    assert!(video_ans.contains("a=setup:active"));
+
+    let screen_ans = sfu
+        .start_media(
+            conflux_bbb::SfuMediaType::Screenshare,
+            conflux_bbb::SfuRole::Recv,
+            None,
+            dummy_offer,
+        )
+        .await
+        .expect("SFU screenshare start");
+    assert!(screen_ans.contains("a=setup:active"));
+
+    sfu.close();
+    client.leave().await.unwrap();
+    server.shutdown();
+}

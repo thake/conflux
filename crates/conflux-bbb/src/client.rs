@@ -154,6 +154,8 @@ struct ActiveConnection {
 struct SharedBbbState {
     self_user_id: Option<String>,
     is_moderator: bool,
+    session_token: Option<String>,
+    ws_sfu_url: Option<String>,
     state: Option<BbbState>,
     breakout_rooms: Vec<BbbBreakoutRoom>,
     active_breakout_id: Option<String>,
@@ -224,23 +226,52 @@ impl BbbClient {
         let session_token = if let Some(tok) = parsed.session_token.clone() {
             tok
         } else {
-            // Follow Greenlight / BBB API join redirect to acquire `sessionToken`
-            let join_url = if parsed.raw.contains('?') {
-                format!("{}&name={}", parsed.raw, urlencoding_simple(display_name))
-            } else {
-                format!("{}?name={}", parsed.raw, urlencoding_simple(display_name))
-            };
-            let resp = self.http.get(&join_url).send().await?;
-            let final_url = resp.url().to_string();
-            if let Ok(resolved) = BbbMeetingUrl::parse(&final_url)
-                && let Some(tok) = resolved.session_token.clone()
-            {
-                parsed = resolved;
+            // 1. Try Greenlight v3 JSON API (`POST /api/v1/rooms/<slug>/join.json` -> `data.joinUrl`)
+            let mut resolved_token = None;
+            if let Some(ref slug) = parsed.room_slug {
+                let gl3_url = format!("{}/api/v1/rooms/{slug}/join.json", parsed.origin);
+                if let Ok(resp) = self
+                    .http
+                    .post(&gl3_url)
+                    .json(&json!({ "name": display_name, "access_code": "" }))
+                    .send()
+                    .await
+                    && resp.status().is_success()
+                    && let Ok(body) = resp.json::<Value>().await
+                    && let Some(join_target) = body
+                        .pointer("/data/joinUrl")
+                        .or_else(|| body.get("joinUrl"))
+                        .and_then(Value::as_str)
+                    && let Ok(join_resp) = self.http.get(join_target).send().await
+                    && let Ok(resolved) = BbbMeetingUrl::parse(join_resp.url().as_str())
+                    && let Some(tok) = resolved.session_token.clone()
+                {
+                    parsed = resolved;
+                    resolved_token = Some(tok);
+                }
+            }
+
+            if let Some(tok) = resolved_token {
                 tok
             } else {
-                return Err(BbbError::GraphQl(
-                    "Could not extract BBB 3.0 sessionToken from join redirect".into(),
-                ));
+                // 2. Fallback: follow Greenlight v2 / direct BBB API join redirect
+                let join_url = if parsed.raw.contains('?') {
+                    format!("{}&name={}", parsed.raw, urlencoding_simple(display_name))
+                } else {
+                    format!("{}?name={}", parsed.raw, urlencoding_simple(display_name))
+                };
+                let resp = self.http.get(&join_url).send().await?;
+                let final_url = resp.url().to_string();
+                if let Ok(resolved) = BbbMeetingUrl::parse(&final_url)
+                    && let Some(tok) = resolved.session_token.clone()
+                {
+                    parsed = resolved;
+                    tok
+                } else {
+                    return Err(BbbError::GraphQl(
+                        "Could not extract BBB 3.0 sessionToken from room join URL (if the room requires a login/CAPTCHA or access code, join via browser or copy the /bigbluebutton/api/join URL)".into(),
+                    ));
+                }
             }
         };
 
@@ -302,8 +333,15 @@ impl BbbClient {
         }
         info!(ws = %parsed.ws_graphql_url, "Connected to BigBlueButton 3.0 GraphQL WebSocket");
 
-        // Reset shared state
-        *self.shared.write().await = SharedBbbState::default();
+        // Reset shared state and store SFU endpoint + session token for WebRTC media negotiation
+        {
+            let mut s = self.shared.write().await;
+            *s = SharedBbbState {
+                session_token: Some(session_token.clone()),
+                ws_sfu_url: Some(parsed.ws_sfu_url.clone()),
+                ..SharedBbbState::default()
+            };
+        }
 
         let (ws_tx, mut ws_rx) = mpsc::channel::<String>(128);
         let pending_mutations: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>> =
@@ -427,6 +465,24 @@ impl BbbClient {
         )
         .await?;
         Ok(())
+    }
+
+    pub async fn set_raise_hand(&self, raised: bool) -> Result<()> {
+        self.execute_mutation(
+            "mutation UserSetRaiseHand($raiseHand: Boolean!) { userSetRaiseHand(raiseHand: $raiseHand) }",
+            json!({ "raiseHand": raised }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Returns `(ws_sfu_url, session_token)` once joined, for connecting [`crate::BbbSfuClient`].
+    pub async fn sfu_connection_info(&self) -> Result<(String, String)> {
+        let s = self.shared.read().await;
+        match (&s.ws_sfu_url, &s.session_token) {
+            (Some(u), Some(t)) => Ok((u.clone(), t.clone())),
+            _ => Err(BbbError::NotConnected),
+        }
     }
 
     pub async fn list_breakout_rooms(&self) -> Result<Vec<BbbBreakoutRoom>> {

@@ -502,6 +502,7 @@ pub fn build_ui(
         speaker_btn,
         cam_btn,
         share_btn,
+        raise_hand_btn,
         people_dock_btn,
         breakouts_dock_btn,
         sidebar_dock_btn,
@@ -1363,6 +1364,7 @@ pub fn build_ui(
         let sidebar_title_for_loop = sidebar_title.clone();
         let sidebar_dock_for_loop = sidebar_dock_btn.clone();
         let people_dock_for_loop = people_dock_btn.clone();
+        let raise_hand_for_loop = raise_hand_btn.clone();
         let breakouts_dock_for_loop = breakouts_dock_btn.clone();
         let breakouts_list_for_loop = breakouts_list.clone();
         let breakout_controls_for_loop = breakout_controls_box.clone();
@@ -1384,6 +1386,7 @@ pub fn build_ui(
                     UiMsg::CapabilitiesUpdated(caps) => {
                         breakouts_dock_for_loop.set_visible(caps.breakout_rooms);
                         breakout_controls_for_loop.set_visible(caps.breakout_control);
+                        raise_hand_for_loop.set_visible(caps.raise_hand);
                         if !caps.breakout_rooms {
                             breakout_banner_for_loop.set_visible(false);
                         }
@@ -2396,6 +2399,34 @@ pub fn build_ui(
     }
 
     // --- Button Handlers ---
+    // Wire Raise Hand dock button (capability-driven via MeetingBackend::set_raise_hand)
+    {
+        let backend_slot = Arc::clone(&active_backend);
+        let rt_c = Arc::clone(&rt);
+        let raised_state = Rc::new(RefCell::new(false));
+        let btn_c = raise_hand_btn.clone();
+        raise_hand_btn.connect_clicked(move |_| {
+            let next = {
+                let mut r = raised_state.borrow_mut();
+                *r = !*r;
+                *r
+            };
+            if next {
+                set_dock_btn_state(&btn_c, "emblem-important-symbolic", "Hand Up", DockStyle::Active);
+            } else {
+                set_dock_btn_state(&btn_c, "emblem-important-symbolic", "Hand", DockStyle::Normal);
+            }
+            let backend_slot = Arc::clone(&backend_slot);
+            rt_c.spawn(async move {
+                if let Some(backend) = backend_slot.lock().await.as_ref()
+                    && let Err(e) = backend.set_raise_hand(next).await
+                {
+                    error!(error = %e, "Failed to toggle raise hand");
+                }
+            });
+        });
+    }
+
     // Wire Breakouts dock button & moderator breakout controls (protocol-agnostic via BreakoutController)
     {
         let sidebar = sidebar.clone();

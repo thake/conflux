@@ -43,6 +43,7 @@ pub(crate) struct MeetingView {
     pub(crate) speaker_btn: Button,
     pub(crate) cam_btn: Button,
     pub(crate) share_btn: Button,
+    pub(crate) raise_hand_btn: Button,
     pub(crate) people_dock_btn: Button,
     pub(crate) breakouts_dock_btn: Button,
     pub(crate) sidebar_dock_btn: Button,
@@ -404,7 +405,7 @@ impl MeetingView {
             .build();
         let controls = GtkBox::builder()
             .orientation(Orientation::Horizontal)
-            .spacing(6)
+            .spacing(4)
             .css_classes(["control-dock"])
             .build();
         let mic_btn = make_dock_button(
@@ -431,6 +432,13 @@ impl MeetingView {
             "Share your screen or window",
             DockStyle::Normal,
         );
+        let raise_hand_btn = make_dock_button(
+            "emblem-important-symbolic",
+            "Hand",
+            "Raise or lower your hand",
+            DockStyle::Normal,
+        );
+        raise_hand_btn.set_visible(false);
         let people_dock_btn = make_dock_button(
             "system-users-symbolic",
             "People",
@@ -439,7 +447,7 @@ impl MeetingView {
         );
         let breakouts_dock_btn = make_dock_button(
             "view-grid-symbolic",
-            "Breakouts",
+            "Rooms",
             "Breakout rooms & controls",
             DockStyle::Normal,
         );
@@ -462,6 +470,7 @@ impl MeetingView {
         controls.append(&cam_btn);
         controls.append(&Separator::new(Orientation::Vertical));
         controls.append(&share_btn);
+        controls.append(&raise_hand_btn);
         controls.append(&people_dock_btn);
         controls.append(&breakouts_dock_btn);
         controls.append(&sidebar_dock_btn);
@@ -549,6 +558,7 @@ impl MeetingView {
             speaker_btn,
             cam_btn,
             share_btn,
+            raise_hand_btn,
             people_dock_btn,
             breakouts_dock_btn,
             sidebar_dock_btn,

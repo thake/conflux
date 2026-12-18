@@ -11,8 +11,10 @@ use crate::protocol::{
 use async_trait::async_trait;
 use conflux_bbb::{
     BbbBreakoutRoom, BbbClient, BbbCreateBreakoutRoomsRequest, BbbEvent, BbbMeetingUrl,
-    BbbPresentationSlide, BbbRole, BbbState, BbbWhiteboardShapeKind,
+    BbbPresentationSlide, BbbRole, BbbSfuClient, BbbState, BbbWhiteboardShapeKind, SfuMediaType,
+    SfuRole,
 };
+use conflux_media::webrtc::{WebRtcDirection, WebRtcHandle, WebRtcPeer, WebRtcSessionConfig};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -81,6 +83,54 @@ impl BbbBackend {
 
     pub fn inner(&self) -> &BbbClient {
         &self.client
+    }
+
+    /// Negotiates a standard WebRTC DTLS-SRTP media stream (audio, webcam, or screenshare)
+    /// against BigBlueButton 3.0's `/bbb-webrtc-sfu` using pure-Rust `str0m`.
+    pub async fn connect_webrtc_stream(
+        &self,
+        media_type: SfuMediaType,
+        role: SfuRole,
+        camera_id: Option<&str>,
+    ) -> CoreResult<(BbbSfuClient, WebRtcHandle)> {
+        let (ws_sfu_url, token) = self
+            .client
+            .sfu_connection_info()
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))?;
+        let sfu = BbbSfuClient::connect(&ws_sfu_url, &token)
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        let (audio, video, direction) = match (media_type, role) {
+            (SfuMediaType::Audio, SfuRole::Recv) => (true, false, WebRtcDirection::RecvOnly),
+            (SfuMediaType::Audio, _) => (true, false, WebRtcDirection::SendRecv),
+            (SfuMediaType::Video | SfuMediaType::Screenshare, SfuRole::Share | SfuRole::Send) => {
+                (false, true, WebRtcDirection::SendOnly)
+            }
+            (SfuMediaType::Video | SfuMediaType::Screenshare, _) => {
+                (false, true, WebRtcDirection::RecvOnly)
+            }
+        };
+
+        let (mut peer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio,
+            video,
+            direction,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        let answer_sdp = sfu
+            .start_media(media_type, role, camera_id, &offer_sdp)
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        peer.apply_answer(&answer_sdp)
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        Ok((sfu, peer.start()))
     }
 }
 
@@ -382,6 +432,13 @@ impl MeetingBackend for BbbBackend {
     async fn leave(&mut self) -> CoreResult<()> {
         self.client
             .leave()
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn set_raise_hand(&self, raised: bool) -> CoreResult<()> {
+        self.client
+            .set_raise_hand(raised)
             .await
             .map_err(|e| CoreError::Protocol(e.to_string()))
     }
