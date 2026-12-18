@@ -441,97 +441,13 @@ impl BbbClient {
             ws_cookie = Some(s.to_string());
         }
 
-        let mut req = parsed
-            .ws_graphql_url
-            .clone()
-            .into_client_request()
-            .map_err(|e| BbbError::WebSocket(format!("Invalid WS request: {e}")))?;
-        req.headers_mut().insert(
-            "Sec-WebSocket-Protocol",
-            HeaderValue::from_static("graphql-transport-ws"),
-        );
-        if let Ok(orig_hv) = HeaderValue::from_str(&parsed.origin) {
-            req.headers_mut().insert("Origin", orig_hv);
-        }
-        req.headers_mut().insert(
-            "X-Session-Token",
-            HeaderValue::from_str(&session_token)
-                .map_err(|e| BbbError::WebSocket(format!("Invalid sessionToken header: {e}")))?,
-        );
-        if let Some(ref cookie_val) = ws_cookie
-            && let Ok(hv) = HeaderValue::from_str(cookie_val)
-        {
-            req.headers_mut().insert("Cookie", hv);
-        }
-
-        let (ws_stream, _) = tokio_tungstenite::connect_async(req)
-            .await
-            .map_err(|e| BbbError::WebSocket(format!("GraphQL WS connect failed: {e}")))?;
-        let (mut ws_sink, mut ws_source) = ws_stream.split();
-
-        // Send `connection_init` with BBB 3.0/4.0 sessionToken payload
-        let init_msg = json!({
-            "type": "connection_init",
-            "payload": {
-                "headers": {
-                    "X-Session-Token": session_token,
-                    "X-ClientSessionUUID": Uuid::new_v4().to_string(),
-                    "X-ClientType": "HTML5",
-                    "X-ClientIsMobile": "false",
-                }
-            }
-        });
-        debug!(ws_url = %parsed.ws_graphql_url, has_cookie = ws_cookie.is_some(), "Sending BBB GraphQL connection_init");
-        ws_sink
-            .send(Message::Text(init_msg.to_string().into()))
-            .await
-            .map_err(|e| BbbError::WebSocket(format!("connection_init send failed: {e}")))?;
-
-        // Wait for `connection_ack` (replying to any keepalive `ping` immediately)
-        let mut close_diag = String::new();
-        let acked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while let Some(item) = ws_source.next().await {
-                match item {
-                    Ok(Message::Text(txt)) => {
-                        debug!(frame = %txt, "BBB GraphQL pre-ack frame");
-                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                            match v.get("type").and_then(Value::as_str) {
-                                Some("connection_ack") => return true,
-                                Some("ping") => {
-                                    let _ = ws_sink
-                                        .send(Message::Text(
-                                            json!({ "type": "pong", "payload": { "message": "keepalive" } })
-                                                .to_string()
-                                                .into(),
-                                        ))
-                                        .await;
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                        }
-                        close_diag = format!("unexpected text frame: {txt}");
-                    }
-                    Ok(Message::Close(cf)) => {
-                        close_diag = format!("closed by server: {cf:?}");
-                        return false;
-                    }
-                    Err(e) => {
-                        close_diag = format!("ws error: {e}");
-                        return false;
-                    }
-                    _ => {}
-                }
-            }
-            false
-        })
-        .await
-        .unwrap_or(false);
-        if !acked {
-            return Err(BbbError::GraphQl(format!(
-                "Did not receive GraphQL connection_ack from BBB server ({close_diag})"
-            )));
-        }
+        let (mut ws_sink, mut ws_source) = connect_graphql_ws(
+            &parsed.ws_graphql_url,
+            &parsed.origin,
+            &session_token,
+            ws_cookie.as_deref(),
+        )
+        .await?;
         info!(ws = %parsed.ws_graphql_url, "Connected to BigBlueButton 3.0 GraphQL WebSocket");
 
         // Reset shared state and store SFU/LiveKit endpoints + detected version for media negotiation
@@ -578,55 +494,147 @@ impl BbbClient {
         let pending_bg = Arc::clone(&pending_mutations);
         let http = self.http.clone();
         let origin = parsed.origin.clone();
+        let ws_graphql_url = parsed.ws_graphql_url.clone();
+        let ws_session_token = session_token.clone();
+        let ws_cookie_bg = ws_cookie.clone();
         let ws_tx_bg = ws_tx.clone();
 
         let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    Some(outgoing) = ws_rx.recv() => {
-                        debug!(frame = %outgoing, "BBB GraphQL tx frame");
-                        if ws_sink.send(Message::Text(outgoing.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    incoming = ws_source.next() => {
-                        match incoming {
-                            Some(Ok(Message::Text(txt))) => {
-                                debug!(frame = %txt, "BBB GraphQL rx frame");
-                                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                                    if v.get("type").and_then(Value::as_str) == Some("ping") {
-                                        let _ = ws_sink
-                                            .send(Message::Text(
-                                                json!({ "type": "pong", "payload": { "message": "keepalive" } })
-                                                    .to_string()
-                                                    .into(),
-                                            ))
-                                            .await;
-                                        continue;
-                                    }
-                                    handle_graphql_frame(
-                                        &v,
-                                        &events_tx,
-                                        &shared,
-                                        &pending_bg,
-                                        &http,
-                                        &origin,
-                                        &ws_tx_bg,
-                                    )
-                                    .await;
-                                }
-                            }
-                            Some(Ok(Message::Ping(p))) => {
-                                let _ = ws_sink.send(Message::Pong(p)).await;
-                            }
-                            Some(Ok(Message::Close(_))) | None => break,
-                            Some(Err(e)) => {
-                                warn!(error = %e, "BBB 3.0 GraphQL WS read error");
+            'outer: loop {
+                let mut channel_closed = false;
+                loop {
+                    tokio::select! {
+                        outgoing = ws_rx.recv() => {
+                            let Some(outgoing) = outgoing else {
+                                channel_closed = true;
+                                break;
+                            };
+                            debug!(frame = %outgoing, "BBB GraphQL tx frame");
+                            if ws_sink.send(Message::Text(outgoing.into())).await.is_err() {
                                 break;
                             }
-                            _ => {}
+                        }
+                        incoming = ws_source.next() => {
+                            match incoming {
+                                Some(Ok(Message::Text(txt))) => {
+                                    debug!(frame = %txt, "BBB GraphQL rx frame");
+                                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                        if v.get("type").and_then(Value::as_str) == Some("ping") {
+                                            let _ = ws_sink
+                                                .send(Message::Text(
+                                                    json!({ "type": "pong", "payload": { "message": "keepalive" } })
+                                                        .to_string()
+                                                        .into(),
+                                                ))
+                                                .await;
+                                            continue;
+                                        }
+                                        handle_graphql_frame(
+                                            &v,
+                                            &events_tx,
+                                            &shared,
+                                            &pending_bg,
+                                            &http,
+                                            &origin,
+                                            &ws_tx_bg,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                Some(Ok(Message::Ping(p))) => {
+                                    let _ = ws_sink.send(Message::Pong(p)).await;
+                                }
+                                Some(Ok(Message::Close(_))) | None => break,
+                                Some(Err(e)) => {
+                                    warn!(error = %e, "BBB 3.0 GraphQL WS read error");
+                                    break;
+                                }
+                                _ => {}
+                            }
                         }
                     }
+                }
+
+                // Fail any pending mutations immediately instead of waiting for their 10 s timeout
+                for (_, tx) in pending_bg.lock().await.drain() {
+                    let _ = tx.send(Err(BbbError::WebSocket(
+                        "BBB GraphQL WebSocket interrupted".into(),
+                    )));
+                }
+
+                let should_stop = channel_closed
+                    || matches!(
+                        shared.read().await.state,
+                        Some(BbbState::Left) | Some(BbbState::Denied { .. })
+                    );
+                if should_stop {
+                    break 'outer;
+                }
+
+                // Unexpected disconnect: attempt automatic reconnect with exponential backoff
+                let backoffs_ms = [1000u64, 2000, 4000, 8000, 10000];
+                let mut reconnected = false;
+                for (idx, delay_ms) in backoffs_ms.iter().enumerate() {
+                    let attempt = idx + 1;
+                    warn!(
+                        attempt,
+                        max = backoffs_ms.len(),
+                        "BBB GraphQL WebSocket interrupted — attempting reconnect"
+                    );
+                    let _ = events_tx.send(BbbEvent::Error(format!(
+                        "Reconnecting to BigBlueButton signaling (attempt {attempt}/{})…",
+                        backoffs_ms.len()
+                    )));
+                    tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
+                    if matches!(
+                        shared.read().await.state,
+                        Some(BbbState::Left) | Some(BbbState::Denied { .. })
+                    ) {
+                        break 'outer;
+                    }
+                    match connect_graphql_ws(
+                        &ws_graphql_url,
+                        &origin,
+                        &ws_session_token,
+                        ws_cookie_bg.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok((new_sink, new_source)) => {
+                            ws_sink = new_sink;
+                            ws_source = new_source;
+                            {
+                                let mut s = shared.write().await;
+                                s.in_meeting_subscribed = false;
+                                s.join_sent = false;
+                                s.livekit_v3_fallback_sent = false;
+                            }
+                            let resub_msg = json!({
+                                "id": Uuid::new_v4().to_string(),
+                                "type": "subscribe",
+                                "payload": {
+                                    "operationName": "userCurrentSubscription",
+                                    "query": "subscription userCurrentSubscription { user_current { userId authToken name role guestStatus joined currentlyInMeeting loggedOut presenter isModerator } }",
+                                    "variables": {},
+                                    "extensions": {}
+                                }
+                            });
+                            let _ = ws_sink.send(Message::Text(resub_msg.to_string().into())).await;
+                            info!(attempt, "Reconnected to BigBlueButton GraphQL WebSocket");
+                            let _ = events_tx.send(BbbEvent::StateChanged(BbbState::Connected));
+                            reconnected = true;
+                            break;
+                        }
+                        Err(e) => {
+                            warn!(attempt, error = %e, "BBB GraphQL reconnect attempt failed");
+                        }
+                    }
+                }
+                if !reconnected {
+                    let reason = "BigBlueButton signaling connection lost".to_string();
+                    shared.write().await.state = Some(BbbState::Failed(reason.clone()));
+                    let _ = events_tx.send(BbbEvent::StateChanged(BbbState::Failed(reason)));
+                    break 'outer;
                 }
             }
         });
@@ -1014,6 +1022,7 @@ impl BbbClient {
     }
 
     pub async fn leave(&self) -> Result<()> {
+        self.shared.write().await.state = Some(BbbState::Left);
         if self.conn.lock().await.is_some() {
             let _ = self
                 .execute_mutation("mutation UserLeaveMeeting { userLeaveMeeting }", json!({}))
@@ -1981,6 +1990,112 @@ async fn handle_graphql_frame(
     }
 
     debug!(sub_id = id, "Processed BBB GraphQL frame");
+}
+
+type GraphQlWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_graphql_ws(
+    ws_graphql_url: &str,
+    origin: &str,
+    session_token: &str,
+    ws_cookie: Option<&str>,
+) -> Result<(
+    futures_util::stream::SplitSink<GraphQlWsStream, Message>,
+    futures_util::stream::SplitStream<GraphQlWsStream>,
+)> {
+    let mut req = ws_graphql_url
+        .into_client_request()
+        .map_err(|e| BbbError::WebSocket(format!("Invalid WS request: {e}")))?;
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        HeaderValue::from_static("graphql-transport-ws"),
+    );
+    if let Ok(orig_hv) = HeaderValue::from_str(origin) {
+        req.headers_mut().insert("Origin", orig_hv);
+    }
+    req.headers_mut().insert(
+        "X-Session-Token",
+        HeaderValue::from_str(session_token)
+            .map_err(|e| BbbError::WebSocket(format!("Invalid sessionToken header: {e}")))?,
+    );
+    if let Some(cookie_val) = ws_cookie
+        && let Ok(hv) = HeaderValue::from_str(cookie_val)
+    {
+        req.headers_mut().insert("Cookie", hv);
+    }
+
+    let (ws_stream, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .map_err(|e| BbbError::WebSocket(format!("GraphQL WS connect failed: {e}")))?;
+    let (mut ws_sink, mut ws_source) = ws_stream.split();
+
+    let init_msg = json!({
+        "type": "connection_init",
+        "payload": {
+            "headers": {
+                "X-Session-Token": session_token,
+                "X-ClientSessionUUID": Uuid::new_v4().to_string(),
+                "X-ClientType": "HTML5",
+                "X-ClientIsMobile": "false",
+            }
+        }
+    });
+    debug!(
+        ws_url = %ws_graphql_url,
+        has_cookie = ws_cookie.is_some(),
+        "Sending BBB GraphQL connection_init"
+    );
+    ws_sink
+        .send(Message::Text(init_msg.to_string().into()))
+        .await
+        .map_err(|e| BbbError::WebSocket(format!("connection_init send failed: {e}")))?;
+
+    let mut close_diag = String::new();
+    let acked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(item) = ws_source.next().await {
+            match item {
+                Ok(Message::Text(txt)) => {
+                    debug!(frame = %txt, "BBB GraphQL pre-ack frame");
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        match v.get("type").and_then(Value::as_str) {
+                            Some("connection_ack") => return true,
+                            Some("ping") => {
+                                let _ = ws_sink
+                                    .send(Message::Text(
+                                        json!({ "type": "pong", "payload": { "message": "keepalive" } })
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    close_diag = format!("unexpected text frame: {txt}");
+                }
+                Ok(Message::Close(cf)) => {
+                    close_diag = format!("closed by server: {cf:?}");
+                    return false;
+                }
+                Err(e) => {
+                    close_diag = format!("ws error: {e}");
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    if !acked {
+        return Err(BbbError::GraphQl(format!(
+            "Did not receive GraphQL connection_ack from BBB server ({close_diag})"
+        )));
+    }
+    Ok((ws_sink, ws_source))
 }
 
 async fn detect_server_version(http: &Client, origin: &str) -> BbbServerVersion {

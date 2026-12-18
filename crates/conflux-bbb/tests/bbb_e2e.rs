@@ -520,6 +520,85 @@ async fn bbb_30_livekit_token_fallback_and_legacy_2x_rejection() {
 }
 
 #[tokio::test]
+async fn bbb_graphql_interrupt_reconnects_and_v4_breakouts_use_seconds_schema() {
+    let server = start_bbb_mock_server(
+        "127.0.0.1:0".parse().unwrap(),
+        BbbMockConfig {
+            lobby_delay: Duration::from_millis(20),
+            deny_lobby: false,
+            moderator: true,
+            include_initial_slide: false,
+            mode: BbbMockServerMode::V4LiveKit,
+        },
+    )
+    .await
+    .unwrap();
+
+    let client = BbbClient::new().unwrap();
+    let mut events = client.subscribe();
+    client
+        .join(&server.direct_url("reconnect-v4-tok"), "Resilient User")
+        .await
+        .unwrap();
+
+    // Wait for initial Connected state
+    let connected = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(ev) = events.recv().await {
+            if matches!(ev, BbbEvent::StateChanged(BbbState::Connected)) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(connected, "Expected initial Connected state");
+
+    // Simulate sudden server/network WebSocket interrupt
+    server.simulate_graphql_interrupt().await;
+
+    let mut saw_reconnecting = false;
+    let mut saw_reconnected = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !(saw_reconnecting && saw_reconnected) {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await {
+            match ev {
+                BbbEvent::Error(msg) if msg.starts_with("Reconnecting") => {
+                    saw_reconnecting = true;
+                }
+                BbbEvent::StateChanged(BbbState::Connected) if saw_reconnecting => {
+                    saw_reconnected = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_reconnecting, "Expected Reconnecting event after WS interrupt");
+    assert!(saw_reconnected, "Expected automatic reconnect back to Connected");
+
+    // Verify mutations work immediately after reconnect AND BBB 4.0 uses `durationInSeconds`/`timeInSeconds`
+    client
+        .create_breakout_rooms(BbbCreateBreakoutRoomsRequest {
+            room_count: 2,
+            duration_minutes: 10,
+            free_join: true,
+            record: false,
+            room_names: vec!["Alpha".into(), "Beta".into()],
+            assignments: vec![],
+        })
+        .await
+        .expect("BBB 4.0 breakoutRoomCreate (durationInSeconds) must succeed after reconnect");
+
+    client
+        .extend_breakout_rooms(5)
+        .await
+        .expect("BBB 4.0 breakoutRoomSetTime (timeInSeconds) must succeed");
+
+    client.leave().await.unwrap();
+    server.shutdown();
+}
+
+#[tokio::test]
 #[ignore]
 async fn live_bbb_smoke() {
     let _ = tracing_subscriber::fmt()

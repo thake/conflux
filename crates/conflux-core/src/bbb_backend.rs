@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use conflux_bbb::{
     BbbBreakoutRoom, BbbClient, BbbCreateBreakoutRoomsRequest, BbbEvent, BbbMeetingUrl, BbbPoll,
     BbbPresentationSlide, BbbRole, BbbSfuClient, BbbState, BbbWhiteboardShapeKind, LiveKitEvent,
-    SfuMediaType, SfuRole, SfuScreenshareParams,
+    SfuEvent, SfuMediaType, SfuRole, SfuScreenshareParams,
 };
 use conflux_media::webrtc::{
     WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcMediaKind, WebRtcOutboundSample,
@@ -959,10 +959,35 @@ impl BbbBackend {
 
         // Control command loop: mic mute, outbound camera share/stop, outbound screenshare send/stop, clean close
         let bbb_client = self.client.clone();
+        let events_tx_sfu = self.events_tx.clone();
+        let cmd_tx_self = cmd_tx.clone();
+        let mut audio_sfu_ev = audio_sfu.subscribe();
+        let audio_sfu_events_tx = self.events_tx.clone();
+        let audio_sfu_watch = tokio::spawn(async move {
+            while let Ok(ev) = audio_sfu_ev.recv().await {
+                match ev {
+                    SfuEvent::Disconnected { reason } => {
+                        warn!(%reason, "BBB 3.0 SFU audio WebSocket interrupted");
+                        let _ = audio_sfu_events_tx.send(ConferenceEvent::Error(format!(
+                            "BBB audio stream interrupted: {reason}"
+                        )));
+                        break;
+                    }
+                    SfuEvent::Error { code, reason } => {
+                        warn!(code, %reason, "BBB 3.0 SFU audio error");
+                        let _ = audio_sfu_events_tx.send(ConferenceEvent::Error(format!(
+                            "BBB audio error ({code}): {reason}"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        });
         let cam_stream_name = format!("{self_uid}_conflux_cam_1");
         tokio::spawn(async move {
             let mut active_cam_sfu: Option<(BbbSfuClient, WebRtcHandle)> = None;
             let mut active_screen_sfu: Option<(BbbSfuClient, WebRtcHandle)> = None;
+            let mut screen_watch_task: Option<tokio::task::JoinHandle<()>> = None;
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     WebRtcMediaCommand::SetMicMuted(muted) => {
@@ -1127,6 +1152,34 @@ impl BbbBackend {
                                                                 true,
                                                                 std::sync::atomic::Ordering::Relaxed,
                                                             );
+                                                            let mut ss_ev = ss_sfu.subscribe();
+                                                            let ss_cmd_tx = cmd_tx_self.clone();
+                                                            let ss_events_tx = events_tx_sfu.clone();
+                                                            let ss_uid = self_uid.clone();
+                                                            screen_watch_task = Some(tokio::spawn(async move {
+                                                                while let Ok(ev) = ss_ev.recv().await {
+                                                                    match ev {
+                                                                        SfuEvent::StopSharing { .. }
+                                                                        | SfuEvent::Disconnected { .. } => {
+                                                                            warn!("BBB 3.0 SFU outbound screen share interrupted by server");
+                                                                            let _ = ss_cmd_tx
+                                                                                .send(WebRtcMediaCommand::SetScreenShareActive {
+                                                                                    active: false,
+                                                                                    width: 0,
+                                                                                    height: 0,
+                                                                                })
+                                                                                .await;
+                                                                            let _ = ss_events_tx.send(
+                                                                                ConferenceEvent::ScreenShareStopped {
+                                                                                    presenter_id: ss_uid,
+                                                                                },
+                                                                            );
+                                                                            break;
+                                                                        }
+                                                                        _ => {}
+                                                                    }
+                                                                }
+                                                            }));
                                                             active_screen_sfu =
                                                                 Some((ss_sfu, handle));
                                                             info!("Started BBB 3.0 SFU outbound screen share");
@@ -1159,6 +1212,9 @@ impl BbbBackend {
                         } else if !active
                             && let Some((ss_sfu, handle)) = active_screen_sfu.take()
                         {
+                            if let Some(h) = screen_watch_task.take() {
+                                h.abort();
+                            }
                             local_sharing_screen
                                 .store(false, std::sync::atomic::Ordering::Relaxed);
                             *video_outbound.lock().await = None;
@@ -1171,6 +1227,10 @@ impl BbbBackend {
                         }
                     }
                     WebRtcMediaCommand::Close => {
+                        audio_sfu_watch.abort();
+                        if let Some(h) = screen_watch_task.take() {
+                            h.abort();
+                        }
                         if let Some((ss_sfu, handle)) = active_screen_sfu.take() {
                             local_sharing_screen
                                 .store(false, std::sync::atomic::Ordering::Relaxed);

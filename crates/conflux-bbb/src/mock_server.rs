@@ -71,6 +71,7 @@ struct MockRoomState {
     broadcasts: Vec<String>,
     active_poll: Option<Value>,
     change_tx: broadcast::Sender<()>,
+    drop_ws_tx: broadcast::Sender<()>,
 }
 
 pub struct RunningBbbMockServer {
@@ -93,6 +94,11 @@ impl RunningBbbMockServer {
         self.state.read().await.broadcasts.clone()
     }
 
+    /// Simulates a sudden server/network interrupt by dropping active GraphQL WebSocket connections.
+    pub async fn simulate_graphql_interrupt(&self) {
+        let _ = self.state.read().await.drop_ws_tx.send(());
+    }
+
     pub fn shutdown(self) {
         self.handle.abort();
     }
@@ -106,6 +112,7 @@ pub async fn start_bbb_mock_server(
     let addr = listener.local_addr()?;
     let base_url = format!("http://{addr}");
     let (change_tx, _) = broadcast::channel(64);
+    let (drop_ws_tx, _) = broadcast::channel(16);
 
     let state = Arc::new(RwLock::new(MockRoomState {
         base_url: base_url.clone(),
@@ -115,6 +122,7 @@ pub async fn start_bbb_mock_server(
         broadcasts: Vec::new(),
         active_poll: None,
         change_tx,
+        drop_ws_tx,
     }));
 
     let app = Router::new()
@@ -446,7 +454,10 @@ impl TapHeader for axum::response::Response {
 
 async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
     let (mut sink, mut stream) = socket.split();
-    let mut change_rx = state.read().await.change_tx.subscribe();
+    let (mut change_rx, mut drop_ws_rx) = {
+        let s = state.read().await;
+        (s.change_tx.subscribe(), s.drop_ws_tx.subscribe())
+    };
     let user_id = format!("w_{}", &Uuid::new_v4().to_string()[..8]);
     let mut display_name = "BBB Guest".to_string();
 
@@ -501,6 +512,10 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
 
     loop {
         tokio::select! {
+            Ok(()) = drop_ws_rx.recv() => {
+                let _ = sink.close().await;
+                break;
+            }
             Ok(()) = &mut admit_rx, if !admitted => {
                 admitted = true;
                 let status = if cfg.deny_lobby { "DENY" } else { "ALLOW" };

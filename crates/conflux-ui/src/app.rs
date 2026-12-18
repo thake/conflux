@@ -1458,9 +1458,75 @@ pub fn build_ui(
         let app_for_quit = app.clone();
 
         glib::spawn_future_local(async move {
+            let teardown_media = |media: &Rc<RefCell<MediaState>>,
+                                  mic_b: &Button,
+                                  cam_b: &Button,
+                                  share_b: &Button,
+                                  video_pic: &gtk4::Picture,
+                                  stage_box: &GtkBox,
+                                  local_prev: &gtk4::Overlay,
+                                  layout_b: &MenuButton| {
+                let popout_to_close = {
+                    let mut m = media.borrow_mut();
+                    m.audio = None;
+                    m.srtp_audio = None;
+                    m.srtp_video_tx = None;
+                    m.srtp_video_rx = None;
+                    m.remote_tiles.clear();
+                    m.roster_participants.clear();
+                    m.pinned_ssrcs.clear();
+                    m.video = None;
+                    m.screencast = None;
+                    m.screen_capture = None;
+                    m.rdp_active = false;
+                    m.stage_is_whiteboard = false;
+                    m.rdp_resolution = None;
+                    m.connected_since = None;
+                    if let Some(cmd_tx) = m.webrtc_cmd_tx.take() {
+                        let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::Close);
+                    }
+                    m.webrtc_outbound_tx = None;
+                    m.webrtc_mic = None;
+                    m.webrtc_video_tx = None;
+                    m.webrtc_speaker_dev_tx = None;
+                    m.webrtc_speaker_muted
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    m.webrtc_media_started = false;
+                    if let Some(h) = m.webrtc_rx_task.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = m.webrtc_speakers_task.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = m.rdp_task.take() {
+                        h.abort();
+                    }
+                    m.popout_window.take()
+                };
+                if let Some(w) = popout_to_close {
+                    w.set_child(None::<&gtk4::Widget>);
+                    w.destroy();
+                }
+                video_pic.set_paintable(None::<&gdk::Paintable>);
+                local_prev.set_visible(false);
+                set_dock_btn_state(mic_b, "microphone-sensitivity-muted-symbolic", "Mic Off", DockStyle::Normal);
+                set_dock_btn_state(cam_b, "camera-disabled-symbolic", "Camera", DockStyle::Normal);
+                set_dock_btn_state(share_b, "video-display-symbolic", "Share Screen", DockStyle::Normal);
+                rebuild_stage(stage_box, video_pic, local_prev, media, layout_b);
+            };
             while let Ok(msg) = ui_rx.recv().await {
                 match msg {
                     UiMsg::Quit => {
+                        teardown_media(
+                            &media,
+                            &mic_btn_for_media,
+                            &cam_btn_for_media,
+                            &share_btn_for_loop,
+                            &video_picture,
+                            &stage_container,
+                            &local_preview_for_loop,
+                            &layout_btn_for_loop,
+                        );
                         app_for_quit.quit();
                         break;
                     }
@@ -1503,34 +1569,143 @@ pub fn build_ui(
                                 set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Live, "00:00", "Connected to meeting");
                             }
                             ConferenceState::Denied { reason } => {
+                                teardown_media(
+                                    &media,
+                                    &mic_btn_for_media,
+                                    &cam_btn_for_media,
+                                    &share_btn_for_loop,
+                                    &video_picture,
+                                    &stage_container,
+                                    &local_preview_for_loop,
+                                    &layout_btn_for_loop,
+                                );
                                 stack.set_visible_child_name("join");
                                 layout_btn_for_loop.set_visible(false);
+                                protocol_badge_for_loop.set_visible(false);
+                                breakout_banner_for_loop.set_visible(false);
                                 join_status.set_text(&format!("Entry denied: {reason}"));
                                 set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Off, "Denied", &reason);
                             }
                             ConferenceState::Left | ConferenceState::Idle => {
+                                teardown_media(
+                                    &media,
+                                    &mic_btn_for_media,
+                                    &cam_btn_for_media,
+                                    &share_btn_for_loop,
+                                    &video_picture,
+                                    &stage_container,
+                                    &local_preview_for_loop,
+                                    &layout_btn_for_loop,
+                                );
+                                while let Some(child) = participants_list.first_child() {
+                                    participants_list.remove(&child);
+                                }
                                 stack.set_visible_child_name("join");
                                 layout_btn_for_loop.set_visible(false);
+                                protocol_badge_for_loop.set_visible(false);
                                 breakout_banner_for_loop.set_visible(false);
                                 set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Off, "Ready", "Left meeting");
                             }
                             ConferenceState::Failed(err) => {
+                                teardown_media(
+                                    &media,
+                                    &mic_btn_for_media,
+                                    &cam_btn_for_media,
+                                    &share_btn_for_loop,
+                                    &video_picture,
+                                    &stage_container,
+                                    &local_preview_for_loop,
+                                    &layout_btn_for_loop,
+                                );
                                 stack.set_visible_child_name("join");
+                                layout_btn_for_loop.set_visible(false);
+                                protocol_badge_for_loop.set_visible(false);
+                                breakout_banner_for_loop.set_visible(false);
                                 join_status.set_text(&format!("Connection failed: {err}"));
                                 set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Off, "Error", &err);
                             }
                         },
                         ConferenceEvent::ParticipantJoined(p) => {
-                            let role_lbl = format!("{:?}", p.role);
+                            let status_lbl = format_participant_status_label(&p);
                             let mut m = media.borrow_mut();
                             if !m.roster_participants.iter().any(|(id, _)| id == &p.id) {
                                 m.roster_participants.push((p.id.clone(), p.display_name.clone()));
-                                participants_list.append(&make_participant_row(&p.display_name, &role_lbl));
+                                let row = make_participant_row(&p.display_name, &status_lbl);
+                                row.set_widget_name(&p.id);
+                                participants_list.append(&row);
+                            }
+                        }
+                        ConferenceEvent::ParticipantUpdated(p) => {
+                            let status_lbl = format_participant_status_label(&p);
+                            let mut child = participants_list.first_child();
+                            let mut found = false;
+                            while let Some(w) = child {
+                                let next = w.next_sibling();
+                                if w.widget_name() == p.id.as_str() {
+                                    participants_list.remove(&w);
+                                    let row = make_participant_row(&p.display_name, &status_lbl);
+                                    row.set_widget_name(&p.id);
+                                    participants_list.append(&row);
+                                    found = true;
+                                    break;
+                                }
+                                child = next;
+                            }
+                            if !found {
+                                let mut m = media.borrow_mut();
+                                if !m.roster_participants.iter().any(|(id, _)| id == &p.id) {
+                                    m.roster_participants.push((p.id.clone(), p.display_name.clone()));
+                                }
+                                let row = make_participant_row(&p.display_name, &status_lbl);
+                                row.set_widget_name(&p.id);
+                                participants_list.append(&row);
                             }
                         }
                         ConferenceEvent::ParticipantLeft { id } => {
-                            let mut m = media.borrow_mut();
-                            m.roster_participants.retain(|(pid, _)| pid != &id);
+                            {
+                                let mut m = media.borrow_mut();
+                                m.roster_participants.retain(|(pid, _)| pid != &id);
+                            }
+                            let mut child = participants_list.first_child();
+                            while let Some(w) = child {
+                                let next = w.next_sibling();
+                                if w.widget_name() == id.as_str() {
+                                    participants_list.remove(&w);
+                                    break;
+                                }
+                                child = next;
+                            }
+                        }
+                        ConferenceEvent::ScreenShareStarted { presenter_name, .. } => {
+                            status_pill.set_tooltip_text(Some(&format!(
+                                "{presenter_name} is sharing their screen"
+                            )));
+                        }
+                        ConferenceEvent::ScreenShareStopped { .. } => {
+                            let stopped_local = {
+                                let mut m = media.borrow_mut();
+                                m.remote_tiles.retain(|t| t.label != "Screen Share" && t.ssrc != 0x5353_0001);
+                                let was_sharing = m.screen_capture.take().is_some();
+                                if was_sharing {
+                                    m.screencast = None;
+                                }
+                                was_sharing
+                            };
+                            if stopped_local {
+                                set_dock_btn_state(
+                                    &share_btn_for_loop,
+                                    "video-display-symbolic",
+                                    "Share Screen",
+                                    DockStyle::Normal,
+                                );
+                            }
+                            rebuild_stage(
+                                &stage_container,
+                                &video_picture,
+                                &local_preview_for_loop,
+                                &media,
+                                &layout_btn_for_loop,
+                            );
                         }
                         ConferenceEvent::ChatReceived(chat) => {
                             let time = chat.timestamp.format("%H:%M").to_string();
@@ -1774,9 +1949,10 @@ pub fn build_ui(
                                     "Reconnecting…",
                                     &err,
                                 );
+                            } else {
+                                status_pill.set_tooltip_text(Some(&err));
                             }
                         }
-                        _ => {}
                     },
                     UiMsg::ProbeResult(Ok(summary)) => join_status.set_text(&summary),
                     UiMsg::ProbeResult(Err(err)) => {
@@ -3825,6 +4001,7 @@ pub fn build_ui(
     }
     {
         let client = Arc::clone(&client);
+        let backend_slot = Arc::clone(&active_backend);
         let tx = ui_tx.clone();
         rt.spawn(async move {
             #[cfg(unix)]
@@ -3850,6 +4027,9 @@ pub fn build_ui(
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 async {
+                    if let Some(mut backend) = backend_slot.lock().await.take() {
+                        let _ = backend.leave().await;
+                    }
                     let _ = client.lock().await.leave().await;
                 },
             )
@@ -4920,6 +5100,17 @@ pub fn build_ui(
             app_handle.quit();
         });
     }
+}
+
+fn format_participant_status_label(p: &conflux_core::ConferenceParticipant) -> String {
+    let mut parts = vec![format!("{:?}", p.role)];
+    if p.audio_muted {
+        parts.push("Muted".to_string());
+    }
+    if p.hand_raised {
+        parts.push("✋ Hand".to_string());
+    }
+    parts.join(" · ")
 }
 
 /// Formats verbose `ConferenceEvent::ServerInfo` detail strings into a compact header badge

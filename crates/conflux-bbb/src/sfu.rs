@@ -9,6 +9,7 @@
 use crate::error::{BbbError, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -69,6 +70,12 @@ pub enum SfuEvent {
     MediaFlowing {
         media_type: String,
     },
+    StopSharing {
+        media_type: String,
+    },
+    Disconnected {
+        reason: String,
+    },
     Error {
         code: i64,
         reason: String,
@@ -93,6 +100,7 @@ pub struct BbbSfuClient {
     ws_tx: mpsc::Sender<String>,
     pending_start: PendingStart,
     events_tx: broadcast::Sender<SfuEvent>,
+    closed_intentionally: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -140,19 +148,23 @@ impl BbbSfuClient {
         let pending_bg = Arc::clone(&pending_start);
         let (events_tx, _) = broadcast::channel(128);
         let events_bg = events_tx.clone();
+        let closed_intentionally = Arc::new(AtomicBool::new(false));
+        let closed_bg = Arc::clone(&closed_intentionally);
 
         info!(url = ws_sfu_url, "Connected to bbb-webrtc-sfu WebSocket");
 
         let task = tokio::spawn(async move {
             let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(15));
-            loop {
+            let disconnect_reason: String = loop {
                 tokio::select! {
                     _ = ping_interval.tick() => {
-                        let _ = ws_sink.send(Message::Text(json!({ "id": "ping" }).to_string().into())).await;
+                        if ws_sink.send(Message::Text(json!({ "id": "ping" }).to_string().into())).await.is_err() {
+                            break "SFU ping send failed".into();
+                        }
                     }
                     Some(out) = ws_rx.recv() => {
                         if ws_sink.send(Message::Text(out.into())).await.is_err() {
-                            break;
+                            break "SFU WebSocket send failed".into();
                         }
                     }
                     incoming = ws_source.next() => {
@@ -198,6 +210,11 @@ impl BbbSfuClient {
                                                 media_type: v.get("type").and_then(Value::as_str).unwrap_or("audio").to_string(),
                                             });
                                         }
+                                        "stopSharing" => {
+                                            let _ = events_bg.send(SfuEvent::StopSharing {
+                                                media_type: v.get("type").and_then(Value::as_str).unwrap_or("screenshare").to_string(),
+                                            });
+                                        }
                                         "error" => {
                                             let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
                                             let reason = v.get("reason").and_then(Value::as_str).unwrap_or("unknown").to_string();
@@ -211,15 +228,25 @@ impl BbbSfuClient {
                                     }
                                 }
                             }
-                            Some(Ok(Message::Close(_))) | None => break,
+                            Some(Ok(Message::Close(_))) | None => {
+                                break "SFU WebSocket closed".into();
+                            }
                             Some(Err(e)) => {
                                 warn!(error = %e, "bbb-webrtc-sfu WS read error");
-                                break;
+                                break format!("SFU WebSocket error: {e}");
                             }
                             _ => {}
                         }
                     }
                 }
+            };
+            if !closed_bg.load(Ordering::Relaxed) {
+                if let Some(tx) = pending_bg.lock().await.take() {
+                    let _ = tx.send(Err(BbbError::WebSocket(disconnect_reason.clone())));
+                }
+                let _ = events_bg.send(SfuEvent::Disconnected {
+                    reason: disconnect_reason,
+                });
             }
         });
 
@@ -227,6 +254,7 @@ impl BbbSfuClient {
             ws_tx,
             pending_start,
             events_tx,
+            closed_intentionally,
             task,
         })
     }
@@ -507,12 +535,14 @@ impl BbbSfuClient {
     }
 
     pub fn close(&self) {
+        self.closed_intentionally.store(true, Ordering::Relaxed);
         self.task.abort();
     }
 }
 
 impl Drop for BbbSfuClient {
     fn drop(&mut self) {
+        self.closed_intentionally.store(true, Ordering::Relaxed);
         self.task.abort();
     }
 }
