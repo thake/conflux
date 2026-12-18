@@ -30,7 +30,7 @@ use gtk4::{
 use conflux_core::{
     activate_av_bridges, default_registry, renegotiate_av_video, run_appsharing_session,
     start_av_negotiation, BreakoutController, ConferenceEvent, ConferenceState,
-    CreateBreakoutRoomsRequest, MeetingBackend, SharerFrameSource,
+    CreateBreakoutRoomsRequest, MeetingBackend, PollController, SharerFrameSource,
 };
 use conflux_media::{
     new_shared_background_effect, play_notification_chime, play_test_chime,
@@ -420,7 +420,14 @@ pub fn build_ui(
         .css_classes(["status-pill", "flat"])
         .tooltip_text("Click for connection & call stats")
         .build();
+    let protocol_badge = Label::builder()
+        .label("")
+        .valign(gtk4::Align::Center)
+        .visible(false)
+        .css_classes(["protocol-badge"])
+        .build();
     header.pack_end(&status_menu_btn);
+    header.pack_end(&protocol_badge);
     window.set_titlebar(Some(&header));
 
     let stack = Stack::builder()
@@ -428,13 +435,19 @@ pub fn build_ui(
         .build();
     window.set_child(Some(&stack));
 
-    // Only show View layout switcher when in an active meeting, and clear default button focus ring
+    // Only show View layout switcher & protocol badge when in an active meeting, and clear default button focus ring
     {
         let layout_btn_vis = layout_btn.clone();
+        let protocol_badge_vis = protocol_badge.clone();
         let window_focus = window.clone();
         stack.connect_visible_child_name_notify(move |s| {
             let in_meeting = s.visible_child_name().as_deref() == Some("meeting");
             layout_btn_vis.set_visible(in_meeting);
+            if !in_meeting {
+                protocol_badge_vis.set_visible(false);
+            } else if !protocol_badge_vis.text().is_empty() {
+                protocol_badge_vis.set_visible(true);
+            }
             if in_meeting {
                 GtkWindowExt::set_focus(&window_focus, None::<&gtk4::Widget>);
             }
@@ -498,6 +511,14 @@ pub fn build_ui(
         breakout_close_all_btn,
         breakout_broadcast_entry,
         breakout_broadcast_btn,
+        poll_controls_box,
+        poll_question_entry,
+        poll_start_yn_btn,
+        poll_publish_btn,
+        poll_cancel_btn,
+        poll_question_label,
+        poll_status_label,
+        poll_options_box,
         controls_wrap,
         mic_btn,
         speaker_btn,
@@ -506,6 +527,7 @@ pub fn build_ui(
         raise_hand_btn,
         people_dock_btn,
         breakouts_dock_btn,
+        polls_dock_btn,
         sidebar_dock_btn,
         leave_btn,
         ..
@@ -519,6 +541,9 @@ pub fn build_ui(
         Arc::new(Mutex::new(None));
     let active_breakouts: Arc<Mutex<Option<Arc<dyn BreakoutController>>>> =
         Arc::new(Mutex::new(None));
+    let active_polls: Arc<Mutex<Option<Arc<dyn PollController>>>> =
+        Arc::new(Mutex::new(None));
+    let current_poll_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let nice_ice: Arc<Mutex<Option<NiceIceSession>>> = Arc::new(Mutex::new(None));
     let app_sharing_offer: Arc<Mutex<Option<AppSharingOffer>>> = Arc::new(Mutex::new(None));
     type SharerFrameSlot = Arc<Mutex<Option<(tokio::sync::mpsc::Receiver<RdpFrame>, u16, u16)>>>;
@@ -734,6 +759,12 @@ pub fn build_ui(
                     "Audio: G.722 · {} frames rx · AEC/NS: {}",
                     a.rx_decoded_frames(),
                     if a.aec_enabled() { "On" } else { "Off" }
+                ));
+            } else if let Some(w) = m.webrtc_mic.as_ref() {
+                stats_audio_t.set_text(&format!(
+                    "Audio: WebRTC Opus · {} pkts tx{}",
+                    w.sent_packet_count(),
+                    if w.is_muted() { " (muted)" } else { "" }
                 ));
             } else {
                 stats_audio_t.set_text("Audio: Idle");
@@ -1379,8 +1410,16 @@ pub fn build_ui(
         let breakout_controls_for_loop = breakout_controls_box.clone();
         let breakout_banner_for_loop = breakout_active_banner.clone();
         let breakout_label_for_loop = breakout_active_label.clone();
+        let polls_dock_for_loop = polls_dock_btn.clone();
+        let poll_controls_for_loop = poll_controls_box.clone();
+        let poll_question_for_loop = poll_question_label.clone();
+        let poll_status_for_loop = poll_status_label.clone();
+        let poll_options_for_loop = poll_options_box.clone();
+        let protocol_badge_for_loop = protocol_badge.clone();
         let active_backend_for_loop = Arc::clone(&active_backend);
         let active_breakouts_for_loop = Arc::clone(&active_breakouts);
+        let active_polls_for_loop = Arc::clone(&active_polls);
+        let current_poll_id_for_loop = Rc::clone(&current_poll_id);
         let sidebar_stack_for_loop = sidebar_stack.clone();
         let show_sidebar_for_loop = show_sidebar_check.clone();
         let name_entry_for_media = name_entry.clone();
@@ -1396,9 +1435,17 @@ pub fn build_ui(
                     UiMsg::CapabilitiesUpdated(caps) => {
                         breakouts_dock_for_loop.set_visible(caps.breakout_rooms);
                         breakout_controls_for_loop.set_visible(caps.breakout_control);
+                        polls_dock_for_loop.set_visible(caps.polls);
+                        poll_controls_for_loop.set_visible(caps.polls && caps.breakout_control);
                         raise_hand_for_loop.set_visible(caps.raise_hand);
                         if !caps.breakout_rooms {
                             breakout_banner_for_loop.set_visible(false);
+                        }
+                    }
+                    UiMsg::ProtocolBadge(text) => {
+                        protocol_badge_for_loop.set_text(&text);
+                        if stack.visible_child_name().as_deref() == Some("meeting") {
+                            protocol_badge_for_loop.set_visible(!text.is_empty());
                         }
                     }
                     UiMsg::Conference(ev) => match ev {
@@ -1567,8 +1614,93 @@ pub fn build_ui(
                         ConferenceEvent::BreakoutRoomLeft => {
                             breakout_banner_for_loop.set_visible(false);
                         }
+                        ConferenceEvent::PollUpdated(poll_opt) => {
+                            while let Some(child) = poll_options_for_loop.first_child() {
+                                poll_options_for_loop.remove(&child);
+                            }
+                            if let Some(poll) = poll_opt {
+                                *current_poll_id_for_loop.borrow_mut() = Some(poll.id.clone());
+                                let q = if poll.question.trim().is_empty() {
+                                    "Active Poll"
+                                } else {
+                                    poll.question.as_str()
+                                };
+                                poll_question_for_loop.set_text(q);
+                                let total_votes: u32 =
+                                    poll.options.iter().map(|o| o.vote_count).sum();
+                                let state_lbl = if poll.published {
+                                    "Results published"
+                                } else if poll.ended {
+                                    "Ended"
+                                } else {
+                                    "Live"
+                                };
+                                poll_status_for_loop
+                                    .set_text(&format!("{state_lbl} · {total_votes} vote(s)"));
+                                for opt in poll.options {
+                                    let pct = (opt.vote_count * 100)
+                                        .checked_div(total_votes)
+                                        .unwrap_or(0);
+                                    let btn_lbl = if total_votes > 0 {
+                                        format!("{}  ({} · {pct}%)", opt.key, opt.vote_count)
+                                    } else {
+                                        opt.key.clone()
+                                    };
+                                    let vote_btn = Button::builder()
+                                        .label(&btn_lbl)
+                                        .sensitive(!poll.ended)
+                                        .hexpand(true)
+                                        .build();
+                                    let pid = poll.id.clone();
+                                    let oid = opt.id;
+                                    let polls_slot = Arc::clone(&active_polls_for_loop);
+                                    let rt_p = Arc::clone(&rt_for_media);
+                                    vote_btn.connect_clicked(move |_| {
+                                        let pid = pid.clone();
+                                        let polls_slot = Arc::clone(&polls_slot);
+                                        rt_p.spawn(async move {
+                                            if let Some(ctrl) = polls_slot.lock().await.clone()
+                                                && let Err(e) = ctrl.vote(&pid, vec![oid]).await
+                                            {
+                                                error!(error = %e, "Failed to submit poll vote");
+                                            }
+                                        });
+                                    });
+                                    poll_options_for_loop.append(&vote_btn);
+                                }
+                                let on_polls = sidebar_for_loop.is_visible()
+                                    && sidebar_stack_for_loop.visible_child_name().as_deref()
+                                        == Some("polls");
+                                if !poll.ended && !on_polls {
+                                    set_dock_btn_state(
+                                        &polls_dock_for_loop,
+                                        "view-list-symbolic",
+                                        "Polls •",
+                                        DockStyle::Unread,
+                                    );
+                                }
+                            } else {
+                                *current_poll_id_for_loop.borrow_mut() = None;
+                                poll_question_for_loop.set_text("No active poll");
+                                poll_status_for_loop
+                                    .set_text("Start a poll or wait for the presenter.");
+                                set_dock_btn_state(
+                                    &polls_dock_for_loop,
+                                    "view-list-symbolic",
+                                    "Polls",
+                                    DockStyle::Normal,
+                                );
+                            }
+                        }
                         ConferenceEvent::ServerInfo { detail, media_ready } => {
                             info!(%detail, media_ready, "Conference server metadata updated");
+                            let badge = format_compact_protocol_badge(&detail);
+                            if !badge.is_empty() {
+                                protocol_badge_for_loop.set_text(&badge);
+                                if stack.visible_child_name().as_deref() == Some("meeting") {
+                                    protocol_badge_for_loop.set_visible(true);
+                                }
+                            }
                             let start_webrtc = {
                                 let mut m = media.borrow_mut();
                                 m.last_media_detail = detail.clone();
@@ -2746,6 +2878,86 @@ pub fn build_ui(
         });
     }
 
+    // Wire Polls dock button & moderator quick-poll controls (protocol-agnostic via PollController)
+    {
+        let sidebar = sidebar.clone();
+        let sidebar_stack = sidebar_stack.clone();
+        let sidebar_title = sidebar_title.clone();
+        let show_sidebar_check = show_sidebar_check.clone();
+        let polls_btn_c = polls_dock_btn.clone();
+        polls_dock_btn.connect_clicked(move |_| {
+            let currently_open =
+                sidebar.is_visible() && sidebar_stack.visible_child_name().as_deref() == Some("polls");
+            if currently_open {
+                sidebar.set_visible(false);
+                show_sidebar_check.set_active(false);
+                set_dock_btn_state(&polls_btn_c, "view-list-symbolic", "Polls", DockStyle::Normal);
+            } else {
+                sidebar.set_visible(true);
+                show_sidebar_check.set_active(true);
+                sidebar_stack.set_visible_child_name("polls");
+                sidebar_title.set_text("Live Polls");
+                set_dock_btn_state(&polls_btn_c, "view-list-symbolic", "Polls", DockStyle::Active);
+            }
+        });
+    }
+    {
+        let polls_slot = Arc::clone(&active_polls);
+        let entry = poll_question_entry.clone();
+        let rt_c = Arc::clone(&rt);
+        poll_start_yn_btn.connect_clicked(move |_| {
+            let q = entry.text().trim().to_string();
+            let question = if q.is_empty() {
+                "Ready to proceed?".to_string()
+            } else {
+                entry.set_text("");
+                q
+            };
+            let polls_slot = Arc::clone(&polls_slot);
+            rt_c.spawn(async move {
+                if let Some(ctrl) = polls_slot.lock().await.clone()
+                    && let Err(e) = ctrl
+                        .create_poll(&question, vec!["Yes".into(), "No".into()])
+                        .await
+                {
+                    error!(error = %e, "Failed to start poll");
+                }
+            });
+        });
+    }
+    {
+        let polls_slot = Arc::clone(&active_polls);
+        let poll_id_ref = Rc::clone(&current_poll_id);
+        let rt_c = Arc::clone(&rt);
+        poll_publish_btn.connect_clicked(move |_| {
+            let Some(pid) = poll_id_ref.borrow().clone() else {
+                return;
+            };
+            let polls_slot = Arc::clone(&polls_slot);
+            rt_c.spawn(async move {
+                if let Some(ctrl) = polls_slot.lock().await.clone()
+                    && let Err(e) = ctrl.publish_results(&pid).await
+                {
+                    error!(error = %e, "Failed to publish poll results");
+                }
+            });
+        });
+    }
+    {
+        let polls_slot = Arc::clone(&active_polls);
+        let rt_c = Arc::clone(&rt);
+        poll_cancel_btn.connect_clicked(move |_| {
+            let polls_slot = Arc::clone(&polls_slot);
+            rt_c.spawn(async move {
+                if let Some(ctrl) = polls_slot.lock().await.clone()
+                    && let Err(e) = ctrl.cancel_poll().await
+                {
+                    error!(error = %e, "Failed to end poll");
+                }
+            });
+        });
+    }
+
     {
         let client = Arc::clone(&client);
         let rt = Arc::clone(&rt);
@@ -2796,6 +3008,7 @@ pub fn build_ui(
         let client = Arc::clone(&client);
         let backend_slot = Arc::clone(&active_backend);
         let breakouts_slot = Arc::clone(&active_breakouts);
+        let polls_slot = Arc::clone(&active_polls);
         let rt = Arc::clone(&rt);
         let url_entry = url_entry.clone();
         let name_entry = name_entry.clone();
@@ -2819,6 +3032,7 @@ pub fn build_ui(
             let client = Arc::clone(&client);
             let backend_slot = Arc::clone(&backend_slot);
             let breakouts_slot = Arc::clone(&breakouts_slot);
+            let polls_slot = Arc::clone(&polls_slot);
             let tx = tx.clone();
             rt.spawn(async move {
                 let registry = default_registry();
@@ -2830,6 +3044,9 @@ pub fn build_ui(
                         Ok(mut backend) => {
                             let caps = backend.capabilities();
                             let _ = tx.send(UiMsg::CapabilitiesUpdated(caps)).await;
+                            let _ = tx
+                                .send(UiMsg::ProtocolBadge(provider.display_name().to_string()))
+                                .await;
                             let mut rx = backend.subscribe();
                             let tx_ev = tx.clone();
                             tokio::spawn(async move {
@@ -2845,6 +3062,7 @@ pub fn build_ui(
                                 return;
                             }
                             *breakouts_slot.lock().await = backend.breakouts();
+                            *polls_slot.lock().await = backend.polls();
                             *backend_slot.lock().await = Some(backend);
                         }
                         Err(e) => {
@@ -2856,6 +3074,10 @@ pub fn build_ui(
                 }
                 *backend_slot.lock().await = None;
                 *breakouts_slot.lock().await = None;
+                *polls_slot.lock().await = None;
+                let _ = tx
+                    .send(UiMsg::ProtocolBadge("SfB 2019 · SRTP".to_string()))
+                    .await;
                 let _ = tx.send(UiMsg::CapabilitiesUpdated(conflux_core::sfb_backend::sfb_capabilities())).await;
                 let mut guard = client.lock().await;
                 if let Err(e) = guard.join(&url, &name).await {
@@ -3308,6 +3530,13 @@ pub fn build_ui(
         let client = Arc::clone(&client);
         let active_backend = Arc::clone(&active_backend);
         let active_breakouts = Arc::clone(&active_breakouts);
+        let active_polls = Arc::clone(&active_polls);
+        let current_poll_id = Rc::clone(&current_poll_id);
+        let protocol_badge = protocol_badge.clone();
+        let poll_question_label = poll_question_label.clone();
+        let poll_status_label = poll_status_label.clone();
+        let poll_options_box = poll_options_box.clone();
+        let polls_dock_btn = polls_dock_btn.clone();
         let rt = Arc::clone(&rt);
         let media = Rc::clone(&media);
         let stack = stack.clone();
@@ -3334,6 +3563,15 @@ pub fn build_ui(
         btn.connect_clicked(move |_| {
             stack.set_visible_child_name("join");
             layout_btn.set_visible(false);
+            protocol_badge.set_visible(false);
+            protocol_badge.set_text("");
+            *current_poll_id.borrow_mut() = None;
+            poll_question_label.set_text("No active poll");
+            poll_status_label.set_text("Start a poll or wait for the presenter.");
+            while let Some(child) = poll_options_box.first_child() {
+                poll_options_box.remove(&child);
+            }
+            set_dock_btn_state(&polls_dock_btn, "view-list-symbolic", "Polls", DockStyle::Normal);
             set_header_status(
                 &status_pill,
                 &status_dot,
@@ -3421,6 +3659,7 @@ pub fn build_ui(
             let client = Arc::clone(&client);
             let backend_slot = Arc::clone(&active_backend);
             let breakouts_slot = Arc::clone(&active_breakouts);
+            let polls_slot = Arc::clone(&active_polls);
             let msis = Arc::clone(&active_video_msis);
             let nice_slot = Arc::clone(&nice_ice);
             let offer_slot = Arc::clone(&app_sharing_offer);
@@ -3435,6 +3674,7 @@ pub fn build_ui(
                 labels_slot.lock().await.clear();
                 msis.lock().await.clear();
                 *breakouts_slot.lock().await = None;
+                *polls_slot.lock().await = None;
                 if let Some(mut b) = backend_slot.lock().await.take() {
                     let _ = b.leave().await;
                 }
@@ -3911,6 +4151,14 @@ pub fn build_ui(
         let leave_btn_b = leave_btn.clone();
         let sidebar_dock_b = sidebar_dock_btn.clone();
         let raise_hand_b = raise_hand_btn.clone();
+        let polls_dock_b = polls_dock_btn.clone();
+        let poll_q_entry_b = poll_question_entry.clone();
+        let poll_start_b = poll_start_yn_btn.clone();
+        let poll_publish_b = poll_publish_btn.clone();
+        let poll_cancel_b = poll_cancel_btn.clone();
+        let poll_options_b = poll_options_box.clone();
+        let poll_status_b = poll_status_label.clone();
+        let protocol_badge_b = protocol_badge.clone();
         let mic_btn_b = mic_btn.clone();
         let cam_btn_b = cam_btn.clone();
         let local_pip_b = local_preview_picture.clone();
@@ -3969,6 +4217,16 @@ pub fn build_ui(
             }
             if !breakouts_dock_b.is_visible() {
                 fail("Breakouts dock button did not become visible for BBB backend");
+            }
+            if !polls_dock_b.is_visible() {
+                fail("Polls dock button did not become visible for BBB backend");
+            }
+            if !protocol_badge_b.is_visible() || protocol_badge_b.text().is_empty() {
+                fail(&format!(
+                    "Protocol badge not visible in meeting header (visible={}, text='{}')",
+                    protocol_badge_b.is_visible(),
+                    protocol_badge_b.text()
+                ));
             }
             if !media_b.borrow().rdp_active || video_picture_b.paintable().is_none() {
                 fail("Read-only BBB whiteboard slide did not render onto stage");
@@ -4123,6 +4381,58 @@ pub fn build_ui(
                 }
                 breakout_close_b.emit_clicked();
                 glib::timeout_future(std::time::Duration::from_millis(300)).await;
+
+                // Test Live Polls drawer: create Yes/No poll -> vote -> publish -> cancel
+                info!("[bbb-e2e] Step 5b: Testing Live Polls drawer (create -> vote -> publish -> end)...");
+                polls_dock_b.emit_clicked();
+                tick().await;
+                poll_q_entry_b.set_text("Ship Conflux v1.0?");
+                poll_start_b.emit_clicked();
+                let mut poll_rendered = false;
+                for _ in 0..30 {
+                    tick().await;
+                    if poll_options_b.first_child().is_some() {
+                        poll_rendered = true;
+                        break;
+                    }
+                }
+                if !poll_rendered {
+                    fail("Created BBB poll options did not render in Polls drawer");
+                }
+                if let Some(first_opt) = poll_options_b.first_child()
+                    && let Ok(btn) = first_opt.downcast::<Button>()
+                {
+                    btn.emit_clicked();
+                }
+                let mut vote_counted = false;
+                for _ in 0..30 {
+                    tick().await;
+                    if poll_status_b.text().contains("1 vote") {
+                        vote_counted = true;
+                        break;
+                    }
+                }
+                if !vote_counted {
+                    fail(&format!(
+                        "Poll vote did not update poll status label (got '{}')",
+                        poll_status_b.text()
+                    ));
+                }
+                poll_publish_b.emit_clicked();
+                for _ in 0..25 {
+                    tick().await;
+                    if poll_status_b.text().contains("published") {
+                        break;
+                    }
+                }
+                if !poll_status_b.text().contains("published") {
+                    fail(&format!(
+                        "Poll publish did not update status (got '{}')",
+                        poll_status_b.text()
+                    ));
+                }
+                poll_cancel_b.emit_clicked();
+                tick().await;
             }
 
             info!("[bbb-e2e] Step 6: Leaving BBB 3.0 meeting cleanly...");
@@ -4478,4 +4788,34 @@ pub fn build_ui(
             app_handle.quit();
         });
     }
+}
+
+/// Formats verbose `ConferenceEvent::ServerInfo` detail strings into a compact header badge
+/// (e.g. `"BigBlueButton 4.0.7 · Media: LiveKit (LiveKit ready)"` -> `"BBB 4.0.7 · LiveKit"`).
+fn format_compact_protocol_badge(detail: &str) -> String {
+    let trimmed = detail.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("bigbluebutton") {
+        let ver = trimmed
+            .split('·')
+            .next()
+            .unwrap_or("BBB")
+            .trim()
+            .replace("BigBlueButton", "BBB");
+        let transport = if lower.contains("livekit") {
+            "LiveKit"
+        } else if lower.contains("sfu") || lower.contains("mediasoup") {
+            "SFU"
+        } else {
+            "WebRTC"
+        };
+        return format!("{ver} · {transport}");
+    }
+    if lower.starts_with("livekit") {
+        return "LiveKit Meet".to_string();
+    }
+    trimmed.chars().take(28).collect()
 }

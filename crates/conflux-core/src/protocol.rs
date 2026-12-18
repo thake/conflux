@@ -264,6 +264,36 @@ pub trait PresentationViewer: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
+// Abstracted Live Polls (Voting & Moderator Controls)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollOption {
+    pub id: u32,
+    pub key: String,
+    pub vote_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConferencePoll {
+    pub id: String,
+    pub question: String,
+    pub multiple_response: bool,
+    pub ended: bool,
+    pub published: bool,
+    pub options: Vec<PollOption>,
+}
+
+/// Optional sub-trait for backends supporting live in-meeting polls.
+#[async_trait]
+pub trait PollController: Send + Sync {
+    async fn create_poll(&self, question: &str, options: Vec<String>) -> CoreResult<()>;
+    async fn vote(&self, poll_id: &str, option_ids: Vec<u32>) -> CoreResult<()>;
+    async fn publish_results(&self, poll_id: &str) -> CoreResult<()>;
+    async fn cancel_poll(&self) -> CoreResult<()>;
+}
+
+// ---------------------------------------------------------------------------
 // Unified Event Stream & Core Backend Trait
 // ---------------------------------------------------------------------------
 
@@ -293,6 +323,7 @@ pub enum ConferenceEvent {
     BreakoutRoomLeft,
     PresentationUpdated(PresentationSlide),
     PresentationCleared,
+    PollUpdated(Option<ConferencePoll>),
     ServerInfo {
         detail: String,
         media_ready: bool,
@@ -357,6 +388,10 @@ pub trait MeetingBackend: Send + Sync {
     }
 
     fn presentation(&self) -> Option<Arc<dyn PresentationViewer>> {
+        None
+    }
+
+    fn polls(&self) -> Option<Arc<dyn PollController>> {
         None
     }
 

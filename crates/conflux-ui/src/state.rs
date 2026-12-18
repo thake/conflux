@@ -66,6 +66,7 @@ pub(crate) enum UiMsg {
     Meeting(MeetingEvent),
     Conference(conflux_core::ConferenceEvent),
     CapabilitiesUpdated(conflux_core::Capabilities),
+    ProtocolBadge(String),
     MediaStatus(String),
     SrtpAudioReady {
         local_rx_port: u16,

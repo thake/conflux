@@ -15,8 +15,8 @@ pub mod whiteboard;
 
 pub use client::{
     BbbBreakoutParticipant, BbbBreakoutRoom, BbbChatMessage, BbbClient,
-    BbbCreateBreakoutRoomsRequest, BbbEvent, BbbParticipant, BbbPresentationSlide, BbbProbeInfo,
-    BbbRole, BbbState,
+    BbbCreateBreakoutRoomsRequest, BbbEvent, BbbParticipant, BbbPoll, BbbPollOption,
+    BbbPresentationSlide, BbbProbeInfo, BbbRole, BbbState,
 };
 pub use error::{BbbError, Result};
 pub use livekit::{

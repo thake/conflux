@@ -158,6 +158,78 @@ async fn bbb_30_full_lifecycle_read_only_whiteboard_and_breakout_control() {
     .unwrap_or(false);
     assert!(closed, "Expected breakout rooms list to become empty after close_all");
 
+    // 5. Live Polls lifecycle: create -> vote -> publish -> cancel
+    client
+        .create_poll("Proceed with release?", vec!["Yes".into(), "No".into()])
+        .await
+        .expect("create poll");
+    let created_poll = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(ev) = events.recv().await {
+            if let BbbEvent::PollUpdated(Some(p)) = ev
+                && p.question == "Proceed with release?"
+            {
+                return Some(p);
+            }
+        }
+        None
+    })
+    .await
+    .unwrap()
+    .expect("expected created BBB poll event");
+    assert_eq!(created_poll.options.len(), 2);
+    assert!(!created_poll.ended);
+
+    client
+        .vote_poll(&created_poll.id, vec![created_poll.options[0].id])
+        .await
+        .expect("vote poll");
+    let voted_poll = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(ev) = events.recv().await {
+            if let BbbEvent::PollUpdated(Some(p)) = ev
+                && p.options.first().map(|o| o.vote_count) == Some(1)
+            {
+                return Some(p);
+            }
+        }
+        None
+    })
+    .await
+    .unwrap()
+    .expect("expected poll vote count update");
+    assert_eq!(voted_poll.options[0].vote_count, 1);
+
+    client
+        .publish_poll_results(&created_poll.id)
+        .await
+        .expect("publish poll");
+    let published = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(ev) = events.recv().await {
+            if let BbbEvent::PollUpdated(Some(p)) = ev
+                && p.published
+                && p.ended
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(published, "Expected poll published & ended event");
+
+    client.cancel_poll().await.expect("cancel poll");
+    let cleared = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(ev) = events.recv().await {
+            if matches!(ev, BbbEvent::PollUpdated(None)) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(cleared, "Expected poll cleared event after cancel");
+
     client.leave().await.unwrap();
     server.shutdown();
 }

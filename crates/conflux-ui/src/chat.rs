@@ -18,14 +18,17 @@ pub(crate) fn sync_drawer_ui(
 ) {
     sidebar.set_visible(open);
     sidebar_stack.set_visible_child_name(tab);
-    if tab == "people" {
-        if participant_count > 0 {
-            sidebar_title.set_text(&format!("People ({participant_count})"));
-        } else {
-            sidebar_title.set_text("People");
+    match tab {
+        "people" => {
+            if participant_count > 0 {
+                sidebar_title.set_text(&format!("People ({participant_count})"));
+            } else {
+                sidebar_title.set_text("People");
+            }
         }
-    } else {
-        sidebar_title.set_text("Meeting Chat");
+        "breakouts" => sidebar_title.set_text("Breakout Rooms"),
+        "polls" => sidebar_title.set_text("Live Polls"),
+        _ => sidebar_title.set_text("Meeting Chat"),
     }
 
     let people_label = if participant_count > 0 {

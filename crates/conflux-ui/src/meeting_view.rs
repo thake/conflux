@@ -38,6 +38,14 @@ pub(crate) struct MeetingView {
     pub(crate) breakout_close_all_btn: Button,
     pub(crate) breakout_broadcast_entry: Entry,
     pub(crate) breakout_broadcast_btn: Button,
+    pub(crate) poll_controls_box: GtkBox,
+    pub(crate) poll_question_entry: Entry,
+    pub(crate) poll_start_yn_btn: Button,
+    pub(crate) poll_publish_btn: Button,
+    pub(crate) poll_cancel_btn: Button,
+    pub(crate) poll_question_label: Label,
+    pub(crate) poll_status_label: Label,
+    pub(crate) poll_options_box: GtkBox,
     pub(crate) controls_wrap: GtkBox,
     pub(crate) mic_btn: Button,
     pub(crate) speaker_btn: Button,
@@ -46,6 +54,7 @@ pub(crate) struct MeetingView {
     pub(crate) raise_hand_btn: Button,
     pub(crate) people_dock_btn: Button,
     pub(crate) breakouts_dock_btn: Button,
+    pub(crate) polls_dock_btn: Button,
     pub(crate) sidebar_dock_btn: Button,
     pub(crate) leave_btn: Button,
 }
@@ -387,9 +396,75 @@ impl MeetingView {
         breakouts_tab.append(&breakout_controls_box);
         breakouts_tab.append(&breakouts_scroll);
 
+        // Polls tab (capability-driven: shown only when backend advertises `polls`)
+        let polls_tab = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(8)
+            .vexpand(true)
+            .build();
+        let poll_controls_box = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(6)
+            .visible(false)
+            .build();
+        let poll_question_entry = Entry::builder()
+            .placeholder_text("Quick poll question…")
+            .hexpand(true)
+            .build();
+        let poll_btn_row = GtkBox::new(Orientation::Horizontal, 6);
+        let poll_start_yn_btn = Button::builder()
+            .label("Start Yes/No")
+            .css_classes(["suggested-action"])
+            .hexpand(true)
+            .build();
+        let poll_publish_btn = Button::with_label("Publish");
+        let poll_cancel_btn = Button::builder()
+            .label("End")
+            .css_classes(["destructive-action"])
+            .build();
+        poll_btn_row.append(&poll_start_yn_btn);
+        poll_btn_row.append(&poll_publish_btn);
+        poll_btn_row.append(&poll_cancel_btn);
+        poll_controls_box.append(&poll_question_entry);
+        poll_controls_box.append(&poll_btn_row);
+        poll_controls_box.append(&Separator::new(Orientation::Horizontal));
+
+        let poll_card = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(8)
+            .css_classes(["poll-card"])
+            .build();
+        let poll_question_label = Label::builder()
+            .label("No active poll")
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build();
+        let poll_status_label = Label::builder()
+            .label("Start a poll or wait for the presenter.")
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(["dim-label", "chat-time"])
+            .build();
+        let poll_options_box = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(6)
+            .build();
+        poll_card.append(&poll_question_label);
+        poll_card.append(&poll_status_label);
+        poll_card.append(&poll_options_box);
+        let polls_scroll = ScrolledWindow::builder()
+            .vexpand(true)
+            .child(&poll_card)
+            .build();
+
+        polls_tab.append(&poll_controls_box);
+        polls_tab.append(&polls_scroll);
+
         sidebar_stack.add_titled(&chat_tab, Some("chat"), "Chat");
         sidebar_stack.add_titled(&participants_scroll, Some("people"), "People");
         sidebar_stack.add_titled(&breakouts_tab, Some("breakouts"), "Breakouts");
+        sidebar_stack.add_titled(&polls_tab, Some("polls"), "Polls");
 
         sidebar.append(&sidebar_header);
         sidebar.append(&Separator::new(Orientation::Horizontal));
@@ -452,6 +527,13 @@ impl MeetingView {
             DockStyle::Normal,
         );
         breakouts_dock_btn.set_visible(false);
+        let polls_dock_btn = make_dock_button(
+            "view-list-symbolic",
+            "Polls",
+            "Live polls & voting",
+            DockStyle::Normal,
+        );
+        polls_dock_btn.set_visible(false);
         let sidebar_dock_btn = make_dock_button(
             "chat-message-new-symbolic",
             "Chat",
@@ -473,6 +555,7 @@ impl MeetingView {
         controls.append(&raise_hand_btn);
         controls.append(&people_dock_btn);
         controls.append(&breakouts_dock_btn);
+        controls.append(&polls_dock_btn);
         controls.append(&sidebar_dock_btn);
         controls.append(&Separator::new(Orientation::Vertical));
         controls.append(&leave_btn);
@@ -553,6 +636,14 @@ impl MeetingView {
             breakout_close_all_btn,
             breakout_broadcast_entry,
             breakout_broadcast_btn,
+            poll_controls_box,
+            poll_question_entry,
+            poll_start_yn_btn,
+            poll_publish_btn,
+            poll_cancel_btn,
+            poll_question_label,
+            poll_status_label,
+            poll_options_box,
             controls_wrap,
             mic_btn,
             speaker_btn,
@@ -561,6 +652,7 @@ impl MeetingView {
             raise_hand_btn,
             people_dock_btn,
             breakouts_dock_btn,
+            polls_dock_btn,
             sidebar_dock_btn,
             leave_btn,
         }

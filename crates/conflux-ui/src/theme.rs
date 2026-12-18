@@ -238,6 +238,20 @@ pub(crate) fn load_app_css() {
             font-size: 12px;
             font-weight: 600;
         }
+        .protocol-badge {
+            padding: 3px 10px;
+            border-radius: 999px;
+            background-color: rgba(37, 99, 235, 0.14);
+            border: 1px solid rgba(59, 130, 246, 0.30);
+            font-size: 11px;
+            font-weight: 600;
+        }
+        .poll-card {
+            padding: 10px;
+            border-radius: 10px;
+            background-color: rgba(128, 128, 128, 0.08);
+            border: 1px solid rgba(128, 128, 128, 0.18);
+        }
         .preview-card {
             background-color: #18181b;
             border-radius: 14px;

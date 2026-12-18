@@ -57,7 +57,7 @@ async fn live_bbb_40_audio_and_video_rust_and_browser() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     let mut lk_ready = false;
     while tokio::time::Instant::now() < deadline && !lk_ready {
-        if let Ok(Ok(ConferenceEvent::ServerInfo { detail })) =
+        if let Ok(Ok(ConferenceEvent::ServerInfo { detail, .. })) =
             tokio::time::timeout(Duration::from_millis(300), events.recv()).await
         {
             println!("[LIVE-AV] ServerInfo: {detail}");

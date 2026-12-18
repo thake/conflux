@@ -108,6 +108,23 @@ pub struct BbbPresentationSlide {
     pub annotations: Vec<BbbWhiteboardShape>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BbbPollOption {
+    pub id: u32,
+    pub key: String,
+    pub vote_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BbbPoll {
+    pub id: String,
+    pub question: String,
+    pub multiple_response: bool,
+    pub ended: bool,
+    pub published: bool,
+    pub options: Vec<BbbPollOption>,
+}
+
 #[derive(Debug, Clone)]
 pub enum BbbEvent {
     StateChanged(BbbState),
@@ -134,6 +151,7 @@ pub enum BbbEvent {
     BreakoutRoomLeft,
     PresentationUpdated(BbbPresentationSlide),
     PresentationCleared,
+    PollUpdated(Option<BbbPoll>),
     ServerInfo {
         version: BbbServerVersion,
         bridges: BbbMediaBridges,
@@ -819,6 +837,49 @@ impl BbbClient {
         Ok(())
     }
 
+    pub async fn create_poll(&self, question: &str, options: Vec<String>) -> Result<()> {
+        self.execute_mutation(
+            "mutation PollCreate($pollType: String!, $pollId: String!, $secretPoll: Boolean!, $question: String!, $isMultipleResponse: Boolean!, $answers: [String!]!) { pollCreate(pollType: $pollType, pollId: $pollId, secretPoll: $secretPoll, question: $question, isMultipleResponse: $isMultipleResponse, answers: $answers) }",
+            json!({
+                "pollType": "CUSTOM",
+                "pollId": format!("poll-{}", Uuid::new_v4()),
+                "secretPoll": false,
+                "question": question,
+                "isMultipleResponse": false,
+                "answers": options,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn vote_poll(&self, poll_id: &str, option_ids: Vec<u32>) -> Result<()> {
+        self.execute_mutation(
+            "mutation PollSubmitUserVote($pollId: String!, $answerIds: [Int!]!) { pollSubmitUserVote(pollId: $pollId, answerIds: $answerIds) }",
+            json!({
+                "pollId": poll_id,
+                "answerIds": option_ids,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn publish_poll_results(&self, poll_id: &str) -> Result<()> {
+        self.execute_mutation(
+            "mutation PollPublishResult($pollId: String!) { pollPublishResult(pollId: $pollId) }",
+            json!({ "pollId": poll_id }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn cancel_poll(&self) -> Result<()> {
+        self.execute_mutation("mutation PollCancel { pollCancel }", json!({}))
+            .await?;
+        Ok(())
+    }
+
     pub async fn current_slide(&self) -> Option<BbbPresentationSlide> {
         self.shared.read().await.current_slide.clone()
     }
@@ -1094,6 +1155,11 @@ async fn handle_graphql_frame(
                     (
                         "MeetingClientSettings",
                         "query MeetingClientSettings { meeting_clientSettings { clientSettingsJson } }",
+                        json!({}),
+                    ),
+                    (
+                        "PollSubscription",
+                        "subscription PollSubscription { poll(order_by: {createdAt: desc}, limit: 1) { pollId questionText multipleResponses ended published options { optionId optionDesc pollResponsesCount } } }",
                         json!({}),
                     ),
                 ] {
@@ -1547,7 +1613,59 @@ async fn handle_graphql_frame(
         }
     }
 
-    // 10. `screenshare` (direct or nested under `meeting[0].screenshare`)
+    // 10. `poll` -> Active BigBlueButton poll & live vote counts
+    if let Some(polls_arr) = data.get("poll").and_then(Value::as_array) {
+        let parsed = polls_arr.first().and_then(|p| {
+            let id = p.get("pollId").and_then(Value::as_str)?.to_string();
+            let question = p
+                .get("questionText")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let multiple_response = p
+                .get("multipleResponses")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let ended = p.get("ended").and_then(Value::as_bool).unwrap_or(false);
+            let published = p.get("published").and_then(Value::as_bool).unwrap_or(false);
+            let options = p
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|opts| {
+                    opts.iter()
+                        .filter_map(|o| {
+                            let oid = o.get("optionId").and_then(Value::as_u64)? as u32;
+                            let key = o
+                                .get("optionDesc")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Option")
+                                .to_string();
+                            let vote_count = o
+                                .get("pollResponsesCount")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0) as u32;
+                            Some(BbbPollOption {
+                                id: oid,
+                                key,
+                                vote_count,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(BbbPoll {
+                id,
+                question,
+                multiple_response,
+                ended,
+                published,
+                options,
+            })
+        });
+        let _ = events_tx.send(BbbEvent::PollUpdated(parsed));
+    }
+
+    // 11. `screenshare` (direct or nested under `meeting[0].screenshare`)
     let ss_opt = data
         .get("screenshare")
         .and_then(Value::as_array)

@@ -4,16 +4,17 @@
 use crate::protocol::{
     BackendProbeReport, BreakoutController, BreakoutJoinTarget, BreakoutParticipant, BreakoutRoom,
     Capabilities, ConferenceChatMessage, ConferenceEvent, ConferenceMediaBridge,
-    ConferenceParticipant, ConferenceRole, ConferenceState, CoreError, CoreResult,
-    CreateBreakoutRoomsRequest, MeetingBackend, MeetingProvider, PresentationSlide,
-    PresentationViewer, WebRtcMediaCommand, WhiteboardColor, WhiteboardShape, WhiteboardShapeKind,
+    ConferenceParticipant, ConferencePoll, ConferenceRole, ConferenceState, CoreError, CoreResult,
+    CreateBreakoutRoomsRequest, MeetingBackend, MeetingProvider, PollController, PollOption,
+    PresentationSlide, PresentationViewer, WebRtcMediaCommand, WhiteboardColor, WhiteboardShape,
+    WhiteboardShapeKind,
 };
 use async_trait::async_trait;
 use conflux_bbb::{
     BbbBreakoutRoom, BbbClient, BbbCreateBreakoutRoomsRequest, BbbEvent, BbbLiveKitClient,
-    BbbMeetingUrl, BbbPresentationSlide, BbbRole, BbbSfuClient, BbbState, BbbWhiteboardShapeKind,
-    LiveKitEvent, LiveKitJoinInfo, LiveKitTarget, LiveKitTrackInfo, LiveKitTrackKind,
-    LiveKitTrackSource, SfuMediaType, SfuRole,
+    BbbMeetingUrl, BbbPoll, BbbPresentationSlide, BbbRole, BbbSfuClient, BbbState,
+    BbbWhiteboardShapeKind, LiveKitEvent, LiveKitJoinInfo, LiveKitTarget, LiveKitTrackInfo,
+    LiveKitTrackKind, LiveKitTrackSource, SfuMediaType, SfuRole,
 };
 use conflux_media::webrtc::{
     WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcOutboundSample, WebRtcPeer,
@@ -582,6 +583,25 @@ fn map_slide(s: BbbPresentationSlide) -> PresentationSlide {
     }
 }
 
+fn map_poll(p: BbbPoll) -> ConferencePoll {
+    ConferencePoll {
+        id: p.id,
+        question: p.question,
+        multiple_response: p.multiple_response,
+        ended: p.ended,
+        published: p.published,
+        options: p
+            .options
+            .into_iter()
+            .map(|o| PollOption {
+                id: o.id,
+                key: o.key,
+                vote_count: o.vote_count,
+            })
+            .collect(),
+    }
+}
+
 fn map_bbb_event(ev: BbbEvent) -> ConferenceEvent {
     match ev {
         BbbEvent::StateChanged(s) => ConferenceEvent::StateChanged(match s {
@@ -660,6 +680,7 @@ fn map_bbb_event(ev: BbbEvent) -> ConferenceEvent {
         BbbEvent::BreakoutRoomLeft => ConferenceEvent::BreakoutRoomLeft,
         BbbEvent::PresentationUpdated(sl) => ConferenceEvent::PresentationUpdated(map_slide(sl)),
         BbbEvent::PresentationCleared => ConferenceEvent::PresentationCleared,
+        BbbEvent::PollUpdated(poll) => ConferenceEvent::PollUpdated(poll.map(map_poll)),
         BbbEvent::ServerInfo {
             version,
             bridges,
@@ -762,6 +783,41 @@ impl PresentationViewer for BbbPresentationAdapter {
     }
 }
 
+struct BbbPollAdapter {
+    client: BbbClient,
+}
+
+#[async_trait]
+impl PollController for BbbPollAdapter {
+    async fn create_poll(&self, question: &str, options: Vec<String>) -> CoreResult<()> {
+        self.client
+            .create_poll(question, options)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn vote(&self, poll_id: &str, option_ids: Vec<u32>) -> CoreResult<()> {
+        self.client
+            .vote_poll(poll_id, option_ids)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn publish_results(&self, poll_id: &str) -> CoreResult<()> {
+        self.client
+            .publish_poll_results(poll_id)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn cancel_poll(&self) -> CoreResult<()> {
+        self.client
+            .cancel_poll()
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+}
+
 #[async_trait]
 impl MeetingBackend for BbbBackend {
     fn protocol_id(&self) -> &'static str {
@@ -847,6 +903,12 @@ impl MeetingBackend for BbbBackend {
 
     fn presentation(&self) -> Option<Arc<dyn PresentationViewer>> {
         Some(Arc::new(BbbPresentationAdapter {
+            client: self.client.clone(),
+        }))
+    }
+
+    fn polls(&self) -> Option<Arc<dyn PollController>> {
+        Some(Arc::new(BbbPollAdapter {
             client: self.client.clone(),
         }))
     }
@@ -969,7 +1031,7 @@ mod tests {
         backend4.join(&v4.greenlight_url(), "Tester").await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         while tokio::time::Instant::now() < deadline {
-            if let Ok(Ok(ConferenceEvent::ServerInfo { detail })) =
+            if let Ok(Ok(ConferenceEvent::ServerInfo { detail, .. })) =
                 tokio::time::timeout(Duration::from_millis(200), ev4.recv()).await
                 && detail.contains("LiveKit ready")
             {

@@ -69,6 +69,7 @@ struct MockRoomState {
     messages: Vec<Value>,
     breakout_rooms: Vec<Value>,
     broadcasts: Vec<String>,
+    active_poll: Option<Value>,
     change_tx: broadcast::Sender<()>,
 }
 
@@ -112,6 +113,7 @@ pub async fn start_bbb_mock_server(
         messages: Vec::new(),
         breakout_rooms: Vec::new(),
         broadcasts: Vec::new(),
+        active_poll: None,
         change_tx,
     }));
 
@@ -547,9 +549,9 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                 }
             }
             Ok(()) = change_rx.recv() => {
-                let (msgs, rooms) = {
+                let (msgs, rooms, poll) = {
                     let s = state.read().await;
-                    (s.messages.clone(), s.breakout_rooms.clone())
+                    (s.messages.clone(), s.breakout_rooms.clone(), s.active_poll.clone())
                 };
                 let _ = sink.send(Message::Text(json!({
                     "id": "sub-chat",
@@ -560,6 +562,12 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                     "id": "sub-breakouts",
                     "type": "next",
                     "payload": { "data": { "breakoutRoom": rooms } }
+                }).to_string().into())).await;
+                let poll_arr: Vec<Value> = poll.into_iter().collect();
+                let _ = sink.send(Message::Text(json!({
+                    "id": "sub-poll",
+                    "type": "next",
+                    "payload": { "data": { "poll": poll_arr } }
                 }).to_string().into())).await;
             }
             incoming = stream.next() => {
@@ -778,6 +786,93 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                                 "id": id,
                                 "type": "next",
                                 "payload": { "data": { "breakoutRoomEndAll": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("pollCreate") {
+                            let pid = vars.get("pollId").and_then(Value::as_str).unwrap_or("poll-1").to_string();
+                            let question = vars.get("question").and_then(Value::as_str).unwrap_or("Quick Poll").to_string();
+                            let answers: Vec<Value> = vars
+                                .get("answers")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_else(|| vec![json!("Yes"), json!("No")])
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, v)| {
+                                    json!({
+                                        "optionId": i as u32,
+                                        "optionDesc": v.as_str().unwrap_or("Option"),
+                                        "pollResponsesCount": 0
+                                    })
+                                })
+                                .collect();
+                            {
+                                let mut s = state.write().await;
+                                s.active_poll = Some(json!({
+                                    "pollId": pid,
+                                    "questionText": question,
+                                    "multipleResponses": false,
+                                    "ended": false,
+                                    "published": false,
+                                    "options": answers
+                                }));
+                                let _ = s.change_tx.send(());
+                            }
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "pollCreate": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("pollSubmitUserVote") {
+                            let answer_ids: Vec<u64> = vars
+                                .get("answerIds")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                                .unwrap_or_default();
+                            {
+                                let mut s = state.write().await;
+                                if let Some(ref mut poll) = s.active_poll
+                                    && let Some(opts) = poll.get_mut("options").and_then(Value::as_array_mut)
+                                {
+                                    for o in opts {
+                                        if let Some(oid) = o.get("optionId").and_then(Value::as_u64)
+                                            && answer_ids.contains(&oid)
+                                        {
+                                            let cur = o.get("pollResponsesCount").and_then(Value::as_u64).unwrap_or(0);
+                                            o["pollResponsesCount"] = json!(cur + 1);
+                                        }
+                                    }
+                                }
+                                let _ = s.change_tx.send(());
+                            }
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "pollSubmitUserVote": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("pollPublishResult") {
+                            {
+                                let mut s = state.write().await;
+                                if let Some(ref mut poll) = s.active_poll {
+                                    poll["published"] = json!(true);
+                                    poll["ended"] = json!(true);
+                                }
+                                let _ = s.change_tx.send(());
+                            }
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "pollPublishResult": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("pollCancel") {
+                            {
+                                let mut s = state.write().await;
+                                s.active_poll = None;
+                                let _ = s.change_tx.send(());
+                            }
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "pollCancel": true } }
                             }).to_string().into())).await;
                         } else if query.contains("userLeaveMeeting") {
                             let _ = sink.send(Message::Text(json!({
