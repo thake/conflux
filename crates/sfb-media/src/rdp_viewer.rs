@@ -57,7 +57,7 @@ pub fn build_sfb_rdp_config() -> Config {
         },
         domain: None,
         client_build: 0,
-        client_name: "sfb-linux".to_string(),
+        client_name: "conflux".to_string(),
         keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_functional_keys_count: 12,

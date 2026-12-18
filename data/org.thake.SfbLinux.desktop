@@ -1,9 +1,0 @@
-[Desktop Entry]
-Name=Skype for Business (Linux)
-Comment=Join Skype for Business meetings natively on Linux
-Exec=sfb-ui %u
-Terminal=false
-Type=Application
-Categories=Network;InstantMessaging;VideoConference;
-MimeType=x-scheme-handler/lync15;x-scheme-handler/lync15classic;x-scheme-handler/lync;x-scheme-handler/conf;
-StartupWMClass=org.thake.SfbLinux

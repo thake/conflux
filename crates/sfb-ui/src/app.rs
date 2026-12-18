@@ -1565,7 +1565,7 @@ pub fn build_ui(
                                 set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Waiting, "Resolving...", "Resolving meeting URL");
                             }
                             MeetingState::Joining => {
-                                set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Waiting, "Joining...", "Authenticating with Skype for Business");
+                                set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Waiting, "Joining...", "Authenticating with meeting server");
                             }
                             MeetingState::InLobby { message } => {
                                 lobby_label.set_text(&message);
