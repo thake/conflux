@@ -4,7 +4,7 @@ Native multi-protocol video conferencing client for Linux (with cross-platform m
 
 ## UI Overview
 
-`conflux` (`crates/sfb-ui`) is a native GTK4 desktop application styled around a dark, distraction-free meeting stage with a pre-join "Green Room", 5 switchable layouts, multi-pin spotlight, dual-monitor screen share pop-out, AI background blur & virtual backgrounds, and an icon-first control dock.
+`conflux` (`crates/conflux-ui`) is a native GTK4 desktop application styled around a dark, distraction-free meeting stage with a pre-join "Green Room", 5 switchable layouts, multi-pin spotlight, dual-monitor screen share pop-out, AI background blur & virtual backgrounds, and an icon-first control dock.
 
 ### Pre-Join "Green Room" & Lobby
 
@@ -46,27 +46,27 @@ Switch layouts at any time from the HeaderBar **View** menu (`F11` toggles fulls
 
 > **Updating Screenshots:** All screenshots in `docs/screenshots/` are generated deterministically by the GTK4 snapshot integration test:
 > ```bash
-> SFB_UI_SNAPSHOT_DIR=docs/screenshots cargo test -p sfb-ui --test ui_snapshots
+> CONFLUX_UI_SNAPSHOT_DIR=docs/screenshots cargo test -p conflux-ui --test ui_snapshots
 > ```
 
 ---
 
 ## Workspace Architecture
 
-- **`crates/sfb-protocol`** — Pure-Rust Skype for Business anonymous meeting engine:
+- **`crates/conflux-sfb`** — Pure-Rust Skype for Business anonymous meeting backend:
   - `meet.`, `lync15:`, `lync:`, and `conf:` URL parsing & `?sl=1` normalization
   - Skype for Business Server 2019 Join Launcher HTML / `escapedXML` parser
   - UCWA 2.0 anonymous session creation, long-polling event channel, lobby state machine, roster & `participantVideo` MSI discovery, bidirectional meeting chat
   - `libnice` (`OC2007R2`) + MRAS TURN + SDES-SRTP negotiation (4-channel multiplexed `[MS-SDPEXT]` Gallery View + `[MS-RTP]` VSR) and ICE-TCP/SRTP `x-data` framing for RDP application sharing
-- **`crates/sfb-media`** — Native Linux media engine:
-  - GStreamer 1.28 + PipeWire (`autoaudiosrc`/`autoaudiosink`/device targeting) full-duplex encrypted G.722 audio
-  - Bidirectional `X-H264UC` video with multi-SSRC `rtpssrcdemux` → `gtk4paintablesink`
-  - Pure-Rust `ironrdp` inbound RDP screen share viewer and outbound Wayland (`ashpd` ScreenCast) 16bpp RGB565 Interleaved RLE RDP screen sharer
-- **`crates/sfb-core`** — Headless call & media-signaling orchestrator shared by `sfb-ui` and `sfb-cli` (A/V ICE/SDP negotiation, `[MS-RTP]` VSR loop, and ICE-TCP `x-data` RDP sessions)
-- **`crates/sfb-ui`** — Native GTK4 desktop application (`conflux` binary: `app`, `prejoin_view`, `meeting_view`, `stage`, `chat`, `state`, `theme`, `config`)
-- **`crates/sfb-cli`** — Headless CLI for probing real `meet.` URLs (`probe`) and joining meetings (`join`) with audio/video/screen-share flags
-- **`crates/sfb-mock-server`** — Local Skype for Business Server 2019 mock for offline development and end-to-end tests
-- **`packaging/`** — Freedesktop `.desktop` entry, SVG icon, and user-local installer (`packaging/install-desktop.sh`) registering `lync15://` and `sfb://` URL handlers (plus `cargo-deb` metadata in `crates/sfb-ui/Cargo.toml`)
+- **`crates/conflux-media`** — Cross-platform media engine:
+  - GStreamer + PipeWire/CoreAudio/WASAPI2 full-duplex encrypted G.722 audio
+  - Bidirectional `X-H264UC` video with multi-SSRC `rtpssrcdemux` → `gtk4paintablesink` + embedded MediaPipe Selfie Segmentation (`tract-onnx`) AI background blur & virtual backgrounds
+  - Pure-Rust `ironrdp` inbound RDP screen share viewer and outbound 16bpp RGB565 Interleaved RLE screen sharer
+- **`crates/conflux-core`** — Headless call & media-signaling orchestrator shared by `conflux-ui` and `conflux-cli` (A/V ICE/SDP negotiation, `[MS-RTP]` VSR loop, and ICE-TCP `x-data` RDP sessions)
+- **`crates/conflux-ui`** — Native GTK4 desktop application (`conflux` binary: `app`, `prejoin_view`, `meeting_view`, `stage`, `chat`, `state`, `theme`, `config`)
+- **`crates/conflux-cli`** — Headless CLI for probing real `meet.` URLs (`probe`) and joining meetings (`join`) with audio/video/screen-share flags
+- **`crates/conflux-sfb-mock`** — Local Skype for Business Server 2019 mock for offline development and end-to-end tests
+- **`packaging/`** — Freedesktop `.desktop` entry, SVG icon, and user-local installer (`packaging/install-desktop.sh`) registering `lync15://` and `sfb://` URL handlers (plus `cargo-deb` metadata in `crates/conflux-ui/Cargo.toml`)
 
 ## Prerequisites
 
@@ -85,13 +85,13 @@ sudo apt install -y \
 ```
 
 ### macOS (Homebrew)
-`sfb-media` automatically selects CoreAudio (`osxaudiosrc`/`osxaudiosink`) and AVFoundation (`avfvideosrc`, including `capture-screen=true`) on macOS, and `sfb-ui` uses native `directories` config paths and `gio::Notification`:
+`conflux-media` automatically selects CoreAudio (`osxaudiosrc`/`osxaudiosink`) and AVFoundation (`avfvideosrc`, including `capture-screen=true`) on macOS, and `conflux-ui` uses native `directories` config paths and `gio::Notification`:
 ```bash
 brew install pkg-config gtk4 libnice gstreamer
 ```
 
 ### Windows (MSYS2 / UCRT64)
-`sfb-media` automatically selects WASAPI2 (`wasapi2src`/`wasapi2sink`), MediaFoundation (`mfvideosrc`), and Direct3D11 (`d3d11screencapturesrc`) on Windows:
+`conflux-media` automatically selects WASAPI2 (`wasapi2src`/`wasapi2sink`), MediaFoundation (`mfvideosrc`), and Direct3D11 (`d3d11screencapturesrc`) on Windows:
 ```bash
 pacman -S mingw-w64-ucrt-x86_64-{pkgconf,gtk4,libnice,gstreamer,gst-plugins-base,gst-plugins-good,gst-plugins-bad,gst-libav,gst-plugin-gtk}
 ```
@@ -105,23 +105,23 @@ cargo test --workspace
 
 ### 2. Probe a Real Skype for Business Server
 ```bash
-cargo run -p sfb-cli -- probe "https://meet.example.com/alice.organizer/MEETINGID"
+cargo run -p conflux-cli -- probe "https://meet.example.com/alice.organizer/MEETINGID"
 ```
 
 ### 3. Run the Local Mock Server + Native GTK4 App
 Terminal 1:
 ```bash
-cargo run -p sfb-mock-server
+cargo run -p conflux-sfb-mock
 ```
 
 Terminal 2 (GTK4 desktop app):
 ```bash
-cargo run -p sfb-ui -- "http://127.0.0.1:8443/alice.organizer/MOCK1234"
+cargo run -p conflux-ui -- "http://127.0.0.1:8443/alice.organizer/MOCK1234"
 ```
 
 Or test via CLI without GTK4:
 ```bash
-cargo run -p sfb-cli -- join "http://127.0.0.1:8443/alice.organizer/MOCK1234" --name "Felix Wagner"
+cargo run -p conflux-cli -- join "http://127.0.0.1:8443/alice.organizer/MOCK1234" --name "Felix Wagner"
 ```
 
 ### 4. Install Desktop Launcher & URL Handlers (`lync15://`, `sfb://`)
@@ -133,7 +133,7 @@ cargo run -p sfb-cli -- join "http://127.0.0.1:8443/alice.organizer/MOCK1234" --
 
 Or build a Debian/Ubuntu `.deb` package with [`cargo-deb`](https://github.com/kornelski/cargo-deb):
 ```bash
-cargo deb -p sfb-ui
+cargo deb -p conflux-ui
 ```
 
 ## Roadmap

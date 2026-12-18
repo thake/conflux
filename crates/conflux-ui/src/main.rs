@@ -1,0 +1,68 @@
+mod app;
+mod chat;
+mod config;
+mod meeting_view;
+mod prejoin_view;
+mod snapshot_demo;
+mod stage;
+mod state;
+mod theme;
+
+use gtk4::prelude::*;
+use gtk4::Application;
+use std::sync::Arc;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    conflux_media::init()?;
+
+    let rt = Arc::new(tokio::runtime::Runtime::new()?);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let self_test = args.iter().any(|a| a == "--self-test");
+    let snapshot_dir = args
+        .windows(2)
+        .find(|w| w[0] == "--snapshot-dir")
+        .map(|w| std::path::PathBuf::from(&w[1]));
+    let mut initial_url = None;
+    let mut skip_next = false;
+    for a in &args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--snapshot-dir" {
+            skip_next = true;
+            continue;
+        }
+        if !a.starts_with("--") {
+            initial_url = Some(a.clone());
+            break;
+        }
+    }
+
+    let mut app_builder = Application::builder().application_id("org.thake.Conflux");
+    if self_test || snapshot_dir.is_some() {
+        app_builder = app_builder.flags(gtk4::gio::ApplicationFlags::NON_UNIQUE);
+    }
+    let gtk_app = app_builder.build();
+
+    gtk_app.connect_activate(move |application| {
+        app::build_ui(
+            application,
+            Arc::clone(&rt),
+            initial_url.clone(),
+            self_test,
+            snapshot_dir.clone(),
+        );
+    });
+
+    // Pass empty args to GTK since we handle the optional meeting URL ourselves
+    gtk_app.run_with_args::<&str>(&[]);
+    Ok(())
+}

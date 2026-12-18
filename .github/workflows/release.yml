@@ -42,7 +42,7 @@ jobs:
         run: cargo install cargo-deb --locked
 
       - name: Build release .deb package
-        run: cargo deb -p sfb-ui
+        run: cargo deb -p conflux-ui
 
       - name: Upload .deb to GitHub Release
         uses: softprops/action-gh-release@v2

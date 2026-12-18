@@ -1,0 +1,11 @@
+[package]
+name = "conflux-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+conflux-sfb.workspace = true
+conflux-media.workspace = true
+tokio.workspace = true
+tracing.workspace = true

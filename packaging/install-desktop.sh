@@ -18,13 +18,8 @@ if [[ "${1:-}" == "--uninstall" ]]; then
     exit 0
 fi
 
-# Clean up legacy pre-rename desktop files if present
-rm -f "${BIN_DIR}/sfb-ui" \
-      "${APPS_DIR}/org.thake.SfbLinux.desktop" \
-      "${ICON_DIR}/org.thake.SfbLinux.svg"
-
 echo "Building release binary (${BIN_NAME})..."
-cargo build --release -p sfb-ui --manifest-path "${REPO_ROOT}/Cargo.toml"
+cargo build --release -p conflux-ui --manifest-path "${REPO_ROOT}/Cargo.toml"
 
 mkdir -p "${BIN_DIR}" "${APPS_DIR}" "${ICON_DIR}"
 install -m 755 "${REPO_ROOT}/target/release/${BIN_NAME}" "${BIN_DIR}/${BIN_NAME}"

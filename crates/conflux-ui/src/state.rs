@@ -1,0 +1,223 @@
+use crate::config::UserSettings;
+use gtk4::gdk;
+use gtk4::prelude::*;
+use gtk4::{Overlay, Picture, Window};
+use conflux_media::{
+    AudioPipeline, MicLevelMonitor, MultiStreamVideoReceiver, RdpFrame, RemoteVideoStream,
+    ScreenCaptureSource, ScreenCastSession, SharedBackgroundEffect, SrtpAudioTransport,
+    SrtpEndpointConfig, SrtpVideoSender, VideoPipeline,
+};
+use conflux_sfb::{MeetingEvent, SrtpKeyMaterial};
+use std::collections::HashMap;
+use tracing::{error, info};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayoutMode {
+    Gallery,
+    Speaker,
+    TopStrip,
+    SideBySide,
+    Focus,
+}
+
+impl LayoutMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            LayoutMode::Gallery => "View: Gallery",
+            LayoutMode::Speaker => "View: Speaker",
+            LayoutMode::TopStrip => "View: Top Strip",
+            LayoutMode::SideBySide => "View: Side-by-Side",
+            LayoutMode::Focus => "View: Focus",
+        }
+    }
+
+    pub(crate) fn as_key(self) -> &'static str {
+        match self {
+            LayoutMode::Gallery => "gallery",
+            LayoutMode::Speaker => "speaker",
+            LayoutMode::TopStrip => "top_strip",
+            LayoutMode::SideBySide => "side_by_side",
+            LayoutMode::Focus => "focus",
+        }
+    }
+
+    pub(crate) fn from_key(key: &str) -> Self {
+        match key {
+            "speaker" => LayoutMode::Speaker,
+            "top_strip" => LayoutMode::TopStrip,
+            "side_by_side" => LayoutMode::SideBySide,
+            "focus" => LayoutMode::Focus,
+            _ => LayoutMode::Gallery,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RemoteTileData {
+    pub(crate) ssrc: u32,
+    pub(crate) label: String,
+    pub(crate) paintable: gdk::Paintable,
+}
+
+#[derive(Debug)]
+pub(crate) enum UiMsg {
+    ProbeResult(Result<String, String>),
+    JoinError(String),
+    Meeting(MeetingEvent),
+    MediaStatus(String),
+    SrtpAudioReady {
+        local_rx_port: u16,
+        remote_tx_port: u16,
+        remote_key: [u8; 30],
+    },
+    SrtpVideoReady {
+        local_rx_port: u16,
+        remote_tx_port: u16,
+        remote_key: [u8; 30],
+        payload_type: u8,
+    },
+    ScreenCastReady(Result<ScreenCastSession, String>),
+    GalleryStreamAdded(RemoteVideoStream),
+    RdpScreenFrame(RdpFrame),
+    RdpScreenStopped,
+    Quit,
+}
+
+pub(crate) struct MediaState {
+    pub(crate) audio: Option<AudioPipeline>,
+    pub(crate) srtp_audio: Option<SrtpAudioTransport>,
+    pub(crate) srtp_video_rx: Option<MultiStreamVideoReceiver>,
+    pub(crate) remote_tiles: Vec<RemoteTileData>,
+    pub(crate) roster_participants: Vec<(String, String)>,
+    pub(crate) layout_mode: LayoutMode,
+    pub(crate) pinned_ssrcs: Vec<u32>,
+    pub(crate) hide_self_view: bool,
+    pub(crate) hide_non_video: bool,
+    pub(crate) screen_popped_out: bool,
+    pub(crate) popout_window: Option<Window>,
+    pub(crate) srtp_video_tx: Option<SrtpVideoSender>,
+    pub(crate) video_tx_port: Option<u16>,
+    pub(crate) video_payload_type: u32,
+    pub(crate) sdp_version: u32,
+    pub(crate) av_started: bool,
+    pub(crate) app_sharing_started: bool,
+    pub(crate) rdp_active: bool,
+    pub(crate) rdp_task: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) local_audio_port: u16,
+    pub(crate) local_srtp_key: SrtpKeyMaterial,
+    pub(crate) local_video_srtp_key: SrtpKeyMaterial,
+    pub(crate) video: Option<VideoPipeline>,
+    pub(crate) screencast: Option<ScreenCastSession>,
+    pub(crate) screen_capture: Option<ScreenCaptureSource>,
+    pub(crate) selected_mic: Option<String>,
+    pub(crate) selected_speaker: Option<String>,
+    pub(crate) selected_camera: Option<String>,
+    pub(crate) audio_endpoint: Option<(u16, u16, [u8; 30])>,
+    pub(crate) prejoin_join_muted: bool,
+    pub(crate) prejoin_cam_wanted: bool,
+    pub(crate) unread_chat_count: usize,
+    pub(crate) active_speaker_name: Option<String>,
+    pub(crate) connected_since: Option<std::time::Instant>,
+    pub(crate) prejoin_video: Option<VideoPipeline>,
+    pub(crate) mic_monitor: Option<MicLevelMonitor>,
+    pub(crate) screen_zoom: f64,
+    pub(crate) rdp_resolution: Option<(u32, u32)>,
+    pub(crate) ptt_active: bool,
+    pub(crate) typing_users: HashMap<String, std::time::Instant>,
+    pub(crate) last_typing_sent: Option<std::time::Instant>,
+    pub(crate) last_media_detail: String,
+    pub(crate) settings: UserSettings,
+    pub(crate) persist_settings: bool,
+    pub(crate) background_effect: SharedBackgroundEffect,
+}
+
+/// Hot-switches the active SRTP audio pipeline to the newly chosen PipeWire mic/speaker
+/// without dropping the call or losing mute state.
+pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
+    let Some((local_rx_port, remote_tx_port, remote_key)) = m.audio_endpoint else {
+        return;
+    };
+    let Some(old) = m.srtp_audio.take() else {
+        return;
+    };
+    let mic_muted = old.is_muted();
+    let spk_muted = old.is_speaker_muted();
+    drop(old);
+
+    let cfg = SrtpEndpointConfig {
+        local_bind_port: local_rx_port,
+        remote_host: "127.0.0.1".into(),
+        remote_port: remote_tx_port,
+        local_key: m.local_srtp_key.raw,
+        remote_key,
+    };
+    match SrtpAudioTransport::new_with_devices(
+        &cfg,
+        false,
+        m.selected_mic.as_deref(),
+        m.selected_speaker.as_deref(),
+    ) {
+        Ok(mut transport) => {
+            transport.set_muted(mic_muted);
+            transport.set_speaker_muted(spk_muted);
+            if let Err(e) = transport.start() {
+                error!(error = %e, "Failed to restart SRTP audio on new device");
+            } else {
+                info!(
+                    mic = ?m.selected_mic,
+                    speaker = ?m.selected_speaker,
+                    "Hot-switched SRTP audio device mid-call"
+                );
+                m.srtp_audio = Some(transport);
+            }
+        }
+        Err(e) => error!(error = %e, "Failed to re-init SRTP audio on new device"),
+    }
+}
+
+/// Hot-switches the active live webcam sender to the newly chosen V4L2/PipeWire camera mid-call.
+pub(crate) fn hot_switch_camera_device(
+    m: &mut MediaState,
+    local_preview_picture: &Picture,
+    local_preview_frame: &Overlay,
+) {
+    let Some(v_tx_port) = m.video_tx_port else {
+        return;
+    };
+    if m.srtp_video_tx.is_none() {
+        return;
+    }
+    m.srtp_video_tx = None;
+
+    let vcfg = SrtpEndpointConfig {
+        local_bind_port: 0,
+        remote_host: "127.0.0.1".into(),
+        remote_port: v_tx_port,
+        local_key: m.local_video_srtp_key.raw,
+        remote_key: m.local_video_srtp_key.raw,
+    };
+    match SrtpVideoSender::new_webcam_with_device_and_effect(
+        &vcfg,
+        m.video_payload_type,
+        true,
+        m.selected_camera.as_deref(),
+        Some(std::sync::Arc::clone(&m.background_effect)),
+    ) {
+        Ok(tx) => {
+            if let Some(sink) = tx.preview_sink_element() {
+                let paintable = sink.property::<gdk::Paintable>("paintable");
+                local_preview_picture.set_paintable(Some(&paintable));
+                local_preview_frame.set_visible(!m.hide_self_view);
+            }
+            if let Err(e) = tx.start() {
+                error!(error = %e, "Failed to restart SRTP webcam on new camera");
+                local_preview_picture.set_paintable(None::<&gdk::Paintable>);
+                local_preview_frame.set_visible(false);
+            } else {
+                info!(camera = ?m.selected_camera, "Hot-switched live webcam mid-call");
+                m.srtp_video_tx = Some(tx);
+            }
+        }
+        Err(e) => error!(error = %e, "Failed to open newly selected camera"),
+    }
+}

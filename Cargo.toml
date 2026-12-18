@@ -1,18 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/sfb-protocol",
-    "crates/sfb-mock-server",
-    "crates/sfb-cli",
-    "crates/sfb-media",
-    "crates/sfb-core",
-    "crates/sfb-ui",
+    "crates/conflux-sfb",
+    "crates/conflux-sfb-mock",
+    "crates/conflux-cli",
+    "crates/conflux-media",
+    "crates/conflux-core",
+    "crates/conflux-ui",
 ]
 # Keep pure-Rust crates as default members so `cargo test` works even before
 # GTK4 / GStreamer C -dev headers are installed. Use `--workspace` once installed.
 default-members = [
-    "crates/sfb-protocol",
-    "crates/sfb-mock-server",
+    "crates/conflux-sfb",
+    "crates/conflux-sfb-mock",
 ]
 
 [workspace.package]
@@ -21,9 +21,9 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-sfb-protocol = { path = "crates/sfb-protocol" }
-sfb-media = { path = "crates/sfb-media" }
-sfb-core = { path = "crates/sfb-core" }
+conflux-sfb = { path = "crates/conflux-sfb" }
+conflux-media = { path = "crates/conflux-media" }
+conflux-core = { path = "crates/conflux-core" }
 
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies"] }
