@@ -16,6 +16,7 @@ pub struct UserSettings {
     pub join_muted: bool,
     pub hide_self_view: bool,
     pub hide_non_video: bool,
+    pub hide_whiteboard: bool,
     pub background_effect: String,
     pub recent_meetings: Vec<String>,
 }
@@ -31,6 +32,7 @@ impl Default for UserSettings {
             join_muted: false,
             hide_self_view: false,
             hide_non_video: false,
+            hide_whiteboard: false,
             background_effect: "off".to_string(),
             recent_meetings: Vec::new(),
         }

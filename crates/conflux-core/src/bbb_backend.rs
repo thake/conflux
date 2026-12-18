@@ -1136,6 +1136,7 @@ impl BbbBackend {
         let cam_stream_name = format!("{self_uid}_conflux_cam_1");
         tokio::spawn(async move {
             let mut active_cam_sfu: Option<(BbbSfuClient, WebRtcHandle)> = None;
+            let mut cam_announce_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut active_screen_sfu: Option<(BbbSfuClient, WebRtcHandle)> = None;
             let mut screen_watch_task: Option<tokio::task::JoinHandle<()>> = None;
             while let Some(cmd) = cmd_rx.recv().await {
@@ -1188,18 +1189,50 @@ impl BbbBackend {
                                                             let handle = peer.start();
                                                             *video_outbound.lock().await =
                                                                 Some(handle.outbound_tx.clone());
-                                                            let _ = bbb_client
-                                                                .camera_broadcast_start(
-                                                                    &cam_stream_name,
-                                                                    "camera",
-                                                                    false,
+                                                            // Wait for `bbb-webrtc-sfu` `playStart` (media FLOWING) before
+                                                            // announcing `cameraBroadcastStart` via GraphQL, matching official
+                                                            // BBB 3.0 `VideoProvider.handlePlayStart` so viewers subscribe to a
+                                                            // live flowing producer instead of a not-yet-connected peer.
+                                                            let mut cam_ev = cam_sfu.subscribe();
+                                                            let bbb_ann = bbb_client.clone();
+                                                            let stream_ann = cam_stream_name.clone();
+                                                            if let Some(prev) = cam_announce_task.take() {
+                                                                prev.abort();
+                                                            }
+                                                            cam_announce_task = Some(tokio::spawn(async move {
+                                                                let got_play_start = tokio::time::timeout(
+                                                                    std::time::Duration::from_secs(4),
+                                                                    async {
+                                                                        while let Ok(ev) = cam_ev.recv().await {
+                                                                            if matches!(ev, SfuEvent::PlayStart { .. }) {
+                                                                                return true;
+                                                                            }
+                                                                            if matches!(ev, SfuEvent::Error { .. } | SfuEvent::Disconnected { .. }) {
+                                                                                return false;
+                                                                            }
+                                                                        }
+                                                                        false
+                                                                    },
                                                                 )
-                                                                .await;
+                                                                .await
+                                                                .unwrap_or(false);
+                                                                info!(
+                                                                    %stream_ann,
+                                                                    got_play_start,
+                                                                    "Announcing BBB 3.0 cameraBroadcastStart"
+                                                                );
+                                                                if let Err(e) = bbb_ann
+                                                                    .camera_broadcast_start(&stream_ann, "camera", false)
+                                                                    .await
+                                                                {
+                                                                    warn!(error = %e, "BBB 3.0 cameraBroadcastStart failed");
+                                                                }
+                                                            }));
                                                             active_cam_sfu =
                                                                 Some((cam_sfu, handle));
                                                             info!(
                                                                 %cam_stream_name,
-                                                                "Started BBB 3.0 SFU webcam publish"
+                                                                "Started BBB 3.0 SFU webcam publish (awaiting playStart)"
                                                             );
                                                         }
                                                         Err(e) => {
@@ -1229,6 +1262,9 @@ impl BbbBackend {
                         } else if !active
                             && let Some((cam_sfu, handle)) = active_cam_sfu.take()
                         {
+                            if let Some(h) = cam_announce_task.take() {
+                                h.abort();
+                            }
                             *video_outbound.lock().await = None;
                             handle.stop();
                             let _ = cam_sfu
@@ -1246,6 +1282,8 @@ impl BbbBackend {
                         if active && active_screen_sfu.is_none() {
                             if bbb_client.is_moderator().await && !bbb_client.is_presenter().await {
                                 let _ = bbb_client.set_presenter(&self_uid).await;
+                                // Give akka-bbb-apps a brief moment to apply presenter rights before SFU auth check
+                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                             }
                             let Some((meeting_id, voice_conf, user_id, user_name)) =
                                 bbb_client.screenshare_context().await
@@ -1378,6 +1416,9 @@ impl BbbBackend {
                     }
                     WebRtcMediaCommand::Close => {
                         audio_sfu_watch.abort();
+                        if let Some(h) = cam_announce_task.take() {
+                            h.abort();
+                        }
                         if let Some(h) = screen_watch_task.take() {
                             h.abort();
                         }

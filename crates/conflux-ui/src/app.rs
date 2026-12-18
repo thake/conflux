@@ -321,6 +321,7 @@ pub fn build_ui(
         .build();
     let hide_self_check = CheckButton::with_label("Hide Self-View");
     let hide_non_video_check = CheckButton::with_label("Hide Non-Video Participants");
+    let hide_whiteboard_check = CheckButton::with_label("Hide Whiteboard / Presentation");
     let show_sidebar_check = CheckButton::builder()
         .label("Show People & Chat")
         .active(true)
@@ -337,6 +338,7 @@ pub fn build_ui(
     layout_box.append(&Separator::new(Orientation::Horizontal));
     layout_box.append(&hide_self_check);
     layout_box.append(&hide_non_video_check);
+    layout_box.append(&hide_whiteboard_check);
     layout_box.append(&show_sidebar_check);
     layout_box.append(&popout_screen_check);
     layout_box.append(&fullscreen_check);
@@ -506,6 +508,7 @@ pub fn build_ui(
         breakout_active_banner,
         breakout_active_label,
         breakout_leave_btn,
+        breakout_room_count_spin,
         breakout_create_btn,
         breakout_extend_btn,
         breakout_close_all_btn,
@@ -569,6 +572,7 @@ pub fn build_ui(
     }
     hide_self_check.set_active(loaded_settings.hide_self_view);
     hide_non_video_check.set_active(loaded_settings.hide_non_video);
+    hide_whiteboard_check.set_active(loaded_settings.hide_whiteboard);
 
     let media = Rc::new(RefCell::new(MediaState {
         audio: None,
@@ -580,6 +584,7 @@ pub fn build_ui(
         pinned_ssrcs: Vec::new(),
         hide_self_view: loaded_settings.hide_self_view,
         hide_non_video: loaded_settings.hide_non_video,
+        hide_whiteboard: loaded_settings.hide_whiteboard,
         screen_popped_out: false,
         popout_window: None,
         srtp_video_tx: None,
@@ -954,6 +959,30 @@ pub fn build_ui(
                 let mut m = media.borrow_mut();
                 m.hide_non_video = b.is_active();
                 m.settings.hide_non_video = b.is_active();
+                if m.persist_settings {
+                    m.settings.save();
+                }
+            }
+            rebuild_stage(
+                &stage_container,
+                &video_picture,
+                &local_preview_frame,
+                &media,
+                &layout_btn,
+            );
+        });
+    }
+    {
+        let media = Rc::clone(&media);
+        let stage_container = stage_container.clone();
+        let video_picture = video_picture.clone();
+        let local_preview_frame = local_preview_frame.clone();
+        let layout_btn = layout_btn.clone();
+        hide_whiteboard_check.connect_toggled(move |b| {
+            {
+                let mut m = media.borrow_mut();
+                m.hide_whiteboard = b.is_active();
+                m.settings.hide_whiteboard = b.is_active();
                 if m.persist_settings {
                     m.settings.save();
                 }
@@ -1570,6 +1599,8 @@ pub fn build_ui(
                                 layout_btn_for_loop.set_visible(true);
                                 {
                                     let mut m = media.borrow_mut();
+                                    m.prejoin_video = None;
+                                    m.mic_monitor = None;
                                     if m.connected_since.is_none() {
                                         m.connected_since = Some(std::time::Instant::now());
                                     }
@@ -1638,8 +1669,12 @@ pub fn build_ui(
                             let mut m = media.borrow_mut();
                             if !m.roster_participants.iter().any(|(id, _)| id == &p.id) {
                                 m.roster_participants.push((p.id.clone(), p.display_name.clone()));
-                                let row = make_participant_row(&p.display_name, &status_lbl);
-                                row.set_widget_name(&p.id);
+                                let row = gtk4::ListBoxRow::builder()
+                                    .name(&p.id)
+                                    .selectable(false)
+                                    .activatable(false)
+                                    .child(&make_participant_row(&p.display_name, &status_lbl))
+                                    .build();
                                 participants_list.append(&row);
                             }
                         }
@@ -1649,11 +1684,24 @@ pub fn build_ui(
                             let mut found = false;
                             while let Some(w) = child {
                                 let next = w.next_sibling();
-                                if w.widget_name() == p.id.as_str() {
-                                    participants_list.remove(&w);
-                                    let row = make_participant_row(&p.display_name, &status_lbl);
-                                    row.set_widget_name(&p.id);
-                                    participants_list.append(&row);
+                                let matches_id = w.widget_name() == p.id.as_str()
+                                    || w.first_child().is_some_and(|c| c.widget_name() == p.id.as_str());
+                                if matches_id {
+                                    if let Ok(lbr) = w.clone().downcast::<gtk4::ListBoxRow>() {
+                                        lbr.set_child(Some(&make_participant_row(
+                                            &p.display_name,
+                                            &status_lbl,
+                                        )));
+                                    } else {
+                                        participants_list.remove(&w);
+                                        let row = gtk4::ListBoxRow::builder()
+                                            .name(&p.id)
+                                            .selectable(false)
+                                            .activatable(false)
+                                            .child(&make_participant_row(&p.display_name, &status_lbl))
+                                            .build();
+                                        participants_list.append(&row);
+                                    }
                                     found = true;
                                     break;
                                 }
@@ -1663,10 +1711,19 @@ pub fn build_ui(
                                 let mut m = media.borrow_mut();
                                 if !m.roster_participants.iter().any(|(id, _)| id == &p.id) {
                                     m.roster_participants.push((p.id.clone(), p.display_name.clone()));
+                                    let row = gtk4::ListBoxRow::builder()
+                                        .name(&p.id)
+                                        .selectable(false)
+                                        .activatable(false)
+                                        .child(&make_participant_row(&p.display_name, &status_lbl))
+                                        .build();
+                                    participants_list.append(&row);
                                 }
-                                let row = make_participant_row(&p.display_name, &status_lbl);
-                                row.set_widget_name(&p.id);
-                                participants_list.append(&row);
+                            } else {
+                                let mut m = media.borrow_mut();
+                                if let Some(entry) = m.roster_participants.iter_mut().find(|(id, _)| id == &p.id) {
+                                    entry.1 = p.display_name.clone();
+                                }
                             }
                         }
                         ConferenceEvent::ParticipantLeft { id } => {
@@ -1677,7 +1734,9 @@ pub fn build_ui(
                             let mut child = participants_list.first_child();
                             while let Some(w) = child {
                                 let next = w.next_sibling();
-                                if w.widget_name() == id.as_str() {
+                                let matches_id = w.widget_name() == id.as_str()
+                                    || w.first_child().is_some_and(|c| c.widget_name() == id.as_str());
+                                if matches_id {
                                     participants_list.remove(&w);
                                     break;
                                 }
@@ -3350,18 +3409,20 @@ pub fn build_ui(
     }
     {
         let br_slot = Arc::clone(&active_breakouts);
+        let count_spin = breakout_room_count_spin.clone();
         let rt_c = Arc::clone(&rt);
         breakout_create_btn.connect_clicked(move |_| {
+            let room_count = count_spin.value_as_int().clamp(1, 24) as u32;
             let br_slot = Arc::clone(&br_slot);
             rt_c.spawn(async move {
                 if let Some(ctrl) = br_slot.lock().await.clone()
                     && let Err(e) = ctrl
                         .create_rooms(CreateBreakoutRoomsRequest {
-                            room_count: 3,
+                            room_count,
                             duration_minutes: 15,
                             free_join: true,
                             record: false,
-                            room_names: vec!["Backend".into(), "Frontend".into(), "Media".into()],
+                            room_names: Vec::new(),
                             assignments: vec![],
                         })
                         .await
@@ -3583,6 +3644,7 @@ pub fn build_ui(
             info!(%url, %name, "Join button clicked");
             {
                 let mut m = media_join.borrow_mut();
+                m.prejoin_video = None;
                 m.mic_monitor = None;
                 if m.persist_settings {
                     if !name.trim().is_empty() {
@@ -4878,17 +4940,17 @@ pub fn build_ui(
             info!("[bbb-e2e] Step 3: Verifying Breakouts capability & Read-Only Whiteboard...");
             for _ in 0..60 {
                 tick().await;
-                if breakouts_dock_b.is_visible()
+                if breakouts_dock_b.property::<bool>("visible")
                     && media_b.borrow().rdp_active
                     && video_picture_b.paintable().is_some()
                 {
                     break;
                 }
             }
-            if !breakouts_dock_b.is_visible() {
+            if !breakouts_dock_b.property::<bool>("visible") {
                 fail("Breakouts dock button did not become visible for BBB backend");
             }
-            if !polls_dock_b.is_visible() {
+            if !polls_dock_b.property::<bool>("visible") {
                 fail("Polls dock button did not become visible for BBB backend");
             }
             if !protocol_badge_b.is_visible() || protocol_badge_b.text().is_empty() {
@@ -5008,7 +5070,7 @@ pub fn build_ui(
                     tick().await;
                 }
             } else {
-                info!("[bbb-e2e] Step 5: Opening Breakouts drawer & creating 3 breakout rooms...");
+                info!("[bbb-e2e] Step 5: Opening Breakouts drawer & creating 15 breakout rooms...");
                 breakouts_dock_b.emit_clicked();
                 tick().await;
                 breakout_create_b.emit_clicked();
@@ -5024,13 +5086,13 @@ pub fn build_ui(
                 };
                 for _ in 0..30 {
                     tick().await;
-                    if count_rows(&breakouts_list_b) == 3 {
+                    if count_rows(&breakouts_list_b) == 15 {
                         break;
                     }
                 }
-                if count_rows(&breakouts_list_b) != 3 {
+                if count_rows(&breakouts_list_b) != 15 {
                     fail(&format!(
-                        "Expected 3 breakout rooms in Breakouts ListBox, got {}",
+                        "Expected 15 breakout rooms in Breakouts ListBox, got {}",
                         count_rows(&breakouts_list_b)
                     ));
                 }

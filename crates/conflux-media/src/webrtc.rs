@@ -391,6 +391,7 @@ impl WebRtcPeer {
             let mut video_ts: u64 = 0;
             let mut tx_pkts: u64 = 0;
             let mut rx_pkts: u64 = 0;
+            let mut write_err_logged = false;
             let mut audio_mids: HashSet<Mid> = self.audio_mid.into_iter().collect();
             let mut video_mids: HashSet<Mid> = self.video_mid.into_iter().collect();
 
@@ -528,28 +529,42 @@ impl WebRtcPeer {
                                 (self.video_mid, 90_000u32, t)
                             }
                         };
-                        if let Some(mid) = mid_opt
-                            && let Some(media) = self.rtc.media(mid)
-                            && let Some(pt) = media.remote_pts().first().copied()
-                            && let Some(writer) = self.rtc.writer(mid)
-                            && writer
-                                .write(
-                                    pt,
-                                    Instant::now(),
-                                    str0m::media::MediaTime::new(
-                                        ts,
-                                        str0m::media::Frequency::new(clock_hz).unwrap(),
-                                    ),
-                                    sample.data,
-                                )
-                                .is_ok()
-                        {
-                            match sample.kind {
-                                WebRtcMediaKind::Audio => {
-                                    tx_audio_bg.fetch_add(1, Ordering::Relaxed);
-                                }
-                                WebRtcMediaKind::Video => {
-                                    tx_video_bg.fetch_add(1, Ordering::Relaxed);
+                        if let Some(mid) = mid_opt {
+                            let fallback_pt = self
+                                .rtc
+                                .media(mid)
+                                .and_then(|m| m.remote_pts().first().copied());
+                            if let Some(writer) = self.rtc.writer(mid) {
+                                let chosen_pt = writer
+                                    .payload_params()
+                                    .find(|p| p.spec().codec != str0m::format::Codec::Rtx)
+                                    .map(|p| p.pt())
+                                    .or(fallback_pt);
+                                if let Some(pt) = chosen_pt {
+                                    let res = writer.write(
+                                        pt,
+                                        Instant::now(),
+                                        str0m::media::MediaTime::new(
+                                            ts,
+                                            str0m::media::Frequency::new(clock_hz).unwrap(),
+                                        ),
+                                        sample.data,
+                                    );
+                                    match res {
+                                        Ok(()) => match sample.kind {
+                                            WebRtcMediaKind::Audio => {
+                                                tx_audio_bg.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            WebRtcMediaKind::Video => {
+                                                tx_video_bg.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        },
+                                        Err(e) if !write_err_logged => {
+                                            write_err_logged = true;
+                                            warn!(error = %e, ?pt, kind = ?sample.kind, "WebRTC writer.write error");
+                                        }
+                                        Err(_) => {}
+                                    }
                                 }
                             }
                         }

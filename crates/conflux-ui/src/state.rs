@@ -108,6 +108,7 @@ pub(crate) struct MediaState {
     pub(crate) pinned_ssrcs: Vec<u32>,
     pub(crate) hide_self_view: bool,
     pub(crate) hide_non_video: bool,
+    pub(crate) hide_whiteboard: bool,
     pub(crate) screen_popped_out: bool,
     pub(crate) popout_window: Option<Window>,
     pub(crate) srtp_video_tx: Option<SrtpVideoSender>,

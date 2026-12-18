@@ -30,13 +30,13 @@ pub(crate) fn load_app_css() {
         .video-tile {
             background-color: #24262b;
             border-radius: 12px;
-            border: 1px solid rgba(255, 255, 255, 0.08);
+            border: 2px solid rgba(255, 255, 255, 0.08);
         }
         .video-tile-pinned {
-            border: 2px solid #3b82f6;
+            border-color: #3b82f6;
         }
         .video-tile-speaking {
-            border: 2px solid #22c55e;
+            border-color: #22c55e;
             box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.40);
         }
         .name-pill {
@@ -101,10 +101,10 @@ pub(crate) fn load_app_css() {
             background-color: #24262b;
             border-radius: 999px;
             padding: 5px 12px 5px 6px;
-            border: 1px solid rgba(255, 255, 255, 0.10);
+            border: 2px solid rgba(255, 255, 255, 0.10);
         }
         .audio-chip-speaking {
-            border: 2px solid #22c55e;
+            border-color: #22c55e;
             box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.40);
         }
         .audio-chip-name {
@@ -125,11 +125,11 @@ pub(crate) fn load_app_css() {
         .self-pip {
             background-color: #111215;
             border-radius: 10px;
-            border: 1px solid rgba(255, 255, 255, 0.22);
+            border: 2px solid rgba(255, 255, 255, 0.22);
             box-shadow: 0 6px 20px rgba(0, 0, 0, 0.50);
         }
         .self-pip-speaking {
-            border: 2px solid #22c55e;
+            border-color: #22c55e;
             box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.45), 0 6px 20px rgba(0, 0, 0, 0.50);
         }
         .pip-close-btn {
@@ -169,6 +169,11 @@ pub(crate) fn load_app_css() {
         }
         .dock-btn:hover {
             background-color: rgba(48, 52, 64, 0.86);
+        }
+        .dock-icon-btn {
+            min-width: 40px;
+            min-height: 36px;
+            padding: 0 10px;
         }
         .dock-btn:focus {
             outline: none;
@@ -349,25 +354,60 @@ pub(crate) fn set_self_pip_speaking(pip: &Overlay, pill: &Label, speaking: bool)
 }
 
 pub(crate) fn set_dock_btn_state(btn: &Button, icon_name: &str, label: &str, style: DockStyle) {
-    let content = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(6)
-        .halign(gtk4::Align::Center)
-        .valign(gtk4::Align::Center)
-        .build();
+    let icon_only = btn.widget_name() == "dock-icon-only";
     let img = Image::from_icon_name(icon_name);
-    let lbl = Label::new(Some(label));
-    content.append(&img);
-    content.append(&lbl);
-    btn.set_child(Some(&content));
-    btn.set_css_classes(match style {
-        DockStyle::Normal => &["dock-btn"],
-        DockStyle::Speaking => &["dock-btn", "dock-btn-speaking"],
-        DockStyle::Danger => &["dock-btn", "dock-btn-danger"],
-        DockStyle::Active => &["dock-btn", "dock-btn-active"],
-        DockStyle::Unread => &["dock-btn", "dock-btn-unread"],
-        DockStyle::Leave => &["dock-btn", "dock-leave"],
-    });
+    if icon_only {
+        // Show only the icon on primary stage controls (with a compact badge for unread counts / PTT)
+        let compact_badge: Option<&str> = if label.contains("(PTT)") {
+            Some("PTT")
+        } else if let Some(start) = label.find('(')
+            && let Some(end) = label[start + 1..].find(')')
+        {
+            Some(&label[start + 1..start + 1 + end])
+        } else {
+            None
+        };
+        if let Some(badge) = compact_badge {
+            let content = GtkBox::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(4)
+                .halign(gtk4::Align::Center)
+                .valign(gtk4::Align::Center)
+                .build();
+            content.append(&img);
+            content.append(&Label::new(Some(badge)));
+            btn.set_child(Some(&content));
+        } else {
+            btn.set_child(Some(&img));
+        }
+        if !label.is_empty() {
+            btn.set_tooltip_text(Some(label));
+        }
+    } else {
+        let content = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(6)
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::Center)
+            .build();
+        let lbl = Label::new(Some(label));
+        content.append(&img);
+        content.append(&lbl);
+        btn.set_child(Some(&content));
+    }
+    let mut classes: Vec<&str> = vec!["dock-btn"];
+    if icon_only {
+        classes.push("dock-icon-btn");
+    }
+    match style {
+        DockStyle::Normal => {}
+        DockStyle::Speaking => classes.push("dock-btn-speaking"),
+        DockStyle::Danger => classes.push("dock-btn-danger"),
+        DockStyle::Active => classes.push("dock-btn-active"),
+        DockStyle::Unread => classes.push("dock-btn-unread"),
+        DockStyle::Leave => classes.push("dock-leave"),
+    }
+    btn.set_css_classes(&classes);
 }
 
 pub(crate) fn set_header_status(

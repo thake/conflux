@@ -273,11 +273,14 @@ impl WebRtcVideoSender {
         fps: i32,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("conflux-webrtc-video-tx");
+        let is_pipewire_screen = matches!(source, VideoSource::PipeWireNode { .. });
         let src = match source {
             VideoSource::Webcam => platform::make_camera_source(camera_device)?,
             VideoSource::PipeWireNode { fd, node_id } => gst::ElementFactory::make("pipewiresrc")
                 .property("fd", fd)
                 .property("path", node_id.to_string())
+                .property("do-timestamp", true)
+                .property("keepalive-time", 500i32)
                 .build()
                 .map_err(|_| MediaError::MissingElement("pipewiresrc".into()))?,
             VideoSource::TestPattern => gst::ElementFactory::make("videotestsrc")
@@ -333,8 +336,10 @@ impl WebRtcVideoSender {
             .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
         let vp8 = gst::ElementFactory::make("vp8enc")
             .property("deadline", 1i64)
+            .property("cpu-used", 4i32)
             .property("keyframe-max-dist", fps.max(15))
             .property("target-bitrate", 550_000i32)
+            .property_from_str("error-resilient", "default")
             .build()
             .map_err(|_| MediaError::MissingElement("vp8enc".into()))?;
         let appsink = gst::ElementFactory::make("appsink")
@@ -373,24 +378,26 @@ impl WebRtcVideoSender {
         ])
         .map_err(|e| MediaError::Pipeline(format!("WebRTC VP8 branch link failed: {e}")))?;
 
-        // Branch 2 (optional): GTK4 paintable sink for live local PiP preview
-        let preview_sink =
-            if let Ok(gtk_sink) = gst::ElementFactory::make("gtk4paintablesink").build()
-                && let Ok(q_prev) = gst::ElementFactory::make("queue")
-                    .property_from_str("leaky", "downstream")
-                    .property("max-size-buffers", 2u32)
-                    .build()
-                && let Ok(conv_prev) = gst::ElementFactory::make("videoconvert").build()
-            {
-                let _ = pipeline.add_many([&q_prev, &conv_prev, &gtk_sink]);
-                if gst::Element::link_many([&tee, &q_prev, &conv_prev, &gtk_sink]).is_ok() {
-                    Some(gtk_sink)
-                } else {
-                    None
-                }
+        // Branch 2 (optional): GTK4 paintable sink for live local PiP preview (webcam only)
+        let preview_sink = if !is_pipewire_screen
+            && let Ok(gtk_sink) = gst::ElementFactory::make("gtk4paintablesink")
+                .property("sync", false)
+                .build()
+            && let Ok(q_prev) = gst::ElementFactory::make("queue")
+                .property_from_str("leaky", "downstream")
+                .property("max-size-buffers", 2u32)
+                .build()
+            && let Ok(conv_prev) = gst::ElementFactory::make("videoconvert").build()
+        {
+            let _ = pipeline.add_many([&q_prev, &conv_prev, &gtk_sink]);
+            if gst::Element::link_many([&tee, &q_prev, &conv_prev, &gtk_sink]).is_ok() {
+                Some(gtk_sink)
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
 
         let sent_frames = Arc::new(AtomicU64::new(0));
         let sent_cb = Arc::clone(&sent_frames);

@@ -33,6 +33,7 @@ pub(crate) struct MeetingView {
     pub(crate) breakout_active_banner: GtkBox,
     pub(crate) breakout_active_label: Label,
     pub(crate) breakout_leave_btn: Button,
+    pub(crate) breakout_room_count_spin: gtk4::SpinButton,
     pub(crate) breakout_create_btn: Button,
     pub(crate) breakout_extend_btn: Button,
     pub(crate) breakout_close_all_btn: Button,
@@ -356,8 +357,12 @@ impl MeetingView {
             .visible(false)
             .build();
         let breakout_btn_row = GtkBox::new(Orientation::Horizontal, 6);
+        let breakout_room_count_spin = gtk4::SpinButton::with_range(1.0, 24.0, 1.0);
+        breakout_room_count_spin.set_value(15.0);
+        breakout_room_count_spin.set_width_chars(2);
+        breakout_room_count_spin.set_tooltip_text(Some("Number of breakout rooms"));
         let breakout_create_btn = Button::builder()
-            .label("Create 3 Rooms")
+            .label("Create Rooms")
             .css_classes(["suggested-action"])
             .hexpand(true)
             .build();
@@ -366,6 +371,7 @@ impl MeetingView {
             .label("Close All")
             .css_classes(["destructive-action"])
             .build();
+        breakout_btn_row.append(&breakout_room_count_spin);
         breakout_btn_row.append(&breakout_create_btn);
         breakout_btn_row.append(&breakout_extend_btn);
         breakout_btn_row.append(&breakout_close_all_btn);
@@ -489,6 +495,8 @@ impl MeetingView {
             "Toggle microphone",
             DockStyle::Danger,
         );
+        mic_btn.set_widget_name("dock-icon-only");
+        crate::theme::set_dock_btn_state(&mic_btn, "microphone-disabled-symbolic", "Muted", DockStyle::Danger);
         let speaker_btn = make_dock_button(
             "audio-volume-high-symbolic",
             "Audio",
@@ -501,12 +509,16 @@ impl MeetingView {
             "Turn camera on or off",
             DockStyle::Danger,
         );
+        cam_btn.set_widget_name("dock-icon-only");
+        crate::theme::set_dock_btn_state(&cam_btn, "camera-disabled-symbolic", "Camera", DockStyle::Danger);
         let share_btn = make_dock_button(
             "screen-shared-symbolic",
             "Share",
             "Share your screen or window",
             DockStyle::Normal,
         );
+        share_btn.set_widget_name("dock-icon-only");
+        crate::theme::set_dock_btn_state(&share_btn, "screen-shared-symbolic", "Share", DockStyle::Normal);
         let raise_hand_btn = make_dock_button(
             "emblem-important-symbolic",
             "Hand",
@@ -540,23 +552,60 @@ impl MeetingView {
             "Toggle meeting chat",
             DockStyle::Active,
         );
+        sidebar_dock_btn.set_widget_name("dock-icon-only");
+        crate::theme::set_dock_btn_state(&sidebar_dock_btn, "chat-message-new-symbolic", "Chat", DockStyle::Active);
         let leave_btn = make_dock_button(
             "call-stop-symbolic",
             "Leave",
             "Leave meeting",
             DockStyle::Leave,
         );
+        leave_btn.set_widget_name("dock-icon-only");
+        crate::theme::set_dock_btn_state(&leave_btn, "call-stop-symbolic", "Leave", DockStyle::Leave);
 
+        let more_popover = gtk4::Popover::builder()
+            .position(gtk4::PositionType::Top)
+            .autohide(true)
+            .build();
+        let more_box = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(4)
+            .margin_top(8)
+            .margin_bottom(8)
+            .margin_start(8)
+            .margin_end(8)
+            .width_request(180)
+            .build();
+        for btn in [
+            &speaker_btn,
+            &raise_hand_btn,
+            &people_dock_btn,
+            &breakouts_dock_btn,
+            &polls_dock_btn,
+        ] {
+            btn.set_hexpand(true);
+            let pop = more_popover.clone();
+            btn.connect_clicked(move |_| pop.popdown());
+            more_box.append(btn);
+        }
+        more_popover.set_child(Some(&more_box));
+
+        let more_btn = gtk4::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .popover(&more_popover)
+            .tooltip_text("More actions (Audio, Hand, People, Breakouts, Polls)")
+            .focus_on_click(false)
+            .css_classes(["dock-btn", "dock-icon-btn"])
+            .build();
+
+        // Keep only the core always-needed call controls on the floating stage bar
+        // so it never overflows or gets cut off on narrower windows.
         controls.append(&mic_btn);
-        controls.append(&speaker_btn);
         controls.append(&cam_btn);
-        controls.append(&Separator::new(Orientation::Vertical));
         controls.append(&share_btn);
-        controls.append(&raise_hand_btn);
-        controls.append(&people_dock_btn);
-        controls.append(&breakouts_dock_btn);
-        controls.append(&polls_dock_btn);
+        controls.append(&Separator::new(Orientation::Vertical));
         controls.append(&sidebar_dock_btn);
+        controls.append(&more_btn);
         controls.append(&Separator::new(Orientation::Vertical));
         controls.append(&leave_btn);
         controls_wrap.append(&controls);
@@ -565,7 +614,19 @@ impl MeetingView {
         // Auto-hide the floating dock after 4s of pointer inactivity on the stage (reappears on move)
         {
             let dock_hovered = Rc::new(RefCell::new(false));
+            let more_open = Rc::new(RefCell::new(false));
             let last_motion = Rc::new(RefCell::new(std::time::Instant::now()));
+
+            {
+                let mo_show = Rc::clone(&more_open);
+                more_popover.connect_show(move |_| *mo_show.borrow_mut() = true);
+                let mo_close = Rc::clone(&more_open);
+                let lm_close = Rc::clone(&last_motion);
+                more_popover.connect_closed(move |_| {
+                    *mo_close.borrow_mut() = false;
+                    *lm_close.borrow_mut() = std::time::Instant::now();
+                });
+            }
 
             let dock_motion = EventControllerMotion::new();
             let h_enter = Rc::clone(&dock_hovered);
@@ -592,11 +653,13 @@ impl MeetingView {
 
             let dock_timer = controls_wrap.clone();
             let h_timer = Rc::clone(&dock_hovered);
+            let mo_timer = Rc::clone(&more_open);
             let lm_timer = Rc::clone(&last_motion);
             let stack_timer = stack.clone();
             glib::timeout_add_seconds_local(1, move || {
                 if stack_timer.visible_child_name().as_deref() == Some("meeting")
                     && !*h_timer.borrow()
+                    && !*mo_timer.borrow()
                     && lm_timer.borrow().elapsed().as_secs() >= 4
                 {
                     dock_timer.set_visible(false);
@@ -631,6 +694,7 @@ impl MeetingView {
             breakout_active_banner,
             breakout_active_label,
             breakout_leave_btn,
+            breakout_room_count_spin,
             breakout_create_btn,
             breakout_extend_btn,
             breakout_close_all_btn,

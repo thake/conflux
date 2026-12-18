@@ -688,13 +688,23 @@ impl BbbClient {
         let (tx, rx) = oneshot::channel();
         pending_map.lock().await.insert(id.clone(), tx);
 
+        let op_name = query
+            .trim_start()
+            .strip_prefix("mutation ")
+            .and_then(|rest| rest.split(['(', '{', ' ']).next())
+            .filter(|s| !s.is_empty());
+        let mut inner = json!({
+            "query": query,
+            "variables": variables,
+            "extensions": {},
+        });
+        if let Some(name) = op_name {
+            inner["operationName"] = json!(name);
+        }
         let payload = json!({
             "id": id,
             "type": "subscribe",
-            "payload": {
-                "query": query,
-                "variables": variables,
-            }
+            "payload": inner,
         });
         ws_tx
             .send(payload.to_string())
@@ -823,7 +833,16 @@ impl BbbClient {
         &self,
         req: BbbCreateBreakoutRoomsRequest,
     ) -> Result<()> {
-        let is_v4 = self.shared.read().await.server_version.generation == BbbGeneration::V4;
+        let (is_v4, current_pres_id) = {
+            let s = self.shared.read().await;
+            (
+                s.server_version.generation == BbbGeneration::V4,
+                s.current_slide
+                    .as_ref()
+                    .map(|sl| sl.presentation_id.clone())
+                    .unwrap_or_default(),
+            )
+        };
         let rooms: Vec<Value> = (1..=req.room_count.max(1))
             .map(|seq| {
                 let short_name = req
@@ -846,6 +865,8 @@ impl BbbClient {
                     "users": users,
                     "captureNotesFilename": format!("Room_{seq}_Notes"),
                     "captureSlidesFilename": format!("Room_{seq}_Slides"),
+                    "allPages": false,
+                    "presId": current_pres_id,
                 })
             })
             .collect();

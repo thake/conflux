@@ -791,6 +791,8 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                                 r.get("shortName").and_then(Value::as_str).is_some()
                                     && r.get("captureNotesFilename").and_then(Value::as_str).is_some()
                                     && r.get("captureSlidesFilename").and_then(Value::as_str).is_some()
+                                    && r.get("allPages").and_then(Value::as_bool).is_some()
+                                    && r.get("presId").and_then(Value::as_str).is_some()
                             });
                             if dur_secs.is_none() || !has_lock_flag || !rooms_valid || !query.contains("[BreakoutRoom]!") {
                                 let _ = sink.send(Message::Text(json!({

@@ -17,8 +17,12 @@ pub(crate) fn detach_picture(screen_picture: &Picture) {
             win.set_child(None::<&gtk4::Widget>);
         } else if let Ok(sw) = parent.clone().downcast::<ScrolledWindow>() {
             sw.set_child(None::<&gtk4::Widget>);
+        } else if let Ok(vp) = parent.clone().downcast::<gtk4::Viewport>() {
+            vp.set_child(None::<&gtk4::Widget>);
         } else if let Ok(bx) = parent.clone().downcast::<GtkBox>() {
             bx.remove(screen_picture);
+        } else {
+            screen_picture.unparent();
         }
     }
 }
@@ -308,7 +312,8 @@ pub(crate) fn rebuild_stage(
 ) {
     let (mode, pinned, rdp_inline, tiles, audio_only_names, active_speaker) = {
         let m = media.borrow();
-        let rdp_inline = m.rdp_active && m.popout_window.is_none();
+        let rdp_inline =
+            m.rdp_active && m.popout_window.is_none() && !(m.stage_is_whiteboard && m.hide_whiteboard);
         let audio_only: Vec<String> = if m.hide_non_video {
             Vec::new()
         } else {
