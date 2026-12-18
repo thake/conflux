@@ -153,6 +153,11 @@ pub enum BbbEvent {
     PresentationCleared,
     PollUpdated(Option<BbbPoll>),
     CameraStreamsUpdated(Vec<(String, String, String)>),
+    SelfRoleUpdated {
+        is_moderator: bool,
+        is_presenter: bool,
+    },
+    SelfForceMuted(bool),
     ServerInfo {
         version: BbbServerVersion,
         bridges: BbbMediaBridges,
@@ -206,6 +211,9 @@ struct SharedBbbState {
     active_breakout_id: Option<String>,
     current_slide: Option<BbbPresentationSlide>,
     participants: HashMap<String, BbbParticipant>,
+    active_cameras: Vec<(String, String, String)>,
+    last_self_role: Option<(bool, bool)>,
+    last_self_muted: Option<bool>,
     seen_chat_ids: std::collections::HashSet<String>,
     active_typers: HashMap<String, String>,
     seen_screenshare: bool,
@@ -247,6 +255,17 @@ impl BbbClient {
 
     pub async fn is_presenter(&self) -> bool {
         self.shared.read().await.is_presenter
+    }
+
+    /// Returns cached active BBB 3.0 camera streams `(stream_id, user_id, user_name)` so
+    /// late-starting SFU media bridges never miss cameras that were active before join.
+    pub async fn active_camera_streams(&self) -> Vec<(String, String, String)> {
+        self.shared.read().await.active_cameras.clone()
+    }
+
+    /// Returns whether a remote screen share is already active in this meeting.
+    pub async fn has_active_screenshare(&self) -> bool {
+        self.shared.read().await.seen_screenshare
     }
 
     /// Returns `(meeting_id, voice_conf, user_id, display_name)` required by BBB 3.0
@@ -307,7 +326,9 @@ impl BbbClient {
 
     /// Joins a BigBlueButton 3.0+ meeting via `graphql-transport-ws`.
     pub async fn join(&self, raw_url: &str, display_name: &str) -> Result<()> {
-        let _ = self.leave().await;
+        if self.conn.lock().await.is_some() {
+            let _ = self.leave().await;
+        }
         let _ = self.events_tx.send(BbbEvent::StateChanged(BbbState::Connecting));
 
         let mut parsed = BbbMeetingUrl::parse(raw_url)?;
@@ -1241,7 +1262,7 @@ async fn handle_graphql_frame(
                 BbbState::Connecting
             };
 
-            let (changed, should_subscribe_in_meeting, generation) = {
+            let (changed, should_subscribe_in_meeting, generation, role_update) = {
                 let mut s = shared.write().await;
                 s.self_user_id = uid;
                 if let Some(name) = u.get("name").and_then(Value::as_str)
@@ -1252,6 +1273,13 @@ async fn handle_graphql_frame(
                 s.is_moderator = role.eq_ignore_ascii_case("MODERATOR")
                     || u.get("isModerator").and_then(Value::as_bool).unwrap_or(false);
                 s.is_presenter = u.get("presenter").and_then(Value::as_bool).unwrap_or(false);
+                let role_tuple = (s.is_moderator, s.is_presenter);
+                let role_update = if s.last_self_role != Some(role_tuple) {
+                    s.last_self_role = Some(role_tuple);
+                    Some(role_tuple)
+                } else {
+                    None
+                };
                 let sub_now = new_state == BbbState::Connected && !s.in_meeting_subscribed;
                 if sub_now {
                     s.in_meeting_subscribed = true;
@@ -1262,8 +1290,14 @@ async fn handle_graphql_frame(
                 } else {
                     false
                 };
-                (ch, sub_now, s.server_version.generation)
+                (ch, sub_now, s.server_version.generation, role_update)
             };
+            if let Some((is_moderator, is_presenter)) = role_update {
+                let _ = events_tx.send(BbbEvent::SelfRoleUpdated {
+                    is_moderator,
+                    is_presenter,
+                });
+            }
             if should_subscribe_in_meeting {
                 for (op_name, query, vars) in [
                     (
@@ -1410,12 +1444,22 @@ async fn handle_graphql_frame(
         let mut events_to_send = Vec::new();
         {
             let mut s = shared.write().await;
+            let self_uid = s.self_user_id.clone();
             for old_id in s.participants.keys() {
                 if !new_map.contains_key(old_id) {
                     events_to_send.push(BbbEvent::ParticipantLeft { id: old_id.clone() });
                 }
             }
             for (uid, p) in &new_map {
+                if self_uid.as_deref() == Some(uid.as_str()) {
+                    if let Some(prev_muted) = s.last_self_muted
+                        && !prev_muted
+                        && p.audio_muted
+                    {
+                        events_to_send.push(BbbEvent::SelfForceMuted(true));
+                    }
+                    s.last_self_muted = Some(p.audio_muted);
+                }
                 match s.participants.get(uid) {
                     None => events_to_send.push(BbbEvent::ParticipantJoined(p.clone())),
                     Some(prev) if prev != p => {
@@ -1943,6 +1987,7 @@ async fn handle_graphql_frame(
                 Some((sid, uid, uname))
             })
             .collect();
+        shared.write().await.active_cameras = streams.clone();
         let _ = events_tx.send(BbbEvent::CameraStreamsUpdated(streams));
     }
 

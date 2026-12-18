@@ -81,6 +81,16 @@ pub(crate) enum UiMsg {
     },
     ScreenCastReady(Result<ScreenCastSession, String>),
     GalleryStreamAdded(RemoteVideoStream),
+    GalleryStreamLabeledAdded {
+        stream: RemoteVideoStream,
+        label: String,
+    },
+    GalleryStreamRemoved(u32),
+    SwitchToBreakoutRoom {
+        room_name: String,
+        join_url: String,
+    },
+    ReturnToMainRoom,
     WebRtcMediaReady(conflux_core::ConferenceMediaBridge),
     WebRtcSpeakers(Vec<String>),
     RdpScreenFrame(RdpFrame),

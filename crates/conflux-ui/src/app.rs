@@ -539,6 +539,11 @@ pub fn build_ui(
     ));
     let active_backend: Arc<Mutex<Option<Box<dyn MeetingBackend>>>> =
         Arc::new(Mutex::new(None));
+    let parked_main_backend: Arc<Mutex<Option<Box<dyn MeetingBackend>>>> =
+        Arc::new(Mutex::new(None));
+    let in_breakout_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let breakout_event_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(Mutex::new(None));
     let active_breakouts: Arc<Mutex<Option<Arc<dyn BreakoutController>>>> =
         Arc::new(Mutex::new(None));
     let active_polls: Arc<Mutex<Option<Arc<dyn PollController>>>> =
@@ -1449,6 +1454,9 @@ pub fn build_ui(
         let poll_options_for_loop = poll_options_box.clone();
         let protocol_badge_for_loop = protocol_badge.clone();
         let active_backend_for_loop = Arc::clone(&active_backend);
+        let parked_main_for_loop = Arc::clone(&parked_main_backend);
+        let in_breakout_for_loop = Arc::clone(&in_breakout_mode);
+        let breakout_task_for_loop = Arc::clone(&breakout_event_task);
         let active_breakouts_for_loop = Arc::clone(&active_breakouts);
         let active_polls_for_loop = Arc::clone(&active_polls);
         let current_poll_id_for_loop = Rc::clone(&current_poll_id);
@@ -1797,14 +1805,26 @@ pub fn build_ui(
                                     let rid = room.id.clone();
                                     let br_slot = Arc::clone(&active_breakouts_for_loop);
                                     let rt_br = Arc::clone(&rt_for_media);
+                                    let tx_br = tx_for_media.clone();
                                     join_br_btn.connect_clicked(move |_| {
                                         let rid = rid.clone();
                                         let br_slot = Arc::clone(&br_slot);
+                                        let tx_br = tx_br.clone();
                                         rt_br.spawn(async move {
-                                            if let Some(ctrl) = br_slot.lock().await.clone()
-                                                && let Err(e) = ctrl.join_room(&rid).await
-                                            {
-                                                error!(error = %e, "Failed to join breakout room");
+                                            if let Some(ctrl) = br_slot.lock().await.clone() {
+                                                match ctrl.join_room(&rid).await {
+                                                    Ok(target) => {
+                                                        let _ = tx_br
+                                                            .send(UiMsg::SwitchToBreakoutRoom {
+                                                                room_name: target.room_name,
+                                                                join_url: target.join_url,
+                                                            })
+                                                            .await;
+                                                    }
+                                                    Err(e) => {
+                                                        error!(error = %e, "Failed to join breakout room");
+                                                    }
+                                                }
                                             }
                                         });
                                     });
@@ -1897,6 +1917,34 @@ pub fn build_ui(
                                     "Polls",
                                     DockStyle::Normal,
                                 );
+                            }
+                        }
+                        ConferenceEvent::CapabilitiesChanged(caps) => {
+                            breakouts_dock_for_loop.set_visible(caps.breakout_rooms);
+                            breakout_controls_for_loop.set_visible(caps.breakout_control);
+                            polls_dock_for_loop.set_visible(caps.polls);
+                            poll_controls_for_loop.set_visible(caps.polls && caps.breakout_control);
+                            raise_hand_for_loop.set_visible(caps.raise_hand);
+                        }
+                        ConferenceEvent::LocalAudioMuted(muted) => {
+                            if muted {
+                                let cmd_tx = {
+                                    let m = media.borrow();
+                                    if let Some(ref mic) = m.webrtc_mic {
+                                        mic.set_muted(true);
+                                    }
+                                    m.webrtc_cmd_tx.clone()
+                                };
+                                if let Some(cmd) = cmd_tx {
+                                    let _ = cmd.try_send(conflux_core::WebRtcMediaCommand::SetMicMuted(true));
+                                }
+                                set_dock_btn_state(
+                                    &mic_btn_for_media,
+                                    "microphone-disabled-symbolic",
+                                    "Muted",
+                                    DockStyle::Danger,
+                                );
+                                status_pill.set_tooltip_text(Some("Microphone muted by moderator"));
                             }
                         }
                         ConferenceEvent::ServerInfo { detail, media_ready } => {
@@ -2006,6 +2054,219 @@ pub fn build_ui(
                             );
                         }
                     }
+                    UiMsg::GalleryStreamLabeledAdded { stream, label } => {
+                        let added = {
+                            let mut m = media.borrow_mut();
+                            if m.remote_tiles.iter().any(|t| t.ssrc == stream.ssrc) {
+                                false
+                            } else {
+                                let paintable = stream.sink.property::<gdk::Paintable>("paintable");
+                                m.remote_tiles.push(RemoteTileData {
+                                    ssrc: stream.ssrc,
+                                    label: label.clone(),
+                                    paintable,
+                                });
+                                info!(ssrc = stream.ssrc, %label, tiles = m.remote_tiles.len(), "Added labeled remote WebRTC video tile");
+                                true
+                            }
+                        };
+                        if added {
+                            rebuild_stage(
+                                &stage_container,
+                                &video_picture,
+                                &local_preview_for_loop,
+                                &media,
+                                &layout_btn_for_loop,
+                            );
+                        }
+                    }
+                    UiMsg::GalleryStreamRemoved(ssrc) => {
+                        let removed = {
+                            let mut m = media.borrow_mut();
+                            let before = m.remote_tiles.len();
+                            m.remote_tiles.retain(|t| t.ssrc != ssrc);
+                            m.remote_tiles.len() != before
+                        };
+                        if removed {
+                            info!(ssrc, "Removed ended remote WebRTC video tile");
+                            rebuild_stage(
+                                &stage_container,
+                                &video_picture,
+                                &local_preview_for_loop,
+                                &media,
+                                &layout_btn_for_loop,
+                            );
+                        }
+                    }
+                    UiMsg::SwitchToBreakoutRoom { room_name, join_url } => {
+                        info!(%room_name, %join_url, "Switching in-place to breakout room");
+                        breakout_label_for_loop.set_text(&format!("In Breakout: {room_name}"));
+                        breakout_banner_for_loop.set_visible(true);
+                        teardown_media(
+                            &media,
+                            &mic_btn_for_media,
+                            &cam_btn_for_media,
+                            &share_btn_for_loop,
+                            &video_picture,
+                            &stage_container,
+                            &local_preview_for_loop,
+                            &layout_btn_for_loop,
+                        );
+                        while let Some(child) = participants_list.first_child() {
+                            participants_list.remove(&child);
+                        }
+                        while let Some(child) = chat_list.first_child() {
+                            chat_list.remove(&child);
+                        }
+                        in_breakout_for_loop.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let active_slot = Arc::clone(&active_backend_for_loop);
+                        let parked_slot = Arc::clone(&parked_main_for_loop);
+                        let br_task_slot = Arc::clone(&breakout_task_for_loop);
+                        let in_br_flag = Arc::clone(&in_breakout_for_loop);
+                        let tx_br = tx_for_media.clone();
+                        let display_name = name_entry_for_media.text().to_string();
+                        rt_for_media.spawn(async move {
+                            // Abort any previous breakout event forwarder
+                            if let Some(prev_task) = br_task_slot.lock().await.take() {
+                                prev_task.abort();
+                            }
+                            // Park the main room backend (or leave a previous breakout if hopping rooms)
+                            {
+                                let mut parked = parked_slot.lock().await;
+                                let current = active_slot.lock().await.take();
+                                if parked.is_none() {
+                                    *parked = current;
+                                } else if let Some(mut prev_br) = current {
+                                    let _ = prev_br.leave().await;
+                                }
+                            }
+                            let registry = default_registry();
+                            match registry.create_backend_for_url(&join_url) {
+                                Ok(mut br_backend) => {
+                                    let mut rx = br_backend.subscribe();
+                                    let tx_ev = tx_br.clone();
+                                    let flag = Arc::clone(&in_br_flag);
+                                    let fwd = tokio::spawn(async move {
+                                        let mut saw_connected = false;
+                                        while let Ok(ev) = rx.recv().await {
+                                            if !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                                break;
+                                            }
+                                            match ev {
+                                                ConferenceEvent::StateChanged(ConferenceState::Connected) => {
+                                                    saw_connected = true;
+                                                    if tx_ev
+                                                        .send(UiMsg::Conference(ConferenceEvent::StateChanged(
+                                                            ConferenceState::Connected,
+                                                        )))
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                                ConferenceEvent::StateChanged(ConferenceState::Left)
+                                                    if saw_connected =>
+                                                {
+                                                    let _ = tx_ev.send(UiMsg::ReturnToMainRoom).await;
+                                                    break;
+                                                }
+                                                ConferenceEvent::StateChanged(
+                                                    ConferenceState::Failed(_) | ConferenceState::Denied { .. },
+                                                ) => {
+                                                    let _ = tx_ev.send(UiMsg::ReturnToMainRoom).await;
+                                                    break;
+                                                }
+                                                ConferenceEvent::StateChanged(
+                                                    ConferenceState::Connecting
+                                                    | ConferenceState::InLobby
+                                                    | ConferenceState::Idle
+                                                    | ConferenceState::Left,
+                                                ) => {}
+                                                // Keep main-room breakout controls & banner authoritative
+                                                ConferenceEvent::BreakoutRoomsUpdated(_)
+                                                | ConferenceEvent::CapabilitiesChanged(_) => {}
+                                                other => {
+                                                    if tx_ev.send(UiMsg::Conference(other)).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    *br_task_slot.lock().await = Some(fwd);
+                                    if let Err(e) = br_backend.join(&join_url, &display_name).await {
+                                        error!(error = %e, "Failed to connect to breakout room; returning to main room");
+                                        let _ = tx_br.send(UiMsg::ReturnToMainRoom).await;
+                                        return;
+                                    }
+                                    *active_slot.lock().await = Some(br_backend);
+                                }
+                                Err(e) => {
+                                    error!(error = %e, "Unsupported breakout room URL; returning to main room");
+                                    let _ = tx_br.send(UiMsg::ReturnToMainRoom).await;
+                                }
+                            }
+                        });
+                    }
+                    UiMsg::ReturnToMainRoom => {
+                        breakout_banner_for_loop.set_visible(false);
+                        if !in_breakout_for_loop.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            continue;
+                        }
+                        info!("Returning from breakout room to main room");
+                        teardown_media(
+                            &media,
+                            &mic_btn_for_media,
+                            &cam_btn_for_media,
+                            &share_btn_for_loop,
+                            &video_picture,
+                            &stage_container,
+                            &local_preview_for_loop,
+                            &layout_btn_for_loop,
+                        );
+                        while let Some(child) = participants_list.first_child() {
+                            participants_list.remove(&child);
+                        }
+                        while let Some(child) = chat_list.first_child() {
+                            chat_list.remove(&child);
+                        }
+                        let active_slot = Arc::clone(&active_backend_for_loop);
+                        let parked_slot = Arc::clone(&parked_main_for_loop);
+                        let br_task_slot = Arc::clone(&breakout_task_for_loop);
+                        let br_ctrl_slot = Arc::clone(&active_breakouts_for_loop);
+                        let tx_ret = tx_for_media.clone();
+                        rt_for_media.spawn(async move {
+                            if let Some(h) = br_task_slot.lock().await.take() {
+                                h.abort();
+                            }
+                            if let Some(mut br_backend) = active_slot.lock().await.take() {
+                                let _ = br_backend.leave().await;
+                            }
+                            if let Some(main_backend) = parked_slot.lock().await.take() {
+                                if let Some(pres) = main_backend.presentation()
+                                    && let Ok(Some(slide)) = pres.current_slide().await
+                                {
+                                    let _ = tx_ret
+                                        .send(UiMsg::Conference(ConferenceEvent::PresentationUpdated(slide)))
+                                        .await;
+                                }
+                                match main_backend.start_webrtc_media().await {
+                                    Ok(Some(bridge)) => {
+                                        let _ = tx_ret.send(UiMsg::WebRtcMediaReady(bridge)).await;
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "Failed to restart main-room media after returning from breakout");
+                                    }
+                                }
+                                *active_slot.lock().await = Some(main_backend);
+                            }
+                            if let Some(ctrl) = br_ctrl_slot.lock().await.clone() {
+                                let _ = ctrl.leave_room().await;
+                            }
+                        });
+                    }
                     UiMsg::WebRtcMediaReady(mut bridge) => {
                         let (join_muted, cam_wanted, mic_dev, spk_dev) = {
                             let m = media.borrow();
@@ -2059,7 +2320,7 @@ pub fn build_ui(
                                 Arc::clone(&speaker_muted_flag),
                             )
                             .ok();
-                            let mut video_tiles: HashMap<String, WebRtcVideoDecoderTile> =
+                            let mut video_tiles: HashMap<String, (u32, WebRtcVideoDecoderTile)> =
                                 HashMap::new();
                             let mut next_ssrc: u32 = 9000;
                             loop {
@@ -2084,20 +2345,42 @@ pub fn build_ui(
                                                 }
                                             }
                                             conflux_media::webrtc::WebRtcMediaKind::Video => {
+                                                if sample.ended {
+                                                    if let Some((ssrc, _tile)) = video_tiles.remove(&sample.mid) {
+                                                        let _ = tx_gal
+                                                            .send(UiMsg::GalleryStreamRemoved(ssrc))
+                                                            .await;
+                                                    }
+                                                    continue;
+                                                }
                                                 if !video_tiles.contains_key(&sample.mid) {
                                                     match WebRtcVideoDecoderTile::start(&sample.codec) {
                                                         Ok(tile) => {
-                                                            let ssrc = next_ssrc;
-                                                            next_ssrc += 1;
+                                                            let is_ss = sample.mid == "screenshare";
+                                                            let ssrc = if is_ss {
+                                                                0x5353_0001
+                                                            } else {
+                                                                let s = next_ssrc;
+                                                                next_ssrc += 1;
+                                                                s
+                                                            };
+                                                            let label = sample.label.clone().unwrap_or_else(|| {
+                                                                if is_ss {
+                                                                    "Screen Share".to_string()
+                                                                } else {
+                                                                    format!("Participant {}", ssrc.saturating_sub(8999))
+                                                                }
+                                                            });
                                                             let _ = tx_gal
-                                                                .send(UiMsg::GalleryStreamAdded(
-                                                                    RemoteVideoStream {
+                                                                .send(UiMsg::GalleryStreamLabeledAdded {
+                                                                    stream: RemoteVideoStream {
                                                                         ssrc,
                                                                         sink: tile.sink_element().clone(),
                                                                     },
-                                                                ))
+                                                                    label,
+                                                                })
                                                                 .await;
-                                                            video_tiles.insert(sample.mid.clone(), tile);
+                                                            video_tiles.insert(sample.mid.clone(), (ssrc, tile));
                                                         }
                                                         Err(e) => {
                                                             error!(
@@ -2109,7 +2392,7 @@ pub fn build_ui(
                                                         }
                                                     }
                                                 }
-                                                if let Some(tile) = video_tiles.get(&sample.mid) {
+                                                if let Some((_, tile)) = video_tiles.get(&sample.mid) {
                                                     tile.push_frame(sample.data);
                                                 }
                                             }
@@ -3089,11 +3372,17 @@ pub fn build_ui(
     }
     {
         let br_slot = Arc::clone(&active_breakouts);
+        let in_br = Arc::clone(&in_breakout_mode);
+        let tx_ret = ui_tx.clone();
         let rt_c = Arc::clone(&rt);
         breakout_leave_btn.connect_clicked(move |_| {
             let br_slot = Arc::clone(&br_slot);
+            let in_br = Arc::clone(&in_br);
+            let tx_ret = tx_ret.clone();
             rt_c.spawn(async move {
-                if let Some(ctrl) = br_slot.lock().await.clone()
+                if in_br.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = tx_ret.send(UiMsg::ReturnToMainRoom).await;
+                } else if let Some(ctrl) = br_slot.lock().await.clone()
                     && let Err(e) = ctrl.leave_room().await
                 {
                     error!(error = %e, "Failed to leave breakout room");
@@ -3251,6 +3540,7 @@ pub fn build_ui(
     {
         let client = Arc::clone(&client);
         let backend_slot = Arc::clone(&active_backend);
+        let in_br_join = Arc::clone(&in_breakout_mode);
         let breakouts_slot = Arc::clone(&active_breakouts);
         let polls_slot = Arc::clone(&active_polls);
         let rt = Arc::clone(&rt);
@@ -3275,10 +3565,12 @@ pub fn build_ui(
             }
             let client = Arc::clone(&client);
             let backend_slot = Arc::clone(&backend_slot);
+            let in_br_flag = Arc::clone(&in_br_join);
             let breakouts_slot = Arc::clone(&breakouts_slot);
             let polls_slot = Arc::clone(&polls_slot);
             let tx = tx.clone();
             rt.spawn(async move {
+                in_br_flag.store(false, std::sync::atomic::Ordering::SeqCst);
                 let registry = default_registry();
                 if let Some(provider) = registry.detect(&url)
                     && provider.protocol_id() != "sfb"
@@ -3293,8 +3585,31 @@ pub fn build_ui(
                                 .await;
                             let mut rx = backend.subscribe();
                             let tx_ev = tx.clone();
+                            let in_br_ev = Arc::clone(&in_br_flag);
                             tokio::spawn(async move {
                                 while let Ok(ev) = rx.recv().await {
+                                    if in_br_ev.load(std::sync::atomic::Ordering::SeqCst) {
+                                        match ev {
+                                            ConferenceEvent::BreakoutRoomsUpdated(rooms) => {
+                                                let empty = rooms.is_empty();
+                                                if tx_ev
+                                                    .send(UiMsg::Conference(ConferenceEvent::BreakoutRoomsUpdated(rooms)))
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    break;
+                                                }
+                                                if empty {
+                                                    let _ = tx_ev.send(UiMsg::ReturnToMainRoom).await;
+                                                }
+                                            }
+                                            ConferenceEvent::BreakoutRoomLeft => {
+                                                let _ = tx_ev.send(UiMsg::ReturnToMainRoom).await;
+                                            }
+                                            _ => {}
+                                        }
+                                        continue;
+                                    }
                                     if tx_ev.send(UiMsg::Conference(ev)).await.is_err() {
                                         break;
                                     }
@@ -3788,6 +4103,9 @@ pub fn build_ui(
     let wire_leave = |btn: &Button| {
         let client = Arc::clone(&client);
         let active_backend = Arc::clone(&active_backend);
+        let parked_main = Arc::clone(&parked_main_backend);
+        let in_br = Arc::clone(&in_breakout_mode);
+        let br_task = Arc::clone(&breakout_event_task);
         let active_breakouts = Arc::clone(&active_breakouts);
         let active_polls = Arc::clone(&active_polls);
         let current_poll_id = Rc::clone(&current_poll_id);
@@ -3920,6 +4238,9 @@ pub fn build_ui(
             }
             let client = Arc::clone(&client);
             let backend_slot = Arc::clone(&active_backend);
+            let parked_slot = Arc::clone(&parked_main);
+            let in_br_slot = Arc::clone(&in_br);
+            let br_task_slot = Arc::clone(&br_task);
             let breakouts_slot = Arc::clone(&active_breakouts);
             let polls_slot = Arc::clone(&active_polls);
             let msis = Arc::clone(&active_video_msis);
@@ -3928,6 +4249,10 @@ pub fn build_ui(
             let labels_slot = Arc::clone(&slot_labels);
             let vsr_slot = Arc::clone(&vsr_task);
             rt.spawn(async move {
+                in_br_slot.store(false, std::sync::atomic::Ordering::SeqCst);
+                if let Some(h) = br_task_slot.lock().await.take() {
+                    h.abort();
+                }
                 if let Some(h) = vsr_slot.lock().await.take() {
                     h.abort();
                 }
@@ -3939,6 +4264,9 @@ pub fn build_ui(
                 *polls_slot.lock().await = None;
                 if let Some(mut b) = backend_slot.lock().await.take() {
                     let _ = b.leave().await;
+                }
+                if let Some(mut main_b) = parked_slot.lock().await.take() {
+                    let _ = main_b.leave().await;
                 }
                 let mut guard = client.lock().await;
                 let _ = guard.leave().await;
@@ -3952,6 +4280,7 @@ pub fn build_ui(
     {
         let client = Arc::clone(&client);
         let backend_slot = Arc::clone(&active_backend);
+        let parked_slot = Arc::clone(&parked_main_backend);
         let rt = Arc::clone(&rt);
         let media = Rc::clone(&media);
         window.connect_close_request(move |_| {
@@ -3987,10 +4316,14 @@ pub fn build_ui(
             }
             let c = Arc::clone(&client);
             let b = Arc::clone(&backend_slot);
+            let p = Arc::clone(&parked_slot);
             rt.block_on(async move {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async move {
                     if let Some(mut backend) = b.lock().await.take() {
                         let _ = backend.leave().await;
+                    }
+                    if let Some(mut main_b) = p.lock().await.take() {
+                        let _ = main_b.leave().await;
                     }
                     let _ = c.lock().await.leave().await;
                 })
@@ -4002,6 +4335,7 @@ pub fn build_ui(
     {
         let client = Arc::clone(&client);
         let backend_slot = Arc::clone(&active_backend);
+        let parked_slot = Arc::clone(&parked_main_backend);
         let tx = ui_tx.clone();
         rt.spawn(async move {
             #[cfg(unix)]
@@ -4029,6 +4363,9 @@ pub fn build_ui(
                 async {
                     if let Some(mut backend) = backend_slot.lock().await.take() {
                         let _ = backend.leave().await;
+                    }
+                    if let Some(mut main_b) = parked_slot.lock().await.take() {
+                        let _ = main_b.leave().await;
                     }
                     let _ = client.lock().await.leave().await;
                 },

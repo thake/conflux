@@ -13,10 +13,10 @@ use conflux_media::webrtc::{
     WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcOutboundSample, WebRtcPeer,
     WebRtcSessionConfig,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 use tracing::{debug, info, warn};
 
 /// Active LiveKit WebRTC media session backed by pure-Rust `conflux-livekit` + `str0m`.
@@ -42,6 +42,22 @@ impl LiveKitSession {
         let pending_pub_candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let pending_sub_candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let (inbound_media_tx, _) = broadcast::channel::<WebRtcInboundSample>(512);
+        let track_labels: Arc<RwLock<HashMap<String, String>>> = Arc::new(RwLock::new(HashMap::new()));
+        let mid_labels: Arc<RwLock<HashMap<String, String>>> = Arc::new(RwLock::new(HashMap::new()));
+        let active_video_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        {
+            let mut tl = track_labels.write().await;
+            for p in &join_info.other_participants {
+                for t in &p.tracks {
+                    let lbl = if t.source == LiveKitTrackSource::ScreenShare {
+                        format!("{} (Screen Share)", p.name)
+                    } else {
+                        p.name.clone()
+                    };
+                    tl.insert(t.sid.clone(), lbl);
+                }
+            }
+        }
 
         let client_bg = Arc::clone(&client);
         let sub_bg = Arc::clone(&subscriber);
@@ -49,10 +65,44 @@ impl LiveKitSession {
         let pending_pub_bg = Arc::clone(&pending_pub_candidates);
         let pending_sub_bg = Arc::clone(&pending_sub_candidates);
         let inbound_tx_bg = inbound_media_tx.clone();
+        let track_labels_bg = Arc::clone(&track_labels);
+        let mid_labels_bg = Arc::clone(&mid_labels);
+        let active_mids_bg = Arc::clone(&active_video_mids);
         let signal_task = tokio::spawn(async move {
             while let Ok(ev) = rx.recv().await {
                 match ev {
+                    LiveKitEvent::ParticipantUpdated(p) => {
+                        let mut tl = track_labels_bg.write().await;
+                        for t in &p.tracks {
+                            let lbl = if t.source == LiveKitTrackSource::ScreenShare {
+                                format!("{} (Screen Share)", p.name)
+                            } else {
+                                p.name.clone()
+                            };
+                            tl.insert(t.sid.clone(), lbl);
+                        }
+                    }
                     LiveKitEvent::OfferReceived { sdp, id } => {
+                        // Parse video mids, msid track IDs, and inactive transitions from LiveKit's offer
+                        let (parsed_mids, inactive_mids) = parse_livekit_video_mids(&sdp);
+                        {
+                            let tl = track_labels_bg.read().await;
+                            let mut ml = mid_labels_bg.write().await;
+                            let mut active = active_mids_bg.lock().await;
+                            for (mid, track_id) in parsed_mids {
+                                active.insert(mid.clone());
+                                if let Some(lbl) = tl.get(&track_id) {
+                                    ml.insert(mid, lbl.clone());
+                                }
+                            }
+                            for ended_mid in inactive_mids {
+                                if active.remove(&ended_mid) {
+                                    ml.remove(&ended_mid);
+                                    let _ = inbound_tx_bg.send(WebRtcInboundSample::video_ended(ended_mid));
+                                }
+                            }
+                        }
+
                         let mut guard = sub_bg.lock().await;
                         let answer_res = if let Some(existing) = guard.as_ref() {
                             existing.accept_reoffer(&sdp).await
@@ -65,8 +115,14 @@ impl LiveKitSession {
                                         mpsc::channel(1).1,
                                     );
                                     let fwd_tx = inbound_tx_bg.clone();
+                                    let ml_fwd = Arc::clone(&mid_labels_bg);
                                     tokio::spawn(async move {
-                                        while let Some(sample) = sub_rx.recv().await {
+                                        while let Some(mut sample) = sub_rx.recv().await {
+                                            if sample.label.is_none()
+                                                && let Some(lbl) = ml_fwd.read().await.get(&sample.mid)
+                                            {
+                                                sample.label = Some(lbl.clone());
+                                            }
                                             let _ = fwd_tx.send(sample);
                                         }
                                     });
@@ -193,8 +249,33 @@ impl LiveKitSession {
         height: u32,
         bind_addr: SocketAddr,
     ) -> CoreResult<(LiveKitTrackInfo, LiveKitTrackInfo)> {
+        self.publish_audio_and_video_with_source(
+            camera_stream_name,
+            LiveKitTrackSource::Camera,
+            width,
+            height,
+            bind_addr,
+        )
+        .await
+    }
+
+    /// Publishes a Microphone Opus audio track alongside a VP8 video track with an explicit
+    /// LiveKit [`LiveKitTrackSource`] (`Camera` or `ScreenShare`).
+    pub async fn publish_audio_and_video_with_source(
+        &self,
+        video_stream_name: &str,
+        video_source: LiveKitTrackSource,
+        width: u32,
+        height: u32,
+        bind_addr: SocketAddr,
+    ) -> CoreResult<(LiveKitTrackInfo, LiveKitTrackInfo)> {
         let audio_cid = format!("conflux-mic-{}", uuid::Uuid::new_v4());
-        let video_cid = format!("conflux-cam-{}", uuid::Uuid::new_v4());
+        let video_prefix = if video_source == LiveKitTrackSource::ScreenShare {
+            "conflux-screen"
+        } else {
+            "conflux-cam"
+        };
+        let video_cid = format!("{video_prefix}-{}", uuid::Uuid::new_v4());
         let mut events = self.client.subscribe();
 
         let audio_track = self
@@ -214,9 +295,9 @@ impl LiveKitSession {
             .client
             .add_track(
                 &video_cid,
-                camera_stream_name,
+                video_stream_name,
                 LiveKitTrackKind::Video,
-                LiveKitTrackSource::Camera,
+                video_source,
                 width,
                 height,
             )
@@ -357,4 +438,68 @@ impl Drop for LiveKitSession {
     fn drop(&mut self) {
         self.signal_task.abort();
     }
+}
+
+/// Parses active `(mid, track_sid)` pairs and newly `a=inactive` video `mid`s from a LiveKit Subscriber SDP offer.
+fn parse_livekit_video_mids(sdp: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let mut active = Vec::new();
+    let mut inactive = Vec::new();
+    let mut in_video = false;
+    let mut cur_mid: Option<String> = None;
+    let mut cur_track: Option<String> = None;
+    let mut cur_inactive = false;
+
+    let flush = |in_video: bool,
+                 cur_mid: &mut Option<String>,
+                 cur_track: &mut Option<String>,
+                 cur_inactive: &mut bool,
+                 active: &mut Vec<(String, String)>,
+                 inactive: &mut Vec<String>| {
+        if in_video
+            && let Some(mid) = cur_mid.take()
+        {
+            if *cur_inactive {
+                inactive.push(mid);
+            } else if let Some(tid) = cur_track.take() {
+                active.push((mid, tid));
+            }
+        }
+        *cur_mid = None;
+        *cur_track = None;
+        *cur_inactive = false;
+    };
+
+    for raw in sdp.lines() {
+        let line = raw.trim();
+        if line.starts_with("m=") {
+            flush(
+                in_video,
+                &mut cur_mid,
+                &mut cur_track,
+                &mut cur_inactive,
+                &mut active,
+                &mut inactive,
+            );
+            in_video = line.starts_with("m=video ");
+        } else if in_video {
+            if let Some(m) = line.strip_prefix("a=mid:") {
+                cur_mid = Some(m.trim().to_string());
+            } else if let Some(msid) = line.strip_prefix("a=msid:") {
+                if let Some(tid) = msid.split_whitespace().nth(1) {
+                    cur_track = Some(tid.to_string());
+                }
+            } else if line == "a=inactive" {
+                cur_inactive = true;
+            }
+        }
+    }
+    flush(
+        in_video,
+        &mut cur_mid,
+        &mut cur_track,
+        &mut cur_inactive,
+        &mut active,
+        &mut inactive,
+    );
+    (active, inactive)
 }

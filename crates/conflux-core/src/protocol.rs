@@ -324,6 +324,8 @@ pub enum ConferenceEvent {
     PresentationUpdated(PresentationSlide),
     PresentationCleared,
     PollUpdated(Option<ConferencePoll>),
+    CapabilitiesChanged(Capabilities),
+    LocalAudioMuted(bool),
     ServerInfo {
         detail: String,
         media_ready: bool,

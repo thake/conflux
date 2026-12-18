@@ -91,6 +91,24 @@ pub struct WebRtcInboundSample {
     pub mid: String,
     pub codec: String,
     pub data: Vec<u8>,
+    /// Optional human-readable tile label (e.g. participant display name or `"Screen Share"`).
+    pub label: Option<String>,
+    /// When `true`, signals that the remote stream identified by `mid` has ended and its tile should be removed.
+    pub ended: bool,
+}
+
+impl WebRtcInboundSample {
+    /// Creates a stream-ended tombstone sample so UI layers remove stale remote video tiles cleanly.
+    pub fn video_ended(mid: impl Into<String>) -> Self {
+        Self {
+            kind: WebRtcMediaKind::Video,
+            mid: mid.into(),
+            codec: String::new(),
+            data: Vec::new(),
+            label: None,
+            ended: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,6 +448,8 @@ impl WebRtcPeer {
                                     mid: data.mid.to_string(),
                                     codec,
                                     data: data.data.to_vec(),
+                                    label: None,
+                                    ended: false,
                                 });
                             }
                             _ => {}

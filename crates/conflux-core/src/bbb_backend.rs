@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use conflux_bbb::{
     BbbBreakoutRoom, BbbClient, BbbCreateBreakoutRoomsRequest, BbbEvent, BbbMeetingUrl, BbbPoll,
     BbbPresentationSlide, BbbRole, BbbSfuClient, BbbState, BbbWhiteboardShapeKind, LiveKitEvent,
-    SfuEvent, SfuMediaType, SfuRole, SfuScreenshareParams,
+    LiveKitTrackSource, SfuEvent, SfuMediaType, SfuRole, SfuScreenshareParams,
 };
 use conflux_media::webrtc::{
     WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcMediaKind, WebRtcOutboundSample,
@@ -353,6 +353,10 @@ fn map_bbb_event(ev: BbbEvent) -> Option<ConferenceEvent> {
         BbbEvent::PresentationCleared => ConferenceEvent::PresentationCleared,
         BbbEvent::PollUpdated(poll) => ConferenceEvent::PollUpdated(poll.map(map_poll)),
         BbbEvent::CameraStreamsUpdated(_) => return None,
+        BbbEvent::SelfRoleUpdated { is_moderator, .. } => {
+            ConferenceEvent::CapabilitiesChanged(bbb_capabilities(is_moderator))
+        }
+        BbbEvent::SelfForceMuted(muted) => ConferenceEvent::LocalAudioMuted(muted),
         BbbEvent::ServerInfo {
             version,
             bridges,
@@ -613,13 +617,23 @@ impl BbbBackend {
             .await
             .unwrap_or_else(|| "conflux".into());
         let cam_stream_name = format!("{self_uid}_conflux_cam_1");
+        let screen_stream_name = format!("{self_uid}_conflux_screen_1");
         let (audio_track, video_track) = session
             .publish_audio_and_video(&cam_stream_name, 640, 480, bind_addr)
             .await?;
-        let outbound_tx = session
+        let initial_pub_tx = session
             .publisher_outbound_tx()
             .await
             .ok_or_else(|| CoreError::Media("LiveKit publisher outbound_tx missing".into()))?;
+        let active_pub_tx = Arc::new(Mutex::new(initial_pub_tx));
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<WebRtcOutboundSample>(128);
+        let active_pub_router = Arc::clone(&active_pub_tx);
+        let router_task = tokio::spawn(async move {
+            while let Some(sample) = outbound_rx.recv().await {
+                let tx = active_pub_router.lock().await.clone();
+                let _ = tx.try_send(sample);
+            }
+        });
         let inbound_rx = session.subscribe_inbound_media();
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
         let mut lk_events = session.client.subscribe();
@@ -633,13 +647,17 @@ impl BbbBackend {
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
         let bbb_client = self.client.clone();
-        let audio_sid = audio_track.sid;
-        let video_sid = video_track.sid;
+        let mut audio_sid = audio_track.sid;
+        let mut video_sid = video_track.sid;
+        let mut screen_sid: Option<String> = None;
         tokio::spawn(async move {
             let mut cam_announced = false;
+            let mut screen_announced = false;
+            let mut last_mic_muted = false;
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     WebRtcMediaCommand::SetMicMuted(muted) => {
+                        last_mic_muted = muted;
                         let _ = session.client.mute_track(&audio_sid, muted).await;
                         let _ = bbb_client.set_audio_muted(muted).await;
                     }
@@ -655,19 +673,78 @@ impl BbbBackend {
                             cam_announced = false;
                         }
                     }
-                    WebRtcMediaCommand::SetScreenShareActive { active, .. } => {
-                        let _ = session.client.mute_track(&video_sid, !active).await;
-                        if active {
-                            let _ = bbb_client
-                                .camera_broadcast_start(&cam_stream_name, "screenshare", false)
-                                .await;
-                            cam_announced = true;
-                        } else if cam_announced {
-                            let _ = bbb_client.camera_broadcast_stop(&cam_stream_name).await;
-                            cam_announced = false;
+                    WebRtcMediaCommand::SetScreenShareActive { active, width, height } => {
+                        if active && !screen_announced {
+                            if bbb_client.is_moderator().await && !bbb_client.is_presenter().await {
+                                let _ = bbb_client.set_presenter(&self_uid).await;
+                            }
+                            if cam_announced {
+                                let _ = session.client.mute_track(&video_sid, true).await;
+                                let _ = bbb_client.camera_broadcast_stop(&cam_stream_name).await;
+                                cam_announced = false;
+                            }
+                            // Publish a dedicated LiveKit TrackSource::ScreenShare track for BBB 4.0
+                            match session
+                                .publish_audio_and_video_with_source(
+                                    &screen_stream_name,
+                                    LiveKitTrackSource::ScreenShare,
+                                    width.max(1280),
+                                    height.max(720),
+                                    bind_addr,
+                                )
+                                .await
+                            {
+                                Ok((new_audio, new_screen)) => {
+                                    audio_sid = new_audio.sid;
+                                    screen_sid = Some(new_screen.sid.clone());
+                                    if last_mic_muted {
+                                        let _ = session.client.mute_track(&audio_sid, true).await;
+                                    }
+                                    if let Some(new_tx) = session.publisher_outbound_tx().await {
+                                        *active_pub_tx.lock().await = new_tx;
+                                    }
+                                    let _ = bbb_client
+                                        .camera_broadcast_start(
+                                            &screen_stream_name,
+                                            "screenshare",
+                                            false,
+                                        )
+                                        .await;
+                                    screen_announced = true;
+                                    info!(%screen_stream_name, "Started BBB 4.0 LiveKit ScreenShare track");
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "Failed to publish dedicated LiveKit ScreenShare track");
+                                }
+                            }
+                        } else if !active && screen_announced {
+                            if let Some(sid) = screen_sid.take() {
+                                let _ = session.client.mute_track(&sid, true).await;
+                            }
+                            let _ = bbb_client.camera_broadcast_stop(&screen_stream_name).await;
+                            screen_announced = false;
+                            // Restore camera-capable publisher track
+                            if let Ok((new_audio, new_cam)) = session
+                                .publish_audio_and_video(&cam_stream_name, 640, 480, bind_addr)
+                                .await
+                            {
+                                audio_sid = new_audio.sid;
+                                video_sid = new_cam.sid;
+                                let _ = session.client.mute_track(&video_sid, true).await;
+                                if last_mic_muted {
+                                    let _ = session.client.mute_track(&audio_sid, true).await;
+                                }
+                                if let Some(new_tx) = session.publisher_outbound_tx().await {
+                                    *active_pub_tx.lock().await = new_tx;
+                                }
+                            }
                         }
                     }
                     WebRtcMediaCommand::Close => {
+                        router_task.abort();
+                        if screen_announced {
+                            let _ = bbb_client.camera_broadcast_stop(&screen_stream_name).await;
+                        }
                         if cam_announced {
                             let _ = bbb_client.camera_broadcast_stop(&cam_stream_name).await;
                         }
@@ -799,7 +876,29 @@ impl BbbBackend {
             Arc::new(Mutex::new(None));
         let remote_screen_bg = Arc::clone(&remote_screen_handle);
         let remote_cam_task = tokio::spawn(async move {
-            while let Ok(ev) = bbb_events.recv().await {
+            // Seed with already-active remote cameras & screenshare so late-starting media bridges
+            // never miss streams that were started before we joined!
+            let mut initial_events: Vec<BbbEvent> = Vec::new();
+            let existing_cams = bbb_client_view.active_camera_streams().await;
+            if !existing_cams.is_empty() {
+                initial_events.push(BbbEvent::CameraStreamsUpdated(existing_cams));
+            }
+            if bbb_client_view.has_active_screenshare().await {
+                initial_events.push(BbbEvent::ScreenShareStarted {
+                    presenter_id: "presenter".into(),
+                    presenter_name: "Presenter".into(),
+                });
+            }
+            let mut initial_iter = initial_events.into_iter();
+            loop {
+                let ev = if let Some(seed_ev) = initial_iter.next() {
+                    seed_ev
+                } else {
+                    match bbb_events.recv().await {
+                        Ok(ev) => ev,
+                        Err(_) => break,
+                    }
+                };
                 match ev {
                     BbbEvent::ScreenShareStarted { .. } => {
                         if local_sharing_view.load(std::sync::atomic::Ordering::Relaxed)
@@ -854,6 +953,7 @@ impl BbbBackend {
                                             tokio::spawn(async move {
                                                 while let Some(mut sample) = ss_rx.recv().await {
                                                     sample.mid = "screenshare".to_string();
+                                                    sample.label = Some("Screen Share".to_string());
                                                     let _ = fwd.send(sample);
                                                 }
                                             });
@@ -879,6 +979,8 @@ impl BbbBackend {
                         if let Some((sfu, peer)) = remote_screen_bg.lock().await.take() {
                             peer.stop();
                             sfu.close();
+                            let _ = inbound_tx_cam
+                                .send(WebRtcInboundSample::video_ended("screenshare"));
                             info!("Stopped remote BBB 3.0 SFU screen share viewer");
                         }
                     }
@@ -896,10 +998,12 @@ impl BbbBackend {
                                 if let Some((sfu, peer)) = map.remove(&sid) {
                                     peer.stop();
                                     sfu.close();
+                                    let _ = inbound_tx_cam
+                                        .send(WebRtcInboundSample::video_ended(sid));
                                 }
                             }
                         }
-                        for (stream_id, user_id, _user_name) in streams {
+                        for (stream_id, user_id, user_name) in streams {
                             if user_id == self_uid_view || stream_id.starts_with(&self_uid_view) {
                                 continue;
                             }
@@ -939,9 +1043,15 @@ impl BbbBackend {
                                 std::mem::replace(&mut handle.inbound_rx, mpsc::channel(1).1);
                             let fwd = inbound_tx_cam.clone();
                             let sid_tag = stream_id.clone();
+                            let label_tag = if user_name.trim().is_empty() {
+                                "Participant".to_string()
+                            } else {
+                                user_name
+                            };
                             tokio::spawn(async move {
                                 while let Some(mut sample) = cam_rx.recv().await {
                                     sample.mid = sid_tag.clone();
+                                    sample.label = Some(label_tag.clone());
                                     let _ = fwd.send(sample);
                                 }
                             });
