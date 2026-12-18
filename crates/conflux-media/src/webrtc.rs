@@ -5,12 +5,17 @@
 //! LiveKit, and future Jitsi / Matrix / WebRTC protocols) with zero extra C `-dev` dependencies.
 
 use crate::error::{MediaError, Result};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
-use str0m::media::{Direction, MediaKind, Mid};
+use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::Receive;
 use str0m::{Candidate, Event, Input, Output, Rtc};
 use tokio::net::UdpSocket;
@@ -42,6 +47,14 @@ pub struct WebRtcSessionConfig {
     /// Bind address for the local UDP ICE socket (use `127.0.0.1:0` for loopback tests,
     /// `0.0.0.0:0` for real network sessions).
     pub bind_addr: SocketAddr,
+    /// Optional explicit SDP `a=msid:<stream_id> <track_id>` for audio (used by LiveKit `AddTrack.cid`).
+    pub audio_stream_id: Option<String>,
+    pub audio_track_id: Option<String>,
+    /// Optional explicit SDP `a=msid:<stream_id> <track_id>` for video (used by LiveKit `AddTrack.cid`).
+    pub video_stream_id: Option<String>,
+    pub video_track_id: Option<String>,
+    /// Restrict offered codecs to Opus (audio) + VP8 (video) so GStreamer encoders match 1:1.
+    pub opus_vp8_only: bool,
 }
 
 impl Default for WebRtcSessionConfig {
@@ -51,6 +64,11 @@ impl Default for WebRtcSessionConfig {
             video: true,
             direction: WebRtcDirection::SendRecv,
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            audio_stream_id: None,
+            audio_track_id: None,
+            video_stream_id: None,
+            video_track_id: None,
+            opus_vp8_only: false,
         }
     }
 }
@@ -65,6 +83,8 @@ pub struct WebRtcOutboundSample {
 #[derive(Debug, Clone)]
 pub struct WebRtcInboundSample {
     pub kind: WebRtcMediaKind,
+    pub mid: String,
+    pub codec: String,
     pub data: Vec<u8>,
 }
 
@@ -98,6 +118,10 @@ pub struct WebRtcHandle {
     control_tx: mpsc::Sender<WebRtcControl>,
     connected: Arc<AtomicBool>,
     rx_samples: Arc<AtomicU64>,
+    rx_audio_samples: Arc<AtomicU64>,
+    rx_video_samples: Arc<AtomicU64>,
+    tx_audio_samples: Arc<AtomicU64>,
+    tx_video_samples: Arc<AtomicU64>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -108,6 +132,22 @@ impl WebRtcHandle {
 
     pub fn rx_sample_count(&self) -> u64 {
         self.rx_samples.load(Ordering::Relaxed)
+    }
+
+    pub fn rx_audio_count(&self) -> u64 {
+        self.rx_audio_samples.load(Ordering::Relaxed)
+    }
+
+    pub fn rx_video_count(&self) -> u64 {
+        self.rx_video_samples.load(Ordering::Relaxed)
+    }
+
+    pub fn tx_audio_count(&self) -> u64 {
+        self.tx_audio_samples.load(Ordering::Relaxed)
+    }
+
+    pub fn tx_video_count(&self) -> u64 {
+        self.tx_video_samples.load(Ordering::Relaxed)
     }
 
     /// Feeds a Trickle ICE candidate (`candidate:...` or `a=candidate:...`) to the running peer.
@@ -168,7 +208,15 @@ impl WebRtcPeer {
         let local_ip = discover_local_ip(cfg.bind_addr);
         let local_addr = SocketAddr::new(local_ip, raw_local.port());
 
-        let mut rtc = Rtc::new(Instant::now());
+        let mut rtc = if cfg.opus_vp8_only {
+            Rtc::builder()
+                .clear_codecs()
+                .enable_opus(true, false)
+                .enable_vp8(true)
+                .build(Instant::now())
+        } else {
+            Rtc::new(Instant::now())
+        };
         let cand = Candidate::host(local_addr, "udp")
             .map_err(|e| MediaError::Pipeline(format!("WebRTC host candidate failed: {e}")))?;
         rtc.add_local_candidate(cand);
@@ -176,12 +224,24 @@ impl WebRtcPeer {
         let mut change = rtc.sdp_api();
         let dir = cfg.direction.to_str0m();
         let audio_mid = if cfg.audio {
-            Some(change.add_media(MediaKind::Audio, dir, None, None, None))
+            Some(change.add_media(
+                MediaKind::Audio,
+                dir,
+                cfg.audio_stream_id.clone(),
+                cfg.audio_track_id.clone(),
+                None,
+            ))
         } else {
             None
         };
         let video_mid = if cfg.video {
-            Some(change.add_media(MediaKind::Video, dir, None, None, None))
+            Some(change.add_media(
+                MediaKind::Video,
+                dir,
+                cfg.video_stream_id.clone(),
+                cfg.video_track_id.clone(),
+                None,
+            ))
         } else {
             None
         };
@@ -267,6 +327,14 @@ impl WebRtcPeer {
         Ok(())
     }
 
+    pub fn audio_mid_str(&self) -> Option<String> {
+        self.audio_mid.map(|m| m.to_string())
+    }
+
+    pub fn video_mid_str(&self) -> Option<String> {
+        self.video_mid.map(|m| m.to_string())
+    }
+
     /// Starts the async ICE + DTLS-SRTP + media I/O pump loop.
     pub fn start(mut self) -> WebRtcHandle {
         let local_addr = self.local_addr;
@@ -277,11 +345,23 @@ impl WebRtcPeer {
         let connected_bg = Arc::clone(&connected);
         let rx_samples = Arc::new(AtomicU64::new(0));
         let rx_samples_bg = Arc::clone(&rx_samples);
+        let rx_audio_samples = Arc::new(AtomicU64::new(0));
+        let rx_audio_bg = Arc::clone(&rx_audio_samples);
+        let rx_video_samples = Arc::new(AtomicU64::new(0));
+        let rx_video_bg = Arc::clone(&rx_video_samples);
+        let tx_audio_samples = Arc::new(AtomicU64::new(0));
+        let tx_audio_bg = Arc::clone(&tx_audio_samples);
+        let tx_video_samples = Arc::new(AtomicU64::new(0));
+        let tx_video_bg = Arc::clone(&tx_video_samples);
 
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
             let mut audio_ts: u64 = 0;
             let mut video_ts: u64 = 0;
+            let mut tx_pkts: u64 = 0;
+            let mut rx_pkts: u64 = 0;
+            let mut audio_mids: HashSet<Mid> = self.audio_mid.into_iter().collect();
+            let mut video_mids: HashSet<Mid> = self.video_mid.into_iter().collect();
 
             loop {
                 // Drain all str0m outputs until next timeout
@@ -289,7 +369,13 @@ impl WebRtcPeer {
                     match self.rtc.poll_output() {
                         Ok(Output::Timeout(t)) => break t,
                         Ok(Output::Transmit(t)) => {
-                            let _ = self.socket.send_to(&t.contents, t.destination).await;
+                            tx_pkts += 1;
+                            if tx_pkts <= 5 {
+                                debug!(%local_addr, dest = %t.destination, bytes = t.contents.len(), "WebRTC UDP TX");
+                            }
+                            if let Err(e) = self.socket.send_to(&t.contents, t.destination).await {
+                                debug!(dest = %t.destination, error = %e, "WebRTC UDP send_to error");
+                            }
                         }
                         Ok(Output::Event(ev)) => match ev {
                             Event::Connected => {
@@ -297,28 +383,39 @@ impl WebRtcPeer {
                                 connected_bg.store(true, Ordering::Relaxed);
                             }
                             Event::IceConnectionStateChange(st) => {
-                                debug!(?st, "WebRTC ICE state change");
+                                debug!(%local_addr, ?st, "WebRTC ICE state change");
                             }
                             Event::MediaAdded(m) => {
                                 match m.kind {
                                     MediaKind::Audio => {
                                         self.audio_mid.get_or_insert(m.mid);
+                                        audio_mids.insert(m.mid);
                                     }
                                     MediaKind::Video => {
                                         self.video_mid.get_or_insert(m.mid);
+                                        video_mids.insert(m.mid);
+                                        if let Some(mut writer) = self.rtc.writer(m.mid) {
+                                            let _ = writer.request_keyframe(None, KeyframeRequestKind::Pli);
+                                        }
                                     }
                                 }
-                                debug!(mid = ?m.mid, kind = ?m.kind, "WebRTC remote media added");
+                                info!(mid = %m.mid, kind = ?m.kind, "WebRTC remote media added");
                             }
                             Event::MediaData(data) => {
-                                let kind = if Some(data.mid) == self.audio_mid {
+                                let kind = if audio_mids.contains(&data.mid) {
+                                    rx_audio_bg.fetch_add(1, Ordering::Relaxed);
                                     WebRtcMediaKind::Audio
                                 } else {
+                                    video_mids.insert(data.mid);
+                                    rx_video_bg.fetch_add(1, Ordering::Relaxed);
                                     WebRtcMediaKind::Video
                                 };
+                                let codec = format!("{:?}", data.params.spec().codec);
                                 rx_samples_bg.fetch_add(1, Ordering::Relaxed);
                                 let _ = inbound_tx.try_send(WebRtcInboundSample {
                                     kind,
+                                    mid: data.mid.to_string(),
+                                    codec,
                                     data: data.data.to_vec(),
                                 });
                             }
@@ -343,6 +440,10 @@ impl WebRtcPeer {
                     res = self.socket.recv_from(&mut buf) => {
                         match res {
                             Ok((n, source)) => {
+                                rx_pkts += 1;
+                                if rx_pkts <= 5 {
+                                    debug!(%local_addr, %source, bytes = n, "WebRTC UDP RX");
+                                }
                                 if let Ok(recv) = Receive::new(
                                     str0m::net::Protocol::Udp,
                                     source,
@@ -362,7 +463,9 @@ impl WebRtcPeer {
                         match ctrl {
                             WebRtcControl::AddRemoteCandidate(cand_sdp) => {
                                 if let Err(e) = self.add_remote_candidate(&cand_sdp) {
-                                    debug!(error = %e, "Ignoring invalid trickle ICE candidate");
+                                    warn!(error = %e, %cand_sdp, "Ignoring invalid trickle ICE candidate");
+                                } else {
+                                    let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
                                 }
                             }
                             WebRtcControl::AcceptReoffer { offer_sdp, reply } => {
@@ -396,13 +499,26 @@ impl WebRtcPeer {
                             && let Some(media) = self.rtc.media(mid)
                             && let Some(pt) = media.remote_pts().first().copied()
                             && let Some(writer) = self.rtc.writer(mid)
+                            && writer
+                                .write(
+                                    pt,
+                                    Instant::now(),
+                                    str0m::media::MediaTime::new(
+                                        ts,
+                                        str0m::media::Frequency::new(clock_hz).unwrap(),
+                                    ),
+                                    sample.data,
+                                )
+                                .is_ok()
                         {
-                            let _ = writer.write(
-                                pt,
-                                Instant::now(),
-                                str0m::media::MediaTime::new(ts, str0m::media::Frequency::new(clock_hz).unwrap()),
-                                sample.data,
-                            );
+                            match sample.kind {
+                                WebRtcMediaKind::Audio => {
+                                    tx_audio_bg.fetch_add(1, Ordering::Relaxed);
+                                }
+                                WebRtcMediaKind::Video => {
+                                    tx_video_bg.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
                         }
                     }
                 }
@@ -416,9 +532,307 @@ impl WebRtcPeer {
             control_tx,
             connected,
             rx_samples,
+            rx_audio_samples,
+            rx_video_samples,
+            tx_audio_samples,
+            tx_video_samples,
             task,
         }
     }
+}
+
+/// Running GStreamer pipelines encoding synthetic 440Hz Opus audio & animated VP8 video frames
+/// directly into a [`WebRtcHandle::outbound_tx`] channel (for live & headless WebRTC tests).
+pub struct SyntheticWebRtcProducer {
+    audio_pipeline: Option<gst::Pipeline>,
+    video_pipeline: Option<gst::Pipeline>,
+}
+
+impl SyntheticWebRtcProducer {
+    pub fn start(
+        outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
+        audio: bool,
+        video: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<Self> {
+        let audio_pipeline = if audio {
+            let desc = "audiotestsrc is-live=true wave=sine freq=440 volume=0.25 ! \
+                        audio/x-raw,format=S16LE,rate=48000,channels=2 ! \
+                        opusenc bitrate=64000 frame-size=20 ! \
+                        appsink name=sink sync=false max-buffers=8 drop=true";
+            let pipeline = gst::parse::launch(desc)
+                .map_err(|e| MediaError::Pipeline(format!("Opus producer pipeline error: {e}")))?
+                .downcast::<gst::Pipeline>()
+                .map_err(|_| MediaError::Pipeline("Opus producer is not a Pipeline".into()))?;
+            let sink = pipeline
+                .by_name("sink")
+                .ok_or_else(|| MediaError::Pipeline("Missing Opus appsink".into()))?
+                .downcast::<gst_app::AppSink>()
+                .map_err(|_| MediaError::Pipeline("Opus sink is not an AppSink".into()))?;
+            let tx = outbound_tx.clone();
+            sink.set_callbacks(
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |appsink| {
+                        let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                        let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                        let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
+                        let _ = tx.try_send(WebRtcOutboundSample {
+                            kind: WebRtcMediaKind::Audio,
+                            data: map.as_slice().to_vec(),
+                            duration_ms: 20,
+                        });
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build(),
+            );
+            pipeline
+                .set_state(gst::State::Playing)
+                .map_err(|e| MediaError::Pipeline(format!("Opus producer start failed: {e}")))?;
+            Some(pipeline)
+        } else {
+            None
+        };
+
+        let video_pipeline = if video {
+            let frame_ms = (1000 / fps.max(1)).max(1);
+            let desc = format!(
+                "videotestsrc is-live=true pattern=ball ! \
+                 video/x-raw,format=I420,width={width},height={height},framerate={fps}/1 ! \
+                 vp8enc deadline=1 keyframe-max-dist={fps} target-bitrate=450000 ! \
+                 appsink name=sink sync=false max-buffers=4 drop=true"
+            );
+            let pipeline = gst::parse::launch(&desc)
+                .map_err(|e| MediaError::Pipeline(format!("VP8 producer pipeline error: {e}")))?
+                .downcast::<gst::Pipeline>()
+                .map_err(|_| MediaError::Pipeline("VP8 producer is not a Pipeline".into()))?;
+            let sink = pipeline
+                .by_name("sink")
+                .ok_or_else(|| MediaError::Pipeline("Missing VP8 appsink".into()))?
+                .downcast::<gst_app::AppSink>()
+                .map_err(|_| MediaError::Pipeline("VP8 sink is not an AppSink".into()))?;
+            let tx = outbound_tx;
+            sink.set_callbacks(
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |appsink| {
+                        let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                        let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                        let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
+                        let _ = tx.try_send(WebRtcOutboundSample {
+                            kind: WebRtcMediaKind::Video,
+                            data: map.as_slice().to_vec(),
+                            duration_ms: frame_ms,
+                        });
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build(),
+            );
+            pipeline
+                .set_state(gst::State::Playing)
+                .map_err(|e| MediaError::Pipeline(format!("VP8 producer start failed: {e}")))?;
+            Some(pipeline)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            audio_pipeline,
+            video_pipeline,
+        })
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(p) = self.audio_pipeline.take() {
+            let _ = p.set_state(gst::State::Null);
+        }
+        if let Some(p) = self.video_pipeline.take() {
+            let _ = p.set_state(gst::State::Null);
+        }
+    }
+}
+
+impl Drop for SyntheticWebRtcProducer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Decodes raw Opus audio packets received from WebRTC via GStreamer (`opusdec`) and returns
+/// `(decoded_pcm_samples, normalized_rms)` so tests can mathematically verify non-silent audio.
+pub fn decode_opus_packets_rms(packets: &[Vec<u8>]) -> Result<(usize, f64)> {
+    if packets.is_empty() {
+        return Ok((0, 0.0));
+    }
+    let desc = "appsrc name=src format=time caps=audio/x-opus,channel-mapping-family=0 ! \
+                opusparse ! opusdec ! audioconvert ! \
+                audio/x-raw,format=S16LE,channels=1,rate=48000 ! \
+                appsink name=sink sync=false";
+    let pipeline = gst::parse::launch(desc)
+        .map_err(|e| MediaError::Pipeline(format!("Opus decode pipeline error: {e}")))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| MediaError::Pipeline("Opus decode is not a Pipeline".into()))?;
+    let src = pipeline
+        .by_name("src")
+        .ok_or_else(|| MediaError::Pipeline("Missing Opus appsrc".into()))?
+        .downcast::<gst_app::AppSrc>()
+        .map_err(|_| MediaError::Pipeline("Opus src is not an AppSrc".into()))?;
+    let sink = pipeline
+        .by_name("sink")
+        .ok_or_else(|| MediaError::Pipeline("Missing Opus appsink".into()))?
+        .downcast::<gst_app::AppSink>()
+        .map_err(|_| MediaError::Pipeline("Opus sink is not an AppSink".into()))?;
+
+    pipeline
+        .set_state(gst::State::Playing)
+        .map_err(|e| MediaError::Pipeline(format!("Opus decode start failed: {e}")))?;
+
+    for (idx, pkt) in packets.iter().enumerate() {
+        let mut buf = gst::Buffer::from_slice(pkt.clone());
+        if let Some(b) = buf.get_mut() {
+            b.set_pts(gst::ClockTime::from_mseconds(idx as u64 * 20));
+            b.set_duration(gst::ClockTime::from_mseconds(20));
+        }
+        let _ = src.push_buffer(buf);
+    }
+    let _ = src.end_of_stream();
+
+    let mut sum_sq = 0.0f64;
+    let mut total_samples = 0usize;
+    while let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(500)) {
+        if let Some(buf) = sample.buffer()
+            && let Ok(map) = buf.map_readable()
+        {
+            for &[lo, hi] in map.as_slice().as_chunks::<2>().0 {
+                let s = i16::from_le_bytes([lo, hi]) as f64 / 32768.0;
+                sum_sq += s * s;
+                total_samples += 1;
+            }
+        }
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+    let rms = if total_samples > 0 {
+        (sum_sq / total_samples as f64).sqrt()
+    } else {
+        0.0
+    };
+    Ok((total_samples, rms))
+}
+
+/// Decodes raw WebRTC video frames (`Vp8`, `Vp9`, or `H264`) via GStreamer, measures
+/// decoded frame dimensions & mean brightness, and writes the sharpest non-black frame to `out_png`.
+pub fn decode_video_frames_to_png(
+    codec: &str,
+    frames: &[Vec<u8>],
+    out_png: &Path,
+) -> Result<(u32, u32, usize, f64)> {
+    if frames.is_empty() {
+        return Ok((0, 0, 0, 0.0));
+    }
+    let (caps, decoder) = match codec.to_ascii_lowercase().as_str() {
+        s if s.contains("h264") => (
+            "video/x-h264,stream-format=byte-stream,alignment=au",
+            "h264parse ! avdec_h264",
+        ),
+        s if s.contains("vp9") => ("video/x-vp9", "vp9dec"),
+        _ => ("video/x-vp8", "vp8dec"),
+    };
+    let desc = format!(
+        "appsrc name=src format=time caps={caps} ! {decoder} ! videoconvert ! \
+         video/x-raw,format=RGB ! appsink name=sink sync=false"
+    );
+    let pipeline = gst::parse::launch(&desc)
+        .map_err(|e| MediaError::Pipeline(format!("Video decode pipeline ({codec}) error: {e}")))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| MediaError::Pipeline("Video decode is not a Pipeline".into()))?;
+    let src = pipeline
+        .by_name("src")
+        .ok_or_else(|| MediaError::Pipeline("Missing video appsrc".into()))?
+        .downcast::<gst_app::AppSrc>()
+        .map_err(|_| MediaError::Pipeline("Video src is not an AppSrc".into()))?;
+    let sink = pipeline
+        .by_name("sink")
+        .ok_or_else(|| MediaError::Pipeline("Missing video appsink".into()))?
+        .downcast::<gst_app::AppSink>()
+        .map_err(|_| MediaError::Pipeline("Video sink is not an AppSink".into()))?;
+
+    pipeline
+        .set_state(gst::State::Playing)
+        .map_err(|e| MediaError::Pipeline(format!("Video decode start failed: {e}")))?;
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let mut buf = gst::Buffer::from_slice(frame.clone());
+        if let Some(b) = buf.get_mut() {
+            b.set_pts(gst::ClockTime::from_mseconds(idx as u64 * 50));
+            b.set_duration(gst::ClockTime::from_mseconds(50));
+        }
+        let _ = src.push_buffer(buf);
+    }
+    let _ = src.end_of_stream();
+
+    let mut decoded_count = 0usize;
+    let mut best_w = 0u32;
+    let mut best_h = 0u32;
+    let mut best_luma = 0.0f64;
+    let mut best_rgb: Option<Vec<u8>> = None;
+
+    while let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(500)) {
+        if let Some(caps) = sample.caps()
+            && let Some(s) = caps.structure(0)
+            && let (Ok(w), Ok(h)) = (s.get::<i32>("width"), s.get::<i32>("height"))
+            && let Some(buf) = sample.buffer()
+            && let Ok(map) = buf.map_readable()
+        {
+            decoded_count += 1;
+            let bytes = map.as_slice();
+            let mean: f64 = if !bytes.is_empty() {
+                bytes.iter().map(|&b| b as f64).sum::<f64>() / bytes.len() as f64
+            } else {
+                0.0
+            };
+            if mean >= best_luma {
+                best_luma = mean;
+                best_w = w as u32;
+                best_h = h as u32;
+                best_rgb = Some(bytes.to_vec());
+            }
+        }
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+
+    if let Some(rgb) = best_rgb
+        && best_w > 0
+        && best_h > 0
+    {
+        if let Some(parent) = out_png.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // Encode RGB frame to PNG using GStreamer pngenc
+        let enc_desc = format!(
+            "appsrc name=src caps=video/x-raw,format=RGB,width={best_w},height={best_h},framerate=1/1 ! \
+             pngenc ! filesink location={}",
+            out_png.display()
+        );
+        if let Ok(enc_elem) = gst::parse::launch(&enc_desc)
+            && let Ok(enc_pipe) = enc_elem.downcast::<gst::Pipeline>()
+            && let Some(enc_src) = enc_pipe
+                .by_name("src")
+                .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+        {
+            let _ = enc_pipe.set_state(gst::State::Playing);
+            let _ = enc_src.push_buffer(gst::Buffer::from_slice(rgb));
+            let _ = enc_src.end_of_stream();
+            if let Some(bus) = enc_pipe.bus() {
+                let _ = bus.timed_pop_filtered(
+                    gst::ClockTime::from_seconds(3),
+                    &[gst::MessageType::Eos, gst::MessageType::Error],
+                );
+            }
+            let _ = enc_pipe.set_state(gst::State::Null);
+        }
+    }
+
+    Ok((best_w, best_h, decoded_count, best_luma))
 }
 
 #[cfg(test)]
@@ -434,6 +848,7 @@ mod tests {
             video: true,
             direction: WebRtcDirection::SendRecv,
             bind_addr: loopback,
+            ..Default::default()
         })
         .await
         .expect("create WebRTC offerer");

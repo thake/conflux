@@ -197,13 +197,23 @@ impl BbbLiveKitClient {
 
     /// Connects to a LiveKit RTC signaling endpoint and completes the initial `JoinResponse`.
     pub async fn connect(livekit_url: &str, token: &str) -> Result<(Self, LiveKitJoinInfo)> {
+        let (client, info, _rx) = Self::connect_with_events(livekit_url, token).await?;
+        Ok((client, info))
+    }
+
+    /// Connects to a LiveKit RTC signaling endpoint and returns a pre-subscribed event receiver
+    /// so no immediate post-`JoinResponse` `Offer` or `Trickle` frames are ever missed.
+    pub async fn connect_with_events(
+        livekit_url: &str,
+        token: &str,
+    ) -> Result<(Self, LiveKitJoinInfo, broadcast::Receiver<LiveKitEvent>)> {
         let rtc_url = Self::build_rtc_url(livekit_url, token, true)?;
         let (ws_stream, _) = tokio_tungstenite::connect_async(&rtc_url)
             .await
             .map_err(|e| BbbError::WebSocket(format!("LiveKit WS connect failed: {e}")))?;
         let (mut ws_sink, mut ws_source) = ws_stream.split();
 
-        let (events_tx, _) = broadcast::channel(256);
+        let (events_tx, events_rx) = broadcast::channel(256);
         let mut buffered_events: Vec<LiveKitEvent> = Vec::new();
 
         // Wait for LiveKit `SignalResponse::Join`
@@ -348,6 +358,7 @@ impl BbbLiveKitClient {
                 task,
             },
             join_info,
+            events_rx,
         ))
     }
 
@@ -367,11 +378,21 @@ impl BbbLiveKitClient {
 
     /// Sends an SDP offer for the Publisher PeerConnection.
     pub async fn send_offer(&self, sdp: &str, id: u32) -> Result<()> {
+        self.send_offer_with_mids(sdp, id, HashMap::new()).await
+    }
+
+    /// Sends an SDP offer for the Publisher PeerConnection with explicit `mid -> cid` track mapping.
+    pub async fn send_offer_with_mids(
+        &self,
+        sdp: &str,
+        id: u32,
+        mid_to_track_id: HashMap<String, String>,
+    ) -> Result<()> {
         self.send_signal(lk::signal_request::Message::Offer(lk::SessionDescription {
             r#type: "offer".into(),
             sdp: sdp.to_string(),
             id,
-            mid_to_track_id: HashMap::new(),
+            mid_to_track_id,
         }))
         .await
     }
@@ -425,6 +446,19 @@ impl BbbLiveKitClient {
         let (tx, rx) = oneshot::channel();
         self.pending_tracks.lock().await.insert(cid.to_string(), tx);
 
+        let layers = if kind == LiveKitTrackKind::Video && width > 0 && height > 0 {
+            vec![lk::VideoLayer {
+                quality: lk::VideoQuality::High as i32,
+                width,
+                height,
+                bitrate: 500_000,
+                ssrc: 0,
+                ..Default::default()
+            }]
+        } else {
+            Vec::new()
+        };
+
         self.send_signal(lk::signal_request::Message::AddTrack(lk::AddTrackRequest {
             cid: cid.to_string(),
             name: name.to_string(),
@@ -433,6 +467,7 @@ impl BbbLiveKitClient {
             height,
             muted: false,
             source: source.to_proto(),
+            layers,
             ..Default::default()
         }))
         .await?;

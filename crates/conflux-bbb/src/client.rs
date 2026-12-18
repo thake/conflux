@@ -217,6 +217,10 @@ impl BbbClient {
         self.shared.read().await.is_moderator
     }
 
+    pub async fn self_user_id(&self) -> Option<String> {
+        self.shared.read().await.self_user_id.clone()
+    }
+
     pub async fn probe(&self, raw_url: &str) -> Result<BbbProbeInfo> {
         let parsed = BbbMeetingUrl::parse(raw_url)?;
         if parsed.session_token.is_some() {
@@ -628,6 +632,45 @@ impl BbbClient {
         self.execute_mutation(
             "mutation UserSetRaiseHand($raiseHand: Boolean!) { userSetRaiseHand(raiseHand: $raiseHand) }",
             json!({ "raiseHand": raised }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Mutes or unmutes the local user's voice state in BBB 3.0/4.0 GraphQL (`userSetMuted`).
+    pub async fn set_audio_muted(&self, muted: bool) -> Result<()> {
+        self.execute_mutation(
+            "mutation UserSetMuted($muted: Boolean!) { userSetMuted(muted: $muted) }",
+            json!({ "muted": muted }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Announces a published camera or screenshare LiveKit/SFU stream to BBB 3.0/4.0 GraphQL.
+    pub async fn camera_broadcast_start(
+        &self,
+        stream: &str,
+        content_type: &str,
+        has_audio: bool,
+    ) -> Result<()> {
+        self.execute_mutation(
+            "mutation CameraBroadcastStart($stream: String!, $contentType: String!, $hasAudio: Boolean!) { cameraBroadcastStart(stream: $stream, contentType: $contentType, hasAudio: $hasAudio) }",
+            json!({
+                "stream": stream,
+                "contentType": content_type,
+                "hasAudio": has_audio,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Stops a previously announced camera or screenshare stream in BBB 3.0/4.0 GraphQL.
+    pub async fn camera_broadcast_stop(&self, stream: &str) -> Result<()> {
+        self.execute_mutation(
+            "mutation CameraBroadcastStop($stream: String!) { cameraBroadcastStop(stream: $stream) }",
+            json!({ "stream": stream }),
         )
         .await?;
         Ok(())
