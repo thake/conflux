@@ -705,6 +705,8 @@ fn headless_gtk4_ui_live_bbb_40_e2e() {
             String::from_utf8_lossy(&output.stderr),
         );
     }
+    println!("--- stdout ---\n{}", String::from_utf8_lossy(&output.stdout));
+    println!("--- stderr ---\n{}", String::from_utf8_lossy(&output.stderr));
 
     assert!(
         snap_path.exists() && std::fs::metadata(&snap_path).unwrap().len() > 10_000,

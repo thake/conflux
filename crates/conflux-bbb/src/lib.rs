@@ -26,7 +26,7 @@ pub use livekit::{
 pub use mock_server::{
     start_bbb_mock_server, BbbMockConfig, BbbMockServerMode, RunningBbbMockServer,
 };
-pub use sfu::{BbbSfuClient, SfuEvent, SfuMediaType, SfuRole};
+pub use sfu::{BbbSfuClient, SfuEvent, SfuMediaType, SfuRole, SfuScreenshareParams};
 pub use url::BbbMeetingUrl;
 pub use version::{BbbGeneration, BbbMediaBridge, BbbMediaBridges, BbbServerVersion};
 pub use whiteboard::{BbbColor, BbbWhiteboardShape, BbbWhiteboardShapeKind};

@@ -152,6 +152,7 @@ pub enum BbbEvent {
     PresentationUpdated(BbbPresentationSlide),
     PresentationCleared,
     PollUpdated(Option<BbbPoll>),
+    CameraStreamsUpdated(Vec<(String, String, String)>),
     ServerInfo {
         version: BbbServerVersion,
         bridges: BbbMediaBridges,
@@ -180,12 +181,17 @@ struct ActiveConnection {
 #[derive(Default)]
 struct SharedBbbState {
     self_user_id: Option<String>,
+    self_display_name: Option<String>,
     is_moderator: bool,
+    is_presenter: bool,
+    meeting_id: Option<String>,
+    voice_conf: Option<String>,
     join_sent: bool,
     in_meeting_subscribed: bool,
     livekit_v4_sub_id: Option<String>,
     livekit_v3_fallback_sent: bool,
     session_token: Option<String>,
+    ws_cookie: Option<String>,
     ws_sfu_url: Option<String>,
     ws_livekit_url: Option<String>,
     livekit_token: Option<String>,
@@ -233,6 +239,34 @@ impl BbbClient {
 
     pub async fn is_moderator(&self) -> bool {
         self.shared.read().await.is_moderator
+    }
+
+    pub async fn is_presenter(&self) -> bool {
+        self.shared.read().await.is_presenter
+    }
+
+    /// Returns `(meeting_id, voice_conf, user_id, display_name)` required by BBB 3.0
+    /// `bbb-webrtc-sfu` `ScreenshareBroker` (`internalMeetingId`, `voiceBridge`, `callerName`, `userName`).
+    pub async fn screenshare_context(&self) -> Option<(String, String, String, String)> {
+        let s = self.shared.read().await;
+        Some((
+            s.meeting_id.clone()?,
+            s.voice_conf.clone()?,
+            s.self_user_id.clone()?,
+            s.self_display_name
+                .clone()
+                .unwrap_or_else(|| "Conflux User".into()),
+        ))
+    }
+
+    /// Assigns presenter role (required to start screen sharing in BBB 3.0; moderator-only).
+    pub async fn set_presenter(&self, user_id: &str) -> Result<()> {
+        self.execute_mutation(
+            "mutation UserSetPresenter($userId: String!) { userSetPresenter(userId: $userId) }",
+            json!({ "userId": user_id }),
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn self_user_id(&self) -> Option<String> {
@@ -341,8 +375,14 @@ impl BbbClient {
             if let Some(tok) = resolved_token {
                 tok
             } else {
-                // 2. Fallback: follow Greenlight v2 / direct BBB API join redirect
-                let join_url = if parsed.raw.contains('?') {
+                // 2. Fallback: follow direct signed `/bigbluebutton/api/join?...&checksum=...`
+                //    or Greenlight v2 redirect. Never mutate signed BBB API URLs (appending
+                //    `&name=` invalidates the SHA checksum!).
+                let is_signed_api_join = parsed.raw.contains("checksum=")
+                    || parsed.raw.contains("/bigbluebutton/api/join");
+                let join_url = if is_signed_api_join {
+                    parsed.raw.clone()
+                } else if parsed.raw.contains('?') {
                     format!("{}&name={}", parsed.raw, urlencoding_simple(display_name))
                 } else {
                     format!("{}?name={}", parsed.raw, urlencoding_simple(display_name))
@@ -495,6 +535,7 @@ impl BbbClient {
             let mut s = self.shared.write().await;
             *s = SharedBbbState {
                 session_token: Some(session_token.clone()),
+                ws_cookie: ws_cookie.clone(),
                 ws_sfu_url: Some(parsed.ws_sfu_url.clone()),
                 ws_livekit_url: Some(parsed.ws_livekit_url.clone()),
                 server_version: server_version.clone(),
@@ -701,6 +742,10 @@ impl BbbClient {
             (Some(u), Some(t)) => Ok((u.clone(), t.clone())),
             _ => Err(BbbError::NotConnected),
         }
+    }
+
+    pub async fn sfu_cookie(&self) -> Option<String> {
+        self.shared.read().await.ws_cookie.clone()
     }
 
     /// Returns the detected BigBlueButton server version (3.0, 4.0+, etc.).
@@ -1106,8 +1151,14 @@ async fn handle_graphql_frame(
             let (changed, should_subscribe_in_meeting, generation) = {
                 let mut s = shared.write().await;
                 s.self_user_id = uid;
+                if let Some(name) = u.get("name").and_then(Value::as_str)
+                    && !name.trim().is_empty()
+                {
+                    s.self_display_name = Some(name.to_string());
+                }
                 s.is_moderator = role.eq_ignore_ascii_case("MODERATOR")
                     || u.get("isModerator").and_then(Value::as_bool).unwrap_or(false);
+                s.is_presenter = u.get("presenter").and_then(Value::as_bool).unwrap_or(false);
                 let sub_now = new_state == BbbState::Connected && !s.in_meeting_subscribed;
                 if sub_now {
                     s.in_meeting_subscribed = true;
@@ -1149,7 +1200,12 @@ async fn handle_graphql_frame(
                     ),
                     (
                         "MeetingSubscription",
-                        "subscription MeetingSubscription { meeting { audioBridge cameraBridge screenShareBridge screenshare { stream startedAt stoppedAt } breakoutRoomsCommonProperties { durationInSeconds freeJoin } } }",
+                        "subscription MeetingSubscription { meeting { meetingId voiceSettings { voiceConf } audioBridge cameraBridge screenShareBridge breakoutRoomsCommonProperties { durationInSeconds freeJoin } } }",
+                        json!({}),
+                    ),
+                    (
+                        "Screenshare",
+                        "subscription Screenshare { screenshare { contentType hasAudio screenshareConf screenshareId startedAt stoppedAt stream vidHeight vidWidth voiceConf } }",
                         json!({}),
                     ),
                     (
@@ -1159,7 +1215,12 @@ async fn handle_graphql_frame(
                     ),
                     (
                         "PollSubscription",
-                        "subscription PollSubscription { poll(order_by: {createdAt: desc}, limit: 1) { pollId questionText multipleResponses ended published options { optionId optionDesc pollResponsesCount } } }",
+                        "subscription PollSubscription { poll(order_by: {createdAt: desc}, limit: 1) { pollId questionText multipleResponses ended published options(order_by: {optionId: asc}) { optionId optionDesc } responses(order_by: {optionId: asc}) { optionDesc optionResponsesCount } } }",
+                        json!({}),
+                    ),
+                    (
+                        "UserCameraSubscription",
+                        "subscription UserCameraSubscription { user_camera { streamId userId user { name } } }",
                         json!({}),
                     ),
                 ] {
@@ -1528,6 +1589,16 @@ async fn handle_graphql_frame(
         let mut updated = false;
         let snapshot = {
             let mut s = shared.write().await;
+            if let Some(mid) = m.get("meetingId").and_then(Value::as_str)
+                && !mid.is_empty()
+            {
+                s.meeting_id = Some(mid.to_string());
+            }
+            if let Some(vc) = m.pointer("/voiceSettings/voiceConf").and_then(Value::as_str)
+                && !vc.is_empty()
+            {
+                s.voice_conf = Some(vc.to_string());
+            }
             if let Some(ab) = m.get("audioBridge").and_then(Value::as_str) {
                 let b = BbbMediaBridge::parse(ab);
                 if b != BbbMediaBridge::Unknown && s.media_bridges.audio != b {
@@ -1613,7 +1684,7 @@ async fn handle_graphql_frame(
         }
     }
 
-    // 10. `poll` -> Active BigBlueButton poll & live vote counts
+    // 10. `poll` -> Active BigBlueButton poll & live vote counts (BBB 3.0 stores counts in `responses`)
     if let Some(polls_arr) = data.get("poll").and_then(Value::as_array) {
         let parsed = polls_arr.first().and_then(|p| {
             let id = p.get("pollId").and_then(Value::as_str)?.to_string();
@@ -1628,6 +1699,18 @@ async fn handle_graphql_frame(
                 .unwrap_or(false);
             let ended = p.get("ended").and_then(Value::as_bool).unwrap_or(false);
             let published = p.get("published").and_then(Value::as_bool).unwrap_or(false);
+            let mut resp_counts: HashMap<String, u32> = HashMap::new();
+            if let Some(resps) = p.get("responses").and_then(Value::as_array) {
+                for r in resps {
+                    if let Some(desc) = r.get("optionDesc").and_then(Value::as_str) {
+                        let cnt = r
+                            .get("optionResponsesCount")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as u32;
+                        resp_counts.insert(desc.to_string(), cnt);
+                    }
+                }
+            }
             let options = p
                 .get("options")
                 .and_then(Value::as_array)
@@ -1640,10 +1723,16 @@ async fn handle_graphql_frame(
                                 .and_then(Value::as_str)
                                 .unwrap_or("Option")
                                 .to_string();
-                            let vote_count = o
-                                .get("pollResponsesCount")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0) as u32;
+                            let vote_count = resp_counts
+                                .get(&key)
+                                .copied()
+                                .or_else(|| {
+                                    o.get("optionResponsesCount")
+                                        .or_else(|| o.get("pollResponsesCount"))
+                                        .and_then(Value::as_u64)
+                                        .map(|v| v as u32)
+                                })
+                                .unwrap_or(0);
                             Some(BbbPollOption {
                                 id: oid,
                                 key,
@@ -1665,19 +1754,50 @@ async fn handle_graphql_frame(
         let _ = events_tx.send(BbbEvent::PollUpdated(parsed));
     }
 
-    // 11. `screenshare` (direct or nested under `meeting[0].screenshare`)
+    // 10b. `user_camera` -> Active BBB 3.0 camera streams (`streamId`, `userId`, `user.name`)
+    if let Some(cams) = data.get("user_camera").and_then(Value::as_array) {
+        let streams: Vec<(String, String, String)> = cams
+            .iter()
+            .filter_map(|c| {
+                let sid = c.get("streamId").and_then(Value::as_str)?.to_string();
+                let uid = c
+                    .get("userId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let uname = c
+                    .pointer("/user/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Participant")
+                    .to_string();
+                Some((sid, uid, uname))
+            })
+            .collect();
+        let _ = events_tx.send(BbbEvent::CameraStreamsUpdated(streams));
+    }
+
+    // 11. `screenshare` (official BBB 3.0 `Screenshare` subscription: active when `stoppedAt` is null)
     let ss_opt = data
         .get("screenshare")
         .and_then(Value::as_array)
         .or_else(|| data.pointer("/meeting/0/screenshare").and_then(Value::as_array));
     if let Some(ss) = ss_opt {
-        let active = ss.first();
+        let active = ss.iter().find(|item| {
+            let not_stopped = item.get("stoppedAt").is_none_or(Value::is_null);
+            let has_stream = item
+                .get("stream")
+                .and_then(Value::as_str)
+                .is_some_and(|st| !st.is_empty());
+            not_stopped && (has_stream || item.get("presenterId").is_some())
+        });
         let mut s = shared.write().await;
         if let Some(item) = active {
             if !s.seen_screenshare {
                 s.seen_screenshare = true;
                 let presenter_id = item
-                    .get("presenterId")
+                    .get("stream")
+                    .or_else(|| item.get("screenshareId"))
+                    .or_else(|| item.get("presenterId"))
                     .and_then(Value::as_str)
                     .unwrap_or("presenter")
                     .to_string();

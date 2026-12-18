@@ -313,8 +313,44 @@ async fn handle_sfu_ws(socket: WebSocket) {
                 "start" => {
                     let media_type = v.get("type").and_then(Value::as_str).unwrap_or("audio");
                     let sdp_offer = v.get("sdpOffer").and_then(Value::as_str).unwrap_or("");
-                    // Echo a valid mock WebRTC answer SDP preserving media sections
-                    let sdp_answer = sdp_offer.replace("a=setup:actpass", "a=setup:active");
+                    let sdp_answer = if sdp_offer.is_empty() {
+                        // Server-offered BBB 3.0 fullaudio / video viewer SDP offer
+                        let (m_line, rtpmap, dir) = if media_type == "audio" {
+                            (
+                                "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+                                "a=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1",
+                                "a=sendrecv",
+                            )
+                        } else {
+                            (
+                                "m=video 9 UDP/TLS/RTP/SAVPF 96",
+                                "a=rtpmap:96 VP8/90000",
+                                "a=sendonly",
+                            )
+                        };
+                        format!(
+                            "v=0\r\n\
+                             o=mediasoup-mock 10000 1 IN IP4 127.0.0.1\r\n\
+                             s=-\r\n\
+                             t=0 0\r\n\
+                             a=ice-lite\r\n\
+                             a=group:BUNDLE 0\r\n\
+                             a=msid-semantic: WMS *\r\n\
+                             {m_line}\r\n\
+                             c=IN IP4 127.0.0.1\r\n\
+                             a=mid:0\r\n\
+                             a=ice-ufrag:mockufrag\r\n\
+                             a=ice-pwd:mockpassword123456789012\r\n\
+                             a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
+                             a=setup:actpass\r\n\
+                             {dir}\r\n\
+                             a=rtcp-mux\r\n\
+                             {rtpmap}\r\n"
+                        )
+                    } else {
+                        // Client-offered: echo a valid mock WebRTC answer SDP preserving media sections
+                        sdp_offer.replace("a=setup:actpass", "a=setup:active")
+                    };
                     let _ = sink
                         .send(Message::Text(
                             json!({
@@ -327,16 +363,34 @@ async fn handle_sfu_ws(socket: WebSocket) {
                             .into(),
                         ))
                         .await;
-                    let _ = sink
-                        .send(Message::Text(
-                            json!({
-                                "id": "playStart",
-                                "type": media_type,
-                            })
-                            .to_string()
-                            .into(),
-                        ))
-                        .await;
+                    if !sdp_offer.is_empty() {
+                        let _ = sink
+                            .send(Message::Text(
+                                json!({
+                                    "id": "playStart",
+                                    "type": media_type,
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                }
+                "subscriberAnswer" => {
+                    let media_type = v.get("type").and_then(Value::as_str).unwrap_or("audio");
+                    let ack = if media_type == "audio" {
+                        json!({
+                            "type": "audio",
+                            "id": "webRTCAudioSuccess",
+                            "success": "MEDIA_FLOWING",
+                        })
+                    } else {
+                        json!({
+                            "type": media_type,
+                            "id": "playStart",
+                        })
+                    };
+                    let _ = sink.send(Message::Text(ack.to_string().into())).await;
                 }
                 "stop" => break,
                 _ => {}
@@ -661,6 +715,8 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                                 "payload": {
                                     "data": {
                                         "meeting": [{
+                                            "meetingId": "mock-meeting-id-30",
+                                            "voiceSettings": { "voiceConf": "70001" },
                                             "audioBridge": bridge,
                                             "cameraBridge": bridge,
                                             "screenShareBridge": bridge,
@@ -790,18 +846,33 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                         } else if query.contains("pollCreate") {
                             let pid = vars.get("pollId").and_then(Value::as_str).unwrap_or("poll-1").to_string();
                             let question = vars.get("question").and_then(Value::as_str).unwrap_or("Quick Poll").to_string();
-                            let answers: Vec<Value> = vars
+                            let raw_answers: Vec<String> = vars
                                 .get("answers")
                                 .and_then(Value::as_array)
-                                .cloned()
-                                .unwrap_or_else(|| vec![json!("Yes"), json!("No")])
-                                .into_iter()
+                                .map(|a| {
+                                    a.iter()
+                                        .map(|v| v.as_str().unwrap_or("Option").to_string())
+                                        .collect()
+                                })
+                                .unwrap_or_else(|| vec!["Yes".into(), "No".into()]);
+                            let options: Vec<Value> = raw_answers
+                                .iter()
                                 .enumerate()
-                                .map(|(i, v)| {
+                                .map(|(i, desc)| {
                                     json!({
                                         "optionId": i as u32,
-                                        "optionDesc": v.as_str().unwrap_or("Option"),
-                                        "pollResponsesCount": 0
+                                        "optionDesc": desc,
+                                    })
+                                })
+                                .collect();
+                            let responses: Vec<Value> = raw_answers
+                                .iter()
+                                .enumerate()
+                                .map(|(i, desc)| {
+                                    json!({
+                                        "optionId": i as u32,
+                                        "optionDesc": desc,
+                                        "optionResponsesCount": 0,
                                     })
                                 })
                                 .collect();
@@ -813,7 +884,8 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                                     "multipleResponses": false,
                                     "ended": false,
                                     "published": false,
-                                    "options": answers
+                                    "options": options,
+                                    "responses": responses,
                                 }));
                                 let _ = s.change_tx.send(());
                             }
@@ -831,14 +903,14 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                             {
                                 let mut s = state.write().await;
                                 if let Some(ref mut poll) = s.active_poll
-                                    && let Some(opts) = poll.get_mut("options").and_then(Value::as_array_mut)
+                                    && let Some(resps) = poll.get_mut("responses").and_then(Value::as_array_mut)
                                 {
-                                    for o in opts {
-                                        if let Some(oid) = o.get("optionId").and_then(Value::as_u64)
+                                    for r in resps {
+                                        if let Some(oid) = r.get("optionId").and_then(Value::as_u64)
                                             && answer_ids.contains(&oid)
                                         {
-                                            let cur = o.get("pollResponsesCount").and_then(Value::as_u64).unwrap_or(0);
-                                            o["pollResponsesCount"] = json!(cur + 1);
+                                            let cur = r.get("optionResponsesCount").and_then(Value::as_u64).unwrap_or(0);
+                                            r["optionResponsesCount"] = json!(cur + 1);
                                         }
                                     }
                                 }

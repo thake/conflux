@@ -36,6 +36,7 @@ impl SfuMediaType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SfuRole {
     SendRecv,
+    PassiveSendRecv,
     Share,
     Viewer,
     Send,
@@ -46,6 +47,7 @@ impl SfuRole {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SendRecv => "sendrecv",
+            Self::PassiveSendRecv => "passive-sendrecv",
             Self::Share => "share",
             Self::Viewer => "viewer",
             Self::Send => "send",
@@ -64,6 +66,9 @@ pub enum SfuEvent {
     PlayStart {
         media_type: String,
     },
+    MediaFlowing {
+        media_type: String,
+    },
     Error {
         code: i64,
         reason: String,
@@ -71,6 +76,17 @@ pub enum SfuEvent {
 }
 
 type PendingStart = Arc<Mutex<Option<oneshot::Sender<Result<String>>>>>;
+
+#[derive(Debug, Clone)]
+pub struct SfuScreenshareParams<'a> {
+    pub internal_meeting_id: &'a str,
+    pub voice_bridge: &'a str,
+    pub user_name: &'a str,
+    pub caller_name: &'a str,
+    pub has_audio: bool,
+    pub content_type: &'a str,
+    pub bitrate: u32,
+}
 
 /// Live WebSocket signaling client to BigBlueButton's `/bbb-webrtc-sfu` endpoint.
 pub struct BbbSfuClient {
@@ -82,7 +98,24 @@ pub struct BbbSfuClient {
 
 impl BbbSfuClient {
     pub async fn connect(ws_sfu_url: &str, session_token: &str) -> Result<Self> {
-        let mut req = ws_sfu_url
+        Self::connect_with_cookie(ws_sfu_url, session_token, None).await
+    }
+
+    pub async fn connect_with_cookie(
+        ws_sfu_url: &str,
+        session_token: &str,
+        cookie: Option<&str>,
+    ) -> Result<Self> {
+        let mut full_url = ws_sfu_url.to_string();
+        if !full_url.contains("sessionToken=") {
+            if full_url.contains('?') {
+                full_url.push_str(&format!("&sessionToken={session_token}"));
+            } else {
+                full_url.push_str(&format!("?sessionToken={session_token}"));
+            }
+        }
+        let mut req = full_url
+            .as_str()
             .into_client_request()
             .map_err(|e| BbbError::WebSocket(format!("Invalid SFU WS URL: {e}")))?;
         req.headers_mut().insert(
@@ -90,6 +123,12 @@ impl BbbSfuClient {
             HeaderValue::from_str(session_token)
                 .map_err(|e| BbbError::WebSocket(format!("Invalid SFU token header: {e}")))?,
         );
+        if let Some(c) = cookie
+            && !c.is_empty()
+            && let Ok(hv) = HeaderValue::from_str(c)
+        {
+            req.headers_mut().insert("Cookie", hv);
+        }
 
         let (ws_stream, _) = tokio_tungstenite::connect_async(req)
             .await
@@ -154,6 +193,11 @@ impl BbbSfuClient {
                                                 media_type: v.get("type").and_then(Value::as_str).unwrap_or("").to_string(),
                                             });
                                         }
+                                        "webRTCAudioSuccess" => {
+                                            let _ = events_bg.send(SfuEvent::MediaFlowing {
+                                                media_type: v.get("type").and_then(Value::as_str).unwrap_or("audio").to_string(),
+                                            });
+                                        }
                                         "error" => {
                                             let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
                                             let reason = v.get("reason").and_then(Value::as_str).unwrap_or("unknown").to_string();
@@ -208,6 +252,10 @@ impl BbbSfuClient {
             "role": role.as_str(),
             "sdpOffer": sdp_offer,
         });
+        if media_type == SfuMediaType::Video && role == SfuRole::Share {
+            payload["bitrate"] = json!(300);
+            payload["record"] = json!(false);
+        }
         if let Some(cid) = camera_id {
             payload["cameraId"] = json!(cid);
         }
@@ -221,6 +269,194 @@ impl BbbSfuClient {
             .await
             .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu startResponse timed out".into()))?
             .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu channel closed".into()))?
+    }
+
+    /// Starts server-offered BBB 3.0 `fullaudio` (`role: "sendrecv"` or `"passive-sendrecv"`)
+    /// and returns mediasoup's SDP Offer (delivered in `startResponse.sdpAnswer`).
+    pub async fn start_audio_server_offered(
+        &self,
+        role: SfuRole,
+        transparent_listen_only: bool,
+    ) -> Result<String> {
+        let (tx, rx) = oneshot::channel();
+        *self.pending_start.lock().await = Some(tx);
+
+        let payload = json!({
+            "id": "start",
+            "type": "audio",
+            "role": role.as_str(),
+            "clientSessionNumber": 1,
+            "extension": Value::Null,
+            "transparentListenOnly": transparent_listen_only,
+        });
+
+        self.ws_tx
+            .send(payload.to_string())
+            .await
+            .map_err(|_| BbbError::NotConnected)?;
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+            .await
+            .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu audio startResponse timed out".into()))?
+            .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu channel closed".into()))?
+    }
+
+    /// Sends the client SDP Answer back to `bbb-webrtc-sfu` for server-offered audio.
+    /// Note: BBB 3.0 audio `subscriberAnswer` uses key `"sdpOffer"` (unlike video's `"answer"`).
+    pub async fn send_audio_subscriber_answer(
+        &self,
+        role: SfuRole,
+        sdp_answer: &str,
+    ) -> Result<()> {
+        let payload = json!({
+            "id": "subscriberAnswer",
+            "type": "audio",
+            "role": role.as_str(),
+            "sdpOffer": sdp_answer,
+        });
+        self.ws_tx
+            .send(payload.to_string())
+            .await
+            .map_err(|_| BbbError::NotConnected)?;
+        Ok(())
+    }
+
+    /// Starts a server-offered BBB 3.0 remote webcam subscription (`role: "viewer"`, `sdpOffer: null`)
+    /// and returns mediasoup's SDP Offer.
+    pub async fn start_video_viewer(&self, camera_id: &str) -> Result<String> {
+        let (tx, rx) = oneshot::channel();
+        *self.pending_start.lock().await = Some(tx);
+
+        let payload = json!({
+            "id": "start",
+            "type": "video",
+            "role": "viewer",
+            "cameraId": camera_id,
+            "sdpOffer": Value::Null,
+            "bitrate": 300,
+            "record": false,
+        });
+
+        self.ws_tx
+            .send(payload.to_string())
+            .await
+            .map_err(|_| BbbError::NotConnected)?;
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+            .await
+            .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu video viewer startResponse timed out".into()))?
+            .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu channel closed".into()))?
+    }
+
+    /// Sends the client SDP Answer back to `bbb-webrtc-sfu` for a server-offered video viewer stream.
+    pub async fn send_video_subscriber_answer(
+        &self,
+        camera_id: &str,
+        sdp_answer: &str,
+    ) -> Result<()> {
+        let payload = json!({
+            "id": "subscriberAnswer",
+            "type": "video",
+            "role": "viewer",
+            "cameraId": camera_id,
+            "answer": sdp_answer,
+        });
+        self.ws_tx
+            .send(payload.to_string())
+            .await
+            .map_err(|_| BbbError::NotConnected)?;
+        Ok(())
+    }
+
+    /// Starts an outbound BBB 3.0 `bbb-webrtc-sfu` screenshare (`role: "send"`, client-offered)
+    /// using the exact `ScreenshareBroker.sendStartReq` JSON schema from `bigbluebutton` `v3.0.x-release`.
+    pub async fn start_screenshare_sender(
+        &self,
+        params: &SfuScreenshareParams<'_>,
+        sdp_offer: &str,
+    ) -> Result<String> {
+        let (tx, rx) = oneshot::channel();
+        *self.pending_start.lock().await = Some(tx);
+
+        let payload = json!({
+            "id": "start",
+            "type": "screenshare",
+            "role": "send",
+            "internalMeetingId": params.internal_meeting_id,
+            "voiceBridge": params.voice_bridge,
+            "userName": params.user_name,
+            "callerName": params.caller_name,
+            "sdpOffer": sdp_offer,
+            "hasAudio": params.has_audio,
+            "contentType": params.content_type,
+            "bitrate": params.bitrate,
+        });
+
+        self.ws_tx
+            .send(payload.to_string())
+            .await
+            .map_err(|_| BbbError::NotConnected)?;
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+            .await
+            .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu screenshare send startResponse timed out".into()))?
+            .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu channel closed".into()))?
+    }
+
+    /// Starts an inbound BBB 3.0 `bbb-webrtc-sfu` screenshare subscription (`role: "recv"`,
+    /// server-offered — `sdpOffer` omitted) and returns mediasoup's SDP Offer.
+    pub async fn start_screenshare_viewer(
+        &self,
+        params: &SfuScreenshareParams<'_>,
+    ) -> Result<String> {
+        let (tx, rx) = oneshot::channel();
+        *self.pending_start.lock().await = Some(tx);
+
+        let payload = json!({
+            "id": "start",
+            "type": "screenshare",
+            "role": "recv",
+            "internalMeetingId": params.internal_meeting_id,
+            "voiceBridge": params.voice_bridge,
+            "userName": params.user_name,
+            "callerName": params.caller_name,
+            "hasAudio": params.has_audio,
+            "contentType": params.content_type,
+            "bitrate": params.bitrate,
+        });
+
+        self.ws_tx
+            .send(payload.to_string())
+            .await
+            .map_err(|_| BbbError::NotConnected)?;
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+            .await
+            .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu screenshare viewer startResponse timed out".into()))?
+            .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu channel closed".into()))?
+    }
+
+    /// Sends the client SDP Answer back to `bbb-webrtc-sfu` for a server-offered screenshare viewer.
+    /// Matches `ScreenshareBroker.sendLocalDescription` (`id: "subscriberAnswer"`, key `"answer"`).
+    pub async fn send_screenshare_subscriber_answer(
+        &self,
+        voice_bridge: &str,
+        caller_name: &str,
+        sdp_answer: &str,
+    ) -> Result<()> {
+        let payload = json!({
+            "id": "subscriberAnswer",
+            "type": "screenshare",
+            "role": "recv",
+            "voiceBridge": voice_bridge,
+            "callerName": caller_name,
+            "answer": sdp_answer,
+        });
+        self.ws_tx
+            .send(payload.to_string())
+            .await
+            .map_err(|_| BbbError::NotConnected)?;
+        Ok(())
     }
 
     /// Sends a Trickle ICE candidate to `bbb-webrtc-sfu`.

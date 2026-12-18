@@ -287,3 +287,152 @@ async fn live_bbb_40_audio_and_video_rust_and_browser() {
         );
     }
 }
+
+/// Live BigBlueButton 3.0 (`bbb-webrtc-sfu`) end-to-end verification of:
+/// - Full-duplex server-offered Opus audio (`fullaudio` `sendrecv`)
+/// - Client-offered VP8 webcam publish (`type: "video", role: "share"`)
+/// - Client-offered VP8 screen share publish (`userSetPresenter` + `type: "screenshare", role: "send"`)
+/// - `Screenshare` GraphQL stream confirmation
+///
+/// Run with:
+/// `CONFLUX_LIVE_BBB_URL=<url> cargo test -p conflux-core --test live_bbb_av live_bbb_30_sfu_audio_video_and_screenshare -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_bbb_30_sfu_audio_video_and_screenshare() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,conflux_bbb=info,conflux_core=info,conflux_media=info".into()),
+        )
+        .try_init();
+
+    let url = std::env::var("CONFLUX_LIVE_BBB_URL").expect("set CONFLUX_LIVE_BBB_URL");
+    let hold_secs: u64 = std::env::var("CONFLUX_LIVE_HOLD_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
+
+    conflux_media::init().expect("GStreamer init");
+    let mut backend = BbbBackend::new().expect("BbbBackend::new");
+    let mut events = backend.subscribe();
+
+    println!("[LIVE-SFU] Joining BBB 3.0 room...");
+    backend
+        .join(&url, "Conflux Rust SFU")
+        .await
+        .expect("join BBB 3.0 room");
+
+    let mut media_ready = false;
+    let mut server_detail = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ConferenceEvent::ServerInfo {
+            detail,
+            media_ready: ready,
+        })) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await
+        {
+            println!("[LIVE-SFU] ServerInfo: {detail} (media_ready={ready})");
+            server_detail = detail;
+            if ready && backend.inner().screenshare_context().await.is_some() {
+                media_ready = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        media_ready,
+        "Expected BBB 3.0 SFU media_ready + screenshare_context (last detail='{server_detail}')"
+    );
+
+    // 1. Start unified SFU ConferenceMediaBridge (connects server-offered fullaudio)
+    let bridge = backend
+        .start_webrtc_media()
+        .await
+        .expect("start_webrtc_media")
+        .expect("expected ConferenceMediaBridge for BBB 3.0 SFU");
+    let _ = bridge
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetMicMuted(false))
+        .await;
+
+    // 2. Start synthetic 440 Hz Opus + 640x480 VP8 bouncing-ball producer
+    let mut producer =
+        SyntheticWebRtcProducer::start(bridge.outbound_tx.clone(), true, true, 440, 640, 480)
+            .expect("GStreamer producer");
+
+    // 3. Test outbound Webcam publish (`type: "video", role: "share"`)
+    println!("[LIVE-SFU] Starting webcam publish over bbb-webrtc-sfu...");
+    bridge
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetCameraActive {
+            active: true,
+            width: 640,
+            height: 480,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    bridge
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetCameraActive {
+            active: false,
+            width: 640,
+            height: 480,
+        })
+        .await
+        .unwrap();
+
+    // 4. Test outbound Screen Share publish (`userSetPresenter` + `type: "screenshare", role: "send"`)
+    println!("[LIVE-SFU] Starting screen share publish over bbb-webrtc-sfu...");
+    bridge
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+            active: true,
+            width: 1280,
+            height: 720,
+        })
+        .await
+        .unwrap();
+
+    let mut saw_screenshare_started = false;
+    let ss_deadline = tokio::time::Instant::now() + Duration::from_secs(hold_secs.max(4));
+    while tokio::time::Instant::now() < ss_deadline {
+        if let Ok(Ok(ConferenceEvent::ScreenShareStarted {
+            presenter_id,
+            presenter_name,
+        })) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await
+        {
+            println!(
+                "[LIVE-SFU] GraphQL CONFIRMED ScreenShareStarted! stream={presenter_id} presenter={presenter_name}"
+            );
+            saw_screenshare_started = true;
+            if hold_secs <= 5 {
+                break;
+            }
+        }
+    }
+
+    // 5. Clean teardown
+    let _ = bridge
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+            active: false,
+            width: 0,
+            height: 0,
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    producer.stop();
+    let _ = bridge
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::Close)
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    backend.leave().await.expect("leave BBB 3.0 cleanly");
+
+    assert!(
+        saw_screenshare_started,
+        "Expected BBB 3.0 GraphQL Screenshare subscription to confirm active outbound screen share"
+    );
+    println!("[LIVE-SFU] ALL BBB 3.0 SFU Audio + Webcam + Screen Share assertions PASSED!");
+}

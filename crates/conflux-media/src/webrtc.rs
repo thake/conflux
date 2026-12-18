@@ -55,6 +55,10 @@ pub struct WebRtcSessionConfig {
     pub video_track_id: Option<String>,
     /// Restrict offered codecs to Opus (audio) + VP8 (video) so GStreamer encoders match 1:1.
     pub opus_vp8_only: bool,
+    /// Verify remote DTLS certificate fingerprint against SDP `a=fingerprint:` (defaults to `true`).
+    /// Set to `false` only when interoperating with SFUs (e.g. mediasoup `bbb-webrtc-sfu`) that
+    /// advertise `sha-384` / `sha-512` fingerprints unsupported by `str0m` 0.26.
+    pub verify_fingerprint: bool,
 }
 
 impl Default for WebRtcSessionConfig {
@@ -69,6 +73,7 @@ impl Default for WebRtcSessionConfig {
             video_stream_id: None,
             video_track_id: None,
             opus_vp8_only: false,
+            verify_fingerprint: true,
         }
     }
 }
@@ -208,15 +213,14 @@ impl WebRtcPeer {
         let local_ip = discover_local_ip(cfg.bind_addr);
         let local_addr = SocketAddr::new(local_ip, raw_local.port());
 
-        let mut rtc = if cfg.opus_vp8_only {
-            Rtc::builder()
+        let mut builder = Rtc::builder().set_fingerprint_verification(cfg.verify_fingerprint);
+        if cfg.opus_vp8_only {
+            builder = builder
                 .clear_codecs()
                 .enable_opus(true, false)
-                .enable_vp8(true)
-                .build(Instant::now())
-        } else {
-            Rtc::new(Instant::now())
-        };
+                .enable_vp8(true);
+        }
+        let mut rtc = builder.build(Instant::now());
         let cand = Candidate::host(local_addr, "udp")
             .map_err(|e| MediaError::Pipeline(format!("WebRTC host candidate failed: {e}")))?;
         rtc.add_local_candidate(cand);
@@ -274,7 +278,16 @@ impl WebRtcPeer {
         let local_ip = discover_local_ip(bind_addr);
         let local_addr = SocketAddr::new(local_ip, raw_local.port());
 
-        let mut rtc = Rtc::new(Instant::now());
+        // `str0m` 0.26 only implements sha-256 / sha-1 fingerprint hashing; if a remote SFU
+        // (e.g. mediasoup `bbb-webrtc-sfu`) offers sha-384/sha-512, keep DTLS-SRTP active while
+        // bypassing the unsupported hash check.
+        let has_unsupported_hash = offer_sdp.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with("a=fingerprint:sha-384") || t.starts_with("a=fingerprint:sha-512")
+        });
+        let mut rtc = Rtc::builder()
+            .set_fingerprint_verification(!has_unsupported_hash)
+            .build(Instant::now());
         let cand = Candidate::host(local_addr, "udp")
             .map_err(|e| MediaError::Pipeline(format!("WebRTC host candidate failed: {e}")))?;
         rtc.add_local_candidate(cand);
