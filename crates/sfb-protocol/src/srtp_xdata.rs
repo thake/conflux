@@ -300,6 +300,7 @@ impl AppSharingXDataTransport {
 /// Connects to the SfB Edge `tcp-pass` candidate for `m=applicationsharing`,
 /// performs RFC 4571 ICE-TCP STUN checks, and exposes decrypted/encrypted `x-data`
 /// byte chunks on `tx` / `rx` channels.
+#[allow(clippy::too_many_arguments)]
 pub async fn connect_appsharing_xdata(
     remote_tcp_peer: SocketAddr,
     local_ufrag: String,
@@ -362,7 +363,7 @@ pub async fn connect_appsharing_xdata(
                 _ = stun_tick.tick() => {
                     let connected = ice_ok.load(Ordering::Relaxed);
                     stun_attempts += 1;
-                    if !connected || stun_attempts % 20 == 0 {
+                    if !connected || stun_attempts.is_multiple_of(20) {
                         let mut tx_id = [0u8; 12];
                         rand::rng().fill_bytes(&mut tx_id);
                         let attrs = vec![
@@ -406,13 +407,11 @@ pub async fn connect_appsharing_xdata(
                                 if let Some(msg) = parse_stun_message(&payload) {
                                     match msg.msg_type {
                                         MSG_BINDING_SUCCESS => {
-                                            if let Some(xor_val) = msg.attr_bytes(ATTR_XOR_MAPPED_ADDRESS) {
-                                                if let Some(mapped) = decode_xor_address(&xor_val) {
-                                                    if let Ok(mut g) = prflx_slot.lock() {
+                                            if let Some(xor_val) = msg.attr_bytes(ATTR_XOR_MAPPED_ADDRESS)
+                                                && let Some(mapped) = decode_xor_address(&xor_val)
+                                                    && let Ok(mut g) = prflx_slot.lock() {
                                                         *g = Some(mapped);
                                                     }
-                                                }
-                                            }
                                             if !ice_ok.swap(true, Ordering::Relaxed) {
                                                 let mapped = prflx_slot.lock().ok().and_then(|g| *g);
                                                 info!(%remote_tcp_peer, ?mapped, "AppSharing ICE-TCP STUN Binding Success!");

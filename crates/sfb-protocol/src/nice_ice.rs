@@ -160,13 +160,11 @@ extern "C" fn on_candidate_gathering_done(
         expected = state.expected_streams,
         "libnice OC2007R2 candidate gathering complete"
     );
-    if done >= state.expected_streams {
-        if let Ok(mut guard) = state.gathering_done.lock() {
-            if let Some(tx) = guard.take() {
+    if done >= state.expected_streams
+        && let Ok(mut guard) = state.gathering_done.lock()
+            && let Some(tx) = guard.take() {
                 let _ = tx.send(());
             }
-        }
-    }
 }
 
 extern "C" fn on_component_state_changed(
@@ -224,11 +222,10 @@ extern "C" fn on_nice_recv(
                 let pt = data[1];
                 info!(pkt_idx = n, len = data.len(), rtcp_pt = pt, "libnice inbound VIDEO SRTCP packet");
             }
-            if let Ok(guard) = cb.video_rtcp_gst_rx_addr.lock() {
-                if let Some(target) = *guard {
+            if let Ok(guard) = cb.video_rtcp_gst_rx_addr.lock()
+                && let Some(target) = *guard {
                     let _ = cb.fwd_sock.send_to(data, target);
                 }
-            }
         }
         return;
     }
@@ -243,11 +240,10 @@ extern "C" fn on_nice_recv(
             let seq = u16::from_be_bytes([data[2], data[3]]);
             info!(pkt_idx = n, len = data.len(), pt, seq, "libnice inbound VIDEO SRTP packet");
         }
-        if let Ok(guard) = cb.video_gst_rx_addr.lock() {
-            if let Some(target) = *guard {
+        if let Ok(guard) = cb.video_gst_rx_addr.lock()
+            && let Some(target) = *guard {
                 let _ = cb.fwd_sock.send_to(data, target);
             }
-        }
     } else {
         let n = cb.srtp_rx_packets.fetch_add(1, Ordering::Relaxed);
         if n < 3 && data.len() >= 12 {
@@ -255,11 +251,10 @@ extern "C" fn on_nice_recv(
             let seq = u16::from_be_bytes([data[2], data[3]]);
             info!(pkt_idx = n, len = data.len(), pt, seq, "libnice inbound AUDIO SRTP packet");
         }
-        if let Ok(guard) = cb.gst_rx_addr.lock() {
-            if let Some(target) = *guard {
+        if let Ok(guard) = cb.gst_rx_addr.lock()
+            && let Some(target) = *guard {
                 let _ = cb.fwd_sock.send_to(data, target);
             }
-        }
     }
 }
 
@@ -299,12 +294,13 @@ impl NiceIceSession {
         mras: Option<&MediaRelayAccessToken>,
         include_video: bool,
     ) -> Result<Self> {
-        let mut resolved_relays: Vec<(String, Option<u16>, Option<u16>, String, String)> = Vec::new();
+        type ResolvedRelay = (String, Option<u16>, Option<u16>, String, String);
+        let mut resolved_relays: Vec<ResolvedRelay> = Vec::new();
         if let Some(tok) = mras {
             for r in &tok.relays {
                 let target = format!("{}:{}", r.host_name, r.tcp_port.unwrap_or(443));
-                if let Ok(mut addrs) = tokio::net::lookup_host(&target).await {
-                    if let Some(v4) = addrs.find(|a| a.is_ipv4()) {
+                if let Ok(mut addrs) = tokio::net::lookup_host(&target).await
+                    && let Some(v4) = addrs.find(|a| a.is_ipv4()) {
                         resolved_relays.push((
                             v4.ip().to_string(),
                             r.udp_port,
@@ -313,7 +309,6 @@ impl NiceIceSession {
                             tok.password.clone(),
                         ));
                     }
-                }
             }
         }
 

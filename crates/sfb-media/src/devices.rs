@@ -21,21 +21,18 @@ fn extract_target(d: &gstreamer::Device) -> Option<String> {
     if let Ok(serial) = props.get::<u32>("object.serial") {
         return Some(serial.to_string());
     }
-    if let Ok(serial) = props.get::<String>("object.serial") {
-        if !serial.is_empty() {
+    if let Ok(serial) = props.get::<String>("object.serial")
+        && !serial.is_empty() {
             return Some(serial);
         }
-    }
-    if let Ok(name) = props.get::<String>("node.name") {
-        if !name.is_empty() {
+    if let Ok(name) = props.get::<String>("node.name")
+        && !name.is_empty() {
             return Some(name);
         }
-    }
-    if let Ok(path) = props.get::<String>("device.path") {
-        if !path.is_empty() {
+    if let Ok(path) = props.get::<String>("device.path")
+        && !path.is_empty() {
             return Some(path);
         }
-    }
     None
 }
 

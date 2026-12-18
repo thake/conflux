@@ -72,7 +72,7 @@ pub(crate) fn make_participant_row(name: &str, role: &str) -> GtkBox {
         .css_classes(["participant-row"])
         .build();
     let avatar = Label::builder()
-        .label(&initials_for(name))
+        .label(initials_for(name))
         .halign(gtk4::Align::Center)
         .valign(gtk4::Align::Center)
         .css_classes(["avatar-mini", avatar_color_class(name)])
@@ -159,7 +159,7 @@ pub(crate) fn make_system_divider(text: &str, time_str: &str) -> GtkBox {
         .valign(gtk4::Align::Center)
         .build();
     let lbl = Label::builder()
-        .label(&format!("{text} · {time_str}"))
+        .label(format!("{text} · {time_str}"))
         .css_classes(["dim-label", "system-divider-lbl"])
         .build();
     let right = Separator::builder()
@@ -200,7 +200,7 @@ pub(crate) fn make_chat_bubble(sender: &str, text: &str, time_str: &str, is_self
     hdr.append(&sender_lbl);
     hdr.append(&time_lbl);
     let body = Label::builder()
-        .label(&linkify_pango_markup(text))
+        .label(linkify_pango_markup(text))
         .use_markup(true)
         .selectable(true)
         .wrap(true)

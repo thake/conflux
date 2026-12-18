@@ -345,10 +345,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             .unwrap_or_else(|| remote_key.clone());
 
                                         // Optional video/VbSS stream bridge + SRTCP VSR bridge
+                                        #[allow(clippy::type_complexity)]
                                         let mut vid_tx_rx: Option<(Option<SrtpVideoSender>, SrtpVideoReceiver, Option<SrtpRtcpBridge>, u8, u32)> = None;
-                                        if want_video {
-                                            if let Some(vsec) = video_sec {
-                                                if let Some(v_remote_key) = &vsec.remote_srtp_key {
+                                        if want_video
+                                            && let Some(vsec) = video_sec
+                                                && let Some(v_remote_key) = &vsec.remote_srtp_key {
                                                     let v_rx_port = prealloc_v_rx_port;
                                                     let v_rx_addr: SocketAddr = format!("127.0.0.1:{v_rx_port}").parse().unwrap();
                                                     let v_pt = vsec.payload_types.first().copied().unwrap_or(122);
@@ -459,8 +460,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         Err(e) => eprintln!("[ice]   video bridge failed: {e}"),
                                                     }
                                                 }
-                                            }
-                                        }
 
                                         match nice.start_media_bridge(&sdp_answer, gst_rx_addr).await {
                                             Ok(gst_tx_target) => {
@@ -483,8 +482,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                                 for tick in 0..30u32 {
                                                                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                                                                     if let Some((_, ref vr, ref rtcp_bridge, v_pt, v_remote_ssrc)) = vid_tx_rx {
-                                                                        if nice.is_video_ice_connected() && tick % 2 == 0 {
-                                                                            if let Some(rb) = rtcp_bridge {
+                                                                        if nice.is_video_ice_connected() && tick % 2 == 0
+                                                                            && let Some(rb) = rtcp_bridge {
                                                                                 let target_msi = if tick % 4 == 2 {
                                                                                     rb.discovered_remote_msi().unwrap_or(MS_RTP_VSR_SOURCE_ANY)
                                                                                 } else {
@@ -500,7 +499,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                                                 rb.send_rtcp(&vsr);
                                                                                 vsr_req_id = vsr_req_id.wrapping_add(1);
                                                                             }
-                                                                        }
                                                                         let rtcp_rx = rtcp_bridge.as_ref().map(|b| b.rx_decrypted_count()).unwrap_or(0);
                                                                         println!(
                                                                             "[av-stats] ice_ok={} | srtp_tx={} | srtp_rx={} | decoded_g722={} | vid_ice={} | vid_tx={} | vid_rx={} | decoded_h264={} | rtcp_rx={}",
@@ -818,17 +816,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             MeetingEvent::ScreenShareStarted { presenter_name, .. } => {
                                 println!("[appshare] ScreenShareStarted ({presenter_name})");
-                                if !share && offer.is_none() {
-                                    if let Ok(o) = client.start_application_sharing_with_role(role).await {
+                                if !share && offer.is_none()
+                                    && let Ok(o) = client.start_application_sharing_with_role(role).await {
                                         println!("[appshare] Sent addApplicationSharing {role:?} offer ({}:{})", o.local_ip, o.local_port);
                                         offer = Some(o);
                                     }
-                                }
                             }
                             MeetingEvent::ApplicationSharingNegotiated { sdp_answer } => {
                                 println!("[appshare] Received ApplicationSharing SDP answer ({} bytes)", sdp_answer.len());
-                                if !rdp_started {
-                                    if let (Some(o), Some(ans)) = (offer.as_ref(), parse_sdp_answer(&sdp_answer)) {
+                                if !rdp_started
+                                    && let (Some(o), Some(ans)) = (offer.as_ref(), parse_sdp_answer(&sdp_answer)) {
                                         if let (Some((rip, rport)), Some(rufrag), Some(rpwd), Some(rkey)) = (
                                             ans.tcp_pass_relay_endpoint(),
                                             ans.ice_ufrag.clone(),
@@ -880,7 +877,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             println!("[appshare] Missing tcp-pass/ice/key in answer:\n{sdp_answer}");
                                         }
                                     }
-                                }
                             }
                             _ => {}
                         }
@@ -903,7 +899,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if frames_saved == 1 || frames_saved == 5 {
                                     let path = format!("/tmp/sfb_rdp_frame_{frames_saved}.ppm");
                                     let mut ppm = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
-                                    for px in frame.rgba.chunks_exact(4) {
+                                    for px in frame.rgba.as_chunks::<4>().0 {
                                         ppm.push(px[0]);
                                         ppm.push(px[1]);
                                         ppm.push(px[2]);

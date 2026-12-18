@@ -96,7 +96,7 @@ pub async fn spawn_ice_srtp_bridge(
                     // Send initial fast checks, then keepalive every ~5s once connected
                     let connected = ice_ok.load(Ordering::Relaxed);
                     stun_attempts += 1;
-                    if !connected || stun_attempts % 20 == 0 {
+                    if !connected || stun_attempts.is_multiple_of(20) {
                         let mut tx_id = [0u8; 12];
                         rand::rng().fill_bytes(&mut tx_id);
                         let attrs = vec![
@@ -115,11 +115,10 @@ pub async fn spawn_ice_srtp_bridge(
                     }
                 }
                 res = gst_bridge_sock.recv_from(&mut gst_buf) => {
-                    if let Ok((n, _)) = res {
-                        if local_udp_socket.send_to(&gst_buf[..n], remote_peer).await.is_ok() {
+                    if let Ok((n, _)) = res
+                        && local_udp_socket.send_to(&gst_buf[..n], remote_peer).await.is_ok() {
                             tx_cnt.fetch_add(1, Ordering::Relaxed);
                         }
-                    }
                 }
                 res = local_udp_socket.recv_from(&mut net_buf) => {
                     if let Ok((n, src)) = res {
@@ -245,7 +244,7 @@ pub async fn spawn_ice_tcp_srtp_bridge(
                 _ = stun_tick.tick() => {
                     let connected = ice_ok.load(Ordering::Relaxed);
                     stun_attempts += 1;
-                    if !connected || stun_attempts % 20 == 0 {
+                    if !connected || stun_attempts.is_multiple_of(20) {
                         let mut tx_id = [0u8; 12];
                         rand::rng().fill_bytes(&mut tx_id);
                         let attrs = vec![
@@ -264,11 +263,10 @@ pub async fn spawn_ice_tcp_srtp_bridge(
                     }
                 }
                 res = gst_bridge_sock.recv_from(&mut gst_buf) => {
-                    if let Ok((n, _)) = res {
-                        if tx_chan.try_send(gst_buf[..n].to_vec()).is_ok() {
+                    if let Ok((n, _)) = res
+                        && tx_chan.try_send(gst_buf[..n].to_vec()).is_ok() {
                             tx_cnt.fetch_add(1, Ordering::Relaxed);
                         }
-                    }
                 }
                 res = tcp_rx.read_exact(&mut len_buf) => {
                     match res {

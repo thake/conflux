@@ -18,3 +18,18 @@ chrono.workspace = true
 linkify = "0.10"
 directories = "6"
 async-channel = "2"
+
+[package.metadata.deb]
+name = "skype-business-for-linux"
+maintainer = "Skype for Business for Linux Contributors"
+section = "net"
+priority = "optional"
+depends = "$auto, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-gtk4, libnice10"
+extended-description = """Native Linux GTK4 client for Skype for Business Server 2019 anonymous meetings \
+with full-duplex G.722 audio, H.264/X-H264UC multi-participant gallery video, \
+bidirectional RDP screen sharing (Wayland ScreenCast + IronRDP), and UCWA chat."""
+assets = [
+    ["target/release/sfb-ui", "usr/bin/sfb-ui", "755"],
+    ["packaging/org.thake.SfbLinux.desktop", "usr/share/applications/org.thake.SfbLinux.desktop", "644"],
+    ["packaging/org.thake.SfbLinux.svg", "usr/share/icons/hicolor/scalable/apps/org.thake.SfbLinux.svg", "644"],
+]

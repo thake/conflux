@@ -360,7 +360,7 @@ pub fn spawn_rdp_viewer(
 
             if got_graphics {
                 frame_count += 1;
-                if frame_count == 1 || frame_count % 30 == 0 {
+                if frame_count == 1 || frame_count.is_multiple_of(30) {
                     info!(
                         frames = frame_count,
                         width = image.width(),

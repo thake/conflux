@@ -56,8 +56,8 @@ impl VideoPipeline {
             })?;
 
         let mirror = matches!(source, VideoSource::Webcam);
-        if mirror {
-            if let Ok(flip) = gst::ElementFactory::make("videoflip")
+        if mirror
+            && let Ok(flip) = gst::ElementFactory::make("videoflip")
                 .property_from_str("video-direction", "horiz")
                 .build()
             {
@@ -68,7 +68,6 @@ impl VideoPipeline {
                     .map_err(|e| MediaError::Pipeline(e.to_string()))?;
                 return Ok(Self { pipeline, sink });
             }
-        }
 
         pipeline
             .add_many([&src, &convert, &sink])

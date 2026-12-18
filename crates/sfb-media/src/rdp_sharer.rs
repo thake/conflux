@@ -207,7 +207,7 @@ impl RdpServerDisplayUpdates for SharedDisplayUpdates {
             }
 
             self.sent_frames += 1;
-            if self.sent_frames == 1 || self.sent_frames % 30 == 0 {
+            if self.sent_frames == 1 || self.sent_frames.is_multiple_of(30) {
                 info!(
                     frames = self.sent_frames,
                     width = w,
@@ -628,21 +628,13 @@ mod tests {
         let w = 64usize;
         let h = 64usize;
         let mut pixels = vec![0u16; w * h];
-        for i in 0..500 {
-            pixels[i] = 0xF800; // long red run (MEGA_MEGA_COLOR_RUN)
+        pixels[0..500].fill(0xF800); // long red run (MEGA_MEGA_COLOR_RUN)
+        pixels[500..620].fill(0x07E0); // medium green run (extended REGULAR_COLOR_RUN)
+        pixels[620..635].fill(0x001F); // short blue run (REGULAR_COLOR_RUN)
+        for (i, px) in pixels[635..1100].iter_mut().enumerate() {
+            *px = (((i + 635) * 73) & 0xFFFF) as u16; // literals (>287 -> MEGA_MEGA_COLOR_IMAGE)
         }
-        for i in 500..620 {
-            pixels[i] = 0x07E0; // medium green run (extended REGULAR_COLOR_RUN)
-        }
-        for i in 620..635 {
-            pixels[i] = 0x001F; // short blue run (REGULAR_COLOR_RUN)
-        }
-        for i in 635..1100 {
-            pixels[i] = ((i * 73) & 0xFFFF) as u16; // literals (>287 -> MEGA_MEGA_COLOR_IMAGE)
-        }
-        for i in 1100..(w * h) {
-            pixels[i] = 0xFFFF; // white run
-        }
+        pixels[1100..(w * h)].fill(0xFFFF); // white run
 
         let rle = encode_16bpp_rle(&pixels);
         assert!(
@@ -731,9 +723,9 @@ mod tests {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             while tokio::time::Instant::now() < deadline {
                 if let Ok(Some(f)) = tokio::time::timeout(std::time::Duration::from_millis(500), out_rx.recv()).await {
-                    let max_r = f.rgba.chunks_exact(4).map(|p| p[0]).max().unwrap_or(0);
-                    let max_g = f.rgba.chunks_exact(4).map(|p| p[1]).max().unwrap_or(0);
-                    let max_b = f.rgba.chunks_exact(4).map(|p| p[2]).max().unwrap_or(0);
+                    let max_r = f.rgba.as_chunks::<4>().0.iter().map(|p| p[0]).max().unwrap_or(0);
+                    let max_g = f.rgba.as_chunks::<4>().0.iter().map(|p| p[1]).max().unwrap_or(0);
+                    let max_b = f.rgba.as_chunks::<4>().0.iter().map(|p| p[2]).max().unwrap_or(0);
                     last = Some((f.width, f.height, max_r, max_g, max_b));
                     if max_r > 200 && max_g > 200 && max_b > 200 {
                         break;

@@ -100,11 +100,10 @@ impl UcwaClient {
             .await?;
 
         for val in resp.headers().get_all(reqwest::header::WWW_AUTHENTICATE) {
-            if let Ok(s) = val.to_str() {
-                if let Some(challenge) = parse_msrtcoauth_header(s) {
+            if let Ok(s) = val.to_str()
+                && let Some(challenge) = parse_msrtcoauth_header(s) {
                     return Ok(challenge);
                 }
-            }
         }
 
         Err(SfbError::Ucwa(format!(
@@ -193,8 +192,8 @@ impl UcwaClient {
         debug!(?body, "Created UCWA 2.0 application");
 
         // Advertise supportedModalities (including ApplicationSharing / RDP) via PUT .../communication
-        if let Some(comm) = body.pointer("/_embedded/communication") {
-            if let (Some(comm_href), Some(etag)) = (
+        if let Some(comm) = body.pointer("/_embedded/communication")
+            && let (Some(comm_href), Some(etag)) = (
                 comm.pointer("/_links/self/href")
                     .and_then(Value::as_str)
                     .and_then(|h| resolve_href(&origin, h)),
@@ -236,7 +235,6 @@ impl UcwaClient {
                     Err(e) => warn!(error = %e, "PUT communication supportedModalities failed"),
                 }
             }
-        }
 
         let app_self_url = extract_link(&body, &["self"], &origin)
             .ok_or_else(|| SfbError::Ucwa("UCWA application missing _links.self.href".into()))?;
@@ -446,8 +444,7 @@ impl UcwaClient {
                                 if let Some(mods) = res
                                     .get("activeModalities")
                                     .and_then(Value::as_array)
-                                {
-                                    if mods
+                                    && mods
                                         .iter()
                                         .any(|m| m.as_str() == Some("ApplicationSharing"))
                                     {
@@ -456,7 +453,6 @@ impl UcwaClient {
                                             presenter_name: "Presenter".into(),
                                         });
                                     }
-                                }
 
                                 let state = res
                                     .get("state")
@@ -574,13 +570,11 @@ impl UcwaClient {
                                 if let Some(ans_href) = av
                                     .pointer("/_links/mediaAnswer/href")
                                     .and_then(Value::as_str)
-                                {
-                                    if let Some(sdp) = decode_data_uri_sdp(ans_href) {
+                                    && let Some(sdp) = decode_data_uri_sdp(ans_href) {
                                         events.push(MeetingEvent::AudioVideoNegotiated {
                                             sdp_answer: sdp,
                                         });
                                     }
-                                }
                             }
                         }
                         "participant" | "localParticipant" | "attendee" | "leader" => {
@@ -667,11 +661,10 @@ impl UcwaClient {
                             }
                         }
                         "message" => {
-                            if let Some(mv) = embedded.and_then(|e| e.get("message")) {
-                                if let Some(chat) = parse_chat_message(mv, self_display_name) {
+                            if let Some(mv) = embedded.and_then(|e| e.get("message"))
+                                && let Some(chat) = parse_chat_message(mv, self_display_name) {
                                     events.push(MeetingEvent::ChatReceived(chat));
                                 }
-                            }
                         }
                         "applicationSharing"
                         | "applicationSharingInvitation"
@@ -742,13 +735,11 @@ impl UcwaClient {
                                 if let Some(ans_href) = asv
                                     .pointer("/_links/mediaAnswer/href")
                                     .and_then(Value::as_str)
-                                {
-                                    if let Some(sdp) = decode_data_uri_sdp(ans_href) {
+                                    && let Some(sdp) = decode_data_uri_sdp(ans_href) {
                                         events.push(MeetingEvent::ApplicationSharingNegotiated {
                                             sdp_answer: sdp,
                                         });
                                     }
-                                }
                             }
                         }
                         _ => {}

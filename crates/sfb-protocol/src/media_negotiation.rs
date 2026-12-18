@@ -356,8 +356,8 @@ pub fn parse_sdp_sections(sdp: &str) -> Vec<ParsedSdpMediaSection> {
                 }
             } else if let Some(rest) = line.strip_prefix("a=candidate:") {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() >= 8 {
-                    if let (Ok(comp), Ok(prio), Ok(port)) = (
+                if parts.len() >= 8
+                    && let (Ok(comp), Ok(prio), Ok(port)) = (
                         parts[1].parse::<u8>(),
                         parts[3].parse::<u32>(),
                         parts[5].parse::<u16>(),
@@ -372,7 +372,6 @@ pub fn parse_sdp_sections(sdp: &str) -> Vec<ParsedSdpMediaSection> {
                             cand_type: parts[7].to_string(),
                         });
                     }
-                }
             }
         }
     }
@@ -435,8 +434,8 @@ pub fn parse_sdp_answer(sdp: &str) -> Option<ParsedSdpAnswer> {
             ice_pwd = Some(p.trim().to_string());
         } else if let Some(rest) = line.strip_prefix("a=candidate:") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() >= 8 {
-                if let (Ok(comp), Ok(prio), Ok(port)) = (
+            if parts.len() >= 8
+                && let (Ok(comp), Ok(prio), Ok(port)) = (
                     parts[1].parse::<u8>(),
                     parts[3].parse::<u32>(),
                     parts[5].parse::<u16>(),
@@ -451,7 +450,6 @@ pub fn parse_sdp_answer(sdp: &str) -> Option<ParsedSdpAnswer> {
                         cand_type: parts[7].to_string(),
                     });
                 }
-            }
         }
     }
 
@@ -498,6 +496,7 @@ impl AppSharingRole {
 
 /// Builds an SDP offer for Skype for Business RDP `applicationSharing` (`viewer` or `sharer` role,
 /// `TCP/RTP/SAVP 127` `x-data/90000`, `AES_CM_128_HMAC_SHA1_80` with 1-byte MKI `|1:1`).
+#[allow(clippy::too_many_arguments)]
 pub fn build_application_sharing_sdp_offer(
     local_ip: &str,
     public_ip: Option<&str>,

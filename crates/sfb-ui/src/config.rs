@@ -94,10 +94,12 @@ mod tests {
 
     #[test]
     fn roundtrips_settings_json() {
-        let mut s = UserSettings::default();
-        s.display_name = "Anna Weber".into();
-        s.join_muted = true;
-        s.default_layout = "top_strip".into();
+        let mut s = UserSettings {
+            display_name: "Anna Weber".into(),
+            join_muted: true,
+            default_layout: "top_strip".into(),
+            ..Default::default()
+        };
         s.record_recent_meeting("https://meet.example.com/bob/1234");
         let json = serde_json::to_string(&s).unwrap();
         let parsed: UserSettings = serde_json::from_str(&json).unwrap();
@@ -139,9 +141,11 @@ mod tests {
         let path = tmp.join("sfb-linux").join("settings.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 
-        let mut s = UserSettings::default();
-        s.display_name = "Marie Hoffmann".into();
-        s.join_muted = true;
+        let mut s = UserSettings {
+            display_name: "Marie Hoffmann".into(),
+            join_muted: true,
+            ..Default::default()
+        };
         s.record_recent_meeting("https://meet.example.com/org/ROOM1");
         std::fs::write(&path, serde_json::to_string_pretty(&s).unwrap()).unwrap();
 

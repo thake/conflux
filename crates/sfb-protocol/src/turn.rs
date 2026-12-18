@@ -232,11 +232,10 @@ pub async fn spawn_turn_udp_bridge(
                     }
                 }
                 res = turn_sock.recv_from(&mut from_turn) => {
-                    if let Ok((n, _)) = res {
-                        if let Some((_, payload)) = TurnAllocation::parse_data_indication(&from_turn[..n]) {
+                    if let Ok((n, _)) = res
+                        && let Some((_, payload)) = TurnAllocation::parse_data_indication(&from_turn[..n]) {
                             let _ = local_sock.send_to(&payload, gst_rx_addr).await;
                         }
-                    }
                 }
             }
         }
@@ -697,13 +696,12 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
             if !alloc.realm_bytes.is_empty() {
                 sad_attrs.push((0x0015, alloc.realm_bytes.clone()));
             }
-            if let Some(mut seq_blob) = alloc.ms_seq_num.clone() {
-                if seq_blob.len() == 24 {
+            if let Some(mut seq_blob) = alloc.ms_seq_num.clone()
+                && seq_blob.len() == 24 {
                     seq_counter = seq_counter.wrapping_add(1);
                     seq_blob[20..24].copy_from_slice(&seq_counter.to_be_bytes());
                     sad_attrs.push((ATTR_MS_SEQUENCE_NUMBER, seq_blob));
                 }
-            }
             let req = build_ms_turn_message(msg_type, sad_tid, &sad_attrs, Some((&alloc.md5_key, false)));
             let _ = write_ms_turn_tcp_frame(&mut tcp, 0x02, &req).await;
             match tokio::time::timeout(Duration::from_millis(600), read_ms_turn_tcp_frame(&mut tcp)).await {
@@ -798,12 +796,11 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
             let ftype = hdr[0];
             let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
             let mut payload = vec![0u8; len];
-            if len > 0 {
-                if let Err(e) = tcp_rx.read_exact(&mut payload).await {
+            if len > 0
+                && let Err(e) = tcp_rx.read_exact(&mut payload).await {
                     info!(error = %e, "[MS-TURN] TCP 443 reader body closed");
                     break;
                 }
-            }
 
             if logged_frames < 5 {
                 logged_frames += 1;
@@ -911,7 +908,7 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
                 _ = stun_tick.tick() => {
                     let connected = ice_ok.load(std::sync::atomic::Ordering::Relaxed);
                     attempts += 1;
-                    if !connected || attempts % 20 == 0 {
+                    if !connected || attempts.is_multiple_of(20) {
                         let mut tid = [0u8; 12];
                         rand::rng().fill_bytes(&mut tid);
                         let attrs = vec![
@@ -930,11 +927,10 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
                     }
                 }
                 res = gst_sock_arc.recv_from(&mut gst_buf) => {
-                    if let Ok((n, _)) = res {
-                        if tx_chan.try_send(gst_buf[..n].to_vec()).is_ok() {
+                    if let Ok((n, _)) = res
+                        && tx_chan.try_send(gst_buf[..n].to_vec()).is_ok() {
                             tx_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                    }
                 }
             }
         }

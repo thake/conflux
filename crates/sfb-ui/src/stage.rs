@@ -100,7 +100,7 @@ fn make_compact_audio_chip(name: &str, is_speaking: bool) -> GtkBox {
         })
         .build();
     let avatar = Label::builder()
-        .label(&initials_for(name))
+        .label(initials_for(name))
         .halign(gtk4::Align::Center)
         .valign(gtk4::Align::Center)
         .css_classes(["avatar-mini", avatar_color_class(name)])
@@ -129,7 +129,7 @@ fn make_avatar_tile(name: &str, is_speaking: bool) -> Overlay {
         .vexpand(true)
         .build();
     let badge = Label::builder()
-        .label(&initials_for(name))
+        .label(initials_for(name))
         .halign(gtk4::Align::Center)
         .valign(gtk4::Align::Center)
         .css_classes(["avatar-circle", avatar_color_class(name)])
@@ -539,7 +539,7 @@ pub(crate) fn rebuild_stage(
                     let extra = avatars.len() - MAX_STRIP_AVATARS;
                     chip_widgets.push(
                         Label::builder()
-                            .label(&format!("+{extra} others"))
+                            .label(format!("+{extra} others"))
                             .css_classes(["audio-chip", "audio-chip-name"])
                             .build()
                             .upcast(),
@@ -567,7 +567,7 @@ pub(crate) fn rebuild_stage(
                     let extra = avatars.len() - MAX_STRIP_AVATARS;
                     strip.append(
                         &Label::builder()
-                            .label(&format!("+{extra} others"))
+                            .label(format!("+{extra} others"))
                             .css_classes(["audio-chip", "audio-chip-name"])
                             .build(),
                     );
@@ -683,7 +683,7 @@ pub(crate) fn rebuild_stage(
                     if audio_only_names.len() > MAX_VISIBLE_CHIPS {
                         let extra = audio_only_names.len() - MAX_VISIBLE_CHIPS;
                         let overflow = Label::builder()
-                            .label(&format!("+{extra} others"))
+                            .label(format!("+{extra} others"))
                             .css_classes(["audio-chip", "audio-chip-name"])
                             .build();
                         chip_row.append(&overflow);

@@ -62,10 +62,11 @@ Switch layouts at any time from the HeaderBar **View** menu (`F11` toggles fulls
   - GStreamer 1.28 + PipeWire (`autoaudiosrc`/`autoaudiosink`/device targeting) full-duplex encrypted G.722 audio
   - Bidirectional `X-H264UC` video with multi-SSRC `rtpssrcdemux` → `gtk4paintablesink`
   - Pure-Rust `ironrdp` inbound RDP screen share viewer and outbound Wayland (`ashpd` ScreenCast) 16bpp RGB565 Interleaved RLE RDP screen sharer
-- **`crates/sfb-ui`** — Native GTK4 desktop application
+- **`crates/sfb-core`** — Headless call & media-signaling orchestrator shared by `sfb-ui` and `sfb-cli` (A/V ICE/SDP negotiation, `[MS-RTP]` VSR loop, and ICE-TCP `x-data` RDP sessions)
+- **`crates/sfb-ui`** — Native GTK4 desktop application (`app`, `prejoin_view`, `meeting_view`, `stage`, `chat`, `state`, `theme`, `config`)
 - **`crates/sfb-cli`** — Headless CLI for probing real `meet.` URLs (`probe`) and joining meetings (`join`) with audio/video/screen-share flags
 - **`crates/sfb-mock-server`** — Local Skype for Business Server 2019 mock for offline development and end-to-end tests
-- **`data/`** — Desktop entry and URL handler installer (`data/install-desktop.sh`) for `lync15://`, `lync://`, and `conf://` links
+- **`packaging/`** — Freedesktop `.desktop` entry, SVG icon, and user-local installer (`packaging/install-desktop.sh`) registering `lync15://` and `sfb://` URL handlers (plus `cargo-deb` metadata in `crates/sfb-ui/Cargo.toml`)
 
 ## Prerequisites (Ubuntu 26.04)
 
@@ -111,9 +112,16 @@ Or test via CLI without GTK4:
 cargo run -p sfb-cli -- join "http://127.0.0.1:8443/alice.organizer/MOCK1234" --name "Felix Wagner"
 ```
 
-### 4. Install Desktop Launcher & URL Handlers (`lync15://`)
+### 4. Install Desktop Launcher & URL Handlers (`lync15://`, `sfb://`)
 ```bash
-./data/install-desktop.sh
+./packaging/install-desktop.sh
+# To uninstall:
+./packaging/install-desktop.sh --uninstall
+```
+
+Or build a Debian/Ubuntu `.deb` package with [`cargo-deb`](https://github.com/kornelski/cargo-deb):
+```bash
+cargo deb -p sfb-ui
 ```
 
 ## Roadmap

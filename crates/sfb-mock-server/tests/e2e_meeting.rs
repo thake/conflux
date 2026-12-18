@@ -69,11 +69,9 @@ async fn full_anonymous_meeting_lifecycle_against_mock_server() {
     while tokio::time::Instant::now() < deadline && !got_reply {
         if let Ok(Ok(MeetingEvent::ChatReceived(msg))) =
             tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
-        {
-            if !msg.is_self && msg.text.contains("Hello from Linux!") {
+            && !msg.is_self && msg.text.contains("Hello from Linux!") {
                 got_reply = true;
             }
-        }
     }
     assert!(got_reply, "should receive mock host reply");
 
@@ -272,11 +270,10 @@ async fn client_exercises_utf8_emoji_chat_typing_renegotiation_and_clean_leave()
     client.send_chat(emoji_msg).await.unwrap();
     let echoed = tokio::time::timeout(Duration::from_secs(4), async {
         while let Ok(ev) = events.recv().await {
-            if let MeetingEvent::ChatReceived(chat) = ev {
-                if chat.text.contains("🚀👍") {
+            if let MeetingEvent::ChatReceived(chat) = ev
+                && chat.text.contains("🚀👍") {
                     return Some(chat.text);
                 }
-            }
         }
         None
     })

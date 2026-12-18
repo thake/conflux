@@ -290,13 +290,13 @@ impl SrtpAudioTransport {
             let lvl_slot = Arc::clone(&local_level_bits);
             if let Some(enc_sink) = enc.static_pad("sink") {
                 enc_sink.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                    if let Some(gst::PadProbeData::Buffer(buf)) = &info.data {
-                        if let Ok(map) = buf.map_readable() {
+                    if let Some(gst::PadProbeData::Buffer(buf)) = &info.data
+                        && let Ok(map) = buf.map_readable() {
                             let bytes = map.as_slice();
                             let samples = bytes.len() / 2;
                             if samples > 0 {
                                 let mut sum_sq: u64 = 0;
-                                for chunk in bytes.chunks_exact(2) {
+                                for chunk in bytes.as_chunks::<2>().0 {
                                     let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i64;
                                     sum_sq += (s * s) as u64;
                                 }
@@ -310,7 +310,6 @@ impl SrtpAudioTransport {
                                 }
                             }
                         }
-                    }
                     gst::PadProbeReturn::Ok
                 });
             }
@@ -667,9 +666,7 @@ impl SrtpVideoSender {
                 Arc::new(std::sync::Mutex::new(Vec::new()));
             let appsrc_weak = rtp_appsrc.downgrade();
             handoff_sink.connect("handoff", false, move |args| {
-                let Some(appsrc) = appsrc_weak.upgrade() else {
-                    return None;
-                };
+                let appsrc = appsrc_weak.upgrade()?;
                 let Ok(buf) = args[1].get::<gst::Buffer>() else {
                     return None;
                 };
@@ -707,9 +704,10 @@ impl SrtpVideoSender {
                         let mut is_idr_au = false;
                         for p in &au_pkts {
                             let nt = p[12] & 0x1F;
-                            if nt == 7 || nt == 5 {
-                                is_idr_au = true;
-                            } else if nt == 28 && p.len() > 13 && (p[13] & 0x1F) == 5 {
+                            if nt == 7
+                                || nt == 5
+                                || (nt == 28 && p.len() > 13 && (p[13] & 0x1F) == 5)
+                            {
                                 is_idr_au = true;
                             }
                             if nt == 28 {
@@ -791,8 +789,8 @@ impl SrtpVideoSender {
                 .map_err(|e| MediaError::Pipeline(format!("srtpenc->udpsink failed: {e}")))?;
         }
 
-        if with_preview {
-            if let Ok(gtk_sink) = gst::ElementFactory::make("gtk4paintablesink")
+        if with_preview
+            && let Ok(gtk_sink) = gst::ElementFactory::make("gtk4paintablesink")
                 .name("srtp-local-preview-sink")
                 .build()
             {
@@ -822,7 +820,6 @@ impl SrtpVideoSender {
                 }
                 preview_sink = Some(gtk_sink);
             }
-        }
 
         Ok(Self {
             pipeline,
@@ -959,15 +956,14 @@ impl SrtpVideoReceiver {
                 if let Some(pad) = rf.static_pad("src") {
                     pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
                         let n = dump_count.fetch_add(1, Ordering::Relaxed);
-                        if n == 5 {
-                            if let (Some(caps), Some(gst::PadProbeData::Buffer(buf))) =
+                        if n == 5
+                            && let (Some(caps), Some(gst::PadProbeData::Buffer(buf))) =
                                 (pad.current_caps(), &info.data)
-                            {
-                                if let Some(s) = caps.structure(0) {
+                                && let Some(s) = caps.structure(0) {
                                     let w = s.get::<i32>("width").unwrap_or(0) as usize;
                                     let h = s.get::<i32>("height").unwrap_or(0) as usize;
-                                    if w > 0 && h > 0 {
-                                        if let Ok(map) = buf.map_readable() {
+                                    if w > 0 && h > 0
+                                        && let Ok(map) = buf.map_readable() {
                                             let data = map.as_slice();
                                             let expected = w * h * 3;
                                             if data.len() >= expected {
@@ -976,7 +972,7 @@ impl SrtpVideoReceiver {
                                                 let _ = std::fs::write(&path, &header);
                                                 let pixels = w * h;
                                                 let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
-                                                for chunk in data[..expected].chunks_exact(3) {
+                                                for chunk in data[..expected].as_chunks::<3>().0 {
                                                     sr += u64::from(chunk[0]);
                                                     sg += u64::from(chunk[1]);
                                                     sb += u64::from(chunk[2]);
@@ -992,10 +988,7 @@ impl SrtpVideoReceiver {
                                                 );
                                             }
                                         }
-                                    }
                                 }
-                            }
-                        }
                         gst::PadProbeReturn::Ok
                     });
                 }
@@ -1017,9 +1010,9 @@ impl SrtpVideoReceiver {
         if let Some(rtp_src) = srtpdec.static_pad("rtp_src") {
             rtp_src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 let c = vid_dec_logged.fetch_add(1, Ordering::Relaxed);
-                if c < 6 {
-                    if let Some(gst::PadProbeData::Buffer(buf)) = &info.data {
-                        if let Ok(map) = buf.map_readable() {
+                if c < 6
+                    && let Some(gst::PadProbeData::Buffer(buf)) = &info.data
+                        && let Ok(map) = buf.map_readable() {
                             let bytes = map.as_slice();
                             let preview_len = bytes.len().min(160);
                             let hex: String = bytes[..preview_len]
@@ -1033,8 +1026,6 @@ impl SrtpVideoReceiver {
                                 "srtpdec decrypted inbound VIDEO RTP packet"
                             );
                         }
-                    }
-                }
                 gst::PadProbeReturn::Ok
             });
         }
@@ -1204,12 +1195,11 @@ impl MultiStreamVideoReceiver {
                 });
             }
 
-            if let Some(q_sink) = queue.static_pad("sink") {
-                if src_pad.link(&q_sink).is_ok() {
+            if let Some(q_sink) = queue.static_pad("sink")
+                && src_pad.link(&q_sink).is_ok() {
                     info!(ssrc, "Gallery View: linked new remote H.264 video stream");
                     let _ = stream_tx.send(RemoteVideoStream { ssrc, sink });
                 }
-            }
         });
 
         Ok((
@@ -1518,8 +1508,8 @@ impl SrtpRtcpBridge {
         if let Some(rtcp_src) = srtpdec.static_pad("rtcp_src") {
             rtcp_src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 let n = counter.fetch_add(1, Ordering::Relaxed);
-                if let Some(gst::PadProbeData::Buffer(ref buf)) = info.data {
-                    if let Ok(map) = buf.map_readable() {
+                if let Some(gst::PadProbeData::Buffer(ref buf)) = info.data
+                    && let Ok(map) = buf.map_readable() {
                         let bytes = map.as_slice();
                         // Scan compound RTCP sub-packets for SDES (PT=202) carrying a remote MSI
                         let mut off = 0usize;
@@ -1559,7 +1549,6 @@ impl SrtpRtcpBridge {
                             );
                         }
                     }
-                }
                 gst::PadProbeReturn::Ok
             });
         }

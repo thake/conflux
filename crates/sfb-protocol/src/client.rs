@@ -177,11 +177,10 @@ impl MeetingClient {
             let guard = self.session.read().await;
             guard.clone()
         };
-        if let Some(s) = sess {
-            if let Some(url) = s.set_is_typing_url {
+        if let Some(s) = sess
+            && let Some(url) = s.set_is_typing_url {
                 let _ = self.ucwa.send_is_typing(&url, &s.access_token).await;
             }
-        }
         Ok(())
     }
 
@@ -466,16 +465,29 @@ impl MeetingClient {
 
         self.poll_task = Some(tokio::spawn(async move {
             let mut messaging_requested = false;
+            let mut consecutive_errors: u32 = 0;
             loop {
                 match ucwa
                     .poll_events(&origin, &next_url, &token, &display_name)
                     .await
                 {
                     Ok(batch) => {
+                        if consecutive_errors > 0 {
+                            info!(
+                                prior_errors = consecutive_errors,
+                                "UCWA event stream recovered"
+                            );
+                            consecutive_errors = 0;
+                            let current = state.read().await.clone();
+                            if matches!(current, MeetingState::Connected) {
+                                let _ = events_tx
+                                    .send(MeetingEvent::StateChanged(MeetingState::Connected));
+                            }
+                        }
                         next_url = batch.next_events_url;
 
-                        if let Some(avs_url) = batch.discovered_audio_video_session_url {
-                            if let Ok(avs_json) = ucwa.fetch_resource(&avs_url, &token).await {
+                        if let Some(avs_url) = batch.discovered_audio_video_session_url
+                            && let Ok(avs_json) = ucwa.fetch_resource(&avs_url, &token).await {
                                 info!(body = %avs_json, "Fetched UCWA audioVideoSession resource");
                                 if let Some(href) = avs_json
                                     .pointer("/_links/renegotiations/href")
@@ -495,16 +507,14 @@ impl MeetingClient {
                                     }
                                 }
                             }
-                        }
 
-                        if let Some(add_msg_url) = batch.discovered_add_messaging_url {
-                            if !messaging_requested {
+                        if let Some(add_msg_url) = batch.discovered_add_messaging_url
+                            && !messaging_requested {
                                 messaging_requested = true;
                                 if let Err(e) = ucwa.add_messaging(&add_msg_url, &token).await {
                                     warn!(error = %e, "addMessaging request failed");
                                 }
                             }
-                        }
 
                         if let Some(as_url) = batch.discovered_application_sharing_url {
                             let need_fetch = {
@@ -514,9 +524,9 @@ impl MeetingClient {
                                     .map(|s| s.add_application_sharing_url.is_none())
                                     .unwrap_or(false)
                             };
-                            if need_fetch {
-                                if let Ok(as_json) = ucwa.fetch_resource(&as_url, &token).await {
-                                    if let Some(href) = as_json
+                            if need_fetch
+                                && let Ok(as_json) = ucwa.fetch_resource(&as_url, &token).await
+                                    && let Some(href) = as_json
                                         .pointer("/_links/addScreenViewing/href")
                                         .or_else(|| as_json.pointer("/_links/addApplicationSharing/href"))
                                         .and_then(|v| v.as_str())
@@ -534,12 +544,10 @@ impl MeetingClient {
                                             info!(add_application_sharing_url = %full, "Conference addApplicationSharing endpoint ready");
                                         }
                                     }
-                                }
-                            }
                         }
 
-                        if let Some(ass_url) = batch.discovered_application_sharing_session_url {
-                            if let Ok(ass_json) = ucwa.fetch_resource(&ass_url, &token).await {
+                        if let Some(ass_url) = batch.discovered_application_sharing_session_url
+                            && let Ok(ass_json) = ucwa.fetch_resource(&ass_url, &token).await {
                                 info!(body = %ass_json, "Fetched UCWA applicationSharingSession resource");
                                 if let Some(href) = ass_json
                                     .pointer("/_links/renegotiations/href")
@@ -559,7 +567,6 @@ impl MeetingClient {
                                     }
                                 }
                             }
-                        }
 
                         if batch.discovered_send_message_url.is_some()
                             || batch.discovered_set_is_typing_url.is_some()
@@ -711,9 +718,28 @@ impl MeetingClient {
                         }
                     }
                     Err(e) => {
-                        warn!(error = %e, "UCWA event poll error");
-                        let _ = events_tx.send(MeetingEvent::Error(e.to_string()));
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        let msg = e.to_string();
+                        let fatal_session = msg.contains("401") || msg.contains("404");
+                        warn!(
+                            error = %msg,
+                            attempt = consecutive_errors,
+                            fatal_session,
+                            "UCWA event poll error"
+                        );
+                        if fatal_session || consecutive_errors >= 5 {
+                            *state.write().await = MeetingState::Disconnected;
+                            let _ = events_tx
+                                .send(MeetingEvent::Error(format!("Connection lost: {msg}")));
+                            let _ = events_tx
+                                .send(MeetingEvent::StateChanged(MeetingState::Disconnected));
+                            break;
+                        }
+                        let _ = events_tx.send(MeetingEvent::Error(format!(
+                            "Reconnecting ({consecutive_errors}/5): {msg}"
+                        )));
+                        let backoff_secs = (1u64 << consecutive_errors.min(4)).clamp(2, 15);
+                        tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
                     }
                 }
             }

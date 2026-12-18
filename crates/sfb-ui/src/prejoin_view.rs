@@ -51,7 +51,7 @@ impl PreJoinView {
             .valign(gtk4::Align::Center)
             .build();
         let prejoin_avatar = Label::builder()
-            .label(&initials_for(&loaded_settings.display_name))
+            .label(initials_for(&loaded_settings.display_name))
             .halign(gtk4::Align::Center)
             .css_classes(["avatar-circle", "avatar-c0"])
             .build();

@@ -119,11 +119,10 @@ pub fn build_ui(
 
     // Restore persisted device selections if still present
     let select_saved = |dd: &DropDown, targets: &[Option<String>], saved: Option<&str>| {
-        if let Some(target) = saved {
-            if let Some(pos) = targets.iter().position(|t| t.as_deref() == Some(target)) {
+        if let Some(target) = saved
+            && let Some(pos) = targets.iter().position(|t| t.as_deref() == Some(target)) {
                 dd.set_selected(pos as u32);
             }
-        }
     };
     select_saved(&mic_dropdown, &mic_targets, loaded_settings.selected_mic.as_deref());
     select_saved(&speaker_dropdown, &speaker_targets, loaded_settings.selected_speaker.as_deref());
@@ -386,8 +385,8 @@ pub fn build_ui(
     ));
     let nice_ice: Arc<Mutex<Option<NiceIceSession>>> = Arc::new(Mutex::new(None));
     let app_sharing_offer: Arc<Mutex<Option<AppSharingOffer>>> = Arc::new(Mutex::new(None));
-    let sharer_frame_rx: Arc<Mutex<Option<(tokio::sync::mpsc::Receiver<RdpFrame>, u16, u16)>>> =
-        Arc::new(Mutex::new(None));
+    type SharerFrameSlot = Arc<Mutex<Option<(tokio::sync::mpsc::Receiver<RdpFrame>, u16, u16)>>>;
+    let sharer_frame_rx: SharerFrameSlot = Arc::new(Mutex::new(None));
     let active_video_msis: Arc<Mutex<HashMap<u32, String>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let slot_labels: Arc<Mutex<HashMap<u32, String>>> =
@@ -992,9 +991,9 @@ pub fn build_ui(
                     .unwrap_or(false);
                 if !typing {
                     let mut m = media_key.borrow_mut();
-                    if !m.ptt_active {
-                        if let Some(srtp) = m.srtp_audio.as_mut() {
-                            if srtp.is_muted() {
+                    if !m.ptt_active
+                        && let Some(srtp) = m.srtp_audio.as_mut()
+                            && srtp.is_muted() {
                                 srtp.set_muted(false);
                                 m.ptt_active = true;
                                 set_dock_btn_state(
@@ -1005,8 +1004,6 @@ pub fn build_ui(
                                 );
                                 return glib::Propagation::Stop;
                             }
-                        }
-                    }
                 }
             }
             glib::Propagation::Proceed
@@ -1573,9 +1570,15 @@ pub fn build_ui(
                                 join_status.set_text(&format!("Lobby denied: {reason}"));
                                 stack.set_visible_child_name("join");
                             }
-                            MeetingState::Left | MeetingState::Disconnected => {
+                            MeetingState::Left => {
                                 media.borrow_mut().connected_since = None;
                                 set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Off, "Ready", "Not connected to a meeting");
+                                stack.set_visible_child_name("join");
+                            }
+                            MeetingState::Disconnected => {
+                                media.borrow_mut().connected_since = None;
+                                set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Off, "Disconnected", "Connection lost");
+                                join_status.set_text("Connection lost — click Join Now to reconnect.");
                                 stack.set_visible_child_name("join");
                             }
                         },
@@ -1827,8 +1830,8 @@ pub fn build_ui(
                             let vsr_slot = Arc::clone(&vsr_task_for_media);
                             rt_for_media.spawn(async move {
                                 let mut guard = nice_slot.lock().await;
-                                if let Some(nice) = guard.as_mut() {
-                                    if let Some(res) = activate_av_bridges(
+                                if let Some(nice) = guard.as_mut()
+                                    && let Some(res) = activate_av_bridges(
                                         nice,
                                         &sdp_answer,
                                         local_vkey_raw,
@@ -1864,7 +1867,6 @@ pub fn build_ui(
                                                 .await;
                                         }
                                     }
-                                }
                             });
                         }
                         MeetingEvent::ScreenShareStarted { presenter_name, .. } => {
@@ -1907,12 +1909,11 @@ pub fn build_ui(
                                 if remote_takeover {
                                     *offer_slot.lock().await = None;
                                 }
-                                if offer_slot.lock().await.is_none() {
-                                    if let Ok(o) = c.lock().await.start_application_sharing().await {
+                                if offer_slot.lock().await.is_none()
+                                    && let Ok(o) = c.lock().await.start_application_sharing().await {
                                         info!("GTK4 sent addApplicationSharing viewer offer on ScreenShareStarted");
                                         *offer_slot.lock().await = Some(o);
                                     }
-                                }
                             });
                         }
                         MeetingEvent::ScreenShareStopped { .. } => {
@@ -1976,6 +1977,16 @@ pub fn build_ui(
                         }
                         MeetingEvent::Error(err) => {
                             error!(%err, "Meeting protocol error");
+                            if err.starts_with("Reconnecting") {
+                                set_header_status(
+                                    &status_pill,
+                                    &status_dot,
+                                    &status_badge,
+                                    StatusKind::Waiting,
+                                    "Reconnecting…",
+                                    &err,
+                                );
+                            }
                         }
                         _ => {}
                     },
@@ -2164,13 +2175,12 @@ pub fn build_ui(
                     let nice_ice = Arc::clone(&nice_ice);
                     rt.spawn(async move {
                         let guard = nice_ice.lock().await;
-                        if let Some(n) = guard.as_ref() {
-                            if let Err(e) =
+                        if let Some(n) = guard.as_ref()
+                            && let Err(e) =
                                 renegotiate_av_video(&client, n, &ak, Some(&vk), ver, true).await
                             {
                                 error!(error = %e, "Camera-off UCWA renegotiation failed");
                             }
-                        }
                     });
                 }
                 return;
@@ -2217,8 +2227,8 @@ pub fn build_ui(
                                 let nice_ice = Arc::clone(&nice_ice);
                                 rt.spawn(async move {
                                     let guard = nice_ice.lock().await;
-                                    if let Some(n) = guard.as_ref() {
-                                        if let Err(e) = renegotiate_av_video(
+                                    if let Some(n) = guard.as_ref()
+                                        && let Err(e) = renegotiate_av_video(
                                             &client,
                                             n,
                                             &ak,
@@ -2230,7 +2240,6 @@ pub fn build_ui(
                                         {
                                             error!(error = %e, "Camera-on UCWA renegotiation failed");
                                         }
-                                    }
                                 });
                             }
                             return;
