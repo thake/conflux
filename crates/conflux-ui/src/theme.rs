@@ -286,6 +286,19 @@ pub(crate) fn load_app_css() {
         .dark-popover .dock-btn-unread {
             background-color: rgba(217, 119, 6, 0.85);
         }
+        .stage-overlay-pill {
+            background-color: rgba(24, 26, 32, 0.78);
+            color: #f4f4f5;
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            border-radius: 999px;
+            padding: 4px 12px 4px 6px;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.40);
+        }
+        .stage-overlay-pill-label {
+            color: #f4f4f5;
+            font-size: 12px;
+            font-weight: 600;
+        }
         .status-pill {
             padding: 3px 10px;
             border-radius: 999px;
@@ -413,9 +426,23 @@ pub(crate) fn set_self_pip_speaking(pip: &Overlay, pill: &Label, speaking: bool)
     });
 }
 
+/// Crisp 24x24 white raised-hand symbolic SVG icon (Adwaita has no hand-raise icon).
+pub(crate) const HAND_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#f4f4f5" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-4 0v4"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V5a2 2 0 0 0-4 0v9"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-5.9-2.4L3.3 16a2 2 0 0 1 2.8-2.8L6 13.5"/></svg>"##;
+
+pub(crate) fn make_icon_image(icon_name: &str) -> Image {
+    if icon_name == "conflux-hand-symbolic"
+        && let Ok(tex) = gdk::Texture::from_bytes(&gtk4::glib::Bytes::from_static(HAND_ICON_SVG))
+    {
+        let img = Image::from_paintable(Some(&tex));
+        img.set_pixel_size(18);
+        return img;
+    }
+    Image::from_icon_name(icon_name)
+}
+
 pub(crate) fn set_dock_btn_state(btn: &Button, icon_name: &str, label: &str, style: DockStyle) {
     let icon_only = btn.widget_name() == "dock-icon-only";
-    let img = Image::from_icon_name(icon_name);
+    let img = make_icon_image(icon_name);
     let mut has_badge = false;
     if icon_only {
         // Show only the icon on primary stage controls (with a compact badge for unread counts / PTT)
@@ -518,5 +545,17 @@ pub(crate) fn initials_for(name: &str) -> String {
         "?".to_string()
     } else {
         chars
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hand_icon_svg_loads_valid_gdk_texture() {
+        let tex = gdk::Texture::from_bytes(&gtk4::glib::Bytes::from_static(HAND_ICON_SVG))
+            .expect("HAND_ICON_SVG must decode into a valid GDK texture");
+        assert!(tex.width() > 0 && tex.height() > 0);
     }
 }

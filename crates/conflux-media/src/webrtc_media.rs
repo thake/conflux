@@ -258,8 +258,10 @@ impl Drop for WebRtcAudioPlayer {
 /// 2) `vp8enc` -> `str0m` WebRTC outbound video channel.
 pub struct WebRtcVideoSender {
     pipeline: gst::Pipeline,
+    vp8_enc: gst::Element,
     preview_sink: Option<gst::Element>,
     sent_frames: Arc<AtomicU64>,
+    keyframe_flag: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 impl WebRtcVideoSender {
@@ -276,13 +278,23 @@ impl WebRtcVideoSender {
         let is_pipewire_screen = matches!(source, VideoSource::PipeWireNode { .. });
         let src = match source {
             VideoSource::Webcam => platform::make_camera_source(camera_device)?,
-            VideoSource::PipeWireNode { fd, node_id } => gst::ElementFactory::make("pipewiresrc")
-                .property("fd", fd)
-                .property("path", node_id.to_string())
-                .property("do-timestamp", true)
-                .property("keepalive-time", 500i32)
-                .build()
-                .map_err(|_| MediaError::MissingElement("pipewiresrc".into()))?,
+            VideoSource::PipeWireNode { fd, node_id } => {
+                tracing::info!(
+                    fd,
+                    node_id,
+                    width,
+                    height,
+                    fps,
+                    "WebRtcVideoSender starting PipeWire screen share"
+                );
+                gst::ElementFactory::make("pipewiresrc")
+                    .property("fd", fd)
+                    .property("path", node_id.to_string())
+                    .property("do-timestamp", true)
+                    .property("keepalive-time", 500i32)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("pipewiresrc".into()))?
+            }
             VideoSource::TestPattern => gst::ElementFactory::make("videotestsrc")
                 .property("is-live", true)
                 .property_from_str("pattern", "ball")
@@ -296,16 +308,28 @@ impl WebRtcVideoSender {
         let scale = gst::ElementFactory::make("videoscale")
             .build()
             .map_err(|_| MediaError::MissingElement("videoscale".into()))?;
-        let rate = gst::ElementFactory::make("videorate")
-            .property("drop-only", true)
-            .property("max-rate", fps.max(5))
-            .build()
-            .map_err(|_| MediaError::MissingElement("videorate".into()))?;
-        let rgba_caps = gst::Caps::builder("video/x-raw")
+        // For PipeWire screen shares (variable 0/1 fps on static Wayland desktops), let videorate
+        // duplicate frames to a steady constant framerate so vp8enc continuously produces frames & keyframes.
+        let rate = if is_pipewire_screen {
+            gst::ElementFactory::make("videorate")
+                .build()
+                .map_err(|_| MediaError::MissingElement("videorate".into()))?
+        } else {
+            gst::ElementFactory::make("videorate")
+                .property("drop-only", true)
+                .property("max-rate", fps.max(5))
+                .build()
+                .map_err(|_| MediaError::MissingElement("videorate".into()))?
+        };
+        let mut rgba_caps_builder = gst::Caps::builder("video/x-raw")
             .field("format", "RGBA")
             .field("width", width)
-            .field("height", height)
-            .build();
+            .field("height", height);
+        if is_pipewire_screen {
+            rgba_caps_builder =
+                rgba_caps_builder.field("framerate", gst::Fraction::new(fps.max(5), 1));
+        }
+        let rgba_caps = rgba_caps_builder.build();
         let rgba_filter = gst::ElementFactory::make("capsfilter")
             .property("caps", &rgba_caps)
             .build()
@@ -401,6 +425,11 @@ impl WebRtcVideoSender {
 
         let sent_frames = Arc::new(AtomicU64::new(0));
         let sent_cb = Arc::clone(&sent_frames);
+        let keyframe_flag: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let keyframe_cb = Arc::clone(&keyframe_flag);
+        let vp8_cb = vp8.clone();
+        let bus_cb = pipeline.bus();
         let frame_ms = (1000 / fps.max(1)) as u32;
         appsink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
@@ -408,12 +437,53 @@ impl WebRtcVideoSender {
                     let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
-                    sent_cb.fetch_add(1, Ordering::Relaxed);
+                    let bytes = map.as_slice();
+                    let n = sent_cb.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 {
+                        let is_kf = bytes.first().is_some_and(|b| (b & 0x01) == 0);
+                        tracing::info!(
+                            bytes = bytes.len(),
+                            is_vp8_kf = is_kf,
+                            "WebRtcVideoSender encoded first VP8 frame"
+                        );
+                    }
+                    // Honor remote PLI/FIR keyframe requests immediately via GstForceKeyUnit
+                    if let Ok(guard) = keyframe_cb.try_lock()
+                        && let Some(ref flag) = *guard
+                        && flag.swap(false, Ordering::Relaxed)
+                        && let Some(src_pad) = vp8_cb.static_pad("src")
+                    {
+                        let ev = gst::event::CustomUpstream::new(
+                            gst::Structure::builder("GstForceKeyUnit")
+                                .field("all-headers", true)
+                                .build(),
+                        );
+                        let sent = src_pad.send_event(ev);
+                        tracing::info!(sent, frame_num = n, "WebRtcVideoSender forced VP8 keyframe (PLI/FIR)");
+                    }
                     let _ = outbound_tx.try_send(WebRtcOutboundSample {
                         kind: WebRtcMediaKind::Video,
-                        data: map.as_slice().to_vec(),
+                        data: bytes.to_vec(),
                         duration_ms: frame_ms,
                     });
+                    if n.is_multiple_of(100)
+                        && let Some(ref bus) = bus_cb
+                    {
+                        while let Some(msg) = bus.pop_filtered(&[
+                            gst::MessageType::Error,
+                            gst::MessageType::Warning,
+                        ]) {
+                            match msg.view() {
+                                gst::MessageView::Error(e) => {
+                                    tracing::error!(error = %e.error(), debug = ?e.debug(), "WebRtcVideoSender GStreamer bus error");
+                                }
+                                gst::MessageView::Warning(w) => {
+                                    tracing::warn!(warning = %w.error(), debug = ?w.debug(), "WebRtcVideoSender GStreamer bus warning");
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
@@ -423,11 +493,44 @@ impl WebRtcVideoSender {
             .set_state(gst::State::Playing)
             .map_err(|e| MediaError::Pipeline(format!("WebRTC video sender start failed: {e}")))?;
 
+        // Check immediately for any synchronous startup bus error (e.g. v4l2src EBUSY)
+        if let Some(bus) = pipeline.bus() {
+            while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
+                if let gst::MessageView::Error(e) = msg.view() {
+                    let _ = pipeline.set_state(gst::State::Null);
+                    return Err(MediaError::Pipeline(format!(
+                        "WebRTC video sender error: {} ({:?})",
+                        e.error(),
+                        e.debug()
+                    )));
+                }
+            }
+        }
+
         Ok(Self {
             pipeline,
+            vp8_enc: vp8,
             preview_sink,
             sent_frames,
+            keyframe_flag,
         })
+    }
+
+    pub fn set_keyframe_flag(&self, flag: Arc<AtomicBool>) {
+        if let Ok(mut guard) = self.keyframe_flag.lock() {
+            *guard = Some(flag);
+        }
+    }
+
+    pub fn force_keyframe(&self) {
+        if let Some(src_pad) = self.vp8_enc.static_pad("src") {
+            let ev = gst::event::CustomUpstream::new(
+                gst::Structure::builder("GstForceKeyUnit")
+                    .field("all-headers", true)
+                    .build(),
+            );
+            let _ = src_pad.send_event(ev);
+        }
     }
 
     pub fn preview_sink_element(&self) -> Option<&gst::Element> {

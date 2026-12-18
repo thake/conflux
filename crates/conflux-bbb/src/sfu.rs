@@ -9,13 +9,15 @@
 use crate::error::{BbbError, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
+
+static AUDIO_SESSION_COUNTER: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SfuMediaType {
@@ -67,6 +69,10 @@ pub enum SfuEvent {
     PlayStart {
         media_type: String,
     },
+    PlayStop {
+        media_type: String,
+        camera_id: Option<String>,
+    },
     MediaFlowing {
         media_type: String,
     },
@@ -93,6 +99,8 @@ pub struct SfuScreenshareParams<'a> {
     pub has_audio: bool,
     pub content_type: &'a str,
     pub bitrate: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Live WebSocket signaling client to BigBlueButton's `/bbb-webrtc-sfu` endpoint.
@@ -201,8 +209,20 @@ impl BbbSfuClient {
                                             }
                                         }
                                         "playStart" => {
+                                            let media_type = v.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                                            let camera_id = v.get("cameraId").and_then(Value::as_str).map(str::to_string);
+                                            info!(%media_type, ?camera_id, "bbb-webrtc-sfu playStart received");
                                             let _ = events_bg.send(SfuEvent::PlayStart {
-                                                media_type: v.get("type").and_then(Value::as_str).unwrap_or("").to_string(),
+                                                media_type,
+                                            });
+                                        }
+                                        "playStop" => {
+                                            let media_type = v.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                                            let camera_id = v.get("cameraId").and_then(Value::as_str).map(str::to_string);
+                                            warn!(%media_type, ?camera_id, "bbb-webrtc-sfu playStop received");
+                                            let _ = events_bg.send(SfuEvent::PlayStop {
+                                                media_type,
+                                                camera_id,
                                             });
                                         }
                                         "webRTCAudioSuccess" => {
@@ -218,13 +238,14 @@ impl BbbSfuClient {
                                         "error" => {
                                             let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
                                             let reason = v.get("reason").and_then(Value::as_str).unwrap_or("unknown").to_string();
+                                            warn!(code, %reason, raw = %txt, "bbb-webrtc-sfu error message");
                                             if let Some(tx) = pending_bg.lock().await.take() {
                                                 let _ = tx.send(Err(BbbError::WebSocket(format!("SFU error {code}: {reason}"))));
                                             }
                                             let _ = events_bg.send(SfuEvent::Error { code, reason });
                                         }
                                         "pong" => { debug!("bbb-webrtc-sfu pong"); }
-                                        _ => {}
+                                        other => { debug!(id = other, raw = %txt, "bbb-webrtc-sfu unhandled message"); }
                                     }
                                 }
                             }
@@ -309,11 +330,12 @@ impl BbbSfuClient {
         let (tx, rx) = oneshot::channel();
         *self.pending_start.lock().await = Some(tx);
 
+        let session_num = AUDIO_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
             "id": "start",
             "type": "audio",
             "role": role.as_str(),
-            "clientSessionNumber": 1,
+            "clientSessionNumber": session_num,
             "extension": Value::Null,
             "transparentListenOnly": transparent_listen_only,
         });
@@ -418,6 +440,8 @@ impl BbbSfuClient {
             "hasAudio": params.has_audio,
             "contentType": params.content_type,
             "bitrate": params.bitrate,
+            "vw": params.width,
+            "vh": params.height,
         });
 
         self.ws_tx

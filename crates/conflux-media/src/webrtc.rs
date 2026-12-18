@@ -59,6 +59,8 @@ pub struct WebRtcSessionConfig {
     /// Set to `false` only when interoperating with SFUs (e.g. mediasoup `bbb-webrtc-sfu`) that
     /// advertise `sha-384` / `sha-512` fingerprints unsupported by `str0m` 0.26.
     pub verify_fingerprint: bool,
+    /// Optional shared flag set whenever the remote peer/SFU requests a video keyframe (RTCP PLI/FIR).
+    pub keyframe_flag: Option<Arc<AtomicBool>>,
 }
 
 impl Default for WebRtcSessionConfig {
@@ -74,6 +76,7 @@ impl Default for WebRtcSessionConfig {
             video_track_id: None,
             opus_vp8_only: false,
             verify_fingerprint: true,
+            keyframe_flag: None,
         }
     }
 }
@@ -124,6 +127,7 @@ pub struct WebRtcPeer {
     pending_offer: Option<SdpPendingOffer>,
     audio_mid: Option<Mid>,
     video_mid: Option<Mid>,
+    keyframe_flag: Arc<AtomicBool>,
 }
 
 enum WebRtcControl {
@@ -145,6 +149,7 @@ pub struct WebRtcHandle {
     rx_video_samples: Arc<AtomicU64>,
     tx_audio_samples: Arc<AtomicU64>,
     tx_video_samples: Arc<AtomicU64>,
+    keyframe_requested: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -171,6 +176,18 @@ impl WebRtcHandle {
 
     pub fn tx_video_count(&self) -> u64 {
         self.tx_video_samples.load(Ordering::Relaxed)
+    }
+
+    pub fn tx_video_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.tx_video_samples)
+    }
+
+    pub fn connected_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.connected)
+    }
+
+    pub fn keyframe_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.keyframe_requested)
     }
 
     /// Feeds a Trickle ICE candidate (`candidate:...` or `a=candidate:...`) to the running peer.
@@ -280,6 +297,9 @@ impl WebRtcPeer {
                 pending_offer: Some(pending),
                 audio_mid,
                 video_mid,
+                keyframe_flag: cfg
+                    .keyframe_flag
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
             },
             offer_sdp,
         ))
@@ -326,6 +346,7 @@ impl WebRtcPeer {
                 pending_offer: None,
                 audio_mid: None,
                 video_mid: None,
+                keyframe_flag: Arc::new(AtomicBool::new(false)),
             },
             answer_sdp,
         ))
@@ -384,6 +405,8 @@ impl WebRtcPeer {
         let tx_audio_bg = Arc::clone(&tx_audio_samples);
         let tx_video_samples = Arc::new(AtomicU64::new(0));
         let tx_video_bg = Arc::clone(&tx_video_samples);
+        let keyframe_requested = Arc::clone(&self.keyframe_flag);
+        let keyframe_bg = Arc::clone(&keyframe_requested);
 
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
@@ -391,7 +414,9 @@ impl WebRtcPeer {
             let mut video_ts: u64 = 0;
             let mut tx_pkts: u64 = 0;
             let mut rx_pkts: u64 = 0;
+            let mut send_err_logged = false;
             let mut write_err_logged = false;
+            let mut first_video_tx_logged = false;
             let mut audio_mids: HashSet<Mid> = self.audio_mid.into_iter().collect();
             let mut video_mids: HashSet<Mid> = self.video_mid.into_iter().collect();
 
@@ -405,17 +430,27 @@ impl WebRtcPeer {
                             if tx_pkts <= 5 {
                                 debug!(%local_addr, dest = %t.destination, bytes = t.contents.len(), "WebRTC UDP TX");
                             }
-                            if let Err(e) = self.socket.send_to(&t.contents, t.destination).await {
-                                debug!(dest = %t.destination, error = %e, "WebRTC UDP send_to error");
+                            if let Err(e) = self.socket.send_to(&t.contents, t.destination).await
+                                && !send_err_logged
+                            {
+                                send_err_logged = true;
+                                warn!(%local_addr, dest = %t.destination, error = %e, "WebRTC UDP send_to error");
                             }
                         }
                         Ok(Output::Event(ev)) => match ev {
                             Event::Connected => {
                                 info!(%local_addr, "WebRTC ICE + DTLS-SRTP connected!");
                                 connected_bg.store(true, Ordering::Relaxed);
+                                write_err_logged = false;
+                                // Request an immediate keyframe once DTLS-SRTP comes up so remote SFUs decode immediately
+                                keyframe_bg.store(true, Ordering::Relaxed);
                             }
                             Event::IceConnectionStateChange(st) => {
                                 debug!(%local_addr, ?st, "WebRTC ICE state change");
+                            }
+                            Event::KeyframeRequest(req) => {
+                                info!(%local_addr, mid = %req.mid, kind = ?req.kind, "WebRTC remote keyframe request (PLI/FIR)");
+                                keyframe_bg.store(true, Ordering::Relaxed);
                             }
                             Event::MediaAdded(m) => {
                                 match m.kind {
@@ -541,6 +576,9 @@ impl WebRtcPeer {
                                     .map(|p| p.pt())
                                     .or(fallback_pt);
                                 if let Some(pt) = chosen_pt {
+                                    let sample_len = sample.data.len();
+                                    let is_vp8_kf = sample.kind == WebRtcMediaKind::Video
+                                        && sample.data.first().is_some_and(|b| (b & 0x01) == 0);
                                     let res = writer.write(
                                         pt,
                                         Instant::now(),
@@ -556,7 +594,20 @@ impl WebRtcPeer {
                                                 tx_audio_bg.fetch_add(1, Ordering::Relaxed);
                                             }
                                             WebRtcMediaKind::Video => {
-                                                tx_video_bg.fetch_add(1, Ordering::Relaxed);
+                                                let n = tx_video_bg.fetch_add(1, Ordering::Relaxed) + 1;
+                                                if !first_video_tx_logged
+                                                    && connected_bg.load(Ordering::Relaxed)
+                                                {
+                                                    first_video_tx_logged = true;
+                                                    info!(
+                                                        %local_addr,
+                                                        ?pt,
+                                                        bytes = sample_len,
+                                                        is_vp8_kf,
+                                                        frame_num = n,
+                                                        "WebRTC sending outbound VP8 video over DTLS-SRTP"
+                                                    );
+                                                }
                                             }
                                         },
                                         Err(e) if !write_err_logged => {
@@ -584,6 +635,7 @@ impl WebRtcPeer {
             rx_video_samples,
             tx_audio_samples,
             tx_video_samples,
+            keyframe_requested,
             task,
         }
     }
@@ -953,6 +1005,131 @@ mod tests {
         );
         assert!(handle_b.rx_sample_count() >= 1);
 
+        handle_a.stop();
+        handle_b.stop();
+    }
+
+    #[tokio::test]
+    async fn webrtc_sendonly_vp8_video_sender_loopback_and_mediasoup_answer_compat() {
+        crate::init().expect("GStreamer init");
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let kf_flag = Arc::new(AtomicBool::new(false));
+        let (mut offerer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio: false,
+            video: true,
+            direction: WebRtcDirection::SendOnly,
+            bind_addr: loopback,
+            opus_vp8_only: true,
+            verify_fingerprint: false,
+            keyframe_flag: Some(Arc::clone(&kf_flag)),
+            ..Default::default()
+        })
+        .await
+        .expect("create SendOnly VP8 WebRTC offerer");
+
+        assert!(offer_sdp.contains("a=rtpmap:96 VP8/90000"));
+        assert!(offer_sdp.contains("a=ssrc:"));
+
+        // 1. Verify applying a real mediasoup-style answer (no RTX, sha-384, ice-lite, setup:active)
+        let (mut ms_offerer, _) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio: false,
+            video: true,
+            direction: WebRtcDirection::SendOnly,
+            bind_addr: loopback,
+            opus_vp8_only: true,
+            verify_fingerprint: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let ms_mid = ms_offerer.video_mid_str().unwrap();
+        let ms_ans = format!(
+            "v=0\r\n\
+             o=mediasoup-client 10000 1 IN IP4 0.0.0.0\r\n\
+             s=-\r\n\
+             t=0 0\r\n\
+             a=ice-lite\r\n\
+             a=fingerprint:sha-384 AC:9B:2A:0E:EF:05:7D:CF:F7:39:8D:BB:73:7A:5E:2D:37:3B:BC:21:FA:12:AA:4C:B7:B0:7F:56:54:5D:04:69:CF:DB:70:2B:F1:90:8D:E5:FA:93:BC:F4:53:53:C2:AD\r\n\
+             a=msid-semantic: WMS *\r\n\
+             a=group:BUNDLE {ms_mid}\r\n\
+             m=video 7 UDP/TLS/RTP/SAVPF 96\r\n\
+             c=IN IP4 127.0.0.1\r\n\
+             b=TIAS:300000\r\n\
+             a=rtpmap:96 VP8/90000\r\n\
+             a=rtcp-fb:96 transport-cc\r\n\
+             a=rtcp-fb:96 goog-remb\r\n\
+             a=rtcp-fb:96 ccm fir\r\n\
+             a=rtcp-fb:96 nack\r\n\
+             a=rtcp-fb:96 nack pli\r\n\
+             a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\n\
+             a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n\
+             a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+             a=setup:active\r\n\
+             a=mid:{ms_mid}\r\n\
+             a=recvonly\r\n\
+             a=ice-ufrag:01yh15saxgmzpvxs9ejq6a5rax7gqcal\r\n\
+             a=ice-pwd:afwb33mc3iod71zyjkls0sr1gft20u8v\r\n\
+             a=candidate:udpcandidate 1 udp 1076302079 127.0.0.1 29057 typ host\r\n\
+             a=end-of-candidates\r\n\
+             a=ice-options:renomination\r\n\
+             a=rtcp-mux\r\n\
+             a=rtcp-rsize\r\n"
+        );
+        ms_offerer
+            .apply_answer(&ms_ans)
+            .expect("apply mediasoup answer SDP");
+        let ms_pts: Vec<_> = ms_offerer
+            .rtc
+            .writer(ms_offerer.video_mid.unwrap())
+            .expect("writer for ms video mid")
+            .payload_params()
+            .map(|p| (p.pt(), p.spec().codec))
+            .collect();
+        assert_eq!(ms_pts.len(), 1);
+        assert_eq!(ms_pts[0].1, str0m::format::Codec::Vp8);
+
+        // 2. Full loopback with WebRtcVideoSender (TestPattern) + PLI keyframe handling
+        let (answerer, answer_sdp) = WebRtcPeer::accept_offer(&offer_sdp, loopback)
+            .await
+            .expect("accept SendOnly VP8 offer");
+        offerer.apply_answer(&answer_sdp).expect("apply answer");
+
+        let handle_a = offerer.start();
+        let mut handle_b = answerer.start();
+        let sender = crate::WebRtcVideoSender::start(
+            crate::VideoSource::TestPattern,
+            handle_a.outbound_tx.clone(),
+            None,
+            None,
+            640,
+            480,
+            20,
+        )
+        .expect("start WebRtcVideoSender");
+        sender.set_keyframe_flag(Arc::clone(&kf_flag));
+
+        let mut received_frames = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && received_frames.len() < 10 {
+            if let Ok(Some(s)) =
+                tokio::time::timeout(Duration::from_millis(200), handle_b.inbound_rx.recv()).await
+                && s.kind == WebRtcMediaKind::Video
+            {
+                received_frames.push(s.data);
+            }
+        }
+        assert!(handle_a.is_connected() && handle_b.is_connected());
+        assert!(sender.sent_frame_count() >= 5, "GStreamer VP8 sender produced no frames");
+        assert!(handle_a.tx_video_count() >= 5, "str0m writer did not send VP8 frames");
+        assert!(received_frames.len() >= 5, "Answerer did not receive VP8 frames");
+        assert!(
+            received_frames
+                .iter()
+                .any(|f| f.first().is_some_and(|b| (b & 0x01) == 0)),
+            "Expected at least one VP8 keyframe in received loopback stream"
+        );
+
+        drop(sender);
         handle_a.stop();
         handle_b.stop();
     }

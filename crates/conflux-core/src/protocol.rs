@@ -357,6 +357,8 @@ pub struct ConferenceMediaBridge {
     pub inbound_rx: tokio::sync::broadcast::Receiver<conflux_media::webrtc::WebRtcInboundSample>,
     pub speakers_rx: tokio::sync::broadcast::Receiver<Vec<(String, f32)>>,
     pub cmd_tx: tokio::sync::mpsc::Sender<WebRtcMediaCommand>,
+    /// Shared flag set by WebRTC peers when the remote SFU requests a keyframe (RTCP PLI/FIR).
+    pub keyframe_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for ConferenceMediaBridge {

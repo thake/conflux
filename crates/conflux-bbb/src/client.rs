@@ -1730,7 +1730,11 @@ async fn handle_graphql_frame(
     // 7. `breakoutRoom` (enriched with `meeting.breakoutRoomsCommonProperties`)
     if let Some(rooms_val) = data.get("breakoutRoom").and_then(Value::as_array) {
         let (common_dur, common_started, common_free) = {
-            let s = shared.read().await;
+            let mut s = shared.write().await;
+            if rooms_val.is_empty() {
+                s.breakout_started_at = None;
+                s.breakout_duration_secs = None;
+            }
             (
                 s.breakout_duration_secs,
                 s.breakout_started_at,
@@ -1763,7 +1767,8 @@ async fn handle_graphql_frame(
                 .get("timeRemaining")
                 .and_then(Value::as_u64)
                 .map(|v| v as u32)
-                .or(computed_rem);
+                .or(computed_rem)
+                .or(Some(duration_secs));
             let is_free_join = r
                 .get("isFreeJoin")
                 .and_then(Value::as_bool)
@@ -1845,36 +1850,70 @@ async fn handle_graphql_frame(
                     updated = true;
                 }
             }
+            let mut breakout_props_updated = false;
             if let Some(bcp) = m.get("breakoutRoomsCommonProperties")
                 && !bcp.is_null()
             {
                 if let Some(dur) = bcp.get("durationInSeconds").and_then(Value::as_u64) {
-                    s.breakout_duration_secs = Some(dur as u32);
+                    let dur_u32 = dur as u32;
+                    if s.breakout_duration_secs != Some(dur_u32) {
+                        s.breakout_duration_secs = Some(dur_u32);
+                        breakout_props_updated = true;
+                    }
                 }
-                if let Some(fj) = bcp.get("freeJoin").and_then(Value::as_bool) {
+                if let Some(fj) = bcp.get("freeJoin").and_then(Value::as_bool)
+                    && s.breakout_free_join != Some(fj)
+                {
                     s.breakout_free_join = Some(fj);
+                    breakout_props_updated = true;
                 }
                 if let Some(st) = bcp
                     .get("startedAt")
                     .and_then(Value::as_str)
-                    .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-                    .map(|dt| dt.with_timezone(&Utc))
+                    .and_then(parse_bbb_timestamp)
+                    && s.breakout_started_at != Some(st)
                 {
                     s.breakout_started_at = Some(st);
+                    breakout_props_updated = true;
                 }
             }
-            if updated {
-                Some((
-                    s.server_version.clone(),
-                    s.media_bridges.clone(),
-                    s.ws_livekit_url.clone(),
-                    s.livekit_token.is_some(),
-                ))
+            let updated_rooms = if breakout_props_updated && !s.breakout_rooms.is_empty() {
+                let rem = compute_breakout_remaining_secs(
+                    s.breakout_duration_secs,
+                    s.breakout_started_at,
+                );
+                let dur = s.breakout_duration_secs;
+                let fj = s.breakout_free_join;
+                for room in &mut s.breakout_rooms {
+                    if let Some(d) = dur {
+                        room.duration_secs = d;
+                    }
+                    if let Some(r) = rem {
+                        room.remaining_secs = Some(r);
+                    }
+                    if let Some(f) = fj {
+                        room.is_free_join = f;
+                    }
+                }
+                Some(s.breakout_rooms.clone())
             } else {
                 None
-            }
+            };
+            (
+                if updated {
+                    Some((
+                        s.server_version.clone(),
+                        s.media_bridges.clone(),
+                        s.ws_livekit_url.clone(),
+                        s.livekit_token.is_some(),
+                    ))
+                } else {
+                    None
+                },
+                updated_rooms,
+            )
         };
-        if let Some((version, bridges, livekit_url, livekit_ready)) = snapshot {
+        if let Some((version, bridges, livekit_url, livekit_ready)) = snapshot.0 {
             info!(bridges = %bridges.summary(), "Detected BigBlueButton media bridges");
             let _ = events_tx.send(BbbEvent::ServerInfo {
                 version,
@@ -1882,6 +1921,9 @@ async fn handle_graphql_frame(
                 livekit_url,
                 livekit_ready,
             });
+        }
+        if let Some(rooms) = snapshot.1 {
+            let _ = events_tx.send(BbbEvent::BreakoutRoomsUpdated(rooms));
         }
     }
 
@@ -2189,6 +2231,27 @@ async fn detect_server_version(http: &Client, origin: &str) -> BbbServerVersion 
     BbbServerVersion::default()
 }
 
+fn parse_bbb_timestamp(ts: &str) -> Option<DateTime<Utc>> {
+    let trimmed = ts.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f%#z",
+        "%Y-%m-%d %H:%M:%S%.f%#z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
+            return Some(dt.with_timezone(&Utc));
+        }
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
+        }
+    }
+    None
+}
+
 fn compute_breakout_remaining_secs(
     duration_secs: Option<u32>,
     started_at: Option<DateTime<Utc>>,
@@ -2213,4 +2276,22 @@ fn urlencoding_simple(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rfc3339_and_postgres_utc_breakout_timestamps() {
+        assert!(parse_bbb_timestamp("2026-12-18T22:15:30Z").is_some());
+        assert!(parse_bbb_timestamp("2026-12-18T22:15:30.123456+00:00").is_some());
+        assert!(parse_bbb_timestamp("2026-12-18T22:15:30.123456").is_some());
+        assert!(parse_bbb_timestamp("2026-12-18 22:15:30.123456").is_some());
+        assert!(parse_bbb_timestamp("not-a-timestamp").is_none());
+
+        let started = Utc::now() - chrono::Duration::seconds(90);
+        let rem = compute_breakout_remaining_secs(Some(900), Some(started)).unwrap();
+        assert!((808..=812).contains(&rem), "expected ~810s left, got {rem}");
+    }
 }

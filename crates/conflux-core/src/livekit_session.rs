@@ -315,6 +315,7 @@ impl LiveKitSession {
             video_track_id: Some(video_cid.clone()),
             opus_vp8_only: true,
             verify_fingerprint: true,
+            keyframe_flag: None,
         })
         .await
         .map_err(|e| CoreError::Media(e.to_string()))?;

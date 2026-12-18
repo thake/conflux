@@ -326,6 +326,7 @@ impl MeetingBackend for LiveKitBackend {
             inbound_rx,
             speakers_rx,
             cmd_tx,
+            keyframe_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }))
     }
 }

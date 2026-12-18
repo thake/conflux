@@ -800,6 +800,7 @@ impl BbbBackend {
             inbound_rx,
             speakers_rx,
             cmd_tx,
+            keyframe_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -816,48 +817,99 @@ impl BbbBackend {
             .map_err(|e| CoreError::Protocol(e.to_string()))?;
         let cookie = self.client.sfu_cookie().await;
 
-        let audio_sfu = BbbSfuClient::connect_with_cookie(&ws_sfu_url, &token, cookie.as_deref())
-            .await
-            .map_err(|e| CoreError::Media(e.to_string()))?;
-
-        // BBB 3.0.x `fullaudio` server-offered `sendrecv` handshake (mediasoup offers a=ice-lite SDP)
-        let mut audio_peer = match audio_sfu
-            .start_audio_server_offered(SfuRole::SendRecv, true)
-            .await
-        {
-            Ok(server_offer_sdp) => {
-                let clean_offer = sanitize_sfu_sdp(&server_offer_sdp, "0");
-                let (peer, answer_sdp) = WebRtcPeer::accept_offer(&clean_offer, bind_addr)
-                    .await
-                    .map_err(|e| CoreError::Media(e.to_string()))?;
-                audio_sfu
-                    .send_audio_subscriber_answer(SfuRole::SendRecv, &answer_sdp)
-                    .await
-                    .map_err(|e| CoreError::Media(e.to_string()))?;
-                info!("Connected classic BBB 3.0 bbb-webrtc-sfu fullaudio (server-offered sendrecv)");
-                peer.start()
+        // Connect audio SFU with one retry (e.g. immediately after returning from a breakout room);
+        // keep video/screenshare bridge operational even if audio reconnect hits a transient error.
+        let mut audio_pair: Option<(BbbSfuClient, WebRtcHandle)> = None;
+        for attempt in 1..=2u8 {
+            match BbbSfuClient::connect_with_cookie(&ws_sfu_url, &token, cookie.as_deref()).await {
+                Ok(audio_sfu) => {
+                    let peer_res = match audio_sfu
+                        .start_audio_server_offered(SfuRole::SendRecv, true)
+                        .await
+                    {
+                        Ok(server_offer_sdp) => {
+                            let clean_offer = sanitize_sfu_sdp(&server_offer_sdp, "0");
+                            match WebRtcPeer::accept_offer(&clean_offer, bind_addr).await {
+                                Ok((peer, answer_sdp)) => {
+                                    match audio_sfu
+                                        .send_audio_subscriber_answer(
+                                            SfuRole::SendRecv,
+                                            &answer_sdp,
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) => {
+                                            info!("Connected classic BBB 3.0 bbb-webrtc-sfu fullaudio (server-offered sendrecv)");
+                                            Ok(peer.start())
+                                        }
+                                        Err(e) => Err(e.to_string()),
+                                    }
+                                }
+                                Err(e) => Err(e.to_string()),
+                            }
+                        }
+                        Err(server_err) => {
+                            warn!(error = %server_err, attempt, "Server-offered SFU audio failed, falling back to client-offered sendrecv");
+                            match WebRtcPeer::new_offerer(WebRtcSessionConfig {
+                                audio: true,
+                                video: false,
+                                direction: WebRtcDirection::SendRecv,
+                                bind_addr,
+                                opus_vp8_only: true,
+                                verify_fingerprint: false,
+                                ..Default::default()
+                            })
+                            .await
+                            {
+                                Ok((mut peer, offer_sdp)) => {
+                                    match audio_sfu
+                                        .start_media(
+                                            SfuMediaType::Audio,
+                                            SfuRole::SendRecv,
+                                            None,
+                                            &offer_sdp,
+                                        )
+                                        .await
+                                    {
+                                        Ok(answer_sdp) => {
+                                            let clean_ans = sanitize_sfu_sdp(
+                                                &answer_sdp,
+                                                peer.audio_mid_str().as_deref().unwrap_or("0"),
+                                            );
+                                            match peer.apply_answer(&clean_ans) {
+                                                Ok(()) => Ok(peer.start()),
+                                                Err(e) => Err(e.to_string()),
+                                            }
+                                        }
+                                        Err(e) => Err(e.to_string()),
+                                    }
+                                }
+                                Err(e) => Err(e.to_string()),
+                            }
+                        }
+                    };
+                    match peer_res {
+                        Ok(peer) => {
+                            audio_pair = Some((audio_sfu, peer));
+                            break;
+                        }
+                        Err(err_msg) => {
+                            warn!(error = %err_msg, attempt, "BBB 3.0 SFU audio handshake failed");
+                            audio_sfu.close();
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, attempt, "BBB 3.0 SFU audio WS connect failed");
+                }
             }
-            Err(server_err) => {
-                warn!(error = %server_err, "Server-offered SFU audio failed, falling back to client-offered sendrecv");
-                let (mut peer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
-                    audio: true,
-                    video: false,
-                    direction: WebRtcDirection::SendRecv,
-                    bind_addr,
-                    opus_vp8_only: true,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|e| CoreError::Media(e.to_string()))?;
-                let answer_sdp = audio_sfu
-                    .start_media(SfuMediaType::Audio, SfuRole::SendRecv, None, &offer_sdp)
-                    .await
-                    .map_err(|e| CoreError::Media(e.to_string()))?;
-                peer.apply_answer(&answer_sdp)
-                    .map_err(|e| CoreError::Media(e.to_string()))?;
-                peer.start()
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             }
-        };
+        }
+        if audio_pair.is_none() {
+            warn!("Continuing BBB 3.0 SFU bridge with video/screenshare active (audio unavailable)");
+        }
 
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<WebRtcOutboundSample>(128);
         let (inbound_tx, inbound_rx) = broadcast::channel::<WebRtcInboundSample>(512);
@@ -865,25 +917,36 @@ impl BbbBackend {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
 
         // Forward inbound SFU audio samples into the shared ConferenceMediaBridge
-        let mut audio_in_rx = std::mem::replace(&mut audio_peer.inbound_rx, mpsc::channel(1).1);
-        let inbound_tx_audio = inbound_tx.clone();
-        let audio_rx_task = tokio::spawn(async move {
-            while let Some(sample) = audio_in_rx.recv().await {
-                let _ = inbound_tx_audio.send(sample);
-            }
-        });
+        let (audio_sfu_opt, audio_peer_opt) = match audio_pair {
+            Some((sfu, peer)) => (Some(sfu), Some(peer)),
+            None => (None, None),
+        };
+        let mut audio_peer_opt = audio_peer_opt;
+        let audio_rx_task = if let Some(ref mut audio_peer) = audio_peer_opt {
+            let mut audio_in_rx = std::mem::replace(&mut audio_peer.inbound_rx, mpsc::channel(1).1);
+            let inbound_tx_audio = inbound_tx.clone();
+            Some(tokio::spawn(async move {
+                while let Some(sample) = audio_in_rx.recv().await {
+                    let _ = inbound_tx_audio.send(sample);
+                }
+            }))
+        } else {
+            None
+        };
 
         let video_outbound: Arc<Mutex<Option<mpsc::Sender<WebRtcOutboundSample>>>> =
             Arc::new(Mutex::new(None));
         let video_outbound_tx_loop = Arc::clone(&video_outbound);
-        let audio_out_tx = audio_peer.outbound_tx.clone();
+        let audio_out_tx = audio_peer_opt.as_ref().map(|p| p.outbound_tx.clone());
 
         // Demux UI outbound Opus audio -> audio_peer, VP8 video -> active camera SFU peer
         let outbound_router_task = tokio::spawn(async move {
             while let Some(sample) = outbound_rx.recv().await {
                 match sample.kind {
                     WebRtcMediaKind::Audio => {
-                        let _ = audio_out_tx.try_send(sample);
+                        if let Some(ref atx) = audio_out_tx {
+                            let _ = atx.try_send(sample);
+                        }
                     }
                     WebRtcMediaKind::Video => {
                         if let Some(vtx) = video_outbound_tx_loop.lock().await.as_ref() {
@@ -969,6 +1032,8 @@ impl BbbBackend {
                             has_audio: false,
                             content_type: "screenshare",
                             bitrate: 1500,
+                            width: 0,
+                            height: 0,
                         };
                         match sfu.start_screenshare_viewer(&params).await {
                             Ok(offer_sdp) => {
@@ -1111,31 +1176,36 @@ impl BbbBackend {
         let bbb_client = self.client.clone();
         let events_tx_sfu = self.events_tx.clone();
         let cmd_tx_self = cmd_tx.clone();
-        let mut audio_sfu_ev = audio_sfu.subscribe();
         let audio_sfu_events_tx = self.events_tx.clone();
-        let audio_sfu_watch = tokio::spawn(async move {
-            while let Ok(ev) = audio_sfu_ev.recv().await {
-                match ev {
-                    SfuEvent::Disconnected { reason } => {
-                        warn!(%reason, "BBB 3.0 SFU audio WebSocket interrupted");
-                        let _ = audio_sfu_events_tx.send(ConferenceEvent::Error(format!(
-                            "BBB audio stream interrupted: {reason}"
-                        )));
-                        break;
+        let audio_sfu_watch = audio_sfu_opt.as_ref().map(|audio_sfu| {
+            let mut audio_sfu_ev = audio_sfu.subscribe();
+            tokio::spawn(async move {
+                while let Ok(ev) = audio_sfu_ev.recv().await {
+                    match ev {
+                        SfuEvent::Disconnected { reason } => {
+                            warn!(%reason, "BBB 3.0 SFU audio WebSocket interrupted");
+                            let _ = audio_sfu_events_tx.send(ConferenceEvent::Error(format!(
+                                "BBB audio stream interrupted: {reason}"
+                            )));
+                            break;
+                        }
+                        SfuEvent::Error { code, reason } => {
+                            warn!(code, %reason, "BBB 3.0 SFU audio error");
+                            let _ = audio_sfu_events_tx.send(ConferenceEvent::Error(format!(
+                                "BBB audio error ({code}): {reason}"
+                            )));
+                        }
+                        _ => {}
                     }
-                    SfuEvent::Error { code, reason } => {
-                        warn!(code, %reason, "BBB 3.0 SFU audio error");
-                        let _ = audio_sfu_events_tx.send(ConferenceEvent::Error(format!(
-                            "BBB audio error ({code}): {reason}"
-                        )));
-                    }
-                    _ => {}
                 }
-            }
+            })
         });
-        let cam_stream_name = format!("{self_uid}_conflux_cam_1");
+        static CAM_STREAM_COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let keyframe_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let keyframe_for_sfu = Arc::clone(&keyframe_requested);
         tokio::spawn(async move {
-            let mut active_cam_sfu: Option<(BbbSfuClient, WebRtcHandle)> = None;
+            let mut active_cam_sfu: Option<(String, BbbSfuClient, WebRtcHandle)> = None;
             let mut cam_announce_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut active_screen_sfu: Option<(BbbSfuClient, WebRtcHandle)> = None;
             let mut screen_watch_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -1146,6 +1216,9 @@ impl BbbBackend {
                     }
                     WebRtcMediaCommand::SetCameraActive { active, .. } => {
                         if active && active_cam_sfu.is_none() {
+                            let cam_seq = CAM_STREAM_COUNTER
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let cam_stream_name = format!("{self_uid}_conflux_cam{cam_seq}");
                             match BbbSfuClient::connect_with_cookie(
                                 &ws_sfu_url,
                                 &token,
@@ -1163,6 +1236,7 @@ impl BbbBackend {
                                         // mediasoup `bbb-webrtc-sfu` video answers advertise
                                         // `a=fingerprint:sha-384`, which `str0m` 0.26 cannot hash.
                                         verify_fingerprint: false,
+                                        keyframe_flag: Some(Arc::clone(&keyframe_for_sfu)),
                                         ..Default::default()
                                     })
                                     .await
@@ -1189,6 +1263,10 @@ impl BbbBackend {
                                                             let handle = peer.start();
                                                             *video_outbound.lock().await =
                                                                 Some(handle.outbound_tx.clone());
+                                                            let cam_connected =
+                                                                handle.connected_flag();
+                                                            let cam_tx_frames =
+                                                                handle.tx_video_counter();
                                                             // Wait for `bbb-webrtc-sfu` `playStart` (media FLOWING) before
                                                             // announcing `cameraBroadcastStart` via GraphQL, matching official
                                                             // BBB 3.0 `VideoProvider.handlePlayStart` so viewers subscribe to a
@@ -1204,11 +1282,19 @@ impl BbbBackend {
                                                                     std::time::Duration::from_secs(4),
                                                                     async {
                                                                         while let Ok(ev) = cam_ev.recv().await {
-                                                                            if matches!(ev, SfuEvent::PlayStart { .. }) {
-                                                                                return true;
-                                                                            }
-                                                                            if matches!(ev, SfuEvent::Error { .. } | SfuEvent::Disconnected { .. }) {
-                                                                                return false;
+                                                                            match ev {
+                                                                                SfuEvent::PlayStart { .. } => {
+                                                                                    return true;
+                                                                                }
+                                                                                SfuEvent::Error { code, reason } => {
+                                                                                    warn!(code, %reason, "BBB 3.0 SFU camera error while waiting for playStart");
+                                                                                    return false;
+                                                                                }
+                                                                                SfuEvent::Disconnected { reason } => {
+                                                                                    warn!(%reason, "BBB 3.0 SFU camera WS closed while waiting for playStart");
+                                                                                    return false;
+                                                                                }
+                                                                                _ => {}
                                                                             }
                                                                         }
                                                                         false
@@ -1219,21 +1305,65 @@ impl BbbBackend {
                                                                 info!(
                                                                     %stream_ann,
                                                                     got_play_start,
+                                                                    dtls_connected = cam_connected.load(std::sync::atomic::Ordering::Relaxed),
+                                                                    tx_video_frames = cam_tx_frames.load(std::sync::atomic::Ordering::Relaxed),
                                                                     "Announcing BBB 3.0 cameraBroadcastStart"
                                                                 );
-                                                                if let Err(e) = bbb_ann
+                                                                match bbb_ann
                                                                     .camera_broadcast_start(&stream_ann, "camera", false)
                                                                     .await
                                                                 {
-                                                                    warn!(error = %e, "BBB 3.0 cameraBroadcastStart failed");
+                                                                    Ok(()) => {
+                                                                        info!(%stream_ann, "BBB 3.0 cameraBroadcastStart acknowledged");
+                                                                    }
+                                                                    Err(e) => {
+                                                                        warn!(error = %e, %stream_ann, "BBB 3.0 cameraBroadcastStart failed");
+                                                                    }
+                                                                }
+                                                                // Monitor subsequent SFU events & log 3s video tx health
+                                                                let health_fut = tokio::time::sleep(std::time::Duration::from_secs(3));
+                                                                tokio::pin!(health_fut);
+                                                                let mut health_logged = false;
+                                                                loop {
+                                                                    tokio::select! {
+                                                                        _ = &mut health_fut, if !health_logged => {
+                                                                            health_logged = true;
+                                                                            info!(
+                                                                                %stream_ann,
+                                                                                dtls_connected = cam_connected.load(std::sync::atomic::Ordering::Relaxed),
+                                                                                tx_video_frames = cam_tx_frames.load(std::sync::atomic::Ordering::Relaxed),
+                                                                                "BBB 3.0 SFU outbound camera 3s health check"
+                                                                            );
+                                                                        }
+                                                                        res = cam_ev.recv() => {
+                                                                            match res {
+                                                                                Ok(SfuEvent::PlayStop { .. }) => {
+                                                                                    warn!(%stream_ann, "BBB 3.0 SFU camera received playStop from server");
+                                                                                    break;
+                                                                                }
+                                                                                Ok(SfuEvent::Error { code, reason }) => {
+                                                                                    warn!(code, %reason, %stream_ann, "BBB 3.0 SFU camera runtime error");
+                                                                                }
+                                                                                Ok(SfuEvent::Disconnected { reason }) => {
+                                                                                    warn!(%reason, %stream_ann, "BBB 3.0 SFU camera WebSocket disconnected");
+                                                                                    break;
+                                                                                }
+                                                                                Err(_) => break,
+                                                                                _ => {}
+                                                                            }
+                                                                        }
+                                                                    }
                                                                 }
                                                             }));
-                                                            active_cam_sfu =
-                                                                Some((cam_sfu, handle));
                                                             info!(
                                                                 %cam_stream_name,
                                                                 "Started BBB 3.0 SFU webcam publish (awaiting playStart)"
                                                             );
+                                                            active_cam_sfu = Some((
+                                                                cam_stream_name,
+                                                                cam_sfu,
+                                                                handle,
+                                                            ));
                                                         }
                                                         Err(e) => {
                                                             warn!(
@@ -1260,7 +1390,7 @@ impl BbbBackend {
                                 Err(e) => warn!(error = %e, "BBB 3.0 SFU camera WS connect failed"),
                             }
                         } else if !active
-                            && let Some((cam_sfu, handle)) = active_cam_sfu.take()
+                            && let Some((active_cam_name, cam_sfu, handle)) = active_cam_sfu.take()
                         {
                             if let Some(h) = cam_announce_task.take() {
                                 h.abort();
@@ -1271,14 +1401,18 @@ impl BbbBackend {
                                 .stop_media(
                                     SfuMediaType::Video,
                                     SfuRole::Share,
-                                    Some(&cam_stream_name),
+                                    Some(&active_cam_name),
                                 )
                                 .await;
                             cam_sfu.close();
-                            let _ = bbb_client.camera_broadcast_stop(&cam_stream_name).await;
+                            let _ = bbb_client.camera_broadcast_stop(&active_cam_name).await;
                         }
                     }
-                    WebRtcMediaCommand::SetScreenShareActive { active, .. } => {
+                    WebRtcMediaCommand::SetScreenShareActive {
+                        active,
+                        width,
+                        height,
+                    } => {
                         if active && active_screen_sfu.is_none() {
                             if bbb_client.is_moderator().await && !bbb_client.is_presenter().await {
                                 let _ = bbb_client.set_presenter(&self_uid).await;
@@ -1306,6 +1440,7 @@ impl BbbBackend {
                                         bind_addr,
                                         opus_vp8_only: true,
                                         verify_fingerprint: false,
+                                        keyframe_flag: Some(Arc::clone(&keyframe_for_sfu)),
                                         ..Default::default()
                                     })
                                     .await
@@ -1319,6 +1454,8 @@ impl BbbBackend {
                                                 has_audio: false,
                                                 content_type: "screenshare",
                                                 bitrate: 1500,
+                                                width,
+                                                height,
                                             };
                                             match ss_sfu
                                                 .start_screenshare_sender(&params, &offer_sdp)
@@ -1340,31 +1477,55 @@ impl BbbBackend {
                                                                 true,
                                                                 std::sync::atomic::Ordering::Relaxed,
                                                             );
+                                                            let ss_connected =
+                                                                handle.connected_flag();
+                                                            let ss_tx_frames =
+                                                                handle.tx_video_counter();
                                                             let mut ss_ev = ss_sfu.subscribe();
                                                             let ss_cmd_tx = cmd_tx_self.clone();
                                                             let ss_events_tx = events_tx_sfu.clone();
                                                             let ss_uid = self_uid.clone();
                                                             screen_watch_task = Some(tokio::spawn(async move {
-                                                                while let Ok(ev) = ss_ev.recv().await {
-                                                                    match ev {
-                                                                        SfuEvent::StopSharing { .. }
-                                                                        | SfuEvent::Disconnected { .. } => {
-                                                                            warn!("BBB 3.0 SFU outbound screen share interrupted by server");
-                                                                            let _ = ss_cmd_tx
-                                                                                .send(WebRtcMediaCommand::SetScreenShareActive {
-                                                                                    active: false,
-                                                                                    width: 0,
-                                                                                    height: 0,
-                                                                                })
-                                                                                .await;
-                                                                            let _ = ss_events_tx.send(
-                                                                                ConferenceEvent::ScreenShareStopped {
-                                                                                    presenter_id: ss_uid,
-                                                                                },
+                                                                let health_fut = tokio::time::sleep(std::time::Duration::from_secs(3));
+                                                                tokio::pin!(health_fut);
+                                                                let mut health_logged = false;
+                                                                loop {
+                                                                    tokio::select! {
+                                                                        _ = &mut health_fut, if !health_logged => {
+                                                                            health_logged = true;
+                                                                            info!(
+                                                                                dtls_connected = ss_connected.load(std::sync::atomic::Ordering::Relaxed),
+                                                                                tx_video_frames = ss_tx_frames.load(std::sync::atomic::Ordering::Relaxed),
+                                                                                "BBB 3.0 SFU outbound screen share 3s health check"
                                                                             );
-                                                                            break;
                                                                         }
-                                                                        _ => {}
+                                                                        res = ss_ev.recv() => {
+                                                                            match res {
+                                                                                Ok(SfuEvent::StopSharing { .. })
+                                                                                | Ok(SfuEvent::PlayStop { .. })
+                                                                                | Ok(SfuEvent::Disconnected { .. }) => {
+                                                                                    warn!("BBB 3.0 SFU outbound screen share interrupted by server");
+                                                                                    let _ = ss_cmd_tx
+                                                                                        .send(WebRtcMediaCommand::SetScreenShareActive {
+                                                                                            active: false,
+                                                                                            width: 0,
+                                                                                            height: 0,
+                                                                                        })
+                                                                                        .await;
+                                                                                    let _ = ss_events_tx.send(
+                                                                                        ConferenceEvent::ScreenShareStopped {
+                                                                                            presenter_id: ss_uid,
+                                                                                        },
+                                                                                    );
+                                                                                    break;
+                                                                                }
+                                                                                Ok(SfuEvent::Error { code, reason }) => {
+                                                                                    warn!(code, %reason, "BBB 3.0 SFU outbound screen share error");
+                                                                                }
+                                                                                Err(_) => break,
+                                                                                _ => {}
+                                                                            }
+                                                                        }
                                                                     }
                                                                 }
                                                             }));
@@ -1415,7 +1576,9 @@ impl BbbBackend {
                         }
                     }
                     WebRtcMediaCommand::Close => {
-                        audio_sfu_watch.abort();
+                        if let Some(h) = audio_sfu_watch {
+                            h.abort();
+                        }
                         if let Some(h) = cam_announce_task.take() {
                             h.abort();
                         }
@@ -1431,18 +1594,18 @@ impl BbbBackend {
                                 .await;
                             ss_sfu.close();
                         }
-                        if let Some((cam_sfu, handle)) = active_cam_sfu.take() {
+                        if let Some((active_cam_name, cam_sfu, handle)) = active_cam_sfu.take() {
                             *video_outbound.lock().await = None;
                             handle.stop();
                             let _ = cam_sfu
                                 .stop_media(
                                     SfuMediaType::Video,
                                     SfuRole::Share,
-                                    Some(&cam_stream_name),
+                                    Some(&active_cam_name),
                                 )
                                 .await;
                             cam_sfu.close();
-                            let _ = bbb_client.camera_broadcast_stop(&cam_stream_name).await;
+                            let _ = bbb_client.camera_broadcast_stop(&active_cam_name).await;
                         }
                         remote_cam_task.abort();
                         if let Some((sfu, peer)) = remote_screen_handle.lock().await.take() {
@@ -1453,13 +1616,19 @@ impl BbbBackend {
                             peer.stop();
                             sfu.close();
                         }
-                        audio_rx_task.abort();
+                        if let Some(h) = audio_rx_task {
+                            h.abort();
+                        }
                         outbound_router_task.abort();
-                        audio_peer.stop();
-                        let _ = audio_sfu
-                            .stop_media(SfuMediaType::Audio, SfuRole::SendRecv, None)
-                            .await;
-                        audio_sfu.close();
+                        if let Some(audio_peer) = audio_peer_opt.take() {
+                            audio_peer.stop();
+                        }
+                        if let Some(audio_sfu) = audio_sfu_opt {
+                            let _ = audio_sfu
+                                .stop_media(SfuMediaType::Audio, SfuRole::SendRecv, None)
+                                .await;
+                            audio_sfu.close();
+                        }
                         break;
                     }
                 }
@@ -1471,6 +1640,7 @@ impl BbbBackend {
             inbound_rx,
             speakers_rx,
             cmd_tx,
+            keyframe_requested,
         })
     }
 }
@@ -1666,6 +1836,112 @@ mod tests {
             BbbMediaTransport::LiveKit(_) => panic!("Expected SFU transport on BBB 3.0 SFU"),
         }
         backend3.leave().await.unwrap();
+        v3.shutdown();
+    }
+
+    #[tokio::test]
+    async fn sfu_media_bridge_reconnects_after_breakout_return_and_activates_camera_and_screenshare() {
+        conflux_media::init().expect("GStreamer init");
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let v3 = start_bbb_mock_server(
+            loopback,
+            BbbMockConfig {
+                lobby_delay: Duration::from_millis(20),
+                deny_lobby: false,
+                moderator: true,
+                include_initial_slide: false,
+                mode: BbbMockServerMode::V3Sfu,
+            },
+        )
+        .await
+        .unwrap();
+        let mut backend = BbbBackend::new().unwrap();
+        let mut ev = backend.subscribe();
+        backend.join(&v3.greenlight_url(), "Tester").await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ConferenceEvent::ServerInfo {
+                media_ready: true, ..
+            })) = tokio::time::timeout(Duration::from_millis(200), ev.recv()).await
+            {
+                break;
+            }
+        }
+
+        // First bridge (main room initial join), then close (simulating entering a breakout room)
+        let bridge1 = backend
+            .start_webrtc_media()
+            .await
+            .expect("initial start_webrtc_media")
+            .expect("SFU bridge 1");
+        let _ = bridge1.cmd_tx.send(WebRtcMediaCommand::Close).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Second bridge (simulating returning to Lobby / main room from breakout)
+        let bridge2 = backend
+            .start_webrtc_media()
+            .await
+            .expect("reconnected start_webrtc_media after breakout return")
+            .expect("SFU bridge 2");
+        let sender = conflux_media::WebRtcVideoSender::start(
+            conflux_media::VideoSource::TestPattern,
+            bridge2.outbound_tx.clone(),
+            None,
+            None,
+            640,
+            480,
+            20,
+        )
+        .expect("start WebRtcVideoSender after breakout return");
+        sender.set_keyframe_flag(Arc::clone(&bridge2.keyframe_requested));
+
+        bridge2
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetCameraActive {
+                active: true,
+                width: 640,
+                height: 480,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(
+            sender.sent_frame_count() >= 3,
+            "Webcam sender must produce VP8 frames after breakout return"
+        );
+        bridge2
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetCameraActive {
+                active: false,
+                width: 640,
+                height: 480,
+            })
+            .await
+            .unwrap();
+
+        // Also exercise SFU outbound screenshare start + stop with explicit vw/vh
+        bridge2
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetScreenShareActive {
+                active: true,
+                width: 1280,
+                height: 720,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        bridge2
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetScreenShareActive {
+                active: false,
+                width: 0,
+                height: 0,
+            })
+            .await
+            .unwrap();
+        let _ = bridge2.cmd_tx.send(WebRtcMediaCommand::Close).await;
+        drop(sender);
+        backend.leave().await.unwrap();
         v3.shutdown();
     }
 }

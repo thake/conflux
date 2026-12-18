@@ -4,7 +4,7 @@ use crate::error::MediaError;
 #[cfg(target_os = "linux")]
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 #[cfg(target_os = "linux")]
-use ashpd::desktop::PersistMode;
+use ashpd::desktop::{PersistMode, Session as PortalSession};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd};
 use tracing::info;
@@ -18,9 +18,26 @@ use tracing::info;
 pub struct ScreenCastSession {
     #[cfg(target_os = "linux")]
     pub pipewire_fd: OwnedFd,
+    /// Keeps the `xdg-desktop-portal` ScreenCast session alive for the entire share duration
+    /// (dropping the portal session causes compositors to tear down the PipeWire stream).
+    #[cfg(target_os = "linux")]
+    portal_session: Option<PortalSession<'static, Screencast<'static>>>,
     pub node_id: u32,
     pub width: u16,
     pub height: u16,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ScreenCastSession {
+    fn drop(&mut self) {
+        if let Some(session) = self.portal_session.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = session.close().await;
+            });
+        }
+    }
 }
 
 impl ScreenCastSession {
@@ -107,6 +124,7 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
     );
     Ok(ScreenCastSession {
         pipewire_fd,
+        portal_session: Some(session),
         node_id,
         width,
         height,

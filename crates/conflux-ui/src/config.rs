@@ -17,6 +17,8 @@ pub struct UserSettings {
     pub hide_self_view: bool,
     pub hide_non_video: bool,
     pub hide_whiteboard: bool,
+    pub breakout_default_rooms: u32,
+    pub breakout_default_minutes: u32,
     pub background_effect: String,
     pub recent_meetings: Vec<String>,
 }
@@ -33,6 +35,8 @@ impl Default for UserSettings {
             hide_self_view: false,
             hide_non_video: false,
             hide_whiteboard: false,
+            breakout_default_rooms: 15,
+            breakout_default_minutes: 15,
             background_effect: "off".to_string(),
             recent_meetings: Vec::new(),
         }
@@ -102,6 +106,8 @@ mod tests {
             display_name: "Anna Weber".into(),
             join_muted: true,
             default_layout: "top_strip".into(),
+            breakout_default_rooms: 8,
+            breakout_default_minutes: 25,
             ..Default::default()
         };
         s.record_recent_meeting("https://meet.example.com/bob/1234");
@@ -118,6 +124,8 @@ mod tests {
         assert_eq!(partial.display_name, "Clara Neumann");
         assert_eq!(partial.default_layout, "gallery");
         assert!(!partial.join_muted);
+        assert_eq!(partial.breakout_default_rooms, 15);
+        assert_eq!(partial.breakout_default_minutes, 15);
 
         // Forward compatibility: unknown future fields do not break deserialization
         let future: UserSettings = serde_json::from_str(

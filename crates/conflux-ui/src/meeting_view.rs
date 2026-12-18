@@ -16,7 +16,7 @@ pub(crate) struct MeetingView {
     pub(crate) local_preview_picture: Picture,
     pub(crate) local_preview_pill: Label,
     pub(crate) local_preview_frame: Overlay,
-    pub(crate) exit_fullscreen_btn: Button,
+    pub(crate) fullscreen_overlay_btn: Button,
     pub(crate) sidebar: GtkBox,
     pub(crate) sidebar_stack: Stack,
     pub(crate) sidebar_title: Label,
@@ -35,7 +35,6 @@ pub(crate) struct MeetingView {
     pub(crate) breakout_leave_btn: Button,
     pub(crate) breakout_room_count_spin: gtk4::SpinButton,
     pub(crate) breakout_create_btn: Button,
-    pub(crate) breakout_extend_btn: Button,
     pub(crate) breakout_close_all_btn: Button,
     pub(crate) breakout_broadcast_entry: Entry,
     pub(crate) breakout_broadcast_btn: Button,
@@ -162,17 +161,49 @@ impl MeetingView {
             });
         }
 
-        let exit_fullscreen_btn = make_dock_button(
-            "view-restore-symbolic",
-            "Exit Fullscreen (F11)",
-            "Exit fullscreen mode",
+        // Top-left stage overlay: Return to Lobby (visible while inside a breakout room)
+        let breakout_active_banner = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(8)
+            .halign(gtk4::Align::Start)
+            .valign(gtk4::Align::Start)
+            .margin_start(14)
+            .margin_top(14)
+            .css_classes(["stage-overlay-pill"])
+            .visible(false)
+            .build();
+        let breakout_leave_btn = make_dock_button(
+            "go-previous-symbolic",
+            "Return to Lobby",
+            "Return to the main room (lobby)",
+            DockStyle::Active,
+        );
+        let breakout_active_label = Label::builder()
+            .label("In Breakout Room")
+            .xalign(0.0)
+            .css_classes(["stage-overlay-pill-label"])
+            .build();
+        breakout_active_banner.append(&breakout_leave_btn);
+        breakout_active_banner.append(&breakout_active_label);
+
+        // Top-right stage overlay: Fullscreen toggle (always accessible on the stage)
+        let fullscreen_overlay_btn = make_dock_button(
+            "view-fullscreen-symbolic",
+            "Fullscreen (F11)",
+            "Toggle fullscreen (F11)",
             DockStyle::Normal,
         );
-        exit_fullscreen_btn.set_halign(gtk4::Align::End);
-        exit_fullscreen_btn.set_valign(gtk4::Align::Start);
-        exit_fullscreen_btn.set_margin_end(14);
-        exit_fullscreen_btn.set_margin_top(14);
-        exit_fullscreen_btn.set_visible(false);
+        fullscreen_overlay_btn.set_widget_name("dock-icon-only");
+        crate::theme::set_dock_btn_state(
+            &fullscreen_overlay_btn,
+            "view-fullscreen-symbolic",
+            "Fullscreen (F11)",
+            DockStyle::Normal,
+        );
+        fullscreen_overlay_btn.set_halign(gtk4::Align::End);
+        fullscreen_overlay_btn.set_valign(gtk4::Align::Start);
+        fullscreen_overlay_btn.set_margin_end(14);
+        fullscreen_overlay_btn.set_margin_top(14);
 
         let stage_overlay = Overlay::builder()
             .hexpand(true)
@@ -186,7 +217,8 @@ impl MeetingView {
             .build();
         stage_overlay.set_child(Some(&stage_container));
         stage_overlay.add_overlay(&local_preview_frame);
-        stage_overlay.add_overlay(&exit_fullscreen_btn);
+        stage_overlay.add_overlay(&breakout_active_banner);
+        stage_overlay.add_overlay(&fullscreen_overlay_btn);
         paned.set_start_child(Some(&stage_overlay));
 
         // Tabbed Sidebar Drawer: Chat | People
@@ -336,21 +368,6 @@ impl MeetingView {
             .vexpand(true)
             .build();
 
-        let breakout_active_banner = GtkBox::builder()
-            .orientation(Orientation::Horizontal)
-            .spacing(6)
-            .visible(false)
-            .build();
-        let breakout_active_label = Label::builder()
-            .label("In Breakout Room")
-            .xalign(0.0)
-            .hexpand(true)
-            .css_classes(["heading"])
-            .build();
-        let breakout_leave_btn = Button::with_label("Return");
-        breakout_active_banner.append(&breakout_active_label);
-        breakout_active_banner.append(&breakout_leave_btn);
-
         let breakout_controls_box = GtkBox::builder()
             .orientation(Orientation::Vertical)
             .spacing(6)
@@ -366,14 +383,12 @@ impl MeetingView {
             .css_classes(["suggested-action"])
             .hexpand(true)
             .build();
-        let breakout_extend_btn = Button::with_label("+5m");
         let breakout_close_all_btn = Button::builder()
             .label("Close All")
             .css_classes(["destructive-action"])
             .build();
         breakout_btn_row.append(&breakout_room_count_spin);
         breakout_btn_row.append(&breakout_create_btn);
-        breakout_btn_row.append(&breakout_extend_btn);
         breakout_btn_row.append(&breakout_close_all_btn);
 
         let breakout_broadcast_row = GtkBox::new(Orientation::Horizontal, 6);
@@ -398,7 +413,6 @@ impl MeetingView {
             .child(&breakouts_list)
             .build();
 
-        breakouts_tab.append(&breakout_active_banner);
         breakouts_tab.append(&breakout_controls_box);
         breakouts_tab.append(&breakouts_scroll);
 
@@ -520,9 +534,16 @@ impl MeetingView {
         share_btn.set_widget_name("dock-icon-only");
         crate::theme::set_dock_btn_state(&share_btn, "screen-shared-symbolic", "Share", DockStyle::Normal);
         let raise_hand_btn = make_dock_button(
-            "emblem-important-symbolic",
-            "Hand",
+            "conflux-hand-symbolic",
+            "Raise Hand",
             "Raise or lower your hand",
+            DockStyle::Normal,
+        );
+        raise_hand_btn.set_widget_name("dock-icon-only");
+        crate::theme::set_dock_btn_state(
+            &raise_hand_btn,
+            "conflux-hand-symbolic",
+            "Raise Hand",
             DockStyle::Normal,
         );
         raise_hand_btn.set_visible(false);
@@ -579,7 +600,6 @@ impl MeetingView {
             .build();
         for btn in [
             &speaker_btn,
-            &raise_hand_btn,
             &people_dock_btn,
             &breakouts_dock_btn,
             &polls_dock_btn,
@@ -594,7 +614,7 @@ impl MeetingView {
         let more_btn = gtk4::MenuButton::builder()
             .icon_name("view-more-symbolic")
             .popover(&more_popover)
-            .tooltip_text("More actions (Audio, Hand, People, Breakouts, Polls)")
+            .tooltip_text("More actions (Audio, People, Breakouts, Polls)")
             .focus_on_click(false)
             .css_classes(["dock-more-btn"])
             .build();
@@ -604,6 +624,7 @@ impl MeetingView {
         controls.append(&mic_btn);
         controls.append(&cam_btn);
         controls.append(&share_btn);
+        controls.append(&raise_hand_btn);
         controls.append(&Separator::new(Orientation::Vertical));
         controls.append(&sidebar_dock_btn);
         controls.append(&more_btn);
@@ -678,7 +699,7 @@ impl MeetingView {
             local_preview_picture,
             local_preview_pill,
             local_preview_frame,
-            exit_fullscreen_btn,
+            fullscreen_overlay_btn,
             sidebar,
             sidebar_stack,
             sidebar_title,
@@ -697,7 +718,6 @@ impl MeetingView {
             breakout_leave_btn,
             breakout_room_count_spin,
             breakout_create_btn,
-            breakout_extend_btn,
             breakout_close_all_btn,
             breakout_broadcast_entry,
             breakout_broadcast_btn,

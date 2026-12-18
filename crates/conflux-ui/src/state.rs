@@ -98,6 +98,24 @@ pub(crate) enum UiMsg {
     Quit,
 }
 
+pub(crate) struct BreakoutTimerEntry {
+    pub(crate) participant_count: usize,
+    pub(crate) deadline: Option<std::time::Instant>,
+    pub(crate) duration_secs: u32,
+    pub(crate) meta_label: gtk4::Label,
+}
+
+pub(crate) fn format_breakout_countdown(remaining_secs: u64) -> String {
+    let hours = remaining_secs / 3600;
+    let mins = (remaining_secs % 3600) / 60;
+    let secs = remaining_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
 pub(crate) struct MediaState {
     pub(crate) audio: Option<AudioPipeline>,
     pub(crate) srtp_audio: Option<SrtpAudioTransport>,
@@ -148,6 +166,7 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_outbound_tx:
         Option<tokio::sync::mpsc::Sender<conflux_media::webrtc::WebRtcOutboundSample>>,
     pub(crate) webrtc_cmd_tx: Option<tokio::sync::mpsc::Sender<conflux_core::WebRtcMediaCommand>>,
+    pub(crate) webrtc_keyframe_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) webrtc_mic: Option<WebRtcMicSender>,
     pub(crate) webrtc_video_tx: Option<WebRtcVideoSender>,
     pub(crate) webrtc_speaker_muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -156,6 +175,9 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_speakers_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) webrtc_media_started: bool,
     pub(crate) stage_is_whiteboard: bool,
+    pub(crate) breakout_timers: Vec<BreakoutTimerEntry>,
+    pub(crate) breakout_active_name: Option<String>,
+    pub(crate) breakout_active_deadline: Option<std::time::Instant>,
 }
 
 /// Hot-switches the active SRTP or WebRTC/LiveKit audio pipeline to the newly chosen
@@ -245,6 +267,9 @@ pub(crate) fn hot_switch_camera_device(
             20,
         ) {
             Ok(vtx) => {
+                if let Some(ref kf) = m.webrtc_keyframe_flag {
+                    vtx.set_keyframe_flag(std::sync::Arc::clone(kf));
+                }
                 if let Some(sink) = vtx.preview_sink_element() {
                     let paintable = sink.property::<gdk::Paintable>("paintable");
                     local_preview_picture.set_paintable(Some(&paintable));
@@ -301,5 +326,19 @@ pub(crate) fn hot_switch_camera_device(
             }
         }
         Err(e) => error!(error = %e, "Failed to open newly selected camera"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_breakout_countdown;
+
+    #[test]
+    fn formats_breakout_countdown_mm_ss_and_hh_mm_ss() {
+        assert_eq!(format_breakout_countdown(0), "00:00");
+        assert_eq!(format_breakout_countdown(5), "00:05");
+        assert_eq!(format_breakout_countdown(899), "14:59");
+        assert_eq!(format_breakout_countdown(900), "15:00");
+        assert_eq!(format_breakout_countdown(3661), "1:01:01");
     }
 }

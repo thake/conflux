@@ -11,8 +11,8 @@ use crate::snapshot_demo::{
 };
 use crate::stage::{rebuild_stage, sync_popout_window};
 use crate::state::{
-    hot_switch_audio_devices, hot_switch_camera_device, LayoutMode, MediaState, RemoteTileData,
-    UiMsg,
+    format_breakout_countdown, hot_switch_audio_devices, hot_switch_camera_device,
+    BreakoutTimerEntry, LayoutMode, MediaState, RemoteTileData, UiMsg,
 };
 use crate::theme::{
     load_app_css, set_dock_btn_state, set_header_status, set_self_pip_speaking, DockStyle,
@@ -269,12 +269,56 @@ pub fn build_ui(
     devices_box.append(&audio_test_row);
     devices_box.append(&test_video_btn);
 
+    // Breakouts settings tab (default room count & duration in minutes)
+    let breakouts_settings_box = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(12)
+        .margin_top(18)
+        .margin_bottom(18)
+        .margin_start(20)
+        .margin_end(20)
+        .build();
+    let br_rooms_row = GtkBox::new(Orientation::Horizontal, 10);
+    let br_rooms_lbl = Label::builder()
+        .label("Default number of breakout rooms")
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    let settings_br_rooms_spin = gtk4::SpinButton::with_range(1.0, 24.0, 1.0);
+    settings_br_rooms_spin
+        .set_value(f64::from(loaded_settings.breakout_default_rooms.clamp(1, 24)));
+    br_rooms_row.append(&br_rooms_lbl);
+    br_rooms_row.append(&settings_br_rooms_spin);
+
+    let br_duration_row = GtkBox::new(Orientation::Horizontal, 10);
+    let br_duration_lbl = Label::builder()
+        .label("Default breakout duration (minutes)")
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    let settings_br_duration_spin = gtk4::SpinButton::with_range(1.0, 180.0, 1.0);
+    settings_br_duration_spin
+        .set_value(f64::from(loaded_settings.breakout_default_minutes.clamp(1, 180)));
+    br_duration_row.append(&br_duration_lbl);
+    br_duration_row.append(&settings_br_duration_spin);
+
+    let br_settings_hint = Label::builder()
+        .label("Used as the default room count and countdown duration when creating breakout rooms.")
+        .wrap(true)
+        .xalign(0.0)
+        .css_classes(["dim-label", "chat-time"])
+        .build();
+    breakouts_settings_box.append(&br_rooms_row);
+    breakouts_settings_box.append(&br_duration_row);
+    breakouts_settings_box.append(&br_settings_hint);
+
     settings_stack.add_titled(&devices_box, Some("devices"), "Audio & Video");
     settings_stack.add_titled(&bg_page, Some("background"), "Background");
+    settings_stack.add_titled(&breakouts_settings_box, Some("breakouts"), "Breakouts");
 
     let devices_btn = Button::builder()
         .icon_name("preferences-system-symbolic")
-        .tooltip_text("Settings (Audio, Video & Background)")
+        .tooltip_text("Settings (Audio, Video, Background & Breakouts)")
         .build();
     devices_btn.update_property(&[gtk4::accessible::Property::Label("Settings")]);
     {
@@ -491,7 +535,7 @@ pub fn build_ui(
         local_preview_picture,
         local_preview_pill,
         local_preview_frame,
-        exit_fullscreen_btn,
+        fullscreen_overlay_btn,
         sidebar,
         sidebar_stack,
         sidebar_title,
@@ -510,7 +554,6 @@ pub fn build_ui(
         breakout_leave_btn,
         breakout_room_count_spin,
         breakout_create_btn,
-        breakout_extend_btn,
         breakout_close_all_btn,
         breakout_broadcast_entry,
         breakout_broadcast_btn,
@@ -623,6 +666,7 @@ pub fn build_ui(
         persist_settings,
         webrtc_outbound_tx: None,
         webrtc_cmd_tx: None,
+        webrtc_keyframe_flag: None,
         webrtc_mic: None,
         webrtc_video_tx: None,
         webrtc_speaker_muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -631,7 +675,36 @@ pub fn build_ui(
         webrtc_speakers_task: None,
         webrtc_media_started: false,
         stage_is_whiteboard: false,
+        breakout_timers: Vec::new(),
+        breakout_active_name: None,
+        breakout_active_deadline: None,
     }));
+    breakout_room_count_spin
+        .set_value(f64::from(media.borrow().settings.breakout_default_rooms.clamp(1, 24)));
+    {
+        let media_br = Rc::clone(&media);
+        let spin_sync = breakout_room_count_spin.clone();
+        settings_br_rooms_spin.connect_value_changed(move |s| {
+            let val = s.value_as_int().clamp(1, 24) as u32;
+            spin_sync.set_value(f64::from(val));
+            let mut m = media_br.borrow_mut();
+            m.settings.breakout_default_rooms = val;
+            if m.persist_settings {
+                m.settings.save();
+            }
+        });
+    }
+    {
+        let media_br = Rc::clone(&media);
+        settings_br_duration_spin.connect_value_changed(move |s| {
+            let val = s.value_as_int().clamp(1, 180) as u32;
+            let mut m = media_br.borrow_mut();
+            m.settings.breakout_default_minutes = val;
+            if m.persist_settings {
+                m.settings.save();
+            }
+        });
+    }
 
     // Devices popover: Test Mic level monitor & Test Speaker chime
     {
@@ -745,8 +818,30 @@ pub fn build_ui(
         let stats_video_t = stats_video_lbl.clone();
         let stats_screen_t = stats_screen_lbl.clone();
         let typing_lbl_t = typing_label.clone();
+        let br_active_lbl_t = breakout_active_label.clone();
         glib::timeout_add_seconds_local(1, move || {
             let mut m = media_t.borrow_mut();
+            let now = std::time::Instant::now();
+            for entry in &m.breakout_timers {
+                let rem_text = if let Some(deadline) = entry.deadline {
+                    let rem = deadline.saturating_duration_since(now).as_secs();
+                    format!("{} left", format_breakout_countdown(rem))
+                } else {
+                    format!("{}m", entry.duration_secs / 60)
+                };
+                entry
+                    .meta_label
+                    .set_text(&format!("{} participants · {rem_text}", entry.participant_count));
+            }
+            if let Some(ref name) = m.breakout_active_name {
+                if let Some(deadline) = m.breakout_active_deadline {
+                    let rem = deadline.saturating_duration_since(now).as_secs();
+                    br_active_lbl_t
+                        .set_text(&format!("{name} · {} left", format_breakout_countdown(rem)));
+                } else {
+                    br_active_lbl_t.set_text(name);
+                }
+            }
             let before_typing = m.typing_users.len();
             m.typing_users.retain(|_, ts| ts.elapsed().as_secs() < 5);
             if m.typing_users.len() != before_typing {
@@ -1136,7 +1231,7 @@ pub fn build_ui(
         let controls_fs = controls_wrap.clone();
         let sidebar_fs = sidebar.clone();
         let show_sidebar_fs = show_sidebar_check.clone();
-        let exit_fs_btn = exit_fullscreen_btn.clone();
+        let fs_overlay_btn = fullscreen_overlay_btn.clone();
         let layout_popover_fs = layout_popover.clone();
         fullscreen_check.connect_toggled(move |b| {
             let fs = b.is_active();
@@ -1144,20 +1239,30 @@ pub fn build_ui(
                 window_fs.fullscreen();
                 controls_fs.set_visible(false);
                 sidebar_fs.set_visible(false);
-                exit_fs_btn.set_visible(true);
+                set_dock_btn_state(
+                    &fs_overlay_btn,
+                    "view-restore-symbolic",
+                    "Exit Fullscreen (F11)",
+                    DockStyle::Active,
+                );
             } else {
                 window_fs.unfullscreen();
                 controls_fs.set_visible(true);
                 sidebar_fs.set_visible(show_sidebar_fs.is_active());
-                exit_fs_btn.set_visible(false);
+                set_dock_btn_state(
+                    &fs_overlay_btn,
+                    "view-fullscreen-symbolic",
+                    "Fullscreen (F11)",
+                    DockStyle::Normal,
+                );
             }
             layout_popover_fs.popdown();
         });
     }
     {
-        let fullscreen_check_exit = fullscreen_check.clone();
-        exit_fullscreen_btn.connect_clicked(move |_| {
-            fullscreen_check_exit.set_active(false);
+        let fullscreen_check_toggle = fullscreen_check.clone();
+        fullscreen_overlay_btn.connect_clicked(move |_| {
+            fullscreen_check_toggle.set_active(!fullscreen_check_toggle.is_active());
         });
     }
     // Global keyboard shortcuts (F11/Esc Fullscreen, Ctrl+M/D Mic, Ctrl+E Cam,
@@ -1523,6 +1628,7 @@ pub fn build_ui(
                         let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::Close);
                     }
                     m.webrtc_outbound_tx = None;
+                    m.webrtc_keyframe_flag = None;
                     m.webrtc_mic = None;
                     m.webrtc_video_tx = None;
                     m.webrtc_speaker_dev_tx = None;
@@ -1824,7 +1930,15 @@ pub fn build_ui(
                             while let Some(child) = breakouts_list_for_loop.first_child() {
                                 breakouts_list_for_loop.remove(&child);
                             }
+                            let now = std::time::Instant::now();
+                            let mut timer_entries = Vec::new();
+                            let mut first_deadline: Option<std::time::Instant> = None;
                             if rooms.is_empty() {
+                                {
+                                    let mut m = media.borrow_mut();
+                                    m.breakout_timers.clear();
+                                    m.breakout_active_deadline = None;
+                                }
                                 breakouts_list_for_loop.append(
                                     &Label::builder()
                                         .label("No active breakout rooms")
@@ -1849,15 +1963,29 @@ pub fn build_ui(
                                         .xalign(0.0)
                                         .css_classes(["heading"])
                                         .build();
-                                    let rem = room
-                                        .remaining_secs
-                                        .map(|s| format!("{:02}:{:02} left", s / 60, s % 60))
+                                    let rem_secs = room.remaining_secs.or(Some(room.duration_secs));
+                                    let deadline = rem_secs.map(|s| {
+                                        now + std::time::Duration::from_secs(u64::from(s))
+                                    });
+                                    if first_deadline.is_none() {
+                                        first_deadline = deadline;
+                                    }
+                                    let rem = rem_secs
+                                        .map(|s| {
+                                            format!("{} left", format_breakout_countdown(u64::from(s)))
+                                        })
                                         .unwrap_or_else(|| format!("{}m", room.duration_secs / 60));
                                     let meta = Label::builder()
                                         .label(format!("{} participants · {rem}", room.participants.len()))
                                         .xalign(0.0)
                                         .css_classes(["dim-label", "chat-time"])
                                         .build();
+                                    timer_entries.push(BreakoutTimerEntry {
+                                        participant_count: room.participants.len(),
+                                        deadline,
+                                        duration_secs: room.duration_secs,
+                                        meta_label: meta.clone(),
+                                    });
                                     info_col.append(&title);
                                     info_col.append(&meta);
 
@@ -1892,13 +2020,29 @@ pub fn build_ui(
                                     row.append(&join_br_btn);
                                     breakouts_list_for_loop.append(&row);
                                 }
+                                let mut m = media.borrow_mut();
+                                m.breakout_timers = timer_entries;
+                                if first_deadline.is_some() {
+                                    m.breakout_active_deadline = first_deadline;
+                                }
                             }
                         }
                         ConferenceEvent::BreakoutRoomJoined { room_name, .. } => {
-                            breakout_label_for_loop.set_text(&format!("In Breakout: {room_name}"));
+                            {
+                                let mut m = media.borrow_mut();
+                                m.breakout_active_name = Some(room_name.clone());
+                                if m.breakout_active_deadline.is_none() {
+                                    m.breakout_active_deadline = m
+                                        .breakout_timers
+                                        .first()
+                                        .and_then(|t| t.deadline);
+                                }
+                            }
+                            breakout_label_for_loop.set_text(&room_name);
                             breakout_banner_for_loop.set_visible(true);
                         }
                         ConferenceEvent::BreakoutRoomLeft => {
+                            media.borrow_mut().breakout_active_name = None;
                             breakout_banner_for_loop.set_visible(false);
                         }
                         ConferenceEvent::PollUpdated(poll_opt) => {
@@ -2160,7 +2304,15 @@ pub fn build_ui(
                     }
                     UiMsg::SwitchToBreakoutRoom { room_name, join_url } => {
                         info!(%room_name, %join_url, "Switching in-place to breakout room");
-                        breakout_label_for_loop.set_text(&format!("In Breakout: {room_name}"));
+                        {
+                            let mut m = media.borrow_mut();
+                            m.breakout_active_name = Some(room_name.clone());
+                            if m.breakout_active_deadline.is_none() {
+                                m.breakout_active_deadline =
+                                    m.breakout_timers.first().and_then(|t| t.deadline);
+                            }
+                        }
+                        breakout_label_for_loop.set_text(&room_name);
                         breakout_banner_for_loop.set_visible(true);
                         teardown_media(
                             &media,
@@ -2172,6 +2324,7 @@ pub fn build_ui(
                             &local_preview_for_loop,
                             &layout_btn_for_loop,
                         );
+                        media.borrow_mut().webrtc_media_started = true;
                         while let Some(child) = participants_list.first_child() {
                             participants_list.remove(&child);
                         }
@@ -2271,6 +2424,7 @@ pub fn build_ui(
                     }
                     UiMsg::ReturnToMainRoom => {
                         breakout_banner_for_loop.set_visible(false);
+                        media.borrow_mut().breakout_active_name = None;
                         if !in_breakout_for_loop.swap(false, std::sync::atomic::Ordering::SeqCst) {
                             continue;
                         }
@@ -2285,6 +2439,9 @@ pub fn build_ui(
                             &local_preview_for_loop,
                             &layout_btn_for_loop,
                         );
+                        // Keep `webrtc_media_started = true` while main-room media restarts so
+                        // clicking Camera during reconnection queues cleanly instead of failing.
+                        media.borrow_mut().webrtc_media_started = true;
                         while let Some(child) = participants_list.first_child() {
                             participants_list.remove(&child);
                         }
@@ -2316,7 +2473,12 @@ pub fn build_ui(
                                         .send(UiMsg::Conference(ConferenceEvent::PresentationUpdated(slide)))
                                         .await;
                                 }
-                                match main_backend.start_webrtc_media().await {
+                                let mut media_res = main_backend.start_webrtc_media().await;
+                                if media_res.is_err() {
+                                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                                    media_res = main_backend.start_webrtc_media().await;
+                                }
+                                match media_res {
                                     Ok(Some(bridge)) => {
                                         let _ = tx_ret.send(UiMsg::WebRtcMediaReady(bridge)).await;
                                     }
@@ -2334,10 +2496,13 @@ pub fn build_ui(
                     }
                     UiMsg::WebRtcMediaReady(mut bridge) => {
                         let (join_muted, cam_wanted, mic_dev, spk_dev) = {
-                            let m = media.borrow();
+                            let mut m = media.borrow_mut();
+                            let cam = m.prejoin_cam_wanted;
+                            m.prejoin_cam_wanted = false;
+                            m.webrtc_media_started = true;
                             (
                                 m.prejoin_join_muted,
-                                m.prejoin_cam_wanted,
+                                cam,
                                 m.selected_mic.clone(),
                                 m.selected_speaker.clone(),
                             )
@@ -2482,6 +2647,7 @@ pub fn build_ui(
                             let mut m = media.borrow_mut();
                             m.webrtc_outbound_tx = Some(bridge.outbound_tx);
                             m.webrtc_cmd_tx = Some(bridge.cmd_tx);
+                            m.webrtc_keyframe_flag = Some(bridge.keyframe_requested);
                             m.webrtc_speaker_dev_tx = Some(spk_dev_tx);
                             if let Some(old) = m.webrtc_rx_task.replace(rx_task) {
                                 old.abort();
@@ -2719,6 +2885,9 @@ pub fn build_ui(
                             ) {
                                 Ok(vtx) => {
                                     let mut m = media.borrow_mut();
+                                    if let Some(ref kf) = m.webrtc_keyframe_flag {
+                                        vtx.set_keyframe_flag(Arc::clone(kf));
+                                    }
                                     m.webrtc_video_tx = Some(vtx);
                                     m.screencast = Some(sc);
                                     if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
@@ -3372,9 +3541,19 @@ pub fn build_ui(
                 *r
             };
             if next {
-                set_dock_btn_state(&btn_c, "emblem-important-symbolic", "Hand Up", DockStyle::Active);
+                set_dock_btn_state(
+                    &btn_c,
+                    "conflux-hand-symbolic",
+                    "Lower Hand",
+                    DockStyle::Active,
+                );
             } else {
-                set_dock_btn_state(&btn_c, "emblem-important-symbolic", "Hand", DockStyle::Normal);
+                set_dock_btn_state(
+                    &btn_c,
+                    "conflux-hand-symbolic",
+                    "Raise Hand",
+                    DockStyle::Normal,
+                );
             }
             let backend_slot = Arc::clone(&backend_slot);
             rt_c.spawn(async move {
@@ -3410,16 +3589,22 @@ pub fn build_ui(
     {
         let br_slot = Arc::clone(&active_breakouts);
         let count_spin = breakout_room_count_spin.clone();
+        let media_br = Rc::clone(&media);
         let rt_c = Arc::clone(&rt);
         breakout_create_btn.connect_clicked(move |_| {
             let room_count = count_spin.value_as_int().clamp(1, 24) as u32;
+            let duration_minutes = media_br
+                .borrow()
+                .settings
+                .breakout_default_minutes
+                .clamp(1, 180);
             let br_slot = Arc::clone(&br_slot);
             rt_c.spawn(async move {
                 if let Some(ctrl) = br_slot.lock().await.clone()
                     && let Err(e) = ctrl
                         .create_rooms(CreateBreakoutRoomsRequest {
                             room_count,
-                            duration_minutes: 15,
+                            duration_minutes,
                             free_join: true,
                             record: false,
                             room_names: Vec::new(),
@@ -3428,20 +3613,6 @@ pub fn build_ui(
                         .await
                 {
                     error!(error = %e, "Failed to create breakout rooms");
-                }
-            });
-        });
-    }
-    {
-        let br_slot = Arc::clone(&active_breakouts);
-        let rt_c = Arc::clone(&rt);
-        breakout_extend_btn.connect_clicked(move |_| {
-            let br_slot = Arc::clone(&br_slot);
-            rt_c.spawn(async move {
-                if let Some(ctrl) = br_slot.lock().await.clone()
-                    && let Err(e) = ctrl.extend_rooms(5).await
-                {
-                    error!(error = %e, "Failed to extend breakout rooms");
                 }
             });
         });
@@ -3897,6 +4068,9 @@ pub fn build_ui(
                     20,
                 ) {
                     Ok(vtx) => {
+                        if let Some(ref kf) = m.webrtc_keyframe_flag {
+                            vtx.set_keyframe_flag(Arc::clone(kf));
+                        }
                         if let Some(sink) = vtx.preview_sink_element() {
                             let paintable = sink.property::<gdk::Paintable>("paintable");
                             local_preview_picture.set_paintable(Some(&paintable));
@@ -3922,8 +4096,14 @@ pub fn build_ui(
                     }
                     Err(e) => {
                         error!(error = %e, "Failed to start WebRTC/LiveKit webcam sender");
+                        return;
                     }
                 }
+            }
+            if m.webrtc_media_started {
+                m.prejoin_cam_wanted = true;
+                info!("WebRTC media bridge still connecting; queued webcam activation");
+                return;
             }
             if m.srtp_video_tx.is_some() || m.video.is_some() {
                 m.srtp_video_tx = None;
@@ -4247,11 +4427,13 @@ pub fn build_ui(
         let speaker_btn = speaker_btn.clone();
         let cam_btn = cam_btn.clone();
         let share_btn = share_btn.clone();
+        let breakout_banner_leave = breakout_active_banner.clone();
         btn.connect_clicked(move |_| {
             stack.set_visible_child_name("join");
             layout_btn.set_visible(false);
             protocol_badge.set_visible(false);
             protocol_badge.set_text("");
+            breakout_banner_leave.set_visible(false);
             *current_poll_id.borrow_mut() = None;
             poll_question_label.set_text("No active poll");
             poll_status_label.set_text("Start a poll or wait for the presenter.");
@@ -4298,6 +4480,9 @@ pub fn build_ui(
                 m.webrtc_speaker_muted
                     .store(false, std::sync::atomic::Ordering::Relaxed);
                 m.webrtc_media_started = false;
+                m.breakout_timers.clear();
+                m.breakout_active_name = None;
+                m.breakout_active_deadline = None;
                 if let Some(h) = m.webrtc_rx_task.take() {
                     h.abort();
                 }
@@ -4872,12 +5057,16 @@ pub fn build_ui(
         let breakouts_dock_b = breakouts_dock_btn.clone();
         let breakouts_list_b = breakouts_list.clone();
         let breakout_create_b = breakout_create_btn.clone();
-        let breakout_extend_b = breakout_extend_btn.clone();
         let breakout_close_b = breakout_close_all_btn.clone();
         let breakout_leave_b = breakout_leave_btn.clone();
         let breakout_banner_b = breakout_active_banner.clone();
         let breakout_bc_entry_b = breakout_broadcast_entry.clone();
         let breakout_bc_btn_b = breakout_broadcast_btn.clone();
+        let breakout_count_spin_b = breakout_room_count_spin.clone();
+        let settings_br_rooms_b = settings_br_rooms_spin.clone();
+        let settings_br_dur_b = settings_br_duration_spin.clone();
+        let fs_overlay_btn_b = fullscreen_overlay_btn.clone();
+        let fs_check_b = fullscreen_check.clone();
         let leave_btn_b = leave_btn.clone();
         let sidebar_dock_b = sidebar_dock_btn.clone();
         let raise_hand_b = raise_hand_btn.clone();
@@ -5070,7 +5259,44 @@ pub fn build_ui(
                     tick().await;
                 }
             } else {
-                info!("[bbb-e2e] Step 5: Opening Breakouts drawer & creating 15 breakout rooms...");
+                info!("[bbb-e2e] Step 5: Verifying Settings breakout defaults, Fullscreen overlay, Raise Hand dock icon & Breakouts countdown...");
+                // Verify Settings Breakouts defaults sync with room count spin & duration
+                settings_br_rooms_b.set_value(12.0);
+                settings_br_dur_b.set_value(20.0);
+                tick().await;
+                if breakout_count_spin_b.value_as_int() != 12
+                    || media_b.borrow().settings.breakout_default_minutes != 20
+                {
+                    fail("Settings breakout defaults did not update room count spin / settings");
+                }
+                settings_br_rooms_b.set_value(15.0);
+                settings_br_dur_b.set_value(15.0);
+                tick().await;
+
+                // Verify Raise Hand is visible on primary dock & toggles cleanly
+                if !raise_hand_b.is_visible() {
+                    fail("Raise Hand button must be visible on primary stage dock for BBB");
+                }
+                raise_hand_b.emit_clicked();
+                tick().await;
+                raise_hand_b.emit_clicked();
+                tick().await;
+
+                // Verify top-right Fullscreen stage overlay toggles fullscreen state on/off
+                if !fs_overlay_btn_b.is_visible() {
+                    fail("Fullscreen overlay button must be visible on stage top-right");
+                }
+                fs_overlay_btn_b.emit_clicked();
+                tick().await;
+                if !fs_check_b.is_active() {
+                    fail("Top-right fullscreen overlay button did not activate fullscreen");
+                }
+                fs_overlay_btn_b.emit_clicked();
+                tick().await;
+                if fs_check_b.is_active() {
+                    fail("Top-right fullscreen overlay button did not exit fullscreen");
+                }
+
                 breakouts_dock_b.emit_clicked();
                 tick().await;
                 breakout_create_b.emit_clicked();
@@ -5097,7 +5323,30 @@ pub fn build_ui(
                     ));
                 }
 
-                // Click "Join" button inside the first breakout room row
+                // Verify breakout room countdown actually ticks down after >1 second
+                let initial_timer_txt = media_b
+                    .borrow()
+                    .breakout_timers
+                    .first()
+                    .map(|t| t.meta_label.text().to_string())
+                    .unwrap_or_default();
+                glib::timeout_future(std::time::Duration::from_millis(1350)).await;
+                let ticked_timer_txt = media_b
+                    .borrow()
+                    .breakout_timers
+                    .first()
+                    .map(|t| t.meta_label.text().to_string())
+                    .unwrap_or_default();
+                if initial_timer_txt.is_empty()
+                    || ticked_timer_txt.is_empty()
+                    || initial_timer_txt == ticked_timer_txt
+                {
+                    fail(&format!(
+                        "Breakout room timer did not count down (before='{initial_timer_txt}', after='{ticked_timer_txt}')"
+                    ));
+                }
+
+                // Click "Join" button inside the first breakout room row -> verify top-left Return to Lobby overlay
                 if let Some(first_row) = breakouts_list_b.first_child()
                     && let Some(row_box) = first_row.first_child()
                     && let Some(join_br) = row_box.last_child()
@@ -5112,11 +5361,10 @@ pub fn build_ui(
                     }
                 }
                 if !breakout_banner_b.is_visible() {
-                    fail("Joining breakout room did not show active breakout banner");
+                    fail("Joining breakout room did not show top-left Return to Lobby stage overlay");
                 }
 
-                // Extend time (+5m) & send broadcast message
-                breakout_extend_b.emit_clicked();
+                // Send broadcast message
                 breakout_bc_entry_b.set_text("Wrapping up in 5 minutes!");
                 breakout_bc_btn_b.emit_clicked();
                 glib::timeout_future(std::time::Duration::from_millis(350)).await;
@@ -5132,12 +5380,41 @@ pub fn build_ui(
                     }
                 }
 
-                // Return to main room & close all breakouts
+                // Return to Lobby (main room) & verify activating camera SUCCEEDS after return!
                 breakout_leave_b.emit_clicked();
-                tick().await;
-                if breakout_banner_b.is_visible() {
-                    fail("Active breakout banner did not hide after returning to main room");
+                for _ in 0..35 {
+                    tick().await;
+                    if !breakout_banner_b.is_visible()
+                        && media_b.borrow().webrtc_outbound_tx.is_some()
+                    {
+                        break;
+                    }
                 }
+                if breakout_banner_b.is_visible() {
+                    fail("Top-left Return to Lobby overlay did not hide after returning to main room");
+                }
+                if media_b.borrow().webrtc_outbound_tx.is_none() {
+                    fail("Main-room WebRTC media bridge did not restart after returning from breakout room");
+                }
+                cam_btn_b.emit_clicked();
+                let mut post_return_cam_ok = false;
+                for _ in 0..35 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    if m.webrtc_video_tx
+                        .as_ref()
+                        .is_some_and(|v| v.sent_frame_count() >= 2)
+                    {
+                        post_return_cam_ok = true;
+                        break;
+                    }
+                }
+                if !post_return_cam_ok {
+                    fail("Activating camera after returning from breakout room to lobby failed");
+                }
+                cam_btn_b.emit_clicked();
+                tick().await;
+
                 breakout_close_b.emit_clicked();
                 glib::timeout_future(std::time::Duration::from_millis(300)).await;
 
