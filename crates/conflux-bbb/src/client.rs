@@ -15,6 +15,7 @@ use crate::url::BbbMeetingUrl;
 use crate::whiteboard::{parse_tldraw_annotation, BbbWhiteboardShape};
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
+use reqwest::cookie::CookieStore;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -154,6 +155,8 @@ struct ActiveConnection {
 struct SharedBbbState {
     self_user_id: Option<String>,
     is_moderator: bool,
+    join_sent: bool,
+    in_meeting_subscribed: bool,
     session_token: Option<String>,
     ws_sfu_url: Option<String>,
     state: Option<BbbState>,
@@ -168,6 +171,7 @@ struct SharedBbbState {
 #[derive(Clone)]
 pub struct BbbClient {
     http: Client,
+    cookie_jar: Arc<reqwest::cookie::Jar>,
     events_tx: broadcast::Sender<BbbEvent>,
     conn: Arc<Mutex<Option<ActiveConnection>>>,
     shared: Arc<RwLock<SharedBbbState>>,
@@ -175,13 +179,15 @@ pub struct BbbClient {
 
 impl BbbClient {
     pub fn new() -> Result<Self> {
+        let cookie_jar = Arc::new(reqwest::cookie::Jar::default());
         let http = Client::builder()
-            .cookie_store(true)
+            .cookie_provider(Arc::clone(&cookie_jar))
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()?;
         let (events_tx, _) = broadcast::channel(256);
         Ok(Self {
             http,
+            cookie_jar,
             events_tx,
             conn: Arc::new(Mutex::new(None)),
             shared: Arc::new(RwLock::new(SharedBbbState::default())),
@@ -223,31 +229,68 @@ impl BbbClient {
         let _ = self.events_tx.send(BbbEvent::StateChanged(BbbState::Connecting));
 
         let mut parsed = BbbMeetingUrl::parse(raw_url)?;
+        let mut ws_cookie: Option<String> = None;
         let session_token = if let Some(tok) = parsed.session_token.clone() {
             tok
         } else {
-            // 1. Try Greenlight v3 JSON API (`POST /api/v1/rooms/<slug>/join.json` -> `data.joinUrl`)
+            // 1. Try Greenlight Instant Trial (`/api/v1/demo/<slug>.json` -> `data` string URL)
+            //    or Greenlight v3 (`/api/v1/rooms/<slug>/join.json` -> `data.joinUrl`)
             let mut resolved_token = None;
             if let Some(ref slug) = parsed.room_slug {
-                let gl3_url = format!("{}/api/v1/rooms/{slug}/join.json", parsed.origin);
-                if let Ok(resp) = self
-                    .http
-                    .post(&gl3_url)
-                    .json(&json!({ "name": display_name, "access_code": "" }))
-                    .send()
-                    .await
-                    && resp.status().is_success()
-                    && let Ok(body) = resp.json::<Value>().await
-                    && let Some(join_target) = body
-                        .pointer("/data/joinUrl")
-                        .or_else(|| body.get("joinUrl"))
-                        .and_then(Value::as_str)
-                    && let Ok(join_resp) = self.http.get(join_target).send().await
-                    && let Ok(resolved) = BbbMeetingUrl::parse(join_resp.url().as_str())
-                    && let Some(tok) = resolved.session_token.clone()
+                let mut candidate_join_url: Option<String> = None;
+
+                if parsed.raw.contains("/demo/") {
+                    let demo_api = format!("{}/api/v1/demo/{slug}.json", parsed.origin);
+                    if let Ok(resp) = self
+                        .http
+                        .get(&demo_api)
+                        .header("Accept", "application/json")
+                        .send()
+                        .await
+                        && resp.status().is_success()
+                        && let Ok(body) = resp.json::<Value>().await
+                        && let Some(u) = body.get("data").and_then(Value::as_str)
+                    {
+                        candidate_join_url = Some(u.to_string());
+                    }
+                }
+
+                if candidate_join_url.is_none() {
+                    let gl3_url = format!("{}/api/v1/rooms/{slug}/join.json", parsed.origin);
+                    if let Ok(resp) = self
+                        .http
+                        .post(&gl3_url)
+                        .header("Accept", "application/json")
+                        .json(&json!({ "name": display_name, "access_code": "" }))
+                        .send()
+                        .await
+                        && resp.status().is_success()
+                        && let Ok(body) = resp.json::<Value>().await
+                        && let Some(u) = body
+                            .pointer("/data/joinUrl")
+                            .or_else(|| body.get("joinUrl"))
+                            .and_then(Value::as_str)
+                    {
+                        candidate_join_url = Some(u.to_string());
+                    }
+                }
+
+                if let Some(join_target) = candidate_join_url
+                    && let Ok(join_resp) = self.http.get(&join_target).send().await
                 {
-                    parsed = resolved;
-                    resolved_token = Some(tok);
+                    let cookies: Vec<String> = join_resp
+                        .cookies()
+                        .map(|c| format!("{}={}", c.name(), c.value()))
+                        .collect();
+                    if !cookies.is_empty() {
+                        ws_cookie = Some(cookies.join("; "));
+                    }
+                    if let Ok(resolved) = BbbMeetingUrl::parse(join_resp.url().as_str())
+                        && let Some(tok) = resolved.session_token.clone()
+                    {
+                        parsed = resolved;
+                        resolved_token = Some(tok);
+                    }
                 }
             }
 
@@ -261,6 +304,13 @@ impl BbbClient {
                     format!("{}?name={}", parsed.raw, urlencoding_simple(display_name))
                 };
                 let resp = self.http.get(&join_url).send().await?;
+                let cookies: Vec<String> = resp
+                    .cookies()
+                    .map(|c| format!("{}={}", c.name(), c.value()))
+                    .collect();
+                if !cookies.is_empty() {
+                    ws_cookie = Some(cookies.join("; "));
+                }
                 let final_url = resp.url().to_string();
                 if let Ok(resolved) = BbbMeetingUrl::parse(&final_url)
                     && let Some(tok) = resolved.session_token.clone()
@@ -275,6 +325,15 @@ impl BbbClient {
             }
         };
 
+        // Extract all cookies (including JSESSIONID set on intermediate 302 hops) for the BBB node
+        if let Ok(origin_url) = ::url::Url::parse(&parsed.origin)
+            && let Some(jar_cookie) = self.cookie_jar.cookies(&origin_url)
+            && let Ok(s) = jar_cookie.to_str()
+            && !s.is_empty()
+        {
+            ws_cookie = Some(s.to_string());
+        }
+
         let mut req = parsed
             .ws_graphql_url
             .clone()
@@ -284,18 +343,26 @@ impl BbbClient {
             "Sec-WebSocket-Protocol",
             HeaderValue::from_static("graphql-transport-ws"),
         );
+        if let Ok(orig_hv) = HeaderValue::from_str(&parsed.origin) {
+            req.headers_mut().insert("Origin", orig_hv);
+        }
         req.headers_mut().insert(
             "X-Session-Token",
             HeaderValue::from_str(&session_token)
                 .map_err(|e| BbbError::WebSocket(format!("Invalid sessionToken header: {e}")))?,
         );
+        if let Some(ref cookie_val) = ws_cookie
+            && let Ok(hv) = HeaderValue::from_str(cookie_val)
+        {
+            req.headers_mut().insert("Cookie", hv);
+        }
 
         let (ws_stream, _) = tokio_tungstenite::connect_async(req)
             .await
             .map_err(|e| BbbError::WebSocket(format!("GraphQL WS connect failed: {e}")))?;
         let (mut ws_sink, mut ws_source) = ws_stream.split();
 
-        // Send `connection_init` with BBB 3.0 sessionToken payload
+        // Send `connection_init` with BBB 3.0/4.0 sessionToken payload
         let init_msg = json!({
             "type": "connection_init",
             "payload": {
@@ -303,23 +370,50 @@ impl BbbClient {
                     "X-Session-Token": session_token,
                     "X-ClientSessionUUID": Uuid::new_v4().to_string(),
                     "X-ClientType": "HTML5",
-                    "X-ClientName": display_name,
+                    "X-ClientIsMobile": "false",
                 }
             }
         });
+        debug!(ws_url = %parsed.ws_graphql_url, has_cookie = ws_cookie.is_some(), "Sending BBB GraphQL connection_init");
         ws_sink
             .send(Message::Text(init_msg.to_string().into()))
             .await
             .map_err(|e| BbbError::WebSocket(format!("connection_init send failed: {e}")))?;
 
-        // Wait for `connection_ack`
+        // Wait for `connection_ack` (replying to any keepalive `ping` immediately)
+        let mut close_diag = String::new();
         let acked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while let Some(Ok(msg)) = ws_source.next().await {
-                if let Message::Text(txt) = msg
-                    && let Ok(v) = serde_json::from_str::<Value>(&txt)
-                    && v.get("type").and_then(Value::as_str) == Some("connection_ack")
-                {
-                    return true;
+            while let Some(item) = ws_source.next().await {
+                match item {
+                    Ok(Message::Text(txt)) => {
+                        debug!(frame = %txt, "BBB GraphQL pre-ack frame");
+                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            match v.get("type").and_then(Value::as_str) {
+                                Some("connection_ack") => return true,
+                                Some("ping") => {
+                                    let _ = ws_sink
+                                        .send(Message::Text(
+                                            json!({ "type": "pong", "payload": { "message": "keepalive" } })
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        close_diag = format!("unexpected text frame: {txt}");
+                    }
+                    Ok(Message::Close(cf)) => {
+                        close_diag = format!("closed by server: {cf:?}");
+                        return false;
+                    }
+                    Err(e) => {
+                        close_diag = format!("ws error: {e}");
+                        return false;
+                    }
+                    _ => {}
                 }
             }
             false
@@ -327,9 +421,9 @@ impl BbbClient {
         .await
         .unwrap_or(false);
         if !acked {
-            return Err(BbbError::GraphQl(
-                "Did not receive GraphQL connection_ack from BBB 3.0 server".into(),
-            ));
+            return Err(BbbError::GraphQl(format!(
+                "Did not receive GraphQL connection_ack from BBB server ({close_diag})"
+            )));
         }
         info!(ws = %parsed.ws_graphql_url, "Connected to BigBlueButton 3.0 GraphQL WebSocket");
 
@@ -347,35 +441,34 @@ impl BbbClient {
         let pending_mutations: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
-        // Subscribe to all 7 core BBB 3.0 GraphQL streams
-        for (sub_id, query) in [
-            ("sub-user-current", "subscription { user_current { userId name role guestStatus loggedOut presenter } }"),
-            ("sub-users", "subscription { user { userId name role presenter raiseHand voice { muted } cameras { streamId } } }"),
-            ("sub-chat", "subscription { chat_message_public { messageId senderId senderName message createdAt } }"),
-            ("sub-typing", "subscription { user_typing_public { userId user { name } isTyping } }"),
-            ("sub-pres", "subscription { pres_page_curr { presentationId presentationName num totalPages svgUrl width height } }"),
-            ("sub-wb", "subscription { pres_annotation_curr { annotationId annotationInfo } }"),
-            ("sub-breakouts", "subscription { breakoutRoom { breakoutRoomId shortName sequence durationInSeconds timeRemaining isFreeJoin joinURL participants { userId user { name } } } }"),
-            ("sub-screenshare", "subscription { screenshare { stream presenterId presenterName } }"),
-        ] {
-            let msg = json!({
-                "id": sub_id,
-                "type": "subscribe",
-                "payload": { "query": query }
-            });
-            let _ = ws_tx.send(msg.to_string()).await;
-        }
+        // Subscribe to `userCurrentSubscription` first (exact canonical operationName in
+        // BBB 3.0/4.0 `AllowedSubscriptionsForNotInMeetingUsers`). Once `user_current`
+        // delivers `authToken`, we call `userJoinMeeting`, and once `joined`/`currentlyInMeeting`
+        // becomes true we subscribe to the in-meeting streams.
+        let user_curr_msg = json!({
+            "id": Uuid::new_v4().to_string(),
+            "type": "subscribe",
+            "payload": {
+                "operationName": "userCurrentSubscription",
+                "query": "subscription userCurrentSubscription { user_current { userId authToken name role guestStatus joined currentlyInMeeting loggedOut presenter isModerator } }",
+                "variables": {},
+                "extensions": {}
+            }
+        });
+        let _ = ws_tx.send(user_curr_msg.to_string()).await;
 
         let events_tx = self.events_tx.clone();
         let shared = Arc::clone(&self.shared);
         let pending_bg = Arc::clone(&pending_mutations);
         let http = self.http.clone();
         let origin = parsed.origin.clone();
+        let ws_tx_bg = ws_tx.clone();
 
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     Some(outgoing) = ws_rx.recv() => {
+                        debug!(frame = %outgoing, "BBB GraphQL tx frame");
                         if ws_sink.send(Message::Text(outgoing.into())).await.is_err() {
                             break;
                         }
@@ -383,7 +476,18 @@ impl BbbClient {
                     incoming = ws_source.next() => {
                         match incoming {
                             Some(Ok(Message::Text(txt))) => {
+                                debug!(frame = %txt, "BBB GraphQL rx frame");
                                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                    if v.get("type").and_then(Value::as_str) == Some("ping") {
+                                        let _ = ws_sink
+                                            .send(Message::Text(
+                                                json!({ "type": "pong", "payload": { "message": "keepalive" } })
+                                                    .to_string()
+                                                    .into(),
+                                            ))
+                                            .await;
+                                        continue;
+                                    }
                                     handle_graphql_frame(
                                         &v,
                                         &events_tx,
@@ -391,6 +495,7 @@ impl BbbClient {
                                         &pending_bg,
                                         &http,
                                         &origin,
+                                        &ws_tx_bg,
                                     )
                                     .await;
                                 }
@@ -451,8 +556,11 @@ impl BbbClient {
 
     pub async fn send_chat(&self, text: &str) -> Result<()> {
         self.execute_mutation(
-            "mutation ChatSendMessage($chatMessageInMarkdownFormat: String!) { chatSendMessage(chatId: \"MAIN-PUBLIC-GROUP-CHAT\", chatMessageInMarkdownFormat: $chatMessageInMarkdownFormat) }",
-            json!({ "chatMessageInMarkdownFormat": text }),
+            "mutation ChatSendMessage($chatId: String!, $chatMessageInMarkdownFormat: String!) { chatSendMessage(chatId: $chatId, chatMessageInMarkdownFormat: $chatMessageInMarkdownFormat) }",
+            json!({
+                "chatId": "MAIN-PUBLIC-GROUP-CHAT",
+                "chatMessageInMarkdownFormat": text,
+            }),
         )
         .await?;
         Ok(())
@@ -460,8 +568,8 @@ impl BbbClient {
 
     pub async fn send_typing(&self) -> Result<()> {
         self.execute_mutation(
-            "mutation UserSetTyping { userSetTyping(chatId: \"MAIN-PUBLIC-GROUP-CHAT\") }",
-            json!({}),
+            "mutation UserSetTyping($chatId: String!) { userSetTyping(chatId: $chatId) }",
+            json!({ "chatId": "MAIN-PUBLIC-GROUP-CHAT" }),
         )
         .await?;
         Ok(())
@@ -622,6 +730,7 @@ async fn handle_graphql_frame(
     pending_mutations: &PendingMutations,
     http: &Client,
     origin: &str,
+    ws_tx: &mpsc::Sender<String>,
 ) {
     let msg_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
     let id = frame.get("id").and_then(Value::as_str).unwrap_or("");
@@ -640,10 +749,11 @@ async fn handle_graphql_frame(
         return;
     }
 
-    if msg_type == "error"
-        && let Some(tx) = pending_mutations.lock().await.remove(id)
-    {
-        let _ = tx.send(Err(BbbError::GraphQl(frame.to_string())));
+    if msg_type == "error" {
+        warn!(sub_id = id, frame = %frame, "BBB 3.0 GraphQL error frame");
+        if let Some(tx) = pending_mutations.lock().await.remove(id) {
+            let _ = tx.send(Err(BbbError::GraphQl(frame.to_string())));
+        }
         return;
     }
 
@@ -655,14 +765,54 @@ async fn handle_graphql_frame(
         return;
     };
 
-    // 1. `user_current` -> Lobby / Connected / Denied + Moderator status
+    // 1. `user_current` -> Lobby / Connected / Denied + Moderator status + auto `userJoinMeeting`
     if let Some(arr) = data.get("user_current").and_then(Value::as_array)
         && let Some(u) = arr.first()
     {
         let uid = u.get("userId").and_then(Value::as_str).map(str::to_string);
+        let auth_tok = u.get("authToken").and_then(Value::as_str).map(str::to_string);
+        let joined = u.get("joined").and_then(Value::as_bool).unwrap_or(true);
+        let currently_in_meeting = u
+            .get("currentlyInMeeting")
+            .and_then(Value::as_bool)
+            .unwrap_or(joined);
         let role = u.get("role").and_then(Value::as_str).unwrap_or("VIEWER");
         let guest_status = u.get("guestStatus").and_then(Value::as_str).unwrap_or("ALLOW");
         let logged_out = u.get("loggedOut").and_then(Value::as_bool).unwrap_or(false);
+
+        if let Some(ref atok) = auth_tok
+            && !joined
+            && !guest_status.eq_ignore_ascii_case("WAIT")
+            && !guest_status.eq_ignore_ascii_case("DENY")
+        {
+            let should_send_join = {
+                let mut s = shared.write().await;
+                if !s.join_sent {
+                    s.join_sent = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_send_join {
+                info!("Sending BBB userJoinMeeting mutation with authToken");
+                let join_mut = json!({
+                    "id": Uuid::new_v4().to_string(),
+                    "type": "subscribe",
+                    "payload": {
+                        "operationName": "UserJoin",
+                        "query": "mutation UserJoin($authToken: String!, $clientType: String!, $clientIsMobile: Boolean!) { userJoinMeeting(authToken: $authToken, clientType: $clientType, clientIsMobile: $clientIsMobile) }",
+                        "variables": {
+                            "authToken": atok,
+                            "clientType": "HTML5",
+                            "clientIsMobile": false
+                        },
+                        "extensions": {}
+                    }
+                });
+                let _ = ws_tx.send(join_mut.to_string()).await;
+            }
+        }
 
         let new_state = if logged_out {
             BbbState::Left
@@ -672,21 +822,75 @@ async fn handle_graphql_frame(
             BbbState::Denied {
                 reason: "Denied by moderator in BigBlueButton waiting room".into(),
             }
-        } else {
+        } else if joined || currently_in_meeting {
             BbbState::Connected
+        } else {
+            BbbState::Connecting
         };
 
-        let changed = {
+        let (changed, should_subscribe_in_meeting) = {
             let mut s = shared.write().await;
             s.self_user_id = uid;
-            s.is_moderator = role.eq_ignore_ascii_case("MODERATOR");
-            if s.state.as_ref() != Some(&new_state) {
+            s.is_moderator = role.eq_ignore_ascii_case("MODERATOR")
+                || u.get("isModerator").and_then(Value::as_bool).unwrap_or(false);
+            let sub_now = new_state == BbbState::Connected && !s.in_meeting_subscribed;
+            if sub_now {
+                s.in_meeting_subscribed = true;
+            }
+            let ch = if s.state.as_ref() != Some(&new_state) {
                 s.state = Some(new_state.clone());
                 true
             } else {
                 false
-            }
+            };
+            (ch, sub_now)
         };
+        if should_subscribe_in_meeting {
+            for (op_name, query, vars) in [
+                (
+                    "UserListSubscription",
+                    "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter raiseHand voice { joined listenOnly deafened } cameras { streamId } } }",
+                    json!({}),
+                ),
+                (
+                    "chatMessages",
+                    "subscription chatMessages($limit: Int!, $offset: Int!) { chat_message_public(limit: $limit, offset: $offset, order_by: [{createdAt: asc}]) { messageId message messageType senderName createdAt user { userId name } } }",
+                    json!({ "limit": 50, "offset": 0 }),
+                ),
+                (
+                    "CurrentPresentationPagesSubscription",
+                    "subscription CurrentPresentationPagesSubscription { pres_page_curr { presentationId presentationName num totalPages svgUrl: urlsJson(path: \"$.svg\") width height } }",
+                    json!({}),
+                ),
+                (
+                    "CurrentPageAnnotationsQuery",
+                    "subscription CurrentPageAnnotationsQuery { pres_annotation_curr { annotationId annotationInfo } }",
+                    json!({}),
+                ),
+                (
+                    "getBreakouts",
+                    "subscription getBreakouts { breakoutRoom(order_by: {sequence: asc}) { breakoutRoomMeetingId shortName sequence joinURL isUserCurrentlyInRoom participants(order_by: {userId: asc}) { userId user { name } } } }",
+                    json!({}),
+                ),
+                (
+                    "MeetingSubscription",
+                    "subscription MeetingSubscription { meeting { screenshare { stream startedAt stoppedAt } breakoutRoomsCommonProperties { durationInSeconds freeJoin } } }",
+                    json!({}),
+                ),
+            ] {
+                let msg = json!({
+                    "id": Uuid::new_v4().to_string(),
+                    "type": "subscribe",
+                    "payload": {
+                        "operationName": op_name,
+                        "query": query,
+                        "variables": vars,
+                        "extensions": {}
+                    }
+                });
+                let _ = ws_tx.send(msg.to_string()).await;
+            }
+        }
         if changed {
             let _ = events_tx.send(BbbEvent::StateChanged(new_state));
         }
@@ -712,7 +916,14 @@ async fn handle_graphql_frame(
             let audio_muted = u
                 .pointer("/voice/muted")
                 .and_then(Value::as_bool)
-                .unwrap_or(true);
+                .unwrap_or_else(|| {
+                    !u.pointer("/voice/joined")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || u.pointer("/voice/listenOnly")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                });
             let video_active = u
                 .get("cameras")
                 .and_then(Value::as_array)
@@ -770,11 +981,13 @@ async fn handle_graphql_frame(
                 }
                 let sender_id = m
                     .get("senderId")
+                    .or_else(|| m.pointer("/user/userId"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
                 let sender_name = m
                     .get("senderName")
+                    .or_else(|| m.pointer("/user/name"))
                     .and_then(Value::as_str)
                     .unwrap_or("Participant")
                     .to_string();
@@ -783,6 +996,9 @@ async fn handle_graphql_frame(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                if text.trim().is_empty() {
+                    continue;
+                }
                 let ts = m
                     .get("createdAt")
                     .and_then(Value::as_str)
@@ -849,11 +1065,32 @@ async fn handle_graphql_frame(
                         format!("{origin}{u}")
                     }
                 });
-            let fetched = if let Some(ref url) = raw_url
-                && let Ok(resp) = http.get(url).send().await
-                && resp.status().is_success()
-            {
-                resp.bytes().await.ok().map(|b| b.to_vec())
+            let session_tok = shared.read().await.session_token.clone();
+            let fetched = if let Some(ref url) = raw_url {
+                let fetch_url = if let Some(ref tok) = session_tok
+                    && !url.contains("sessionToken=")
+                {
+                    if url.contains('?') {
+                        format!("{url}&sessionToken={tok}")
+                    } else {
+                        format!("{url}?sessionToken={tok}")
+                    }
+                } else {
+                    url.clone()
+                };
+                match http.get(&fetch_url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        resp.bytes().await.ok().map(|b| b.to_vec())
+                    }
+                    Ok(resp) => {
+                        warn!(status = %resp.status(), url = %url, "Failed to fetch BBB slide image");
+                        None
+                    }
+                    Err(e) => {
+                        warn!(error = %e, url = %url, "Error fetching BBB slide image");
+                        None
+                    }
+                }
             } else {
                 None
             };
@@ -918,7 +1155,11 @@ async fn handle_graphql_frame(
     if let Some(rooms_val) = data.get("breakoutRoom").and_then(Value::as_array) {
         let mut rooms = Vec::new();
         for r in rooms_val {
-            let Some(rid) = r.get("breakoutRoomId").and_then(Value::as_str) else {
+            let Some(rid) = r
+                .get("breakoutRoomMeetingId")
+                .or_else(|| r.get("breakoutRoomId"))
+                .and_then(Value::as_str)
+            else {
                 continue;
             };
             let name = r
@@ -976,8 +1217,12 @@ async fn handle_graphql_frame(
         let _ = events_tx.send(BbbEvent::BreakoutRoomsUpdated(rooms));
     }
 
-    // 8. `screenshare`
-    if let Some(ss) = data.get("screenshare").and_then(Value::as_array) {
+    // 8. `screenshare` (direct or nested under `meeting[0].screenshare`)
+    let ss_opt = data
+        .get("screenshare")
+        .and_then(Value::as_array)
+        .or_else(|| data.pointer("/meeting/0/screenshare").and_then(Value::as_array));
+    if let Some(ss) = ss_opt {
         let active = ss.first();
         let mut s = shared.write().await;
         if let Some(item) = active {

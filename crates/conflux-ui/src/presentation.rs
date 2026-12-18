@@ -63,11 +63,15 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> gd
         cr.set_source_rgb(0.95, 0.97, 1.0);
         cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
         cr.set_font_size(18.0);
-        cr.move_to(20.0, 29.0);
         let header = format!(
             "{}  ·  Slide {} / {}  (Read-Only Whiteboard)",
             slide.presentation_name, slide.page_num, slide.total_pages
         );
+        let tx = cr
+            .text_extents(&header)
+            .map(|ext| ((w as f64 - ext.width()) * 0.5).max(160.0))
+            .unwrap_or(180.0);
+        cr.move_to(tx, 29.0);
         let _ = cr.show_text(&header);
 
         // Render all normalized whiteboard shapes in the content area below the header

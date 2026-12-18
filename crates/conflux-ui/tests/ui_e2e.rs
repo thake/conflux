@@ -619,3 +619,48 @@ fn headless_gtk4_ui_bbb_30_whiteboard_and_breakouts_e2e() {
         snap_path.display()
     );
 }
+
+/// Live headless GTK4 UI test drive against a real BigBlueButton 3.0/4.0 server
+/// (e.g. `https://my.bigbluebutton.com/demo/<slug>/join`).
+/// Run with: `CONFLUX_LIVE_BBB_URL=<url> cargo test -p conflux-ui --test ui_e2e headless_gtk4_ui_live_bbb_40_e2e -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn headless_gtk4_ui_live_bbb_40_e2e() {
+    let url = std::env::var("CONFLUX_LIVE_BBB_URL").expect("set CONFLUX_LIVE_BBB_URL");
+    let Some(headless) = common::HeadlessDisplay::start() else {
+        panic!("neither xvfb-run nor gnome-shell --headless is available");
+    };
+
+    let snap_path = std::env::var("CONFLUX_BBB_SNAPSHOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/ui-snapshots/12_live_bbb4_real_server.png")
+        });
+    let _ = std::fs::remove_file(&snap_path);
+
+    let bin = env!("CARGO_BIN_EXE_conflux");
+    let output = headless
+        .command(bin, &["--bbb-e2e-test", &url])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_BBB_VIEWER_ONLY", "1")
+        .env("CONFLUX_BBB_SNAPSHOT", snap_path.to_string_lossy().as_ref())
+        .output()
+        .expect("failed to launch conflux --bbb-e2e-test against live BBB server");
+
+    if !output.status.success() {
+        panic!(
+            "live BBB 4.0 UI E2E failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    assert!(
+        snap_path.exists() && std::fs::metadata(&snap_path).unwrap().len() > 10_000,
+        "expected live BBB 4.0 UI snapshot at {}",
+        snap_path.display()
+    );
+    println!("Live BBB 4.0 UI snapshot saved to {}", snap_path.display());
+}

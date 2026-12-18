@@ -276,3 +276,28 @@ async fn bbb_30_sfu_webrtc_signaling_svg_slide_and_raise_hand() {
     client.leave().await.unwrap();
     server.shutdown();
 }
+
+#[tokio::test]
+#[ignore]
+async fn live_bbb_smoke() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("info,conflux_bbb=debug")
+        .try_init();
+    let url = std::env::var("CONFLUX_LIVE_BBB_URL").expect("set CONFLUX_LIVE_BBB_URL");
+    let client = BbbClient::new().unwrap();
+    let mut events = client.subscribe();
+    println!("Joining live BBB URL: {url}");
+    client.join(&url, "Conflux Live Tester").await.expect("live BBB join");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut got_connected = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), events.recv()).await {
+            println!("LIVE BBB EVENT: {ev:?}");
+            if matches!(ev, BbbEvent::StateChanged(BbbState::Connected)) && !got_connected {
+                got_connected = true;
+                let _ = client.send_chat("Hello from Conflux native Rust client!").await;
+            }
+        }
+    }
+    let _ = client.leave().await;
+}

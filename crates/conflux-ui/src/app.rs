@@ -2591,6 +2591,7 @@ pub fn build_ui(
         join_btn.connect_clicked(move |_| {
             let url = url_entry.text().to_string();
             let name = name_entry.text().to_string();
+            info!(%url, %name, "Join button clicked");
             {
                 let mut m = media_join.borrow_mut();
                 m.mic_monitor = None;
@@ -2611,6 +2612,7 @@ pub fn build_ui(
                 if let Some(provider) = registry.detect(&url)
                     && provider.protocol_id() != "sfb"
                 {
+                    info!(protocol = provider.protocol_id(), %url, "Joining via detected conference backend");
                     match provider.create_backend() {
                         Ok(mut backend) => {
                             let caps = backend.capabilities();
@@ -2625,6 +2627,7 @@ pub fn build_ui(
                                 }
                             });
                             if let Err(e) = backend.join(&url, &name).await {
+                                error!(error = %e, "Conference backend join failed");
                                 let _ = tx.send(UiMsg::JoinError(e.to_string())).await;
                                 return;
                             }
@@ -2632,6 +2635,7 @@ pub fn build_ui(
                             *backend_slot.lock().await = Some(backend);
                         }
                         Err(e) => {
+                            error!(error = %e, "Conference backend creation failed");
                             let _ = tx.send(UiMsg::JoinError(e.to_string())).await;
                         }
                     }
@@ -3590,6 +3594,8 @@ pub fn build_ui(
         let breakout_bc_entry_b = breakout_broadcast_entry.clone();
         let breakout_bc_btn_b = breakout_broadcast_btn.clone();
         let leave_btn_b = leave_btn.clone();
+        let sidebar_dock_b = sidebar_dock_btn.clone();
+        let raise_hand_b = raise_hand_btn.clone();
         let media_b = Rc::clone(&media);
         let app_handle = app.clone();
 
@@ -3600,9 +3606,10 @@ pub fn build_ui(
             };
             let tick = || glib::timeout_future(std::time::Duration::from_millis(120));
 
-            info!("[bbb-e2e] Step 1: Probing BigBlueButton 3.0 Greenlight URL...");
+            let viewer_only = std::env::var("CONFLUX_BBB_VIEWER_ONLY").is_ok();
+            info!("[bbb-e2e] Step 1: Probing BigBlueButton 3.0+ URL...");
             probe_btn_b.emit_clicked();
-            for _ in 0..30 {
+            for _ in 0..50 {
                 tick().await;
                 if join_status_b.text().contains("BigBlueButton 3.0+") {
                     break;
@@ -3615,20 +3622,24 @@ pub fn build_ui(
                 ));
             }
 
-            info!("[bbb-e2e] Step 2: Joining BBB 3.0 meeting...");
+            info!("[bbb-e2e] Step 2: Joining BBB meeting...");
             join_btn_b.emit_clicked();
-            for _ in 0..50 {
+            for _ in 0..80 {
                 tick().await;
                 if stack_b.visible_child_name().as_deref() == Some("meeting") {
                     break;
                 }
             }
             if stack_b.visible_child_name().as_deref() != Some("meeting") {
-                fail("Did not transition to 'meeting' view on BBB 3.0 join");
+                fail(&format!(
+                    "Did not transition to 'meeting' view on BBB join (stack={:?}, status='{}')",
+                    stack_b.visible_child_name(),
+                    join_status_b.text()
+                ));
             }
 
             info!("[bbb-e2e] Step 3: Verifying Breakouts capability & Read-Only Whiteboard...");
-            for _ in 0..30 {
+            for _ in 0..60 {
                 tick().await;
                 if breakouts_dock_b.is_visible()
                     && media_b.borrow().rdp_active
@@ -3638,17 +3649,22 @@ pub fn build_ui(
                 }
             }
             if !breakouts_dock_b.is_visible() {
-                fail("Breakouts dock button did not become visible for BBB 3.0 backend");
+                fail("Breakouts dock button did not become visible for BBB backend");
             }
             if !media_b.borrow().rdp_active || video_picture_b.paintable().is_none() {
-                fail("Read-only BBB 3.0 whiteboard slide did not render onto stage");
+                fail("Read-only BBB whiteboard slide did not render onto stage");
             }
 
             info!("[bbb-e2e] Step 4: Sending public chat message...");
-            chat_buf_b.set_text("Hello BBB 3.0 from Conflux GTK4!");
+            if viewer_only {
+                // Open the Chat/Roster sidebar so live chat + roster are visible in the snapshot
+                sidebar_dock_b.emit_clicked();
+                tick().await;
+            }
+            chat_buf_b.set_text("Hello BBB from Conflux GTK4!");
             chat_send_b.emit_clicked();
             let mut chat_ok = false;
-            for _ in 0..25 {
+            for _ in 0..35 {
                 tick().await;
                 if chat_list_b.first_child().is_some() {
                     chat_ok = true;
@@ -3656,79 +3672,100 @@ pub fn build_ui(
                 }
             }
             if !chat_ok {
-                fail("Sent BBB 3.0 chat message did not render in chat_list");
+                fail("Sent BBB chat message did not render in chat_list");
             }
 
-            info!("[bbb-e2e] Step 5: Opening Breakouts drawer & creating 3 breakout rooms...");
-            breakouts_dock_b.emit_clicked();
-            tick().await;
-            breakout_create_b.emit_clicked();
-
-            let count_rows = |lb: &gtk4::ListBox| {
-                let mut n = 0usize;
-                let mut c = lb.first_child();
-                while let Some(w) = c {
-                    n += 1;
-                    c = w.next_sibling();
+            if viewer_only {
+                info!("[bbb-e2e] Step 5 (viewer-only live mode): Toggling Raise Hand & capturing snapshot...");
+                if raise_hand_b.is_visible() {
+                    raise_hand_b.emit_clicked();
                 }
-                n
-            };
-            for _ in 0..30 {
+                glib::timeout_future(std::time::Duration::from_millis(600)).await;
+                if let Ok(snap_path) = std::env::var("CONFLUX_BBB_SNAPSHOT") {
+                    let p = std::path::PathBuf::from(snap_path);
+                    if let Some(parent) = p.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Err(e) = capture_window_snapshot(&window_b, &p) {
+                        error!(error = %e, "BBB live UI snapshot failed");
+                    }
+                }
+                if raise_hand_b.is_visible() {
+                    raise_hand_b.emit_clicked();
+                    tick().await;
+                }
+            } else {
+                info!("[bbb-e2e] Step 5: Opening Breakouts drawer & creating 3 breakout rooms...");
+                breakouts_dock_b.emit_clicked();
                 tick().await;
-                if count_rows(&breakouts_list_b) == 3 {
-                    break;
-                }
-            }
-            if count_rows(&breakouts_list_b) != 3 {
-                fail(&format!(
-                    "Expected 3 breakout rooms in Breakouts ListBox, got {}",
-                    count_rows(&breakouts_list_b)
-                ));
-            }
+                breakout_create_b.emit_clicked();
 
-            // Click "Join" button inside the first breakout room row
-            if let Some(first_row) = breakouts_list_b.first_child()
-                && let Some(row_box) = first_row.first_child()
-                && let Some(join_br) = row_box.last_child()
-                && let Ok(btn) = join_br.downcast::<Button>()
-            {
-                btn.emit_clicked();
-            }
-            for _ in 0..25 {
+                let count_rows = |lb: &gtk4::ListBox| {
+                    let mut n = 0usize;
+                    let mut c = lb.first_child();
+                    while let Some(w) = c {
+                        n += 1;
+                        c = w.next_sibling();
+                    }
+                    n
+                };
+                for _ in 0..30 {
+                    tick().await;
+                    if count_rows(&breakouts_list_b) == 3 {
+                        break;
+                    }
+                }
+                if count_rows(&breakouts_list_b) != 3 {
+                    fail(&format!(
+                        "Expected 3 breakout rooms in Breakouts ListBox, got {}",
+                        count_rows(&breakouts_list_b)
+                    ));
+                }
+
+                // Click "Join" button inside the first breakout room row
+                if let Some(first_row) = breakouts_list_b.first_child()
+                    && let Some(row_box) = first_row.first_child()
+                    && let Some(join_br) = row_box.last_child()
+                    && let Ok(btn) = join_br.downcast::<Button>()
+                {
+                    btn.emit_clicked();
+                }
+                for _ in 0..25 {
+                    tick().await;
+                    if breakout_banner_b.is_visible() {
+                        break;
+                    }
+                }
+                if !breakout_banner_b.is_visible() {
+                    fail("Joining breakout room did not show active breakout banner");
+                }
+
+                // Extend time (+5m) & send broadcast message
+                breakout_extend_b.emit_clicked();
+                breakout_bc_entry_b.set_text("Wrapping up in 5 minutes!");
+                breakout_bc_btn_b.emit_clicked();
+                glib::timeout_future(std::time::Duration::from_millis(350)).await;
+
+                // Optional visual snapshot of the live BBB 3.0 Read-Only Whiteboard + Breakouts Drawer
+                if let Ok(snap_path) = std::env::var("CONFLUX_BBB_SNAPSHOT") {
+                    let p = std::path::PathBuf::from(snap_path);
+                    if let Some(parent) = p.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Err(e) = capture_window_snapshot(&window_b, &p) {
+                        error!(error = %e, "BBB UI snapshot failed");
+                    }
+                }
+
+                // Return to main room & close all breakouts
+                breakout_leave_b.emit_clicked();
                 tick().await;
                 if breakout_banner_b.is_visible() {
-                    break;
+                    fail("Active breakout banner did not hide after returning to main room");
                 }
+                breakout_close_b.emit_clicked();
+                glib::timeout_future(std::time::Duration::from_millis(300)).await;
             }
-            if !breakout_banner_b.is_visible() {
-                fail("Joining breakout room did not show active breakout banner");
-            }
-
-            // Extend time (+5m) & send broadcast message
-            breakout_extend_b.emit_clicked();
-            breakout_bc_entry_b.set_text("Wrapping up in 5 minutes!");
-            breakout_bc_btn_b.emit_clicked();
-            glib::timeout_future(std::time::Duration::from_millis(350)).await;
-
-            // Optional visual snapshot of the live BBB 3.0 Read-Only Whiteboard + Breakouts Drawer
-            if let Ok(snap_path) = std::env::var("CONFLUX_BBB_SNAPSHOT") {
-                let p = std::path::PathBuf::from(snap_path);
-                if let Some(parent) = p.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if let Err(e) = capture_window_snapshot(&window_b, &p) {
-                    error!(error = %e, "BBB UI snapshot failed");
-                }
-            }
-
-            // Return to main room & close all breakouts
-            breakout_leave_b.emit_clicked();
-            tick().await;
-            if breakout_banner_b.is_visible() {
-                fail("Active breakout banner did not hide after returning to main room");
-            }
-            breakout_close_b.emit_clicked();
-            glib::timeout_future(std::time::Duration::from_millis(300)).await;
 
             info!("[bbb-e2e] Step 6: Leaving BBB 3.0 meeting cleanly...");
             leave_btn_b.emit_clicked();

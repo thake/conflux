@@ -52,6 +52,8 @@ impl BbbMeetingUrl {
             rest.split('/').next().filter(|s| !s.is_empty()).map(str::to_string)
         } else if let Some(rest) = path.strip_prefix("/rooms/") {
             rest.split('/').next().filter(|s| !s.is_empty()).map(str::to_string)
+        } else if let Some(rest) = path.strip_prefix("/demo/") {
+            rest.split('/').next().filter(|s| !s.is_empty()).map(str::to_string)
         } else {
             None
         };
@@ -89,7 +91,7 @@ impl BbbMeetingUrl {
         {
             return 95;
         }
-        if lower.contains("/b/") || lower.contains("/rooms/") {
+        if lower.contains("/b/") || lower.contains("/rooms/") || lower.contains("/demo/") {
             return 85;
         }
         if (lower.contains("bbb.") || lower.contains("bigbluebutton"))
