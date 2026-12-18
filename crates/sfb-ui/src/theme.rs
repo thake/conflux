@@ -1,0 +1,402 @@
+use gtk4::gdk;
+use gtk4::prelude::*;
+use gtk4::{Box as GtkBox, Button, CssProvider, Image, Label, Orientation, Overlay};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DockStyle {
+    Normal,
+    Speaking,
+    Danger,
+    Active,
+    Unread,
+    Leave,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatusKind {
+    Off,
+    Waiting,
+    Live,
+}
+
+pub(crate) fn load_app_css() {
+    let provider = CssProvider::new();
+    provider.load_from_string(
+        r#"
+        .meeting-stage {
+            background-color: #18181b;
+            border-radius: 12px;
+        }
+        .video-tile {
+            background-color: #24262b;
+            border-radius: 12px;
+            border: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        .video-tile-pinned {
+            border: 2px solid #3b82f6;
+        }
+        .video-tile-speaking {
+            border: 2px solid #22c55e;
+            box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.40);
+        }
+        .name-pill {
+            background-color: rgba(15, 17, 21, 0.74);
+            color: #f4f4f5;
+            border-radius: 6px;
+            padding: 3px 9px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+        .pin-badge {
+            background-color: rgba(15, 17, 21, 0.74);
+            color: #e4e4e7;
+            border-radius: 999px;
+            padding: 3px 9px;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        .pin-badge-active {
+            background-color: rgba(37, 99, 235, 0.92);
+            color: #ffffff;
+        }
+        .zoom-pill {
+            background-color: rgba(15, 17, 21, 0.72);
+            border-radius: 999px;
+            padding: 2px 6px;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+        }
+        .zoom-btn {
+            background-image: none;
+            background-color: transparent;
+            color: #f4f4f5;
+            border: none;
+            border-radius: 999px;
+            min-width: 24px;
+            min-height: 24px;
+            padding: 0 6px;
+            font-size: 12px;
+            font-weight: 600;
+            box-shadow: none;
+        }
+        .zoom-btn:hover {
+            background-color: rgba(255, 255, 255, 0.16);
+        }
+        .avatar-circle {
+            border-radius: 999px;
+            min-width: 64px;
+            min-height: 64px;
+            color: #ffffff;
+            font-size: 22px;
+            font-weight: 700;
+        }
+        .avatar-mini {
+            border-radius: 999px;
+            min-width: 30px;
+            min-height: 30px;
+            color: #ffffff;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        .audio-chip {
+            background-color: #24262b;
+            border-radius: 999px;
+            padding: 5px 12px 5px 6px;
+            border: 1px solid rgba(255, 255, 255, 0.10);
+        }
+        .audio-chip-speaking {
+            border: 2px solid #22c55e;
+            box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.40);
+        }
+        .audio-chip-name {
+            color: #f4f4f5;
+            font-size: 12px;
+            font-weight: 600;
+        }
+        .avatar-c0 { background-color: #4f46e5; }
+        .avatar-c1 { background-color: #059669; }
+        .avatar-c2 { background-color: #d97706; }
+        .avatar-c3 { background-color: #db2777; }
+        .avatar-c4 { background-color: #0891b2; }
+        .avatar-c5 { background-color: #7c3aed; }
+        .stage-placeholder {
+            color: #a1a1aa;
+            font-size: 14px;
+        }
+        .self-pip {
+            background-color: #111215;
+            border-radius: 10px;
+            border: 1px solid rgba(255, 255, 255, 0.22);
+            box-shadow: 0 6px 20px rgba(0, 0, 0, 0.50);
+        }
+        .self-pip-speaking {
+            border: 2px solid #22c55e;
+            box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.45), 0 6px 20px rgba(0, 0, 0, 0.50);
+        }
+        .pip-close-btn {
+            background-image: none;
+            background-color: rgba(15, 17, 21, 0.78);
+            color: #f4f4f5;
+            border-radius: 999px;
+            min-width: 24px;
+            min-height: 24px;
+            padding: 0;
+            border: 1px solid rgba(255, 255, 255, 0.16);
+        }
+        .pip-close-btn:hover {
+            background-color: rgba(220, 38, 38, 0.88);
+        }
+        .control-dock {
+            background-color: transparent;
+            border: none;
+            box-shadow: none;
+            padding: 4px 6px;
+        }
+        .control-dock separator {
+            background-color: rgba(255, 255, 255, 0.18);
+            margin: 6px 2px;
+        }
+        .dock-btn {
+            background-image: none;
+            background-color: rgba(24, 26, 32, 0.66);
+            color: #f4f4f5;
+            border-radius: 999px;
+            min-height: 36px;
+            padding: 0 12px;
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            font-size: 13px;
+            font-weight: 500;
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+        }
+        .dock-btn:hover {
+            background-color: rgba(48, 52, 64, 0.86);
+        }
+        .dock-btn:focus {
+            outline: none;
+        }
+        .dock-btn:focus-visible {
+            outline: 2px solid rgba(255, 255, 255, 0.45);
+            outline-offset: 2px;
+        }
+        .dock-btn-danger {
+            background-color: rgba(220, 38, 38, 0.84);
+            border-color: rgba(255, 255, 255, 0.18);
+            color: #ffffff;
+        }
+        .dock-btn-speaking {
+            background-color: rgba(22, 163, 74, 0.80);
+            border-color: #4ade80;
+            color: #ffffff;
+            box-shadow: 0 0 14px rgba(34, 197, 94, 0.55);
+        }
+        .dock-btn-speaking:hover {
+            background-color: rgba(22, 163, 74, 0.92);
+        }
+        .dock-btn-danger:hover {
+            background-color: rgba(239, 68, 68, 0.94);
+        }
+        .dock-btn-active {
+            background-color: rgba(37, 99, 235, 0.84);
+            border-color: rgba(255, 255, 255, 0.20);
+            color: #ffffff;
+        }
+        .dock-btn-active:hover {
+            background-color: rgba(59, 130, 246, 0.94);
+        }
+        .dock-btn-unread {
+            background-color: rgba(217, 119, 6, 0.88);
+            border-color: rgba(255, 255, 255, 0.20);
+            color: #ffffff;
+            font-weight: 600;
+        }
+        .dock-btn-unread:hover {
+            background-color: rgba(245, 158, 11, 0.96);
+        }
+        .dock-leave {
+            background-color: rgba(220, 38, 38, 0.88);
+            border-color: rgba(255, 255, 255, 0.18);
+            color: #ffffff;
+            font-weight: 600;
+            padding: 0 16px;
+        }
+        .dock-leave:hover {
+            background-color: rgba(185, 28, 28, 0.96);
+        }
+        .status-pill {
+            padding: 3px 10px;
+            border-radius: 999px;
+            background-color: rgba(128, 128, 128, 0.14);
+        }
+        .status-dot {
+            min-width: 8px;
+            min-height: 8px;
+            border-radius: 999px;
+        }
+        .status-dot-live { background-color: #22c55e; }
+        .status-dot-wait { background-color: #f59e0b; }
+        .status-dot-off  { background-color: #9ca3af; }
+        .status-label {
+            font-size: 12px;
+            font-weight: 600;
+        }
+        .preview-card {
+            background-color: #18181b;
+            border-radius: 14px;
+            border: 1px solid rgba(255, 255, 255, 0.10);
+        }
+        .preview-hint {
+            color: #a1a1aa;
+            font-size: 13px;
+        }
+        .join-card {
+            padding: 24px;
+            border-radius: 14px;
+            background-color: rgba(128, 128, 128, 0.06);
+            border: 1px solid rgba(128, 128, 128, 0.18);
+        }
+        .chat-bubble-remote {
+            background-color: rgba(128, 128, 128, 0.12);
+            border-radius: 10px;
+            padding: 8px 10px;
+            margin: 3px 4px;
+        }
+        .chat-bubble-self {
+            background-color: rgba(37, 99, 235, 0.15);
+            border-radius: 10px;
+            padding: 8px 10px;
+            margin: 3px 4px;
+        }
+        .chat-sender {
+            font-weight: 700;
+            font-size: 12px;
+        }
+        .chat-time {
+            font-size: 11px;
+            opacity: 0.65;
+        }
+        .chat-input-box {
+            border-radius: 8px;
+            border: 1px solid rgba(128, 128, 128, 0.35);
+            background-color: @theme_base_color;
+        }
+        .chat-placeholder {
+            font-size: 12px;
+        }
+        .typing-indicator {
+            font-size: 11px;
+            font-style: italic;
+        }
+        .system-divider-lbl {
+            font-size: 11px;
+            opacity: 0.68;
+            padding: 2px 8px;
+        }
+        label link {
+            color: #2563eb;
+            text-decoration: underline;
+        }
+        label link:hover {
+            color: #1d4ed8;
+        }
+        .participant-row {
+            padding: 6px 8px;
+        }
+        "#,
+    );
+    if let Some(display) = gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
+pub(crate) fn make_dock_button(
+    icon_name: &str,
+    label: &str,
+    tooltip: &str,
+    style: DockStyle,
+) -> Button {
+    let btn = Button::builder()
+        .tooltip_text(tooltip)
+        .focus_on_click(false)
+        .build();
+    set_dock_btn_state(&btn, icon_name, label, style);
+    btn
+}
+
+pub(crate) fn set_self_pip_speaking(pip: &Overlay, pill: &Label, speaking: bool) {
+    pill.set_text(if speaking { "● You" } else { "You" });
+    pip.set_css_classes(if speaking {
+        &["self-pip", "self-pip-speaking"][..]
+    } else {
+        &["self-pip"][..]
+    });
+}
+
+pub(crate) fn set_dock_btn_state(btn: &Button, icon_name: &str, label: &str, style: DockStyle) {
+    let content = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .halign(gtk4::Align::Center)
+        .valign(gtk4::Align::Center)
+        .build();
+    let img = Image::from_icon_name(icon_name);
+    let lbl = Label::new(Some(label));
+    content.append(&img);
+    content.append(&lbl);
+    btn.set_child(Some(&content));
+    btn.set_css_classes(match style {
+        DockStyle::Normal => &["dock-btn"],
+        DockStyle::Speaking => &["dock-btn", "dock-btn-speaking"],
+        DockStyle::Danger => &["dock-btn", "dock-btn-danger"],
+        DockStyle::Active => &["dock-btn", "dock-btn-active"],
+        DockStyle::Unread => &["dock-btn", "dock-btn-unread"],
+        DockStyle::Leave => &["dock-btn", "dock-leave"],
+    });
+}
+
+pub(crate) fn set_header_status(
+    pill: &GtkBox,
+    dot: &GtkBox,
+    label: &Label,
+    kind: StatusKind,
+    text: &str,
+    tooltip: &str,
+) {
+    label.set_text(text);
+    pill.set_tooltip_text(Some(tooltip));
+    dot.set_css_classes(match kind {
+        StatusKind::Live => &["status-dot", "status-dot-live"],
+        StatusKind::Waiting => &["status-dot", "status-dot-wait"],
+        StatusKind::Off => &["status-dot", "status-dot-off"],
+    });
+}
+
+pub(crate) fn avatar_color_class(name: &str) -> &'static str {
+    let hash: usize = name
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    match hash % 6 {
+        0 => "avatar-c0",
+        1 => "avatar-c1",
+        2 => "avatar-c2",
+        3 => "avatar-c3",
+        4 => "avatar-c4",
+        _ => "avatar-c5",
+    }
+}
+
+pub(crate) fn initials_for(name: &str) -> String {
+    let mut chars = String::new();
+    for part in name.split_whitespace().take(2) {
+        if let Some(c) = part.chars().next() {
+            chars.push(c.to_ascii_uppercase());
+        }
+    }
+    if chars.is_empty() {
+        "?".to_string()
+    } else {
+        chars
+    }
+}

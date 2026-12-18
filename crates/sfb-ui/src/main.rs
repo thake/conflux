@@ -1,5 +1,10 @@
 mod app;
+mod chat;
 mod config;
+mod snapshot_demo;
+mod stage;
+mod state;
+mod theme;
 
 use gtk4::prelude::*;
 use gtk4::Application;

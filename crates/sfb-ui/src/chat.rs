@@ -1,0 +1,240 @@
+use crate::theme::{avatar_color_class, initials_for, set_dock_btn_state, DockStyle};
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::{Box as GtkBox, Button, Label, Orientation, Separator, Stack};
+use std::collections::HashMap;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_drawer_ui(
+    sidebar: &GtkBox,
+    sidebar_stack: &Stack,
+    sidebar_title: &Label,
+    chat_dock_btn: &Button,
+    people_dock_btn: &Button,
+    open: bool,
+    tab: &str,
+    participant_count: usize,
+    unread: usize,
+) {
+    sidebar.set_visible(open);
+    sidebar_stack.set_visible_child_name(tab);
+    if tab == "people" {
+        if participant_count > 0 {
+            sidebar_title.set_text(&format!("People ({participant_count})"));
+        } else {
+            sidebar_title.set_text("People");
+        }
+    } else {
+        sidebar_title.set_text("Meeting Chat");
+    }
+
+    let people_label = if participant_count > 0 {
+        format!("People ({participant_count})")
+    } else {
+        "People".to_string()
+    };
+    set_dock_btn_state(
+        people_dock_btn,
+        "system-users-symbolic",
+        &people_label,
+        if open && tab == "people" {
+            DockStyle::Active
+        } else {
+            DockStyle::Normal
+        },
+    );
+
+    if unread > 0 {
+        set_dock_btn_state(
+            chat_dock_btn,
+            "chat-message-new-symbolic",
+            &format!("Chat ({unread})"),
+            DockStyle::Unread,
+        );
+    } else {
+        set_dock_btn_state(
+            chat_dock_btn,
+            "chat-message-new-symbolic",
+            "Chat",
+            if open && tab == "chat" {
+                DockStyle::Active
+            } else {
+                DockStyle::Normal
+            },
+        );
+    }
+}
+
+pub(crate) fn make_participant_row(name: &str, role: &str) -> GtkBox {
+    let row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(10)
+        .css_classes(["participant-row"])
+        .build();
+    let avatar = Label::builder()
+        .label(&initials_for(name))
+        .halign(gtk4::Align::Center)
+        .valign(gtk4::Align::Center)
+        .css_classes(["avatar-mini", avatar_color_class(name)])
+        .build();
+    let info_col = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(1)
+        .valign(gtk4::Align::Center)
+        .hexpand(true)
+        .build();
+    let name_lbl = Label::builder()
+        .label(name)
+        .xalign(0.0)
+        .css_classes(["chat-sender"])
+        .build();
+    let role_lbl = Label::builder()
+        .label(role)
+        .xalign(0.0)
+        .css_classes(["dim-label", "chat-time"])
+        .build();
+    info_col.append(&name_lbl);
+    info_col.append(&role_lbl);
+    row.append(&avatar);
+    row.append(&info_col);
+    row
+}
+
+/// Converts plain chat text into safe Pango markup with auto-detected clickable
+/// URLs and email addresses using the `linkify` crate.
+pub(crate) fn linkify_pango_markup(text: &str) -> String {
+    let mut finder = linkify::LinkFinder::new();
+    finder.kinds(&[linkify::LinkKind::Url, linkify::LinkKind::Email]);
+    let mut out = String::with_capacity(text.len() + 32);
+    for span in finder.spans(text) {
+        let raw = span.as_str();
+        let escaped = glib::markup_escape_text(raw);
+        match span.kind() {
+            Some(linkify::LinkKind::Url) => {
+                out.push_str(&format!("<a href=\"{escaped}\">{escaped}</a>"));
+            }
+            Some(linkify::LinkKind::Email) => {
+                out.push_str(&format!("<a href=\"mailto:{escaped}\">{escaped}</a>"));
+            }
+            None => out.push_str(&escaped),
+            _ => out.push_str(&escaped),
+        }
+    }
+    out
+}
+
+pub(crate) fn update_typing_label(
+    lbl: &Label,
+    typing_users: &HashMap<String, std::time::Instant>,
+) {
+    if typing_users.is_empty() {
+        lbl.set_visible(false);
+        lbl.set_text("");
+        return;
+    }
+    let mut names: Vec<&str> = typing_users.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    let text = match names.len() {
+        1 => format!("{} is typing…", names[0]),
+        2 => format!("{} and {} are typing…", names[0], names[1]),
+        _ => format!("{}, {} and others are typing…", names[0], names[1]),
+    };
+    lbl.set_text(&text);
+    lbl.set_visible(true);
+}
+
+pub(crate) fn make_system_divider(text: &str, time_str: &str) -> GtkBox {
+    let row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .margin_top(4)
+        .margin_bottom(4)
+        .margin_start(6)
+        .margin_end(6)
+        .valign(gtk4::Align::Center)
+        .build();
+    let left = Separator::builder()
+        .orientation(Orientation::Horizontal)
+        .hexpand(true)
+        .valign(gtk4::Align::Center)
+        .build();
+    let lbl = Label::builder()
+        .label(&format!("{text} · {time_str}"))
+        .css_classes(["dim-label", "system-divider-lbl"])
+        .build();
+    let right = Separator::builder()
+        .orientation(Orientation::Horizontal)
+        .hexpand(true)
+        .valign(gtk4::Align::Center)
+        .build();
+    row.append(&left);
+    row.append(&lbl);
+    row.append(&right);
+    row
+}
+
+pub(crate) fn make_chat_bubble(sender: &str, text: &str, time_str: &str, is_self: bool) -> GtkBox {
+    let bubble = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(3)
+        .css_classes([if is_self {
+            "chat-bubble-self"
+        } else {
+            "chat-bubble-remote"
+        }])
+        .build();
+    let hdr = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    let sender_lbl = Label::builder()
+        .label(if is_self { "You" } else { sender })
+        .xalign(0.0)
+        .hexpand(true)
+        .css_classes(["chat-sender"])
+        .build();
+    let time_lbl = Label::builder()
+        .label(time_str)
+        .css_classes(["chat-time"])
+        .build();
+    hdr.append(&sender_lbl);
+    hdr.append(&time_lbl);
+    let body = Label::builder()
+        .label(&linkify_pango_markup(text))
+        .use_markup(true)
+        .selectable(true)
+        .wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+        .xalign(0.0)
+        .build();
+    bubble.append(&hdr);
+    bubble.append(&body);
+    bubble
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linkifies_urls_and_escapes_html_safely() {
+        let input = "Check <script> & https://docs.example.com/q4?a=1&b=2.";
+        let out = linkify_pango_markup(input);
+        assert!(out.contains("&lt;script&gt; &amp; "));
+        assert!(out.contains(
+            "<a href=\"https://docs.example.com/q4?a=1&amp;b=2\">https://docs.example.com/q4?a=1&amp;b=2</a>."
+        ));
+    }
+
+    #[test]
+    fn linkifies_balanced_parens_emails_multiline_and_blocks_pango_injection() {
+        let input = "See https://en.wikipedia.org/wiki/Rust_(programming_language)!\n\
+                     Contact alice@example.com or <span foreground=\"red\">fake</span>.";
+        let out = linkify_pango_markup(input);
+        assert!(out.contains(
+            "<a href=\"https://en.wikipedia.org/wiki/Rust_(programming_language)\">https://en.wikipedia.org/wiki/Rust_(programming_language)</a>!"
+        ));
+        assert!(out.contains("<a href=\"mailto:alice@example.com\">alice@example.com</a>"));
+        assert!(out.contains("&lt;span foreground=&quot;red&quot;&gt;fake&lt;/span&gt;"));
+    }
+}
