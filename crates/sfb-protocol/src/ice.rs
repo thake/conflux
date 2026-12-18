@@ -1,5 +1,9 @@
 use crate::error::{Result, SfbError};
-use crate::turn::{build_stun_message, parse_stun_message};
+use crate::stun::{
+    build_stun_message, encode_xor_address, parse_stun_message, ATTR_ICE_CONTROLLING,
+    ATTR_PRIORITY, ATTR_USERNAME, ATTR_USE_CANDIDATE, ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST,
+    MSG_BINDING_SUCCESS,
+};
 use rand::RngCore;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8,17 +12,6 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tracing::{debug, info, warn};
-
-const MSG_BINDING_REQUEST: u16 = 0x0001;
-const MSG_BINDING_SUCCESS: u16 = 0x0101;
-
-const ATTR_USERNAME: u16 = 0x0006;
-const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
-const ATTR_PRIORITY: u16 = 0x0024;
-const ATTR_USE_CANDIDATE: u16 = 0x0025;
-const ATTR_ICE_CONTROLLING: u16 = 0x802A;
-
-const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 
 /// Single-socket ICE STUN + SRTP multiplexer.
 ///
@@ -145,7 +138,7 @@ pub async fn spawn_ice_srtp_bridge(
                                     }
                                     MSG_BINDING_REQUEST => {
                                         debug!(%src, "Responding to inbound ICE STUN Binding Request");
-                                        let xaddr = encode_xor_addr(src);
+                                        let xaddr = encode_xor_address(src);
                                         let resp = build_stun_message(
                                             MSG_BINDING_SUCCESS,
                                             msg.tx_id,
@@ -299,7 +292,7 @@ pub async fn spawn_ice_tcp_srtp_bridge(
                                             }
                                         }
                                         MSG_BINDING_REQUEST => {
-                                            let xaddr = encode_xor_addr(remote_tcp_peer);
+                                            let xaddr = encode_xor_address(remote_tcp_peer);
                                             let resp = build_stun_message(
                                                 MSG_BINDING_SUCCESS,
                                                 msg.tx_id,
@@ -338,22 +331,6 @@ pub async fn spawn_ice_tcp_srtp_bridge(
         srtp_tx_packets,
         task,
     })
-}
-
-fn encode_xor_addr(addr: SocketAddr) -> Vec<u8> {
-    match addr {
-        SocketAddr::V4(v4) => {
-            let xport = v4.port() ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
-            let xip = u32::from(*v4.ip()) ^ STUN_MAGIC_COOKIE;
-            let mut out = Vec::with_capacity(8);
-            out.push(0);
-            out.push(0x01);
-            out.extend_from_slice(&xport.to_be_bytes());
-            out.extend_from_slice(&xip.to_be_bytes());
-            out
-        }
-        SocketAddr::V6(_) => Vec::new(),
-    }
 }
 
 #[cfg(test)]
@@ -438,7 +415,7 @@ mod tests {
             let resp = build_stun_message(
                 MSG_BINDING_SUCCESS,
                 req.tx_id,
-                &[(ATTR_XOR_MAPPED_ADDRESS, encode_xor_addr(peer))],
+                &[(ATTR_XOR_MAPPED_ADDRESS, encode_xor_address(peer))],
                 Some((b"remotePwd12345678901234", false)),
             );
             sock.write_all(&(resp.len() as u16).to_be_bytes()).await.unwrap();

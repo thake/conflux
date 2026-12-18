@@ -1,5 +1,14 @@
 use crate::error::{Result, SfbError};
 use crate::media_negotiation::{IceCandidate, MediaRelayAccessToken};
+pub use crate::stun::{build_stun_message, parse_stun_message, ParsedStunMessage};
+use crate::stun::{
+    decode_plain_address, decode_xor_address, decode_xor_address_with_cookie, encode_xor_address,
+    ATTR_ICE_CONTROLLING, ATTR_MESSAGE_INTEGRITY, ATTR_MS_VERSION, ATTR_PRIORITY, ATTR_USERNAME,
+    ATTR_USE_CANDIDATE, ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST, MSG_BINDING_SUCCESS,
+    STUN_MAGIC_COOKIE,
+};
+#[cfg(test)]
+use crate::stun::{ATTR_ERROR_CODE, ATTR_FINGERPRINT};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -7,7 +16,7 @@ use md5::{Digest as Md5Digest, Md5};
 use rand::RngCore;
 use sha1::Sha1;
 use sha2::Sha256;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -16,7 +25,6 @@ use tracing::{debug, info};
 type HmacSha1 = Hmac<Sha1>;
 type HmacSha256 = Hmac<Sha256>;
 
-const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const MSG_ALLOCATE_REQUEST: u16 = 0x0003;
 const MSG_MS_SEND_REQUEST: u16 = 0x0004;
 const MSG_ALLOCATE_SUCCESS: u16 = 0x0103;
@@ -27,15 +35,6 @@ const MSG_SEND_INDICATION: u16 = 0x0016;
 const MSG_DATA_INDICATION: u16 = 0x0017;
 const MSG_MS_DATA_INDICATION: u16 = 0x0115;
 
-const MSG_BINDING_REQUEST: u16 = 0x0001;
-const MSG_BINDING_SUCCESS: u16 = 0x0101;
-const ATTR_PRIORITY: u16 = 0x0024;
-const ATTR_USE_CANDIDATE: u16 = 0x0025;
-const ATTR_ICE_CONTROLLING: u16 = 0x802A;
-
-const ATTR_USERNAME: u16 = 0x0006;
-const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
-const ATTR_ERROR_CODE: u16 = 0x0009;
 const ATTR_MAGIC_COOKIE: u16 = 0x000F;
 const ATTR_DESTINATION_ADDRESS: u16 = 0x0011;
 const ATTR_XOR_PEER_ADDRESS: u16 = 0x0012;
@@ -44,10 +43,6 @@ const ATTR_REALM: u16 = 0x0014;
 const ATTR_NONCE: u16 = 0x0015;
 const ATTR_XOR_RELAYED_ADDRESS: u16 = 0x0016;
 const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019;
-const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
-const ATTR_FINGERPRINT: u16 = 0x8028;
-/// `[MS-TURN]` MS-VERSION attribute (0x8008).
-const ATTR_MS_VERSION: u16 = 0x8008;
 /// `[MS-TURN]` MS-SEQUENCE-NUMBER attribute (0x8050): 20-byte Connection ID + 4-byte sequence number.
 const ATTR_MS_SEQUENCE_NUMBER: u16 = 0x8050;
 /// `[MS-TURN]` LIFETIME attribute (0x000D).
@@ -134,7 +129,7 @@ impl TurnAllocation {
         let mut tx_id = [0u8; 12];
         rand::rng().fill_bytes(&mut tx_id);
         let attrs = vec![
-            (ATTR_XOR_PEER_ADDRESS, encode_xor_address(peer, &tx_id)),
+            (ATTR_XOR_PEER_ADDRESS, encode_xor_address(peer)),
             (ATTR_USERNAME, self.username.as_bytes().to_vec()),
             (ATTR_REALM, self.realm.as_bytes().to_vec()),
             (ATTR_NONCE, self.nonce.as_bytes().to_vec()),
@@ -157,7 +152,7 @@ impl TurnAllocation {
         let mut tx_id = [0u8; 12];
         rand::rng().fill_bytes(&mut tx_id);
         let attrs = vec![
-            (ATTR_XOR_PEER_ADDRESS, encode_xor_address(peer, &tx_id)),
+            (ATTR_XOR_PEER_ADDRESS, encode_xor_address(peer)),
             (ATTR_DATA, payload.to_vec()),
         ];
         let pkt = build_stun_message(MSG_SEND_INDICATION, tx_id, &attrs, None);
@@ -177,7 +172,7 @@ impl TurnAllocation {
             .attrs
             .iter()
             .find(|(t, _)| *t == ATTR_XOR_PEER_ADDRESS)
-            .and_then(|(_, v)| decode_xor_address(v, &parsed.tx_id))?;
+            .and_then(|(_, v)| decode_xor_address(v))?;
         let data = parsed
             .attrs
             .iter()
@@ -229,7 +224,7 @@ pub async fn spawn_turn_udp_bridge(
                         let mut tx_id = [0u8; 12];
                         rand::rng().fill_bytes(&mut tx_id);
                         let attrs = vec![
-                            (ATTR_XOR_PEER_ADDRESS, encode_xor_address(peer_addr, &tx_id)),
+                            (ATTR_XOR_PEER_ADDRESS, encode_xor_address(peer_addr)),
                             (ATTR_DATA, from_gst[..n].to_vec()),
                         ];
                         let pkt = build_stun_message(MSG_SEND_INDICATION, tx_id, &attrs, None);
@@ -877,7 +872,7 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
                                 }
                             }
                             MSG_BINDING_REQUEST => {
-                                let xaddr = encode_xor_address(remote_peer, &msg.tx_id);
+                                let xaddr = encode_xor_address(remote_peer);
                                 let resp = build_stun_message(
                                     MSG_BINDING_SUCCESS,
                                     msg.tx_id,
@@ -1119,175 +1114,6 @@ pub fn turn_long_term_key(username: &str, realm: &str, password: &str) -> [u8; 1
     hasher.finalize().into()
 }
 
-pub struct ParsedStunMessage {
-    pub msg_type: u16,
-    pub xor_cookie: u32,
-    pub tx_id: [u8; 12],
-    pub attrs: Vec<(u16, Vec<u8>)>,
-}
-
-impl ParsedStunMessage {
-    pub fn attr_bytes(&self, attr_type: u16) -> Option<Vec<u8>> {
-        self.attrs
-            .iter()
-            .find(|(t, _)| *t == attr_type)
-            .map(|(_, v)| v.clone())
-    }
-
-    pub fn attr_string(&self, attr_type: u16) -> Option<String> {
-        self.attrs
-            .iter()
-            .find(|(t, _)| *t == attr_type)
-            .and_then(|(_, v)| String::from_utf8(v.clone()).ok())
-    }
-
-    pub fn ms_version(&self) -> Option<u32> {
-        let (_, v) = self.attrs.iter().find(|(t, _)| *t == ATTR_MS_VERSION)?;
-        if v.len() >= 4 {
-            Some(u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
-        } else {
-            None
-        }
-    }
-
-    pub fn error_code(&self) -> Option<(u16, String)> {
-        let (_, v) = self.attrs.iter().find(|(t, _)| *t == ATTR_ERROR_CODE)?;
-        if v.len() < 4 {
-            return None;
-        }
-        let class = u16::from(v[2] & 0x07);
-        let number = u16::from(v[3]);
-        let reason = String::from_utf8_lossy(&v[4..]).to_string();
-        Some((class * 100 + number, reason))
-    }
-}
-
-pub fn build_stun_message(
-    msg_type: u16,
-    tx_id: [u8; 12],
-    attrs: &[(u16, Vec<u8>)],
-    integrity: Option<(&[u8], bool)>,
-) -> Vec<u8> {
-    let mut body = Vec::new();
-    for (attr_type, val) in attrs {
-        append_attr(&mut body, *attr_type, val);
-    }
-
-    let mut msg = Vec::with_capacity(20 + body.len() + 48);
-    msg.extend_from_slice(&msg_type.to_be_bytes());
-    msg.extend_from_slice(&(body.len() as u16).to_be_bytes());
-    msg.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
-    msg.extend_from_slice(&tx_id);
-    msg.extend_from_slice(&body);
-
-    if let Some((key, use_sha256)) = integrity {
-        if use_sha256 {
-            let len_with_mi = (body.len() + 36) as u16;
-            msg[2..4].copy_from_slice(&len_with_mi.to_be_bytes());
-            let mut mac = HmacSha256::new_from_slice(key).expect("HMAC-SHA256 key");
-            mac.update(&msg);
-            let digest = mac.finalize().into_bytes();
-            append_attr(&mut msg, ATTR_MESSAGE_INTEGRITY, &digest);
-        } else {
-            let len_with_mi = (body.len() + 24) as u16;
-            msg[2..4].copy_from_slice(&len_with_mi.to_be_bytes());
-            let mut mac = HmacSha1::new_from_slice(key).expect("HMAC-SHA1 key");
-            mac.update(&msg);
-            let digest = mac.finalize().into_bytes();
-            append_attr(&mut msg, ATTR_MESSAGE_INTEGRITY, &digest);
-        }
-
-        let len_with_fp = (msg.len() - 20 + 8) as u16;
-        msg[2..4].copy_from_slice(&len_with_fp.to_be_bytes());
-        let crc = crc32fast::hash(&msg) ^ 0x5354_554e;
-        append_attr(&mut msg, ATTR_FINGERPRINT, &crc.to_be_bytes());
-    }
-
-    msg
-}
-
-pub fn parse_stun_message(buf: &[u8]) -> Option<ParsedStunMessage> {
-    if buf.len() < 20 {
-        return None;
-    }
-    let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
-    let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-    let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-    if cookie != STUN_MAGIC_COOKIE || buf.len() < 20 + msg_len {
-        return None;
-    }
-    let mut tx_id = [0u8; 12];
-    tx_id.copy_from_slice(&buf[8..20]);
-
-    let mut attrs = Vec::new();
-    let mut pos = 20;
-    let end = 20 + msg_len;
-    while pos + 4 <= end {
-        let t = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
-        let l = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
-        pos += 4;
-        if pos + l > end {
-            break;
-        }
-        attrs.push((t, buf[pos..pos + l].to_vec()));
-        let pad = (4 - (l % 4)) % 4;
-        pos += l + pad;
-    }
-
-    Some(ParsedStunMessage {
-        msg_type,
-        xor_cookie: cookie,
-        tx_id,
-        attrs,
-    })
-}
-
-fn append_attr(buf: &mut Vec<u8>, attr_type: u16, value: &[u8]) {
-    buf.extend_from_slice(&attr_type.to_be_bytes());
-    buf.extend_from_slice(&(value.len() as u16).to_be_bytes());
-    buf.extend_from_slice(value);
-    let pad = (4 - (value.len() % 4)) % 4;
-    buf.resize(buf.len() + pad, 0);
-}
-
-fn encode_xor_address(addr: SocketAddr, _tx_id: &[u8; 12]) -> Vec<u8> {
-    match addr {
-        SocketAddr::V4(v4) => {
-            let xport = v4.port() ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
-            let xip = u32::from(*v4.ip()) ^ STUN_MAGIC_COOKIE;
-            let mut out = Vec::with_capacity(8);
-            out.push(0);
-            out.push(0x01);
-            out.extend_from_slice(&xport.to_be_bytes());
-            out.extend_from_slice(&xip.to_be_bytes());
-            out
-        }
-        SocketAddr::V6(_) => Vec::new(),
-    }
-}
-
-fn decode_xor_address_with_cookie(val: &[u8], xor_cookie: u32) -> Option<SocketAddr> {
-    if val.len() < 8 || val[1] != 0x01 {
-        return None;
-    }
-    let xport = u16::from_be_bytes([val[2], val[3]]) ^ ((xor_cookie >> 16) as u16);
-    let xip = u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ xor_cookie;
-    Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(xip)), xport))
-}
-
-fn decode_xor_address(val: &[u8], _tx_id: &[u8; 12]) -> Option<SocketAddr> {
-    decode_xor_address_with_cookie(val, STUN_MAGIC_COOKIE)
-}
-
-fn decode_plain_address(val: &[u8]) -> Option<SocketAddr> {
-    if val.len() < 8 || val[1] != 0x01 {
-        return None;
-    }
-    let port = u16::from_be_bytes([val[2], val[3]]);
-    let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
-    Some(SocketAddr::new(IpAddr::V4(ip), port))
-}
-
 fn extract_relayed_addr(msg: &ParsedStunMessage) -> Result<SocketAddr> {
     msg.attrs
         .iter()
@@ -1326,8 +1152,8 @@ mod tests {
     fn stun_message_integrity_and_xor_address_roundtrip() {
         let tx = [7u8; 12];
         let peer: SocketAddr = "203.0.113.42:50004".parse().unwrap();
-        let encoded = encode_xor_address(peer, &tx);
-        assert_eq!(decode_xor_address(&encoded, &tx), Some(peer));
+        let encoded = encode_xor_address(peer);
+        assert_eq!(decode_xor_address(&encoded), Some(peer));
 
         let key = turn_long_term_key("user", "communicationsserver", "secret");
         let pkt = build_stun_message(
@@ -1384,7 +1210,7 @@ mod tests {
             let resp2 = build_ms_turn_message(
                 MSG_ALLOCATE_SUCCESS,
                 tx2,
-                &[(ATTR_XOR_RELAYED_ADDRESS, encode_xor_address(relayed, &req2.tx_id))],
+                &[(ATTR_XOR_RELAYED_ADDRESS, encode_xor_address(relayed))],
                 None,
             );
             write_ms_turn_tcp_frame(&mut sock, 0x02, &resp2).await.unwrap();
@@ -1427,7 +1253,7 @@ mod tests {
             let resp2 = build_stun_message(
                 MSG_ALLOCATE_SUCCESS,
                 req2.tx_id,
-                &[(ATTR_XOR_RELAYED_ADDRESS, encode_xor_address(relayed, &req2.tx_id))],
+                &[(ATTR_XOR_RELAYED_ADDRESS, encode_xor_address(relayed))],
                 None,
             );
             server_sock.send_to(&resp2, src2).await.unwrap();

@@ -19,16 +19,11 @@ use tracing::{debug, info, warn};
 
 use crate::error::{Result, SfbError};
 use crate::media_negotiation::SrtpKeyMaterial;
-use crate::turn::{build_stun_message, parse_stun_message};
-
-const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
-const MSG_BINDING_REQUEST: u16 = 0x0001;
-const MSG_BINDING_SUCCESS: u16 = 0x0101;
-const ATTR_USERNAME: u16 = 0x0006;
-const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
-const ATTR_PRIORITY: u16 = 0x0024;
-const ATTR_USE_CANDIDATE: u16 = 0x0025;
-const ATTR_ICE_CONTROLLING: u16 = 0x802A;
+use crate::stun::{
+    build_stun_message, decode_xor_address, encode_xor_address, parse_stun_message,
+    ATTR_ICE_CONTROLLING, ATTR_PRIORITY, ATTR_USERNAME, ATTR_USE_CANDIDATE,
+    ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST, MSG_BINDING_SUCCESS,
+};
 
 type Aes128Ctr = Ctr128BE<Aes128>;
 type HmacSha1 = Hmac<Sha1>;
@@ -412,7 +407,7 @@ pub async fn connect_appsharing_xdata(
                                     match msg.msg_type {
                                         MSG_BINDING_SUCCESS => {
                                             if let Some(xor_val) = msg.attr_bytes(ATTR_XOR_MAPPED_ADDRESS) {
-                                                if let Some(mapped) = decode_xor_addr(&xor_val) {
+                                                if let Some(mapped) = decode_xor_address(&xor_val) {
                                                     if let Ok(mut g) = prflx_slot.lock() {
                                                         *g = Some(mapped);
                                                     }
@@ -424,7 +419,7 @@ pub async fn connect_appsharing_xdata(
                                             }
                                         }
                                         MSG_BINDING_REQUEST => {
-                                            let xaddr = encode_xor_addr(remote_tcp_peer);
+                                            let xaddr = encode_xor_address(remote_tcp_peer);
                                             let resp = build_stun_message(
                                                 MSG_BINDING_SUCCESS,
                                                 msg.tx_id,
@@ -476,34 +471,6 @@ pub async fn connect_appsharing_xdata(
         prflx_addr,
         task,
     })
-}
-
-fn decode_xor_addr(val: &[u8]) -> Option<SocketAddr> {
-    if val.len() < 8 || val[1] != 0x01 {
-        return None;
-    }
-    let port = u16::from_be_bytes([val[2], val[3]]) ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
-    let ip = u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ STUN_MAGIC_COOKIE;
-    Some(SocketAddr::new(
-        std::net::IpAddr::V4(std::net::Ipv4Addr::from(ip)),
-        port,
-    ))
-}
-
-fn encode_xor_addr(addr: SocketAddr) -> Vec<u8> {
-    match addr {
-        SocketAddr::V4(v4) => {
-            let xport = v4.port() ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
-            let xip = u32::from(*v4.ip()) ^ STUN_MAGIC_COOKIE;
-            let mut out = Vec::with_capacity(8);
-            out.push(0);
-            out.push(0x01);
-            out.extend_from_slice(&xport.to_be_bytes());
-            out.extend_from_slice(&xip.to_be_bytes());
-            out
-        }
-        SocketAddr::V6(_) => Vec::new(),
-    }
 }
 
 #[cfg(test)]

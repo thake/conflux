@@ -7,6 +7,7 @@ pub mod media_negotiation;
 pub mod meeting_url;
 pub mod nice_ice;
 pub mod srtp_xdata;
+pub mod stun;
 pub mod turn;
 pub mod ucwa;
 
