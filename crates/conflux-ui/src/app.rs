@@ -52,6 +52,7 @@ pub fn build_ui(
     rt: Arc<tokio::runtime::Runtime>,
     initial_url: Option<String>,
     self_test: bool,
+    media_e2e_test: bool,
     snapshot_dir: Option<std::path::PathBuf>,
 ) {
     load_app_css();
@@ -2972,6 +2973,151 @@ pub fn build_ui(
                 status_badge.text()
             );
 
+            app_handle.quit();
+        });
+    }
+
+    if media_e2e_test {
+        let bg_off_m = bg_off_radio.clone();
+        let bg_soft_m = bg_soft_radio.clone();
+        let prejoin_cam_m = prejoin_cam_btn.clone();
+        let prejoin_pic_m = prejoin_picture.clone();
+        let join_btn_m = join_btn.clone();
+        let mic_btn_m = mic_btn.clone();
+        let leave_btn_m = leave_btn.clone();
+        let stack_m = stack.clone();
+        let local_preview_pic_m = local_preview_picture.clone();
+        let media_m = Rc::clone(&media);
+        let app_handle = app.clone();
+
+        glib::spawn_future_local(async move {
+            let fail = |msg: &str| -> ! {
+                error!("[media-e2e] FAILED: {msg}");
+                std::process::exit(1);
+            };
+
+            info!("[media-e2e] Step 1: Enabling Soft Blur & starting simulated Pre-Join camera...");
+            bg_soft_m.set_active(true);
+            prejoin_cam_m.emit_clicked();
+            for _ in 0..40 {
+                glib::timeout_future(std::time::Duration::from_millis(100)).await;
+                if prejoin_pic_m.paintable().is_some() && media_m.borrow().prejoin_video.is_some() {
+                    break;
+                }
+            }
+            if prejoin_pic_m.paintable().is_none() || media_m.borrow().prejoin_video.is_none() {
+                fail("Simulated Pre-Join camera + AI blur did not attach a live paintable");
+            }
+            info!("[media-e2e] Pre-Join simulated camera + Soft Blur active");
+            // Reset effect to Off before joining so debug-mode ONNX loading doesn't delay
+            // the first outbound H.264 keyframe during the short E2E call window.
+            bg_off_m.set_active(true);
+
+            info!("[media-e2e] Step 2: Joining meeting & negotiating ICE + SRTP...");
+            join_btn_m.emit_clicked();
+            for _ in 0..80 {
+                glib::timeout_future(std::time::Duration::from_millis(100)).await;
+                if stack_m.visible_child_name().as_deref() == Some("meeting") {
+                    break;
+                }
+            }
+            if stack_m.visible_child_name().as_deref() != Some("meeting") {
+                fail("Did not transition to 'meeting' view");
+            }
+
+            info!("[media-e2e] Step 3: Waiting for bidirectional G.722 audio + multi-SSRC H.264 video...");
+            let mut audio_rx_ok = false;
+            let mut local_vad_ok = false;
+            let mut local_video_tx_ok = false;
+            let mut multi_remote_tiles_ok = false;
+            for _ in 0..250 {
+                glib::timeout_future(std::time::Duration::from_millis(100)).await;
+                let m = media_m.borrow();
+                if let Some(a) = m.srtp_audio.as_ref() {
+                    if a.rx_decoded_frames() > 0 {
+                        audio_rx_ok = true;
+                    }
+                    if a.is_local_speaking() {
+                        local_vad_ok = true;
+                    }
+                }
+                if m.srtp_video_tx.is_some() && local_preview_pic_m.paintable().is_some() {
+                    local_video_tx_ok = true;
+                }
+                if m.remote_tiles.len() >= 2 {
+                    multi_remote_tiles_ok = true;
+                }
+                if audio_rx_ok && local_vad_ok && local_video_tx_ok && multi_remote_tiles_ok {
+                    break;
+                }
+            }
+
+            let (rx_frames, tile_count) = {
+                let m = media_m.borrow();
+                let rx = m
+                    .srtp_audio
+                    .as_ref()
+                    .map(|a| a.rx_decoded_frames())
+                    .unwrap_or(0);
+                (rx, m.remote_tiles.len())
+            };
+            info!(
+                audio_rx_ok,
+                rx_frames,
+                local_vad_ok,
+                local_video_tx_ok,
+                multi_remote_tiles_ok,
+                tile_count,
+                "[media-e2e] Stream telemetry"
+            );
+
+            if !audio_rx_ok {
+                fail("No inbound G.722 SRTP audio frames were received & decrypted");
+            }
+            if !local_vad_ok {
+                fail("Simulated 440Hz mic did not trigger local VAD speaking indicator");
+            }
+            if !local_video_tx_ok {
+                fail("Outbound SRTP H.264 simulated webcam + local preview did not start");
+            }
+            if !multi_remote_tiles_ok {
+                fail(&format!(
+                    "Expected >= 2 concurrent remote gallery video tiles, got {tile_count}"
+                ));
+            }
+
+            info!("[media-e2e] Step 4: Testing Mute / Unmute on live SRTP audio...");
+            mic_btn_m.emit_clicked();
+            glib::timeout_future(std::time::Duration::from_millis(200)).await;
+            {
+                let m = media_m.borrow();
+                let Some(a) = m.srtp_audio.as_ref() else {
+                    fail("srtp_audio disappeared after clicking Mute");
+                };
+                if !a.is_muted() || a.is_local_speaking() {
+                    fail("Clicking Mute did not mute SRTP audio & clear speaking state");
+                }
+            }
+            mic_btn_m.emit_clicked();
+            glib::timeout_future(std::time::Duration::from_millis(500)).await;
+            {
+                let m = media_m.borrow();
+                let Some(a) = m.srtp_audio.as_ref() else {
+                    fail("srtp_audio disappeared after unmuting");
+                };
+                if a.is_muted() {
+                    fail("Clicking Mic again did not unmute SRTP audio");
+                }
+            }
+
+            info!("[media-e2e] Step 5: Leaving meeting cleanly...");
+            leave_btn_m.emit_clicked();
+            glib::timeout_future(std::time::Duration::from_millis(300)).await;
+            if stack_m.visible_child_name().as_deref() != Some("join") {
+                fail("Did not return to Pre-Join view after Leave");
+            }
+
+            info!("[media-e2e] ALL bidirectional audio + multi-stream video assertions PASSED!");
             app_handle.quit();
         });
     }

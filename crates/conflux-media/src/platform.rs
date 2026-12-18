@@ -7,8 +7,24 @@
 use crate::error::{MediaError, Result};
 use gstreamer as gst;
 
+/// Returns `true` when `CONFLUX_FAKE_MEDIA=1` is set in the environment, replacing physical
+/// microphones, speakers, and webcams with live GStreamer synthetic test sources (`audiotestsrc`,
+/// `videotestsrc`) and a silent `fakesink` for headless E2E stream testing.
+pub fn fake_media_enabled() -> bool {
+    std::env::var("CONFLUX_FAKE_MEDIA").ok().as_deref() == Some("1")
+}
+
 /// Creates the platform-appropriate microphone audio capture element.
 pub fn make_audio_source(device: Option<&str>) -> Result<gst::Element> {
+    if fake_media_enabled() {
+        return gst::ElementFactory::make("audiotestsrc")
+            .property("is-live", true)
+            .property_from_str("wave", "sine")
+            .property("freq", 440.0f64)
+            .property("volume", 0.35f64)
+            .build()
+            .map_err(|_| MediaError::MissingElement("audiotestsrc".into()));
+    }
     #[cfg(target_os = "linux")]
     {
         if let Some(dev) = device {
@@ -68,6 +84,12 @@ pub fn make_audio_source(device: Option<&str>) -> Result<gst::Element> {
 
 /// Creates the platform-appropriate speaker audio playback element.
 pub fn make_audio_sink(device: Option<&str>, sync: bool) -> Result<gst::Element> {
+    if fake_media_enabled() {
+        return gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .map_err(|_| MediaError::MissingElement("fakesink".into()));
+    }
     #[cfg(target_os = "linux")]
     {
         if let Some(dev) = device {
@@ -149,6 +171,13 @@ pub fn make_audio_sink(device: Option<&str>, sync: bool) -> Result<gst::Element>
 
 /// Creates the platform-appropriate webcam video capture element.
 pub fn make_camera_source(device: Option<&str>) -> Result<gst::Element> {
+    if fake_media_enabled() {
+        return gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .property_from_str("pattern", "ball")
+            .build()
+            .map_err(|_| MediaError::MissingElement("videotestsrc".into()));
+    }
     #[cfg(target_os = "linux")]
     {
         if let Some(dev) = device {

@@ -412,6 +412,22 @@ impl SrtpVideoSender {
         Self::new_with_preview(src, cfg, payload_type, with_preview)
     }
 
+    /// Creates a synthetic SRTP H.264/X-H264UC test-pattern video sender with an explicit RTP SSRC.
+    /// Useful for simulating multiple concurrent remote gallery participants over a single multiplexed port.
+    pub fn new_test_pattern_with_ssrc(
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        pattern: &str,
+        ssrc: u32,
+    ) -> Result<Self> {
+        let src = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .property_from_str("pattern", pattern)
+            .build()
+            .map_err(|_| MediaError::MissingElement("videotestsrc".into()))?;
+        Self::new_inner(src, cfg, payload_type, false, None, Some(ssrc))
+    }
+
     pub fn new_webcam(cfg: &SrtpEndpointConfig, payload_type: u32) -> Result<Self> {
         Self::new_webcam_with_preview(cfg, payload_type, false)
     }
@@ -493,6 +509,17 @@ impl SrtpVideoSender {
         with_preview: bool,
         effect: Option<crate::effects::SharedBackgroundEffect>,
     ) -> Result<Self> {
+        Self::new_inner(src, cfg, payload_type, with_preview, effect, None)
+    }
+
+    fn new_inner(
+        src: gst::Element,
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        with_preview: bool,
+        effect: Option<crate::effects::SharedBackgroundEffect>,
+        ssrc_override: Option<u32>,
+    ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-srtp-video-tx");
 
         let conv = make("videoconvert")?;
@@ -552,7 +579,9 @@ impl SrtpVideoSender {
         // so toggling Camera/ScreenShare off and back on never collides with RFC 3711 SRTP replay
         // protection or stale DONC/ref_frm_cnt state on the A/V MCU.
         static NEXT_VIDEO_SSRC_OFFSET: AtomicU64 = AtomicU64::new(0);
-        let video_ssrc = 1001u32 + (NEXT_VIDEO_SSRC_OFFSET.fetch_add(1, Ordering::Relaxed) % 99) as u32;
+        let video_ssrc = ssrc_override.unwrap_or_else(|| {
+            1001u32 + (NEXT_VIDEO_SSRC_OFFSET.fetch_add(1, Ordering::Relaxed) % 99) as u32
+        });
 
         let pay = gst::ElementFactory::make("rtph264pay")
             .property("pt", payload_type)

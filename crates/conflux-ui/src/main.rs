@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let self_test = args.iter().any(|a| a == "--self-test");
+    let media_e2e_test = args.iter().any(|a| a == "--media-e2e-test");
     let snapshot_dir = args
         .windows(2)
         .find(|w| w[0] == "--snapshot-dir")
@@ -47,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut app_builder = Application::builder().application_id("org.thake.Conflux");
-    if self_test || snapshot_dir.is_some() {
+    if self_test || media_e2e_test || snapshot_dir.is_some() {
         app_builder = app_builder.flags(gtk4::gio::ApplicationFlags::NON_UNIQUE);
     }
     let gtk_app = app_builder.build();
@@ -58,6 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::clone(&rt),
             initial_url.clone(),
             self_test,
+            media_e2e_test,
             snapshot_dir.clone(),
         );
     });
