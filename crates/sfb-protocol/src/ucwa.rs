@@ -1325,39 +1325,13 @@ fn parse_chat_message(v: &Value, self_display_name: &str) -> Option<ChatMessage>
 }
 
 fn decode_data_uri_text(uri: &str) -> Option<String> {
-    let (meta, payload) = uri.split_once(',')?;
-    if meta.contains(";base64") {
-        let bytes = B64.decode(payload.trim()).ok()?;
-        return String::from_utf8(bytes).ok();
-    }
-    // RFC 2397 percent-decoding preserving literal '+' (unlike form_urlencoded)
-    let bytes = payload.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    Some(String::from_utf8_lossy(&out).into_owned())
+    let parsed = data_url::DataUrl::process(uri).ok()?;
+    let (bytes, _fragment) = parsed.decode_to_vec().ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub fn decode_data_uri_sdp(uri: &str) -> Option<String> {
-    let (meta, payload) = uri.split_once(',')?;
-    if meta.contains(";base64") {
-        let bytes = B64.decode(payload.trim()).ok()?;
-        String::from_utf8(bytes).ok()
-    } else {
-        decode_data_uri_text(uri)
-    }
+    decode_data_uri_text(uri)
 }
 
 #[cfg(test)]
