@@ -23,6 +23,9 @@ linkify = "0.10"
 directories = "6"
 async-channel = "2"
 
+[dev-dependencies]
+conflux-sfb-mock = { path = "../conflux-sfb-mock" }
+
 [package.metadata.deb]
 name = "conflux"
 maintainer = "Conflux Contributors"

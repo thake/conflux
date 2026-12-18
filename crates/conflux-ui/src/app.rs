@@ -271,6 +271,7 @@ pub fn build_ui(
         .icon_name("preferences-system-symbolic")
         .tooltip_text("Settings (Audio, Video & Background)")
         .build();
+    devices_btn.update_property(&[gtk4::accessible::Property::Label("Settings")]);
     {
         let sw = settings_window.clone();
         devices_btn.connect_clicked(move |_| {
@@ -2608,6 +2609,10 @@ pub fn build_ui(
         let client = Arc::clone(&client);
         let rt = Arc::clone(&rt);
         let media = Rc::clone(&media);
+        let stack = stack.clone();
+        let status_pill = status_pill.clone();
+        let status_dot = status_dot.clone();
+        let status_badge = status_badge.clone();
         let video_picture = video_picture.clone();
         let stage_container = stage_container.clone();
         let layout_btn = layout_btn.clone();
@@ -2626,6 +2631,16 @@ pub fn build_ui(
         let cam_btn = cam_btn.clone();
         let share_btn = share_btn.clone();
         btn.connect_clicked(move |_| {
+            stack.set_visible_child_name("join");
+            layout_btn.set_visible(false);
+            set_header_status(
+                &status_pill,
+                &status_dot,
+                &status_badge,
+                StatusKind::Off,
+                "Ready",
+                "Left meeting",
+            );
             let popout_to_close = {
                 let mut m = media.borrow_mut();
                 m.audio = None;
@@ -2782,10 +2797,24 @@ pub fn build_ui(
     window.present();
 
     if self_test {
+        let devices_btn_t = devices_btn.clone();
+        let settings_window_t = settings_window.clone();
+        let settings_stack_t = settings_stack.clone();
+        let bg_off_t = bg_off_radio.clone();
+        let bg_soft_t = bg_soft_radio.clone();
+        let bg_office_t = bg_office_radio.clone();
         let probe_btn = probe_btn.clone();
         let join_btn = join_btn.clone();
-        let test_video_btn = test_video_btn.clone();
-        let mic_btn = mic_btn.clone();
+        let gallery_btn_t = gallery_mode_btn.clone();
+        let speaker_btn_t = speaker_mode_btn.clone();
+        let top_strip_btn_t = top_strip_btn.clone();
+        let side_by_side_btn_t = side_by_side_btn.clone();
+        let focus_btn_t = focus_mode_btn.clone();
+        let show_sidebar_t = show_sidebar_check.clone();
+        let sidebar_t = sidebar.clone();
+        let sidebar_stack_t = sidebar_stack.clone();
+        let sidebar_dock_t = sidebar_dock_btn.clone();
+        let people_dock_t = people_dock_btn.clone();
         let chat_buffer_test = chat_buffer.clone();
         let chat_send_btn = chat_send_btn.clone();
         let leave_btn = leave_btn.clone();
@@ -2793,24 +2822,75 @@ pub fn build_ui(
         let status_badge = status_badge.clone();
         let join_status = join_status.clone();
         let chat_list = chat_list.clone();
-        let video_picture = video_picture.clone();
+        let media_t = Rc::clone(&media);
         let app_handle = app.clone();
 
         glib::spawn_future_local(async move {
-            info!("[self-test] Step 1: Probing meeting link...");
+            let fail = |msg: &str| -> ! {
+                error!("[self-test] FAILED: {msg}");
+                std::process::exit(1);
+            };
+            let tick = || glib::timeout_future(std::time::Duration::from_millis(120));
+
+            info!("[self-test] Step 1: Opening Settings dialog & switching tabs/effects...");
+            devices_btn_t.emit_clicked();
+            tick().await;
+            if !settings_window_t.is_visible() {
+                fail("Settings dialog did not become visible after clicking gear button");
+            }
+            if settings_stack_t.visible_child_name().as_deref() != Some("devices") {
+                fail("Settings dialog did not default to Audio & Video tab");
+            }
+            settings_stack_t.set_visible_child_name("background");
+            tick().await;
+            if settings_stack_t.visible_child_name().as_deref() != Some("background") {
+                fail("Settings dialog failed to switch to Background tab");
+            }
+            bg_soft_t.set_active(true);
+            tick().await;
+            if *media_t.borrow().background_effect.read().unwrap() != BackgroundEffect::SoftBlur {
+                fail("Selecting Soft Blur did not update shared BackgroundEffect");
+            }
+            bg_office_t.set_active(true);
+            tick().await;
+            if *media_t.borrow().background_effect.read().unwrap()
+                != BackgroundEffect::Preset(BackgroundPreset::ModernOffice)
+            {
+                fail("Selecting Modern Office did not update shared BackgroundEffect");
+            }
+            bg_off_t.set_active(true);
+            tick().await;
+            if *media_t.borrow().background_effect.read().unwrap() != BackgroundEffect::Off {
+                fail("Selecting Off did not reset shared BackgroundEffect");
+            }
+            settings_stack_t.set_visible_child_name("devices");
+            settings_window_t.close();
+            tick().await;
+            if settings_window_t.is_visible() {
+                fail("Settings dialog did not hide after close()");
+            }
+
+            info!("[self-test] Step 2: Probing meeting link...");
             probe_btn.emit_clicked();
             glib::timeout_future(std::time::Duration::from_millis(400)).await;
             info!("[self-test] Probe status: {}", join_status.text());
 
-            info!("[self-test] Step 2: Joining meeting...");
+            info!("[self-test] Step 3: Joining meeting...");
             join_btn.emit_clicked();
 
-            // Wait up to 4s to transition from Lobby -> Connected
-            for _ in 0..40 {
+            // Wait up to 6s to transition from Lobby -> Meeting
+            for _ in 0..60 {
                 glib::timeout_future(std::time::Duration::from_millis(100)).await;
                 if stack.visible_child_name().as_deref() == Some("meeting") {
                     break;
                 }
+            }
+            if stack.visible_child_name().as_deref() != Some("meeting") {
+                fail(&format!(
+                    "Expected stack page 'meeting', got {:?} (badge: {})",
+                    stack.visible_child_name(),
+                    status_badge.text()
+                ));
             }
             info!(
                 "[self-test] Active stack page: {:?}, badge: {}",
@@ -2818,21 +2898,47 @@ pub fn build_ui(
                 status_badge.text()
             );
 
-            info!("[self-test] Step 3: Starting GStreamer gtk4paintablesink test video...");
-            test_video_btn.emit_clicked();
-            glib::timeout_future(std::time::Duration::from_millis(500)).await;
-            info!(
-                "[self-test] Video paintable attached: {}",
-                video_picture.paintable().is_some()
-            );
+            info!("[self-test] Step 4: Testing all 5 meeting layouts...");
+            for (btn, expected) in [
+                (&speaker_btn_t, LayoutMode::Speaker),
+                (&top_strip_btn_t, LayoutMode::TopStrip),
+                (&side_by_side_btn_t, LayoutMode::SideBySide),
+                (&focus_btn_t, LayoutMode::Focus),
+                (&gallery_btn_t, LayoutMode::Gallery),
+            ] {
+                btn.set_active(true);
+                tick().await;
+                let actual = media_t.borrow().layout_mode;
+                if actual != expected {
+                    fail(&format!(
+                        "Layout switch failed: expected {expected:?}, got {actual:?}"
+                    ));
+                }
+            }
 
-            info!("[self-test] Step 4: Toggling PipeWire microphone pipeline...");
-            mic_btn.emit_clicked();
-            glib::timeout_future(std::time::Duration::from_millis(300)).await;
-            info!("[self-test] Mic button label: {}", mic_btn.label().unwrap_or_default());
+            info!("[self-test] Step 5: Testing sidebar drawer hide/show & Chat/People tabs...");
+            show_sidebar_t.set_active(false);
+            tick().await;
+            if sidebar_t.is_visible() {
+                fail("Sidebar remained visible after unchecking Show People & Chat");
+            }
+            people_dock_t.emit_clicked();
+            tick().await;
+            if !sidebar_t.is_visible()
+                || sidebar_stack_t.visible_child_name().as_deref() != Some("people")
+            {
+                fail("People dock button did not open People drawer");
+            }
+            sidebar_dock_t.emit_clicked();
+            tick().await;
+            if !sidebar_t.is_visible()
+                || sidebar_stack_t.visible_child_name().as_deref() != Some("chat")
+            {
+                fail("Chat dock button did not switch drawer to Chat");
+            }
 
-            info!("[self-test] Step 5: Sending chat message...");
-            chat_buffer_test.set_text("Hello from GTK4 self-test!");
+            info!("[self-test] Step 6: Sending chat message...");
+            chat_buffer_test.set_text("Hello from headless GTK4 E2E!");
             chat_send_btn.emit_clicked();
             glib::timeout_future(std::time::Duration::from_millis(600)).await;
 
@@ -2843,13 +2949,26 @@ pub fn build_ui(
                 child = w.next_sibling();
             }
             info!("[self-test] Chat rows rendered in GTK4 ListBox: {chat_count}");
+            if chat_count == 0 {
+                fail("Sent chat message did not render in chat ListBox");
+            }
 
-            info!("[self-test] Step 6: Leaving meeting cleanly...");
+            info!("[self-test] Step 7: Leaving meeting cleanly...");
             leave_btn.emit_clicked();
-            glib::timeout_future(std::time::Duration::from_millis(400)).await;
+            for _ in 0..20 {
+                glib::timeout_future(std::time::Duration::from_millis(100)).await;
+                if stack.visible_child_name().as_deref() == Some("join") {
+                    break;
+                }
+            }
+            if stack.visible_child_name().as_deref() != Some("join") {
+                fail(&format!(
+                    "Expected stack page 'join' after leave, got {:?}",
+                    stack.visible_child_name()
+                ));
+            }
             info!(
-                "[self-test] Post-leave stack page: {:?}, badge: {}",
-                stack.visible_child_name(),
+                "[self-test] All UI E2E assertions passed! Post-leave badge: {}",
                 status_badge.text()
             );
 
@@ -2859,6 +2978,9 @@ pub fn build_ui(
 
     if let Some(dir) = snapshot_dir {
         let window_s = window.clone();
+        let settings_window_s = settings_window.clone();
+        let settings_stack_s = settings_stack.clone();
+        let bg_office_s = bg_office_radio.clone();
         let stack_s = stack.clone();
         let status_pill_s = status_pill.clone();
         let status_dot_s = status_dot.clone();
@@ -3171,7 +3293,28 @@ pub fn build_ui(
                 error!(error = %e, "Snapshot 08 failed");
             }
 
-            info!(dir = %dir.display(), "Captured all 8 UI snapshots");
+            // 9. Settings Dialog — Audio & Video tab
+            settings_stack_s.set_visible_child_name("devices");
+            settings_window_s.present();
+            wait_frame().await;
+            if let Err(e) =
+                capture_window_snapshot(&settings_window_s, &dir.join("09_settings_audio_video.png"))
+            {
+                error!(error = %e, "Snapshot 09 failed");
+            }
+
+            // 10. Settings Dialog — Background tab
+            settings_stack_s.set_visible_child_name("background");
+            bg_office_s.set_active(true);
+            wait_frame().await;
+            if let Err(e) =
+                capture_window_snapshot(&settings_window_s, &dir.join("10_settings_background.png"))
+            {
+                error!(error = %e, "Snapshot 10 failed");
+            }
+            settings_window_s.close();
+
+            info!(dir = %dir.display(), "Captured all 10 UI snapshots");
             app_handle.quit();
         });
     }

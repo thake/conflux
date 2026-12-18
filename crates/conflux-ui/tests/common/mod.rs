@@ -1,0 +1,153 @@
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static DISPLAY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub enum HeadlessBackend {
+    /// Uses `xvfb-run -a` (headless X11, used in CI and systems with xvfb installed).
+    Xvfb,
+    /// Uses `gnome-shell --headless --virtual-monitor` (isolated headless Wayland compositor).
+    GnomeHeadless {
+        socket_name: String,
+        child: Child,
+    },
+}
+
+pub struct HeadlessDisplay {
+    pub backend: HeadlessBackend,
+    pub temp_config_dir: PathBuf,
+}
+
+impl HeadlessDisplay {
+    /// Starts an isolated headless display server that NEVER renders to the user's live desktop.
+    /// Returns `None` if neither `xvfb-run` nor `gnome-shell` is installed.
+    pub fn start() -> Option<Self> {
+        let seq = DISPLAY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let temp_config_dir =
+            std::env::temp_dir().join(format!("conflux-test-cfg-{pid}-{seq}"));
+        let _ = std::fs::create_dir_all(&temp_config_dir);
+
+        if command_exists("xvfb-run") {
+            return Some(Self {
+                backend: HeadlessBackend::Xvfb,
+                temp_config_dir,
+            });
+        }
+
+        if command_exists("gnome-shell") {
+            let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+            let socket_name = format!("wayland-conflux-test-{pid}-{seq}");
+            let socket_path = Path::new(&runtime_dir).join(&socket_name);
+            let _ = std::fs::remove_file(&socket_path);
+
+            let dbus_bin = find_dbus_run_session();
+            let mut gs_cmd = if let Some(dbus) = dbus_bin {
+                let mut c = Command::new(dbus);
+                c.args([
+                    "--",
+                    "gnome-shell",
+                    "--headless",
+                    "--virtual-monitor",
+                    "1280x800",
+                    "--wayland-display",
+                    &socket_name,
+                ]);
+                c
+            } else {
+                let mut c = Command::new("gnome-shell");
+                c.args([
+                    "--headless",
+                    "--virtual-monitor",
+                    "1280x800",
+                    "--wayland-display",
+                    &socket_name,
+                ]);
+                c
+            };
+            let child = gs_cmd
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline {
+                if socket_path.exists() {
+                    return Some(Self {
+                        backend: HeadlessBackend::GnomeHeadless { socket_name, child },
+                        temp_config_dir,
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        None
+    }
+
+    /// Builds a `Command` configured to run `program` strictly inside this headless display
+    /// with an isolated `XDG_CONFIG_HOME` so real user settings are untouched.
+    pub fn command(&self, program: &str, args: &[&str]) -> Command {
+        let mut cmd = match &self.backend {
+            HeadlessBackend::Xvfb => {
+                let mut c = Command::new("xvfb-run");
+                c.arg("-a").arg(program).args(args);
+                c.env_remove("WAYLAND_DISPLAY");
+                c.env("GDK_BACKEND", "x11");
+                c
+            }
+            HeadlessBackend::GnomeHeadless { socket_name, .. } => {
+                let mut c = Command::new(program);
+                c.args(args);
+                c.env_remove("DISPLAY");
+                c.env("WAYLAND_DISPLAY", socket_name);
+                c.env("GDK_BACKEND", "wayland");
+                c
+            }
+        };
+        cmd.env("XDG_CONFIG_HOME", &self.temp_config_dir);
+        cmd
+    }
+}
+
+impl Drop for HeadlessDisplay {
+    fn drop(&mut self) {
+        if let HeadlessBackend::GnomeHeadless { child, socket_name } = &mut self.backend {
+            let pid = child.id().to_string();
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+                let _ = std::fs::remove_file(Path::new(&runtime_dir).join(socket_name));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.temp_config_dir);
+    }
+}
+
+pub fn find_dbus_run_session() -> Option<&'static str> {
+    ["/usr/bin/dbus-run-session", "dbus-run-session"]
+        .into_iter()
+        .find(|&bin| Path::new(bin).exists() || command_exists(bin))
+}
+
+pub fn command_exists(name: &str) -> bool {
+    Command::new("which")
+        .arg(name)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}

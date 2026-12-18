@@ -1,5 +1,6 @@
+mod common;
+
 use std::path::PathBuf;
-use std::process::Command;
 
 const EXPECTED_SNAPSHOTS: &[&str] = &[
     "01_join_screen.png",
@@ -10,21 +11,21 @@ const EXPECTED_SNAPSHOTS: &[&str] = &[
     "06_meeting_side_by_side.png",
     "07_meeting_focus.png",
     "08_meeting_people.png",
+    "09_settings_audio_video.png",
+    "10_settings_background.png",
 ];
 
 #[test]
 fn captures_gtk4_ui_snapshots_for_all_views_and_layouts() {
-    // Skip gracefully only if no display server (Wayland/X11) is available in headless CI.
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none() {
-        eprintln!("Skipping UI snapshot test: neither WAYLAND_DISPLAY nor DISPLAY is set");
+    let Some(headless) = common::HeadlessDisplay::start() else {
+        eprintln!("Skipping UI snapshot test: neither xvfb-run nor gnome-shell --headless is available");
         return;
-    }
+    };
 
     let out_dir = std::env::var_os("CONFLUX_UI_SNAPSHOT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/ui-snapshots")
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ui-snapshots")
         });
 
     let _ = std::fs::create_dir_all(&out_dir);
@@ -33,11 +34,11 @@ fn captures_gtk4_ui_snapshots_for_all_views_and_layouts() {
     }
 
     let bin = env!("CARGO_BIN_EXE_conflux");
-    let status = Command::new(bin)
-        .arg("--snapshot-dir")
-        .arg(&out_dir)
+    let out_str = out_dir.to_string_lossy();
+    let status = headless
+        .command(bin, &["--snapshot-dir", &out_str])
         .status()
-        .expect("failed to launch conflux for snapshot capture");
+        .expect("failed to launch conflux for headless snapshot capture");
 
     assert!(
         status.success(),
@@ -47,7 +48,11 @@ fn captures_gtk4_ui_snapshots_for_all_views_and_layouts() {
     const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     for name in EXPECTED_SNAPSHOTS {
         let path = out_dir.join(name);
-        assert!(path.exists(), "missing expected UI snapshot: {}", path.display());
+        assert!(
+            path.exists(),
+            "missing expected UI snapshot: {}",
+            path.display()
+        );
         let bytes = std::fs::read(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         assert!(

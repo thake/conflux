@@ -1,14 +1,13 @@
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::ApplicationWindow;
 
-pub(crate) fn capture_window_snapshot(
-    window: &ApplicationWindow,
+pub(crate) fn capture_window_snapshot<W: IsA<gtk4::Widget> + IsA<gtk4::Native>>(
+    window: &W,
     path: &std::path::Path,
 ) -> Result<(), String> {
-    let w = window.width().max(1180);
-    let h = window.height().max(740);
+    let w = window.width().max(480);
+    let h = window.height().max(400);
     let paintable = gtk4::WidgetPaintable::new(Some(window));
     let mut node = None;
     for _ in 0..3 {
@@ -22,7 +21,7 @@ pub(crate) fn capture_window_snapshot(
     let node = node.ok_or_else(|| "WidgetPaintable produced empty RenderNode".to_string())?;
     let renderer = window
         .renderer()
-        .ok_or_else(|| "ApplicationWindow has no active GSK renderer".to_string())?;
+        .ok_or_else(|| "Window has no active GSK renderer".to_string())?;
     let bounds = gtk4::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
     let texture = renderer.render_texture(&node, Some(&bounds));
     texture
