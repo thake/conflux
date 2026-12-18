@@ -553,3 +553,69 @@ fn headless_gtk4_ui_nine_streams_and_screenshare_e2e() {
         "Peer should receive & decrypt outbound H.264/X-H264UC SRTP video from GTK4 UI (got {peer_rx_video})"
     );
 }
+
+/// Headless GTK4 UI E2E test drive for **BigBlueButton 3.0+**:
+/// Spins up the local `conflux-bbb` GraphQL-over-WebSocket mock server, connects the real
+/// headless GTK4 `conflux` UI via a Greenlight URL (`/b/demo-room-30`), and drives:
+///   - Protocol auto-detection (`BigBlueButton 3.0+`)
+///   - Waiting Room -> Connected
+///   - Read-only presentation slide + `tldraw` v2 whiteboard rendered on the GTK4 stage
+///   - Public chat message
+///   - Capability-driven Breakouts drawer: Create 3 rooms -> Join Room 1 -> Extend +5m ->
+///     Broadcast -> Capture visual snapshot -> Return to main room -> Close All -> Leave.
+#[test]
+fn headless_gtk4_ui_bbb_30_whiteboard_and_breakouts_e2e() {
+    let Some(headless) = common::HeadlessDisplay::start() else {
+        eprintln!("Skipping BBB 3.0 UI E2E test: neither xvfb-run nor gnome-shell --headless is available");
+        return;
+    };
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let server = rt
+        .block_on(conflux_bbb::start_bbb_mock_server(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            conflux_bbb::BbbMockConfig {
+                lobby_delay: Duration::from_millis(60),
+                deny_lobby: false,
+                moderator: true,
+                include_initial_slide: true,
+            },
+        ))
+        .expect("start BBB 3.0 mock server");
+    let url = server.greenlight_url();
+
+    let snap_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/ui-snapshots/11_bbb_whiteboard_breakouts.png");
+    let _ = std::fs::remove_file(&snap_path);
+
+    let bin = env!("CARGO_BIN_EXE_conflux");
+    let output = headless
+        .command(bin, &["--bbb-e2e-test", &url])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_BBB_SNAPSHOT", snap_path.to_string_lossy().as_ref())
+        .output()
+        .expect("failed to launch conflux --bbb-e2e-test");
+
+    let broadcasts = rt.block_on(server.breakout_broadcasts());
+    server.shutdown();
+
+    if !output.status.success() {
+        panic!(
+            "headless BBB 3.0 UI E2E failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    assert_eq!(
+        broadcasts,
+        vec!["Wrapping up in 5 minutes!"],
+        "BBB 3.0 mock server should have received the breakout broadcast message"
+    );
+    assert!(
+        snap_path.exists() && std::fs::metadata(&snap_path).unwrap().len() > 5_000,
+        "expected BBB 3.0 UI snapshot at {}",
+        snap_path.display()
+    );
+}

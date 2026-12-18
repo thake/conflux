@@ -64,6 +64,8 @@ pub(crate) enum UiMsg {
     ProbeResult(Result<String, String>),
     JoinError(String),
     Meeting(MeetingEvent),
+    Conference(conflux_core::ConferenceEvent),
+    CapabilitiesUpdated(conflux_core::Capabilities),
     MediaStatus(String),
     SrtpAudioReady {
         local_rx_port: u16,

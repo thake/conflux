@@ -1,0 +1,375 @@
+//! Protocol-agnostic conferencing abstractions for Conflux.
+//!
+//! New conferencing backends (Skype for Business, BigBlueButton 3.0+, Jitsi, LiveKit, etc.)
+//! implement [`MeetingProvider`] + [`MeetingBackend`], declare their runtime [`Capabilities`],
+//! and optionally expose sub-trait controllers such as [`BreakoutController`] and
+//! [`PresentationViewer`]. The UI adapts dynamically from [`Capabilities`] without protocol-specific
+//! branching.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tokio::sync::broadcast;
+
+pub type CoreResult<T> = std::result::Result<T, CoreError>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CoreError {
+    #[error("unsupported protocol or unrecognized meeting URL: {0}")]
+    UnsupportedUrl(String),
+
+    #[error("capability not supported by backend '{backend}': {capability}")]
+    UnsupportedCapability {
+        backend: &'static str,
+        capability: &'static str,
+    },
+
+    #[error("authentication / join failed: {0}")]
+    Auth(String),
+
+    #[error("protocol error: {0}")]
+    Protocol(String),
+
+    #[error("not connected to a meeting")]
+    NotConnected,
+
+    #[error("media error: {0}")]
+    Media(String),
+}
+
+/// Runtime capability flags advertised by a [`MeetingBackend`].
+///
+/// The UI uses these flags to show/hide tabs, buttons, and controls cleanly for each protocol.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub audio: bool,
+    pub video: bool,
+    pub screenshare: bool,
+    pub chat: bool,
+    pub typing_indicator: bool,
+    pub breakout_rooms: bool,
+    pub breakout_control: bool,
+    pub presentation_view: bool,
+    pub raise_hand: bool,
+    pub polls: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConferenceState {
+    Idle,
+    Connecting,
+    InLobby,
+    Connected,
+    Denied { reason: String },
+    Left,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConferenceRole {
+    Organizer,
+    Presenter,
+    Attendee,
+    Guest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConferenceParticipant {
+    pub id: String,
+    pub display_name: String,
+    pub role: ConferenceRole,
+    pub in_lobby: bool,
+    pub audio_muted: bool,
+    pub video_active: bool,
+    pub screen_sharing: bool,
+    pub hand_raised: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConferenceChatMessage {
+    pub id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub text: String,
+    pub timestamp: DateTime<Utc>,
+    pub is_self: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackendProbeReport {
+    pub protocol_id: String,
+    pub protocol_name: String,
+    pub normalized_url: String,
+    pub server_host: String,
+    pub summary: String,
+    pub capabilities: Capabilities,
+}
+
+// ---------------------------------------------------------------------------
+// Abstracted Breakout Rooms & Breakout Control
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakoutParticipant {
+    pub user_id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakoutRoom {
+    pub id: String,
+    pub name: String,
+    pub sequence: u32,
+    pub duration_secs: u32,
+    pub remaining_secs: Option<u32>,
+    pub is_free_join: bool,
+    pub join_url: Option<String>,
+    pub participants: Vec<BreakoutParticipant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateBreakoutRoomsRequest {
+    pub room_count: u32,
+    pub duration_minutes: u32,
+    pub free_join: bool,
+    pub record: bool,
+    /// Optional custom names per room (defaults to `"Room 1"`, `"Room 2"`, ...).
+    pub room_names: Vec<String>,
+    /// Optional pre-assignments: `(room_sequence_1_based, user_id)`.
+    pub assignments: Vec<(u32, String)>,
+}
+
+impl Default for CreateBreakoutRoomsRequest {
+    fn default() -> Self {
+        Self {
+            room_count: 2,
+            duration_minutes: 15,
+            free_join: true,
+            record: false,
+            room_names: Vec::new(),
+            assignments: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakoutJoinTarget {
+    pub room_id: String,
+    pub room_name: String,
+    pub join_url: String,
+}
+
+/// Optional sub-trait for backends supporting breakout rooms and moderator breakout control.
+#[async_trait]
+pub trait BreakoutController: Send + Sync {
+    async fn list_rooms(&self) -> CoreResult<Vec<BreakoutRoom>>;
+    async fn create_rooms(&self, req: CreateBreakoutRoomsRequest) -> CoreResult<()>;
+    async fn join_room(&self, room_id: &str) -> CoreResult<BreakoutJoinTarget>;
+    async fn leave_room(&self) -> CoreResult<()>;
+    async fn close_all_rooms(&self) -> CoreResult<()>;
+    async fn extend_rooms(&self, extra_minutes: u32) -> CoreResult<()>;
+    async fn send_broadcast_message(&self, message: &str) -> CoreResult<()>;
+}
+
+// ---------------------------------------------------------------------------
+// Abstracted Read-Only Presentation & Whiteboard View
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WhiteboardColor {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+impl WhiteboardColor {
+    pub const RED: Self = Self {
+        r: 0.88,
+        g: 0.19,
+        b: 0.19,
+        a: 1.0,
+    };
+    pub const BLUE: Self = Self {
+        r: 0.16,
+        g: 0.45,
+        b: 0.90,
+        a: 1.0,
+    };
+    pub const BLACK: Self = Self {
+        r: 0.10,
+        g: 0.10,
+        b: 0.12,
+        a: 1.0,
+    };
+}
+
+/// Protocol-agnostic read-only whiteboard annotation primitive in normalized `0.0..=1.0` slide coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum WhiteboardShapeKind {
+    Line {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+    },
+    Rectangle {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    },
+    Ellipse {
+        cx: f64,
+        cy: f64,
+        rx: f64,
+        ry: f64,
+    },
+    Polyline {
+        points: Vec<(f64, f64)>,
+    },
+    Text {
+        x: f64,
+        y: f64,
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WhiteboardShape {
+    pub id: String,
+    pub color: WhiteboardColor,
+    pub stroke_width: f64,
+    pub kind: WhiteboardShapeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PresentationSlide {
+    pub presentation_id: String,
+    pub presentation_name: String,
+    pub page_num: u32,
+    pub total_pages: u32,
+    pub image_url: Option<String>,
+    pub image_bytes: Option<Vec<u8>>,
+    pub width: f64,
+    pub height: f64,
+    pub annotations: Vec<WhiteboardShape>,
+}
+
+/// Optional sub-trait for backends that expose read-only presentation slides & whiteboard overlays.
+#[async_trait]
+pub trait PresentationViewer: Send + Sync {
+    async fn current_slide(&self) -> CoreResult<Option<PresentationSlide>>;
+}
+
+// ---------------------------------------------------------------------------
+// Unified Event Stream & Core Backend Trait
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum ConferenceEvent {
+    StateChanged(ConferenceState),
+    ParticipantJoined(ConferenceParticipant),
+    ParticipantUpdated(ConferenceParticipant),
+    ParticipantLeft { id: String },
+    ChatReceived(ConferenceChatMessage),
+    TypingStatus {
+        participant_name: String,
+        is_typing: bool,
+    },
+    ScreenShareStarted {
+        presenter_id: String,
+        presenter_name: String,
+    },
+    ScreenShareStopped {
+        presenter_id: String,
+    },
+    BreakoutRoomsUpdated(Vec<BreakoutRoom>),
+    BreakoutRoomJoined {
+        room_id: String,
+        room_name: String,
+    },
+    BreakoutRoomLeft,
+    PresentationUpdated(PresentationSlide),
+    PresentationCleared,
+    Error(String),
+}
+
+#[async_trait]
+pub trait MeetingBackend: Send + Sync {
+    fn protocol_id(&self) -> &'static str;
+    fn display_name(&self) -> &'static str;
+    fn capabilities(&self) -> Capabilities;
+    fn subscribe(&self) -> broadcast::Receiver<ConferenceEvent>;
+
+    async fn probe(&self, url: &str) -> CoreResult<BackendProbeReport>;
+    async fn join(&mut self, url: &str, display_name: &str) -> CoreResult<()>;
+    async fn send_chat(&self, text: &str) -> CoreResult<()>;
+    async fn send_typing(&self) -> CoreResult<()>;
+    async fn leave(&mut self) -> CoreResult<()>;
+
+    fn breakouts(&self) -> Option<Arc<dyn BreakoutController>> {
+        None
+    }
+
+    fn presentation(&self) -> Option<Arc<dyn PresentationViewer>> {
+        None
+    }
+}
+
+/// Factory & URL matcher registered in [`ProtocolRegistry`] for each compiled-in protocol.
+pub trait MeetingProvider: Send + Sync {
+    fn protocol_id(&self) -> &'static str;
+    fn display_name(&self) -> &'static str;
+    fn capabilities(&self) -> Capabilities;
+    /// Returns `0` if this provider cannot handle `url`, or `1..=100` confidence score.
+    fn matches_url(&self, url: &str) -> u8;
+    fn create_backend(&self) -> CoreResult<Box<dyn MeetingBackend>>;
+}
+
+/// Registry of all compiled-in conferencing protocol providers.
+pub struct ProtocolRegistry {
+    providers: Vec<Box<dyn MeetingProvider>>,
+}
+
+impl Default for ProtocolRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProtocolRegistry {
+    pub fn new() -> Self {
+        Self {
+            providers: Vec::new(),
+        }
+    }
+
+    pub fn register(&mut self, provider: Box<dyn MeetingProvider>) {
+        self.providers.push(provider);
+    }
+
+    pub fn providers(&self) -> &[Box<dyn MeetingProvider>] {
+        &self.providers
+    }
+
+    /// Selects the highest-confidence provider matching `url`.
+    pub fn detect(&self, url: &str) -> Option<&dyn MeetingProvider> {
+        self.providers
+            .iter()
+            .filter_map(|p| {
+                let score = p.matches_url(url);
+                (score > 0).then_some((score, p.as_ref()))
+            })
+            .max_by_key(|(score, _)| *score)
+            .map(|(_, p)| p)
+    }
+
+    pub fn create_backend_for_url(&self, url: &str) -> CoreResult<Box<dyn MeetingBackend>> {
+        let provider = self
+            .detect(url)
+            .ok_or_else(|| CoreError::UnsupportedUrl(url.to_string()))?;
+        provider.create_backend()
+    }
+}

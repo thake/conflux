@@ -8,6 +8,7 @@ pub mod rdp_viewer;
 pub mod screenshare;
 pub mod srtp_transport;
 pub mod video;
+pub mod webrtc;
 
 pub use audio::{play_notification_chime, play_test_chime, AudioPipeline, MicLevelMonitor};
 pub use devices::{list_audio_inputs, list_audio_outputs, list_cameras, list_devices, MediaDeviceInfo};

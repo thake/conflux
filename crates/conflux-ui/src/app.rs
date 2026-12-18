@@ -5,6 +5,7 @@ use crate::chat::{
 use crate::config::UserSettings;
 use crate::meeting_view::MeetingView;
 use crate::prejoin_view::{LobbyView, PreJoinView};
+use crate::presentation::render_presentation_slide_texture;
 use crate::snapshot_demo::{
     capture_window_snapshot, load_demo_portrait, make_demo_screen_texture,
 };
@@ -27,8 +28,9 @@ use gtk4::{
     Stack, StackTransitionType, StringList, TextView,
 };
 use conflux_core::{
-    activate_av_bridges, renegotiate_av_video, run_appsharing_session, start_av_negotiation,
-    SharerFrameSource,
+    activate_av_bridges, default_registry, renegotiate_av_video, run_appsharing_session,
+    start_av_negotiation, BreakoutController, ConferenceEvent, ConferenceState,
+    CreateBreakoutRoomsRequest, MeetingBackend, SharerFrameSource,
 };
 use conflux_media::{
     new_shared_background_effect, play_notification_chime, play_test_chime,
@@ -53,10 +55,11 @@ pub fn build_ui(
     initial_url: Option<String>,
     self_test: bool,
     media_e2e_test: bool,
+    bbb_e2e_test: bool,
     snapshot_dir: Option<std::path::PathBuf>,
 ) {
     load_app_css();
-    let persist_settings = !self_test && !media_e2e_test && snapshot_dir.is_none();
+    let persist_settings = !self_test && !media_e2e_test && !bbb_e2e_test && snapshot_dir.is_none();
     let loaded_settings = if persist_settings {
         UserSettings::load()
     } else {
@@ -484,12 +487,23 @@ pub fn build_ui(
         chat_send_btn,
         typing_label,
         participants_list,
+        breakouts_list,
+        breakout_controls_box,
+        breakout_active_banner,
+        breakout_active_label,
+        breakout_leave_btn,
+        breakout_create_btn,
+        breakout_extend_btn,
+        breakout_close_all_btn,
+        breakout_broadcast_entry,
+        breakout_broadcast_btn,
         controls_wrap,
         mic_btn,
         speaker_btn,
         cam_btn,
         share_btn,
         people_dock_btn,
+        breakouts_dock_btn,
         sidebar_dock_btn,
         leave_btn,
         ..
@@ -499,6 +513,10 @@ pub fn build_ui(
     let client = Arc::new(Mutex::new(
         MeetingClient::new().expect("failed to initialize HTTP client"),
     ));
+    let active_backend: Arc<Mutex<Option<Box<dyn MeetingBackend>>>> =
+        Arc::new(Mutex::new(None));
+    let active_breakouts: Arc<Mutex<Option<Arc<dyn BreakoutController>>>> =
+        Arc::new(Mutex::new(None));
     let nice_ice: Arc<Mutex<Option<NiceIceSession>>> = Arc::new(Mutex::new(None));
     let app_sharing_offer: Arc<Mutex<Option<AppSharingOffer>>> = Arc::new(Mutex::new(None));
     type SharerFrameSlot = Arc<Mutex<Option<(tokio::sync::mpsc::Receiver<RdpFrame>, u16, u16)>>>;
@@ -1345,6 +1363,12 @@ pub fn build_ui(
         let sidebar_title_for_loop = sidebar_title.clone();
         let sidebar_dock_for_loop = sidebar_dock_btn.clone();
         let people_dock_for_loop = people_dock_btn.clone();
+        let breakouts_dock_for_loop = breakouts_dock_btn.clone();
+        let breakouts_list_for_loop = breakouts_list.clone();
+        let breakout_controls_for_loop = breakout_controls_box.clone();
+        let breakout_banner_for_loop = breakout_active_banner.clone();
+        let breakout_label_for_loop = breakout_active_label.clone();
+        let active_breakouts_for_loop = Arc::clone(&active_breakouts);
         let sidebar_stack_for_loop = sidebar_stack.clone();
         let show_sidebar_for_loop = show_sidebar_check.clone();
         let name_entry_for_media = name_entry.clone();
@@ -1357,6 +1381,182 @@ pub fn build_ui(
                         app_for_quit.quit();
                         break;
                     }
+                    UiMsg::CapabilitiesUpdated(caps) => {
+                        breakouts_dock_for_loop.set_visible(caps.breakout_rooms);
+                        breakout_controls_for_loop.set_visible(caps.breakout_control);
+                        if !caps.breakout_rooms {
+                            breakout_banner_for_loop.set_visible(false);
+                        }
+                    }
+                    UiMsg::Conference(ev) => match ev {
+                        ConferenceEvent::StateChanged(st) => match st {
+                            ConferenceState::Connecting => {
+                                set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Waiting, "Connecting…", "Connecting to meeting");
+                            }
+                            ConferenceState::InLobby => {
+                                stack.set_visible_child_name("lobby");
+                                layout_btn_for_loop.set_visible(false);
+                                lobby_label.set_text("Waiting for moderator admission…");
+                                set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Waiting, "In Lobby", "Waiting for moderator admission");
+                            }
+                            ConferenceState::Connected => {
+                                stack.set_visible_child_name("meeting");
+                                layout_btn_for_loop.set_visible(true);
+                                {
+                                    let mut m = media.borrow_mut();
+                                    if m.connected_since.is_none() {
+                                        m.connected_since = Some(std::time::Instant::now());
+                                    }
+                                }
+                                set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Live, "00:00", "Connected to meeting");
+                            }
+                            ConferenceState::Denied { reason } => {
+                                stack.set_visible_child_name("join");
+                                layout_btn_for_loop.set_visible(false);
+                                join_status.set_text(&format!("Entry denied: {reason}"));
+                                set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Off, "Denied", &reason);
+                            }
+                            ConferenceState::Left | ConferenceState::Idle => {
+                                stack.set_visible_child_name("join");
+                                layout_btn_for_loop.set_visible(false);
+                                breakout_banner_for_loop.set_visible(false);
+                                set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Off, "Ready", "Left meeting");
+                            }
+                            ConferenceState::Failed(err) => {
+                                stack.set_visible_child_name("join");
+                                join_status.set_text(&format!("Connection failed: {err}"));
+                                set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Off, "Error", &err);
+                            }
+                        },
+                        ConferenceEvent::ParticipantJoined(p) => {
+                            let role_lbl = format!("{:?}", p.role);
+                            let mut m = media.borrow_mut();
+                            if !m.roster_participants.iter().any(|(id, _)| id == &p.id) {
+                                m.roster_participants.push((p.id.clone(), p.display_name.clone()));
+                                participants_list.append(&make_participant_row(&p.display_name, &role_lbl));
+                            }
+                        }
+                        ConferenceEvent::ParticipantLeft { id } => {
+                            let mut m = media.borrow_mut();
+                            m.roster_participants.retain(|(pid, _)| pid != &id);
+                        }
+                        ConferenceEvent::ChatReceived(chat) => {
+                            let time = chat.timestamp.format("%H:%M").to_string();
+                            chat_list.append(&make_chat_bubble(&chat.sender_name, &chat.text, &time, chat.is_self));
+                        }
+                        ConferenceEvent::TypingStatus { participant_name, is_typing } => {
+                            if is_typing {
+                                typing_label_for_loop.set_text(&format!("{participant_name} is typing…"));
+                                typing_label_for_loop.set_visible(true);
+                            } else {
+                                typing_label_for_loop.set_visible(false);
+                            }
+                        }
+                        ConferenceEvent::PresentationUpdated(slide) => {
+                            let tex = render_presentation_slide_texture(&slide);
+                            video_picture.set_paintable(Some(&tex));
+                            {
+                                let mut m = media.borrow_mut();
+                                m.rdp_active = true;
+                                m.rdp_resolution = Some((slide.width as u32, slide.height as u32));
+                            }
+                            rebuild_stage(
+                                &stage_container,
+                                &video_picture,
+                                &local_preview_for_loop,
+                                &media,
+                                &layout_btn_for_loop,
+                            );
+                        }
+                        ConferenceEvent::PresentationCleared => {
+                            video_picture.set_paintable(None::<&gdk::Paintable>);
+                            {
+                                let mut m = media.borrow_mut();
+                                m.rdp_active = false;
+                                m.rdp_resolution = None;
+                            }
+                            rebuild_stage(
+                                &stage_container,
+                                &video_picture,
+                                &local_preview_for_loop,
+                                &media,
+                                &layout_btn_for_loop,
+                            );
+                        }
+                        ConferenceEvent::BreakoutRoomsUpdated(rooms) => {
+                            while let Some(child) = breakouts_list_for_loop.first_child() {
+                                breakouts_list_for_loop.remove(&child);
+                            }
+                            if rooms.is_empty() {
+                                breakouts_list_for_loop.append(
+                                    &Label::builder()
+                                        .label("No active breakout rooms")
+                                        .css_classes(["dim-label"])
+                                        .margin_top(12)
+                                        .build(),
+                                );
+                            } else {
+                                for room in rooms {
+                                    let row = GtkBox::builder()
+                                        .orientation(Orientation::Horizontal)
+                                        .spacing(8)
+                                        .margin_top(4)
+                                        .margin_bottom(4)
+                                        .margin_start(4)
+                                        .margin_end(4)
+                                        .build();
+                                    let info_col = GtkBox::new(Orientation::Vertical, 2);
+                                    info_col.set_hexpand(true);
+                                    let title = Label::builder()
+                                        .label(&room.name)
+                                        .xalign(0.0)
+                                        .css_classes(["heading"])
+                                        .build();
+                                    let rem = room
+                                        .remaining_secs
+                                        .map(|s| format!("{:02}:{:02} left", s / 60, s % 60))
+                                        .unwrap_or_else(|| format!("{}m", room.duration_secs / 60));
+                                    let meta = Label::builder()
+                                        .label(format!("{} participants · {rem}", room.participants.len()))
+                                        .xalign(0.0)
+                                        .css_classes(["dim-label", "chat-time"])
+                                        .build();
+                                    info_col.append(&title);
+                                    info_col.append(&meta);
+
+                                    let join_br_btn = Button::with_label("Join");
+                                    let rid = room.id.clone();
+                                    let br_slot = Arc::clone(&active_breakouts_for_loop);
+                                    let rt_br = Arc::clone(&rt_for_media);
+                                    join_br_btn.connect_clicked(move |_| {
+                                        let rid = rid.clone();
+                                        let br_slot = Arc::clone(&br_slot);
+                                        rt_br.spawn(async move {
+                                            if let Some(ctrl) = br_slot.lock().await.clone()
+                                                && let Err(e) = ctrl.join_room(&rid).await
+                                            {
+                                                error!(error = %e, "Failed to join breakout room");
+                                            }
+                                        });
+                                    });
+                                    row.append(&info_col);
+                                    row.append(&join_br_btn);
+                                    breakouts_list_for_loop.append(&row);
+                                }
+                            }
+                        }
+                        ConferenceEvent::BreakoutRoomJoined { room_name, .. } => {
+                            breakout_label_for_loop.set_text(&format!("In Breakout: {room_name}"));
+                            breakout_banner_for_loop.set_visible(true);
+                        }
+                        ConferenceEvent::BreakoutRoomLeft => {
+                            breakout_banner_for_loop.set_visible(false);
+                        }
+                        ConferenceEvent::Error(err) => {
+                            error!(%err, "Conference backend error");
+                        }
+                        _ => {}
+                    },
                     UiMsg::ProbeResult(Ok(summary)) => join_status.set_text(&summary),
                     UiMsg::ProbeResult(Err(err)) => {
                         join_status.set_text(&format!("Probe failed: {err}"))
@@ -2196,6 +2396,112 @@ pub fn build_ui(
     }
 
     // --- Button Handlers ---
+    // Wire Breakouts dock button & moderator breakout controls (protocol-agnostic via BreakoutController)
+    {
+        let sidebar = sidebar.clone();
+        let sidebar_stack = sidebar_stack.clone();
+        let sidebar_title = sidebar_title.clone();
+        let show_sidebar_check = show_sidebar_check.clone();
+        breakouts_dock_btn.connect_clicked(move |_| {
+            let currently_open =
+                sidebar.is_visible() && sidebar_stack.visible_child_name().as_deref() == Some("breakouts");
+            if currently_open {
+                sidebar.set_visible(false);
+                show_sidebar_check.set_active(false);
+            } else {
+                sidebar.set_visible(true);
+                show_sidebar_check.set_active(true);
+                sidebar_stack.set_visible_child_name("breakouts");
+                sidebar_title.set_text("Breakout Rooms");
+            }
+        });
+    }
+    {
+        let br_slot = Arc::clone(&active_breakouts);
+        let rt_c = Arc::clone(&rt);
+        breakout_create_btn.connect_clicked(move |_| {
+            let br_slot = Arc::clone(&br_slot);
+            rt_c.spawn(async move {
+                if let Some(ctrl) = br_slot.lock().await.clone()
+                    && let Err(e) = ctrl
+                        .create_rooms(CreateBreakoutRoomsRequest {
+                            room_count: 3,
+                            duration_minutes: 15,
+                            free_join: true,
+                            record: false,
+                            room_names: vec!["Backend".into(), "Frontend".into(), "Media".into()],
+                            assignments: vec![],
+                        })
+                        .await
+                {
+                    error!(error = %e, "Failed to create breakout rooms");
+                }
+            });
+        });
+    }
+    {
+        let br_slot = Arc::clone(&active_breakouts);
+        let rt_c = Arc::clone(&rt);
+        breakout_extend_btn.connect_clicked(move |_| {
+            let br_slot = Arc::clone(&br_slot);
+            rt_c.spawn(async move {
+                if let Some(ctrl) = br_slot.lock().await.clone()
+                    && let Err(e) = ctrl.extend_rooms(5).await
+                {
+                    error!(error = %e, "Failed to extend breakout rooms");
+                }
+            });
+        });
+    }
+    {
+        let br_slot = Arc::clone(&active_breakouts);
+        let rt_c = Arc::clone(&rt);
+        breakout_close_all_btn.connect_clicked(move |_| {
+            let br_slot = Arc::clone(&br_slot);
+            rt_c.spawn(async move {
+                if let Some(ctrl) = br_slot.lock().await.clone()
+                    && let Err(e) = ctrl.close_all_rooms().await
+                {
+                    error!(error = %e, "Failed to close breakout rooms");
+                }
+            });
+        });
+    }
+    {
+        let br_slot = Arc::clone(&active_breakouts);
+        let rt_c = Arc::clone(&rt);
+        breakout_leave_btn.connect_clicked(move |_| {
+            let br_slot = Arc::clone(&br_slot);
+            rt_c.spawn(async move {
+                if let Some(ctrl) = br_slot.lock().await.clone()
+                    && let Err(e) = ctrl.leave_room().await
+                {
+                    error!(error = %e, "Failed to leave breakout room");
+                }
+            });
+        });
+    }
+    {
+        let br_slot = Arc::clone(&active_breakouts);
+        let entry = breakout_broadcast_entry.clone();
+        let rt_c = Arc::clone(&rt);
+        breakout_broadcast_btn.connect_clicked(move |_| {
+            let msg = entry.text().to_string();
+            if msg.trim().is_empty() {
+                return;
+            }
+            entry.set_text("");
+            let br_slot = Arc::clone(&br_slot);
+            rt_c.spawn(async move {
+                if let Some(ctrl) = br_slot.lock().await.clone()
+                    && let Err(e) = ctrl.send_broadcast_message(&msg).await
+                {
+                    error!(error = %e, "Failed to broadcast to breakouts");
+                }
+            });
+        });
+    }
+
     {
         let client = Arc::clone(&client);
         let rt = Arc::clone(&rt);
@@ -2206,6 +2512,17 @@ pub fn build_ui(
             let client = Arc::clone(&client);
             let tx = tx.clone();
             rt.spawn(async move {
+                let registry = default_registry();
+                if let Some(provider) = registry.detect(&url)
+                    && provider.protocol_id() != "sfb"
+                {
+                    let res = match provider.create_backend() {
+                        Ok(backend) => backend.probe(&url).await.map(|r| r.summary).map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let _ = tx.send(UiMsg::ProbeResult(res)).await;
+                    return;
+                }
                 let guard = client.lock().await;
                 let res = guard.probe(&url).await.map(|report| {
                     let info = &report.launcher;
@@ -2233,6 +2550,8 @@ pub fn build_ui(
 
     {
         let client = Arc::clone(&client);
+        let backend_slot = Arc::clone(&active_backend);
+        let breakouts_slot = Arc::clone(&active_breakouts);
         let rt = Arc::clone(&rt);
         let url_entry = url_entry.clone();
         let name_entry = name_entry.clone();
@@ -2253,8 +2572,43 @@ pub fn build_ui(
                 }
             }
             let client = Arc::clone(&client);
+            let backend_slot = Arc::clone(&backend_slot);
+            let breakouts_slot = Arc::clone(&breakouts_slot);
             let tx = tx.clone();
             rt.spawn(async move {
+                let registry = default_registry();
+                if let Some(provider) = registry.detect(&url)
+                    && provider.protocol_id() != "sfb"
+                {
+                    match provider.create_backend() {
+                        Ok(mut backend) => {
+                            let caps = backend.capabilities();
+                            let _ = tx.send(UiMsg::CapabilitiesUpdated(caps)).await;
+                            let mut rx = backend.subscribe();
+                            let tx_ev = tx.clone();
+                            tokio::spawn(async move {
+                                while let Ok(ev) = rx.recv().await {
+                                    if tx_ev.send(UiMsg::Conference(ev)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            if let Err(e) = backend.join(&url, &name).await {
+                                let _ = tx.send(UiMsg::JoinError(e.to_string())).await;
+                                return;
+                            }
+                            *breakouts_slot.lock().await = backend.breakouts();
+                            *backend_slot.lock().await = Some(backend);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiMsg::JoinError(e.to_string())).await;
+                        }
+                    }
+                    return;
+                }
+                *backend_slot.lock().await = None;
+                *breakouts_slot.lock().await = None;
+                let _ = tx.send(UiMsg::CapabilitiesUpdated(conflux_core::sfb_backend::sfb_capabilities())).await;
                 let mut guard = client.lock().await;
                 if let Err(e) = guard.join(&url, &name).await {
                     let _ = tx.send(UiMsg::JoinError(e.to_string())).await;
@@ -2265,6 +2619,7 @@ pub fn build_ui(
 
     {
         let client = Arc::clone(&client);
+        let backend_slot = Arc::clone(&active_backend);
         let rt = Arc::clone(&rt);
         let chat_buf_for_send = chat_buffer.clone();
         let send_action = move || {
@@ -2276,7 +2631,14 @@ pub fn build_ui(
             }
             chat_buf_for_send.set_text("");
             let client = Arc::clone(&client);
+            let backend_slot = Arc::clone(&backend_slot);
             rt.spawn(async move {
+                if let Some(backend) = backend_slot.lock().await.as_ref() {
+                    if let Err(e) = backend.send_chat(&text).await {
+                        error!(error = %e, "Failed to send chat via backend");
+                    }
+                    return;
+                }
                 let guard = client.lock().await;
                 if let Err(e) = guard.send_chat(&text).await {
                     error!(error = %e, "Failed to send chat");
@@ -2608,6 +2970,8 @@ pub fn build_ui(
 
     let wire_leave = |btn: &Button| {
         let client = Arc::clone(&client);
+        let active_backend = Arc::clone(&active_backend);
+        let active_breakouts = Arc::clone(&active_breakouts);
         let rt = Arc::clone(&rt);
         let media = Rc::clone(&media);
         let stack = stack.clone();
@@ -2705,6 +3069,8 @@ pub fn build_ui(
                 chat_list.remove(&child);
             }
             let client = Arc::clone(&client);
+            let backend_slot = Arc::clone(&active_backend);
+            let breakouts_slot = Arc::clone(&active_breakouts);
             let msis = Arc::clone(&active_video_msis);
             let nice_slot = Arc::clone(&nice_ice);
             let offer_slot = Arc::clone(&app_sharing_offer);
@@ -2718,6 +3084,10 @@ pub fn build_ui(
                 *offer_slot.lock().await = None;
                 labels_slot.lock().await.clear();
                 msis.lock().await.clear();
+                *breakouts_slot.lock().await = None;
+                if let Some(mut b) = backend_slot.lock().await.take() {
+                    let _ = b.leave().await;
+                }
                 let mut guard = client.lock().await;
                 let _ = guard.leave().await;
             });
@@ -3165,6 +3535,177 @@ pub fn build_ui(
             }
 
             info!("[media-e2e] ALL bidirectional audio + multi-stream video assertions PASSED!");
+            app_handle.quit();
+        });
+    }
+
+    if bbb_e2e_test {
+        let window_b = window.clone();
+        let probe_btn_b = probe_btn.clone();
+        let join_btn_b = join_btn.clone();
+        let join_status_b = join_status.clone();
+        let stack_b = stack.clone();
+        let video_picture_b = video_picture.clone();
+        let chat_buf_b = chat_buffer.clone();
+        let chat_send_b = chat_send_btn.clone();
+        let chat_list_b = chat_list.clone();
+        let breakouts_dock_b = breakouts_dock_btn.clone();
+        let breakouts_list_b = breakouts_list.clone();
+        let breakout_create_b = breakout_create_btn.clone();
+        let breakout_extend_b = breakout_extend_btn.clone();
+        let breakout_close_b = breakout_close_all_btn.clone();
+        let breakout_leave_b = breakout_leave_btn.clone();
+        let breakout_banner_b = breakout_active_banner.clone();
+        let breakout_bc_entry_b = breakout_broadcast_entry.clone();
+        let breakout_bc_btn_b = breakout_broadcast_btn.clone();
+        let leave_btn_b = leave_btn.clone();
+        let media_b = Rc::clone(&media);
+        let app_handle = app.clone();
+
+        glib::spawn_future_local(async move {
+            let fail = |msg: &str| -> ! {
+                error!("[bbb-e2e] FAILED: {msg}");
+                std::process::exit(1);
+            };
+            let tick = || glib::timeout_future(std::time::Duration::from_millis(120));
+
+            info!("[bbb-e2e] Step 1: Probing BigBlueButton 3.0 Greenlight URL...");
+            probe_btn_b.emit_clicked();
+            for _ in 0..30 {
+                tick().await;
+                if join_status_b.text().contains("BigBlueButton 3.0+") {
+                    break;
+                }
+            }
+            if !join_status_b.text().contains("BigBlueButton 3.0+") {
+                fail(&format!(
+                    "Expected BigBlueButton 3.0+ probe summary, got '{}'",
+                    join_status_b.text()
+                ));
+            }
+
+            info!("[bbb-e2e] Step 2: Joining BBB 3.0 meeting...");
+            join_btn_b.emit_clicked();
+            for _ in 0..50 {
+                tick().await;
+                if stack_b.visible_child_name().as_deref() == Some("meeting") {
+                    break;
+                }
+            }
+            if stack_b.visible_child_name().as_deref() != Some("meeting") {
+                fail("Did not transition to 'meeting' view on BBB 3.0 join");
+            }
+
+            info!("[bbb-e2e] Step 3: Verifying Breakouts capability & Read-Only Whiteboard...");
+            for _ in 0..30 {
+                tick().await;
+                if breakouts_dock_b.is_visible()
+                    && media_b.borrow().rdp_active
+                    && video_picture_b.paintable().is_some()
+                {
+                    break;
+                }
+            }
+            if !breakouts_dock_b.is_visible() {
+                fail("Breakouts dock button did not become visible for BBB 3.0 backend");
+            }
+            if !media_b.borrow().rdp_active || video_picture_b.paintable().is_none() {
+                fail("Read-only BBB 3.0 whiteboard slide did not render onto stage");
+            }
+
+            info!("[bbb-e2e] Step 4: Sending public chat message...");
+            chat_buf_b.set_text("Hello BBB 3.0 from Conflux GTK4!");
+            chat_send_b.emit_clicked();
+            let mut chat_ok = false;
+            for _ in 0..25 {
+                tick().await;
+                if chat_list_b.first_child().is_some() {
+                    chat_ok = true;
+                    break;
+                }
+            }
+            if !chat_ok {
+                fail("Sent BBB 3.0 chat message did not render in chat_list");
+            }
+
+            info!("[bbb-e2e] Step 5: Opening Breakouts drawer & creating 3 breakout rooms...");
+            breakouts_dock_b.emit_clicked();
+            tick().await;
+            breakout_create_b.emit_clicked();
+
+            let count_rows = |lb: &gtk4::ListBox| {
+                let mut n = 0usize;
+                let mut c = lb.first_child();
+                while let Some(w) = c {
+                    n += 1;
+                    c = w.next_sibling();
+                }
+                n
+            };
+            for _ in 0..30 {
+                tick().await;
+                if count_rows(&breakouts_list_b) == 3 {
+                    break;
+                }
+            }
+            if count_rows(&breakouts_list_b) != 3 {
+                fail(&format!(
+                    "Expected 3 breakout rooms in Breakouts ListBox, got {}",
+                    count_rows(&breakouts_list_b)
+                ));
+            }
+
+            // Click "Join" button inside the first breakout room row
+            if let Some(first_row) = breakouts_list_b.first_child()
+                && let Some(row_box) = first_row.first_child()
+                && let Some(join_br) = row_box.last_child()
+                && let Ok(btn) = join_br.downcast::<Button>()
+            {
+                btn.emit_clicked();
+            }
+            for _ in 0..25 {
+                tick().await;
+                if breakout_banner_b.is_visible() {
+                    break;
+                }
+            }
+            if !breakout_banner_b.is_visible() {
+                fail("Joining breakout room did not show active breakout banner");
+            }
+
+            // Extend time (+5m) & send broadcast message
+            breakout_extend_b.emit_clicked();
+            breakout_bc_entry_b.set_text("Wrapping up in 5 minutes!");
+            breakout_bc_btn_b.emit_clicked();
+            glib::timeout_future(std::time::Duration::from_millis(350)).await;
+
+            // Optional visual snapshot of the live BBB 3.0 Read-Only Whiteboard + Breakouts Drawer
+            if let Ok(snap_path) = std::env::var("CONFLUX_BBB_SNAPSHOT") {
+                let p = std::path::PathBuf::from(snap_path);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(e) = capture_window_snapshot(&window_b, &p) {
+                    error!(error = %e, "BBB UI snapshot failed");
+                }
+            }
+
+            // Return to main room & close all breakouts
+            breakout_leave_b.emit_clicked();
+            tick().await;
+            if breakout_banner_b.is_visible() {
+                fail("Active breakout banner did not hide after returning to main room");
+            }
+            breakout_close_b.emit_clicked();
+            glib::timeout_future(std::time::Duration::from_millis(300)).await;
+
+            info!("[bbb-e2e] Step 6: Leaving BBB 3.0 meeting cleanly...");
+            leave_btn_b.emit_clicked();
+            tick().await;
+            if stack_b.visible_child_name().as_deref() != Some("join") {
+                fail("Did not return to Pre-Join view after leaving BBB 3.0 meeting");
+            }
+            info!("[bbb-e2e] ALL BigBlueButton 3.0 UI assertions PASSED!");
             app_handle.quit();
         });
     }

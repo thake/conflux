@@ -1,0 +1,968 @@
+//! BigBlueButton 3.0+ GraphQL-over-WebSocket (`graphql-transport-ws`) client.
+//!
+//! Connects to `bbb-graphql-middleware` (`/graphql`) using `X-Session-Token`, subscribes to:
+//! - `user_current` (guest lobby admission `WAIT` → `ALLOW` / `DENY`, moderator status)
+//! - `user` (participant roster, mute/video/raiseHand state)
+//! - `chat_message_public` & `user_typing_public`
+//! - `pres_page_curr` & `pres_annotation_curr` (read-only slides + `tldraw` v2 whiteboard)
+//! - `breakoutRoom` (breakout rooms list, join URLs, remaining time, participants)
+//! - `screenshare` (active WebRTC screen share state)
+//!
+//! And executes BBB 3.0 GraphQL mutations for chat, typing, leaving, and full breakout control.
+
+use crate::error::{BbbError, Result};
+use crate::url::BbbMeetingUrl;
+use crate::whiteboard::{parse_tldraw_annotation, BbbWhiteboardShape};
+use chrono::{DateTime, Utc};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BbbState {
+    Idle,
+    Connecting,
+    InLobby,
+    Connected,
+    Denied { reason: String },
+    Left,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BbbRole {
+    Moderator,
+    Presenter,
+    Viewer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BbbParticipant {
+    pub id: String,
+    pub display_name: String,
+    pub role: BbbRole,
+    pub audio_muted: bool,
+    pub video_active: bool,
+    pub hand_raised: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BbbChatMessage {
+    pub id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub text: String,
+    pub timestamp: DateTime<Utc>,
+    pub is_self: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BbbBreakoutParticipant {
+    pub user_id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BbbBreakoutRoom {
+    pub id: String,
+    pub name: String,
+    pub sequence: u32,
+    pub duration_secs: u32,
+    pub remaining_secs: Option<u32>,
+    pub is_free_join: bool,
+    pub join_url: Option<String>,
+    pub participants: Vec<BbbBreakoutParticipant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BbbCreateBreakoutRoomsRequest {
+    pub room_count: u32,
+    pub duration_minutes: u32,
+    pub free_join: bool,
+    pub record: bool,
+    pub room_names: Vec<String>,
+    pub assignments: Vec<(u32, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BbbPresentationSlide {
+    pub presentation_id: String,
+    pub presentation_name: String,
+    pub page_num: u32,
+    pub total_pages: u32,
+    pub image_url: Option<String>,
+    pub image_bytes: Option<Vec<u8>>,
+    pub width: f64,
+    pub height: f64,
+    pub annotations: Vec<BbbWhiteboardShape>,
+}
+
+#[derive(Debug, Clone)]
+pub enum BbbEvent {
+    StateChanged(BbbState),
+    ParticipantJoined(BbbParticipant),
+    ParticipantUpdated(BbbParticipant),
+    ParticipantLeft { id: String },
+    ChatReceived(BbbChatMessage),
+    TypingStatus {
+        participant_name: String,
+        is_typing: bool,
+    },
+    ScreenShareStarted {
+        presenter_id: String,
+        presenter_name: String,
+    },
+    ScreenShareStopped {
+        presenter_id: String,
+    },
+    BreakoutRoomsUpdated(Vec<BbbBreakoutRoom>),
+    BreakoutRoomJoined {
+        room_id: String,
+        room_name: String,
+    },
+    BreakoutRoomLeft,
+    PresentationUpdated(BbbPresentationSlide),
+    PresentationCleared,
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct BbbProbeInfo {
+    pub url: BbbMeetingUrl,
+    pub server_reachable: bool,
+    pub resolved_session_token: Option<String>,
+}
+
+type PendingMutations = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>;
+
+struct ActiveConnection {
+    ws_tx: mpsc::Sender<String>,
+    pending_mutations: PendingMutations,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct SharedBbbState {
+    self_user_id: Option<String>,
+    is_moderator: bool,
+    state: Option<BbbState>,
+    breakout_rooms: Vec<BbbBreakoutRoom>,
+    active_breakout_id: Option<String>,
+    current_slide: Option<BbbPresentationSlide>,
+    participants: HashMap<String, BbbParticipant>,
+    seen_chat_ids: std::collections::HashSet<String>,
+    seen_screenshare: bool,
+}
+
+#[derive(Clone)]
+pub struct BbbClient {
+    http: Client,
+    events_tx: broadcast::Sender<BbbEvent>,
+    conn: Arc<Mutex<Option<ActiveConnection>>>,
+    shared: Arc<RwLock<SharedBbbState>>,
+}
+
+impl BbbClient {
+    pub fn new() -> Result<Self> {
+        let http = Client::builder()
+            .cookie_store(true)
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .build()?;
+        let (events_tx, _) = broadcast::channel(256);
+        Ok(Self {
+            http,
+            events_tx,
+            conn: Arc::new(Mutex::new(None)),
+            shared: Arc::new(RwLock::new(SharedBbbState::default())),
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<BbbEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub async fn is_moderator(&self) -> bool {
+        self.shared.read().await.is_moderator
+    }
+
+    pub async fn probe(&self, raw_url: &str) -> Result<BbbProbeInfo> {
+        let parsed = BbbMeetingUrl::parse(raw_url)?;
+        if parsed.session_token.is_some() {
+            return Ok(BbbProbeInfo {
+                resolved_session_token: parsed.session_token.clone(),
+                url: parsed,
+                server_reachable: true,
+            });
+        }
+        let resp = self.http.get(&parsed.raw).send().await?;
+        let final_url = resp.url().to_string();
+        let token = BbbMeetingUrl::parse(&final_url)
+            .ok()
+            .and_then(|u| u.session_token);
+        Ok(BbbProbeInfo {
+            url: parsed,
+            server_reachable: resp.status().is_success() || resp.status().is_redirection(),
+            resolved_session_token: token,
+        })
+    }
+
+    /// Joins a BigBlueButton 3.0+ meeting via `graphql-transport-ws`.
+    pub async fn join(&self, raw_url: &str, display_name: &str) -> Result<()> {
+        let _ = self.leave().await;
+        let _ = self.events_tx.send(BbbEvent::StateChanged(BbbState::Connecting));
+
+        let mut parsed = BbbMeetingUrl::parse(raw_url)?;
+        let session_token = if let Some(tok) = parsed.session_token.clone() {
+            tok
+        } else {
+            // Follow Greenlight / BBB API join redirect to acquire `sessionToken`
+            let join_url = if parsed.raw.contains('?') {
+                format!("{}&name={}", parsed.raw, urlencoding_simple(display_name))
+            } else {
+                format!("{}?name={}", parsed.raw, urlencoding_simple(display_name))
+            };
+            let resp = self.http.get(&join_url).send().await?;
+            let final_url = resp.url().to_string();
+            if let Ok(resolved) = BbbMeetingUrl::parse(&final_url)
+                && let Some(tok) = resolved.session_token.clone()
+            {
+                parsed = resolved;
+                tok
+            } else {
+                return Err(BbbError::GraphQl(
+                    "Could not extract BBB 3.0 sessionToken from join redirect".into(),
+                ));
+            }
+        };
+
+        let mut req = parsed
+            .ws_graphql_url
+            .clone()
+            .into_client_request()
+            .map_err(|e| BbbError::WebSocket(format!("Invalid WS request: {e}")))?;
+        req.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            HeaderValue::from_static("graphql-transport-ws"),
+        );
+        req.headers_mut().insert(
+            "X-Session-Token",
+            HeaderValue::from_str(&session_token)
+                .map_err(|e| BbbError::WebSocket(format!("Invalid sessionToken header: {e}")))?,
+        );
+
+        let (ws_stream, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .map_err(|e| BbbError::WebSocket(format!("GraphQL WS connect failed: {e}")))?;
+        let (mut ws_sink, mut ws_source) = ws_stream.split();
+
+        // Send `connection_init` with BBB 3.0 sessionToken payload
+        let init_msg = json!({
+            "type": "connection_init",
+            "payload": {
+                "headers": {
+                    "X-Session-Token": session_token,
+                    "X-ClientSessionUUID": Uuid::new_v4().to_string(),
+                    "X-ClientType": "HTML5",
+                    "X-ClientName": display_name,
+                }
+            }
+        });
+        ws_sink
+            .send(Message::Text(init_msg.to_string().into()))
+            .await
+            .map_err(|e| BbbError::WebSocket(format!("connection_init send failed: {e}")))?;
+
+        // Wait for `connection_ack`
+        let acked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(Ok(msg)) = ws_source.next().await {
+                if let Message::Text(txt) = msg
+                    && let Ok(v) = serde_json::from_str::<Value>(&txt)
+                    && v.get("type").and_then(Value::as_str) == Some("connection_ack")
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        if !acked {
+            return Err(BbbError::GraphQl(
+                "Did not receive GraphQL connection_ack from BBB 3.0 server".into(),
+            ));
+        }
+        info!(ws = %parsed.ws_graphql_url, "Connected to BigBlueButton 3.0 GraphQL WebSocket");
+
+        // Reset shared state
+        *self.shared.write().await = SharedBbbState::default();
+
+        let (ws_tx, mut ws_rx) = mpsc::channel::<String>(128);
+        let pending_mutations: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        // Subscribe to all 7 core BBB 3.0 GraphQL streams
+        for (sub_id, query) in [
+            ("sub-user-current", "subscription { user_current { userId name role guestStatus loggedOut presenter } }"),
+            ("sub-users", "subscription { user { userId name role presenter raiseHand voice { muted } cameras { streamId } } }"),
+            ("sub-chat", "subscription { chat_message_public { messageId senderId senderName message createdAt } }"),
+            ("sub-typing", "subscription { user_typing_public { userId user { name } isTyping } }"),
+            ("sub-pres", "subscription { pres_page_curr { presentationId presentationName num totalPages svgUrl width height } }"),
+            ("sub-wb", "subscription { pres_annotation_curr { annotationId annotationInfo } }"),
+            ("sub-breakouts", "subscription { breakoutRoom { breakoutRoomId shortName sequence durationInSeconds timeRemaining isFreeJoin joinURL participants { userId user { name } } } }"),
+            ("sub-screenshare", "subscription { screenshare { stream presenterId presenterName } }"),
+        ] {
+            let msg = json!({
+                "id": sub_id,
+                "type": "subscribe",
+                "payload": { "query": query }
+            });
+            let _ = ws_tx.send(msg.to_string()).await;
+        }
+
+        let events_tx = self.events_tx.clone();
+        let shared = Arc::clone(&self.shared);
+        let pending_bg = Arc::clone(&pending_mutations);
+        let http = self.http.clone();
+        let origin = parsed.origin.clone();
+
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(outgoing) = ws_rx.recv() => {
+                        if ws_sink.send(Message::Text(outgoing.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    incoming = ws_source.next() => {
+                        match incoming {
+                            Some(Ok(Message::Text(txt))) => {
+                                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                    handle_graphql_frame(
+                                        &v,
+                                        &events_tx,
+                                        &shared,
+                                        &pending_bg,
+                                        &http,
+                                        &origin,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Some(Ok(Message::Ping(p))) => {
+                                let _ = ws_sink.send(Message::Pong(p)).await;
+                            }
+                            Some(Ok(Message::Close(_))) | None => break,
+                            Some(Err(e)) => {
+                                warn!(error = %e, "BBB 3.0 GraphQL WS read error");
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        *self.conn.lock().await = Some(ActiveConnection {
+            ws_tx,
+            pending_mutations,
+            task,
+        });
+        Ok(())
+    }
+
+    async fn execute_mutation(&self, query: &str, variables: Value) -> Result<Value> {
+        let (ws_tx, pending_map) = {
+            let guard = self.conn.lock().await;
+            let Some(c) = guard.as_ref() else {
+                return Err(BbbError::NotConnected);
+            };
+            (c.ws_tx.clone(), Arc::clone(&c.pending_mutations))
+        };
+        let id = format!("mut-{}", Uuid::new_v4());
+        let (tx, rx) = oneshot::channel();
+        pending_map.lock().await.insert(id.clone(), tx);
+
+        let payload = json!({
+            "id": id,
+            "type": "subscribe",
+            "payload": {
+                "query": query,
+                "variables": variables,
+            }
+        });
+        ws_tx
+            .send(payload.to_string())
+            .await
+            .map_err(|_| BbbError::NotConnected)?;
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+            .await
+            .map_err(|_| BbbError::GraphQl("GraphQL mutation timed out".into()))?
+            .map_err(|_| BbbError::GraphQl("GraphQL mutation channel closed".into()))?
+    }
+
+    pub async fn send_chat(&self, text: &str) -> Result<()> {
+        self.execute_mutation(
+            "mutation ChatSendMessage($chatMessageInMarkdownFormat: String!) { chatSendMessage(chatId: \"MAIN-PUBLIC-GROUP-CHAT\", chatMessageInMarkdownFormat: $chatMessageInMarkdownFormat) }",
+            json!({ "chatMessageInMarkdownFormat": text }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn send_typing(&self) -> Result<()> {
+        self.execute_mutation(
+            "mutation UserSetTyping { userSetTyping(chatId: \"MAIN-PUBLIC-GROUP-CHAT\") }",
+            json!({}),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_breakout_rooms(&self) -> Result<Vec<BbbBreakoutRoom>> {
+        Ok(self.shared.read().await.breakout_rooms.clone())
+    }
+
+    pub async fn create_breakout_rooms(
+        &self,
+        req: BbbCreateBreakoutRoomsRequest,
+    ) -> Result<()> {
+        let rooms: Vec<Value> = (1..=req.room_count.max(1))
+            .map(|seq| {
+                let name = req
+                    .room_names
+                    .get((seq - 1) as usize)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Room {seq}"));
+                let users: Vec<String> = req
+                    .assignments
+                    .iter()
+                    .filter(|(s, _)| *s == seq)
+                    .map(|(_, uid)| uid.clone())
+                    .collect();
+                json!({
+                    "name": name,
+                    "sequence": seq,
+                    "isDefaultName": req.room_names.is_empty(),
+                    "freeJoin": req.free_join,
+                    "users": users,
+                })
+            })
+            .collect();
+
+        self.execute_mutation(
+            "mutation BreakoutRoomCreate($durationInMinutes: Int!, $record: Boolean!, $rooms: [BreakoutRoomInput!]!) { breakoutRoomCreate(durationInMinutes: $durationInMinutes, record: $record, captureNotes: false, captureSlides: false, sendInviteToModerators: false, rooms: $rooms) }",
+            json!({
+                "durationInMinutes": req.duration_minutes,
+                "record": req.record,
+                "rooms": rooms,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn join_breakout_room(&self, room_id: &str) -> Result<(String, String)> {
+        let resp = self
+            .execute_mutation(
+                "mutation BreakoutRoomRequestJoinUrl($breakoutRoomId: String!) { breakoutRoomRequestJoinUrl(breakoutRoomId: $breakoutRoomId) }",
+                json!({ "breakoutRoomId": room_id }),
+            )
+            .await?;
+
+        let join_url = resp
+            .pointer("/data/breakoutRoomRequestJoinUrl")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let (room_name, fallback_url) = {
+            let s = self.shared.read().await;
+            s.breakout_rooms
+                .iter()
+                .find(|r| r.id == room_id)
+                .map(|r| (r.name.clone(), r.join_url.clone()))
+                .unwrap_or_else(|| (room_id.to_string(), None))
+        };
+        let url = join_url
+            .or(fallback_url)
+            .ok_or_else(|| BbbError::Breakout(format!("No join URL returned for room {room_id}")))?;
+
+        self.shared.write().await.active_breakout_id = Some(room_id.to_string());
+        let _ = self.events_tx.send(BbbEvent::BreakoutRoomJoined {
+            room_id: room_id.to_string(),
+            room_name: room_name.clone(),
+        });
+        Ok((room_name, url))
+    }
+
+    pub async fn leave_breakout_room(&self) -> Result<()> {
+        let active = self.shared.write().await.active_breakout_id.take();
+        if active.is_some() {
+            let _ = self.events_tx.send(BbbEvent::BreakoutRoomLeft);
+        }
+        Ok(())
+    }
+
+    pub async fn close_all_breakout_rooms(&self) -> Result<()> {
+        self.execute_mutation(
+            "mutation BreakoutRoomEndAll { breakoutRoomEndAll }",
+            json!({}),
+        )
+        .await?;
+        self.shared.write().await.active_breakout_id = None;
+        Ok(())
+    }
+
+    pub async fn extend_breakout_rooms(&self, extra_minutes: u32) -> Result<()> {
+        self.execute_mutation(
+            "mutation BreakoutRoomExtendTime($extraMinutes: Int!) { breakoutRoomExtendTime(extraMinutes: $extraMinutes) }",
+            json!({ "extraMinutes": extra_minutes }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn send_breakout_broadcast(&self, message: &str) -> Result<()> {
+        self.execute_mutation(
+            "mutation BreakoutRoomSendMessageToAll($message: String!) { breakoutRoomSendMessageToAll(message: $message) }",
+            json!({ "message": message }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn current_slide(&self) -> Option<BbbPresentationSlide> {
+        self.shared.read().await.current_slide.clone()
+    }
+
+    pub async fn leave(&self) -> Result<()> {
+        if self.conn.lock().await.is_some() {
+            let _ = self
+                .execute_mutation("mutation UserLeaveMeeting { userLeaveMeeting }", json!({}))
+                .await;
+        }
+        if let Some(c) = self.conn.lock().await.take() {
+            c.task.abort();
+        }
+        let _ = self.events_tx.send(BbbEvent::StateChanged(BbbState::Left));
+        Ok(())
+    }
+}
+
+async fn handle_graphql_frame(
+    frame: &Value,
+    events_tx: &broadcast::Sender<BbbEvent>,
+    shared: &Arc<RwLock<SharedBbbState>>,
+    pending_mutations: &PendingMutations,
+    http: &Client,
+    origin: &str,
+) {
+    let msg_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
+    let id = frame.get("id").and_then(Value::as_str).unwrap_or("");
+
+    if msg_type == "next"
+        && let Some(tx) = pending_mutations.lock().await.remove(id)
+    {
+        let payload = frame.get("payload").cloned().unwrap_or(Value::Null);
+        if let Some(errs) = payload.get("errors").and_then(Value::as_array)
+            && !errs.is_empty()
+        {
+            let _ = tx.send(Err(BbbError::GraphQl(errs[0].to_string())));
+        } else {
+            let _ = tx.send(Ok(payload));
+        }
+        return;
+    }
+
+    if msg_type == "error"
+        && let Some(tx) = pending_mutations.lock().await.remove(id)
+    {
+        let _ = tx.send(Err(BbbError::GraphQl(frame.to_string())));
+        return;
+    }
+
+    if msg_type != "next" {
+        return;
+    }
+
+    let Some(data) = frame.pointer("/payload/data") else {
+        return;
+    };
+
+    // 1. `user_current` -> Lobby / Connected / Denied + Moderator status
+    if let Some(arr) = data.get("user_current").and_then(Value::as_array)
+        && let Some(u) = arr.first()
+    {
+        let uid = u.get("userId").and_then(Value::as_str).map(str::to_string);
+        let role = u.get("role").and_then(Value::as_str).unwrap_or("VIEWER");
+        let guest_status = u.get("guestStatus").and_then(Value::as_str).unwrap_or("ALLOW");
+        let logged_out = u.get("loggedOut").and_then(Value::as_bool).unwrap_or(false);
+
+        let new_state = if logged_out {
+            BbbState::Left
+        } else if guest_status.eq_ignore_ascii_case("WAIT") {
+            BbbState::InLobby
+        } else if guest_status.eq_ignore_ascii_case("DENY") {
+            BbbState::Denied {
+                reason: "Denied by moderator in BigBlueButton waiting room".into(),
+            }
+        } else {
+            BbbState::Connected
+        };
+
+        let changed = {
+            let mut s = shared.write().await;
+            s.self_user_id = uid;
+            s.is_moderator = role.eq_ignore_ascii_case("MODERATOR");
+            if s.state.as_ref() != Some(&new_state) {
+                s.state = Some(new_state.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let _ = events_tx.send(BbbEvent::StateChanged(new_state));
+        }
+    }
+
+    // 2. `user` -> Participant roster diff
+    if let Some(users) = data.get("user").and_then(Value::as_array) {
+        let mut new_map = HashMap::new();
+        for u in users {
+            let Some(uid) = u.get("userId").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = u.get("name").and_then(Value::as_str).unwrap_or("Guest");
+            let role_str = u.get("role").and_then(Value::as_str).unwrap_or("VIEWER");
+            let presenter = u.get("presenter").and_then(Value::as_bool).unwrap_or(false);
+            let role = if role_str.eq_ignore_ascii_case("MODERATOR") {
+                BbbRole::Moderator
+            } else if presenter {
+                BbbRole::Presenter
+            } else {
+                BbbRole::Viewer
+            };
+            let audio_muted = u
+                .pointer("/voice/muted")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let video_active = u
+                .get("cameras")
+                .and_then(Value::as_array)
+                .is_some_and(|c| !c.is_empty());
+            let hand_raised = u.get("raiseHand").and_then(Value::as_bool).unwrap_or(false);
+            new_map.insert(
+                uid.to_string(),
+                BbbParticipant {
+                    id: uid.to_string(),
+                    display_name: name.to_string(),
+                    role,
+                    audio_muted,
+                    video_active,
+                    hand_raised,
+                },
+            );
+        }
+
+        let mut events_to_send = Vec::new();
+        {
+            let mut s = shared.write().await;
+            for old_id in s.participants.keys() {
+                if !new_map.contains_key(old_id) {
+                    events_to_send.push(BbbEvent::ParticipantLeft { id: old_id.clone() });
+                }
+            }
+            for (uid, p) in &new_map {
+                match s.participants.get(uid) {
+                    None => events_to_send.push(BbbEvent::ParticipantJoined(p.clone())),
+                    Some(prev) if prev != p => {
+                        events_to_send.push(BbbEvent::ParticipantUpdated(p.clone()))
+                    }
+                    _ => {}
+                }
+            }
+            s.participants = new_map;
+        }
+        for ev in events_to_send {
+            let _ = events_tx.send(ev);
+        }
+    }
+
+    // 3. `chat_message_public`
+    if let Some(msgs) = data.get("chat_message_public").and_then(Value::as_array) {
+        let mut to_emit = Vec::new();
+        {
+            let mut s = shared.write().await;
+            let self_uid = s.self_user_id.clone();
+            for m in msgs {
+                let Some(mid) = m.get("messageId").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !s.seen_chat_ids.insert(mid.to_string()) {
+                    continue;
+                }
+                let sender_id = m
+                    .get("senderId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let sender_name = m
+                    .get("senderName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Participant")
+                    .to_string();
+                let text = m
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let ts = m
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(Utc::now);
+                let is_self = self_uid.as_deref() == Some(sender_id.as_str());
+                to_emit.push(BbbChatMessage {
+                    id: mid.to_string(),
+                    sender_id,
+                    sender_name,
+                    text,
+                    timestamp: ts,
+                    is_self,
+                });
+            }
+        }
+        for chat in to_emit {
+            let _ = events_tx.send(BbbEvent::ChatReceived(chat));
+        }
+    }
+
+    // 4. `user_typing_public`
+    if let Some(typers) = data.get("user_typing_public").and_then(Value::as_array) {
+        for t in typers {
+            let name = t
+                .pointer("/user/name")
+                .and_then(Value::as_str)
+                .unwrap_or("Someone")
+                .to_string();
+            let is_typing = t.get("isTyping").and_then(Value::as_bool).unwrap_or(true);
+            let _ = events_tx.send(BbbEvent::TypingStatus {
+                participant_name: name,
+                is_typing,
+            });
+        }
+    }
+
+    // 5. `pres_page_curr` (Read-only Presentation Slide)
+    if let Some(pages) = data.get("pres_page_curr").and_then(Value::as_array) {
+        if let Some(p) = pages.first() {
+            let pres_id = p
+                .get("presentationId")
+                .and_then(Value::as_str)
+                .unwrap_or("pres-1")
+                .to_string();
+            let pres_name = p
+                .get("presentationName")
+                .and_then(Value::as_str)
+                .unwrap_or("Presentation")
+                .to_string();
+            let page_num = p.get("num").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let total_pages = p.get("totalPages").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let width = p.get("width").and_then(Value::as_f64).unwrap_or(1280.0);
+            let height = p.get("height").and_then(Value::as_f64).unwrap_or(720.0);
+            let raw_url = p
+                .get("svgUrl")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|u| {
+                    if u.starts_with("http://") || u.starts_with("https://") {
+                        u.to_string()
+                    } else {
+                        format!("{origin}{u}")
+                    }
+                });
+            let fetched = if let Some(ref url) = raw_url
+                && let Ok(resp) = http.get(url).send().await
+                && resp.status().is_success()
+            {
+                resp.bytes().await.ok().map(|b| b.to_vec())
+            } else {
+                None
+            };
+
+            let slide = {
+                let mut s = shared.write().await;
+                let prev_ann = s
+                    .current_slide
+                    .as_ref()
+                    .filter(|sl| sl.presentation_id == pres_id && sl.page_num == page_num)
+                    .map(|sl| sl.annotations.clone())
+                    .unwrap_or_default();
+                let sl = BbbPresentationSlide {
+                    presentation_id: pres_id,
+                    presentation_name: pres_name,
+                    page_num,
+                    total_pages,
+                    image_url: raw_url,
+                    image_bytes: fetched,
+                    width,
+                    height,
+                    annotations: prev_ann,
+                };
+                s.current_slide = Some(sl.clone());
+                sl
+            };
+            let _ = events_tx.send(BbbEvent::PresentationUpdated(slide));
+        } else {
+            shared.write().await.current_slide = None;
+            let _ = events_tx.send(BbbEvent::PresentationCleared);
+        }
+    }
+
+    // 6. `pres_annotation_curr` (Read-only tldraw v2 Whiteboard Annotations)
+    if let Some(anns) = data.get("pres_annotation_curr").and_then(Value::as_array) {
+        let updated_slide = {
+            let mut s = shared.write().await;
+            if let Some(sl) = s.current_slide.as_mut() {
+                let sw = sl.width;
+                let sh = sl.height;
+                let mut shapes = Vec::new();
+                for a in anns {
+                    let aid = a.get("annotationId").and_then(Value::as_str).unwrap_or("");
+                    if let Some(info) = a.get("annotationInfo")
+                        && let Some(shape) = parse_tldraw_annotation(aid, info, sw, sh)
+                    {
+                        shapes.push(shape);
+                    }
+                }
+                sl.annotations = shapes;
+                Some(sl.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(sl) = updated_slide {
+            let _ = events_tx.send(BbbEvent::PresentationUpdated(sl));
+        }
+    }
+
+    // 7. `breakoutRoom`
+    if let Some(rooms_val) = data.get("breakoutRoom").and_then(Value::as_array) {
+        let mut rooms = Vec::new();
+        for r in rooms_val {
+            let Some(rid) = r.get("breakoutRoomId").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = r
+                .get("shortName")
+                .and_then(Value::as_str)
+                .unwrap_or("Breakout Room")
+                .to_string();
+            let sequence = r.get("sequence").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let duration_secs = r
+                .get("durationInSeconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(900) as u32;
+            let remaining_secs = r
+                .get("timeRemaining")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let is_free_join = r.get("isFreeJoin").and_then(Value::as_bool).unwrap_or(true);
+            let join_url = r
+                .get("joinURL")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let participants = r
+                .get("participants")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            let uid = p.get("userId").and_then(Value::as_str)?.to_string();
+                            let pname = p
+                                .pointer("/user/name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Participant")
+                                .to_string();
+                            Some(BbbBreakoutParticipant {
+                                user_id: uid,
+                                display_name: pname,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            rooms.push(BbbBreakoutRoom {
+                id: rid.to_string(),
+                name,
+                sequence,
+                duration_secs,
+                remaining_secs,
+                is_free_join,
+                join_url,
+                participants,
+            });
+        }
+        shared.write().await.breakout_rooms = rooms.clone();
+        let _ = events_tx.send(BbbEvent::BreakoutRoomsUpdated(rooms));
+    }
+
+    // 8. `screenshare`
+    if let Some(ss) = data.get("screenshare").and_then(Value::as_array) {
+        let active = ss.first();
+        let mut s = shared.write().await;
+        if let Some(item) = active {
+            if !s.seen_screenshare {
+                s.seen_screenshare = true;
+                let presenter_id = item
+                    .get("presenterId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("presenter")
+                    .to_string();
+                let presenter_name = item
+                    .get("presenterName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Presenter")
+                    .to_string();
+                let _ = events_tx.send(BbbEvent::ScreenShareStarted {
+                    presenter_id,
+                    presenter_name,
+                });
+            }
+        } else if s.seen_screenshare {
+            s.seen_screenshare = false;
+            let _ = events_tx.send(BbbEvent::ScreenShareStopped {
+                presenter_id: "presenter".into(),
+            });
+        }
+    }
+
+    debug!(sub_id = id, "Processed BBB 3.0 GraphQL frame");
+}
+
+fn urlencoding_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}

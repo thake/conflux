@@ -2,9 +2,9 @@ use crate::theme::{make_dock_button, DockStyle};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Box as GtkBox, Button, CheckButton, ContentFit, EmojiChooser, EventControllerMotion, Label,
-    ListBox, MenuButton, Orientation, Overflow, Overlay, Paned, Picture, ScrolledWindow, Separator,
-    Stack, StackTransitionType, TextBuffer, TextView, WrapMode,
+    Box as GtkBox, Button, CheckButton, ContentFit, EmojiChooser, Entry, EventControllerMotion,
+    Label, ListBox, MenuButton, Orientation, Overflow, Overlay, Paned, Picture, ScrolledWindow,
+    Separator, Stack, StackTransitionType, TextBuffer, TextView, WrapMode,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -28,12 +28,23 @@ pub(crate) struct MeetingView {
     pub(crate) chat_send_btn: Button,
     pub(crate) typing_label: Label,
     pub(crate) participants_list: ListBox,
+    pub(crate) breakouts_list: ListBox,
+    pub(crate) breakout_controls_box: GtkBox,
+    pub(crate) breakout_active_banner: GtkBox,
+    pub(crate) breakout_active_label: Label,
+    pub(crate) breakout_leave_btn: Button,
+    pub(crate) breakout_create_btn: Button,
+    pub(crate) breakout_extend_btn: Button,
+    pub(crate) breakout_close_all_btn: Button,
+    pub(crate) breakout_broadcast_entry: Entry,
+    pub(crate) breakout_broadcast_btn: Button,
     pub(crate) controls_wrap: GtkBox,
     pub(crate) mic_btn: Button,
     pub(crate) speaker_btn: Button,
     pub(crate) cam_btn: Button,
     pub(crate) share_btn: Button,
     pub(crate) people_dock_btn: Button,
+    pub(crate) breakouts_dock_btn: Button,
     pub(crate) sidebar_dock_btn: Button,
     pub(crate) leave_btn: Button,
 }
@@ -307,8 +318,77 @@ impl MeetingView {
             .child(&participants_list)
             .build();
 
+        // Breakouts tab (capability-driven: shown only when backend advertises `breakout_rooms`)
+        let breakouts_tab = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(8)
+            .vexpand(true)
+            .build();
+
+        let breakout_active_banner = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(6)
+            .visible(false)
+            .build();
+        let breakout_active_label = Label::builder()
+            .label("In Breakout Room")
+            .xalign(0.0)
+            .hexpand(true)
+            .css_classes(["heading"])
+            .build();
+        let breakout_leave_btn = Button::with_label("Return");
+        breakout_active_banner.append(&breakout_active_label);
+        breakout_active_banner.append(&breakout_leave_btn);
+
+        let breakout_controls_box = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(6)
+            .visible(false)
+            .build();
+        let breakout_btn_row = GtkBox::new(Orientation::Horizontal, 6);
+        let breakout_create_btn = Button::builder()
+            .label("Create 3 Rooms")
+            .css_classes(["suggested-action"])
+            .hexpand(true)
+            .build();
+        let breakout_extend_btn = Button::with_label("+5m");
+        let breakout_close_all_btn = Button::builder()
+            .label("Close All")
+            .css_classes(["destructive-action"])
+            .build();
+        breakout_btn_row.append(&breakout_create_btn);
+        breakout_btn_row.append(&breakout_extend_btn);
+        breakout_btn_row.append(&breakout_close_all_btn);
+
+        let breakout_broadcast_row = GtkBox::new(Orientation::Horizontal, 6);
+        let breakout_broadcast_entry = Entry::builder()
+            .placeholder_text("Broadcast to all breakouts…")
+            .hexpand(true)
+            .build();
+        let breakout_broadcast_btn = Button::with_label("Send");
+        breakout_broadcast_row.append(&breakout_broadcast_entry);
+        breakout_broadcast_row.append(&breakout_broadcast_btn);
+
+        breakout_controls_box.append(&breakout_btn_row);
+        breakout_controls_box.append(&breakout_broadcast_row);
+        breakout_controls_box.append(&Separator::new(Orientation::Horizontal));
+
+        let breakouts_list = ListBox::builder()
+            .selection_mode(gtk4::SelectionMode::None)
+            .css_classes(["chat-list"])
+            .build();
+        let breakouts_scroll = ScrolledWindow::builder()
+            .vexpand(true)
+            .child(&breakouts_list)
+            .build();
+
+        breakouts_tab.append(&breakout_active_banner);
+        breakouts_tab.append(&breakout_controls_box);
+        breakouts_tab.append(&breakouts_scroll);
+
         sidebar_stack.add_titled(&chat_tab, Some("chat"), "Chat");
         sidebar_stack.add_titled(&participants_scroll, Some("people"), "People");
+        sidebar_stack.add_titled(&breakouts_tab, Some("breakouts"), "Breakouts");
 
         sidebar.append(&sidebar_header);
         sidebar.append(&Separator::new(Orientation::Horizontal));
@@ -357,6 +437,13 @@ impl MeetingView {
             "Toggle participant list",
             DockStyle::Normal,
         );
+        let breakouts_dock_btn = make_dock_button(
+            "view-grid-symbolic",
+            "Breakouts",
+            "Breakout rooms & controls",
+            DockStyle::Normal,
+        );
+        breakouts_dock_btn.set_visible(false);
         let sidebar_dock_btn = make_dock_button(
             "chat-message-new-symbolic",
             "Chat",
@@ -376,6 +463,7 @@ impl MeetingView {
         controls.append(&Separator::new(Orientation::Vertical));
         controls.append(&share_btn);
         controls.append(&people_dock_btn);
+        controls.append(&breakouts_dock_btn);
         controls.append(&sidebar_dock_btn);
         controls.append(&Separator::new(Orientation::Vertical));
         controls.append(&leave_btn);
@@ -446,12 +534,23 @@ impl MeetingView {
             chat_send_btn,
             typing_label,
             participants_list,
+            breakouts_list,
+            breakout_controls_box,
+            breakout_active_banner,
+            breakout_active_label,
+            breakout_leave_btn,
+            breakout_create_btn,
+            breakout_extend_btn,
+            breakout_close_all_btn,
+            breakout_broadcast_entry,
+            breakout_broadcast_btn,
             controls_wrap,
             mic_btn,
             speaker_btn,
             cam_btn,
             share_btn,
             people_dock_btn,
+            breakouts_dock_btn,
             sidebar_dock_btn,
             leave_btn,
         }

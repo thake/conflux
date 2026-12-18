@@ -1,0 +1,269 @@
+//! Skype for Business Server 2019 adapter implementing [`MeetingProvider`] and [`MeetingBackend`].
+
+use crate::protocol::{
+    BackendProbeReport, Capabilities, ConferenceChatMessage, ConferenceEvent,
+    ConferenceParticipant, ConferenceRole, ConferenceState, CoreError, CoreResult, MeetingBackend,
+    MeetingProvider,
+};
+use async_trait::async_trait;
+use conflux_sfb::{MeetingClient, MeetingEvent, MeetingState, MeetingUrl, ParticipantRole};
+use tokio::sync::broadcast;
+
+pub fn sfb_capabilities() -> Capabilities {
+    Capabilities {
+        audio: true,
+        video: true,
+        screenshare: true,
+        chat: true,
+        typing_indicator: true,
+        breakout_rooms: false,
+        breakout_control: false,
+        presentation_view: false,
+        raise_hand: false,
+        polls: false,
+    }
+}
+
+pub struct SfbProvider;
+
+impl MeetingProvider for SfbProvider {
+    fn protocol_id(&self) -> &'static str {
+        "sfb"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Skype for Business 2019"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        sfb_capabilities()
+    }
+
+    fn matches_url(&self, url: &str) -> u8 {
+        let lower = url.trim().to_ascii_lowercase();
+        if lower.starts_with("lync15://") || lower.starts_with("sfb://") {
+            return 100;
+        }
+        // Avoid claiming obvious BigBlueButton URLs
+        if lower.contains("/html5client")
+            || lower.contains("/bigbluebutton/")
+            || lower.contains("sessiontoken=")
+            || lower.contains("/b/")
+        {
+            return 0;
+        }
+        if MeetingUrl::parse(url).is_ok() {
+            if lower.contains("meet.") || lower.contains("lync") {
+                return 80;
+            }
+            return 40;
+        }
+        0
+    }
+
+    fn create_backend(&self) -> CoreResult<Box<dyn MeetingBackend>> {
+        Ok(Box::new(SfbBackend::new()?))
+    }
+}
+
+pub struct SfbBackend {
+    client: MeetingClient,
+    events_tx: broadcast::Sender<ConferenceEvent>,
+    bridge_task: tokio::task::JoinHandle<()>,
+}
+
+impl SfbBackend {
+    pub fn new() -> CoreResult<Self> {
+        let client = MeetingClient::new().map_err(|e| CoreError::Protocol(e.to_string()))?;
+        let mut sfb_rx = client.subscribe();
+        let (events_tx, _) = broadcast::channel(256);
+        let tx = events_tx.clone();
+        let bridge_task = tokio::spawn(async move {
+            while let Ok(ev) = sfb_rx.recv().await {
+                if let Some(mapped) = map_sfb_event(ev) {
+                    let _ = tx.send(mapped);
+                }
+            }
+        });
+        Ok(Self {
+            client,
+            events_tx,
+            bridge_task,
+        })
+    }
+
+    pub fn inner(&self) -> &MeetingClient {
+        &self.client
+    }
+
+    pub fn inner_mut(&mut self) -> &mut MeetingClient {
+        &mut self.client
+    }
+}
+
+impl Drop for SfbBackend {
+    fn drop(&mut self) {
+        self.bridge_task.abort();
+    }
+}
+
+fn map_sfb_event(ev: MeetingEvent) -> Option<ConferenceEvent> {
+    match ev {
+        MeetingEvent::StateChanged(s) => Some(ConferenceEvent::StateChanged(match s {
+            MeetingState::Disconnected => ConferenceState::Idle,
+            MeetingState::Resolving | MeetingState::Joining => ConferenceState::Connecting,
+            MeetingState::InLobby { .. } => ConferenceState::InLobby,
+            MeetingState::Connected => ConferenceState::Connected,
+            MeetingState::Denied { reason } => ConferenceState::Denied { reason },
+            MeetingState::Left => ConferenceState::Left,
+        })),
+        MeetingEvent::ParticipantJoined(p) => {
+            Some(ConferenceEvent::ParticipantJoined(ConferenceParticipant {
+                id: p.id,
+                display_name: p.display_name,
+                role: match p.role {
+                    ParticipantRole::Organizer => ConferenceRole::Organizer,
+                    ParticipantRole::Presenter => ConferenceRole::Presenter,
+                    ParticipantRole::Attendee => ConferenceRole::Attendee,
+                    ParticipantRole::Guest => ConferenceRole::Guest,
+                },
+                in_lobby: p.in_lobby,
+                audio_muted: p.audio_muted,
+                video_active: p.video_active,
+                screen_sharing: p.screen_sharing,
+                hand_raised: false,
+            }))
+        }
+        MeetingEvent::ParticipantUpdated(p) => {
+            Some(ConferenceEvent::ParticipantUpdated(ConferenceParticipant {
+                id: p.id,
+                display_name: p.display_name,
+                role: match p.role {
+                    ParticipantRole::Organizer => ConferenceRole::Organizer,
+                    ParticipantRole::Presenter => ConferenceRole::Presenter,
+                    ParticipantRole::Attendee => ConferenceRole::Attendee,
+                    ParticipantRole::Guest => ConferenceRole::Guest,
+                },
+                in_lobby: p.in_lobby,
+                audio_muted: p.audio_muted,
+                video_active: p.video_active,
+                screen_sharing: p.screen_sharing,
+                hand_raised: false,
+            }))
+        }
+        MeetingEvent::ParticipantLeft { participant_id } => {
+            Some(ConferenceEvent::ParticipantLeft { id: participant_id })
+        }
+        MeetingEvent::ChatReceived(m) => {
+            Some(ConferenceEvent::ChatReceived(ConferenceChatMessage {
+                id: m.id,
+                sender_id: m.sender_id,
+                sender_name: m.sender_name,
+                text: m.text,
+                timestamp: m.timestamp,
+                is_self: m.is_self,
+            }))
+        }
+        MeetingEvent::TypingStatus {
+            participant_name,
+            is_typing,
+        } => Some(ConferenceEvent::TypingStatus {
+            participant_name,
+            is_typing,
+        }),
+        MeetingEvent::ScreenShareStarted {
+            presenter_id,
+            presenter_name,
+        } => Some(ConferenceEvent::ScreenShareStarted {
+            presenter_id,
+            presenter_name,
+        }),
+        MeetingEvent::ScreenShareStopped { presenter_id } => {
+            Some(ConferenceEvent::ScreenShareStopped { presenter_id })
+        }
+        MeetingEvent::Error(e) => Some(ConferenceEvent::Error(e)),
+        _ => None,
+    }
+}
+
+#[async_trait]
+impl MeetingBackend for SfbBackend {
+    fn protocol_id(&self) -> &'static str {
+        "sfb"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Skype for Business 2019"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        sfb_capabilities()
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<ConferenceEvent> {
+        self.events_tx.subscribe()
+    }
+
+    async fn probe(&self, url: &str) -> CoreResult<BackendProbeReport> {
+        let report = self
+            .client
+            .probe(url)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))?;
+        let host = report
+            .launcher
+            .server_fqdn
+            .clone()
+            .unwrap_or_else(|| report.meeting_url.host.clone());
+        let build = report
+            .launcher
+            .server_build
+            .as_deref()
+            .unwrap_or("unknown");
+        let summary = format!(
+            "SfB 2019 {} ({}) | valid={} | LWA={} | organizer={}",
+            host,
+            build,
+            report.launcher.valid_meeting,
+            report.launcher.is_lwa_enabled,
+            report.meeting_url.organizer,
+        );
+        Ok(BackendProbeReport {
+            protocol_id: "sfb".into(),
+            protocol_name: "Skype for Business 2019".into(),
+            normalized_url: report.meeting_url.raw,
+            server_host: host,
+            summary,
+            capabilities: sfb_capabilities(),
+        })
+    }
+
+    async fn join(&mut self, url: &str, display_name: &str) -> CoreResult<()> {
+        self.client
+            .join(url, display_name)
+            .await
+            .map_err(|e| CoreError::Auth(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn send_chat(&self, text: &str) -> CoreResult<()> {
+        self.client
+            .send_chat(text)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn send_typing(&self) -> CoreResult<()> {
+        self.client
+            .send_typing_indicator()
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn leave(&mut self) -> CoreResult<()> {
+        self.client
+            .leave()
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+}

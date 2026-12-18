@@ -25,6 +25,7 @@ async-channel = "2"
 
 [dev-dependencies]
 conflux-sfb-mock = { path = "../conflux-sfb-mock" }
+conflux-bbb = { path = "../conflux-bbb" }
 
 [package.metadata.deb]
 name = "conflux"

@@ -1,14 +1,40 @@
 //! Headless call & media-signaling orchestration shared by `conflux-ui` and `conflux-cli`.
 //!
-//! Owns the protocol + media glue between [`conflux_sfb`] (UCWA, `libnice`, SDP,
-//! ICE-TCP `x-data`) and [`conflux_media`] (GStreamer SRTP, `[MS-RTP]` VSR RTCP,
-//! `ironrdp` screen share viewer & sharer) so frontends stay thin and free of
-//! duplicated negotiation boilerplate.
+//! Provides:
+//! - Protocol-agnostic conferencing abstractions ([`protocol`]) with compile-time Cargo feature
+//!   flags (`protocol-sfb`, `protocol-bbb`) and runtime [`ProtocolRegistry`] auto-detection.
+//! - Media bridge helpers (`start_av_negotiation`, `activate_av_bridges`, `run_appsharing_session`).
 
+pub mod protocol;
+#[cfg(feature = "protocol-bbb")]
+pub mod bbb_backend;
+#[cfg(feature = "protocol-sfb")]
+pub mod sfb_backend;
+
+pub use protocol::{
+    BackendProbeReport, BreakoutController, BreakoutJoinTarget, BreakoutParticipant, BreakoutRoom,
+    Capabilities, ConferenceChatMessage, ConferenceEvent, ConferenceParticipant, ConferenceRole,
+    ConferenceState, CoreError, CoreResult, CreateBreakoutRoomsRequest, MeetingBackend,
+    MeetingProvider, PresentationSlide, PresentationViewer, ProtocolRegistry, WhiteboardColor,
+    WhiteboardShape, WhiteboardShapeKind,
+};
+
+/// Creates a [`ProtocolRegistry`] populated with all compiled-in conferencing protocol providers.
+pub fn default_registry() -> ProtocolRegistry {
+    let mut reg = ProtocolRegistry::new();
+    #[cfg(feature = "protocol-sfb")]
+    reg.register(Box::new(sfb_backend::SfbProvider));
+    #[cfg(feature = "protocol-bbb")]
+    reg.register(Box::new(bbb_backend::BbbProvider));
+    reg
+}
+
+#[cfg(feature = "protocol-sfb")]
 use conflux_media::{
     build_ms_rtp_vsr_rtcp, spawn_rdp_sharer, spawn_rdp_viewer, RdpFrame, SrtpEndpointConfig,
     SrtpRtcpBridge, MS_RTP_VSR_SOURCE_ANY,
 };
+#[cfg(feature = "protocol-sfb")]
 use conflux_sfb::{
     connect_appsharing_xdata, parse_sdp_answer, parse_sdp_sections, AppSharingOffer,
     AppSharingRole, MediaRelayAccessToken, MeetingClient, NiceIceSession, Result, SfbError,

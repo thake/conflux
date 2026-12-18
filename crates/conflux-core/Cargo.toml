@@ -4,8 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["protocol-sfb", "protocol-bbb"]
+protocol-sfb = ["dep:conflux-sfb"]
+protocol-bbb = ["dep:conflux-bbb"]
+
 [dependencies]
-conflux-sfb.workspace = true
+conflux-sfb = { workspace = true, optional = true }
+conflux-bbb = { workspace = true, optional = true }
 conflux-media.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+serde.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+async-trait = "0.1"

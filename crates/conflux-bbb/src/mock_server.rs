@@ -1,0 +1,455 @@
+//! In-process BigBlueButton 3.0+ GraphQL-over-WebSocket (`graphql-transport-ws`) mock server.
+//!
+//! Supports:
+//! - Greenlight room join redirect (`GET /b/{slug}` -> `/html5client/?sessionToken=...`)
+//! - `graphql-transport-ws` over `GET /graphql` (`connection_init` -> `connection_ack`)
+//! - Waiting room (`WAIT` -> `ALLOW` or `DENY`), participant roster, public chat & typing
+//! - Read-only presentation slide + `tldraw` v2 whiteboard annotations
+//! - Full interactive **Breakout Rooms** (`breakoutRoomCreate`, `breakoutRoomRequestJoinUrl`,
+//!   `breakoutRoomExtendTime`, `breakoutRoomSendMessageToAll`, `breakoutRoomEndAll`).
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Redirect};
+use axum::routing::get;
+use axum::Router;
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, RwLock};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct BbbMockConfig {
+    pub lobby_delay: Duration,
+    pub deny_lobby: bool,
+    pub moderator: bool,
+    pub include_initial_slide: bool,
+}
+
+impl Default for BbbMockConfig {
+    fn default() -> Self {
+        Self {
+            lobby_delay: Duration::from_millis(60),
+            deny_lobby: false,
+            moderator: true,
+            include_initial_slide: true,
+        }
+    }
+}
+
+struct MockRoomState {
+    base_url: String,
+    config: BbbMockConfig,
+    messages: Vec<Value>,
+    breakout_rooms: Vec<Value>,
+    broadcasts: Vec<String>,
+    change_tx: broadcast::Sender<()>,
+}
+
+pub struct RunningBbbMockServer {
+    pub addr: SocketAddr,
+    pub base_url: String,
+    state: Arc<RwLock<MockRoomState>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl RunningBbbMockServer {
+    pub fn greenlight_url(&self) -> String {
+        format!("{}/b/demo-room-30", self.base_url)
+    }
+
+    pub fn direct_url(&self, token: &str) -> String {
+        format!("{}/html5client/?sessionToken={token}", self.base_url)
+    }
+
+    pub async fn breakout_broadcasts(&self) -> Vec<String> {
+        self.state.read().await.broadcasts.clone()
+    }
+
+    pub fn shutdown(self) {
+        self.handle.abort();
+    }
+}
+
+pub async fn start_bbb_mock_server(
+    bind_addr: SocketAddr,
+    config: BbbMockConfig,
+) -> std::io::Result<RunningBbbMockServer> {
+    let listener = TcpListener::bind(bind_addr).await?;
+    let addr = listener.local_addr()?;
+    let base_url = format!("http://{addr}");
+    let (change_tx, _) = broadcast::channel(64);
+
+    let state = Arc::new(RwLock::new(MockRoomState {
+        base_url: base_url.clone(),
+        config,
+        messages: Vec::new(),
+        breakout_rooms: Vec::new(),
+        broadcasts: Vec::new(),
+        change_tx,
+    }));
+
+    let app = Router::new()
+        .route("/b/{slug}", get(greenlight_redirect))
+        .route("/html5client/", get(|| async { "BigBlueButton 3.0 HTML5" }))
+        .route("/graphql", get(graphql_ws_handler))
+        .with_state(Arc::clone(&state));
+
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    Ok(RunningBbbMockServer {
+        addr,
+        base_url,
+        state,
+        handle,
+    })
+}
+
+async fn greenlight_redirect(
+    State(state): State<Arc<RwLock<MockRoomState>>>,
+    Path(slug): Path<String>,
+) -> impl IntoResponse {
+    let base = state.read().await.base_url.clone();
+    let tok = format!("tok-{slug}-{}", Uuid::new_v4());
+    Redirect::temporary(&format!("{base}/html5client/?sessionToken={tok}"))
+}
+
+async fn graphql_ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<RwLock<MockRoomState>>>,
+) -> impl IntoResponse {
+    ws.protocols(["graphql-transport-ws"])
+        .on_upgrade(move |socket| handle_ws(socket, state))
+        .into_response()
+        .tap_header()
+}
+
+trait TapHeader {
+    fn tap_header(self) -> Self;
+}
+impl TapHeader for axum::response::Response {
+    fn tap_header(mut self) -> Self {
+        let _ = self.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+        self
+    }
+}
+
+async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
+    let (mut sink, mut stream) = socket.split();
+    let mut change_rx = state.read().await.change_tx.subscribe();
+    let user_id = format!("w_{}", &Uuid::new_v4().to_string()[..8]);
+    let mut display_name = "BBB Guest".to_string();
+
+    // Wait for connection_init
+    while let Some(Ok(msg)) = stream.next().await {
+        if let Message::Text(txt) = msg
+            && let Ok(v) = serde_json::from_str::<Value>(&txt)
+            && v.get("type").and_then(Value::as_str) == Some("connection_init")
+        {
+            if let Some(n) = v.pointer("/payload/headers/X-ClientName").and_then(Value::as_str) {
+                display_name = n.to_string();
+            }
+            let _ = sink
+                .send(Message::Text(json!({ "type": "connection_ack" }).to_string().into()))
+                .await;
+            break;
+        }
+    }
+
+    let (cfg, base_url) = {
+        let s = state.read().await;
+        (s.config.clone(), s.base_url.clone())
+    };
+    let role = if cfg.moderator { "MODERATOR" } else { "VIEWER" };
+
+    // Emit initial WAIT state, then ALLOW / DENY after lobby_delay
+    let wait_msg = json!({
+        "id": "sub-user-current",
+        "type": "next",
+        "payload": {
+            "data": {
+                "user_current": [{
+                    "userId": user_id,
+                    "name": display_name,
+                    "role": role,
+                    "guestStatus": "WAIT",
+                    "loggedOut": false,
+                    "presenter": cfg.moderator
+                }]
+            }
+        }
+    });
+    let _ = sink.send(Message::Text(wait_msg.to_string().into())).await;
+
+    let (admit_tx, mut admit_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        tokio::time::sleep(cfg.lobby_delay).await;
+        let _ = admit_tx.send(());
+    });
+
+    let mut admitted = false;
+
+    loop {
+        tokio::select! {
+            Ok(()) = &mut admit_rx, if !admitted => {
+                admitted = true;
+                let status = if cfg.deny_lobby { "DENY" } else { "ALLOW" };
+                let _ = sink.send(Message::Text(json!({
+                    "id": "sub-user-current",
+                    "type": "next",
+                    "payload": {
+                        "data": {
+                            "user_current": [{
+                                "userId": user_id,
+                                "name": display_name,
+                                "role": role,
+                                "guestStatus": status,
+                                "loggedOut": false,
+                                "presenter": cfg.moderator
+                            }]
+                        }
+                    }
+                }).to_string().into())).await;
+
+                if !cfg.deny_lobby {
+                    // Push initial roster
+                    let _ = sink.send(Message::Text(json!({
+                        "id": "sub-users",
+                        "type": "next",
+                        "payload": {
+                            "data": {
+                                "user": [
+                                    {
+                                        "userId": "mod-1",
+                                        "name": "Prof. Ada Lovelace",
+                                        "role": "MODERATOR",
+                                        "presenter": true,
+                                        "raiseHand": false,
+                                        "voice": { "muted": false },
+                                        "cameras": [{ "streamId": "cam-1" }]
+                                    },
+                                    {
+                                        "userId": user_id,
+                                        "name": display_name,
+                                        "role": role,
+                                        "presenter": cfg.moderator,
+                                        "raiseHand": false,
+                                        "voice": { "muted": true },
+                                        "cameras": []
+                                    }
+                                ]
+                            }
+                        }
+                    }).to_string().into())).await;
+
+                    // Push initial read-only presentation slide + tldraw v2 annotations
+                    if cfg.include_initial_slide {
+                        let _ = sink.send(Message::Text(json!({
+                            "id": "sub-pres",
+                            "type": "next",
+                            "payload": {
+                                "data": {
+                                    "pres_page_curr": [{
+                                        "presentationId": "pres-q4",
+                                        "presentationName": "Architecture Slides.pdf",
+                                        "num": 1,
+                                        "totalPages": 5,
+                                        "svgUrl": "",
+                                        "width": 1280.0,
+                                        "height": 720.0
+                                    }]
+                                }
+                            }
+                        }).to_string().into())).await;
+                        let _ = sink.send(Message::Text(json!({
+                            "id": "sub-wb",
+                            "type": "next",
+                            "payload": {
+                                "data": {
+                                    "pres_annotation_curr": [
+                                        {
+                                            "annotationId": "wb-1",
+                                            "annotationInfo": {
+                                                "type": "geo",
+                                                "x": 120.0,
+                                                "y": 140.0,
+                                                "props": { "geo": "rectangle", "w": 360.0, "h": 180.0, "color": "blue", "size": "m" }
+                                            }
+                                        },
+                                        {
+                                            "annotationId": "wb-2",
+                                            "annotationInfo": {
+                                                "type": "text",
+                                                "x": 160.0,
+                                                "y": 210.0,
+                                                "props": { "text": "BBB 3.0 Read-Only Whiteboard", "color": "red", "size": "l" }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }).to_string().into())).await;
+                    }
+                }
+            }
+            Ok(()) = change_rx.recv() => {
+                let (msgs, rooms) = {
+                    let s = state.read().await;
+                    (s.messages.clone(), s.breakout_rooms.clone())
+                };
+                let _ = sink.send(Message::Text(json!({
+                    "id": "sub-chat",
+                    "type": "next",
+                    "payload": { "data": { "chat_message_public": msgs } }
+                }).to_string().into())).await;
+                let _ = sink.send(Message::Text(json!({
+                    "id": "sub-breakouts",
+                    "type": "next",
+                    "payload": { "data": { "breakoutRoom": rooms } }
+                }).to_string().into())).await;
+            }
+            incoming = stream.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(txt))) => {
+                        let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue; };
+                        let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                        let query = v.pointer("/payload/query").and_then(Value::as_str).unwrap_or("");
+                        let vars = v.pointer("/payload/variables").cloned().unwrap_or(json!({}));
+
+                        if query.contains("chatSendMessage") {
+                            let text = vars.get("chatMessageInMarkdownFormat").and_then(Value::as_str).unwrap_or("").to_string();
+                            {
+                                let mut s = state.write().await;
+                                s.messages.push(json!({
+                                    "messageId": Uuid::new_v4().to_string(),
+                                    "senderId": user_id,
+                                    "senderName": display_name,
+                                    "message": text,
+                                    "createdAt": Utc::now().to_rfc3339()
+                                }));
+                                let _ = s.change_tx.send(());
+                            }
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "chatSendMessage": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("userSetTyping") {
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "userSetTyping": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("breakoutRoomCreate") {
+                            let dur_min = vars.get("durationInMinutes").and_then(Value::as_u64).unwrap_or(15) as u32;
+                            let rooms_in = vars.get("rooms").and_then(Value::as_array).cloned().unwrap_or_default();
+                            {
+                                let mut s = state.write().await;
+                                s.breakout_rooms.clear();
+                                for (idx, r) in rooms_in.iter().enumerate() {
+                                    let seq = (idx + 1) as u32;
+                                    let rname = r.get("name").and_then(Value::as_str).unwrap_or("Room").to_string();
+                                    let free = r.get("freeJoin").and_then(Value::as_bool).unwrap_or(true);
+                                    let rid = format!("br-{seq}");
+                                    s.breakout_rooms.push(json!({
+                                        "breakoutRoomId": rid,
+                                        "shortName": rname,
+                                        "sequence": seq,
+                                        "durationInSeconds": dur_min * 60,
+                                        "timeRemaining": dur_min * 60,
+                                        "isFreeJoin": free,
+                                        "joinURL": format!("{base_url}/html5client/?sessionToken=breakout-{rid}"),
+                                        "participants": []
+                                    }));
+                                }
+                                let _ = s.change_tx.send(());
+                            }
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "breakoutRoomCreate": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("breakoutRoomRequestJoinUrl") {
+                            let rid = vars.get("breakoutRoomId").and_then(Value::as_str).unwrap_or("br-1");
+                            let join_url = format!("{base_url}/html5client/?sessionToken=breakout-{rid}");
+                            {
+                                let mut s = state.write().await;
+                                for r in &mut s.breakout_rooms {
+                                    if r.get("breakoutRoomId").and_then(Value::as_str) == Some(rid)
+                                        && let Some(arr) = r.get_mut("participants").and_then(Value::as_array_mut)
+                                    {
+                                        arr.push(json!({
+                                            "userId": user_id,
+                                            "user": { "name": display_name }
+                                        }));
+                                    }
+                                }
+                                let _ = s.change_tx.send(());
+                            }
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "breakoutRoomRequestJoinUrl": join_url } }
+                            }).to_string().into())).await;
+                        } else if query.contains("breakoutRoomExtendTime") {
+                            let extra = vars.get("extraMinutes").and_then(Value::as_u64).unwrap_or(5);
+                            {
+                                let mut s = state.write().await;
+                                for r in &mut s.breakout_rooms {
+                                    if let Some(cur) = r.get("timeRemaining").and_then(Value::as_u64) {
+                                        r["timeRemaining"] = json!(cur + extra * 60);
+                                    }
+                                }
+                                let _ = s.change_tx.send(());
+                            }
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "breakoutRoomExtendTime": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("breakoutRoomSendMessageToAll") {
+                            let msg = vars.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+                            state.write().await.broadcasts.push(msg);
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "breakoutRoomSendMessageToAll": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("breakoutRoomEndAll") {
+                            {
+                                let mut s = state.write().await;
+                                s.breakout_rooms.clear();
+                                let _ = s.change_tx.send(());
+                            }
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "breakoutRoomEndAll": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("userLeaveMeeting") {
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "userLeaveMeeting": true } }
+                            }).to_string().into())).await;
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
