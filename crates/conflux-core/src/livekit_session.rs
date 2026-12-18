@@ -1,0 +1,359 @@
+//! Shared pure-Rust LiveKit + `str0m` DTLS-SRTP media session.
+//!
+//! Used by both BigBlueButton 3.0+/4.0 (`bbb_backend`) and standalone LiveKit Meet
+//! (`livekit_backend`) so both protocols share identical dual-PC WebRTC negotiation,
+//! Trickle ICE buffering, and Opus/VP8 media transport.
+
+use crate::protocol::{CoreError, CoreResult};
+use conflux_livekit::{
+    LiveKitClient, LiveKitEvent, LiveKitJoinInfo, LiveKitTarget, LiveKitTrackInfo,
+    LiveKitTrackKind, LiveKitTrackSource,
+};
+use conflux_media::webrtc::{
+    WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcOutboundSample, WebRtcPeer,
+    WebRtcSessionConfig,
+};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::sync::{broadcast, mpsc, Mutex};
+use tracing::{debug, info, warn};
+
+/// Active LiveKit WebRTC media session backed by pure-Rust `conflux-livekit` + `str0m`.
+pub struct LiveKitSession {
+    pub client: Arc<LiveKitClient>,
+    pub join_info: LiveKitJoinInfo,
+    subscriber: Arc<Mutex<Option<WebRtcHandle>>>,
+    publisher: Arc<Mutex<Option<WebRtcHandle>>>,
+    pending_pub_candidates: Arc<Mutex<Vec<String>>>,
+    inbound_media_tx: broadcast::Sender<WebRtcInboundSample>,
+    signal_task: tokio::task::JoinHandle<()>,
+}
+
+impl LiveKitSession {
+    /// Connects to a LiveKit RTC endpoint and starts the background Subscriber/Trickle ICE loop.
+    pub async fn connect(ws_url: &str, token: &str, bind_addr: SocketAddr) -> CoreResult<Self> {
+        let (lk_client, join_info, mut rx) = LiveKitClient::connect_with_events(ws_url, token)
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+        let client = Arc::new(lk_client);
+        let subscriber: Arc<Mutex<Option<WebRtcHandle>>> = Arc::new(Mutex::new(None));
+        let publisher: Arc<Mutex<Option<WebRtcHandle>>> = Arc::new(Mutex::new(None));
+        let pending_pub_candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pending_sub_candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (inbound_media_tx, _) = broadcast::channel::<WebRtcInboundSample>(512);
+
+        let client_bg = Arc::clone(&client);
+        let sub_bg = Arc::clone(&subscriber);
+        let pub_bg = Arc::clone(&publisher);
+        let pending_pub_bg = Arc::clone(&pending_pub_candidates);
+        let pending_sub_bg = Arc::clone(&pending_sub_candidates);
+        let inbound_tx_bg = inbound_media_tx.clone();
+        let signal_task = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    LiveKitEvent::OfferReceived { sdp, id } => {
+                        let mut guard = sub_bg.lock().await;
+                        let answer_res = if let Some(existing) = guard.as_ref() {
+                            existing.accept_reoffer(&sdp).await
+                        } else {
+                            match WebRtcPeer::accept_offer(&sdp, bind_addr).await {
+                                Ok((peer, ans)) => {
+                                    let mut handle = peer.start();
+                                    let mut sub_rx = std::mem::replace(
+                                        &mut handle.inbound_rx,
+                                        mpsc::channel(1).1,
+                                    );
+                                    let fwd_tx = inbound_tx_bg.clone();
+                                    tokio::spawn(async move {
+                                        while let Some(sample) = sub_rx.recv().await {
+                                            let _ = fwd_tx.send(sample);
+                                        }
+                                    });
+                                    let queued = {
+                                        let mut q = pending_sub_bg.lock().await;
+                                        std::mem::take(&mut *q)
+                                    };
+                                    for cand in queued {
+                                        let _ = handle.add_remote_candidate(cand).await;
+                                    }
+                                    *guard = Some(handle);
+                                    Ok(ans)
+                                }
+                                Err(e) => Err(e),
+                            }
+                        };
+                        drop(guard);
+                        match answer_res {
+                            Ok(answer_sdp) => {
+                                info!(offer_id = id, "Sending str0m SDP Answer to LiveKit Subscriber");
+                                if let Err(e) = client_bg.send_answer(&answer_sdp, id).await {
+                                    warn!(error = %e, "Failed to send LiveKit Subscriber Answer");
+                                }
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "str0m failed to answer LiveKit Subscriber Offer");
+                            }
+                        }
+                    }
+                    LiveKitEvent::TrickleReceived {
+                        target,
+                        candidate,
+                        is_final,
+                        ..
+                    } => {
+                        if candidate.is_empty() || is_final {
+                            continue;
+                        }
+                        debug!(?target, %candidate, "Received LiveKit trickle ICE candidate");
+                        let (slot, pending) = match target {
+                            LiveKitTarget::Subscriber => (&sub_bg, &pending_sub_bg),
+                            LiveKitTarget::Publisher => (&pub_bg, &pending_pub_bg),
+                        };
+                        if let Some(handle) = slot.lock().await.as_ref() {
+                            let _ = handle.add_remote_candidate(candidate).await;
+                        } else {
+                            pending.lock().await.push(candidate);
+                        }
+                    }
+                    LiveKitEvent::Disconnected { reason } => {
+                        debug!(%reason, "LiveKit session disconnected");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        Ok(Self {
+            client,
+            join_info,
+            subscriber,
+            publisher,
+            pending_pub_candidates,
+            inbound_media_tx,
+            signal_task,
+        })
+    }
+
+    /// Subscribes to decrypted inbound audio/video frames arriving on the LiveKit Subscriber PC.
+    pub fn subscribe_inbound_media(&self) -> broadcast::Receiver<WebRtcInboundSample> {
+        self.inbound_media_tx.subscribe()
+    }
+
+    /// Returns whether the Subscriber `str0m` DTLS-SRTP PeerConnection has negotiated and connected.
+    pub async fn subscriber_connected(&self) -> bool {
+        self.subscriber
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(WebRtcHandle::is_connected)
+    }
+
+    /// Returns whether the Subscriber `str0m` PeerConnection has been initialized from a LiveKit Offer.
+    pub async fn has_subscriber(&self) -> bool {
+        self.subscriber.lock().await.is_some()
+    }
+
+    /// Returns `(connected, rx_audio_samples, rx_video_samples)` for the Subscriber PeerConnection.
+    pub async fn subscriber_stats(&self) -> (bool, u64, u64) {
+        self.subscriber
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| (h.is_connected(), h.rx_audio_count(), h.rx_video_count()))
+            .unwrap_or((false, 0, 0))
+    }
+
+    /// Returns `(connected, tx_audio_samples, tx_video_samples)` for the Publisher PeerConnection.
+    pub async fn publisher_stats(&self) -> (bool, u64, u64) {
+        self.publisher
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| (h.is_connected(), h.tx_audio_count(), h.tx_video_count()))
+            .unwrap_or((false, 0, 0))
+    }
+
+    /// Returns a clone of the Publisher `outbound_tx` channel for feeding Opus/VP8 frames.
+    pub async fn publisher_outbound_tx(&self) -> Option<mpsc::Sender<WebRtcOutboundSample>> {
+        self.publisher
+            .lock()
+            .await
+            .as_ref()
+            .map(|h| h.outbound_tx.clone())
+    }
+
+    /// Publishes BOTH a Microphone Opus audio track AND a Camera VP8 video track on one
+    /// LiveKit Publisher `str0m` PeerConnection, exchanging SDP Offer/Answer + Trickle ICE.
+    pub async fn publish_audio_and_video(
+        &self,
+        camera_stream_name: &str,
+        width: u32,
+        height: u32,
+        bind_addr: SocketAddr,
+    ) -> CoreResult<(LiveKitTrackInfo, LiveKitTrackInfo)> {
+        let audio_cid = format!("conflux-mic-{}", uuid::Uuid::new_v4());
+        let video_cid = format!("conflux-cam-{}", uuid::Uuid::new_v4());
+        let mut events = self.client.subscribe();
+
+        let audio_track = self
+            .client
+            .add_track(
+                &audio_cid,
+                "microphone",
+                LiveKitTrackKind::Audio,
+                LiveKitTrackSource::Microphone,
+                0,
+                0,
+            )
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        let video_track = self
+            .client
+            .add_track(
+                &video_cid,
+                camera_stream_name,
+                LiveKitTrackKind::Video,
+                LiveKitTrackSource::Camera,
+                width,
+                height,
+            )
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        let (mut peer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio: true,
+            video: true,
+            direction: WebRtcDirection::SendOnly,
+            bind_addr,
+            audio_stream_id: Some("conflux-av-stream".into()),
+            audio_track_id: Some(audio_cid.clone()),
+            video_stream_id: Some("conflux-av-stream".into()),
+            video_track_id: Some(video_cid.clone()),
+            opus_vp8_only: true,
+        })
+        .await
+        .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        let mut mid_to_track = HashMap::new();
+        if let Some(m) = peer.audio_mid_str() {
+            mid_to_track.insert(m, audio_cid);
+        }
+        if let Some(m) = peer.video_mid_str() {
+            mid_to_track.insert(m, video_cid);
+        }
+
+        self.client
+            .send_offer_with_mids(&offer_sdp, 1, mid_to_track)
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        let mut early_candidates = Vec::new();
+        let answer_sdp = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Ok(ev) = events.recv().await {
+                match ev {
+                    LiveKitEvent::AnswerReceived { sdp, .. } => return Ok(sdp),
+                    LiveKitEvent::TrickleReceived {
+                        target: LiveKitTarget::Publisher,
+                        candidate,
+                        is_final: false,
+                        ..
+                    } if !candidate.is_empty() => {
+                        early_candidates.push(candidate);
+                    }
+                    _ => {}
+                }
+            }
+            Err(CoreError::Media(
+                "LiveKit closed before sending Publisher SDP Answer".into(),
+            ))
+        })
+        .await
+        .map_err(|_| CoreError::Media("Timed out waiting for LiveKit Publisher SDP Answer".into()))??;
+
+        peer.apply_answer(&answer_sdp)
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+        for cand in &early_candidates {
+            debug!(%cand, "Applying early Publisher trickle ICE candidate");
+            let _ = peer.add_remote_candidate(cand);
+        }
+        let handle = peer.start();
+        let mut pub_guard = self.publisher.lock().await;
+        let queued: Vec<String> = {
+            let mut q = self.pending_pub_candidates.lock().await;
+            std::mem::take(&mut *q)
+        };
+        for cand in queued {
+            debug!(%cand, "Applying queued Publisher trickle ICE candidate");
+            let _ = handle.add_remote_candidate(cand).await;
+        }
+        *pub_guard = Some(handle);
+        drop(pub_guard);
+        Ok((audio_track, video_track))
+    }
+
+    /// Publishes a single local audio/video/screenshare track via LiveKit's Publisher PeerConnection.
+    pub async fn publish_track(
+        &self,
+        name: &str,
+        kind: LiveKitTrackKind,
+        source: LiveKitTrackSource,
+        width: u32,
+        height: u32,
+        bind_addr: SocketAddr,
+    ) -> CoreResult<LiveKitTrackInfo> {
+        let cid = uuid::Uuid::new_v4().to_string();
+        let mut events = self.client.subscribe();
+        let track_info = self
+            .client
+            .add_track(&cid, name, kind, source, width, height)
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        let (mut peer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio: kind == LiveKitTrackKind::Audio,
+            video: kind == LiveKitTrackKind::Video,
+            direction: WebRtcDirection::SendOnly,
+            bind_addr,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        self.client
+            .send_offer(&offer_sdp, 1)
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        let answer_sdp = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Ok(ev) = events.recv().await {
+                if let LiveKitEvent::AnswerReceived { sdp, .. } = ev {
+                    return Ok(sdp);
+                }
+            }
+            Err(CoreError::Media(
+                "LiveKit closed before sending Publisher SDP Answer".into(),
+            ))
+        })
+        .await
+        .map_err(|_| CoreError::Media("Timed out waiting for LiveKit Publisher SDP Answer".into()))??;
+
+        peer.apply_answer(&answer_sdp)
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+        *self.publisher.lock().await = Some(peer.start());
+        Ok(track_info)
+    }
+
+    pub async fn close(&self) {
+        self.signal_task.abort();
+        let _ = self.client.leave().await;
+    }
+}
+
+impl Drop for LiveKitSession {
+    fn drop(&mut self) {
+        self.signal_task.abort();
+    }
+}

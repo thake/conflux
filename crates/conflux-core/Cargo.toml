@@ -5,13 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["protocol-sfb", "protocol-bbb"]
+default = ["protocol-sfb", "protocol-bbb", "protocol-livekit"]
 protocol-sfb = ["dep:conflux-sfb"]
-protocol-bbb = ["dep:conflux-bbb"]
+protocol-bbb = ["dep:conflux-bbb", "dep:conflux-livekit"]
+protocol-livekit = ["dep:conflux-livekit"]
 
 [dependencies]
 conflux-sfb = { workspace = true, optional = true }
 conflux-bbb = { workspace = true, optional = true }
+conflux-livekit = { workspace = true, optional = true }
 conflux-media.workspace = true
 tokio.workspace = true
 tracing.workspace = true

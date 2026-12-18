@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/conflux-sfb",
     "crates/conflux-sfb-mock",
+    "crates/conflux-livekit",
     "crates/conflux-bbb",
     "crates/conflux-cli",
     "crates/conflux-media",
@@ -14,6 +15,7 @@ members = [
 default-members = [
     "crates/conflux-sfb",
     "crates/conflux-sfb-mock",
+    "crates/conflux-livekit",
     "crates/conflux-bbb",
 ]
 
@@ -24,6 +26,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 conflux-sfb = { path = "crates/conflux-sfb" }
+conflux-livekit = { path = "crates/conflux-livekit" }
 conflux-bbb = { path = "crates/conflux-bbb" }
 conflux-media = { path = "crates/conflux-media" }
 conflux-core = { path = "crates/conflux-core" }

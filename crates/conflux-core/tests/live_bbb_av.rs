@@ -10,6 +10,8 @@
 //!   cargo test -p conflux-core --test live_bbb_av -- --ignored --nocapture
 //! ```
 
+#![cfg(feature = "protocol-bbb")]
+
 use conflux_core::bbb_backend::BbbBackend;
 use conflux_core::{ConferenceEvent, MeetingBackend};
 use conflux_media::webrtc::{

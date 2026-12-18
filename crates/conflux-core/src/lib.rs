@@ -2,12 +2,17 @@
 //!
 //! Provides:
 //! - Protocol-agnostic conferencing abstractions ([`protocol`]) with compile-time Cargo feature
-//!   flags (`protocol-sfb`, `protocol-bbb`) and runtime [`ProtocolRegistry`] auto-detection.
+//!   flags (`protocol-sfb`, `protocol-bbb`, `protocol-livekit`) and runtime [`ProtocolRegistry`]
+//!   auto-detection.
 //! - Media bridge helpers (`start_av_negotiation`, `activate_av_bridges`, `run_appsharing_session`).
 
 pub mod protocol;
+#[cfg(any(feature = "protocol-bbb", feature = "protocol-livekit"))]
+pub mod livekit_session;
 #[cfg(feature = "protocol-bbb")]
 pub mod bbb_backend;
+#[cfg(feature = "protocol-livekit")]
+pub mod livekit_backend;
 #[cfg(feature = "protocol-sfb")]
 pub mod sfb_backend;
 
@@ -27,27 +32,29 @@ pub fn default_registry() -> ProtocolRegistry {
     reg.register(Box::new(sfb_backend::SfbProvider));
     #[cfg(feature = "protocol-bbb")]
     reg.register(Box::new(bbb_backend::BbbProvider));
+    #[cfg(feature = "protocol-livekit")]
+    reg.register(Box::new(livekit_backend::LiveKitProvider));
     reg
 }
 
 #[cfg(feature = "protocol-sfb")]
-use conflux_media::{
-    build_ms_rtp_vsr_rtcp, spawn_rdp_sharer, spawn_rdp_viewer, RdpFrame, SrtpEndpointConfig,
-    SrtpRtcpBridge, MS_RTP_VSR_SOURCE_ANY,
-};
-#[cfg(feature = "protocol-sfb")]
-use conflux_sfb::{
-    connect_appsharing_xdata, parse_sdp_answer, parse_sdp_sections, AppSharingOffer,
-    AppSharingRole, MediaRelayAccessToken, MeetingClient, NiceIceSession, Result, SfbError,
-    SrtpKeyMaterial,
-};
-use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::Mutex;
-use tracing::{error, info};
+mod sfb_media_bridge {
+    use conflux_media::{
+        build_ms_rtp_vsr_rtcp, spawn_rdp_sharer, spawn_rdp_viewer, RdpFrame, SrtpEndpointConfig,
+        SrtpRtcpBridge, MS_RTP_VSR_SOURCE_ANY,
+    };
+    use conflux_sfb::{
+        connect_appsharing_xdata, parse_sdp_answer, parse_sdp_sections, AppSharingOffer,
+        AppSharingRole, MediaRelayAccessToken, MeetingClient, NiceIceSession, Result, SfbError,
+        SrtpKeyMaterial,
+    };
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+    use tracing::{error, info};
 
 /// Local loopback UDP endpoint ready for `SrtpAudioTransport`.
 #[derive(Debug, Clone)]
@@ -386,8 +393,16 @@ pub async fn run_appsharing_session(
 
     Ok(())
 }
+} // mod sfb_media_bridge
 
-#[cfg(test)]
+#[cfg(feature = "protocol-sfb")]
+pub use sfb_media_bridge::{
+    activate_av_bridges, parse_av_answer_media, renegotiate_av_video, run_appsharing_session,
+    start_av_negotiation, AudioBridgeEndpoint, AvBridgeResult, ParsedAvAnswerMedia,
+    ParsedVideoAnswerMedia, SharerFrameSource, VideoBridgeEndpoint,
+};
+
+#[cfg(all(test, feature = "protocol-sfb"))]
 mod tests {
     use super::*;
 

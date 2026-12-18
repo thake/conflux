@@ -1,0 +1,19 @@
+[package]
+name = "conflux-livekit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+axum = { workspace = true, features = ["ws"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+livekit-protocol = "0.12"
+prost = "0.14"
+base64 = "0.22"

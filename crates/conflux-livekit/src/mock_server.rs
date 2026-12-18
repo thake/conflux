@@ -1,0 +1,266 @@
+//! Reusable mock LiveKit RTC server speaking real `livekit-protocol` protobuf over `/rtc`.
+
+use axum::extract::ws::{Message as WsMessage, WebSocket};
+use axum::extract::{State, WebSocketUpgrade};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::Router;
+use futures_util::{SinkExt, StreamExt};
+use livekit_protocol as lk;
+use prost::Message as ProstMessage;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::sync::oneshot;
+
+#[derive(Debug, Clone)]
+pub struct LiveKitMockConfig {
+    pub room_name: String,
+    pub server_version: String,
+    pub remote_participants: Vec<(String, String)>,
+}
+
+impl Default for LiveKitMockConfig {
+    fn default() -> Self {
+        Self {
+            room_name: "conflux-livekit-room".into(),
+            server_version: "1.13.10-mock".into(),
+            remote_participants: vec![("PA_remote_1".into(), "Ada Lovelace".into())],
+        }
+    }
+}
+
+pub struct LiveKitMockServer {
+    pub addr: SocketAddr,
+    pub config: LiveKitMockConfig,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl LiveKitMockServer {
+    pub fn ws_url(&self) -> String {
+        format!("ws://{}/rtc", self.addr)
+    }
+
+    pub fn meeting_url(&self, token: &str) -> String {
+        format!(
+            "http://{}/rooms/{}?token={token}",
+            self.addr, self.config.room_name
+        )
+    }
+
+    pub fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for LiveKitMockServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+pub async fn start_livekit_mock_server(
+    bind: SocketAddr,
+    config: LiveKitMockConfig,
+) -> std::io::Result<LiveKitMockServer> {
+    let shared = Arc::new(config.clone());
+    let app = Router::new()
+        .route("/rtc", get(livekit_rtc_ws))
+        .route("/livekit/rtc", get(livekit_rtc_ws))
+        .with_state(shared);
+
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    Ok(LiveKitMockServer {
+        addr,
+        config,
+        shutdown_tx: Some(shutdown_tx),
+    })
+}
+
+async fn livekit_rtc_ws(
+    ws: WebSocketUpgrade,
+    State(cfg): State<Arc<LiveKitMockConfig>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_livekit_socket(socket, cfg))
+}
+
+async fn handle_livekit_socket(socket: WebSocket, cfg: Arc<LiveKitMockConfig>) {
+    let (mut sink, mut stream) = socket.split();
+
+    let other_participants: Vec<lk::ParticipantInfo> = cfg
+        .remote_participants
+        .iter()
+        .map(|(sid, name)| lk::ParticipantInfo {
+            sid: sid.clone(),
+            identity: sid.clone(),
+            name: name.clone(),
+            state: lk::participant_info::State::Active as i32,
+            ..Default::default()
+        })
+        .collect();
+
+    let join_resp = lk::SignalResponse {
+        message: Some(lk::signal_response::Message::Join(lk::JoinResponse {
+            room: Some(lk::Room {
+                sid: "RM_mock_livekit".into(),
+                name: cfg.room_name.clone(),
+                ..Default::default()
+            }),
+            participant: Some(lk::ParticipantInfo {
+                sid: "PA_local_conflux".into(),
+                identity: "conflux-local".into(),
+                name: "Conflux User".into(),
+                state: lk::participant_info::State::Active as i32,
+                ..Default::default()
+            }),
+            other_participants,
+            server_version: cfg.server_version.clone(),
+            ping_interval: 15,
+            ping_timeout: 30,
+            subscriber_primary: true,
+            ..Default::default()
+        })),
+    };
+    let _ = sink
+        .send(WsMessage::Binary(join_resp.encode_to_vec().into()))
+        .await;
+
+    let mut track_seq = 0u32;
+    while let Some(Ok(msg)) = stream.next().await {
+        let WsMessage::Binary(bin) = msg else {
+            continue;
+        };
+        let Ok(req) = lk::SignalRequest::decode(bin.as_ref()) else {
+            continue;
+        };
+        let Some(inner) = req.message else {
+            continue;
+        };
+        match inner {
+            lk::signal_request::Message::PingReq(p) => {
+                let resp = lk::SignalResponse {
+                    message: Some(lk::signal_response::Message::PongResp(lk::Pong {
+                        last_ping_timestamp: p.timestamp,
+                        timestamp: p.timestamp,
+                    })),
+                };
+                let _ = sink
+                    .send(WsMessage::Binary(resp.encode_to_vec().into()))
+                    .await;
+            }
+            lk::signal_request::Message::AddTrack(add) => {
+                track_seq += 1;
+                let resp = lk::SignalResponse {
+                    message: Some(lk::signal_response::Message::TrackPublished(
+                        lk::TrackPublishedResponse {
+                            cid: add.cid,
+                            track: Some(lk::TrackInfo {
+                                sid: format!("TR_mock_{track_seq}"),
+                                name: add.name,
+                                r#type: add.r#type,
+                                source: add.source,
+                                muted: add.muted,
+                                width: add.width,
+                                height: add.height,
+                                ..Default::default()
+                            }),
+                        },
+                    )),
+                };
+                let _ = sink
+                    .send(WsMessage::Binary(resp.encode_to_vec().into()))
+                    .await;
+            }
+            lk::signal_request::Message::Offer(offer) => {
+                let answer_sdp = build_mock_sdp_answer(&offer.sdp);
+                let resp = lk::SignalResponse {
+                    message: Some(lk::signal_response::Message::Answer(
+                        lk::SessionDescription {
+                            r#type: "answer".into(),
+                            sdp: answer_sdp,
+                            id: offer.id,
+                            mid_to_track_id: Default::default(),
+                        },
+                    )),
+                };
+                let _ = sink
+                    .send(WsMessage::Binary(resp.encode_to_vec().into()))
+                    .await;
+            }
+            lk::signal_request::Message::Leave(_) => break,
+            _ => {}
+        }
+    }
+}
+
+fn build_mock_sdp_answer(offer_sdp: &str) -> String {
+    let mut mids: Vec<(String, String, String)> = Vec::new();
+    let mut cur_kind: Option<String> = None;
+    let mut cur_mid: Option<String> = None;
+    let mut cur_pt: Option<String> = None;
+
+    for line in offer_sdp.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("m=") {
+            if let (Some(k), Some(m)) = (cur_kind.take(), cur_mid.take()) {
+                mids.push((k, m, cur_pt.take().unwrap_or_else(|| "111".into())));
+            }
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            cur_kind = parts.first().map(|s| (*s).to_string());
+            cur_pt = parts.get(3).map(|s| (*s).to_string());
+        } else if let Some(mid) = l.strip_prefix("a=mid:") {
+            cur_mid = Some(mid.to_string());
+        }
+    }
+    if let (Some(k), Some(m)) = (cur_kind, cur_mid) {
+        mids.push((k, m, cur_pt.unwrap_or_else(|| "111".into())));
+    }
+    if mids.is_empty() {
+        mids.push(("audio".into(), "0".into(), "111".into()));
+    }
+
+    let bundle_ids: Vec<&str> = mids.iter().map(|(_, m, _)| m.as_str()).collect();
+    let mut sdp = format!(
+        "v=0\r\n\
+         o=livekit-mock 1 2 IN IP4 127.0.0.1\r\n\
+         s=-\r\n\
+         t=0 0\r\n\
+         a=group:BUNDLE {}\r\n\
+         a=msid-semantic: WMS\r\n",
+        bundle_ids.join(" ")
+    );
+    for (kind, mid, pt) in mids {
+        let rtpmap = if kind == "audio" {
+            format!("a=rtpmap:{pt} opus/48000/2\r\n")
+        } else {
+            format!("a=rtpmap:{pt} VP8/90000\r\n")
+        };
+        sdp.push_str(&format!(
+            "m={kind} 9 UDP/TLS/RTP/SAVPF {pt}\r\n\
+             c=IN IP4 127.0.0.1\r\n\
+             a=mid:{mid}\r\n\
+             a=ice-ufrag:mockufrag\r\n\
+             a=ice-pwd:mockpassword123456789012\r\n\
+             a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
+             a=setup:active\r\n\
+             a=recvonly\r\n\
+             a=rtcp-mux\r\n\
+             {rtpmap}"
+        ));
+    }
+    sdp
+}
