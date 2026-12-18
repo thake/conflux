@@ -9,6 +9,7 @@ use livekit_protocol as lk;
 use prost::Message as ProstMessage;
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
@@ -167,6 +168,10 @@ pub enum LiveKitEvent {
         track: LiveKitTrackInfo,
     },
     SpeakersChanged(Vec<(String, f32)>),
+    Reconnecting {
+        attempt: u32,
+    },
+    Reconnected,
     Disconnected {
         reason: String,
     },
@@ -178,12 +183,32 @@ pub struct LiveKitClient {
     ws_tx: mpsc::Sender<Vec<u8>>,
     pending_tracks: PendingTracks,
     events_tx: broadcast::Sender<LiveKitEvent>,
+    intentional_leave: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl LiveKitClient {
     /// Builds a LiveKit `/rtc` WebSocket URL with standard query parameters (`protocol=15`).
     pub fn build_rtc_url(base_url: &str, token: &str, auto_subscribe: bool) -> Result<String> {
+        Self::build_rtc_url_inner(base_url, token, auto_subscribe, None)
+    }
+
+    /// Builds a LiveKit `/rtc` reconnect URL (`reconnect=1&sid=<participant_sid>`).
+    pub fn build_reconnect_url(
+        base_url: &str,
+        token: &str,
+        auto_subscribe: bool,
+        participant_sid: &str,
+    ) -> Result<String> {
+        Self::build_rtc_url_inner(base_url, token, auto_subscribe, Some(participant_sid))
+    }
+
+    fn build_rtc_url_inner(
+        base_url: &str,
+        token: &str,
+        auto_subscribe: bool,
+        reconnect_sid: Option<&str>,
+    ) -> Result<String> {
         let mut normalized = base_url.trim().trim_end_matches('/').to_string();
         if let Some(rest) = normalized.strip_prefix("https://") {
             normalized = format!("wss://{rest}");
@@ -195,14 +220,21 @@ impl LiveKitClient {
         }
         let mut parsed = Url::parse(&normalized)
             .map_err(|e| LiveKitError::InvalidUrl(format!("Invalid LiveKit URL '{base_url}': {e}")))?;
-        parsed
-            .query_pairs_mut()
-            .append_pair("access_token", token)
-            .append_pair("auto_subscribe", if auto_subscribe { "1" } else { "0" })
-            .append_pair("sdk", "rust")
-            .append_pair("version", "0.1.0")
-            .append_pair("protocol", "15")
-            .append_pair("adaptive_stream", "0");
+        {
+            let mut pairs = parsed.query_pairs_mut();
+            pairs
+                .append_pair("access_token", token)
+                .append_pair("auto_subscribe", if auto_subscribe { "1" } else { "0" })
+                .append_pair("sdk", "rust")
+                .append_pair("version", "0.1.0")
+                .append_pair("protocol", "15")
+                .append_pair("adaptive_stream", "0");
+            if let Some(sid) = reconnect_sid
+                && !sid.is_empty()
+            {
+                pairs.append_pair("reconnect", "1").append_pair("sid", sid);
+            }
+        }
         Ok(parsed.to_string())
     }
 
@@ -281,6 +313,16 @@ impl LiveKitClient {
         let pending_bg = Arc::clone(&pending_tracks);
         let events_bg = events_tx.clone();
         let ping_secs = join_info.ping_interval_secs.clamp(5, 60);
+        let intentional_leave = Arc::new(AtomicBool::new(false));
+        let intentional_bg = Arc::clone(&intentional_leave);
+        let reconnect_url = Self::build_reconnect_url(
+            livekit_url,
+            token,
+            true,
+            &join_info.local_sid,
+        )
+        .unwrap_or_else(|_| rtc_url.clone());
+        let fresh_rtc_url = rtc_url.clone();
 
         for ev in buffered_events {
             let _ = events_tx.send(ev);
@@ -289,77 +331,110 @@ impl LiveKitClient {
         let task = tokio::spawn(async move {
             let mut ping_interval = tokio::time::interval(Duration::from_secs(ping_secs));
             ping_interval.tick().await;
-            loop {
-                tokio::select! {
-                    _ = ping_interval.tick() => {
-                        let ts = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_millis() as i64)
-                            .unwrap_or(0);
-                        let req = lk::SignalRequest {
-                            message: Some(lk::signal_request::Message::PingReq(lk::Ping {
-                                timestamp: ts,
-                                rtt: 0,
-                            })),
-                        };
-                        if ws_sink.send(Message::Binary(req.encode_to_vec().into())).await.is_err() {
-                            break;
+            let backoffs_ms = [300u64, 1_000, 2_000, 4_000, 5_000];
+            'session: loop {
+                let mut server_requested_leave = false;
+                let drop_reason: String = loop {
+                    tokio::select! {
+                        _ = ping_interval.tick() => {
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
+                            let req = lk::SignalRequest {
+                                message: Some(lk::signal_request::Message::PingReq(lk::Ping {
+                                    timestamp: ts,
+                                    rtt: 0,
+                                })),
+                            };
+                            if ws_sink.send(Message::Binary(req.encode_to_vec().into())).await.is_err() {
+                                break "WebSocket send failed during ping".into();
+                            }
                         }
-                    }
-                    Some(outgoing) = ws_rx.recv() => {
-                        if ws_sink.send(Message::Binary(outgoing.into())).await.is_err() {
-                            break;
+                        Some(outgoing) = ws_rx.recv() => {
+                            if ws_sink.send(Message::Binary(outgoing.into())).await.is_err() {
+                                break "WebSocket send failed".into();
+                            }
                         }
-                    }
-                    incoming = ws_source.next() => {
-                        match incoming {
-                            Some(Ok(Message::Binary(bin))) => {
-                                match lk::SignalResponse::decode(bin.as_ref()) {
-                                    Ok(sig) => {
-                                        if let Some(msg) = sig.message {
-                                            let evs = map_signal_events(msg, Some(&pending_bg)).await;
-                                            let mut stop = false;
-                                            for ev in evs {
-                                                if matches!(ev, LiveKitEvent::Disconnected { .. }) {
-                                                    stop = true;
+                        incoming = ws_source.next() => {
+                            match incoming {
+                                Some(Ok(Message::Binary(bin))) => {
+                                    match lk::SignalResponse::decode(bin.as_ref()) {
+                                        Ok(sig) => {
+                                            if let Some(msg) = sig.message {
+                                                let evs = map_signal_events(msg, Some(&pending_bg)).await;
+                                                for ev in evs {
+                                                    if matches!(ev, LiveKitEvent::Disconnected { .. }) {
+                                                        server_requested_leave = true;
+                                                    }
+                                                    let _ = events_bg.send(ev);
                                                 }
-                                                let _ = events_bg.send(ev);
-                                            }
-                                            if stop {
-                                                break;
+                                                if server_requested_leave {
+                                                    break 'session;
+                                                }
                                             }
                                         }
-                                    }
-                                    Err(e) => {
-                                        debug!(error = %e, "Failed to decode LiveKit SignalResponse");
+                                        Err(e) => {
+                                            debug!(error = %e, "Failed to decode LiveKit SignalResponse");
+                                        }
                                     }
                                 }
+                                Some(Ok(Message::Ping(p))) => {
+                                    let _ = ws_sink.send(Message::Pong(p)).await;
+                                }
+                                Some(Ok(Message::Close(cf))) => {
+                                    break format!("WebSocket closed: {cf:?}");
+                                }
+                                None => {
+                                    break "WebSocket stream ended".into();
+                                }
+                                Some(Err(e)) => {
+                                    warn!(error = %e, "LiveKit WS read error");
+                                    break e.to_string();
+                                }
+                                _ => {}
                             }
-                            Some(Ok(Message::Ping(p))) => {
-                                let _ = ws_sink.send(Message::Pong(p)).await;
-                            }
-                            Some(Ok(Message::Close(cf))) => {
-                                let _ = events_bg.send(LiveKitEvent::Disconnected {
-                                    reason: format!("WebSocket closed: {cf:?}"),
-                                });
-                                break;
-                            }
-                            None => {
-                                let _ = events_bg.send(LiveKitEvent::Disconnected {
-                                    reason: "WebSocket stream ended".into(),
-                                });
-                                break;
-                            }
-                            Some(Err(e)) => {
-                                warn!(error = %e, "LiveKit WS read error");
-                                let _ = events_bg.send(LiveKitEvent::Disconnected {
-                                    reason: e.to_string(),
-                                });
-                                break;
-                            }
-                            _ => {}
                         }
                     }
+                };
+
+                if intentional_bg.load(Ordering::Relaxed) || server_requested_leave {
+                    break 'session;
+                }
+
+                // Automatic reconnect with exponential backoff on transient WS drop
+                let mut reconnected = false;
+                for (idx, delay_ms) in backoffs_ms.iter().enumerate() {
+                    if intentional_bg.load(Ordering::Relaxed) {
+                        break 'session;
+                    }
+                    let attempt = (idx + 1) as u32;
+                    warn!(
+                        attempt,
+                        reason = %drop_reason,
+                        "LiveKit WebSocket dropped unexpectedly — attempting automatic reconnect"
+                    );
+                    let _ = events_bg.send(LiveKitEvent::Reconnecting { attempt });
+                    tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+                    let conn = match tokio_tungstenite::connect_async(&reconnect_url).await {
+                        Ok(ok) => Ok(ok),
+                        Err(_) => tokio_tungstenite::connect_async(&fresh_rtc_url).await,
+                    };
+                    if let Ok((new_stream, _)) = conn {
+                        let (new_sink, new_source) = new_stream.split();
+                        ws_sink = new_sink;
+                        ws_source = new_source;
+                        info!(attempt, "LiveKit WebSocket reconnected cleanly");
+                        let _ = events_bg.send(LiveKitEvent::Reconnected);
+                        reconnected = true;
+                        break;
+                    }
+                }
+                if !reconnected {
+                    let _ = events_bg.send(LiveKitEvent::Disconnected {
+                        reason: drop_reason,
+                    });
+                    break 'session;
                 }
             }
         });
@@ -369,6 +444,7 @@ impl LiveKitClient {
                 ws_tx,
                 pending_tracks,
                 events_tx,
+                intentional_leave,
                 task,
             },
             join_info,
@@ -516,6 +592,7 @@ impl LiveKitClient {
 
     /// Sends a graceful `LeaveRequest` and closes the LiveKit signaling task.
     pub async fn leave(&self) -> Result<()> {
+        self.intentional_leave.store(true, Ordering::Relaxed);
         let _ = self
             .send_signal(lk::signal_request::Message::Leave(lk::LeaveRequest {
                 can_reconnect: false,
@@ -531,6 +608,7 @@ impl LiveKitClient {
 
 impl Drop for LiveKitClient {
     fn drop(&mut self) {
+        self.intentional_leave.store(true, Ordering::Relaxed);
         self.task.abort();
     }
 }
@@ -707,5 +785,70 @@ mod tests {
             .unwrap();
         assert!(u2.starts_with("ws://127.0.0.1:7880/livekit/rtc?"));
         assert!(u2.contains("auto_subscribe=0"));
+
+        let u3 = LiveKitClient::build_reconnect_url(
+            "https://livekit.example.com",
+            "tok123",
+            true,
+            "PA_abc",
+        )
+        .unwrap();
+        assert!(u3.contains("reconnect=1"));
+        assert!(u3.contains("sid=PA_abc"));
+    }
+
+    #[tokio::test]
+    async fn automatically_reconnects_after_transient_ws_drop() {
+        let server = crate::mock_server::start_livekit_mock_server(
+            "127.0.0.1:0".parse().unwrap(),
+            crate::mock_server::LiveKitMockConfig {
+                drop_first_connection_after: Some(Duration::from_millis(80)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start mock server");
+
+        let (client, info, mut rx) =
+            LiveKitClient::connect_with_events(&server.ws_url(), "test-tok")
+                .await
+                .expect("initial LiveKit connect");
+        assert_eq!(info.room_name, "conflux-livekit-room");
+
+        let mut saw_reconnecting = false;
+        let mut saw_reconnected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && !saw_reconnected {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                match ev {
+                    LiveKitEvent::Reconnecting { attempt } if attempt >= 1 => {
+                        saw_reconnecting = true;
+                    }
+                    LiveKitEvent::Reconnected => {
+                        saw_reconnected = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_reconnecting, "Expected Reconnecting event after transient drop");
+        assert!(saw_reconnected, "Expected Reconnected event after transient drop");
+
+        // Verify signaling still works on the reconnected WebSocket
+        let track = client
+            .add_track(
+                "cid-after-reconnect",
+                "microphone",
+                LiveKitTrackKind::Audio,
+                LiveKitTrackSource::Microphone,
+                0,
+                0,
+            )
+            .await
+            .expect("add_track succeeds after automatic reconnect");
+        assert!(!track.sid.is_empty());
+
+        client.leave().await.unwrap();
+        server.shutdown();
     }
 }

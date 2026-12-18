@@ -221,6 +221,14 @@ impl MeetingBackend for LiveKitBackend {
                         known_sids.remove(&sid);
                         let _ = tx.send(ConferenceEvent::ParticipantLeft { id: sid });
                     }
+                    LiveKitEvent::Reconnecting { attempt } => {
+                        let _ = tx.send(ConferenceEvent::Error(format!(
+                            "Reconnecting LiveKit (attempt {attempt})…"
+                        )));
+                    }
+                    LiveKitEvent::Reconnected => {
+                        let _ = tx.send(ConferenceEvent::StateChanged(ConferenceState::Connected));
+                    }
                     LiveKitEvent::Disconnected { .. } => {
                         let _ = tx.send(ConferenceEvent::StateChanged(ConferenceState::Left));
                         break;

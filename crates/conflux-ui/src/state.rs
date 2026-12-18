@@ -139,15 +139,37 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_cmd_tx: Option<tokio::sync::mpsc::Sender<conflux_core::WebRtcMediaCommand>>,
     pub(crate) webrtc_mic: Option<WebRtcMicSender>,
     pub(crate) webrtc_video_tx: Option<WebRtcVideoSender>,
+    pub(crate) webrtc_speaker_muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) webrtc_speaker_dev_tx: Option<tokio::sync::watch::Sender<Option<String>>>,
     pub(crate) webrtc_rx_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) webrtc_speakers_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) webrtc_media_started: bool,
     pub(crate) stage_is_whiteboard: bool,
 }
 
-/// Hot-switches the active SRTP audio pipeline to the newly chosen PipeWire mic/speaker
-/// without dropping the call or losing mute state.
+/// Hot-switches the active SRTP or WebRTC/LiveKit audio pipeline to the newly chosen
+/// PipeWire mic/speaker without dropping the call or losing mute state.
 pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
+    // 1. WebRTC / LiveKit audio hot-switch (mic & speaker)
+    if let Some(ref tx) = m.webrtc_speaker_dev_tx {
+        let _ = tx.send(m.selected_speaker.clone());
+        info!(speaker = ?m.selected_speaker, "Hot-switched WebRTC speaker device mid-call");
+    }
+    if let Some(old_mic) = m.webrtc_mic.take() {
+        let was_muted = old_mic.is_muted();
+        drop(old_mic);
+        if let Some(outbound_tx) = m.webrtc_outbound_tx.clone() {
+            match WebRtcMicSender::start(outbound_tx, m.selected_mic.as_deref(), was_muted) {
+                Ok(new_mic) => {
+                    info!(mic = ?m.selected_mic, "Hot-switched WebRTC mic device mid-call");
+                    m.webrtc_mic = Some(new_mic);
+                }
+                Err(e) => error!(error = %e, "Failed to restart WebRTC mic on new device"),
+            }
+        }
+    }
+
+    // 2. SfB SRTP audio hot-switch
     let Some((local_rx_port, remote_tx_port, remote_key)) = m.audio_endpoint else {
         return;
     };
@@ -189,12 +211,47 @@ pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
     }
 }
 
-/// Hot-switches the active live webcam sender to the newly chosen V4L2/PipeWire camera mid-call.
+/// Hot-switches the active live webcam sender (SRTP or WebRTC/LiveKit) to the newly chosen
+/// V4L2/PipeWire camera mid-call.
 pub(crate) fn hot_switch_camera_device(
     m: &mut MediaState,
     local_preview_picture: &Picture,
     local_preview_frame: &Overlay,
 ) {
+    // 1. WebRTC / LiveKit webcam hot-switch (skip if actively screen-sharing)
+    if m.webrtc_video_tx.is_some()
+        && m.screencast.is_none()
+        && let Some(outbound_tx) = m.webrtc_outbound_tx.clone()
+    {
+        m.webrtc_video_tx = None;
+        match WebRtcVideoSender::start(
+            conflux_media::VideoSource::Webcam,
+            outbound_tx,
+            m.selected_camera.as_deref(),
+            Some(std::sync::Arc::clone(&m.background_effect)),
+            640,
+            480,
+            20,
+        ) {
+            Ok(vtx) => {
+                if let Some(sink) = vtx.preview_sink_element() {
+                    let paintable = sink.property::<gdk::Paintable>("paintable");
+                    local_preview_picture.set_paintable(Some(&paintable));
+                    local_preview_frame.set_visible(!m.hide_self_view);
+                }
+                info!(camera = ?m.selected_camera, "Hot-switched live WebRTC webcam mid-call");
+                m.webrtc_video_tx = Some(vtx);
+            }
+            Err(e) => {
+                error!(error = %e, "Failed to restart WebRTC webcam on newly selected camera");
+                local_preview_picture.set_paintable(None::<&gdk::Paintable>);
+                local_preview_frame.set_visible(false);
+            }
+        }
+        return;
+    }
+
+    // 2. SfB SRTP webcam hot-switch
     let Some(v_tx_port) = m.video_tx_port else {
         return;
     };

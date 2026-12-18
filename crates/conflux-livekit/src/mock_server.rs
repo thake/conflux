@@ -9,7 +9,9 @@ use futures_util::{SinkExt, StreamExt};
 use livekit_protocol as lk;
 use prost::Message as ProstMessage;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 #[derive(Debug, Clone)]
@@ -17,6 +19,8 @@ pub struct LiveKitMockConfig {
     pub room_name: String,
     pub server_version: String,
     pub remote_participants: Vec<(String, String)>,
+    /// If set, drops the very first WebSocket connection after this delay to test reconnects.
+    pub drop_first_connection_after: Option<Duration>,
 }
 
 impl Default for LiveKitMockConfig {
@@ -25,8 +29,14 @@ impl Default for LiveKitMockConfig {
             room_name: "conflux-livekit-room".into(),
             server_version: "1.13.10-mock".into(),
             remote_participants: vec![("PA_remote_1".into(), "Ada Lovelace".into())],
+            drop_first_connection_after: None,
         }
     }
+}
+
+struct MockShared {
+    cfg: LiveKitMockConfig,
+    connections: AtomicUsize,
 }
 
 pub struct LiveKitMockServer {
@@ -66,7 +76,10 @@ pub async fn start_livekit_mock_server(
     bind: SocketAddr,
     config: LiveKitMockConfig,
 ) -> std::io::Result<LiveKitMockServer> {
-    let shared = Arc::new(config.clone());
+    let shared = Arc::new(MockShared {
+        cfg: config.clone(),
+        connections: AtomicUsize::new(0),
+    });
     let app = Router::new()
         .route("/rtc", get(livekit_rtc_ws))
         .route("/livekit/rtc", get(livekit_rtc_ws))
@@ -93,12 +106,14 @@ pub async fn start_livekit_mock_server(
 
 async fn livekit_rtc_ws(
     ws: WebSocketUpgrade,
-    State(cfg): State<Arc<LiveKitMockConfig>>,
+    State(shared): State<Arc<MockShared>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_livekit_socket(socket, cfg))
+    let conn_num = shared.connections.fetch_add(1, Ordering::Relaxed);
+    ws.on_upgrade(move |socket| handle_livekit_socket(socket, shared, conn_num))
 }
 
-async fn handle_livekit_socket(socket: WebSocket, cfg: Arc<LiveKitMockConfig>) {
+async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_num: usize) {
+    let cfg = &shared.cfg;
     let (mut sink, mut stream) = socket.split();
 
     let other_participants: Vec<lk::ParticipantInfo> = cfg
@@ -138,6 +153,14 @@ async fn handle_livekit_socket(socket: WebSocket, cfg: Arc<LiveKitMockConfig>) {
     let _ = sink
         .send(WsMessage::Binary(join_resp.encode_to_vec().into()))
         .await;
+
+    if conn_num == 0
+        && let Some(delay) = cfg.drop_first_connection_after
+    {
+        tokio::time::sleep(delay).await;
+        let _ = sink.close().await;
+        return;
+    }
 
     let mut track_seq = 0u32;
     while let Some(Ok(msg)) = stream.next().await {

@@ -10,7 +10,7 @@ use crate::webrtc::{WebRtcMediaKind, WebRtcOutboundSample};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -19,6 +19,7 @@ pub struct WebRtcMicSender {
     pipeline: gst::Pipeline,
     muted: Arc<AtomicBool>,
     sent_packets: Arc<AtomicU64>,
+    mic_level_milli: Arc<AtomicU32>,
 }
 
 impl WebRtcMicSender {
@@ -66,8 +67,39 @@ impl WebRtcMicSender {
 
         let muted = Arc::new(AtomicBool::new(initially_muted));
         let muted_cb = Arc::clone(&muted);
+        let muted_probe = Arc::clone(&muted);
         let sent_packets = Arc::new(AtomicU64::new(0));
         let sent_cb = Arc::clone(&sent_packets);
+        let mic_level_milli = Arc::new(AtomicU32::new(0));
+        let level_probe = Arc::clone(&mic_level_milli);
+
+        if let Some(pad) = capsfilter.static_pad("src") {
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if muted_probe.load(Ordering::Relaxed) {
+                    level_probe.store(0, Ordering::Relaxed);
+                    return gst::PadProbeReturn::Ok;
+                }
+                if let Some(gst::PadProbeData::Buffer(ref buf)) = info.data
+                    && let Ok(map) = buf.map_readable()
+                {
+                    let (chunks, _) = map.as_slice().as_chunks::<2>();
+                    if !chunks.is_empty() {
+                        let sum_sq: f64 = chunks
+                            .iter()
+                            .map(|c| {
+                                let s = f64::from(i16::from_le_bytes(*c)) / 32768.0;
+                                s * s
+                            })
+                            .sum();
+                        let rms = (sum_sq / chunks.len() as f64).sqrt();
+                        // Scale slightly so normal speech lands clearly on 0.0..=1.0 meter
+                        let norm = (rms * 3.5).clamp(0.0, 1.0);
+                        level_probe.store((norm * 1000.0) as u32, Ordering::Relaxed);
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
 
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
@@ -97,11 +129,15 @@ impl WebRtcMicSender {
             pipeline,
             muted,
             sent_packets,
+            mic_level_milli,
         })
     }
 
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
+        if muted {
+            self.mic_level_milli.store(0, Ordering::Relaxed);
+        }
     }
 
     pub fn is_muted(&self) -> bool {
@@ -110,6 +146,17 @@ impl WebRtcMicSender {
 
     pub fn sent_packet_count(&self) -> u64 {
         self.sent_packets.load(Ordering::Relaxed)
+    }
+
+    pub fn local_mic_level(&self) -> f64 {
+        if self.is_muted() {
+            return 0.0;
+        }
+        f64::from(self.mic_level_milli.load(Ordering::Relaxed)) / 1000.0
+    }
+
+    pub fn is_local_speaking(&self) -> bool {
+        !self.is_muted() && self.local_mic_level() > 0.06
     }
 }
 
@@ -124,10 +171,15 @@ pub struct WebRtcAudioPlayer {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
     pts_ms: AtomicU64,
+    muted: Arc<AtomicBool>,
 }
 
 impl WebRtcAudioPlayer {
     pub fn start(speaker_device: Option<&str>) -> Result<Self> {
+        Self::start_with_mute(speaker_device, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn start_with_mute(speaker_device: Option<&str>, muted: Arc<AtomicBool>) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("conflux-webrtc-audio-rx");
         let caps = gst::Caps::builder("audio/x-opus")
             .field("channel-mapping-family", 0i32)
@@ -169,10 +221,22 @@ impl WebRtcAudioPlayer {
             pipeline,
             appsrc: src,
             pts_ms: AtomicU64::new(0),
+            muted,
         })
     }
 
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
     pub fn push_opus(&self, packet: Vec<u8>) {
+        if self.muted.load(Ordering::Relaxed) {
+            return;
+        }
         let pts = self.pts_ms.fetch_add(20, Ordering::Relaxed);
         let mut buf = gst::Buffer::from_slice(packet);
         if let Some(b) = buf.get_mut() {
