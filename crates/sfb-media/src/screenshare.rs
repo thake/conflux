@@ -1,12 +1,22 @@
-use crate::error::{MediaError, Result};
+use crate::error::Result;
+#[cfg(target_os = "linux")]
+use crate::error::MediaError;
+#[cfg(target_os = "linux")]
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
+#[cfg(target_os = "linux")]
 use ashpd::desktop::PersistMode;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd};
 use tracing::info;
 
-/// Active Wayland ScreenCast session backed by `xdg-desktop-portal` + PipeWire.
+/// Active desktop screen-capture session.
+///
+/// On Linux this holds the `xdg-desktop-portal` + PipeWire `OwnedFd` and stream `node_id`.
+/// On macOS (`avfvideosrc capture-screen=true`) and Windows (`d3d11screencapturesrc`)
+/// GStreamer captures the primary screen directly without an external portal FD.
 #[derive(Debug)]
 pub struct ScreenCastSession {
+    #[cfg(target_os = "linux")]
     pub pipewire_fd: OwnedFd,
     pub node_id: u32,
     pub width: u16,
@@ -15,7 +25,14 @@ pub struct ScreenCastSession {
 
 impl ScreenCastSession {
     pub fn raw_fd(&self) -> i32 {
-        self.pipewire_fd.as_raw_fd()
+        #[cfg(target_os = "linux")]
+        {
+            self.pipewire_fd.as_raw_fd()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            -1
+        }
     }
 }
 
@@ -36,8 +53,10 @@ pub fn compute_share_dimensions(source: Option<(i32, i32)>) -> (u16, u16) {
     (w, h)
 }
 
-/// Opens the native Wayland ScreenCast portal picker (Monitor or Window) and returns
-/// the PipeWire FD + stream node ID for GStreamer `pipewiresrc`.
+/// Opens the native screen-capture session for the current OS:
+/// - **Linux:** Wayland `xdg-desktop-portal` ScreenCast picker (Monitor or Window) -> PipeWire FD + node ID
+/// - **macOS / Windows:** Returns a native 1280x720 desktop capture handle for `avfvideosrc` / `d3d11screencapturesrc`.
+#[cfg(target_os = "linux")]
 pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
     let proxy = Screencast::new()
         .await
@@ -79,10 +98,32 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
         .await
         .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
 
-    info!(node_id, width, height, portal_size = ?stream.size(), "Wayland ScreenCast PipeWire stream acquired");
+    info!(
+        node_id,
+        width,
+        height,
+        portal_size = ?stream.size(),
+        "Wayland ScreenCast PipeWire stream acquired"
+    );
     Ok(ScreenCastSession {
         pipewire_fd,
         node_id,
+        width,
+        height,
+    })
+}
+
+/// Non-Linux screen-capture session initializer (macOS AVFoundation / Windows D3D11).
+#[cfg(not(target_os = "linux"))]
+pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
+    let (width, height) = compute_share_dimensions(None);
+    info!(
+        width,
+        height,
+        "Native desktop screen capture session initialized"
+    );
+    Ok(ScreenCastSession {
+        node_id: 0,
         width,
         height,
     })

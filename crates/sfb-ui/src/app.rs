@@ -2545,17 +2545,24 @@ pub fn build_ui(
         let client = Arc::clone(&client);
         let tx = ui_tx.clone();
         rt.spawn(async move {
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = async {
-                    if let Some(ref mut s) = sigterm {
-                        let _ = s.recv().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {}
+            #[cfg(unix)]
+            {
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            let _ = s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
             }
             info!("Signal received (SIGINT/SIGTERM) — leaving meeting cleanly...");
             let _ = tokio::time::timeout(

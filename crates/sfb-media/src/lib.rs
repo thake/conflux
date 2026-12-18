@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod devices;
 pub mod error;
+pub mod platform;
 pub mod rdp_sharer;
 pub mod rdp_viewer;
 pub mod screenshare;
@@ -61,7 +62,7 @@ pub fn check_runtime_plugins() -> PluginDiagnostics {
     {
         diag.missing_required.push("openh264enc|x264enc");
     }
-    for name in ["webrtcdsp", "webrtcechoprobe", "pipewiresrc"] {
+    for &name in platform::optional_platform_plugins() {
         if gstreamer::ElementFactory::find(name).is_none() {
             diag.missing_optional.push(name);
         }

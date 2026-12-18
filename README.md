@@ -68,20 +68,32 @@ Switch layouts at any time from the HeaderBar **View** menu (`F11` toggles fulls
 - **`crates/sfb-mock-server`** — Local Skype for Business Server 2019 mock for offline development and end-to-end tests
 - **`packaging/`** — Freedesktop `.desktop` entry, SVG icon, and user-local installer (`packaging/install-desktop.sh`) registering `lync15://` and `sfb://` URL handlers (plus `cargo-deb` metadata in `crates/sfb-ui/Cargo.toml`)
 
-## Prerequisites (Ubuntu 26.04)
+## Prerequisites
 
-The pure-Rust crates (`sfb-protocol`, `sfb-mock-server`, `sfb-cli`) compile and pass tests with only Rust installed.
-
-To compile the native GTK4 + GStreamer crates (`sfb-media`, `sfb-ui`), install the C development headers once:
-
+### Linux (Ubuntu / Debian)
 ```bash
 sudo apt install -y \
+  pkg-config \
   libgtk-4-dev \
   libgstreamer1.0-dev \
   libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-plugins-bad \
+  gstreamer1.0-libav \
   gstreamer1.0-gtk4 \
   gstreamer1.0-pipewire \
   libnice-dev
+```
+
+### macOS (Homebrew)
+`sfb-media` automatically selects CoreAudio (`osxaudiosrc`/`osxaudiosink`) and AVFoundation (`avfvideosrc`, including `capture-screen=true`) on macOS, and `sfb-ui` uses native `directories` config paths and `gio::Notification`:
+```bash
+brew install pkg-config gtk4 libnice gstreamer
+```
+
+### Windows (MSYS2 / UCRT64)
+`sfb-media` automatically selects WASAPI2 (`wasapi2src`/`wasapi2sink`), MediaFoundation (`mfvideosrc`), and Direct3D11 (`d3d11screencapturesrc`) on Windows:
+```bash
+pacman -S mingw-w64-ucrt-x86_64-{pkgconf,gtk4,libnice,gstreamer,gst-plugins-base,gst-plugins-good,gst-plugins-bad,gst-libav,gst-plugin-gtk}
 ```
 
 ## Quick Start

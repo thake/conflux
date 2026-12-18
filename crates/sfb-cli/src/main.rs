@@ -727,9 +727,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let stdin = BufReader::new(io::stdin());
             let mut lines = stdin.lines();
+            #[cfg(unix)]
             let mut sigterm =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             loop {
+                #[cfg(unix)]
                 let maybe_line = tokio::select! {
                     res = lines.next_line() => res?,
                     _ = tokio::signal::ctrl_c() => {
@@ -738,6 +740,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     _ = sigterm.recv() => {
                         println!("[exit]  SIGTERM received — leaving meeting cleanly...");
+                        None
+                    }
+                };
+                #[cfg(not(unix))]
+                let maybe_line = tokio::select! {
+                    res = lines.next_line() => res?,
+                    _ = tokio::signal::ctrl_c() => {
+                        println!("[exit]  SIGINT received — leaving meeting cleanly...");
                         None
                     }
                 };

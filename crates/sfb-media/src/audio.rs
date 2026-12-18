@@ -17,10 +17,7 @@ impl AudioPipeline {
     pub fn new() -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-audio-capture");
 
-        let src = gst::ElementFactory::make("pipewiresrc")
-            .build()
-            .or_else(|_| gst::ElementFactory::make("autoaudiosrc").build())
-            .map_err(|_| MediaError::MissingElement("pipewiresrc / autoaudiosrc".into()))?;
+        let src = crate::platform::make_audio_source(None)?;
 
         let convert = gst::ElementFactory::make("audioconvert")
             .build()
@@ -90,17 +87,7 @@ pub struct MicLevelMonitor {
 impl MicLevelMonitor {
     pub fn new(mic_target: Option<&str>) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-mic-level-monitor");
-        let src = if let Some(target) = mic_target {
-            gst::ElementFactory::make("pipewiresrc")
-                .property("target-object", target)
-                .build()
-                .or_else(|_| gst::ElementFactory::make("autoaudiosrc").build())
-                .map_err(|_| MediaError::MissingElement("pipewiresrc / autoaudiosrc".into()))?
-        } else {
-            gst::ElementFactory::make("autoaudiosrc")
-                .build()
-                .map_err(|_| MediaError::MissingElement("autoaudiosrc".into()))?
-        };
+        let src = crate::platform::make_audio_source(mic_target)?;
         let convert = gst::ElementFactory::make("audioconvert")
             .build()
             .map_err(|_| MediaError::MissingElement("audioconvert".into()))?;
@@ -194,16 +181,7 @@ pub fn play_chime(speaker_target: Option<&str>, freq_hz: f64, duration_ms: u64, 
         let Ok(resamp) = gst::ElementFactory::make("audioresample").build() else {
             return;
         };
-        let sink = if let Some(ref t) = target {
-            gst::ElementFactory::make("pipewiresink")
-                .property("target-object", t)
-                .property("async", false)
-                .build()
-                .or_else(|_| gst::ElementFactory::make("autoaudiosink").build())
-        } else {
-            gst::ElementFactory::make("autoaudiosink").build()
-        };
-        let Ok(sink) = sink else {
+        let Ok(sink) = crate::platform::make_audio_sink(target.as_deref(), true) else {
             return;
         };
         if pipeline.add_many([&src, &conv, &resamp, &sink]).is_err() {

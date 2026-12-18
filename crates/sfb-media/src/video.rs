@@ -27,10 +27,7 @@ impl VideoPipeline {
         let pipeline = gst::Pipeline::with_name("sfb-video-stage");
 
         let src = match source {
-            VideoSource::Webcam => gst::ElementFactory::make("pipewiresrc")
-                .build()
-                .or_else(|_| gst::ElementFactory::make("v4l2src").build())
-                .map_err(|_| MediaError::MissingElement("pipewiresrc / v4l2src".into()))?,
+            VideoSource::Webcam => crate::platform::make_camera_source(None)?,
             VideoSource::PipeWireNode { fd, node_id } => gst::ElementFactory::make("pipewiresrc")
                 .property("fd", fd)
                 .property("path", node_id.to_string())

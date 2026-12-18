@@ -52,18 +52,8 @@ impl SrtpAudioTransport {
                 .property("is-live", true)
                 .build()
                 .map_err(|_| MediaError::MissingElement("audiotestsrc".into()))?
-        } else if let Some(target) = mic_target {
-            gst::ElementFactory::make("pipewiresrc")
-                .property("target-object", target)
-                .build()
-                .or_else(|_| gst::ElementFactory::make("autoaudiosrc").build())
-                .map_err(|_| MediaError::MissingElement("pipewiresrc / autoaudiosrc".into()))?
         } else {
-            // Use autoaudiosrc by default: untargeted pipewiresrc can accidentally bind to a video/camera node!
-            gst::ElementFactory::make("autoaudiosrc")
-                .build()
-                .or_else(|_| gst::ElementFactory::make("pipewiresrc").build())
-                .map_err(|_| MediaError::MissingElement("autoaudiosrc / pipewiresrc".into()))?
+            crate::platform::make_audio_source(mic_target)?
         };
 
         let conv_tx = make("audioconvert")?;
@@ -138,22 +128,8 @@ impl SrtpAudioTransport {
                 .property("sync", false)
                 .build()
                 .map_err(|_| MediaError::MissingElement("fakesink".into()))?
-        } else if let Some(target) = speaker_target {
-            gst::ElementFactory::make("pipewiresink")
-                .property("target-object", target)
-                .property("async", false)
-                .build()
-                .or_else(|_| gst::ElementFactory::make("autoaudiosink").build())
-                .map_err(|_| MediaError::MissingElement("pipewiresink / autoaudiosink".into()))?
         } else {
-            gst::ElementFactory::make("autoaudiosink")
-                .build()
-                .or_else(|_| {
-                    gst::ElementFactory::make("pipewiresink")
-                        .property("async", false)
-                        .build()
-                })
-                .map_err(|_| MediaError::MissingElement("autoaudiosink / pipewiresink".into()))?
+            crate::platform::make_audio_sink(speaker_target, true)?
         };
 
         // Enable WebRTC Acoustic Echo Cancellation + Noise Suppression when available in live calls.
@@ -454,28 +430,7 @@ impl SrtpVideoSender {
         with_preview: bool,
         cam_target: Option<&str>,
     ) -> Result<Self> {
-        let src = if let Some(target) = cam_target {
-            if target.starts_with("/dev/") {
-                gst::ElementFactory::make("v4l2src")
-                    .property("device", target)
-                    .build()
-                    .map_err(|_| MediaError::MissingElement("v4l2src".into()))?
-            } else {
-                gst::ElementFactory::make("pipewiresrc")
-                    .property("target-object", target)
-                    .property("do-timestamp", true)
-                    .build()
-                    .or_else(|_| gst::ElementFactory::make("v4l2src").build())
-                    .map_err(|_| MediaError::MissingElement("pipewiresrc / v4l2src".into()))?
-            }
-        } else {
-            gst::ElementFactory::make("pipewiresrc")
-                .property("do-timestamp", true)
-                .build()
-                .or_else(|_| gst::ElementFactory::make("v4l2src").build())
-                .or_else(|_| gst::ElementFactory::make("autovideosrc").build())
-                .map_err(|_| MediaError::MissingElement("pipewiresrc / v4l2src".into()))?
-        };
+        let src = crate::platform::make_camera_source(cam_target)?;
         Self::new_with_preview(src, cfg, payload_type, with_preview)
     }
 

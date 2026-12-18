@@ -48,8 +48,9 @@ impl ScreenCaptureSource {
         width: u16,
         height: u16,
     ) -> Result<(Self, mpsc::Receiver<RdpFrame>)> {
+        let src_desc = crate::platform::screen_capture_source_desc(pipewire_fd, node_id);
         let launch = format!(
-            "pipewiresrc fd={pipewire_fd} path={node_id} do-timestamp=true \
+            "{src_desc} \
              ! videorate drop-only=true ! video/x-raw,framerate=10/1 \
              ! videoconvert ! videoscale \
              ! video/x-raw,format=RGBA,width={width},height={height} \
