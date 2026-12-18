@@ -14,7 +14,7 @@ use str0m::media::{Direction, MediaKind, Mid};
 use str0m::net::Receive;
 use str0m::{Candidate, Event, Input, Output, Rtc};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,10 +83,19 @@ pub struct WebRtcPeer {
     video_mid: Option<Mid>,
 }
 
+enum WebRtcControl {
+    AddRemoteCandidate(String),
+    AcceptReoffer {
+        offer_sdp: String,
+        reply: oneshot::Sender<Result<String>>,
+    },
+}
+
 pub struct WebRtcHandle {
     pub local_addr: SocketAddr,
     pub outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
     pub inbound_rx: mpsc::Receiver<WebRtcInboundSample>,
+    control_tx: mpsc::Sender<WebRtcControl>,
     connected: Arc<AtomicBool>,
     rx_samples: Arc<AtomicU64>,
     task: tokio::task::JoinHandle<()>,
@@ -99,6 +108,28 @@ impl WebRtcHandle {
 
     pub fn rx_sample_count(&self) -> u64 {
         self.rx_samples.load(Ordering::Relaxed)
+    }
+
+    /// Feeds a Trickle ICE candidate (`candidate:...` or `a=candidate:...`) to the running peer.
+    pub async fn add_remote_candidate(&self, candidate_sdp: impl Into<String>) -> Result<()> {
+        self.control_tx
+            .send(WebRtcControl::AddRemoteCandidate(candidate_sdp.into()))
+            .await
+            .map_err(|_| MediaError::Pipeline("WebRTC peer task is not running".into()))
+    }
+
+    /// Applies a mid-call SDP re-offer (e.g. LiveKit subscriber track addition) and returns the new SDP answer.
+    pub async fn accept_reoffer(&self, offer_sdp: impl Into<String>) -> Result<String> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(WebRtcControl::AcceptReoffer {
+                offer_sdp: offer_sdp.into(),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| MediaError::Pipeline("WebRTC peer task is not running".into()))?;
+        rx.await
+            .map_err(|_| MediaError::Pipeline("WebRTC peer closed before answering re-offer".into()))?
     }
 
     pub fn stop(&self) {
@@ -241,6 +272,7 @@ impl WebRtcPeer {
         let local_addr = self.local_addr;
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<WebRtcOutboundSample>(128);
         let (inbound_tx, inbound_rx) = mpsc::channel::<WebRtcInboundSample>(128);
+        let (control_tx, mut control_rx) = mpsc::channel::<WebRtcControl>(64);
         let connected = Arc::new(AtomicBool::new(false));
         let connected_bg = Arc::clone(&connected);
         let rx_samples = Arc::new(AtomicU64::new(0));
@@ -326,6 +358,27 @@ impl WebRtcPeer {
                             }
                         }
                     }
+                    Some(ctrl) = control_rx.recv() => {
+                        match ctrl {
+                            WebRtcControl::AddRemoteCandidate(cand_sdp) => {
+                                if let Err(e) = self.add_remote_candidate(&cand_sdp) {
+                                    debug!(error = %e, "Ignoring invalid trickle ICE candidate");
+                                }
+                            }
+                            WebRtcControl::AcceptReoffer { offer_sdp, reply } => {
+                                let res = SdpOffer::from_sdp_string(&offer_sdp)
+                                    .map_err(|e| MediaError::Pipeline(format!("Invalid WebRTC re-offer SDP: {e}")))
+                                    .and_then(|offer| {
+                                        self.rtc
+                                            .sdp_api()
+                                            .accept_offer(offer)
+                                            .map(|ans| ans.to_sdp_string())
+                                            .map_err(|e| MediaError::Pipeline(format!("WebRTC accept_reoffer failed: {e}")))
+                                    });
+                                let _ = reply.send(res);
+                            }
+                        }
+                    }
                     Some(sample) = outbound_rx.recv() => {
                         let (mid_opt, clock_hz, ts) = match sample.kind {
                             WebRtcMediaKind::Audio => {
@@ -360,6 +413,7 @@ impl WebRtcPeer {
             local_addr,
             outbound_tx,
             inbound_rx,
+            control_tx,
             connected,
             rx_samples,
             task,

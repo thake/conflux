@@ -579,6 +579,7 @@ fn headless_gtk4_ui_bbb_30_whiteboard_and_breakouts_e2e() {
                 deny_lobby: false,
                 moderator: true,
                 include_initial_slide: true,
+                ..Default::default()
             },
         ))
         .expect("start BBB 3.0 mock server");

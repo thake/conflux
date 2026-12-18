@@ -12,6 +12,7 @@
 
 use crate::error::{BbbError, Result};
 use crate::url::BbbMeetingUrl;
+use crate::version::{BbbGeneration, BbbMediaBridge, BbbMediaBridges, BbbServerVersion};
 use crate::whiteboard::{parse_tldraw_annotation, BbbWhiteboardShape};
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
@@ -133,6 +134,12 @@ pub enum BbbEvent {
     BreakoutRoomLeft,
     PresentationUpdated(BbbPresentationSlide),
     PresentationCleared,
+    ServerInfo {
+        version: BbbServerVersion,
+        bridges: BbbMediaBridges,
+        livekit_url: Option<String>,
+        livekit_ready: bool,
+    },
     Error(String),
 }
 
@@ -141,6 +148,7 @@ pub struct BbbProbeInfo {
     pub url: BbbMeetingUrl,
     pub server_reachable: bool,
     pub resolved_session_token: Option<String>,
+    pub server_version: BbbServerVersion,
 }
 
 type PendingMutations = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>;
@@ -157,8 +165,15 @@ struct SharedBbbState {
     is_moderator: bool,
     join_sent: bool,
     in_meeting_subscribed: bool,
+    livekit_v4_sub_id: Option<String>,
+    livekit_v3_fallback_sent: bool,
     session_token: Option<String>,
     ws_sfu_url: Option<String>,
+    ws_livekit_url: Option<String>,
+    livekit_token: Option<String>,
+    livekit_room_name: Option<String>,
+    server_version: BbbServerVersion,
+    media_bridges: BbbMediaBridges,
     state: Option<BbbState>,
     breakout_rooms: Vec<BbbBreakoutRoom>,
     active_breakout_id: Option<String>,
@@ -205,21 +220,28 @@ impl BbbClient {
     pub async fn probe(&self, raw_url: &str) -> Result<BbbProbeInfo> {
         let parsed = BbbMeetingUrl::parse(raw_url)?;
         if parsed.session_token.is_some() {
+            let server_version = detect_server_version(&self.http, &parsed.origin).await;
             return Ok(BbbProbeInfo {
                 resolved_session_token: parsed.session_token.clone(),
                 url: parsed,
                 server_reachable: true,
+                server_version,
             });
         }
         let resp = self.http.get(&parsed.raw).send().await?;
         let final_url = resp.url().to_string();
-        let token = BbbMeetingUrl::parse(&final_url)
-            .ok()
-            .and_then(|u| u.session_token);
+        let final_parsed = BbbMeetingUrl::parse(&final_url).ok();
+        let token = final_parsed.as_ref().and_then(|u| u.session_token.clone());
+        let probe_origin = final_parsed
+            .as_ref()
+            .map(|u| u.origin.as_str())
+            .unwrap_or(parsed.origin.as_str());
+        let server_version = detect_server_version(&self.http, probe_origin).await;
         Ok(BbbProbeInfo {
             url: parsed,
             server_reachable: resp.status().is_success() || resp.status().is_redirection(),
             resolved_session_token: token,
+            server_version,
         })
     }
 
@@ -325,6 +347,25 @@ impl BbbClient {
             }
         };
 
+        // Detect BigBlueButton server version (3.0 vs 4.0 vs unsupported 2.x) on the resolved node
+        let server_version = detect_server_version(&self.http, &parsed.origin).await;
+        if !server_version.is_supported() {
+            return Err(BbbError::GraphQl(format!(
+                "Server at {} is running {} — Conflux requires BigBlueButton 3.0+ with GraphQL WebSocket",
+                parsed.origin,
+                server_version.label()
+            )));
+        }
+        if let Some(ref advertised_ws) = server_version.graphql_ws_url {
+            parsed.ws_graphql_url = advertised_ws.clone();
+        }
+        info!(
+            version = %server_version.label(),
+            generation = ?server_version.generation,
+            origin = %parsed.origin,
+            "Detected BigBlueButton server version"
+        );
+
         // Extract all cookies (including JSESSIONID set on intermediate 302 hops) for the BBB node
         if let Ok(origin_url) = ::url::Url::parse(&parsed.origin)
             && let Some(jar_cookie) = self.cookie_jar.cookies(&origin_url)
@@ -427,15 +468,23 @@ impl BbbClient {
         }
         info!(ws = %parsed.ws_graphql_url, "Connected to BigBlueButton 3.0 GraphQL WebSocket");
 
-        // Reset shared state and store SFU endpoint + session token for WebRTC media negotiation
+        // Reset shared state and store SFU/LiveKit endpoints + detected version for media negotiation
         {
             let mut s = self.shared.write().await;
             *s = SharedBbbState {
                 session_token: Some(session_token.clone()),
                 ws_sfu_url: Some(parsed.ws_sfu_url.clone()),
+                ws_livekit_url: Some(parsed.ws_livekit_url.clone()),
+                server_version: server_version.clone(),
                 ..SharedBbbState::default()
             };
         }
+        let _ = self.events_tx.send(BbbEvent::ServerInfo {
+            version: server_version,
+            bridges: BbbMediaBridges::default(),
+            livekit_url: Some(parsed.ws_livekit_url.clone()),
+            livekit_ready: false,
+        });
 
         let (ws_tx, mut ws_rx) = mpsc::channel::<String>(128);
         let pending_mutations: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>> =
@@ -590,6 +639,28 @@ impl BbbClient {
         match (&s.ws_sfu_url, &s.session_token) {
             (Some(u), Some(t)) => Ok((u.clone(), t.clone())),
             _ => Err(BbbError::NotConnected),
+        }
+    }
+
+    /// Returns the detected BigBlueButton server version (3.0, 4.0+, etc.).
+    pub async fn server_version(&self) -> BbbServerVersion {
+        self.shared.read().await.server_version.clone()
+    }
+
+    /// Returns the active media bridges (`LiveKit` vs `bbb-webrtc-sfu`) for this meeting.
+    pub async fn media_bridges(&self) -> BbbMediaBridges {
+        self.shared.read().await.media_bridges.clone()
+    }
+
+    /// Returns `(ws_livekit_url, jwt_token, room_name)` once LiveKit credentials have been
+    /// received from BBB 3.0 (`user_current.livekit.livekitToken`) or BBB 4.0 (`user_current.livekitRooms`).
+    pub async fn livekit_connection_info(&self) -> Result<(String, String, Option<String>)> {
+        let s = self.shared.read().await;
+        match (&s.ws_livekit_url, &s.livekit_token) {
+            (Some(url), Some(token)) => Ok((url.clone(), token.clone(), s.livekit_room_name.clone())),
+            _ => Err(BbbError::GraphQl(
+                "LiveKit credentials not yet available for this BigBlueButton session".into(),
+            )),
         }
     }
 
@@ -750,9 +821,35 @@ async fn handle_graphql_frame(
     }
 
     if msg_type == "error" {
-        warn!(sub_id = id, frame = %frame, "BBB 3.0 GraphQL error frame");
+        warn!(sub_id = id, frame = %frame, "BBB GraphQL error frame");
         if let Some(tx) = pending_mutations.lock().await.remove(id) {
             let _ = tx.send(Err(BbbError::GraphQl(frame.to_string())));
+            return;
+        }
+        // If BBB 4.0 `livekitRooms` field was rejected by a BBB 3.0 server, automatically
+        // fall back to BBB 3.0's `user_current { livekit { livekitToken } }` query once.
+        let send_v3_fallback = {
+            let mut s = shared.write().await;
+            if s.livekit_v4_sub_id.as_deref() == Some(id) && !s.livekit_v3_fallback_sent {
+                s.livekit_v3_fallback_sent = true;
+                true
+            } else {
+                false
+            }
+        };
+        if send_v3_fallback {
+            debug!("BBB 4.0 livekitRooms unavailable; trying BBB 3.0 livekit.livekitToken fallback");
+            let fallback_msg = json!({
+                "id": Uuid::new_v4().to_string(),
+                "type": "subscribe",
+                "payload": {
+                    "operationName": "userCurrentSubscription",
+                    "query": "subscription userCurrentSubscription { user_current { livekit { livekitToken } } }",
+                    "variables": {},
+                    "extensions": {}
+                }
+            });
+            let _ = ws_tx.send(fallback_msg.to_string()).await;
         }
         return;
     }
@@ -765,134 +862,234 @@ async fn handle_graphql_frame(
         return;
     };
 
-    // 1. `user_current` -> Lobby / Connected / Denied + Moderator status + auto `userJoinMeeting`
+    // 1. `user_current` -> LiveKit tokens (BBB 4.0 `livekitRooms` / BBB 3.0 `livekit`) +
+    //    Lobby / Connected / Denied + Moderator status + auto `userJoinMeeting`
     if let Some(arr) = data.get("user_current").and_then(Value::as_array)
         && let Some(u) = arr.first()
     {
-        let uid = u.get("userId").and_then(Value::as_str).map(str::to_string);
-        let auth_tok = u.get("authToken").and_then(Value::as_str).map(str::to_string);
-        let joined = u.get("joined").and_then(Value::as_bool).unwrap_or(true);
-        let currently_in_meeting = u
-            .get("currentlyInMeeting")
-            .and_then(Value::as_bool)
-            .unwrap_or(joined);
-        let role = u.get("role").and_then(Value::as_str).unwrap_or("VIEWER");
-        let guest_status = u.get("guestStatus").and_then(Value::as_str).unwrap_or("ALLOW");
-        let logged_out = u.get("loggedOut").and_then(Value::as_bool).unwrap_or(false);
-
-        if let Some(ref atok) = auth_tok
-            && !joined
-            && !guest_status.eq_ignore_ascii_case("WAIT")
-            && !guest_status.eq_ignore_ascii_case("DENY")
-        {
-            let should_send_join = {
+        // 1a. Extract LiveKit credentials if present in this frame
+        let mut livekit_updated = false;
+        if let Some(rooms) = u.get("livekitRooms").and_then(Value::as_array) {
+            let primary = rooms
+                .iter()
+                .find(|r| r.get("purpose").and_then(Value::as_str) == Some("primary"))
+                .or_else(|| rooms.first());
+            if let Some(room) = primary
+                && let Some(tok) = room.get("token").and_then(Value::as_str).filter(|s| !s.is_empty())
+            {
+                let room_name = room
+                    .get("roomName")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let mut s = shared.write().await;
-                if !s.join_sent {
-                    s.join_sent = true;
+                s.server_version.mark_v4_from_livekit_rooms();
+                if let Some(jwt_bridges) = BbbMediaBridges::from_livekit_jwt(tok)
+                    && !s.media_bridges.uses_livekit()
+                    && !s.media_bridges.uses_sfu()
+                {
+                    s.media_bridges = jwt_bridges;
+                }
+                if s.livekit_token.as_deref() != Some(tok) {
+                    s.livekit_token = Some(tok.to_string());
+                    s.livekit_room_name = room_name;
+                    livekit_updated = true;
+                }
+            }
+        } else if let Some(tok) = u
+            .pointer("/livekit/livekitToken")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let mut s = shared.write().await;
+            if let Some(jwt_bridges) = BbbMediaBridges::from_livekit_jwt(tok)
+                && !s.media_bridges.uses_livekit()
+                && !s.media_bridges.uses_sfu()
+            {
+                s.media_bridges = jwt_bridges;
+            }
+            if s.livekit_token.as_deref() != Some(tok) {
+                s.livekit_token = Some(tok.to_string());
+                livekit_updated = true;
+            }
+        }
+        if livekit_updated {
+            let (version, bridges, livekit_url) = {
+                let s = shared.read().await;
+                (
+                    s.server_version.clone(),
+                    s.media_bridges.clone(),
+                    s.ws_livekit_url.clone(),
+                )
+            };
+            info!(
+                version = %version.label(),
+                bridges = %bridges.summary(),
+                livekit_url = ?livekit_url,
+                "Received BigBlueButton LiveKit room token"
+            );
+            let _ = events_tx.send(BbbEvent::ServerInfo {
+                version,
+                bridges,
+                livekit_url,
+                livekit_ready: true,
+            });
+        }
+
+        // 1b. Only drive meeting join/lobby state machine when core user fields are present
+        let has_core_user_fields = u.get("userId").is_some()
+            || u.get("guestStatus").is_some()
+            || u.get("joined").is_some();
+        if has_core_user_fields {
+            let uid = u.get("userId").and_then(Value::as_str).map(str::to_string);
+            let auth_tok = u.get("authToken").and_then(Value::as_str).map(str::to_string);
+            let joined = u.get("joined").and_then(Value::as_bool).unwrap_or(true);
+            let currently_in_meeting = u
+                .get("currentlyInMeeting")
+                .and_then(Value::as_bool)
+                .unwrap_or(joined);
+            let role = u.get("role").and_then(Value::as_str).unwrap_or("VIEWER");
+            let guest_status = u.get("guestStatus").and_then(Value::as_str).unwrap_or("ALLOW");
+            let logged_out = u.get("loggedOut").and_then(Value::as_bool).unwrap_or(false);
+
+            if let Some(ref atok) = auth_tok
+                && !joined
+                && !guest_status.eq_ignore_ascii_case("WAIT")
+                && !guest_status.eq_ignore_ascii_case("DENY")
+            {
+                let should_send_join = {
+                    let mut s = shared.write().await;
+                    if !s.join_sent {
+                        s.join_sent = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_send_join {
+                    info!("Sending BBB userJoinMeeting mutation with authToken");
+                    let join_mut = json!({
+                        "id": Uuid::new_v4().to_string(),
+                        "type": "subscribe",
+                        "payload": {
+                            "operationName": "UserJoin",
+                            "query": "mutation UserJoin($authToken: String!, $clientType: String!, $clientIsMobile: Boolean!) { userJoinMeeting(authToken: $authToken, clientType: $clientType, clientIsMobile: $clientIsMobile) }",
+                            "variables": {
+                                "authToken": atok,
+                                "clientType": "HTML5",
+                                "clientIsMobile": false
+                            },
+                            "extensions": {}
+                        }
+                    });
+                    let _ = ws_tx.send(join_mut.to_string()).await;
+                }
+            }
+
+            let new_state = if logged_out {
+                BbbState::Left
+            } else if guest_status.eq_ignore_ascii_case("WAIT") {
+                BbbState::InLobby
+            } else if guest_status.eq_ignore_ascii_case("DENY") {
+                BbbState::Denied {
+                    reason: "Denied by moderator in BigBlueButton waiting room".into(),
+                }
+            } else if joined || currently_in_meeting {
+                BbbState::Connected
+            } else {
+                BbbState::Connecting
+            };
+
+            let (changed, should_subscribe_in_meeting, generation) = {
+                let mut s = shared.write().await;
+                s.self_user_id = uid;
+                s.is_moderator = role.eq_ignore_ascii_case("MODERATOR")
+                    || u.get("isModerator").and_then(Value::as_bool).unwrap_or(false);
+                let sub_now = new_state == BbbState::Connected && !s.in_meeting_subscribed;
+                if sub_now {
+                    s.in_meeting_subscribed = true;
+                }
+                let ch = if s.state.as_ref() != Some(&new_state) {
+                    s.state = Some(new_state.clone());
                     true
                 } else {
                     false
+                };
+                (ch, sub_now, s.server_version.generation)
+            };
+            if should_subscribe_in_meeting {
+                for (op_name, query, vars) in [
+                    (
+                        "UserListSubscription",
+                        "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter raiseHand voice { joined listenOnly deafened } cameras { streamId } } }",
+                        json!({}),
+                    ),
+                    (
+                        "chatMessages",
+                        "subscription chatMessages($limit: Int!, $offset: Int!) { chat_message_public(limit: $limit, offset: $offset, order_by: [{createdAt: asc}]) { messageId message messageType senderName createdAt user { userId name } } }",
+                        json!({ "limit": 50, "offset": 0 }),
+                    ),
+                    (
+                        "CurrentPresentationPagesSubscription",
+                        "subscription CurrentPresentationPagesSubscription { pres_page_curr { presentationId presentationName num totalPages svgUrl: urlsJson(path: \"$.svg\") width height } }",
+                        json!({}),
+                    ),
+                    (
+                        "CurrentPageAnnotationsQuery",
+                        "subscription CurrentPageAnnotationsQuery { pres_annotation_curr { annotationId annotationInfo } }",
+                        json!({}),
+                    ),
+                    (
+                        "getBreakouts",
+                        "subscription getBreakouts { breakoutRoom(order_by: {sequence: asc}) { breakoutRoomMeetingId shortName sequence joinURL isUserCurrentlyInRoom participants(order_by: {userId: asc}) { userId user { name } } } }",
+                        json!({}),
+                    ),
+                    (
+                        "MeetingSubscription",
+                        "subscription MeetingSubscription { meeting { audioBridge cameraBridge screenShareBridge screenshare { stream startedAt stoppedAt } breakoutRoomsCommonProperties { durationInSeconds freeJoin } } }",
+                        json!({}),
+                    ),
+                    (
+                        "MeetingClientSettings",
+                        "query MeetingClientSettings { meeting_clientSettings { clientSettingsJson } }",
+                        json!({}),
+                    ),
+                ] {
+                    let msg = json!({
+                        "id": Uuid::new_v4().to_string(),
+                        "type": "subscribe",
+                        "payload": {
+                            "operationName": op_name,
+                            "query": query,
+                            "variables": vars,
+                            "extensions": {}
+                        }
+                    });
+                    let _ = ws_tx.send(msg.to_string()).await;
                 }
-            };
-            if should_send_join {
-                info!("Sending BBB userJoinMeeting mutation with authToken");
-                let join_mut = json!({
-                    "id": Uuid::new_v4().to_string(),
+
+                // Subscribe to version-appropriate LiveKit token field (with V4->V3 auto-fallback on error)
+                let lk_sub_id = Uuid::new_v4().to_string();
+                let lk_query = if generation == BbbGeneration::V3 {
+                    "subscription userCurrentSubscription { user_current { livekit { livekitToken } } }"
+                } else {
+                    shared.write().await.livekit_v4_sub_id = Some(lk_sub_id.clone());
+                    "subscription userCurrentSubscription { user_current { livekitRooms(order_by: {roomName: asc}) { roomName purpose token } } }"
+                };
+                let lk_msg = json!({
+                    "id": lk_sub_id,
                     "type": "subscribe",
                     "payload": {
-                        "operationName": "UserJoin",
-                        "query": "mutation UserJoin($authToken: String!, $clientType: String!, $clientIsMobile: Boolean!) { userJoinMeeting(authToken: $authToken, clientType: $clientType, clientIsMobile: $clientIsMobile) }",
-                        "variables": {
-                            "authToken": atok,
-                            "clientType": "HTML5",
-                            "clientIsMobile": false
-                        },
+                        "operationName": "userCurrentSubscription",
+                        "query": lk_query,
+                        "variables": {},
                         "extensions": {}
                     }
                 });
-                let _ = ws_tx.send(join_mut.to_string()).await;
+                let _ = ws_tx.send(lk_msg.to_string()).await;
             }
-        }
-
-        let new_state = if logged_out {
-            BbbState::Left
-        } else if guest_status.eq_ignore_ascii_case("WAIT") {
-            BbbState::InLobby
-        } else if guest_status.eq_ignore_ascii_case("DENY") {
-            BbbState::Denied {
-                reason: "Denied by moderator in BigBlueButton waiting room".into(),
+            if changed {
+                let _ = events_tx.send(BbbEvent::StateChanged(new_state));
             }
-        } else if joined || currently_in_meeting {
-            BbbState::Connected
-        } else {
-            BbbState::Connecting
-        };
-
-        let (changed, should_subscribe_in_meeting) = {
-            let mut s = shared.write().await;
-            s.self_user_id = uid;
-            s.is_moderator = role.eq_ignore_ascii_case("MODERATOR")
-                || u.get("isModerator").and_then(Value::as_bool).unwrap_or(false);
-            let sub_now = new_state == BbbState::Connected && !s.in_meeting_subscribed;
-            if sub_now {
-                s.in_meeting_subscribed = true;
-            }
-            let ch = if s.state.as_ref() != Some(&new_state) {
-                s.state = Some(new_state.clone());
-                true
-            } else {
-                false
-            };
-            (ch, sub_now)
-        };
-        if should_subscribe_in_meeting {
-            for (op_name, query, vars) in [
-                (
-                    "UserListSubscription",
-                    "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter raiseHand voice { joined listenOnly deafened } cameras { streamId } } }",
-                    json!({}),
-                ),
-                (
-                    "chatMessages",
-                    "subscription chatMessages($limit: Int!, $offset: Int!) { chat_message_public(limit: $limit, offset: $offset, order_by: [{createdAt: asc}]) { messageId message messageType senderName createdAt user { userId name } } }",
-                    json!({ "limit": 50, "offset": 0 }),
-                ),
-                (
-                    "CurrentPresentationPagesSubscription",
-                    "subscription CurrentPresentationPagesSubscription { pres_page_curr { presentationId presentationName num totalPages svgUrl: urlsJson(path: \"$.svg\") width height } }",
-                    json!({}),
-                ),
-                (
-                    "CurrentPageAnnotationsQuery",
-                    "subscription CurrentPageAnnotationsQuery { pres_annotation_curr { annotationId annotationInfo } }",
-                    json!({}),
-                ),
-                (
-                    "getBreakouts",
-                    "subscription getBreakouts { breakoutRoom(order_by: {sequence: asc}) { breakoutRoomMeetingId shortName sequence joinURL isUserCurrentlyInRoom participants(order_by: {userId: asc}) { userId user { name } } } }",
-                    json!({}),
-                ),
-                (
-                    "MeetingSubscription",
-                    "subscription MeetingSubscription { meeting { screenshare { stream startedAt stoppedAt } breakoutRoomsCommonProperties { durationInSeconds freeJoin } } }",
-                    json!({}),
-                ),
-            ] {
-                let msg = json!({
-                    "id": Uuid::new_v4().to_string(),
-                    "type": "subscribe",
-                    "payload": {
-                        "operationName": op_name,
-                        "query": query,
-                        "variables": vars,
-                        "extensions": {}
-                    }
-                });
-                let _ = ws_tx.send(msg.to_string()).await;
-            }
-        }
-        if changed {
-            let _ = events_tx.send(BbbEvent::StateChanged(new_state));
         }
     }
 
@@ -1217,7 +1414,97 @@ async fn handle_graphql_frame(
         let _ = events_tx.send(BbbEvent::BreakoutRoomsUpdated(rooms));
     }
 
-    // 8. `screenshare` (direct or nested under `meeting[0].screenshare`)
+    // 8. `meeting` bridges (`audioBridge`, `cameraBridge`, `screenShareBridge`)
+    if let Some(m) = data.pointer("/meeting/0") {
+        let mut updated = false;
+        let snapshot = {
+            let mut s = shared.write().await;
+            if let Some(ab) = m.get("audioBridge").and_then(Value::as_str) {
+                let b = BbbMediaBridge::parse(ab);
+                if b != BbbMediaBridge::Unknown && s.media_bridges.audio != b {
+                    s.media_bridges.audio = b;
+                    updated = true;
+                }
+            }
+            if let Some(cb) = m.get("cameraBridge").and_then(Value::as_str) {
+                let b = BbbMediaBridge::parse(cb);
+                if b != BbbMediaBridge::Unknown && s.media_bridges.camera != b {
+                    s.media_bridges.camera = b;
+                    updated = true;
+                }
+            }
+            if let Some(sb) = m.get("screenShareBridge").and_then(Value::as_str) {
+                let b = BbbMediaBridge::parse(sb);
+                if b != BbbMediaBridge::Unknown && s.media_bridges.screenshare != b {
+                    s.media_bridges.screenshare = b;
+                    updated = true;
+                }
+            }
+            if updated {
+                Some((
+                    s.server_version.clone(),
+                    s.media_bridges.clone(),
+                    s.ws_livekit_url.clone(),
+                    s.livekit_token.is_some(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((version, bridges, livekit_url, livekit_ready)) = snapshot {
+            info!(bridges = %bridges.summary(), "Detected BigBlueButton media bridges");
+            let _ = events_tx.send(BbbEvent::ServerInfo {
+                version,
+                bridges,
+                livekit_url,
+                livekit_ready,
+            });
+        }
+    }
+
+    // 9. `meeting_clientSettings` -> exact `bbbServerVersion` & custom `public.media.livekit.url`
+    if let Some(cs) = data.pointer("/meeting_clientSettings/0/clientSettingsJson") {
+        let mut updated = false;
+        let snapshot = {
+            let mut s = shared.write().await;
+            if let Some(ver) = cs
+                .pointer("/public/app/bbbServerVersion")
+                .and_then(Value::as_str)
+                .filter(|v| !v.trim().is_empty())
+            {
+                s.server_version.refine_from_server_string(ver);
+                updated = true;
+            }
+            if let Some(lk_url) = cs
+                .pointer("/public/media/livekit/url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.trim().is_empty())
+            {
+                s.ws_livekit_url = Some(lk_url.trim().to_string());
+                updated = true;
+            }
+            if updated {
+                Some((
+                    s.server_version.clone(),
+                    s.media_bridges.clone(),
+                    s.ws_livekit_url.clone(),
+                    s.livekit_token.is_some(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((version, bridges, livekit_url, livekit_ready)) = snapshot {
+            let _ = events_tx.send(BbbEvent::ServerInfo {
+                version,
+                bridges,
+                livekit_url,
+                livekit_ready,
+            });
+        }
+    }
+
+    // 10. `screenshare` (direct or nested under `meeting[0].screenshare`)
     let ss_opt = data
         .get("screenshare")
         .and_then(Value::as_array)
@@ -1251,7 +1538,24 @@ async fn handle_graphql_frame(
         }
     }
 
-    debug!(sub_id = id, "Processed BBB 3.0 GraphQL frame");
+    debug!(sub_id = id, "Processed BBB GraphQL frame");
+}
+
+async fn detect_server_version(http: &Client, origin: &str) -> BbbServerVersion {
+    let api_url = format!("{}/bigbluebutton/api", origin.trim_end_matches('/'));
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        http.get(&api_url).send(),
+    )
+    .await;
+    if let Ok(Ok(resp)) = res
+        && resp.status().is_success()
+        && let Ok(body) = resp.text().await
+        && let Some(ver) = BbbServerVersion::parse_api_xml(&body)
+    {
+        return ver;
+    }
+    BbbServerVersion::default()
 }
 
 fn urlencoding_simple(s: &str) -> String {

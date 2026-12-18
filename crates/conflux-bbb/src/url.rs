@@ -13,6 +13,7 @@ pub struct BbbMeetingUrl {
     pub origin: String,
     pub ws_graphql_url: String,
     pub ws_sfu_url: String,
+    pub ws_livekit_url: String,
     pub session_token: Option<String>,
     pub room_slug: Option<String>,
 }
@@ -40,6 +41,7 @@ impl BbbMeetingUrl {
         let ws_scheme = if scheme == "https" { "wss" } else { "ws" };
         let ws_graphql_url = format!("{ws_scheme}://{host}{port_part}/graphql");
         let ws_sfu_url = format!("{ws_scheme}://{host}{port_part}/bbb-webrtc-sfu");
+        let ws_livekit_url = format!("{ws_scheme}://{host}{port_part}/livekit");
 
         let session_token = parsed
             .query_pairs()
@@ -77,6 +79,7 @@ impl BbbMeetingUrl {
             origin,
             ws_graphql_url,
             ws_sfu_url,
+            ws_livekit_url,
             session_token,
             room_slug,
         })

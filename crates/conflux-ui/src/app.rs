@@ -1555,6 +1555,11 @@ pub fn build_ui(
                         ConferenceEvent::BreakoutRoomLeft => {
                             breakout_banner_for_loop.set_visible(false);
                         }
+                        ConferenceEvent::ServerInfo { detail } => {
+                            info!(%detail, "Conference server metadata updated");
+                            media.borrow_mut().last_media_detail = detail.clone();
+                            status_pill.set_tooltip_text(Some(&detail));
+                        }
                         ConferenceEvent::Error(err) => {
                             error!(%err, "Conference backend error");
                         }
@@ -3607,17 +3612,17 @@ pub fn build_ui(
             let tick = || glib::timeout_future(std::time::Duration::from_millis(120));
 
             let viewer_only = std::env::var("CONFLUX_BBB_VIEWER_ONLY").is_ok();
-            info!("[bbb-e2e] Step 1: Probing BigBlueButton 3.0+ URL...");
+            info!("[bbb-e2e] Step 1: Probing BigBlueButton 3.0+/4.0 URL...");
             probe_btn_b.emit_clicked();
             for _ in 0..50 {
                 tick().await;
-                if join_status_b.text().contains("BigBlueButton 3.0+") {
+                if join_status_b.text().contains("BigBlueButton") {
                     break;
                 }
             }
-            if !join_status_b.text().contains("BigBlueButton 3.0+") {
+            if !join_status_b.text().contains("BigBlueButton") {
                 fail(&format!(
-                    "Expected BigBlueButton 3.0+ probe summary, got '{}'",
+                    "Expected BigBlueButton probe summary, got '{}'",
                     join_status_b.text()
                 ));
             }

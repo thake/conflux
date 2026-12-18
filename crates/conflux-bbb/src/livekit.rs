@@ -1,0 +1,634 @@
+//! Pure-Rust LiveKit RTC WebSocket signaling client for BigBlueButton 3.0+/4.0.
+//!
+//! Speaks LiveKit's official protobuf signaling protocol (`livekit-protocol` over `/livekit/rtc`)
+//! without pulling in C++ `libwebrtc`, pairing directly with Conflux's pure-Rust `str0m`
+//! DTLS-SRTP WebRTC peer (`conflux-media::webrtc`).
+
+use crate::error::{BbbError, Result};
+use futures_util::{SinkExt, StreamExt};
+use livekit_protocol as lk;
+use prost::Message as ProstMessage;
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{debug, info, warn};
+use url::Url;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveKitTarget {
+    Publisher,
+    Subscriber,
+}
+
+impl LiveKitTarget {
+    fn to_proto(self) -> i32 {
+        match self {
+            Self::Publisher => lk::SignalTarget::Publisher as i32,
+            Self::Subscriber => lk::SignalTarget::Subscriber as i32,
+        }
+    }
+
+    fn from_proto(raw: i32) -> Self {
+        if raw == lk::SignalTarget::Subscriber as i32 {
+            Self::Subscriber
+        } else {
+            Self::Publisher
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveKitTrackKind {
+    Audio,
+    Video,
+    Data,
+}
+
+impl LiveKitTrackKind {
+    fn to_proto(self) -> i32 {
+        match self {
+            Self::Audio => lk::TrackType::Audio as i32,
+            Self::Video => lk::TrackType::Video as i32,
+            Self::Data => lk::TrackType::Data as i32,
+        }
+    }
+
+    fn from_proto(raw: i32) -> Self {
+        match lk::TrackType::try_from(raw) {
+            Ok(lk::TrackType::Audio) => Self::Audio,
+            Ok(lk::TrackType::Video) => Self::Video,
+            _ => Self::Data,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveKitTrackSource {
+    Microphone,
+    Camera,
+    ScreenShare,
+    ScreenShareAudio,
+    Unknown,
+}
+
+impl LiveKitTrackSource {
+    fn to_proto(self) -> i32 {
+        match self {
+            Self::Microphone => lk::TrackSource::Microphone as i32,
+            Self::Camera => lk::TrackSource::Camera as i32,
+            Self::ScreenShare => lk::TrackSource::ScreenShare as i32,
+            Self::ScreenShareAudio => lk::TrackSource::ScreenShareAudio as i32,
+            Self::Unknown => lk::TrackSource::Unknown as i32,
+        }
+    }
+
+    fn from_proto(raw: i32) -> Self {
+        match lk::TrackSource::try_from(raw) {
+            Ok(lk::TrackSource::Microphone) => Self::Microphone,
+            Ok(lk::TrackSource::Camera) => Self::Camera,
+            Ok(lk::TrackSource::ScreenShare) => Self::ScreenShare,
+            Ok(lk::TrackSource::ScreenShareAudio) => Self::ScreenShareAudio,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveKitTrackInfo {
+    pub sid: String,
+    pub name: String,
+    pub kind: LiveKitTrackKind,
+    pub source: LiveKitTrackSource,
+    pub muted: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveKitParticipant {
+    pub sid: String,
+    pub identity: String,
+    pub name: String,
+    pub tracks: Vec<LiveKitTrackInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveKitIceServer {
+    pub urls: Vec<String>,
+    pub username: String,
+    pub credential: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveKitJoinInfo {
+    pub room_sid: String,
+    pub room_name: String,
+    pub local_sid: String,
+    pub local_identity: String,
+    pub local_name: String,
+    pub server_version: String,
+    pub subscriber_primary: bool,
+    pub ping_interval_secs: u64,
+    pub other_participants: Vec<LiveKitParticipant>,
+    pub ice_servers: Vec<LiveKitIceServer>,
+}
+
+#[derive(Debug, Clone)]
+pub enum LiveKitEvent {
+    /// Server sent an SDP offer for the subscriber PeerConnection.
+    OfferReceived { sdp: String, id: u32 },
+    /// Server sent an SDP answer for our publisher PeerConnection.
+    AnswerReceived { sdp: String, id: u32 },
+    /// Trickle ICE candidate received from LiveKit.
+    TrickleReceived {
+        target: LiveKitTarget,
+        candidate: String,
+        sdp_mid: Option<String>,
+        sdp_mline_index: Option<u32>,
+        is_final: bool,
+    },
+    ParticipantUpdated(LiveKitParticipant),
+    TrackPublished {
+        cid: String,
+        track: LiveKitTrackInfo,
+    },
+    SpeakersChanged(Vec<(String, f32)>),
+    Disconnected {
+        reason: String,
+    },
+}
+
+type PendingTracks = Arc<Mutex<HashMap<String, oneshot::Sender<LiveKitTrackInfo>>>>;
+
+pub struct BbbLiveKitClient {
+    ws_tx: mpsc::Sender<Vec<u8>>,
+    pending_tracks: PendingTracks,
+    events_tx: broadcast::Sender<LiveKitEvent>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl BbbLiveKitClient {
+    /// Builds a LiveKit `/rtc` WebSocket URL with standard query parameters (`protocol=15`).
+    pub fn build_rtc_url(base_url: &str, token: &str, auto_subscribe: bool) -> Result<String> {
+        let mut normalized = base_url.trim().trim_end_matches('/').to_string();
+        if let Some(rest) = normalized.strip_prefix("https://") {
+            normalized = format!("wss://{rest}");
+        } else if let Some(rest) = normalized.strip_prefix("http://") {
+            normalized = format!("ws://{rest}");
+        }
+        if !normalized.ends_with("/rtc") {
+            normalized.push_str("/rtc");
+        }
+        let mut parsed = Url::parse(&normalized)
+            .map_err(|e| BbbError::InvalidUrl(format!("Invalid LiveKit URL '{base_url}': {e}")))?;
+        parsed
+            .query_pairs_mut()
+            .append_pair("access_token", token)
+            .append_pair("auto_subscribe", if auto_subscribe { "1" } else { "0" })
+            .append_pair("sdk", "rust")
+            .append_pair("version", "0.1.0")
+            .append_pair("protocol", "15")
+            .append_pair("adaptive_stream", "0");
+        Ok(parsed.to_string())
+    }
+
+    /// Connects to a LiveKit RTC signaling endpoint and completes the initial `JoinResponse`.
+    pub async fn connect(livekit_url: &str, token: &str) -> Result<(Self, LiveKitJoinInfo)> {
+        let rtc_url = Self::build_rtc_url(livekit_url, token, true)?;
+        let (ws_stream, _) = tokio_tungstenite::connect_async(&rtc_url)
+            .await
+            .map_err(|e| BbbError::WebSocket(format!("LiveKit WS connect failed: {e}")))?;
+        let (mut ws_sink, mut ws_source) = ws_stream.split();
+
+        let (events_tx, _) = broadcast::channel(256);
+        let mut buffered_events: Vec<LiveKitEvent> = Vec::new();
+
+        // Wait for LiveKit `SignalResponse::Join`
+        let join_resp = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(item) = ws_source.next().await {
+                match item {
+                    Ok(Message::Binary(bin)) => {
+                        if let Ok(sig) = lk::SignalResponse::decode(bin.as_ref())
+                            && let Some(msg) = sig.message
+                        {
+                            match msg {
+                                lk::signal_response::Message::Join(j) => return Ok(j),
+                                other => {
+                                    if let Some(ev) = map_signal_event(other, None).await {
+                                        buffered_events.push(ev);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Message::Ping(p)) => {
+                        let _ = ws_sink.send(Message::Pong(p)).await;
+                    }
+                    Ok(Message::Close(cf)) => {
+                        return Err(BbbError::WebSocket(format!(
+                            "LiveKit closed before JoinResponse: {cf:?}"
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(BbbError::WebSocket(format!("LiveKit WS read error: {e}")));
+                    }
+                    _ => {}
+                }
+            }
+            Err(BbbError::WebSocket(
+                "LiveKit WebSocket closed before JoinResponse".into(),
+            ))
+        })
+        .await
+        .map_err(|_| BbbError::WebSocket("Timed out waiting for LiveKit JoinResponse".into()))??;
+
+        let join_info = parse_join_response(&join_resp);
+        info!(
+            room = %join_info.room_name,
+            local_identity = %join_info.local_identity,
+            server_version = %join_info.server_version,
+            participants = join_info.other_participants.len(),
+            ice_servers = join_info.ice_servers.len(),
+            "Connected to LiveKit RTC signaling server"
+        );
+
+        let (ws_tx, mut ws_rx) = mpsc::channel::<Vec<u8>>(128);
+        let pending_tracks: PendingTracks = Arc::new(Mutex::new(HashMap::new()));
+        let pending_bg = Arc::clone(&pending_tracks);
+        let events_bg = events_tx.clone();
+        let ping_secs = join_info.ping_interval_secs.clamp(5, 60);
+
+        // Emit any events received alongside JoinResponse once subscribers exist (best effort)
+        for ev in buffered_events {
+            let _ = events_tx.send(ev);
+        }
+
+        let task = tokio::spawn(async move {
+            let mut ping_interval = tokio::time::interval(Duration::from_secs(ping_secs));
+            ping_interval.tick().await; // consume immediate first tick
+            loop {
+                tokio::select! {
+                    _ = ping_interval.tick() => {
+                        let ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        let req = lk::SignalRequest {
+                            message: Some(lk::signal_request::Message::PingReq(lk::Ping {
+                                timestamp: ts,
+                                rtt: 0,
+                            })),
+                        };
+                        if ws_sink.send(Message::Binary(req.encode_to_vec().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(outgoing) = ws_rx.recv() => {
+                        if ws_sink.send(Message::Binary(outgoing.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    incoming = ws_source.next() => {
+                        match incoming {
+                            Some(Ok(Message::Binary(bin))) => {
+                                match lk::SignalResponse::decode(bin.as_ref()) {
+                                    Ok(sig) => {
+                                        if let Some(msg) = sig.message
+                                            && let Some(ev) = map_signal_event(msg, Some(&pending_bg)).await
+                                        {
+                                            let is_disc = matches!(ev, LiveKitEvent::Disconnected { .. });
+                                            let _ = events_bg.send(ev);
+                                            if is_disc {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        debug!(error = %e, "Failed to decode LiveKit SignalResponse");
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Ping(p))) => {
+                                let _ = ws_sink.send(Message::Pong(p)).await;
+                            }
+                            Some(Ok(Message::Close(cf))) => {
+                                let _ = events_bg.send(LiveKitEvent::Disconnected {
+                                    reason: format!("WebSocket closed: {cf:?}"),
+                                });
+                                break;
+                            }
+                            None => {
+                                let _ = events_bg.send(LiveKitEvent::Disconnected {
+                                    reason: "WebSocket stream ended".into(),
+                                });
+                                break;
+                            }
+                            Some(Err(e)) => {
+                                warn!(error = %e, "LiveKit WS read error");
+                                let _ = events_bg.send(LiveKitEvent::Disconnected {
+                                    reason: e.to_string(),
+                                });
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok((
+            Self {
+                ws_tx,
+                pending_tracks,
+                events_tx,
+                task,
+            },
+            join_info,
+        ))
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<LiveKitEvent> {
+        self.events_tx.subscribe()
+    }
+
+    async fn send_signal(&self, message: lk::signal_request::Message) -> Result<()> {
+        let req = lk::SignalRequest {
+            message: Some(message),
+        };
+        self.ws_tx
+            .send(req.encode_to_vec())
+            .await
+            .map_err(|_| BbbError::NotConnected)
+    }
+
+    /// Sends an SDP offer for the Publisher PeerConnection.
+    pub async fn send_offer(&self, sdp: &str, id: u32) -> Result<()> {
+        self.send_signal(lk::signal_request::Message::Offer(lk::SessionDescription {
+            r#type: "offer".into(),
+            sdp: sdp.to_string(),
+            id,
+            mid_to_track_id: HashMap::new(),
+        }))
+        .await
+    }
+
+    /// Sends an SDP answer for the Subscriber PeerConnection.
+    pub async fn send_answer(&self, sdp: &str, id: u32) -> Result<()> {
+        self.send_signal(lk::signal_request::Message::Answer(
+            lk::SessionDescription {
+                r#type: "answer".into(),
+                sdp: sdp.to_string(),
+                id,
+                mid_to_track_id: HashMap::new(),
+            },
+        ))
+        .await
+    }
+
+    /// Sends a Trickle ICE candidate to LiveKit for either Publisher or Subscriber.
+    pub async fn send_trickle(
+        &self,
+        target: LiveKitTarget,
+        candidate: &str,
+        sdp_mid: Option<&str>,
+        sdp_mline_index: Option<u32>,
+    ) -> Result<()> {
+        let candidate_init = json!({
+            "candidate": candidate,
+            "sdpMid": sdp_mid.unwrap_or("0"),
+            "sdpMLineIndex": sdp_mline_index.unwrap_or(0),
+        })
+        .to_string();
+        self.send_signal(lk::signal_request::Message::Trickle(lk::TrickleRequest {
+            candidate_init,
+            target: target.to_proto(),
+            r#final: false,
+        }))
+        .await
+    }
+
+    /// Registers a local audio/video/screenshare track with LiveKit and awaits `TrackPublished`.
+    #[allow(deprecated)]
+    pub async fn add_track(
+        &self,
+        cid: &str,
+        name: &str,
+        kind: LiveKitTrackKind,
+        source: LiveKitTrackSource,
+        width: u32,
+        height: u32,
+    ) -> Result<LiveKitTrackInfo> {
+        let (tx, rx) = oneshot::channel();
+        self.pending_tracks.lock().await.insert(cid.to_string(), tx);
+
+        self.send_signal(lk::signal_request::Message::AddTrack(lk::AddTrackRequest {
+            cid: cid.to_string(),
+            name: name.to_string(),
+            r#type: kind.to_proto(),
+            width,
+            height,
+            muted: false,
+            source: source.to_proto(),
+            ..Default::default()
+        }))
+        .await?;
+
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .map_err(|_| BbbError::WebSocket("Timed out waiting for LiveKit TrackPublished".into()))?
+            .map_err(|_| BbbError::NotConnected)
+    }
+
+    /// Mutes or unmutes a published LiveKit track.
+    pub async fn mute_track(&self, track_sid: &str, muted: bool) -> Result<()> {
+        self.send_signal(lk::signal_request::Message::Mute(lk::MuteTrackRequest {
+            sid: track_sid.to_string(),
+            muted,
+        }))
+        .await
+    }
+
+    /// Sends a graceful `LeaveRequest` and closes the LiveKit signaling task.
+    pub async fn leave(&self) -> Result<()> {
+        let _ = self
+            .send_signal(lk::signal_request::Message::Leave(lk::LeaveRequest {
+                can_reconnect: false,
+                reason: lk::DisconnectReason::ClientInitiated as i32,
+                action: lk::leave_request::Action::Disconnect as i32,
+                regions: None,
+            }))
+            .await;
+        self.task.abort();
+        Ok(())
+    }
+}
+
+impl Drop for BbbLiveKitClient {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn parse_track(t: &lk::TrackInfo) -> LiveKitTrackInfo {
+    LiveKitTrackInfo {
+        sid: t.sid.clone(),
+        name: t.name.clone(),
+        kind: LiveKitTrackKind::from_proto(t.r#type),
+        source: LiveKitTrackSource::from_proto(t.source),
+        muted: t.muted,
+        width: t.width,
+        height: t.height,
+    }
+}
+
+fn parse_participant(p: &lk::ParticipantInfo) -> LiveKitParticipant {
+    LiveKitParticipant {
+        sid: p.sid.clone(),
+        identity: p.identity.clone(),
+        name: p.name.clone(),
+        tracks: p.tracks.iter().map(parse_track).collect(),
+    }
+}
+
+fn parse_join_response(j: &lk::JoinResponse) -> LiveKitJoinInfo {
+    let room = j.room.as_ref();
+    let local = j.participant.as_ref();
+    let server_version = j
+        .server_info
+        .as_ref()
+        .map(|s| s.version.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| j.server_version.clone());
+
+    LiveKitJoinInfo {
+        room_sid: room.map(|r| r.sid.clone()).unwrap_or_default(),
+        room_name: room.map(|r| r.name.clone()).unwrap_or_default(),
+        local_sid: local.map(|p| p.sid.clone()).unwrap_or_default(),
+        local_identity: local.map(|p| p.identity.clone()).unwrap_or_default(),
+        local_name: local.map(|p| p.name.clone()).unwrap_or_default(),
+        server_version,
+        subscriber_primary: j.subscriber_primary,
+        ping_interval_secs: if j.ping_interval > 0 {
+            j.ping_interval as u64
+        } else {
+            15
+        },
+        other_participants: j.other_participants.iter().map(parse_participant).collect(),
+        ice_servers: j
+            .ice_servers
+            .iter()
+            .map(|s| LiveKitIceServer {
+                urls: s.urls.clone(),
+                username: s.username.clone(),
+                credential: s.credential.clone(),
+            })
+            .collect(),
+    }
+}
+
+async fn map_signal_event(
+    msg: lk::signal_response::Message,
+    pending_tracks: Option<&PendingTracks>,
+) -> Option<LiveKitEvent> {
+    match msg {
+        lk::signal_response::Message::Offer(sd) => Some(LiveKitEvent::OfferReceived {
+            sdp: sd.sdp,
+            id: sd.id,
+        }),
+        lk::signal_response::Message::Answer(sd) => Some(LiveKitEvent::AnswerReceived {
+            sdp: sd.sdp,
+            id: sd.id,
+        }),
+        lk::signal_response::Message::Trickle(tr) => {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&tr.candidate_init).unwrap_or_default();
+            let candidate = parsed
+                .get("candidate")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let sdp_mid = parsed
+                .get("sdpMid")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let sdp_mline_index = parsed
+                .get("sdpMLineIndex")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| v as u32);
+            Some(LiveKitEvent::TrickleReceived {
+                target: LiveKitTarget::from_proto(tr.target),
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+                is_final: tr.r#final,
+            })
+        }
+        lk::signal_response::Message::Update(u) => u
+            .participants
+            .first()
+            .map(|p| LiveKitEvent::ParticipantUpdated(parse_participant(p))),
+        lk::signal_response::Message::TrackPublished(tp) => {
+            let track = tp
+                .track
+                .as_ref()
+                .map(parse_track)
+                .unwrap_or(LiveKitTrackInfo {
+                    sid: String::new(),
+                    name: String::new(),
+                    kind: LiveKitTrackKind::Audio,
+                    source: LiveKitTrackSource::Unknown,
+                    muted: false,
+                    width: 0,
+                    height: 0,
+                });
+            if let Some(pending) = pending_tracks
+                && let Some(tx) = pending.lock().await.remove(&tp.cid)
+            {
+                let _ = tx.send(track.clone());
+            }
+            Some(LiveKitEvent::TrackPublished {
+                cid: tp.cid,
+                track,
+            })
+        }
+        lk::signal_response::Message::SpeakersChanged(sc) => Some(LiveKitEvent::SpeakersChanged(
+            sc.speakers.into_iter().map(|s| (s.sid, s.level)).collect(),
+        )),
+        lk::signal_response::Message::Leave(l) => Some(LiveKitEvent::Disconnected {
+            reason: format!("Server requested leave (reason={})", l.reason),
+        }),
+        lk::signal_response::Message::PongResp(p) => {
+            debug!(ts = p.timestamp, "LiveKit pong received");
+            None
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_normalized_livekit_rtc_ws_url() {
+        let u1 = BbbLiveKitClient::build_rtc_url(
+            "https://eydb10130.reu1.blindsidenetworks.com/livekit/",
+            "tok123",
+            true,
+        )
+        .unwrap();
+        assert!(u1.starts_with("wss://eydb10130.reu1.blindsidenetworks.com/livekit/rtc?"));
+        assert!(u1.contains("access_token=tok123"));
+        assert!(u1.contains("auto_subscribe=1"));
+        assert!(u1.contains("protocol=15"));
+
+        let u2 = BbbLiveKitClient::build_rtc_url("ws://127.0.0.1:7880/livekit/rtc", "abc", false)
+            .unwrap();
+        assert!(u2.starts_with("ws://127.0.0.1:7880/livekit/rtc?"));
+        assert!(u2.contains("auto_subscribe=0"));
+    }
+}

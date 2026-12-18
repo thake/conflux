@@ -293,6 +293,7 @@ pub enum ConferenceEvent {
     BreakoutRoomLeft,
     PresentationUpdated(PresentationSlide),
     PresentationCleared,
+    ServerInfo { detail: String },
     Error(String),
 }
 

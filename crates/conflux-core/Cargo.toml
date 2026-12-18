@@ -18,4 +18,5 @@ tracing.workspace = true
 serde.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 async-trait = "0.1"

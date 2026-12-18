@@ -6,9 +6,11 @@
 
 pub mod client;
 pub mod error;
+pub mod livekit;
 pub mod mock_server;
 pub mod sfu;
 pub mod url;
+pub mod version;
 pub mod whiteboard;
 
 pub use client::{
@@ -17,7 +19,14 @@ pub use client::{
     BbbRole, BbbState,
 };
 pub use error::{BbbError, Result};
-pub use mock_server::{start_bbb_mock_server, BbbMockConfig, RunningBbbMockServer};
+pub use livekit::{
+    BbbLiveKitClient, LiveKitEvent, LiveKitIceServer, LiveKitJoinInfo, LiveKitParticipant,
+    LiveKitTarget, LiveKitTrackInfo, LiveKitTrackKind, LiveKitTrackSource,
+};
+pub use mock_server::{
+    start_bbb_mock_server, BbbMockConfig, BbbMockServerMode, RunningBbbMockServer,
+};
 pub use sfu::{BbbSfuClient, SfuEvent, SfuMediaType, SfuRole};
 pub use url::BbbMeetingUrl;
+pub use version::{BbbGeneration, BbbMediaBridge, BbbMediaBridges, BbbServerVersion};
 pub use whiteboard::{BbbColor, BbbWhiteboardShape, BbbWhiteboardShapeKind};

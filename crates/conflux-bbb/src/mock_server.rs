@@ -15,9 +15,13 @@ use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
 use axum::Json;
 use axum::Router;
+use base64::Engine as _;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
+use livekit_protocol as lk;
+use prost::Message as ProstMessage;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,12 +29,26 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BbbMockServerMode {
+    /// BigBlueButton 3.0 with classic `bbb-webrtc-sfu` media bridge.
+    #[default]
+    V3Sfu,
+    /// BigBlueButton 3.0 with single-room `user_current.livekit.livekitToken` LiveKit bridge.
+    V3LiveKit,
+    /// BigBlueButton 4.0 with hidden `<bbbVersion>` XML, plugin SDK `1.0.x`, and `livekitRooms`.
+    V4LiveKit,
+    /// Legacy BigBlueButton 2.7 (no GraphQL WebSocket; rejected by Conflux).
+    Legacy2x,
+}
+
 #[derive(Debug, Clone)]
 pub struct BbbMockConfig {
     pub lobby_delay: Duration,
     pub deny_lobby: bool,
     pub moderator: bool,
     pub include_initial_slide: bool,
+    pub mode: BbbMockServerMode,
 }
 
 impl Default for BbbMockConfig {
@@ -40,6 +58,7 @@ impl Default for BbbMockConfig {
             deny_lobby: false,
             moderator: true,
             include_initial_slide: true,
+            mode: BbbMockServerMode::V3Sfu,
         }
     }
 }
@@ -97,13 +116,15 @@ pub async fn start_bbb_mock_server(
     }));
 
     let app = Router::new()
+        .route("/bigbluebutton/api", get(serve_bbb_api_xml))
         .route("/b/{slug}", get(greenlight_redirect))
         .route("/rooms/{slug}/join", get(|| async { "Greenlight v3 Room" }))
         .route("/api/v1/rooms/{slug}/join.json", post(greenlight_v3_join))
-        .route("/html5client/", get(|| async { "BigBlueButton 3.0 HTML5" }))
+        .route("/html5client/", get(|| async { "BigBlueButton 3.0+ HTML5" }))
         .route("/slides/1.svg", get(serve_demo_slide_svg))
         .route("/graphql", get(graphql_ws_handler))
         .route("/bbb-webrtc-sfu", get(sfu_ws_handler))
+        .route("/livekit/rtc", get(livekit_ws_handler))
         .with_state(Arc::clone(&state));
 
     let handle = tokio::spawn(async move {
@@ -116,6 +137,139 @@ pub async fn start_bbb_mock_server(
         state,
         handle,
     })
+}
+
+async fn serve_bbb_api_xml(State(state): State<Arc<RwLock<MockRoomState>>>) -> impl IntoResponse {
+    let s = state.read().await;
+    let ws_base = s.base_url.replacen("http://", "ws://", 1);
+    let xml = match s.config.mode {
+        BbbMockServerMode::V3Sfu | BbbMockServerMode::V3LiveKit => format!(
+            "<response><returncode>SUCCESS</returncode><version>2.0</version><apiVersion>2.0</apiVersion><bbbVersion>3.0.12</bbbVersion><html5PluginSdkVersion>0.0.85</html5PluginSdkVersion><graphqlWebsocketUrl>{ws_base}/graphql</graphqlWebsocketUrl></response>"
+        ),
+        BbbMockServerMode::V4LiveKit => format!(
+            "<response><returncode>SUCCESS</returncode><version>2.0</version><apiVersion>2.0</apiVersion><bbbVersion></bbbVersion><html5PluginSdkVersion>1.0.0-beta.3</html5PluginSdkVersion><graphqlWebsocketUrl>{ws_base}/graphql</graphqlWebsocketUrl></response>"
+        ),
+        BbbMockServerMode::Legacy2x => {
+            "<response><returncode>SUCCESS</returncode><version>2.0</version><apiVersion>2.0</apiVersion><bbbVersion>2.7.14</bbbVersion></response>".to_string()
+        }
+    };
+    ([(header::CONTENT_TYPE, "application/xml")], xml)
+}
+
+fn make_mock_livekit_jwt(bridge: &str) -> String {
+    let payload = json!({
+        "metadata": json!({
+            "bbb_audioBridge": bridge,
+            "bbb_cameraBridge": bridge,
+            "bbb_screenShareBridge": bridge,
+            "bbb_roomPurpose": "primary"
+        }).to_string(),
+        "sub": "w_mockuser",
+        "video": { "room": "demo-room-lk", "roomJoin": true }
+    });
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&payload).unwrap_or_default());
+    format!("eyJhbGciOiJIUzI1NiJ9.{b64}.mock-sig")
+}
+
+async fn livekit_ws_handler(ws: WebSocketUpgrade) -> impl IntoResponse {
+    ws.on_upgrade(handle_livekit_ws)
+}
+
+async fn handle_livekit_ws(socket: WebSocket) {
+    let (mut sink, mut stream) = socket.split();
+    let join_resp = lk::SignalResponse {
+        message: Some(lk::signal_response::Message::Join(lk::JoinResponse {
+            room: Some(lk::Room {
+                sid: "RM_mock_bbb4".into(),
+                name: "demo-room-lk".into(),
+                ..Default::default()
+            }),
+            participant: Some(lk::ParticipantInfo {
+                sid: "PA_local_1".into(),
+                identity: "w_mockuser".into(),
+                name: "Conflux Guest".into(),
+                ..Default::default()
+            }),
+            other_participants: vec![lk::ParticipantInfo {
+                sid: "PA_mod_1".into(),
+                identity: "mod-1".into(),
+                name: "Prof. Ada Lovelace".into(),
+                tracks: vec![lk::TrackInfo {
+                    sid: "TR_audio_mod".into(),
+                    r#type: lk::TrackType::Audio as i32,
+                    name: "microphone".into(),
+                    source: lk::TrackSource::Microphone as i32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            server_version: "1.9.1".into(),
+            subscriber_primary: true,
+            ping_interval: 15,
+            ping_timeout: 30,
+            ..Default::default()
+        })),
+    };
+    let _ = sink
+        .send(Message::Binary(join_resp.encode_to_vec().into()))
+        .await;
+
+    while let Some(Ok(msg)) = stream.next().await {
+        let Message::Binary(bin) = msg else { continue };
+        let Ok(req) = lk::SignalRequest::decode(bin.as_ref()) else {
+            continue;
+        };
+        let Some(inner) = req.message else { continue };
+        match inner {
+            lk::signal_request::Message::PingReq(p) => {
+                let pong = lk::SignalResponse {
+                    message: Some(lk::signal_response::Message::PongResp(lk::Pong {
+                        last_ping_timestamp: p.timestamp,
+                        timestamp: p.timestamp + 1,
+                    })),
+                };
+                let _ = sink.send(Message::Binary(pong.encode_to_vec().into())).await;
+            }
+            lk::signal_request::Message::AddTrack(at) => {
+                let pub_resp = lk::SignalResponse {
+                    message: Some(lk::signal_response::Message::TrackPublished(
+                        lk::TrackPublishedResponse {
+                            cid: at.cid.clone(),
+                            track: Some(lk::TrackInfo {
+                                sid: format!("TR_{}", &Uuid::new_v4().to_string()[..8]),
+                                name: at.name,
+                                r#type: at.r#type,
+                                source: at.source,
+                                width: at.width,
+                                height: at.height,
+                                muted: at.muted,
+                                ..Default::default()
+                            }),
+                        },
+                    )),
+                };
+                let _ = sink
+                    .send(Message::Binary(pub_resp.encode_to_vec().into()))
+                    .await;
+            }
+            lk::signal_request::Message::Offer(offer) => {
+                let ans = lk::SignalResponse {
+                    message: Some(lk::signal_response::Message::Answer(
+                        lk::SessionDescription {
+                            r#type: "answer".into(),
+                            sdp: offer.sdp.replace("a=setup:actpass", "a=setup:active"),
+                            id: offer.id,
+                            mid_to_track_id: HashMap::new(),
+                        },
+                    )),
+                };
+                let _ = sink.send(Message::Binary(ans.encode_to_vec().into())).await;
+            }
+            lk::signal_request::Message::Leave(_) => break,
+            _ => {}
+        }
+    }
 }
 
 async fn serve_demo_slide_svg() -> impl IntoResponse {
@@ -416,7 +570,99 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                         let query = v.pointer("/payload/query").and_then(Value::as_str).unwrap_or("");
                         let vars = v.pointer("/payload/variables").cloned().unwrap_or(json!({}));
 
-                        if query.contains("chatSendMessage") {
+                        if query.contains("livekitRooms") {
+                            if cfg.mode == BbbMockServerMode::V4LiveKit {
+                                let jwt = make_mock_livekit_jwt("livekit");
+                                let _ = sink.send(Message::Text(json!({
+                                    "id": id,
+                                    "type": "next",
+                                    "payload": {
+                                        "data": {
+                                            "user_current": [{
+                                                "livekitRooms": [{
+                                                    "roomName": "demo-room-lk",
+                                                    "purpose": "primary",
+                                                    "token": jwt
+                                                }]
+                                            }]
+                                        }
+                                    }
+                                }).to_string().into())).await;
+                            } else {
+                                let _ = sink.send(Message::Text(json!({
+                                    "id": id,
+                                    "type": "error",
+                                    "payload": [{ "message": "field 'livekitRooms' not found in type: 'user_current'" }]
+                                }).to_string().into())).await;
+                            }
+                        } else if query.contains("livekitToken") {
+                            if cfg.mode == BbbMockServerMode::V3LiveKit {
+                                let jwt = make_mock_livekit_jwt("livekit");
+                                let _ = sink.send(Message::Text(json!({
+                                    "id": id,
+                                    "type": "next",
+                                    "payload": {
+                                        "data": {
+                                            "user_current": [{
+                                                "livekit": { "livekitToken": jwt }
+                                            }]
+                                        }
+                                    }
+                                }).to_string().into())).await;
+                            } else {
+                                let _ = sink.send(Message::Text(json!({
+                                    "id": id,
+                                    "type": "next",
+                                    "payload": {
+                                        "data": {
+                                            "user_current": [{ "livekit": null }]
+                                        }
+                                    }
+                                }).to_string().into())).await;
+                            }
+                        } else if query.contains("meeting_clientSettings") {
+                            let ws_lk = format!("{}/livekit", base_url.replacen("http://", "ws://", 1));
+                            let ver = match cfg.mode {
+                                BbbMockServerMode::V4LiveKit => "4.0.7",
+                                _ => "3.0.12",
+                            };
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": {
+                                    "data": {
+                                        "meeting_clientSettings": [{
+                                            "clientSettingsJson": {
+                                                "public": {
+                                                    "app": { "bbbServerVersion": ver },
+                                                    "media": { "livekit": { "url": ws_lk } }
+                                                }
+                                            }
+                                        }]
+                                    }
+                                }
+                            }).to_string().into())).await;
+                        } else if query.contains("audioBridge") {
+                            let bridge = match cfg.mode {
+                                BbbMockServerMode::V4LiveKit | BbbMockServerMode::V3LiveKit => "livekit",
+                                _ => "bbb-webrtc-sfu",
+                            };
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": {
+                                    "data": {
+                                        "meeting": [{
+                                            "audioBridge": bridge,
+                                            "cameraBridge": bridge,
+                                            "screenShareBridge": bridge,
+                                            "screenshare": null,
+                                            "breakoutRoomsCommonProperties": null
+                                        }]
+                                    }
+                                }
+                            }).to_string().into())).await;
+                        } else if query.contains("chatSendMessage") {
                             let text = vars.get("chatMessageInMarkdownFormat").and_then(Value::as_str).unwrap_or("").to_string();
                             {
                                 let mut s = state.write().await;

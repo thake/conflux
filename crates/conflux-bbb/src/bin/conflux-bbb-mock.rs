@@ -1,5 +1,5 @@
 use clap::Parser;
-use conflux_bbb::{start_bbb_mock_server, BbbMockConfig};
+use conflux_bbb::{start_bbb_mock_server, BbbMockConfig, BbbMockServerMode};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tracing::info;
@@ -7,7 +7,7 @@ use tracing::info;
 #[derive(Parser)]
 #[command(
     name = "conflux-bbb-mock",
-    about = "Local BigBlueButton 3.0+ GraphQL-over-WebSocket & WebRTC SFU mock server"
+    about = "Local BigBlueButton 3.0+/4.0 GraphQL-over-WebSocket, SFU & LiveKit mock server"
 )]
 struct Args {
     /// Address to bind to
@@ -25,6 +25,10 @@ struct Args {
     /// Join user as a viewer instead of moderator (hides moderator breakout controls)
     #[arg(long, default_value_t = false)]
     viewer_only: bool,
+
+    /// Simulate BigBlueButton 4.0 with LiveKit RTC signaling instead of BBB 3.0 SFU
+    #[arg(long, default_value_t = false)]
+    v4_livekit: bool,
 }
 
 #[tokio::main]
@@ -37,6 +41,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    let mode = if args.v4_livekit {
+        BbbMockServerMode::V4LiveKit
+    } else {
+        BbbMockServerMode::V3Sfu
+    };
     let server = start_bbb_mock_server(
         args.bind,
         BbbMockConfig {
@@ -44,12 +53,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             deny_lobby: args.deny_lobby,
             moderator: !args.viewer_only,
             include_initial_slide: true,
+            mode,
         },
     )
     .await?;
 
     let url = server.greenlight_url();
-    info!("Mock BigBlueButton 3.0+ server listening on {}", server.base_url);
+    info!("Mock BigBlueButton server ({mode:?}) listening on {}", server.base_url);
     info!("Greenlight URL: {}", url);
     info!("Connect with:   conflux {}", url);
     tokio::signal::ctrl_c().await?;
