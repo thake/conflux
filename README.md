@@ -1,10 +1,10 @@
-# Skype for Business for Linux (Rust + GTK4)
+# Conflux (Rust + GTK4)
 
-Native Linux client for joining **Skype for Business Server 2019** meetings via anonymous `https://meet.<domain>/...` links — without a VM or Wine.
+Native multi-protocol video conferencing client for Linux (with cross-platform macOS/Windows media backends) — currently supporting **Skype for Business Server 2019** anonymous `https://meet.<domain>/...` meetings without a VM or Wine, architected for additional conferencing backends.
 
 ## UI Overview
 
-`sfb-ui` is a native GTK4 desktop application styled around a dark, distraction-free meeting stage with a pre-join "Green Room", 5 switchable layouts, multi-pin spotlight, dual-monitor screen share pop-out, and an icon-first control dock.
+`conflux` (`crates/sfb-ui`) is a native GTK4 desktop application styled around a dark, distraction-free meeting stage with a pre-join "Green Room", 5 switchable layouts, multi-pin spotlight, dual-monitor screen share pop-out, AI background blur & virtual backgrounds, and an icon-first control dock.
 
 ### Pre-Join "Green Room" & Lobby
 
@@ -63,7 +63,7 @@ Switch layouts at any time from the HeaderBar **View** menu (`F11` toggles fulls
   - Bidirectional `X-H264UC` video with multi-SSRC `rtpssrcdemux` → `gtk4paintablesink`
   - Pure-Rust `ironrdp` inbound RDP screen share viewer and outbound Wayland (`ashpd` ScreenCast) 16bpp RGB565 Interleaved RLE RDP screen sharer
 - **`crates/sfb-core`** — Headless call & media-signaling orchestrator shared by `sfb-ui` and `sfb-cli` (A/V ICE/SDP negotiation, `[MS-RTP]` VSR loop, and ICE-TCP `x-data` RDP sessions)
-- **`crates/sfb-ui`** — Native GTK4 desktop application (`app`, `prejoin_view`, `meeting_view`, `stage`, `chat`, `state`, `theme`, `config`)
+- **`crates/sfb-ui`** — Native GTK4 desktop application (`conflux` binary: `app`, `prejoin_view`, `meeting_view`, `stage`, `chat`, `state`, `theme`, `config`)
 - **`crates/sfb-cli`** — Headless CLI for probing real `meet.` URLs (`probe`) and joining meetings (`join`) with audio/video/screen-share flags
 - **`crates/sfb-mock-server`** — Local Skype for Business Server 2019 mock for offline development and end-to-end tests
 - **`packaging/`** — Freedesktop `.desktop` entry, SVG icon, and user-local installer (`packaging/install-desktop.sh`) registering `lync15://` and `sfb://` URL handlers (plus `cargo-deb` metadata in `crates/sfb-ui/Cargo.toml`)

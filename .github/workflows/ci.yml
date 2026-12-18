@@ -42,7 +42,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Validate Freedesktop .desktop entry
-        run: desktop-file-validate packaging/org.thake.SfbLinux.desktop
+        run: desktop-file-validate packaging/org.thake.Conflux.desktop
 
       - name: Clippy (all workspace targets, warnings denied)
         run: cargo clippy --workspace --all-targets -- -D warnings

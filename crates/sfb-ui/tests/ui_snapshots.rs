@@ -32,16 +32,16 @@ fn captures_gtk4_ui_snapshots_for_all_views_and_layouts() {
         let _ = std::fs::remove_file(out_dir.join(name));
     }
 
-    let bin = env!("CARGO_BIN_EXE_sfb-ui");
+    let bin = env!("CARGO_BIN_EXE_conflux");
     let status = Command::new(bin)
         .arg("--snapshot-dir")
         .arg(&out_dir)
         .status()
-        .expect("failed to launch sfb-ui for snapshot capture");
+        .expect("failed to launch conflux for snapshot capture");
 
     assert!(
         status.success(),
-        "sfb-ui --snapshot-dir exited with {status}"
+        "conflux --snapshot-dir exited with {status}"
     );
 
     const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";

@@ -1,6 +1,6 @@
-# Changelog
+# Changelog — Conflux
 
-All notable changes to this project are documented in this file.
+All notable changes to Conflux are documented in this file.
 
 ## [0.1.0] - 2026-12-18
 

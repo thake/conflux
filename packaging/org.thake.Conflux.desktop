@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Conflux
+GenericName=Video Conferencing Client
+Comment=Native multi-protocol video conferencing client (Skype for Business Server 2019)
+Exec=conflux %u
+Icon=org.thake.Conflux
+Terminal=false
+Categories=Network;VideoConference;
+Keywords=conflux;meeting;conference;video;lync;sfb;
+MimeType=x-scheme-handler/lync15;x-scheme-handler/sfb;
+StartupNotify=true
+StartupWMClass=org.thake.Conflux

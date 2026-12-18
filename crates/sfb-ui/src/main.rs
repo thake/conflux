@@ -46,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let mut app_builder = Application::builder().application_id("org.thake.SfbLinux");
+    let mut app_builder = Application::builder().application_id("org.thake.Conflux");
     if self_test || snapshot_dir.is_some() {
         app_builder = app_builder.flags(gtk4::gio::ApplicationFlags::NON_UNIQUE);
     }

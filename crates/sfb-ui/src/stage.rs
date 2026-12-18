@@ -50,7 +50,7 @@ pub(crate) fn sync_popout_window(
         if needs_window {
             detach_picture(screen_picture);
             let pop = Window::builder()
-                .title("Shared Screen — Skype for Business")
+                .title("Shared Screen — Conflux")
                 .default_width(1024)
                 .default_height(640)
                 .child(screen_picture)

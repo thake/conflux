@@ -131,7 +131,7 @@ impl PreJoinView {
             .xalign(0.0)
             .build();
         let subtitle = Label::builder()
-            .label("Skype for Business — Native Linux Client")
+            .label("Conflux — Native Video Conferencing")
             .css_classes(["dim-label"])
             .xalign(0.0)
             .margin_bottom(6)

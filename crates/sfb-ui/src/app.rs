@@ -64,7 +64,7 @@ pub fn build_ui(
 
     let window = ApplicationWindow::builder()
         .application(app)
-        .title("Skype for Business")
+        .title("Conflux")
         .default_width(1180)
         .default_height(740)
         .build();

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 const MAX_RECENT_MEETINGS: usize = 8;
 
 /// Persisted user preferences & recent meetings stored in
-/// `$XDG_CONFIG_HOME/sfb-linux/settings.json` (or `~/.config/sfb-linux/settings.json`).
+/// `$XDG_CONFIG_HOME/conflux/settings.json` (or `~/.config/conflux/settings.json`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct UserSettings {
@@ -39,7 +39,7 @@ impl Default for UserSettings {
 
 impl UserSettings {
     pub fn config_path() -> Option<PathBuf> {
-        directories::ProjectDirs::from("", "", "sfb-linux")
+        directories::ProjectDirs::from("", "", "conflux")
             .map(|dirs| dirs.config_dir().join("settings.json"))
     }
 
@@ -140,7 +140,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp);
-        let path = tmp.join("sfb-linux").join("settings.json");
+        let path = tmp.join("conflux").join("settings.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 
         let mut s = UserSettings {
