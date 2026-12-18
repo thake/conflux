@@ -1693,17 +1693,18 @@ pub fn build_ui(
                             let stopped_local = {
                                 let mut m = media.borrow_mut();
                                 m.remote_tiles.retain(|t| t.label != "Screen Share" && t.ssrc != 0x5353_0001);
-                                let was_sharing = m.screen_capture.take().is_some();
-                                if was_sharing {
-                                    m.screencast = None;
+                                let was_rdp_sharing = m.screen_capture.take().is_some();
+                                let was_webrtc_sharing = m.screencast.take().is_some();
+                                if was_webrtc_sharing && m.webrtc_cmd_tx.is_some() {
+                                    m.webrtc_video_tx = None;
                                 }
-                                was_sharing
+                                was_rdp_sharing || was_webrtc_sharing
                             };
                             if stopped_local {
                                 set_dock_btn_state(
                                     &share_btn_for_loop,
-                                    "video-display-symbolic",
-                                    "Share Screen",
+                                    "screen-shared-symbolic",
+                                    "Share",
                                     DockStyle::Normal,
                                 );
                             }
@@ -2244,6 +2245,11 @@ pub fn build_ui(
                                 let _ = br_backend.leave().await;
                             }
                             if let Some(main_backend) = parked_slot.lock().await.take() {
+                                for p in main_backend.participants().await {
+                                    let _ = tx_ret
+                                        .send(UiMsg::Conference(ConferenceEvent::ParticipantJoined(p)))
+                                        .await;
+                                }
                                 if let Some(pres) = main_backend.presentation()
                                     && let Ok(Some(slide)) = pres.current_slide().await
                                 {
@@ -2620,6 +2626,29 @@ pub fn build_ui(
                         let fd = sc.raw_fd();
                         let (share_w, share_h) = (sc.width, sc.height);
                         if let Some(outbound_tx) = media.borrow().webrtc_outbound_tx.clone() {
+                            // Cleanly stop any active webcam before switching WebRTC outbound video to screen share
+                            {
+                                let mut m = media.borrow_mut();
+                                if m.webrtc_video_tx.is_some() && m.screencast.is_none() {
+                                    m.webrtc_video_tx = None;
+                                    if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                                        let _ = cmd_tx.try_send(
+                                            conflux_core::WebRtcMediaCommand::SetCameraActive {
+                                                active: false,
+                                                width: 640,
+                                                height: 480,
+                                            },
+                                        );
+                                    }
+                                    local_preview_for_loop.set_visible(false);
+                                    set_dock_btn_state(
+                                        &cam_btn_for_media,
+                                        "camera-disabled-symbolic",
+                                        "Camera",
+                                        DockStyle::Danger,
+                                    );
+                                }
+                            }
                             match WebRtcVideoSender::start(
                                 VideoSource::PipeWireNode { fd, node_id },
                                 outbound_tx,
@@ -3755,9 +3784,10 @@ pub fn build_ui(
         let local_preview_picture = local_preview_picture.clone();
         let local_preview_frame = local_preview_frame.clone();
         let cam_btn_clone = cam_btn.clone();
+        let share_btn_cam = share_btn.clone();
         cam_btn.connect_clicked(move |_| {
             let mut m = media.borrow_mut();
-            if m.webrtc_video_tx.is_some() {
+            if m.webrtc_video_tx.is_some() && m.screencast.is_none() {
                 m.webrtc_video_tx = None;
                 local_preview_picture.set_paintable(None::<&gdk::Paintable>);
                 local_preview_frame.set_visible(false);
@@ -3775,6 +3805,24 @@ pub fn build_ui(
                     DockStyle::Danger,
                 );
                 return;
+            }
+            // If WebRTC screen share was active, cleanly stop it before starting the webcam
+            if m.screencast.is_some() && m.webrtc_cmd_tx.is_some() {
+                m.webrtc_video_tx = None;
+                m.screencast = None;
+                if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                    let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+                        active: false,
+                        width: 0,
+                        height: 0,
+                    });
+                }
+                set_dock_btn_state(
+                    &share_btn_cam,
+                    "screen-shared-symbolic",
+                    "Share",
+                    DockStyle::Normal,
+                );
             }
             if let Some(outbound_tx) = m.webrtc_outbound_tx.clone() {
                 match WebRtcVideoSender::start(

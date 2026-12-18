@@ -292,6 +292,14 @@ impl BbbClient {
         Ok(())
     }
 
+    /// Returns a snapshot of the current participant roster for UI restoration (e.g. returning from breakout rooms).
+    pub async fn participants(&self) -> Vec<BbbParticipant> {
+        let s = self.shared.read().await;
+        let mut list: Vec<BbbParticipant> = s.participants.values().cloned().collect();
+        list.sort_by_key(|a| a.display_name.to_lowercase());
+        list
+    }
+
     pub async fn self_user_id(&self) -> Option<String> {
         self.shared.read().await.self_user_id.clone()
     }

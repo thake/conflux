@@ -397,6 +397,11 @@ pub trait MeetingBackend: Send + Sync {
         None
     }
 
+    /// Returns a snapshot of currently known participants (used when restoring main room UI after breakouts).
+    async fn participants(&self) -> Vec<ConferenceParticipant> {
+        Vec::new()
+    }
+
     /// Connects a protocol-agnostic WebRTC media session (LiveKit / SFU) for live audio,
     /// webcam, and screen sharing inside the UI. Backends without WebRTC media return `Ok(None)`.
     async fn start_webrtc_media(&self) -> CoreResult<Option<ConferenceMediaBridge>> {

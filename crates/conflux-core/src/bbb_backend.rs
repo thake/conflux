@@ -590,6 +590,28 @@ impl MeetingBackend for BbbBackend {
         }))
     }
 
+    async fn participants(&self) -> Vec<ConferenceParticipant> {
+        self.client
+            .participants()
+            .await
+            .into_iter()
+            .map(|p| ConferenceParticipant {
+                id: p.id,
+                display_name: p.display_name,
+                role: match p.role {
+                    BbbRole::Moderator => ConferenceRole::Organizer,
+                    BbbRole::Presenter => ConferenceRole::Presenter,
+                    BbbRole::Viewer => ConferenceRole::Attendee,
+                },
+                in_lobby: false,
+                audio_muted: p.audio_muted,
+                video_active: p.video_active,
+                screen_sharing: false,
+                hand_raised: p.hand_raised,
+            })
+            .collect()
+    }
+
     async fn start_webrtc_media(&self) -> CoreResult<Option<ConferenceMediaBridge>> {
         let bind_addr = std::net::SocketAddr::new(
             std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
@@ -637,10 +659,28 @@ impl BbbBackend {
         let inbound_rx = session.subscribe_inbound_media();
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
         let mut lk_events = session.client.subscribe();
+        let lk_events_tx = self.events_tx.clone();
         tokio::spawn(async move {
             while let Ok(ev) = lk_events.recv().await {
-                if let LiveKitEvent::SpeakersChanged(s) = ev {
-                    let _ = speakers_tx.send(s);
+                match ev {
+                    LiveKitEvent::SpeakersChanged(s) => {
+                        let _ = speakers_tx.send(s);
+                    }
+                    LiveKitEvent::Reconnecting { attempt } => {
+                        let _ = lk_events_tx.send(ConferenceEvent::Error(format!(
+                            "Reconnecting LiveKit (attempt {attempt})…"
+                        )));
+                    }
+                    LiveKitEvent::Reconnected => {
+                        let _ = lk_events_tx
+                            .send(ConferenceEvent::StateChanged(ConferenceState::Connected));
+                    }
+                    LiveKitEvent::Disconnected { reason } => {
+                        let _ = lk_events_tx.send(ConferenceEvent::Error(format!(
+                            "LiveKit media disconnected: {reason}"
+                        )));
+                    }
+                    _ => {}
                 }
             }
         });
