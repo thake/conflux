@@ -1,3 +1,5 @@
+pub mod demo_bot;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse};
@@ -24,6 +26,11 @@ pub struct MockServerConfig {
     /// Optional `data:application/sdp;...` URI delivered as `mediaAnswer` when a client invokes
     /// `addApplicationSharing` (enables full local RDP-over-ICE-TCP E2E testing).
     pub appsharing_answer_href: Option<String>,
+    /// When `true`, organizer denies lobby entry (`onlineMeetingInvitation` `"Failed"`).
+    pub deny_lobby: bool,
+    /// When `true` and only a single participant is in the room, the mock host replies to chat
+    /// messages with a realistic typing indicator + echo reply.
+    pub auto_reply_bot: bool,
 }
 
 impl Default for MockServerConfig {
@@ -32,6 +39,8 @@ impl Default for MockServerConfig {
             lobby_admit_delay: Duration::from_millis(1200),
             server_fqdn: "mock-sfb2019.local".into(),
             appsharing_answer_href: None,
+            deny_lobby: false,
+            auto_reply_bot: true,
         }
     }
 }
@@ -169,6 +178,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/ucwa/oauth/v1/applications/{sid}/communication/messaging/sendMessage",
             post(post_chat_plain),
+        )
+        .route(
+            "/ucwa/oauth/v1/applications/{sid}/communication/messaging/setIsTyping",
+            post(post_set_is_typing),
         )
         .route(
             "/ucwa/oauth/v1/applications/{sid}/communication/media",
@@ -379,10 +392,17 @@ async fn join_online_meeting(
 ) -> impl IntoResponse {
     let guest_name = {
         let mut sessions = state.sessions.write().await;
+        let existing_peers: Vec<(String, String)> = sessions
+            .iter()
+            .filter(|(other_sid, r)| *other_sid != &sid && r.meeting_uri == body.online_meeting_uri)
+            .map(|(other_sid, r)| (other_sid.clone(), r.display_name.clone()))
+            .collect();
+
         let Some(rec) = sessions.get_mut(&sid) else {
             return StatusCode::NOT_FOUND.into_response();
         };
         rec.meeting_uri = body.online_meeting_uri.clone();
+        let my_name = rec.display_name.clone();
         rec.events.push(json!({
             "link": { "rel": "participant", "href": "/participants/org-1" },
             "type": "added",
@@ -395,13 +415,27 @@ async fn join_online_meeting(
                 }
             }
         }));
+        for (peer_sid, peer_name) in &existing_peers {
+            rec.events.push(json!({
+                "link": { "rel": "participant", "href": format!("/participants/{peer_sid}") },
+                "type": "added",
+                "_embedded": {
+                    "participant": {
+                        "uri": format!("sip:guest-{peer_sid}@mock.local"),
+                        "name": peer_name,
+                        "role": "Attendee",
+                        "inLobby": false
+                    }
+                }
+            }));
+        }
         rec.events.push(json!({
             "link": { "rel": "participant", "href": format!("/participants/{sid}") },
             "type": "added",
             "_embedded": {
                 "participant": {
                     "uri": format!("sip:guest-{sid}@mock.local"),
-                    "name": rec.display_name,
+                    "name": my_name,
                     "role": "Guest",
                     "inLobby": true,
                     "anonymous": true
@@ -409,7 +443,25 @@ async fn join_online_meeting(
             }
         }));
         rec.notify.notify_waiters();
-        rec.display_name.clone()
+
+        for (peer_sid, _) in &existing_peers {
+            if let Some(peer) = sessions.get_mut(peer_sid) {
+                peer.events.push(json!({
+                    "link": { "rel": "participant", "href": format!("/participants/{sid}") },
+                    "type": "added",
+                    "_embedded": {
+                        "participant": {
+                            "uri": format!("sip:guest-{sid}@mock.local"),
+                            "name": my_name,
+                            "role": "Attendee",
+                            "inLobby": false
+                        }
+                    }
+                }));
+                peer.notify.notify_waiters();
+            }
+        }
+        my_name
     };
 
     info!(%sid, guest = %guest_name, meeting = %body.online_meeting_uri, "Mock guest joined UCWA online meeting lobby");
@@ -417,10 +469,25 @@ async fn join_online_meeting(
     let state_clone = Arc::clone(&state);
     let sid_clone = sid.clone();
     let delay = state.config.lobby_admit_delay;
+    let deny_lobby = state.config.deny_lobby;
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
         let mut sessions = state_clone.sessions.write().await;
         if let Some(rec) = sessions.get_mut(&sid_clone) {
+            if deny_lobby {
+                rec.events.push(json!({
+                    "link": { "rel": "onlineMeetingInvitation", "href": format!("/invitations/{sid_clone}") },
+                    "type": "completed",
+                    "_embedded": {
+                        "onlineMeetingInvitation": {
+                            "state": "Failed",
+                            "reason": "DeniedByOrganizer"
+                        }
+                    }
+                }));
+                rec.notify.notify_waiters();
+                return;
+            }
             rec.events.push(json!({
                 "link": { "rel": "conversation", "href": format!("/conversations/{sid_clone}") },
                 "type": "updated",
@@ -432,6 +499,9 @@ async fn join_online_meeting(
                                 "_links": {
                                     "sendMessage": {
                                         "href": format!("/ucwa/oauth/v1/applications/{sid_clone}/communication/messaging/sendMessage")
+                                    },
+                                    "setIsTyping": {
+                                        "href": format!("/ucwa/oauth/v1/applications/{sid_clone}/communication/messaging/setIsTyping")
                                     }
                                 }
                             }
@@ -545,39 +615,161 @@ async fn post_chat_plain(
     Path(sid): Path<String>,
     body: String,
 ) -> impl IntoResponse {
-    let mut sessions = state.sessions.write().await;
-    let Some(rec) = sessions.get_mut(&sid) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let other_peers = {
+        let mut sessions = state.sessions.write().await;
+        let Some(rec) = sessions.get(&sid) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let sender_name = rec.display_name.clone();
+        let meeting_uri = rec.meeting_uri.clone();
+        let other_peers: Vec<String> = sessions
+            .iter()
+            .filter(|(other_sid, r)| *other_sid != &sid && r.meeting_uri == meeting_uri)
+            .map(|(other_sid, _)| other_sid.clone())
+            .collect();
+
+        let msg_id = Uuid::new_v4();
+        if let Some(sender) = sessions.get_mut(&sid) {
+            sender.events.push(json!({
+                "link": { "rel": "message", "href": format!("/messages/{msg_id}") },
+                "type": "added",
+                "_embedded": {
+                    "message": {
+                        "senderName": sender_name,
+                        "senderId": format!("sip:guest-{sid}@mock.local"),
+                        "direction": "Outgoing",
+                        "text": body
+                    }
+                }
+            }));
+            sender.notify.notify_waiters();
+        }
+
+        // Broadcast to all other participants in the same meeting room and clear sender's typing indicator
+        for peer_sid in &other_peers {
+            if let Some(peer) = sessions.get_mut(peer_sid) {
+                peer.events.push(json!({
+                    "link": {
+                        "rel": "participantIsTyping",
+                        "href": format!("/typing/{sid}"),
+                        "title": sender_name
+                    },
+                    "type": "deleted"
+                }));
+                peer.events.push(json!({
+                    "link": { "rel": "message", "href": format!("/messages/{msg_id}") },
+                    "type": "added",
+                    "_embedded": {
+                        "message": {
+                            "senderName": sender_name,
+                            "senderId": format!("sip:guest-{sid}@mock.local"),
+                            "direction": "Incoming",
+                            "text": body
+                        }
+                    }
+                }));
+                peer.notify.notify_waiters();
+            }
+        }
+        other_peers
     };
 
-    rec.events.push(json!({
-        "link": { "rel": "message", "href": format!("/messages/{}", Uuid::new_v4()) },
-        "type": "added",
-        "_embedded": {
-            "message": {
-                "senderName": rec.display_name,
-                "senderId": format!("sip:guest-{sid}@mock.local"),
-                "direction": "Outgoing",
-                "text": body
+    // When solo in the room (or auto_reply_bot enabled with no other peers), simulate a friendly
+    // typing indicator + reply from the mock host so solo testing feels interactive.
+    if state.config.auto_reply_bot && other_peers.is_empty() {
+        let state_bg = Arc::clone(&state);
+        let sid_bg = sid.clone();
+        let reply_text = format!("Received: \"{body}\"");
+        tokio::spawn(async move {
+            {
+                let mut sessions = state_bg.sessions.write().await;
+                if let Some(rec) = sessions.get_mut(&sid_bg) {
+                    rec.events.push(json!({
+                        "link": {
+                            "rel": "participantIsTyping",
+                            "href": "/typing/org-1",
+                            "title": "Alice Organizer (Mock Host)"
+                        },
+                        "type": "added",
+                        "_embedded": {
+                            "participantIsTyping": {
+                                "_embedded": {
+                                    "participant": { "name": "Alice Organizer (Mock Host)" }
+                                }
+                            }
+                        }
+                    }));
+                    rec.notify.notify_waiters();
+                }
             }
-        }
-    }));
-
-    rec.events.push(json!({
-        "link": { "rel": "message", "href": format!("/messages/{}", Uuid::new_v4()) },
-        "type": "added",
-        "_embedded": {
-            "message": {
-                "senderName": "Alice Organizer (Mock Host)",
-                "senderId": "sip:alice.organizer@mock.local",
-                "direction": "Incoming",
-                "text": format!("Received: \"{body}\"")
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let mut sessions = state_bg.sessions.write().await;
+            if let Some(rec) = sessions.get_mut(&sid_bg) {
+                rec.events.push(json!({
+                    "link": {
+                        "rel": "participantIsTyping",
+                        "href": "/typing/org-1",
+                        "title": "Alice Organizer (Mock Host)"
+                    },
+                    "type": "deleted"
+                }));
+                rec.events.push(json!({
+                    "link": { "rel": "message", "href": format!("/messages/{}", Uuid::new_v4()) },
+                    "type": "added",
+                    "_embedded": {
+                        "message": {
+                            "senderName": "Alice Organizer (Mock Host)",
+                            "senderId": "sip:alice.organizer@mock.local",
+                            "direction": "Incoming",
+                            "text": reply_text
+                        }
+                    }
+                }));
+                rec.notify.notify_waiters();
             }
-        }
-    }));
-    rec.notify.notify_waiters();
+        });
+    }
 
     StatusCode::CREATED.into_response()
+}
+
+async fn post_set_is_typing(
+    State(state): State<Arc<AppState>>,
+    Path(sid): Path<String>,
+) -> impl IntoResponse {
+    let mut sessions = state.sessions.write().await;
+    let Some(rec) = sessions.get(&sid) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let sender_name = rec.display_name.clone();
+    let meeting_uri = rec.meeting_uri.clone();
+    let other_peers: Vec<String> = sessions
+        .iter()
+        .filter(|(other_sid, r)| *other_sid != &sid && r.meeting_uri == meeting_uri)
+        .map(|(other_sid, _)| other_sid.clone())
+        .collect();
+
+    for peer_sid in other_peers {
+        if let Some(peer) = sessions.get_mut(&peer_sid) {
+            peer.events.push(json!({
+                "link": {
+                    "rel": "participantIsTyping",
+                    "href": format!("/typing/{sid}"),
+                    "title": sender_name
+                },
+                "type": "added",
+                "_embedded": {
+                    "participantIsTyping": {
+                        "_embedded": {
+                            "participant": { "name": sender_name }
+                        }
+                    }
+                }
+            }));
+            peer.notify.notify_waiters();
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn post_media(
@@ -776,6 +968,23 @@ async fn delete_application(
     State(state): State<Arc<AppState>>,
     Path(sid): Path<String>,
 ) -> impl IntoResponse {
-    state.sessions.write().await.remove(&sid);
+    let mut sessions = state.sessions.write().await;
+    if let Some(removed) = sessions.remove(&sid) {
+        let meeting_uri = removed.meeting_uri;
+        let name = removed.display_name;
+        for peer in sessions.values_mut() {
+            if peer.meeting_uri == meeting_uri && !meeting_uri.is_empty() {
+                peer.events.push(json!({
+                    "link": {
+                        "rel": "participant",
+                        "href": format!("/participants/{sid}"),
+                        "title": name
+                    },
+                    "type": "deleted"
+                }));
+                peer.notify.notify_waiters();
+            }
+        }
+    }
     StatusCode::NO_CONTENT
 }

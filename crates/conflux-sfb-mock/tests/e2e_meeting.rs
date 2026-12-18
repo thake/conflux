@@ -294,3 +294,153 @@ async fn client_exercises_utf8_emoji_chat_typing_renegotiation_and_clean_leave()
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn two_clients_exchange_multi_party_chat_typing_and_roster_events() {
+    let server = start_mock_server(
+        "127.0.0.1:0".parse().unwrap(),
+        MockServerConfig {
+            lobby_admit_delay: Duration::from_millis(40),
+            server_fqdn: "127.0.0.1".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let meeting_url = format!("{}/alice.organizer/MULTI123", server.base_url);
+
+    let mut alice = MeetingClient::new().unwrap();
+    let mut bob = MeetingClient::new().unwrap();
+    let mut rx_alice = alice.subscribe();
+    let mut rx_bob = bob.subscribe();
+
+    alice.join(&meeting_url, "Alice").await.unwrap();
+    async fn wait_connected(rx: &mut tokio::sync::broadcast::Receiver<MeetingEvent>) -> bool {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while let Ok(ev) = rx.recv().await {
+                if matches!(ev, MeetingEvent::StateChanged(MeetingState::Connected)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    }
+    assert!(wait_connected(&mut rx_alice).await, "Alice should connect");
+
+    bob.join(&meeting_url, "Bob").await.unwrap();
+    assert!(wait_connected(&mut rx_bob).await, "Bob should connect");
+
+    // Alice should see Bob join the roster
+    let saw_bob_join = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(ev) = rx_alice.recv().await {
+            if let MeetingEvent::ParticipantJoined(p) = ev
+                && p.display_name == "Bob"
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(saw_bob_join, "Alice should receive ParticipantJoined for Bob");
+
+    // Give UCWA event loops a moment to store setIsTyping / sendMessage links
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Alice sends typing indicator -> Bob receives TypingStatus(is_typing: true)
+    alice.send_typing_indicator().await.unwrap();
+    let bob_saw_typing = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(ev) = rx_bob.recv().await {
+            if matches!(
+                ev,
+                MeetingEvent::TypingStatus {
+                    ref participant_name,
+                    is_typing: true
+                } if participant_name == "Alice"
+            ) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(bob_saw_typing, "Bob should receive TypingStatus from Alice");
+
+    // Alice sends a chat message -> Bob receives Incoming ChatReceived from Alice
+    alice.send_chat("Hello Bob! 🎉").await.unwrap();
+    let bob_saw_msg = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(ev) = rx_bob.recv().await {
+            if let MeetingEvent::ChatReceived(chat) = ev
+                && !chat.is_self
+                && chat.sender_name == "Alice"
+                && chat.text == "Hello Bob! 🎉"
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(bob_saw_msg, "Bob should receive broadcasted chat from Alice");
+
+    // Bob leaves -> Alice receives ParticipantLeft
+    bob.leave().await.unwrap();
+    let alice_saw_leave = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(ev) = rx_alice.recv().await {
+            if matches!(ev, MeetingEvent::ParticipantLeft { .. }) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(alice_saw_leave, "Alice should receive ParticipantLeft when Bob leaves");
+
+    alice.leave().await.unwrap();
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn mock_server_can_simulate_lobby_denial() {
+    let server = start_mock_server(
+        "127.0.0.1:0".parse().unwrap(),
+        MockServerConfig {
+            lobby_admit_delay: Duration::from_millis(40),
+            server_fqdn: "127.0.0.1".into(),
+            deny_lobby: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let meeting_url = format!("{}/alice.organizer/DENY0001", server.base_url);
+
+    let mut client = MeetingClient::new().unwrap();
+    let mut events = client.subscribe();
+    client.join(&meeting_url, "Denied Guest").await.unwrap();
+
+    let denied_reason = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Ok(ev) = events.recv().await {
+            if let MeetingEvent::StateChanged(MeetingState::Denied { reason }) = ev {
+                return Some(reason);
+            }
+        }
+        None
+    })
+    .await
+    .unwrap_or(None);
+
+    assert!(
+        denied_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("DeniedByOrganizer")),
+        "expected DeniedByOrganizer, got {denied_reason:?}"
+    );
+    server.shutdown();
+}

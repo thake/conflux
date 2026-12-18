@@ -336,6 +336,7 @@ fn headless_gtk4_ui_nine_streams_and_screenshare_e2e() {
                 lobby_admit_delay: Duration::from_millis(150),
                 server_fqdn: "127.0.0.1".into(),
                 appsharing_answer_href: Some(rdp_answer_href),
+                ..Default::default()
             },
         ))
         .expect("start mock SfB server"),
