@@ -1140,4 +1140,92 @@ mod tests {
         assert_eq!(audio_tx.ip().to_string(), "127.0.0.1");
         assert_eq!(video_tx.ip().to_string(), "127.0.0.1");
     }
+
+    #[tokio::test]
+    async fn enforces_sfb_2019_multiplexed_gallery_sdp_and_recvonly_invariants() {
+        let session = NiceIceSession::gather_av(None, true).await.unwrap();
+        let offer = session
+            .build_av_sdp_offer_versioned(
+                "1001",
+                2,
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                Some("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+                false,
+                true, // camera off -> a=recvonly on primary video channel
+            )
+            .unwrap();
+
+        assert!(offer.contains("o=- 1001 2 IN IP4 "));
+
+        // Split into m= sections to verify [MS-SDPEXT] §3.1.5.34.1 invariants verbatim
+        let video_blocks: Vec<&str> = offer
+            .split("\r\nm=")
+            .skip(1)
+            .filter(|b| b.starts_with("video "))
+            .collect();
+        assert_eq!(
+            video_blocks.len(),
+            4,
+            "expected 4 multiplexed m=video gallery channels"
+        );
+
+        let expected_ranges = ["1001-1100", "1101-1200", "1201-1300", "1301-1400"];
+        for (idx, block) in video_blocks.iter().enumerate() {
+            assert!(
+                block.contains("a=label:main-video"),
+                "channel {idx} missing a=label:main-video"
+            );
+            assert!(
+                block.contains(&format!("a=x-ssrc-range:{}", expected_ranges[idx])),
+                "channel {idx} missing expected ssrc range {}",
+                expected_ranges[idx]
+            );
+            assert!(
+                block.contains("a=ice-ufrag:sfbv"),
+                "channel {idx} must share matching a=ice-ufrag"
+            );
+            assert!(
+                block.contains("a=ice-pwd:"),
+                "channel {idx} must share matching a=ice-pwd"
+            );
+            if idx == 0 {
+                assert!(
+                    block.contains("a=candidate:"),
+                    "primary m=video channel must carry a=candidate lines"
+                );
+                assert!(
+                    block.contains("a=recvonly"),
+                    "video_recvonly=true must emit a=recvonly on primary channel"
+                );
+            } else {
+                assert!(
+                    !block.contains("a=candidate:"),
+                    "multiplexed m=video channel {idx} MUST omit a=candidate lines (SfB 2019 rejects duplicates)"
+                );
+                assert!(
+                    block.contains("a=recvonly"),
+                    "multiplexed m=video channel {idx} must be a=recvonly"
+                );
+            }
+        }
+
+        // Camera back on -> version incremented and primary channel returns to a=sendrecv
+        let offer_on = session
+            .build_av_sdp_offer_versioned(
+                "1001",
+                3,
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                Some("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+                false,
+                false,
+            )
+            .unwrap();
+        let primary_on = offer_on
+            .split("\r\nm=")
+            .skip(1)
+            .find(|b| b.starts_with("video "))
+            .unwrap();
+        assert!(primary_on.contains("a=sendrecv"));
+        assert!(!primary_on.contains("a=recvonly"));
+    }
 }

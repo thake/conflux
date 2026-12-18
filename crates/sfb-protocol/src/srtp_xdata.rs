@@ -568,4 +568,102 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn connect_appsharing_xdata_completes_ice_tcp_stun_and_exchanges_encrypted_rdp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let local_km = SrtpKeyMaterial::generate();
+        let remote_km = SrtpKeyMaterial::generate();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+
+        let peer_local_km = local_km.clone();
+        let peer_remote_km = remote_km.clone();
+        let server = tokio::spawn(async move {
+            let (mut sock, client_addr) = listener.accept().await.unwrap();
+            let mut peer_rx = SrtpSession::new(&peer_local_km, 1, 1);
+            let mut peer_tx = SrtpSession::new(&peer_remote_km, 1, 1);
+
+            let mut received_payload = Vec::new();
+            for _ in 0..8 {
+                let mut len_buf = [0u8; 2];
+                if sock.read_exact(&mut len_buf).await.is_err() {
+                    break;
+                }
+                let flen = u16::from_be_bytes(len_buf) as usize;
+                let mut frame = vec![0u8; flen];
+                sock.read_exact(&mut frame).await.unwrap();
+
+                // STUN Binding Request -> respond with STUN Binding Success + XOR-MAPPED-ADDRESS
+                if flen >= 20 && frame[0] == 0x00 && frame[1] == 0x01 {
+                    let tx_id = &frame[8..20];
+                    let mut resp = vec![0u8; 20];
+                    resp[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
+                    resp[4..8].copy_from_slice(&0x2112A442u32.to_be_bytes());
+                    resp[8..20].copy_from_slice(tx_id);
+                    // XOR-MAPPED-ADDRESS (0x0020)
+                    let port_xor = client_addr.port() ^ 0x2112;
+                    let ip_xor = u32::from_be_bytes([127, 0, 0, 1]) ^ 0x2112A442;
+                    resp.extend_from_slice(&0x0020u16.to_be_bytes());
+                    resp.extend_from_slice(&8u16.to_be_bytes());
+                    resp.push(0);
+                    resp.push(1); // IPv4
+                    resp.extend_from_slice(&port_xor.to_be_bytes());
+                    resp.extend_from_slice(&ip_xor.to_be_bytes());
+                    let attr_len = (resp.len() - 20) as u16;
+                    resp[2..4].copy_from_slice(&attr_len.to_be_bytes());
+
+                    let mut framed = (resp.len() as u16).to_be_bytes().to_vec();
+                    framed.extend_from_slice(&resp);
+                    sock.write_all(&framed).await.unwrap();
+                } else if flen >= 12 && (frame[0] & 0xC0) == 0x80 {
+                    // Encrypted SRTP x-data from client -> decrypt and echo back encrypted!
+                    if let Ok(Some((pt, plain))) = peer_rx.decrypt_rtp(&frame) {
+                        assert_eq!(pt, 127);
+                        received_payload = plain;
+                        let reply = peer_tx.encrypt_xdata(b"RDP-SERVER-ACK");
+                        let mut framed = (reply.len() as u16).to_be_bytes().to_vec();
+                        framed.extend_from_slice(&reply);
+                        sock.write_all(&framed).await.unwrap();
+                        break;
+                    }
+                }
+            }
+            received_payload
+        });
+
+        let mut tr = connect_appsharing_xdata(
+            peer_addr,
+            "locu".into(),
+            "localpwd1234567890123456".into(),
+            "remu".into(),
+            "remotepwd123456789012345".into(),
+            local_km,
+            remote_km,
+            1,
+        )
+        .await
+        .unwrap();
+
+        // Wait for ICE-TCP STUN handshake to mark ice_connected
+        for _ in 0..30 {
+            if tr.ice_connected.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(tr.ice_connected.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(tr.prflx_addr.lock().unwrap().is_some());
+
+        // Send encrypted RDP x-data and verify round-trip reply
+        tr.tx.send(b"RDP-CLIENT-HELLO".to_vec()).await.unwrap();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(3), tr.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.as_slice(), b"RDP-SERVER-ACK");
+        assert_eq!(server.await.unwrap().as_slice(), b"RDP-CLIENT-HELLO");
+    }
 }

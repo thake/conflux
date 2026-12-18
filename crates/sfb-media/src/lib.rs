@@ -62,9 +62,29 @@ mod tests {
             local_key: key,
             remote_key: key,
         };
-        let transport = SrtpAudioTransport::new(&cfg, true).expect("SRTP G.722 audio transport");
+        let mut transport = SrtpAudioTransport::new(&cfg, true).expect("SRTP G.722 audio transport");
         transport.start().expect("SRTP audio starts");
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            transport.rx_decoded_frames() > 0,
+            "expected decrypted G.722 audio frames in loopback"
+        );
+        assert!(
+            transport.is_local_speaking(),
+            "audiotestsrc sine wave should trigger local VAD speaking indicator"
+        );
+        assert!(transport.local_mic_level() > 0.05);
+
+        transport.set_muted(true);
+        assert!(transport.is_muted());
+        assert!(!transport.is_local_speaking());
+        assert_eq!(transport.local_mic_level(), 0.0);
+
+        transport.set_speaker_muted(true);
+        assert!(transport.is_speaker_muted());
+        transport.set_speaker_muted(false);
+        assert!(!transport.is_speaker_muted());
+
         transport.stop();
     }
 
@@ -112,6 +132,28 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let vsr = build_ms_rtp_vsr_rtcp(1001, 1029, MS_RTP_VSR_SOURCE_ANY, 1, 122);
         assert_eq!(vsr.len(), 124);
+        // Verify RFC 3550 Compound RTCP layout: RR (0..8) + SDES (8..24) + PSFB VSR (24..124)
+        assert_eq!(vsr[0], 0x80); // RR V=2, RC=0
+        assert_eq!(vsr[1], 201); // PT=201 (RR)
+        assert_eq!(u32::from_be_bytes([vsr[4], vsr[5], vsr[6], vsr[7]]), 1001);
+        assert_eq!(vsr[8], 0x81); // SDES V=2, SC=1
+        assert_eq!(vsr[9], 202); // PT=202 (SDES)
+        assert_eq!(vsr[24], 0x8F); // PSFB V=2, FMT=15 (AFB)
+        assert_eq!(vsr[25], 206); // PT=206 (PSFB)
+        assert_eq!(u32::from_be_bytes([vsr[28], vsr[29], vsr[30], vsr[31]]), 1001);
+        assert_eq!(u32::from_be_bytes([vsr[32], vsr[33], vsr[34], vsr[35]]), 1029);
+        assert_eq!(
+            u32::from_be_bytes([vsr[40], vsr[41], vsr[42], vsr[43]]),
+            MS_RTP_VSR_SOURCE_ANY
+        );
+        assert_eq!(u16::from_be_bytes([vsr[44], vsr[45]]), 1); // request_id
+        assert_eq!(vsr[56], 122); // X-H264UC payload type
+        // Verify multi-slot Gallery VSR targeting a specific participant MSI on slot 2
+        let vsr_slot2 = build_ms_rtp_vsr_rtcp(1101, 4928, 88123, 7, 122);
+        assert_eq!(u32::from_be_bytes([vsr_slot2[28], vsr_slot2[29], vsr_slot2[30], vsr_slot2[31]]), 1101);
+        assert_eq!(u32::from_be_bytes([vsr_slot2[32], vsr_slot2[33], vsr_slot2[34], vsr_slot2[35]]), 4928);
+        assert_eq!(u32::from_be_bytes([vsr_slot2[40], vsr_slot2[41], vsr_slot2[42], vsr_slot2[43]]), 88123);
+        assert_eq!(u16::from_be_bytes([vsr_slot2[44], vsr_slot2[45]]), 7);
         bridge.send_rtcp(&vsr);
         std::thread::sleep(std::time::Duration::from_millis(250));
         assert!(

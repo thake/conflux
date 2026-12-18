@@ -226,3 +226,71 @@ async fn two_clients_negotiate_add_audio_video_and_exchange_srtp_audio() {
     client_b.leave().await.unwrap();
     server.shutdown();
 }
+
+#[tokio::test]
+async fn client_exercises_utf8_emoji_chat_typing_renegotiation_and_clean_leave() {
+    let server = start_mock_server(
+        "127.0.0.1:0".parse().unwrap(),
+        MockServerConfig {
+            lobby_admit_delay: Duration::from_millis(60),
+            server_fqdn: "test-sfb2019.local".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let meeting_url = format!("{}/alice.organizer/E2ECHAT1", server.base_url);
+
+    let mut client = MeetingClient::new().unwrap();
+    let mut events = client.subscribe();
+    let _session = client.join(&meeting_url, "Anna Weber").await.unwrap();
+
+    // Wait for Connected
+    let connected = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(ev) = events.recv().await {
+            if matches!(ev, MeetingEvent::StateChanged(MeetingState::Connected)) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(connected);
+
+    // Wait briefly for UCWA event loop to discover sendMessage / addAudioVideo URLs
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Fetch MRAS relay token
+    let mras = client.fetch_media_relay_token().await.unwrap();
+    assert!(!mras.relays.is_empty());
+
+    // Send typing indicator (no-op or POST if endpoint present, must not error)
+    client.send_typing_indicator().await.unwrap();
+
+    // Send UTF-8 emoji + literal '+' chat and verify exact echo
+    let emoji_msg = "Hello 1+1=2 🚀👍";
+    client.send_chat(emoji_msg).await.unwrap();
+    let echoed = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Ok(ev) = events.recv().await {
+            if let MeetingEvent::ChatReceived(chat) = ev {
+                if chat.text.contains("🚀👍") {
+                    return Some(chat.text);
+                }
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(echoed.as_deref(), Some(emoji_msg));
+
+    // Graceful stop_application_sharing when not currently sharing
+    let _ = client.stop_application_sharing().await;
+
+    // Clean leave -> subsequent send_chat must fail cleanly
+    client.leave().await.unwrap();
+    assert_eq!(client.state().await, MeetingState::Left);
+    assert!(client.send_chat("after leave").await.is_err());
+
+    server.shutdown();
+}
