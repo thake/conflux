@@ -713,8 +713,9 @@ pub fn build_ui(
                 );
                 return;
             }
-            match VideoPipeline::new_with_effect(
+            match VideoPipeline::new_with_device_and_effect(
                 VideoSource::Webcam,
+                m.selected_camera.as_deref(),
                 Some(Arc::clone(&m.background_effect)),
             ) {
                 Ok(v) => {
@@ -2362,8 +2363,9 @@ pub fn build_ui(
                     Err(e) => error!(error = %e, "SRTP webcam sender init failed, falling back to local preview"),
                 }
             }
-            match VideoPipeline::new_with_effect(
+            match VideoPipeline::new_with_device_and_effect(
                 VideoSource::Webcam,
+                m.selected_camera.as_deref(),
                 Some(Arc::clone(&m.background_effect)),
             ) {
                 Ok(vp) => {

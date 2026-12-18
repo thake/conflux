@@ -31,10 +31,18 @@ impl VideoPipeline {
         source: VideoSource,
         effect: Option<crate::effects::SharedBackgroundEffect>,
     ) -> Result<Self> {
+        Self::new_with_device_and_effect(source, None, effect)
+    }
+
+    pub fn new_with_device_and_effect(
+        source: VideoSource,
+        camera_device: Option<&str>,
+        effect: Option<crate::effects::SharedBackgroundEffect>,
+    ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-video-stage");
 
         let src = match source {
-            VideoSource::Webcam => crate::platform::make_camera_source(None)?,
+            VideoSource::Webcam => crate::platform::make_camera_source(camera_device)?,
             VideoSource::PipeWireNode { fd, node_id } => gst::ElementFactory::make("pipewiresrc")
                 .property("fd", fd)
                 .property("path", node_id.to_string())

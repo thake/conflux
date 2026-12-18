@@ -166,11 +166,18 @@ pub fn make_camera_source(device: Option<&str>) -> Result<gst::Element> {
                     .map_err(|_| MediaError::MissingElement("pipewiresrc / v4l2src".into()))
             }
         } else {
-            gst::ElementFactory::make("pipewiresrc")
+            // Prefer v4l2src on Linux when no specific PipeWire target-object is chosen:
+            // untargeted pipewiresrc can bind to a non-camera node or reject scaled RGBA caps (-22).
+            gst::ElementFactory::make("v4l2src")
                 .property("do-timestamp", true)
                 .build()
-                .or_else(|_| gst::ElementFactory::make("v4l2src").build())
-                .map_err(|_| MediaError::MissingElement("pipewiresrc / v4l2src".into()))
+                .or_else(|_| {
+                    gst::ElementFactory::make("pipewiresrc")
+                        .property("do-timestamp", true)
+                        .build()
+                })
+                .or_else(|_| gst::ElementFactory::make("autovideosrc").build())
+                .map_err(|_| MediaError::MissingElement("v4l2src / pipewiresrc / autovideosrc".into()))
         }
     }
     #[cfg(target_os = "macos")]
