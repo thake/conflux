@@ -30,6 +30,7 @@ sed "s|^Exec=${BIN_NAME} %u|Exec=${BIN_DIR}/${BIN_NAME} %u|" \
 if command -v xdg-mime >/dev/null 2>&1; then
     xdg-mime default "${APP_ID}.desktop" x-scheme-handler/lync15
     xdg-mime default "${APP_ID}.desktop" x-scheme-handler/sfb
+    xdg-mime default "${APP_ID}.desktop" x-scheme-handler/livekit
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "${APPS_DIR}" || true
@@ -42,4 +43,4 @@ echo "Installed ${APP_ID}:"
 echo "  Binary:  ${BIN_DIR}/${BIN_NAME}"
 echo "  Desktop: ${APPS_DIR}/${APP_ID}.desktop"
 echo "  Icon:    ${ICON_DIR}/${APP_ID}.svg"
-echo "  Handlers registered: lync15:// and sfb://"
+echo "  Handlers registered: lync15://, sfb://, and livekit://"

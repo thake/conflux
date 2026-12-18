@@ -51,5 +51,11 @@ jobs:
       - name: Clippy (all workspace targets, warnings denied)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Verify protocol feature-flag isolation (conflux-core)
+        run: |
+          cargo check -p conflux-core --all-targets --no-default-features --features protocol-sfb
+          cargo check -p conflux-core --all-targets --no-default-features --features protocol-bbb
+          cargo check -p conflux-core --all-targets --no-default-features --features protocol-livekit
+
       - name: Run full workspace test suite (headless Xvfb + AT-SPI2 for GTK4)
         run: cargo test --workspace

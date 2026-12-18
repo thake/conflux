@@ -227,8 +227,13 @@ mod tests {
         assert_eq!(u32::from_be_bytes([vsr_slot2[32], vsr_slot2[33], vsr_slot2[34], vsr_slot2[35]]), 4928);
         assert_eq!(u32::from_be_bytes([vsr_slot2[40], vsr_slot2[41], vsr_slot2[42], vsr_slot2[43]]), 88123);
         assert_eq!(u16::from_be_bytes([vsr_slot2[44], vsr_slot2[45]]), 7);
-        bridge.send_rtcp(&vsr);
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        for _ in 0..20 {
+            bridge.send_rtcp(&vsr);
+            if bridge.rx_decrypted_count() >= 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         assert!(
             bridge.rx_decrypted_count() >= 1,
             "expected at least 1 decrypted SRTCP VSR packet in loopback"

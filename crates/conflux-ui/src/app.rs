@@ -3689,6 +3689,7 @@ pub fn build_ui(
     // Cleanly disconnect from the meeting if the window is closed or the process receives SIGTERM/SIGINT.
     {
         let client = Arc::clone(&client);
+        let backend_slot = Arc::clone(&active_backend);
         let rt = Arc::clone(&rt);
         let media = Rc::clone(&media);
         window.connect_close_request(move |_| {
@@ -3701,6 +3702,18 @@ pub fn build_ui(
                 m.video = None;
                 m.screencast = None;
                 m.screen_capture = None;
+                if let Some(cmd_tx) = m.webrtc_cmd_tx.take() {
+                    let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::Close);
+                }
+                m.webrtc_outbound_tx = None;
+                m.webrtc_mic = None;
+                m.webrtc_video_tx = None;
+                if let Some(h) = m.webrtc_rx_task.take() {
+                    h.abort();
+                }
+                if let Some(h) = m.webrtc_speakers_task.take() {
+                    h.abort();
+                }
                 if let Some(h) = m.rdp_task.take() {
                     h.abort();
                 }
@@ -3711,12 +3724,16 @@ pub fn build_ui(
                 w.destroy();
             }
             let c = Arc::clone(&client);
-            let _ = rt.block_on(tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                async move {
+            let b = Arc::clone(&backend_slot);
+            rt.block_on(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async move {
+                    if let Some(mut backend) = b.lock().await.take() {
+                        let _ = backend.leave().await;
+                    }
                     let _ = c.lock().await.leave().await;
-                },
-            ));
+                })
+                .await;
+            });
             glib::Propagation::Proceed
         });
     }

@@ -14,6 +14,28 @@ use gtk4::Application;
 use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "Conflux {} — Native multi-protocol video conferencing client\n\n\
+             Usage: conflux [OPTIONS] [MEETING_URL]\n\n\
+             Supported protocols:\n  \
+               - Skype for Business Server 2019 (https://..., lync15://..., sfb://...)\n  \
+               - BigBlueButton 3.0 / 4.0 (Greenlight & sessionToken URLs, LiveKit & SFU)\n  \
+               - LiveKit Meet (livekit://..., wss://.../rtc?access_token=..., https://meet.livekit.io/...)\n\n\
+             Options:\n  \
+               -h, --help                 Show this help message and exit\n  \
+               -V, --version              Show version and exit\n  \
+               --snapshot-dir <DIR>       Capture headless UI snapshots into <DIR>",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("conflux {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -24,7 +46,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     conflux_media::init()?;
 
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let self_test = args.iter().any(|a| a == "--self-test");
     let media_e2e_test = args.iter().any(|a| a == "--media-e2e-test");
     let bbb_e2e_test = args.iter().any(|a| a == "--bbb-e2e-test");
