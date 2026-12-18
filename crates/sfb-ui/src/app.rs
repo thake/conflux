@@ -31,8 +31,9 @@ use sfb_core::{
     SharerFrameSource,
 };
 use sfb_media::{
-    play_notification_chime, play_test_chime, request_wayland_screencast, AudioPipeline,
-    MicLevelMonitor, MultiStreamVideoReceiver, RdpFrame, ScreenCaptureSource, SrtpAudioTransport,
+    new_shared_background_effect, play_notification_chime, play_test_chime,
+    request_wayland_screencast, AudioPipeline, BackgroundEffect, MicLevelMonitor,
+    MultiStreamVideoReceiver, RdpFrame, ScreenCaptureSource, SrtpAudioTransport,
     SrtpEndpointConfig, SrtpVideoSender, VideoPipeline, VideoSource,
 };
 use sfb_protocol::{
@@ -127,6 +128,33 @@ pub fn build_ui(
     select_saved(&mic_dropdown, &mic_targets, loaded_settings.selected_mic.as_deref());
     select_saved(&speaker_dropdown, &speaker_targets, loaded_settings.selected_speaker.as_deref());
     select_saved(&camera_dropdown, &camera_targets, loaded_settings.selected_camera.as_deref());
+
+    let bg_lbl = Label::builder()
+        .label("Background Effect")
+        .xalign(0.0)
+        .margin_top(4)
+        .build();
+    let bg_row = GtkBox::new(Orientation::Horizontal, 6);
+    let bg_model = StringList::new(&["Off", "Soft Blur", "Strong Blur", "Custom Image"]);
+    let bg_dropdown = DropDown::builder()
+        .model(&bg_model)
+        .hexpand(true)
+        .build();
+    let initial_bg_effect = BackgroundEffect::from_key(&loaded_settings.background_effect);
+    bg_dropdown.set_selected(match initial_bg_effect {
+        BackgroundEffect::Off => 0,
+        BackgroundEffect::SoftBlur => 1,
+        BackgroundEffect::StrongBlur => 2,
+        BackgroundEffect::Image(_) => 3,
+    });
+    let bg_browse_btn = Button::builder()
+        .label("Image…")
+        .tooltip_text("Choose a virtual background image (PNG / JPEG / WebP)")
+        .build();
+    bg_row.append(&bg_dropdown);
+    bg_row.append(&bg_browse_btn);
+    devices_box.append(&bg_lbl);
+    devices_box.append(&bg_row);
 
     let mic_level_lbl = Label::builder()
         .label("Microphone Level")
@@ -447,6 +475,7 @@ pub fn build_ui(
         typing_users: HashMap::new(),
         last_typing_sent: None,
         last_media_detail: "Not connected".into(),
+        background_effect: new_shared_background_effect(initial_bg_effect),
         settings: loaded_settings,
         persist_settings,
     }));
@@ -673,7 +702,10 @@ pub fn build_ui(
                 );
                 return;
             }
-            match VideoPipeline::new(VideoSource::Webcam) {
+            match VideoPipeline::new_with_effect(
+                VideoSource::Webcam,
+                Some(Arc::clone(&m.background_effect)),
+            ) {
                 Ok(v) => {
                     let paintable = v.sink_element().property::<gdk::Paintable>("paintable");
                     prejoin_pic.set_paintable(Some(&paintable));
@@ -1090,6 +1122,73 @@ pub fn build_ui(
                 m.settings.save();
             }
             hot_switch_camera_device(&mut m, &local_preview_pic_c, &local_preview_frm_c);
+        });
+    }
+    {
+        let media = Rc::clone(&media);
+        let bg_browse_c = bg_browse_btn.clone();
+        bg_dropdown.connect_selected_notify(move |dd| {
+            let idx = dd.selected();
+            let mut m = media.borrow_mut();
+            let next = match idx {
+                1 => BackgroundEffect::SoftBlur,
+                2 => BackgroundEffect::StrongBlur,
+                3 => {
+                    let existing = BackgroundEffect::from_key(&m.settings.background_effect);
+                    if matches!(existing, BackgroundEffect::Image(_)) {
+                        existing
+                    } else {
+                        drop(m);
+                        bg_browse_c.emit_clicked();
+                        return;
+                    }
+                }
+                _ => BackgroundEffect::Off,
+            };
+            if let Ok(mut guard) = m.background_effect.write() {
+                *guard = next.clone();
+            }
+            m.settings.background_effect = next.as_key();
+            if m.persist_settings {
+                m.settings.save();
+            }
+        });
+    }
+    {
+        let media = Rc::clone(&media);
+        let win_c = window.clone();
+        let bg_dd_c = bg_dropdown.clone();
+        bg_browse_btn.connect_clicked(move |_| {
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some("Images (PNG, JPEG, WebP)"));
+            filter.add_mime_type("image/png");
+            filter.add_mime_type("image/jpeg");
+            filter.add_mime_type("image/webp");
+            let filters = gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&filter);
+            let dialog = gtk4::FileDialog::builder()
+                .title("Choose Virtual Background Image")
+                .filters(&filters)
+                .build();
+            let media_c = Rc::clone(&media);
+            let dd_c = bg_dd_c.clone();
+            dialog.open(Some(&win_c), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                {
+                    let eff = BackgroundEffect::Image(path);
+                    let mut m = media_c.borrow_mut();
+                    if let Ok(mut guard) = m.background_effect.write() {
+                        *guard = eff.clone();
+                    }
+                    m.settings.background_effect = eff.as_key();
+                    if m.persist_settings {
+                        m.settings.save();
+                    }
+                    drop(m);
+                    dd_c.set_selected(3);
+                }
+            });
         });
     }
     let (ui_tx, ui_rx) = async_channel::unbounded::<UiMsg>();
@@ -2193,11 +2292,12 @@ pub fn build_ui(
                     local_key: m.local_video_srtp_key.raw,
                     remote_key: m.local_video_srtp_key.raw,
                 };
-                match SrtpVideoSender::new_webcam_with_device(
+                match SrtpVideoSender::new_webcam_with_device_and_effect(
                     &vcfg,
                     m.video_payload_type,
                     true,
                     m.selected_camera.as_deref(),
+                    Some(Arc::clone(&m.background_effect)),
                 ) {
                     Ok(tx) => {
                         if let Some(sink) = tx.preview_sink_element() {
@@ -2248,7 +2348,10 @@ pub fn build_ui(
                     Err(e) => error!(error = %e, "SRTP webcam sender init failed, falling back to local preview"),
                 }
             }
-            match VideoPipeline::new(VideoSource::Webcam) {
+            match VideoPipeline::new_with_effect(
+                VideoSource::Webcam,
+                Some(Arc::clone(&m.background_effect)),
+            ) {
                 Ok(vp) => {
                     let paintable = vp.sink_element().property::<gdk::Paintable>("paintable");
                     video_picture.set_paintable(Some(&paintable));

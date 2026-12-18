@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod devices;
+pub mod effects;
 pub mod error;
 pub mod platform;
 pub mod rdp_sharer;
@@ -10,6 +11,9 @@ pub mod video;
 
 pub use audio::{play_notification_chime, play_test_chime, AudioPipeline, MicLevelMonitor};
 pub use devices::{list_audio_inputs, list_audio_outputs, list_cameras, list_devices, MediaDeviceInfo};
+pub use effects::{
+    new_shared_background_effect, BackgroundEffect, BackgroundProcessor, SharedBackgroundEffect,
+};
 pub use error::{MediaError, Result};
 pub use rdp_sharer::{spawn_rdp_sharer, ScreenCaptureSource};
 pub use rdp_viewer::{build_sfb_rdp_config, spawn_rdp_viewer, RdpFrame};

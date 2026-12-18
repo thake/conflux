@@ -24,6 +24,13 @@ pub struct VideoPipeline {
 
 impl VideoPipeline {
     pub fn new(source: VideoSource) -> Result<Self> {
+        Self::new_with_effect(source, None)
+    }
+
+    pub fn new_with_effect(
+        source: VideoSource,
+        effect: Option<crate::effects::SharedBackgroundEffect>,
+    ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-video-stage");
 
         let src = match source {
@@ -53,6 +60,47 @@ impl VideoPipeline {
             })?;
 
         let mirror = matches!(source, VideoSource::Webcam);
+        if let Some(eff) = effect {
+            let scale = gst::ElementFactory::make("videoscale")
+                .build()
+                .map_err(|_| MediaError::MissingElement("videoscale".into()))?;
+            let rate = gst::ElementFactory::make("videorate")
+                .property("drop-only", true)
+                .property("max-rate", 15i32)
+                .build()
+                .map_err(|_| MediaError::MissingElement("videorate".into()))?;
+            let rgba_caps = gst::Caps::builder("video/x-raw")
+                .field("format", "RGBA")
+                .field("width", 420i32)
+                .field("height", 248i32)
+                .build();
+            let rgba_filter = gst::ElementFactory::make("capsfilter")
+                .property("caps", &rgba_caps)
+                .build()
+                .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+            crate::effects::attach_rgba_effect_probe(&rgba_filter, eff);
+
+            if mirror
+                && let Ok(flip) = gst::ElementFactory::make("videoflip")
+                    .property_from_str("video-direction", "horiz")
+                    .build()
+            {
+                pipeline
+                    .add_many([&src, &convert, &scale, &rate, &rgba_filter, &flip, &sink])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                gst::Element::link_many([&src, &convert, &scale, &rate, &rgba_filter, &flip, &sink])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                return Ok(Self { pipeline, sink });
+            }
+
+            pipeline
+                .add_many([&src, &convert, &scale, &rate, &rgba_filter, &sink])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            gst::Element::link_many([&src, &convert, &scale, &rate, &rgba_filter, &sink])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            return Ok(Self { pipeline, sink });
+        }
+
         if mirror
             && let Ok(flip) = gst::ElementFactory::make("videoflip")
                 .property_from_str("video-direction", "horiz")

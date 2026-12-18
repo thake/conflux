@@ -430,8 +430,18 @@ impl SrtpVideoSender {
         with_preview: bool,
         cam_target: Option<&str>,
     ) -> Result<Self> {
+        Self::new_webcam_with_device_and_effect(cfg, payload_type, with_preview, cam_target, None)
+    }
+
+    pub fn new_webcam_with_device_and_effect(
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        with_preview: bool,
+        cam_target: Option<&str>,
+        effect: Option<crate::effects::SharedBackgroundEffect>,
+    ) -> Result<Self> {
         let src = crate::platform::make_camera_source(cam_target)?;
-        Self::new_with_preview(src, cfg, payload_type, with_preview)
+        Self::new_with_preview_and_effect(src, cfg, payload_type, with_preview, effect)
     }
 
     pub fn new_pipewire_node(
@@ -473,6 +483,16 @@ impl SrtpVideoSender {
         payload_type: u32,
         with_preview: bool,
     ) -> Result<Self> {
+        Self::new_with_preview_and_effect(src, cfg, payload_type, with_preview, None)
+    }
+
+    pub fn new_with_preview_and_effect(
+        src: gst::Element,
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        with_preview: bool,
+        effect: Option<crate::effects::SharedBackgroundEffect>,
+    ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-srtp-video-tx");
 
         let conv = make("videoconvert")?;
@@ -482,6 +502,22 @@ impl SrtpVideoSender {
             .property("max-rate", 15i32)
             .build()
             .map_err(|_| MediaError::MissingElement("videorate".into()))?;
+        let effect_stage = if let Some(eff) = effect {
+            let rgba_caps = gst::Caps::builder("video/x-raw")
+                .field("format", "RGBA")
+                .field("width", 320i32)
+                .field("height", 180i32)
+                .build();
+            let rgba_filter = gst::ElementFactory::make("capsfilter")
+                .property("caps", &rgba_caps)
+                .build()
+                .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+            crate::effects::attach_rgba_effect_probe(&rgba_filter, eff);
+            let post_conv = make("videoconvert")?;
+            Some((rgba_filter, post_conv))
+        } else {
+            None
+        };
         let raw_caps = gst::Caps::builder("video/x-raw")
             .field("format", "I420")
             .field("width", 320i32)
@@ -588,15 +624,32 @@ impl SrtpVideoSender {
                 ])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
 
-            gst::Element::link_many([
-                &src,
-                &conv,
-                &scale,
-                &rate,
-                &raw_capsfilter,
-                &tee,
-            ])
-            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            if let Some((ref rgba_filter, ref post_conv)) = effect_stage {
+                pipeline
+                    .add_many([rgba_filter, post_conv])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                gst::Element::link_many([
+                    &src,
+                    &conv,
+                    &scale,
+                    &rate,
+                    rgba_filter,
+                    post_conv,
+                    &raw_capsfilter,
+                    &tee,
+                ])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            } else {
+                gst::Element::link_many([
+                    &src,
+                    &conv,
+                    &scale,
+                    &rate,
+                    &raw_capsfilter,
+                    &tee,
+                ])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            }
             gst::Element::link_many([
                 &tee,
                 &enc_queue,
@@ -733,8 +786,25 @@ impl SrtpVideoSender {
                 .add_many([&src, &conv, &scale, &rate, &raw_capsfilter, &tee, &enc_queue, &enc, &capsfilter, &pay, &srtpenc, &udpsink])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
 
-            gst::Element::link_many([&src, &conv, &scale, &rate, &raw_capsfilter, &tee])
+            if let Some((ref rgba_filter, ref post_conv)) = effect_stage {
+                pipeline
+                    .add_many([rgba_filter, post_conv])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                gst::Element::link_many([
+                    &src,
+                    &conv,
+                    &scale,
+                    &rate,
+                    rgba_filter,
+                    post_conv,
+                    &raw_capsfilter,
+                    &tee,
+                ])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            } else {
+                gst::Element::link_many([&src, &conv, &scale, &rate, &raw_capsfilter, &tee])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            }
             gst::Element::link_many([&tee, &enc_queue, &enc, &capsfilter, &pay])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             pay.link_pads(Some("src"), &srtpenc, Some("rtp_sink_0"))

@@ -4,8 +4,8 @@ use gtk4::prelude::*;
 use gtk4::{Overlay, Picture, Window};
 use sfb_media::{
     AudioPipeline, MicLevelMonitor, MultiStreamVideoReceiver, RdpFrame, RemoteVideoStream,
-    ScreenCaptureSource, ScreenCastSession, SrtpAudioTransport, SrtpEndpointConfig,
-    SrtpVideoSender, VideoPipeline,
+    ScreenCaptureSource, ScreenCastSession, SharedBackgroundEffect, SrtpAudioTransport,
+    SrtpEndpointConfig, SrtpVideoSender, VideoPipeline,
 };
 use sfb_protocol::{MeetingEvent, SrtpKeyMaterial};
 use std::collections::HashMap;
@@ -128,6 +128,7 @@ pub(crate) struct MediaState {
     pub(crate) last_media_detail: String,
     pub(crate) settings: UserSettings,
     pub(crate) persist_settings: bool,
+    pub(crate) background_effect: SharedBackgroundEffect,
 }
 
 /// Hot-switches the active SRTP audio pipeline to the newly chosen PipeWire mic/speaker
@@ -195,11 +196,12 @@ pub(crate) fn hot_switch_camera_device(
         local_key: m.local_video_srtp_key.raw,
         remote_key: m.local_video_srtp_key.raw,
     };
-    match SrtpVideoSender::new_webcam_with_device(
+    match SrtpVideoSender::new_webcam_with_device_and_effect(
         &vcfg,
         m.video_payload_type,
         true,
         m.selected_camera.as_deref(),
+        Some(std::sync::Arc::clone(&m.background_effect)),
     ) {
         Ok(tx) => {
             if let Some(sink) = tx.preview_sink_element() {
