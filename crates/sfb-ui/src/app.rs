@@ -32,7 +32,7 @@ use sfb_core::{
 };
 use sfb_media::{
     new_shared_background_effect, play_notification_chime, play_test_chime,
-    request_wayland_screencast, AudioPipeline, BackgroundEffect, MicLevelMonitor,
+    request_wayland_screencast, AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor,
     MultiStreamVideoReceiver, RdpFrame, ScreenCaptureSource, SrtpAudioTransport,
     SrtpEndpointConfig, SrtpVideoSender, VideoPipeline, VideoSource,
 };
@@ -135,7 +135,15 @@ pub fn build_ui(
         .margin_top(4)
         .build();
     let bg_row = GtkBox::new(Orientation::Horizontal, 6);
-    let bg_model = StringList::new(&["Off", "Soft Blur", "Strong Blur", "Custom Image"]);
+    let bg_model = StringList::new(&[
+        "Off",
+        "Soft Blur",
+        "Strong Blur",
+        "Modern Office",
+        "Warm Studio",
+        "Minimal Gradient",
+        "Custom Image",
+    ]);
     let bg_dropdown = DropDown::builder()
         .model(&bg_model)
         .hexpand(true)
@@ -145,7 +153,10 @@ pub fn build_ui(
         BackgroundEffect::Off => 0,
         BackgroundEffect::SoftBlur => 1,
         BackgroundEffect::StrongBlur => 2,
-        BackgroundEffect::Image(_) => 3,
+        BackgroundEffect::Preset(BackgroundPreset::ModernOffice) => 3,
+        BackgroundEffect::Preset(BackgroundPreset::WarmStudio) => 4,
+        BackgroundEffect::Preset(BackgroundPreset::MinimalGradient) => 5,
+        BackgroundEffect::Image(_) => 6,
     });
     let bg_browse_btn = Button::builder()
         .label("Image…")
@@ -1133,7 +1144,10 @@ pub fn build_ui(
             let next = match idx {
                 1 => BackgroundEffect::SoftBlur,
                 2 => BackgroundEffect::StrongBlur,
-                3 => {
+                3 => BackgroundEffect::Preset(BackgroundPreset::ModernOffice),
+                4 => BackgroundEffect::Preset(BackgroundPreset::WarmStudio),
+                5 => BackgroundEffect::Preset(BackgroundPreset::MinimalGradient),
+                6 => {
                     let existing = BackgroundEffect::from_key(&m.settings.background_effect);
                     if matches!(existing, BackgroundEffect::Image(_)) {
                         existing
@@ -1186,7 +1200,7 @@ pub fn build_ui(
                         m.settings.save();
                     }
                     drop(m);
-                    dd_c.set_selected(3);
+                    dd_c.set_selected(6);
                 }
             });
         });

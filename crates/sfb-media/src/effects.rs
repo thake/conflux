@@ -11,8 +11,18 @@ use tract_onnx::tract_hir::infer::Factoid;
 use tracing::{info, warn};
 
 const MODEL_BYTES: &[u8] = include_bytes!("../assets/selfie_segmentation_landscape.onnx");
+const PRESET_OFFICE_JPG: &[u8] = include_bytes!("../assets/backgrounds/modern_office.jpg");
+const PRESET_STUDIO_JPG: &[u8] = include_bytes!("../assets/backgrounds/warm_studio.jpg");
 const MODEL_W: usize = 256;
 const MODEL_H: usize = 144;
+
+/// Built-in virtual background presets bundled with `sfb-media`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundPreset {
+    ModernOffice,
+    WarmStudio,
+    MinimalGradient,
+}
 
 /// Selected webcam background effect.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -21,6 +31,7 @@ pub enum BackgroundEffect {
     Off,
     SoftBlur,
     StrongBlur,
+    Preset(BackgroundPreset),
     Image(PathBuf),
 }
 
@@ -30,6 +41,9 @@ impl BackgroundEffect {
             BackgroundEffect::Off => "off".into(),
             BackgroundEffect::SoftBlur => "blur_soft".into(),
             BackgroundEffect::StrongBlur => "blur_strong".into(),
+            BackgroundEffect::Preset(BackgroundPreset::ModernOffice) => "preset:office".into(),
+            BackgroundEffect::Preset(BackgroundPreset::WarmStudio) => "preset:studio".into(),
+            BackgroundEffect::Preset(BackgroundPreset::MinimalGradient) => "preset:gradient".into(),
             BackgroundEffect::Image(p) => format!("image:{}", p.display()),
         }
     }
@@ -44,6 +58,9 @@ impl BackgroundEffect {
         match key {
             "blur_soft" => BackgroundEffect::SoftBlur,
             "blur_strong" => BackgroundEffect::StrongBlur,
+            "preset:office" => BackgroundEffect::Preset(BackgroundPreset::ModernOffice),
+            "preset:studio" => BackgroundEffect::Preset(BackgroundPreset::WarmStudio),
+            "preset:gradient" => BackgroundEffect::Preset(BackgroundPreset::MinimalGradient),
             _ => BackgroundEffect::Off,
         }
     }
@@ -228,8 +245,14 @@ impl LoadedSegModel {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum BgCacheKey {
+    Preset(BackgroundPreset),
+    File(PathBuf),
+}
+
 struct CachedBackground {
-    path: PathBuf,
+    key: BgCacheKey,
     width: usize,
     height: usize,
     rgba: Vec<u8>,
@@ -339,6 +362,11 @@ impl BackgroundProcessor {
                 box_blur_rgba(&mut self.work_buf, &mut self.tmp_buf, width, height, radius);
                 blend_with_mask(rgba, &self.work_buf, &curr, width, height);
             }
+            BackgroundEffect::Preset(preset) => {
+                if let Some(bg_rgba) = self.ensure_preset_bg(*preset, width, height) {
+                    blend_with_mask(rgba, bg_rgba, &curr, width, height);
+                }
+            }
             BackgroundEffect::Image(path) => {
                 if let Some(bg_rgba) = self.ensure_bg_image(path, width, height) {
                     blend_with_mask(rgba, bg_rgba, &curr, width, height);
@@ -349,15 +377,44 @@ impl BackgroundProcessor {
         self.curr_mask = curr;
     }
 
+    fn ensure_preset_bg(
+        &mut self,
+        preset: BackgroundPreset,
+        width: usize,
+        height: usize,
+    ) -> Option<&[u8]> {
+        let key = BgCacheKey::Preset(preset);
+        let needs_reload = self
+            .cached_bg
+            .as_ref()
+            .is_none_or(|c| c.key != key || c.width != width || c.height != height);
+        if needs_reload {
+            let rgba = match preset {
+                BackgroundPreset::ModernOffice => load_cover_rgba_bytes(PRESET_OFFICE_JPG, width, height).ok(),
+                BackgroundPreset::WarmStudio => load_cover_rgba_bytes(PRESET_STUDIO_JPG, width, height).ok(),
+                BackgroundPreset::MinimalGradient => Some(render_minimal_gradient_rgba(width, height)),
+            };
+            self.cached_bg = rgba.map(|rgba| CachedBackground {
+                key,
+                width,
+                height,
+                rgba,
+            });
+        }
+        self.cached_bg.as_ref().map(|c| c.rgba.as_slice())
+    }
+
     fn ensure_bg_image(&mut self, path: &Path, width: usize, height: usize) -> Option<&[u8]> {
-        let needs_reload = self.cached_bg.as_ref().is_none_or(|c| {
-            c.path != path || c.width != width || c.height != height
-        });
+        let key = BgCacheKey::File(path.to_path_buf());
+        let needs_reload = self
+            .cached_bg
+            .as_ref()
+            .is_none_or(|c| c.key != key || c.width != width || c.height != height);
         if needs_reload {
             match load_cover_rgba(path, width, height) {
                 Ok(rgba) => {
                     self.cached_bg = Some(CachedBackground {
-                        path: path.to_path_buf(),
+                        key,
                         width,
                         height,
                         rgba,
@@ -371,6 +428,38 @@ impl BackgroundProcessor {
         }
         self.cached_bg.as_ref().map(|c| c.rgba.as_slice())
     }
+}
+
+/// Loads an image from embedded bytes and center-crops/scales it to cover `width × height` RGBA.
+fn load_cover_rgba_bytes(bytes: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let resized = img.resize_to_fill(
+        width as u32,
+        height as u32,
+        image::imageops::FilterType::Triangle,
+    );
+    Ok(resized.to_rgba8().into_raw())
+}
+
+/// Renders a clean soft slate-to-indigo architectural gradient for the Minimal Gradient preset.
+fn render_minimal_gradient_rgba(width: usize, height: usize) -> Vec<u8> {
+    let mut out = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let fy = (y as f32) / (height.max(1) as f32);
+        for x in 0..width {
+            let fx = (x as f32) / (width.max(1) as f32);
+            let t = (fx * 0.55 + fy * 0.45).clamp(0.0, 1.0);
+            let r = (24.0 + t * 34.0) as u8;
+            let g = (38.0 + t * 54.0) as u8;
+            let b = (66.0 + t * 78.0) as u8;
+            let idx = (y * width + x) * 4;
+            out[idx] = r;
+            out[idx + 1] = g;
+            out[idx + 2] = b;
+            out[idx + 3] = 255;
+        }
+    }
+    out
 }
 
 /// Loads an image (PNG/JPEG/WebP) and center-crops/scales it to cover `width × height` RGBA.
@@ -514,6 +603,14 @@ mod tests {
         );
         let img = BackgroundEffect::Image(PathBuf::from("/tmp/office.png"));
         assert_eq!(BackgroundEffect::from_key(&img.as_key()), img);
+        for preset in [
+            BackgroundPreset::ModernOffice,
+            BackgroundPreset::WarmStudio,
+            BackgroundPreset::MinimalGradient,
+        ] {
+            let eff = BackgroundEffect::Preset(preset);
+            assert_eq!(BackgroundEffect::from_key(&eff.as_key()), eff);
+        }
     }
 
     #[test]
@@ -553,7 +650,18 @@ mod tests {
         proc.process_rgba_in_place(&mut blurred, w, h, &BackgroundEffect::StrongBlur);
         assert_ne!(blurred, original);
 
-        // 4. Virtual background image must replace the background corner with the solid green image
+        // 4. Built-in presets (ModernOffice, WarmStudio, MinimalGradient) decode & composite cleanly
+        for preset in [
+            BackgroundPreset::ModernOffice,
+            BackgroundPreset::WarmStudio,
+            BackgroundPreset::MinimalGradient,
+        ] {
+            let mut frame = original.clone();
+            proc.process_rgba_in_place(&mut frame, w, h, &BackgroundEffect::Preset(preset));
+            assert_ne!(frame, original, "preset {preset:?} should modify background");
+        }
+
+        // 5. Virtual background image must replace the background corner with the solid green image
         let bg_path = std::env::temp_dir().join("sfb_test_virtual_bg.png");
         let green = image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 220, 40, 255]));
         green.save(&bg_path).expect("save temp virtual bg");

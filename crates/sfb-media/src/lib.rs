@@ -12,7 +12,8 @@ pub mod video;
 pub use audio::{play_notification_chime, play_test_chime, AudioPipeline, MicLevelMonitor};
 pub use devices::{list_audio_inputs, list_audio_outputs, list_cameras, list_devices, MediaDeviceInfo};
 pub use effects::{
-    new_shared_background_effect, BackgroundEffect, BackgroundProcessor, SharedBackgroundEffect,
+    new_shared_background_effect, BackgroundEffect, BackgroundPreset, BackgroundProcessor,
+    SharedBackgroundEffect,
 };
 pub use error::{MediaError, Result};
 pub use rdp_sharer::{spawn_rdp_sharer, ScreenCaptureSource};
