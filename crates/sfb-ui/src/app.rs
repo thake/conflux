@@ -25,19 +25,21 @@ use gtk4::{
     MenuButton, Orientation, Overflow, Overlay, Paned, Picture, Popover, ProgressBar,
     ScrolledWindow, Separator, Spinner, Stack, StackTransitionType, StringList, TextView, WrapMode,
 };
+use sfb_core::{
+    activate_av_bridges, renegotiate_av_video, run_appsharing_session, start_av_negotiation,
+    SharerFrameSource,
+};
 use sfb_media::{
-    build_ms_rtp_vsr_rtcp, play_notification_chime, play_test_chime, request_wayland_screencast,
-    spawn_rdp_sharer, spawn_rdp_viewer, AudioPipeline, MicLevelMonitor, MultiStreamVideoReceiver,
-    RdpFrame, ScreenCaptureSource, SrtpAudioTransport, SrtpEndpointConfig, SrtpRtcpBridge,
-    SrtpVideoSender, VideoPipeline, VideoSource, MS_RTP_VSR_SOURCE_ANY,
+    play_notification_chime, play_test_chime, request_wayland_screencast, AudioPipeline,
+    MicLevelMonitor, MultiStreamVideoReceiver, RdpFrame, ScreenCaptureSource, SrtpAudioTransport,
+    SrtpEndpointConfig, SrtpVideoSender, VideoPipeline, VideoSource,
 };
 use sfb_protocol::{
-    connect_appsharing_xdata, parse_sdp_answer, parse_sdp_sections, AppSharingOffer,
-    AppSharingRole, MeetingClient, MeetingEvent, MeetingState, NiceIceSession, SrtpKeyMaterial,
+    AppSharingOffer, AppSharingRole, MeetingClient, MeetingEvent, MeetingState, NiceIceSession,
+    SrtpKeyMaterial,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -2105,19 +2107,21 @@ pub fn build_ui(
                                                 )))
                                                 .await;
                                         }
-                                        match NiceIceSession::gather_av(mras.as_ref(), true).await {
+                                        match start_av_negotiation(
+                                            &c,
+                                            mras.as_ref(),
+                                            &local_key_b64,
+                                            Some(&local_vkey_b64),
+                                            true,
+                                            false,
+                                            false,
+                                        )
+                                        .await
+                                        {
                                             Ok(nice) => {
-                                                if let Ok(offer) = nice.build_av_sdp_offer(
-                                                    "1001",
-                                                    &local_key_b64,
-                                                    Some(&local_vkey_b64),
-                                                    false,
-                                                ) {
-                                                    *nice_slot.lock().await = Some(nice);
-                                                    let _ = c.lock().await.add_audio_video(&offer).await;
-                                                }
+                                                *nice_slot.lock().await = Some(nice);
                                             }
-                                            Err(e) => error!(error = %e, "GTK4 libnice gather failed"),
+                                            Err(e) => error!(error = %e, "GTK4 A/V negotiation failed"),
                                         }
                                     });
                                 }
@@ -2399,154 +2403,47 @@ pub fn build_ui(
                                 info!("Ignoring mid-call renegotiation SDP answer (active SRTP bridges preserved)");
                                 continue;
                             }
-                            let sections = parse_sdp_sections(&sdp_answer);
-                            let audio_key = sections
-                                .iter()
-                                .find(|s| s.media_type == "audio")
-                                .and_then(|s| s.remote_srtp_key.clone())
-                                .or_else(|| parse_sdp_answer(&sdp_answer).and_then(|p| p.remote_srtp_key));
-                            let video_mcu_ssrcs: Vec<u32> = sections
-                                .iter()
-                                .filter(|s| s.media_type == "video" && s.remote_port > 0)
-                                .filter_map(|s| s.ssrc_range_start)
-                                .collect();
-                            let video_info = sections
-                                .iter()
-                                .find(|s| s.media_type == "video" && s.remote_port > 0)
-                                .and_then(|s| {
-                                    let k = s.remote_srtp_key.clone()?;
-                                    let pt = s.payload_types.first().copied().unwrap_or(122);
-                                    let mcu_ssrc = s.ssrc_range_start.unwrap_or(0);
-                                    Some((k, pt, mcu_ssrc, video_mcu_ssrcs))
-                                });
-
-                            if let Some(remote_key) = audio_key {
-                                let nice_slot = Arc::clone(&nice_for_media);
-                                let tx = tx_for_media.clone();
-                                let fallback_port = media.borrow().local_audio_port;
-                                let local_vkey_raw = media.borrow().local_video_srtp_key.raw;
-                                let msis_for_av = Arc::clone(&msis_for_media);
-                                let slot_labels_for_av = Arc::clone(&slot_labels_for_media);
-                                rt_for_media.spawn(async move {
-                                    let _a_sock = std::net::UdpSocket::bind("127.0.0.1:0").ok();
-                                    let _v_sock = std::net::UdpSocket::bind("127.0.0.1:0").ok();
-                                    let _vrtcp_sock = std::net::UdpSocket::bind("127.0.0.1:0").ok();
-                                    let gst_rx_port = _a_sock
-                                        .as_ref()
-                                        .and_then(|s| s.local_addr().ok())
-                                        .map(|a| a.port())
-                                        .unwrap_or(fallback_port);
-                                    let prealloc_v_rx_port = _v_sock
-                                        .as_ref()
-                                        .and_then(|s| s.local_addr().ok())
-                                        .map(|a| a.port())
-                                        .unwrap_or(fallback_port.saturating_add(2));
-                                    let prealloc_vrtcp_rx_port = _vrtcp_sock
-                                        .as_ref()
-                                        .and_then(|s| s.local_addr().ok())
-                                        .map(|a| a.port())
-                                        .unwrap_or(fallback_port.saturating_add(4));
-                                    drop(_a_sock);
-                                    drop(_v_sock);
-                                    drop(_vrtcp_sock);
-                                    let gst_rx_addr: SocketAddr =
-                                        format!("127.0.0.1:{gst_rx_port}").parse().unwrap();
-                                    let mut guard = nice_slot.lock().await;
-                                    if let Some(nice) = guard.as_mut() {
-                                        match nice.start_media_bridge(&sdp_answer, gst_rx_addr).await {
-                                            Ok(gst_tx_target) => {
-                                                let _ = tx
-                                                    .send(UiMsg::SrtpAudioReady {
-                                                        local_rx_port: gst_rx_port,
-                                                        remote_tx_port: gst_tx_target.port(),
-                                                        remote_key: remote_key.raw,
-                                                    })
-                                                    .await;
-                                            }
-                                            Err(e) => error!(error = %e, "GTK4 libnice audio bridge failed"),
+                            let nice_slot = Arc::clone(&nice_for_media);
+                            let tx = tx_for_media.clone();
+                            let fallback_port = media.borrow().local_audio_port;
+                            let local_vkey_raw = media.borrow().local_video_srtp_key.raw;
+                            let msis_for_av = Arc::clone(&msis_for_media);
+                            let slot_labels_for_av = Arc::clone(&slot_labels_for_media);
+                            rt_for_media.spawn(async move {
+                                let mut guard = nice_slot.lock().await;
+                                if let Some(nice) = guard.as_mut() {
+                                    if let Some(res) = activate_av_bridges(
+                                        nice,
+                                        &sdp_answer,
+                                        local_vkey_raw,
+                                        fallback_port,
+                                        msis_for_av,
+                                        slot_labels_for_av,
+                                    )
+                                    .await
+                                    {
+                                        if let Some(a) = res.audio {
+                                            let _ = tx
+                                                .send(UiMsg::SrtpAudioReady {
+                                                    local_rx_port: a.local_rx_port,
+                                                    remote_tx_port: a.remote_tx_port,
+                                                    remote_key: a.remote_key,
+                                                })
+                                                .await;
                                         }
-                                        if let Some((vkey, vpt, mcu_ssrc, video_mcu_ssrcs)) = video_info {
-                                            let v_rx_port = prealloc_v_rx_port;
-                                            let v_rx_addr: SocketAddr =
-                                                format!("127.0.0.1:{v_rx_port}").parse().unwrap();
-                                            match nice.start_video_bridge(&sdp_answer, v_rx_addr).await {
-                                                Ok(v_tx_target) => {
-                                                    let _ = tx
-                                                        .send(UiMsg::SrtpVideoReady {
-                                                            local_rx_port: v_rx_port,
-                                                            remote_tx_port: v_tx_target.port(),
-                                                            remote_key: vkey.raw,
-                                                            payload_type: vpt,
-                                                        })
-                                                        .await;
-                                                    let rtcp_rx_addr: SocketAddr =
-                                                        format!("127.0.0.1:{prealloc_vrtcp_rx_port}")
-                                                            .parse()
-                                                            .unwrap();
-                                                    if let Ok(rtcp_tx_target) =
-                                                        nice.start_video_rtcp_bridge(rtcp_rx_addr).await
-                                                    {
-                                                        let rcfg = SrtpEndpointConfig {
-                                                            local_bind_port: prealloc_vrtcp_rx_port,
-                                                            remote_host: "127.0.0.1".into(),
-                                                            remote_port: rtcp_tx_target.port(),
-                                                            local_key: local_vkey_raw,
-                                                            remote_key: vkey.raw,
-                                                        };
-                                                        if let Ok(rb) = SrtpRtcpBridge::new(&rcfg) {
-                                                            let _ = rb.start();
-                                                            let msis_for_vsr = Arc::clone(&msis_for_av);
-                                                            let labels_for_vsr = Arc::clone(&slot_labels_for_av);
-                                                            tokio::spawn(async move {
-                                                                let mut req_id: u16 = 1;
-                                                                for _ in 0..60 {
-                                                                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-                                                                    let targets: Vec<(u32, String)> = msis_for_vsr
-                                                                        .lock()
-                                                                        .await
-                                                                        .iter()
-                                                                        .map(|(&msi, name)| (msi, name.clone()))
-                                                                        .take(6)
-                                                                        .collect();
-                                                                    if targets.is_empty() {
-                                                                        let vsr = build_ms_rtp_vsr_rtcp(
-                                                                            1001,
-                                                                            mcu_ssrc,
-                                                                            MS_RTP_VSR_SOURCE_ANY,
-                                                                            req_id,
-                                                                            vpt,
-                                                                        );
-                                                                        req_id = req_id.wrapping_add(1).max(1);
-                                                                        rb.send_rtcp(&vsr);
-                                                                    } else {
-                                                                        // Assign each remote participant to its own multiplexed m=video channel (sender_ssrc & mcu_ssrc)!
-                                                                        let max_slots = video_mcu_ssrcs.len().max(1);
-                                                                        for (idx, (target_msi, name)) in targets.into_iter().take(max_slots).enumerate() {
-                                                                            let sender_ssrc = 1001u32 + (idx as u32) * 100;
-                                                                            let mcu_s = video_mcu_ssrcs.get(idx).copied().unwrap_or(mcu_ssrc);
-                                                                            labels_for_vsr.lock().await.insert(mcu_s, name);
-                                                                            let tv = build_ms_rtp_vsr_rtcp(
-                                                                                sender_ssrc,
-                                                                                mcu_s,
-                                                                                target_msi,
-                                                                                req_id,
-                                                                                vpt,
-                                                                            );
-                                                                            req_id = req_id.wrapping_add(1).max(1);
-                                                                            rb.send_rtcp(&tv);
-                                                                        }
-                                                                    }
-                                                                }
-                                                            });
-                                                        }
-                                                    }
-                                                }
-                                                Err(e) => error!(error = %e, "GTK4 libnice video bridge failed"),
-                                            }
+                                        if let Some(v) = res.video {
+                                            let _ = tx
+                                                .send(UiMsg::SrtpVideoReady {
+                                                    local_rx_port: v.local_rx_port,
+                                                    remote_tx_port: v.remote_tx_port,
+                                                    remote_key: v.remote_key,
+                                                    payload_type: v.payload_type,
+                                                })
+                                                .await;
                                         }
                                     }
-                                });
-                            }
+                                }
+                            });
                         }
                         MeetingEvent::ScreenShareStarted { presenter_name, .. } => {
                             let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
@@ -2609,85 +2506,51 @@ pub fn build_ui(
                                 info!("Ignoring duplicate/renegotiation ApplicationSharing SDP answer");
                                 continue;
                             }
-                            if let Some(ans) = parse_sdp_answer(&sdp_answer) {
-                                if let (Some((rip, rport)), Some(rufrag), Some(rpwd), Some(rkey)) = (
-                                    ans.tcp_pass_relay_endpoint(),
-                                    ans.ice_ufrag.clone(),
-                                    ans.ice_pwd.clone(),
-                                    ans.remote_srtp_key.clone(),
-                                ) {
-                                    let offer_slot = Arc::clone(&as_offer_for_media);
-                                    let rx_slot = Arc::clone(&sharer_rx_for_media);
-                                    let c = Arc::clone(&client_for_media);
-                                    let tx = tx_for_media.clone();
-                                    let handle = rt_for_media.spawn(async move {
-                                        let Some(offer) = offer_slot.lock().await.clone() else {
-                                            error!("ApplicationSharingNegotiated without local offer");
-                                            return;
-                                        };
-                                        let Ok(peer) = format!("{rip}:{rport}").parse::<SocketAddr>() else {
-                                            error!(%rip, rport, "Invalid applicationSharing peer address");
-                                            return;
-                                        };
-                                        match connect_appsharing_xdata(
-                                            peer,
-                                            offer.ice_ufrag.clone(),
-                                            offer.ice_pwd.clone(),
-                                            rufrag,
-                                            rpwd,
-                                            offer.local_srtp_key.clone(),
-                                            rkey,
-                                            1,
-                                        )
-                                        .await
-                                        {
-                                            Ok(tr) => {
-                                                for _ in 0..40 {
-                                                    if tr.ice_connected.load(std::sync::atomic::Ordering::Relaxed) {
-                                                        break;
-                                                    }
-                                                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                                                }
-                                                let prflx = tr.prflx_addr.lock().ok().and_then(|g| *g);
-                                                let _ = c
-                                                    .lock()
-                                                    .await
-                                                    .renegotiate_application_sharing(&offer, &rip, rport, prflx, tr.local_addr.port())
-                                                    .await;
-                                                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                                                if offer.role == AppSharingRole::Sharer {
-                                                    if let Some((frame_rx, share_w, share_h)) = rx_slot.lock().await.take() {
-                                                        info!(share_w, share_h, "Starting IronRDP server for outbound Wayland screen share");
-                                                        let sharer_handle = spawn_rdp_sharer(
-                                                            tr.tx.clone(),
-                                                            tr.rx,
-                                                            frame_rx,
-                                                            share_w,
-                                                            share_h,
-                                                        );
-                                                        let _ = sharer_handle.await;
-                                                        let _ = tx.send(UiMsg::RdpScreenStopped).await;
-                                                    }
-                                                } else {
-                                                    let (mut frame_rx, rdp_handle) =
-                                                        spawn_rdp_viewer(tr.tx.clone(), tr.rx, tr.local_addr);
-                                                    while let Some(frame) = frame_rx.recv().await {
-                                                        if tx.send(UiMsg::RdpScreenFrame(frame)).await.is_err() {
-                                                            break;
-                                                        }
-                                                    }
-                                                    rdp_handle.abort();
-                                                    let _ = tx.send(UiMsg::RdpScreenStopped).await;
-                                                }
-                                            }
-                                            Err(e) => {
-                                                error!(error = %e, "Failed to connect applicationSharing ICE-TCP transport");
-                                            }
+                            let offer_slot = Arc::clone(&as_offer_for_media);
+                            let rx_slot = Arc::clone(&sharer_rx_for_media);
+                            let c = Arc::clone(&client_for_media);
+                            let tx = tx_for_media.clone();
+                            let handle = rt_for_media.spawn(async move {
+                                let Some(offer) = offer_slot.lock().await.clone() else {
+                                    error!("ApplicationSharingNegotiated without local offer");
+                                    return;
+                                };
+                                let sharer_src = if offer.role == AppSharingRole::Sharer {
+                                    rx_slot.lock().await.take().map(|(frame_rx, width, height)| {
+                                        SharerFrameSource {
+                                            frame_rx,
+                                            width,
+                                            height,
                                         }
-                                    });
-                                    media.borrow_mut().rdp_task = Some(handle);
+                                    })
+                                } else {
+                                    None
+                                };
+                                let (viewer_tx, mut viewer_rx) =
+                                    tokio::sync::mpsc::channel::<RdpFrame>(8);
+                                let tx_fwd = tx.clone();
+                                let fwd = tokio::spawn(async move {
+                                    while let Some(frame) = viewer_rx.recv().await {
+                                        if tx_fwd.send(UiMsg::RdpScreenFrame(frame)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                if let Err(e) = run_appsharing_session(
+                                    c,
+                                    offer,
+                                    &sdp_answer,
+                                    sharer_src,
+                                    Some(viewer_tx),
+                                )
+                                .await
+                                {
+                                    error!(error = %e, "ApplicationSharing session failed");
                                 }
-                            }
+                                fwd.abort();
+                                let _ = tx.send(UiMsg::RdpScreenStopped).await;
+                            });
+                            media.borrow_mut().rdp_task = Some(handle);
                         }
                         MeetingEvent::Error(err) => {
                             error!(%err, "Meeting protocol error");
@@ -2878,22 +2741,10 @@ pub fn build_ui(
                     let client = Arc::clone(&client);
                     let nice_ice = Arc::clone(&nice_ice);
                     rt.spawn(async move {
-                        let offer = {
-                            let guard = nice_ice.lock().await;
-                            guard.as_ref().and_then(|n| {
-                                n.build_av_sdp_offer_versioned(
-                                    "1001",
-                                    ver,
-                                    &ak,
-                                    Some(&vk),
-                                    false,
-                                    true, // a=recvonly -> tells A/V MCU to clear our video tile on remote clients
-                                )
-                                .ok()
-                            })
-                        };
-                        if let Some(sdp) = offer {
-                            if let Err(e) = client.lock().await.renegotiate_audio_video(&sdp).await
+                        let guard = nice_ice.lock().await;
+                        if let Some(n) = guard.as_ref() {
+                            if let Err(e) =
+                                renegotiate_av_video(&client, n, &ak, Some(&vk), ver, true).await
                             {
                                 error!(error = %e, "Camera-off UCWA renegotiation failed");
                             }
@@ -2943,23 +2794,17 @@ pub fn build_ui(
                                 let client = Arc::clone(&client);
                                 let nice_ice = Arc::clone(&nice_ice);
                                 rt.spawn(async move {
-                                    let offer = {
-                                        let guard = nice_ice.lock().await;
-                                        guard.as_ref().and_then(|n| {
-                                            n.build_av_sdp_offer_versioned(
-                                                "1001",
-                                                ver,
-                                                &ak,
-                                                Some(&vk),
-                                                false,
-                                                false, // a=sendrecv -> resumes outbound video
-                                            )
-                                            .ok()
-                                        })
-                                    };
-                                    if let Some(sdp) = offer {
-                                        if let Err(e) =
-                                            client.lock().await.renegotiate_audio_video(&sdp).await
+                                    let guard = nice_ice.lock().await;
+                                    if let Some(n) = guard.as_ref() {
+                                        if let Err(e) = renegotiate_av_video(
+                                            &client,
+                                            n,
+                                            &ak,
+                                            Some(&vk),
+                                            ver,
+                                            false,
+                                        )
+                                        .await
                                         {
                                             error!(error = %e, "Camera-on UCWA renegotiation failed");
                                         }

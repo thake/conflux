@@ -47,6 +47,7 @@ type NiceAgentRecvFunc = extern "C" fn(
 
 unsafe extern "C" {
     fn g_main_context_new() -> *mut GMainContext;
+    fn g_main_context_wakeup(ctx: *mut GMainContext);
     fn g_main_context_unref(ctx: *mut GMainContext);
     fn g_main_loop_new(ctx: *mut GMainContext, is_running: c_int) -> *mut GMainLoop;
     fn g_main_loop_run(loop_: *mut GMainLoop);
@@ -280,6 +281,7 @@ pub struct NiceIceSession {
     tx_task: Option<tokio::task::JoinHandle<()>>,
     video_tx_task: Option<tokio::task::JoinHandle<()>>,
     video_rtcp_tx_task: Option<tokio::task::JoinHandle<()>>,
+    mainloop_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 unsafe impl Send for NiceIceSession {}
@@ -326,9 +328,11 @@ impl NiceIceSession {
         let fwd_sock = StdUdpSocket::bind("127.0.0.1:0")
             .map_err(|e| SfbError::MediaNegotiation(format!("nice fwd udp bind failed: {e}")))?;
 
-        let (ctx, main_loop, agent, stream_id, video_stream_id, cb_addr) = unsafe {
+        let (ctx, main_loop, agent, stream_id, video_stream_id, cb_addr, mainloop_thread) = unsafe {
             let ctx = g_main_context_new();
-            let main_loop = g_main_loop_new(ctx, 0);
+            // Pass is_running = 1 so g_main_loop_quit() always terminates even if Drop
+            // races ahead of g_main_loop_run() entering its first poll on the worker thread.
+            let main_loop = g_main_loop_new(ctx, 1);
             let agent = nice_agent_new(ctx, NICE_COMPATIBILITY_OC2007R2);
             if agent.is_null() {
                 return Err(SfbError::MediaNegotiation(
@@ -444,7 +448,7 @@ impl NiceIceSession {
             }
 
             let loop_addr = main_loop as usize;
-            std::thread::Builder::new()
+            let mainloop_thread = std::thread::Builder::new()
                 .name("libnice-mainloop".into())
                 .spawn(move || {
                     g_main_loop_run(loop_addr as *mut GMainLoop);
@@ -467,6 +471,7 @@ impl NiceIceSession {
                 stream_id,
                 video_stream_id,
                 cb_addr,
+                mainloop_thread,
             )
         };
 
@@ -488,6 +493,7 @@ impl NiceIceSession {
             tx_task: None,
             video_tx_task: None,
             video_rtcp_tx_task: None,
+            mainloop_thread: Some(mainloop_thread),
         })
     }
 
@@ -1082,6 +1088,14 @@ impl Drop for NiceIceSession {
         }
         unsafe {
             g_main_loop_quit(self.main_loop as *mut GMainLoop);
+            g_main_context_wakeup(self.main_ctx as *mut GMainContext);
+        }
+        // Wait for the GLib main loop thread to exit completely before unreffing
+        // NiceAgent or freeing CallbackState, preventing any callback UAF.
+        if let Some(handle) = self.mainloop_thread.take() {
+            let _ = handle.join();
+        }
+        unsafe {
             g_object_unref(self.agent as *mut c_void);
             g_main_loop_unref(self.main_loop as *mut GMainLoop);
             g_main_context_unref(self.main_ctx as *mut GMainContext);

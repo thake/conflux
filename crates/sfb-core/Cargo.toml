@@ -1,0 +1,11 @@
+[package]
+name = "sfb-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sfb-protocol.workspace = true
+sfb-media.workspace = true
+tokio.workspace = true
+tracing.workspace = true

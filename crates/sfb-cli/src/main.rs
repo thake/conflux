@@ -228,29 +228,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         println!("[policy] allow_audio={:?} allow_video={:?} max_video={:?} raw={}", pol.allow_ip_audio, pol.allow_ip_video, pol.max_video_rate_allowed, pol.raw);
                                     }
                                     println!("[ice]   Gathering libnice OC2007R2 + MRAS Edge relay candidates (video={want_video}, vbss={vbss})...");
-                                    match NiceIceSession::gather_av(mras.as_ref(), want_video).await {
+                                    let vk_b64 = vk.to_sdp_inline_base64();
+                                    match sfb_core::start_av_negotiation(
+                                        &c,
+                                        mras.as_ref(),
+                                        &k.to_sdp_inline_base64(),
+                                        want_video.then_some(vk_b64.as_str()),
+                                        want_video,
+                                        vbss,
+                                        video_rx_only,
+                                    )
+                                    .await
+                                    {
                                         Ok(nice) => {
-                                            let vk_b64 = vk.to_sdp_inline_base64();
-                                            let offer_res = nice.build_av_sdp_offer_with_dir(
-                                                "1001",
-                                                &k.to_sdp_inline_base64(),
-                                                want_video.then_some(vk_b64.as_str()),
-                                                vbss,
-                                                video_rx_only,
-                                            );
-                                            match offer_res {
-                                                Ok(offer) => {
-                                                    println!("[ice]   Local libnice SDP offer ({} bytes):\n--- LOCAL SDP ---\n{offer}--- END LOCAL SDP ---", offer.len());
-                                                    *n_slot.lock().await = Some(nice);
-                                                    match c.lock().await.add_audio_video(&offer).await {
-                                                        Ok(()) => println!("[av]    Auto-sent libnice OC2007R2 addAudioVideo offer"),
-                                                        Err(e) => eprintln!("[av]    Auto addAudioVideo failed: {e}"),
-                                                    }
-                                                }
-                                                Err(e) => eprintln!("[ice]   build_av_sdp_offer failed: {e}"),
-                                            }
+                                            *n_slot.lock().await = Some(nice);
+                                            println!("[av]    Auto-sent libnice OC2007R2 addAudioVideo offer");
                                         }
-                                        Err(e) => eprintln!("[ice]   NiceIceSession::gather_av failed: {e}"),
+                                        Err(e) => eprintln!("[av]    Auto A/V negotiation failed: {e}"),
                                     }
                                 });
                             }

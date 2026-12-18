@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 sfb-protocol.workspace = true
 sfb-media.workspace = true
+sfb-core.workspace = true
 gtk4 = { version = "0.9", features = ["v4_12"] }
 tokio.workspace = true
 tracing.workspace = true
