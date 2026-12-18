@@ -1,0 +1,18 @@
+[package]
+name = "sfb-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sfb-protocol.workspace = true
+sfb-media.workspace = true
+gtk4 = { version = "0.9", features = ["v4_12"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+linkify = "0.10"
+async-channel = "2"

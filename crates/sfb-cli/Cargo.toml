@@ -1,0 +1,14 @@
+[package]
+name = "sfb-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sfb-protocol.workspace = true
+sfb-media.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true

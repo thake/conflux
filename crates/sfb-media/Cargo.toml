@@ -1,0 +1,18 @@
+[package]
+name = "sfb-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gstreamer = "0.23"
+gstreamer-app = "0.23"
+ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+serde.workspace = true
+async-trait = "0.1"
+bytes = "1"
+ironrdp = { version = "0.18", features = ["connector", "session", "graphics", "pdu", "svc"] }
+ironrdp-server = { version = "0.14", default-features = false, features = ["rayon", "nscodec"] }

@@ -1,0 +1,1613 @@
+use crate::error::{MediaError, Result};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tracing::info;
+
+/// Configuration for a bidirectional SDES-SRTP (`AES_CM_128_HMAC_SHA1_80`) media stream.
+#[derive(Debug, Clone)]
+pub struct SrtpEndpointConfig {
+    pub local_bind_port: u16,
+    pub remote_host: String,
+    pub remote_port: u16,
+    /// 30-byte local master key + salt for outbound `srtpenc`.
+    pub local_key: [u8; 30],
+    /// 30-byte remote master key + salt for inbound `srtpdec`.
+    pub remote_key: [u8; 30],
+}
+
+/// Full-duplex SDES-SRTP G.722 Audio transport:
+/// - Outbound: `pipewiresrc` (or `audiotestsrc` in loopback tests) -> `avenc_g722` -> `rtpg722pay` -> `srtpenc` -> `udpsink`
+/// - Inbound:  `udpsrc` -> `srtpdec` -> `rtpg722depay` -> `avdec_g722` -> `pipewiresink` (or `fakesink`)
+pub struct SrtpAudioTransport {
+    pipeline: gst::Pipeline,
+    volume: gst::Element,
+    speaker_volume: gst::Element,
+    muted: bool,
+    speaker_muted: bool,
+    rx_decoded_frames: Arc<AtomicU64>,
+    start_instant: std::time::Instant,
+    last_local_speech_ms: Arc<AtomicU64>,
+    local_level_bits: Arc<std::sync::atomic::AtomicU32>,
+    aec_enabled: bool,
+}
+
+impl SrtpAudioTransport {
+    pub fn new(cfg: &SrtpEndpointConfig, test_loopback: bool) -> Result<Self> {
+        Self::new_with_devices(cfg, test_loopback, None, None)
+    }
+
+    pub fn new_with_devices(
+        cfg: &SrtpEndpointConfig,
+        test_loopback: bool,
+        mic_target: Option<&str>,
+        speaker_target: Option<&str>,
+    ) -> Result<Self> {
+        let pipeline = gst::Pipeline::with_name("sfb-srtp-audio");
+
+        // --- Outbound Send Branch ---
+        let src = if test_loopback {
+            gst::ElementFactory::make("audiotestsrc")
+                .property("is-live", true)
+                .build()
+                .map_err(|_| MediaError::MissingElement("audiotestsrc".into()))?
+        } else if let Some(target) = mic_target {
+            gst::ElementFactory::make("pipewiresrc")
+                .property("target-object", target)
+                .build()
+                .or_else(|_| gst::ElementFactory::make("autoaudiosrc").build())
+                .map_err(|_| MediaError::MissingElement("pipewiresrc / autoaudiosrc".into()))?
+        } else {
+            // Use autoaudiosrc by default: untargeted pipewiresrc can accidentally bind to a video/camera node!
+            gst::ElementFactory::make("autoaudiosrc")
+                .build()
+                .or_else(|_| gst::ElementFactory::make("pipewiresrc").build())
+                .map_err(|_| MediaError::MissingElement("autoaudiosrc / pipewiresrc".into()))?
+        };
+
+        let conv_tx = make("audioconvert")?;
+        let resamp_tx = make("audioresample")?;
+        let volume = gst::ElementFactory::make("volume")
+            .name("srtp-mic-volume")
+            .property("mute", !test_loopback)
+            .build()
+            .map_err(|_| MediaError::MissingElement("volume".into()))?;
+        let enc = make("avenc_g722")?;
+        let pay = gst::ElementFactory::make("rtpg722pay")
+            .property("pt", 9u32)
+            .property("ssrc", 1000u32)
+            .build()
+            .map_err(|_| MediaError::MissingElement("rtpg722pay".into()))?;
+
+        let srtpenc = gst::ElementFactory::make("srtpenc")
+            .property("key", gst::Buffer::from_slice(cfg.local_key))
+            .property("mki", gst::Buffer::from_slice([1u8]))
+            .property_from_str("rtp-cipher", "aes-128-icm")
+            .property_from_str("rtp-auth", "hmac-sha1-80")
+            .property_from_str("rtcp-cipher", "aes-128-icm")
+            .property_from_str("rtcp-auth", "hmac-sha1-80")
+            .build()
+            .map_err(|_| MediaError::MissingElement("srtpenc".into()))?;
+
+        let udpsink = gst::ElementFactory::make("udpsink")
+            .property("host", &cfg.remote_host)
+            .property("port", i32::from(cfg.remote_port))
+            .property("sync", false)
+            .property("async", false)
+            .build()
+            .map_err(|_| MediaError::MissingElement("udpsink".into()))?;
+
+        // --- Inbound Receive Branch ---
+        let srtp_caps = gst::Caps::builder("application/x-srtp")
+            .field("media", "audio")
+            .field("clock-rate", 8000i32)
+            .field("encoding-name", "G722")
+            .field("payload", 9i32)
+            .field("srtp-key", gst::Buffer::from_slice(cfg.remote_key))
+            .field("mki", gst::Buffer::from_slice([1u8]))
+            .field("srtp-cipher", "aes-128-icm")
+            .field("srtp-auth", "hmac-sha1-80")
+            .field("srtcp-cipher", "aes-128-icm")
+            .field("srtcp-auth", "hmac-sha1-80")
+            .field("roc", 0u32)
+            .build();
+
+        let udpsrc = gst::ElementFactory::make("udpsrc")
+            .property("port", i32::from(cfg.local_bind_port))
+            .property("caps", &srtp_caps)
+            .build()
+            .map_err(|_| MediaError::MissingElement("udpsrc".into()))?;
+
+        let srtpdec = make("srtpdec")?;
+        let caps_for_key = srtp_caps.clone();
+        srtpdec.connect("request-key", false, move |_args| {
+            Some(caps_for_key.to_value())
+        });
+        let depay = make("rtpg722depay")?;
+        let dec = make("avdec_g722")?;
+        let conv_rx = make("audioconvert")?;
+        let resamp_rx = make("audioresample")?;
+        let speaker_volume = gst::ElementFactory::make("volume")
+            .name("srtp-speaker-volume")
+            .property("mute", false)
+            .build()
+            .map_err(|_| MediaError::MissingElement("volume".into()))?;
+        let audiosink = if test_loopback {
+            gst::ElementFactory::make("fakesink")
+                .property("sync", false)
+                .build()
+                .map_err(|_| MediaError::MissingElement("fakesink".into()))?
+        } else if let Some(target) = speaker_target {
+            gst::ElementFactory::make("pipewiresink")
+                .property("target-object", target)
+                .property("async", false)
+                .build()
+                .or_else(|_| gst::ElementFactory::make("autoaudiosink").build())
+                .map_err(|_| MediaError::MissingElement("pipewiresink / autoaudiosink".into()))?
+        } else {
+            gst::ElementFactory::make("autoaudiosink")
+                .build()
+                .or_else(|_| {
+                    gst::ElementFactory::make("pipewiresink")
+                        .property("async", false)
+                        .build()
+                })
+                .map_err(|_| MediaError::MissingElement("autoaudiosink / pipewiresink".into()))?
+        };
+
+        // Enable WebRTC Acoustic Echo Cancellation + Noise Suppression when available in live calls.
+        let aec_pair = if !test_loopback {
+            let probe_name = format!(
+                "sfb-echo-probe-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos())
+                    .unwrap_or(1)
+            );
+            match (
+                gst::ElementFactory::make("webrtcdsp")
+                    .property("echo-cancel", true)
+                    .property("noise-suppression", true)
+                    .property("high-pass-filter", true)
+                    .property("probe", &probe_name)
+                    .build(),
+                gst::ElementFactory::make("webrtcechoprobe")
+                    .name(&probe_name)
+                    .build(),
+            ) {
+                (Ok(dsp), Ok(probe)) => Some((dsp, probe)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let aec_enabled = aec_pair.is_some();
+
+        pipeline
+            .add_many([
+                &src,
+                &conv_tx,
+                &resamp_tx,
+                &volume,
+                &enc,
+                &pay,
+                &srtpenc,
+                &udpsink,
+                &udpsrc,
+                &srtpdec,
+                &depay,
+                &dec,
+                &conv_rx,
+                &resamp_rx,
+                &speaker_volume,
+                &audiosink,
+            ])
+            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+
+        if let Some((dsp, probe)) = aec_pair {
+            let conv_post_aec = make("audioconvert")?;
+            let conv_post_probe = make("audioconvert")?;
+            pipeline
+                .add_many([&dsp, &conv_post_aec, &probe, &conv_post_probe])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            gst::Element::link_many([
+                &src,
+                &conv_tx,
+                &resamp_tx,
+                &dsp,
+                &conv_post_aec,
+                &volume,
+                &enc,
+                &pay,
+            ])
+            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            pay.link_pads(Some("src"), &srtpenc, Some("rtp_sink_0"))
+                .map_err(|e| MediaError::Pipeline(format!("pay->srtpenc link failed: {e}")))?;
+            srtpenc
+                .link_pads(Some("rtp_src_0"), &udpsink, Some("sink"))
+                .map_err(|e| MediaError::Pipeline(format!("srtpenc->udpsink link failed: {e}")))?;
+            udpsrc
+                .link_pads(Some("src"), &srtpdec, Some("rtp_sink"))
+                .map_err(|e| MediaError::Pipeline(format!("udpsrc->srtpdec link failed: {e}")))?;
+            srtpdec
+                .link_pads(Some("rtp_src"), &depay, Some("sink"))
+                .map_err(|e| MediaError::Pipeline(format!("srtpdec->depay link failed: {e}")))?;
+            gst::Element::link_many([
+                &depay,
+                &dec,
+                &conv_rx,
+                &resamp_rx,
+                &probe,
+                &conv_post_probe,
+                &speaker_volume,
+                &audiosink,
+            ])
+            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            info!("Enabled WebRTC AEC + Noise Suppression on SRTP audio pipeline");
+        } else {
+            gst::Element::link_many([&src, &conv_tx, &resamp_tx, &volume, &enc, &pay])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            pay.link_pads(Some("src"), &srtpenc, Some("rtp_sink_0"))
+                .map_err(|e| MediaError::Pipeline(format!("pay->srtpenc link failed: {e}")))?;
+            srtpenc
+                .link_pads(Some("rtp_src_0"), &udpsink, Some("sink"))
+                .map_err(|e| MediaError::Pipeline(format!("srtpenc->udpsink link failed: {e}")))?;
+            udpsrc
+                .link_pads(Some("src"), &srtpdec, Some("rtp_sink"))
+                .map_err(|e| MediaError::Pipeline(format!("udpsrc->srtpdec link failed: {e}")))?;
+            srtpdec
+                .link_pads(Some("rtp_src"), &depay, Some("sink"))
+                .map_err(|e| MediaError::Pipeline(format!("srtpdec->depay link failed: {e}")))?;
+            gst::Element::link_many([&depay, &dec, &conv_rx, &resamp_rx, &speaker_volume, &audiosink])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+        }
+
+        let rx_decoded_frames = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&rx_decoded_frames);
+        if let Some(src_pad) = dec.static_pad("src") {
+            src_pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+        }
+        let srtp_dec_logged = Arc::new(AtomicU64::new(0));
+        if let Some(rtp_src) = srtpdec.static_pad("rtp_src") {
+            rtp_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                let c = srtp_dec_logged.fetch_add(1, Ordering::Relaxed);
+                if c == 0 {
+                    info!("srtpdec successfully decrypted first inbound RTP packet!");
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+
+        let start_instant = std::time::Instant::now();
+        let last_local_speech_ms = Arc::new(AtomicU64::new(0));
+        let local_level_bits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        {
+            let speech_ts = Arc::clone(&last_local_speech_ms);
+            let lvl_slot = Arc::clone(&local_level_bits);
+            if let Some(enc_sink) = enc.static_pad("sink") {
+                enc_sink.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                    if let Some(gst::PadProbeData::Buffer(buf)) = &info.data {
+                        if let Ok(map) = buf.map_readable() {
+                            let bytes = map.as_slice();
+                            let samples = bytes.len() / 2;
+                            if samples > 0 {
+                                let mut sum_sq: u64 = 0;
+                                for chunk in bytes.chunks_exact(2) {
+                                    let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i64;
+                                    sum_sq += (s * s) as u64;
+                                }
+                                let rms = ((sum_sq as f64) / (samples as f64)).sqrt();
+                                let norm = ((rms / 8000.0).clamp(0.0, 1.0)) as f32;
+                                lvl_slot.store(norm.to_bits(), Ordering::Relaxed);
+                                // ~ -38 dBFS speech activity threshold on 16-bit signed PCM
+                                if rms > 400.0 {
+                                    let elapsed = start_instant.elapsed().as_millis() as u64 + 1;
+                                    speech_ts.store(elapsed, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+            }
+        }
+
+        Ok(Self {
+            pipeline,
+            volume,
+            speaker_volume,
+            muted: !test_loopback,
+            speaker_muted: false,
+            rx_decoded_frames,
+            start_instant,
+            last_local_speech_ms,
+            local_level_bits,
+            aec_enabled,
+        })
+    }
+
+    /// Whether WebRTC Acoustic Echo Cancellation + Noise Suppression is active on this transport.
+    pub fn aec_enabled(&self) -> bool {
+        self.aec_enabled
+    }
+
+    /// Normalized outbound microphone RMS level (`0.0..=1.0`, `0.0` when muted).
+    pub fn local_mic_level(&self) -> f64 {
+        if self.muted {
+            return 0.0;
+        }
+        f64::from(f32::from_bits(
+            self.local_level_bits.load(Ordering::Relaxed),
+        ))
+    }
+
+    /// Returns `true` when the local microphone is unmuted and actively sending sound
+    /// (with a short 450 ms holdover so the active-speaker ring stays smooth between syllables).
+    pub fn is_local_speaking(&self) -> bool {
+        if self.muted {
+            return false;
+        }
+        let last = self.last_local_speech_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now = self.start_instant.elapsed().as_millis() as u64 + 1;
+        now.saturating_sub(last) < 450
+    }
+
+    /// Number of decrypted & G.722-decoded audio frames received from the remote peer.
+    pub fn rx_decoded_frames(&self) -> u64 {
+        self.rx_decoded_frames.load(Ordering::Relaxed)
+    }
+
+    pub fn start(&self) -> Result<()> {
+        self.pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| MediaError::StateChange(e.to_string()))?;
+        info!("SDES-SRTP G.722 full-duplex audio transport started");
+        Ok(())
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        self.volume.set_property("mute", muted);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn set_speaker_muted(&mut self, muted: bool) {
+        self.speaker_muted = muted;
+        self.speaker_volume.set_property("mute", muted);
+    }
+
+    pub fn is_speaker_muted(&self) -> bool {
+        self.speaker_muted
+    }
+
+    pub fn stop(&self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+impl Drop for SrtpAudioTransport {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Outbound SDES-SRTP H.264 Video / VbSS Screen Share sender:
+/// `src` (Webcam, Wayland PipeWire ScreenCast node, or TestPattern) -> `tee` ->
+///   - encode branch: `x264enc` -> `rtph264pay` -> `srtpenc` -> `udpsink`
+///   - optional local preview branch: `queue` -> `videoconvert` -> `gtk4paintablesink`
+pub struct SrtpVideoSender {
+    pipeline: gst::Pipeline,
+    preview_sink: Option<gst::Element>,
+}
+
+impl SrtpVideoSender {
+    pub fn new_test_pattern(cfg: &SrtpEndpointConfig, payload_type: u32) -> Result<Self> {
+        Self::new_test_pattern_named(cfg, payload_type, "ball")
+    }
+
+    pub fn new_test_pattern_named(
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        pattern: &str,
+    ) -> Result<Self> {
+        Self::new_test_pattern_with_preview(cfg, payload_type, pattern, false)
+    }
+
+    pub fn new_test_pattern_with_preview(
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        pattern: &str,
+        with_preview: bool,
+    ) -> Result<Self> {
+        let src = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .property_from_str("pattern", pattern)
+            .build()
+            .map_err(|_| MediaError::MissingElement("videotestsrc".into()))?;
+        Self::new_with_preview(src, cfg, payload_type, with_preview)
+    }
+
+    pub fn new_webcam(cfg: &SrtpEndpointConfig, payload_type: u32) -> Result<Self> {
+        Self::new_webcam_with_preview(cfg, payload_type, false)
+    }
+
+    pub fn new_webcam_with_preview(
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        with_preview: bool,
+    ) -> Result<Self> {
+        Self::new_webcam_with_device(cfg, payload_type, with_preview, None)
+    }
+
+    pub fn new_webcam_with_device(
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        with_preview: bool,
+        cam_target: Option<&str>,
+    ) -> Result<Self> {
+        let src = if let Some(target) = cam_target {
+            if target.starts_with("/dev/") {
+                gst::ElementFactory::make("v4l2src")
+                    .property("device", target)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("v4l2src".into()))?
+            } else {
+                gst::ElementFactory::make("pipewiresrc")
+                    .property("target-object", target)
+                    .property("do-timestamp", true)
+                    .build()
+                    .or_else(|_| gst::ElementFactory::make("v4l2src").build())
+                    .map_err(|_| MediaError::MissingElement("pipewiresrc / v4l2src".into()))?
+            }
+        } else {
+            gst::ElementFactory::make("pipewiresrc")
+                .property("do-timestamp", true)
+                .build()
+                .or_else(|_| gst::ElementFactory::make("v4l2src").build())
+                .or_else(|_| gst::ElementFactory::make("autovideosrc").build())
+                .map_err(|_| MediaError::MissingElement("pipewiresrc / v4l2src".into()))?
+        };
+        Self::new_with_preview(src, cfg, payload_type, with_preview)
+    }
+
+    pub fn new_pipewire_node(
+        fd: i32,
+        node_id: u32,
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+    ) -> Result<Self> {
+        Self::new_pipewire_node_with_preview(fd, node_id, cfg, payload_type, false)
+    }
+
+    pub fn new_pipewire_node_with_preview(
+        fd: i32,
+        node_id: u32,
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        with_preview: bool,
+    ) -> Result<Self> {
+        let src = gst::ElementFactory::make("pipewiresrc")
+            .property("fd", fd)
+            .property("path", node_id.to_string())
+            .property("do-timestamp", true)
+            .build()
+            .map_err(|_| MediaError::MissingElement("pipewiresrc".into()))?;
+        Self::new_with_preview(src, cfg, payload_type, with_preview)
+    }
+
+    pub fn new(
+        src: gst::Element,
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+    ) -> Result<Self> {
+        Self::new_with_preview(src, cfg, payload_type, false)
+    }
+
+    pub fn new_with_preview(
+        src: gst::Element,
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        with_preview: bool,
+    ) -> Result<Self> {
+        let pipeline = gst::Pipeline::with_name("sfb-srtp-video-tx");
+
+        let conv = make("videoconvert")?;
+        let scale = make("videoscale")?;
+        let rate = gst::ElementFactory::make("videorate")
+            .property("drop-only", true)
+            .property("max-rate", 15i32)
+            .build()
+            .map_err(|_| MediaError::MissingElement("videorate".into()))?;
+        let raw_caps = gst::Caps::builder("video/x-raw")
+            .field("format", "I420")
+            .field("width", 320i32)
+            .field("height", 180i32)
+            .build();
+        let raw_capsfilter = gst::ElementFactory::make("capsfilter")
+            .property("caps", &raw_caps)
+            .build()
+            .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+        let enc = gst::ElementFactory::make("x264enc")
+            .property_from_str("tune", "zerolatency")
+            .property_from_str("speed-preset", "ultrafast")
+            .property("bitrate", 200u32)
+            .property("key-int-max", 15u32)
+            .property("threads", 1u32)
+            .property("sliced-threads", false)
+            .property("aud", false)
+            .build()
+            .or_else(|_| gst::ElementFactory::make("openh264enc").build())
+            .map_err(|_| MediaError::MissingElement("x264enc / openh264enc".into()))?;
+
+        let h264_caps = gst::Caps::builder("video/x-h264")
+            .field("profile", "constrained-baseline")
+            .field("stream-format", "byte-stream")
+            .build();
+        let capsfilter = gst::ElementFactory::make("capsfilter")
+            .property("caps", &h264_caps)
+            .build()
+            .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+
+        // Allocate a fresh SSRC within our SDP `a=x-ssrc-range:1001-1100` on every sender start
+        // so toggling Camera/ScreenShare off and back on never collides with RFC 3711 SRTP replay
+        // protection or stale DONC/ref_frm_cnt state on the A/V MCU.
+        static NEXT_VIDEO_SSRC_OFFSET: AtomicU64 = AtomicU64::new(0);
+        let video_ssrc = 1001u32 + (NEXT_VIDEO_SSRC_OFFSET.fetch_add(1, Ordering::Relaxed) % 99) as u32;
+
+        let pay = gst::ElementFactory::make("rtph264pay")
+            .property("pt", payload_type)
+            .property("ssrc", video_ssrc)
+            .property("config-interval", 1i32)
+            .build()
+            .map_err(|_| MediaError::MissingElement("rtph264pay".into()))?;
+
+        let srtpenc = gst::ElementFactory::make("srtpenc")
+            .property("key", gst::Buffer::from_slice(cfg.local_key))
+            .property("mki", gst::Buffer::from_slice([1u8]))
+            .property_from_str("rtp-cipher", "aes-128-icm")
+            .property_from_str("rtp-auth", "hmac-sha1-80")
+            .property_from_str("rtcp-cipher", "aes-128-icm")
+            .property_from_str("rtcp-auth", "hmac-sha1-80")
+            .build()
+            .map_err(|_| MediaError::MissingElement("srtpenc".into()))?;
+
+        let udpsink = gst::ElementFactory::make("udpsink")
+            .property("host", &cfg.remote_host)
+            .property("port", i32::from(cfg.remote_port))
+            .property("sync", false)
+            .property("async", false)
+            .build()
+            .map_err(|_| MediaError::MissingElement("udpsink".into()))?;
+
+        let tee = make("tee")?;
+        let enc_queue = make("queue")?;
+        let mut preview_sink: Option<gst::Element> = None;
+
+        if payload_type == 122 {
+            // Native Skype for Business X-H264UC (PT 122) sends PACSI (NAL type 30, 0x7e)
+            // as its own standalone RTP packet immediately before SPS/PPS/IDR with the same
+            // RTP timestamp and monotonic sequence numbers.
+            let handoff_sink = gst::ElementFactory::make("fakesink")
+                .property("sync", false)
+                .property("signal-handoffs", true)
+                .build()
+                .map_err(|_| MediaError::MissingElement("fakesink".into()))?;
+
+            let rtp_caps = gst::Caps::builder("application/x-rtp")
+                .field("media", "video")
+                .field("clock-rate", 90000i32)
+                .field("encoding-name", "H264")
+                .field("payload", payload_type as i32)
+                .build();
+            let rtp_appsrc = gst::ElementFactory::make("appsrc")
+                .property("is-live", true)
+                .property("caps", &rtp_caps)
+                .build()
+                .map_err(|_| MediaError::MissingElement("appsrc".into()))?;
+
+            pipeline
+                .add_many([
+                    &src,
+                    &conv,
+                    &scale,
+                    &rate,
+                    &raw_capsfilter,
+                    &tee,
+                    &enc_queue,
+                    &enc,
+                    &capsfilter,
+                    &pay,
+                    &handoff_sink,
+                    &rtp_appsrc,
+                    &srtpenc,
+                    &udpsink,
+                ])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+
+            gst::Element::link_many([
+                &src,
+                &conv,
+                &scale,
+                &rate,
+                &raw_capsfilter,
+                &tee,
+            ])
+            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            gst::Element::link_many([
+                &tee,
+                &enc_queue,
+                &enc,
+                &capsfilter,
+                &pay,
+                &handoff_sink,
+            ])
+            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            rtp_appsrc
+                .link_pads(Some("src"), &srtpenc, Some("rtp_sink_0"))
+                .map_err(|e| MediaError::Pipeline(format!("appsrc->srtpenc failed: {e}")))?;
+            srtpenc
+                .link_pads(Some("rtp_src_0"), &udpsink, Some("sink"))
+                .map_err(|e| MediaError::Pipeline(format!("srtpenc->udpsink failed: {e}")))?;
+
+            let seq_counter = Arc::new(AtomicU64::new(1000));
+            let donc_counter = Arc::new(AtomicU64::new(0));
+            let ref_frm_counter = Arc::new(AtomicU64::new(1));
+            let pacsi_logged = Arc::new(AtomicU64::new(0));
+            let au_buf: Arc<std::sync::Mutex<Vec<Vec<u8>>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let appsrc_weak = rtp_appsrc.downgrade();
+            handoff_sink.connect("handoff", false, move |args| {
+                let Some(appsrc) = appsrc_weak.upgrade() else {
+                    return None;
+                };
+                let Ok(buf) = args[1].get::<gst::Buffer>() else {
+                    return None;
+                };
+                let Ok(map) = buf.map_readable() else {
+                    return None;
+                };
+                let raw = map.as_slice();
+                if raw.len() < 13 {
+                    return None;
+                }
+                let marker = (raw[1] & 0x80) != 0;
+                let rtp_ts = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                let mut flush_packets: Option<Vec<Vec<u8>>> = None;
+                if let Ok(mut pending) = au_buf.lock() {
+                    // If RTP timestamp changed unexpectedly without a marker bit, flush previous AU first
+                    if let Some(first) = pending.first() {
+                        let prev_ts = u32::from_be_bytes([first[4], first[5], first[6], first[7]]);
+                        if prev_ts != rtp_ts {
+                            flush_packets = Some(std::mem::take(&mut *pending));
+                        }
+                    }
+                    pending.push(raw.to_vec());
+                    if marker && flush_packets.is_none() {
+                        flush_packets = Some(std::mem::take(&mut *pending));
+                    }
+                }
+
+                if let Some(mut au_pkts) = flush_packets {
+                    // Strip standalone SEI NAL units (type 6, e.g. x264 version string) so IDR AUs
+                    // contain strictly [SPS, PPS, IDR] matching native Windows & Android SfB.
+                    au_pkts.retain(|p| p.len() >= 13 && (p[12] & 0x1F) != 6);
+                    if let Some(first) = au_pkts.first() {
+                        // Count exact H.264 NAL units in this Access Unit (single NALs + FU-A start fragments)
+                        let mut actual_nalus: u16 = 0;
+                        let mut is_idr_au = false;
+                        for p in &au_pkts {
+                            let nt = p[12] & 0x1F;
+                            if nt == 7 || nt == 5 {
+                                is_idr_au = true;
+                            } else if nt == 28 && p.len() > 13 && (p[13] & 0x1F) == 5 {
+                                is_idr_au = true;
+                            }
+                            if nt == 28 {
+                                // FU-A: count only the start fragment (S bit = 0x80)
+                                if p.len() > 13 && (p[13] & 0x80) != 0 {
+                                    actual_nalus += 1;
+                                }
+                            } else {
+                                actual_nalus += 1;
+                            }
+                        }
+                        if actual_nalus == 0 {
+                            actual_nalus = 1;
+                        }
+                        let donc = (donc_counter.fetch_add(actual_nalus as u64, Ordering::Relaxed)
+                            & 0xFFFF) as u16;
+                        let ref_cnt =
+                            (ref_frm_counter.fetch_add(1, Ordering::Relaxed) & 0xFF) as u8;
+                        let num_nalus = actual_nalus.min(255) as u8;
+                        let pacsi_nal = build_ms_h264pf_pacsi_nal(
+                            is_idr_au, is_idr_au, donc, ref_cnt, num_nalus,
+                        );
+                        let pacsi_seq =
+                            (seq_counter.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
+                        let mut pacsi_rtp = Vec::with_capacity(12 + pacsi_nal.len());
+                        pacsi_rtp.push(0x80); // V=2, P=0, X=0, CC=0
+                        pacsi_rtp.push((payload_type & 0x7F) as u8); // M=0, PT=122
+                        pacsi_rtp.extend_from_slice(&pacsi_seq.to_be_bytes());
+                        pacsi_rtp.extend_from_slice(&first[4..12]); // exact same timestamp + SSRC
+                        pacsi_rtp.extend_from_slice(&pacsi_nal);
+                        let n = pacsi_logged.fetch_add(1, Ordering::Relaxed);
+                        if n < 5 {
+                            info!(
+                                idx = n,
+                                is_idr_au,
+                                pkts = au_pkts.len(),
+                                num_nalus,
+                                donc,
+                                ref_cnt,
+                                len = pacsi_rtp.len(),
+                                "Emitted exact per-AU MS-H264PF PACSI RTP packet"
+                            );
+                        }
+                        let pbuf = gst::Buffer::from_slice(pacsi_rtp);
+                        let _: gst::FlowReturn = appsrc.emit_by_name("push-buffer", &[&pbuf]);
+
+                        // Forward all buffered H.264 RTP packets of this AU with monotonic sequence numbers
+                        let last_idx = au_pkts.len().saturating_sub(1);
+                        for (i, mut pkt) in au_pkts.into_iter().enumerate() {
+                            let seq =
+                                (seq_counter.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
+                            pkt[2..4].copy_from_slice(&seq.to_be_bytes());
+                            if i == last_idx {
+                                pkt[1] |= 0x80; // Ensure RTP marker bit is set on final packet of AU
+                            } else {
+                                pkt[1] &= 0x7F;
+                            }
+                            let out_buf = gst::Buffer::from_slice(pkt);
+                            let _: gst::FlowReturn =
+                                appsrc.emit_by_name("push-buffer", &[&out_buf]);
+                        }
+                    }
+                }
+                None
+            });
+        } else {
+            pipeline
+                .add_many([&src, &conv, &scale, &rate, &raw_capsfilter, &tee, &enc_queue, &enc, &capsfilter, &pay, &srtpenc, &udpsink])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+
+            gst::Element::link_many([&src, &conv, &scale, &rate, &raw_capsfilter, &tee])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            gst::Element::link_many([&tee, &enc_queue, &enc, &capsfilter, &pay])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            pay.link_pads(Some("src"), &srtpenc, Some("rtp_sink_0"))
+                .map_err(|e| MediaError::Pipeline(format!("h264pay->srtpenc failed: {e}")))?;
+            srtpenc
+                .link_pads(Some("rtp_src_0"), &udpsink, Some("sink"))
+                .map_err(|e| MediaError::Pipeline(format!("srtpenc->udpsink failed: {e}")))?;
+        }
+
+        if with_preview {
+            if let Ok(gtk_sink) = gst::ElementFactory::make("gtk4paintablesink")
+                .name("srtp-local-preview-sink")
+                .build()
+            {
+                let prev_queue = gst::ElementFactory::make("queue")
+                    .property_from_str("leaky", "downstream")
+                    .property("max-size-buffers", 2u32)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("queue".into()))?;
+                let prev_conv = make("videoconvert")?;
+                // Mirror only the local self-view preview horizontally (like Zoom/Teams/Meet)
+                // while keeping the outbound H.264 stream un-mirrored for remote participants.
+                if let Ok(flip) = gst::ElementFactory::make("videoflip")
+                    .property_from_str("video-direction", "horiz")
+                    .build()
+                {
+                    pipeline
+                        .add_many([&prev_queue, &prev_conv, &flip, &gtk_sink])
+                        .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                    gst::Element::link_many([&tee, &prev_queue, &prev_conv, &flip, &gtk_sink])
+                        .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                } else {
+                    pipeline
+                        .add_many([&prev_queue, &prev_conv, &gtk_sink])
+                        .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                    gst::Element::link_many([&tee, &prev_queue, &prev_conv, &gtk_sink])
+                        .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                }
+                preview_sink = Some(gtk_sink);
+            }
+        }
+
+        Ok(Self {
+            pipeline,
+            preview_sink,
+        })
+    }
+
+    /// Returns the optional local preview `gtk4paintablesink` element for Picture-in-Picture display.
+    pub fn preview_sink_element(&self) -> Option<&gst::Element> {
+        self.preview_sink.as_ref()
+    }
+
+    pub fn start(&self) -> Result<()> {
+        self.pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| MediaError::StateChange(e.to_string()))?;
+        info!("SDES-SRTP H.264 video/VbSS sender started");
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+impl Drop for SrtpVideoSender {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Inbound SDES-SRTP H.264 Video / VbSS Screen Share receiver rendered directly into `gtk4paintablesink` (or `fakesink` in tests).
+pub struct SrtpVideoReceiver {
+    pipeline: gst::Pipeline,
+    sink: gst::Element,
+    rx_decoded_frames: Arc<AtomicU64>,
+}
+
+impl SrtpVideoReceiver {
+    pub fn new(
+        cfg: &SrtpEndpointConfig,
+        payload_type: i32,
+        headless_test: bool,
+    ) -> Result<Self> {
+        Self::new_with_frame_dump(cfg, payload_type, headless_test, None)
+    }
+
+    pub fn new_with_frame_dump(
+        cfg: &SrtpEndpointConfig,
+        payload_type: i32,
+        headless_test: bool,
+        dump_ppm_path: Option<String>,
+    ) -> Result<Self> {
+        let pipeline = gst::Pipeline::with_name("sfb-srtp-video-rx");
+
+        let srtp_caps = gst::Caps::builder("application/x-srtp")
+            .field("media", "video")
+            .field("clock-rate", 90000i32)
+            .field("encoding-name", "H264")
+            .field("payload", payload_type)
+            .field("srtp-key", gst::Buffer::from_slice(cfg.remote_key))
+            .field("mki", gst::Buffer::from_slice([1u8]))
+            .field("srtp-cipher", "aes-128-icm")
+            .field("srtp-auth", "hmac-sha1-80")
+            .field("srtcp-cipher", "aes-128-icm")
+            .field("srtcp-auth", "hmac-sha1-80")
+            .field("roc", 0u32)
+            .build();
+
+        let udpsrc = gst::ElementFactory::make("udpsrc")
+            .property("port", i32::from(cfg.local_bind_port))
+            .property("caps", &srtp_caps)
+            .build()
+            .map_err(|_| MediaError::MissingElement("udpsrc".into()))?;
+
+        let srtpdec = make("srtpdec")?;
+        let caps_for_key = srtp_caps.clone();
+        srtpdec.connect("request-key", false, move |_args| {
+            Some(caps_for_key.to_value())
+        });
+        let depay = make("rtph264depay")?;
+        let dec = gst::ElementFactory::make("avdec_h264")
+            .build()
+            .or_else(|_| gst::ElementFactory::make("openh264dec").build())
+            .map_err(|_| MediaError::MissingElement("avdec_h264 / openh264dec".into()))?;
+        let conv = make("videoconvert")?;
+
+        let sink = if headless_test {
+            gst::ElementFactory::make("fakesink")
+                .property("sync", false)
+                .build()
+                .map_err(|_| MediaError::MissingElement("fakesink".into()))?
+        } else {
+            gst::ElementFactory::make("gtk4paintablesink")
+                .name("gtk4-srtp-video-sink")
+                .build()
+                .map_err(|_| MediaError::MissingElement("gtk4paintablesink".into()))?
+        };
+
+        let rgb_filter = if headless_test && dump_ppm_path.is_some() {
+            let rgb_caps = gst::Caps::builder("video/x-raw")
+                .field("format", "RGB")
+                .build();
+            Some(
+                gst::ElementFactory::make("capsfilter")
+                    .property("caps", &rgb_caps)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("capsfilter".into()))?,
+            )
+        } else {
+            None
+        };
+
+        pipeline
+            .add_many([&udpsrc, &srtpdec, &depay, &dec, &conv, &sink])
+            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+        if let Some(ref rf) = rgb_filter {
+            pipeline
+                .add(rf)
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+        }
+
+        udpsrc
+            .link_pads(Some("src"), &srtpdec, Some("rtp_sink"))
+            .map_err(|e| MediaError::Pipeline(format!("udpsrc->srtpdec failed: {e}")))?;
+        srtpdec
+            .link_pads(Some("rtp_src"), &depay, Some("sink"))
+            .map_err(|e| MediaError::Pipeline(format!("srtpdec->h264depay failed: {e}")))?;
+        if let Some(ref rf) = rgb_filter {
+            gst::Element::link_many([&depay, &dec, &conv, rf, &sink])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            if let Some(path) = dump_ppm_path {
+                let dump_count = Arc::new(AtomicU64::new(0));
+                if let Some(pad) = rf.static_pad("src") {
+                    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                        let n = dump_count.fetch_add(1, Ordering::Relaxed);
+                        if n == 5 {
+                            if let (Some(caps), Some(gst::PadProbeData::Buffer(buf))) =
+                                (pad.current_caps(), &info.data)
+                            {
+                                if let Some(s) = caps.structure(0) {
+                                    let w = s.get::<i32>("width").unwrap_or(0) as usize;
+                                    let h = s.get::<i32>("height").unwrap_or(0) as usize;
+                                    if w > 0 && h > 0 {
+                                        if let Ok(map) = buf.map_readable() {
+                                            let data = map.as_slice();
+                                            let expected = w * h * 3;
+                                            if data.len() >= expected {
+                                                let mut header = format!("P6\n{w} {h}\n255\n").into_bytes();
+                                                header.extend_from_slice(&data[..expected]);
+                                                let _ = std::fs::write(&path, &header);
+                                                let pixels = w * h;
+                                                let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
+                                                for chunk in data[..expected].chunks_exact(3) {
+                                                    sr += u64::from(chunk[0]);
+                                                    sg += u64::from(chunk[1]);
+                                                    sb += u64::from(chunk[2]);
+                                                }
+                                                info!(
+                                                    %path,
+                                                    width = w,
+                                                    height = h,
+                                                    avg_r = sr / pixels as u64,
+                                                    avg_g = sg / pixels as u64,
+                                                    avg_b = sb / pixels as u64,
+                                                    "Saved decoded RX video frame (PPM) with RGB stats!"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        gst::PadProbeReturn::Ok
+                    });
+                }
+            }
+        } else {
+            gst::Element::link_many([&depay, &dec, &conv, &sink])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+        }
+
+        let rx_decoded_frames = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&rx_decoded_frames);
+        if let Some(src_pad) = dec.static_pad("src") {
+            src_pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+        }
+        let vid_dec_logged = Arc::new(AtomicU64::new(0));
+        if let Some(rtp_src) = srtpdec.static_pad("rtp_src") {
+            rtp_src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let c = vid_dec_logged.fetch_add(1, Ordering::Relaxed);
+                if c < 6 {
+                    if let Some(gst::PadProbeData::Buffer(buf)) = &info.data {
+                        if let Ok(map) = buf.map_readable() {
+                            let bytes = map.as_slice();
+                            let preview_len = bytes.len().min(160);
+                            let hex: String = bytes[..preview_len]
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect();
+                            info!(
+                                pkt_idx = c,
+                                len = bytes.len(),
+                                hex_prefix = %hex,
+                                "srtpdec decrypted inbound VIDEO RTP packet"
+                            );
+                        }
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+
+        Ok(Self {
+            pipeline,
+            sink,
+            rx_decoded_frames,
+        })
+    }
+
+    /// Number of decrypted & H.264-decoded video/VbSS frames received from the remote peer.
+    pub fn rx_decoded_frames(&self) -> u64 {
+        self.rx_decoded_frames.load(Ordering::Relaxed)
+    }
+
+    pub fn sink_element(&self) -> &gst::Element {
+        &self.sink
+    }
+
+    pub fn start(&self) -> Result<()> {
+        self.pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| MediaError::StateChange(e.to_string()))?;
+        info!("SDES-SRTP H.264 video/VbSS receiver started");
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+impl Drop for SrtpVideoReceiver {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// A dynamically demuxed remote participant H.264 video stream (one per RTP SSRC).
+#[derive(Debug, Clone)]
+pub struct RemoteVideoStream {
+    pub ssrc: u32,
+    pub sink: gst::Element,
+}
+
+/// Multi-stream SDES-SRTP H.264 video receiver for Gallery View.
+///
+/// Demuxes inbound SRTP video packets by RTP SSRC via `rtpssrcdemux` and dynamically
+/// spawns an independent `queue ! rtph264depay ! avdec_h264 ! videoconvert ! gtk4paintablesink`
+/// branch for each remote video stream, notifying the UI via an unbounded channel.
+pub struct MultiStreamVideoReceiver {
+    pipeline: gst::Pipeline,
+    rx_decoded_frames: Arc<AtomicU64>,
+}
+
+impl MultiStreamVideoReceiver {
+    pub fn new(
+        cfg: &SrtpEndpointConfig,
+        payload_type: i32,
+        headless_test: bool,
+    ) -> Result<(Self, tokio::sync::mpsc::UnboundedReceiver<RemoteVideoStream>)> {
+        let pipeline = gst::Pipeline::with_name("sfb-srtp-video-gallery-rx");
+
+        let srtp_caps = gst::Caps::builder("application/x-srtp")
+            .field("media", "video")
+            .field("clock-rate", 90000i32)
+            .field("encoding-name", "H264")
+            .field("payload", payload_type)
+            .field("srtp-key", gst::Buffer::from_slice(cfg.remote_key))
+            .field("mki", gst::Buffer::from_slice([1u8]))
+            .field("srtp-cipher", "aes-128-icm")
+            .field("srtp-auth", "hmac-sha1-80")
+            .field("srtcp-cipher", "aes-128-icm")
+            .field("srtcp-auth", "hmac-sha1-80")
+            .field("roc", 0u32)
+            .build();
+
+        let udpsrc = gst::ElementFactory::make("udpsrc")
+            .property("port", i32::from(cfg.local_bind_port))
+            .property("caps", &srtp_caps)
+            .build()
+            .map_err(|_| MediaError::MissingElement("udpsrc".into()))?;
+
+        let srtpdec = make("srtpdec")?;
+        let caps_for_key = srtp_caps.clone();
+        srtpdec.connect("request-key", false, move |_args| {
+            Some(caps_for_key.to_value())
+        });
+
+        let demux = make("rtpssrcdemux")?;
+
+        pipeline
+            .add_many([&udpsrc, &srtpdec, &demux])
+            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+
+        udpsrc
+            .link_pads(Some("src"), &srtpdec, Some("rtp_sink"))
+            .map_err(|e| MediaError::Pipeline(format!("udpsrc->srtpdec failed: {e}")))?;
+        srtpdec
+            .link_pads(Some("rtp_src"), &demux, Some("sink"))
+            .map_err(|e| MediaError::Pipeline(format!("srtpdec->rtpssrcdemux failed: {e}")))?;
+
+        let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rx_decoded_frames = Arc::new(AtomicU64::new(0));
+        let pipeline_weak = pipeline.downgrade();
+        let counter = Arc::clone(&rx_decoded_frames);
+
+        demux.connect_pad_added(move |_demux, src_pad| {
+            let pad_name = src_pad.name();
+            let Some(ssrc_str) = pad_name.strip_prefix("src_") else {
+                return;
+            };
+            let Ok(ssrc) = ssrc_str.parse::<u32>() else {
+                return;
+            };
+            let Some(pipe) = pipeline_weak.upgrade() else {
+                return;
+            };
+
+            let Ok(queue) = gst::ElementFactory::make("queue").build() else {
+                return;
+            };
+            let Ok(depay) = gst::ElementFactory::make("rtph264depay").build() else {
+                return;
+            };
+            let Ok(dec) = gst::ElementFactory::make("avdec_h264")
+                .build()
+                .or_else(|_| gst::ElementFactory::make("openh264dec").build())
+            else {
+                return;
+            };
+            let Ok(conv) = gst::ElementFactory::make("videoconvert").build() else {
+                return;
+            };
+            let sink_res = if headless_test {
+                gst::ElementFactory::make("fakesink")
+                    .property("sync", false)
+                    .build()
+            } else {
+                gst::ElementFactory::make("gtk4paintablesink")
+                    .name(format!("gtk4-gallery-sink-{ssrc}"))
+                    .build()
+            };
+            let Ok(sink) = sink_res else {
+                return;
+            };
+
+            if pipe
+                .add_many([&queue, &depay, &dec, &conv, &sink])
+                .is_err()
+            {
+                return;
+            }
+            if gst::Element::link_many([&queue, &depay, &dec, &conv, &sink]).is_err() {
+                return;
+            }
+            for elem in [&queue, &depay, &dec, &conv, &sink] {
+                let _ = elem.sync_state_with_parent();
+            }
+
+            let c = Arc::clone(&counter);
+            if let Some(dec_src) = dec.static_pad("src") {
+                dec_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    gst::PadProbeReturn::Ok
+                });
+            }
+
+            if let Some(q_sink) = queue.static_pad("sink") {
+                if src_pad.link(&q_sink).is_ok() {
+                    info!(ssrc, "Gallery View: linked new remote H.264 video stream");
+                    let _ = stream_tx.send(RemoteVideoStream { ssrc, sink });
+                }
+            }
+        });
+
+        Ok((
+            Self {
+                pipeline,
+                rx_decoded_frames,
+            },
+            stream_rx,
+        ))
+    }
+
+    /// Total decoded H.264 frames across all demuxed remote SSRC streams.
+    pub fn rx_decoded_frames(&self) -> u64 {
+        self.rx_decoded_frames.load(Ordering::Relaxed)
+    }
+
+    pub fn start(&self) -> Result<()> {
+        self.pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| MediaError::StateChange(e.to_string()))?;
+        info!("SDES-SRTP multi-stream H.264 Gallery View receiver started");
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+impl Drop for MultiStreamVideoReceiver {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Special `[MS-RTP]` VSR Requested Media Source ID meaning "sender/MCU selects active video source".
+pub const MS_RTP_VSR_SOURCE_ANY: u32 = 0xFFFF_FFFE;
+
+/// Builds a 124-byte RFC 3550 **Compound RTCP** packet (`RR PT=201` + `SDES PT=202` +
+/// `[MS-RTP]` 2.2.12.2 **VSR Video Source Request** `PSFB FMT=15 PT=206`) requesting active video.
+pub fn build_ms_rtp_vsr_rtcp(
+    sender_ssrc: u32,
+    media_ssrc: u32,
+    requested_msi: u32,
+    request_id: u16,
+    payload_type: u8,
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(124);
+
+    // --- 1. 8-byte RFC 3550 Empty Receiver Report (RR, PT=201) ---
+    pkt.push(0x80); // V=2, P=0, RC=0
+    pkt.push(201); // PT=201 (RR)
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // length = 1 (8 bytes)
+    pkt.extend_from_slice(&sender_ssrc.to_be_bytes());
+
+    // --- 2. 16-byte RFC 3550 SDES (PT=202, CNAME="sfb") ---
+    pkt.push(0x81); // V=2, P=0, SC=1
+    pkt.push(202); // PT=202 (SDES)
+    pkt.extend_from_slice(&3u16.to_be_bytes()); // length = 3 (16 bytes)
+    pkt.extend_from_slice(&sender_ssrc.to_be_bytes());
+    pkt.extend_from_slice(&[1, 3, b's', b'f', b'b', 0, 0, 0]); // CNAME="sfb" + END + pad
+
+    // --- 3. 12-byte RFC 4585 PSFB Header ---
+    pkt.push(0x8F); // V=2, P=0, FMT=15 (AFB)
+    pkt.push(206); // PT=206 (PSFB)
+    pkt.extend_from_slice(&24u16.to_be_bytes()); // length in 32-bit words minus 1: (100/4)-1 = 24
+    pkt.extend_from_slice(&sender_ssrc.to_be_bytes());
+    pkt.extend_from_slice(&media_ssrc.to_be_bytes());
+
+    // --- 20-byte [MS-RTP] VSR Header ---
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // AFB Type = 0x0001 (VSR)
+    pkt.extend_from_slice(&88u16.to_be_bytes()); // FCI Length = 20 + 68 = 88 bytes
+    pkt.extend_from_slice(&requested_msi.to_be_bytes()); // Requested MSI (0xFFFFFFFE = SOURCE_ANY)
+    pkt.extend_from_slice(&request_id.to_be_bytes()); // Request Id
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // Reserve1
+    pkt.push(0x00); // Version = 0
+    pkt.push(0x80); // K=1 (request keyframe), Res2=0
+    pkt.push(0x01); // Number of Entries = 1
+    pkt.push(0x44); // Entry Length = 68 bytes (0x44)
+    pkt.extend_from_slice(&0u32.to_be_bytes()); // Reserve3
+
+    // --- 68-byte (0x44) [MS-RTP] VSR Entry (exact Wireshark / MS-RTP 2.2.12.2.2 layout) ---
+    let mut entry = [0u8; 68];
+    entry[0] = payload_type; // offset 0 (1B): Payload Type (122 = X-H264UC)
+    entry[1] = 0x00; // offset 1 (1B): UCConfig Mode (0 = single stream)
+    entry[2] = 0x00; // offset 2 (1B): NoSPFrames / Baseline / CGS flags
+    entry[3] = 0x3F; // offset 3 (1B): Aspect Ratio Bitmask (4:3, 16:9, 1:1, 3:4, 9:16, 20:3)
+    entry[4..6].copy_from_slice(&1280u16.to_be_bytes()); // offset 4..6 (2B): Max Width
+    entry[6..8].copy_from_slice(&720u16.to_be_bytes()); // offset 6..8 (2B): Max Height
+    entry[8..12].copy_from_slice(&50_000u32.to_be_bytes()); // offset 8..12 (4B): Min Bitrate (50 kbps)
+    // offset 12..16 (4B): Reserved = 0
+    entry[16..20].copy_from_slice(&200_000u32.to_be_bytes()); // offset 16..20 (4B): Bitrate Per Level (200 kbps)
+    // offset 20..40 (20B = 10 x u16): Bitrate Histogram -> 1 receiver at bin 2 (450 - 650 kbps)
+    entry[24..26].copy_from_slice(&1u16.to_be_bytes());
+    // offset 40..44 (4B): Frame Rate Bit Mask (7.5, 12.5, 15, 25, 30 fps)
+    entry[40..44].copy_from_slice(&0x0000_003Fu32.to_be_bytes());
+    // offset 44..46 (2B): Number of MUST instances = 1
+    entry[44..46].copy_from_slice(&1u16.to_be_bytes());
+    // offset 46..48 (2B): Number of MAY instances = 0
+    entry[46..48].copy_from_slice(&0u16.to_be_bytes());
+    // offset 48..64 (16B = 8 x u16): Quality Histogram -> 1 receiver at quality level 5
+    entry[56..58].copy_from_slice(&1u16.to_be_bytes());
+    // offset 64..68 (4B): Max Number of Pixels (1280 * 720 = 921,600)
+    entry[64..68].copy_from_slice(&(1280u32 * 720u32).to_be_bytes());
+    pkt.extend_from_slice(&entry);
+
+    debug_assert_eq!(pkt.len(), 124);
+    pkt
+}
+
+/// Microsoft `[MS-H264PF]` Stream Layout SEI UUID (`{139FB1A9-446A-4DEC-8CBF-65B1E12D2CFD}`).
+const MS_H264PF_STREAM_LAYOUT_UUID: [u8; 16] = [
+    0x13, 0x9f, 0xb1, 0xa9, 0x44, 0x6a, 0x4d, 0xec,
+    0x8c, 0xbf, 0x65, 0xb1, 0xe1, 0x2d, 0x2c, 0xfd,
+];
+
+/// Microsoft `[MS-H264PF]` Bitstream Information SEI UUID (`{05FBC6B9-5A80-40E5-A22A-AB4020267E26}`).
+const MS_H264PF_BITSTREAM_INFO_UUID: [u8; 16] = [
+    0x05, 0xfb, 0xc6, 0xb9, 0x5a, 0x80, 0x40, 0xe5,
+    0xa2, 0x2a, 0xab, 0x40, 0x20, 0x26, 0x7e, 0x26,
+];
+
+/// Builds an `[MS-H264PF]` PACSI NAL unit (NAL type 30) matching native Skype for Business 2019:
+/// `7e c0/80 80 07 22 <donc:u16>` + Stream Layout SEI (on IDR) + Bitstream Information SEI (every AU).
+pub fn build_ms_h264pf_pacsi_nal(
+    is_idr: bool,
+    include_stream_layout: bool,
+    donc: u16,
+    ref_frm_cnt: u8,
+    num_nalus: u8,
+) -> Vec<u8> {
+    let mut nal = Vec::with_capacity(96);
+    // 1-byte PACSI NAL header: F=0, Type=30; NRI=3 (0x7E) on IDR, NRI=2 (0x5E) on P-frames (matches Android/Windows SfB)
+    nal.push(if is_idr { 0x7E } else { 0x5E });
+    // 3-byte RFC 6190 SVC NAL header extension (R=1, I=is_idr, PRID=0, N=1, DID=0, QID=0, TID=0, O=1, RR=3)
+    nal.push(if is_idr { 0xC0 } else { 0x80 });
+    nal.push(0x80);
+    nal.push(0x07);
+    // 1-byte PACSI flags matching native SfB 2019: T=1 (0x20 -> 2-byte DONC), S=1 (0x02)
+    nal.push(0x22);
+    nal.extend_from_slice(&donc.to_be_bytes());
+
+    if include_stream_layout {
+        // User Data Unregistered SEI NAL unit (type 6) carrying Microsoft Stream Layout SEI
+        let mut sei_payload = Vec::with_capacity(42);
+        sei_payload.extend_from_slice(&MS_H264PF_STREAM_LAYOUT_UUID);
+        // LPB0..LPB7 (8 bytes): bit 0 of LPB0 set => PRID 0 layer present
+        sei_payload.extend_from_slice(&[0x01, 0, 0, 0, 0, 0, 0, 0]);
+        // R (7 bits = 0) | P (1 bit = 1 => Layer Description present)
+        sei_payload.push(0x01);
+        // LDSize = 16 bytes
+        sei_payload.push(16);
+        // 16-byte Layer Description matching native SfB 2019 & MCU VSR (320x180 16:9, 200 kbps, PRID=0)
+        sei_payload.extend_from_slice(&320u16.to_be_bytes());
+        sei_payload.extend_from_slice(&180u16.to_be_bytes());
+        sei_payload.extend_from_slice(&320u16.to_be_bytes());
+        sei_payload.extend_from_slice(&180u16.to_be_bytes());
+        sei_payload.extend_from_slice(&200_000u32.to_be_bytes());
+        sei_payload.push(0x00);
+        sei_payload.push(0x00);
+        sei_payload.extend_from_slice(&[0x00, 0x00]);
+
+        let mut sei_nal = Vec::with_capacity(3 + sei_payload.len());
+        sei_nal.push(0x06); // SEI NAL type 6
+        sei_nal.push(0x05); // payloadType = 5 (user_data_unregistered)
+        sei_nal.push(sei_payload.len() as u8);
+        sei_nal.extend_from_slice(&sei_payload);
+
+        nal.extend_from_slice(&(sei_nal.len() as u16).to_be_bytes());
+        nal.extend_from_slice(&sei_nal);
+    }
+
+    // Per [MS-H264PF] & live Windows/Android SfB captures: 21-byte (0x15) Bitstream Info SEI
+    // (16-byte UUID + ref_frm_cnt + num_nalus + 0x02 + 16-bit ms capture clock)
+    let ts_ms = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u16)
+        .unwrap_or(0))
+        .to_be_bytes();
+    let mut bs_nal = Vec::with_capacity(24);
+    bs_nal.push(0x06); // SEI NAL type 6
+    bs_nal.push(0x05); // payloadType = 5 (user_data_unregistered)
+    bs_nal.push(21); // 0x15: 16-byte UUID + 5 bytes (matches Windows & Android SfB wire capture)
+    bs_nal.extend_from_slice(&MS_H264PF_BITSTREAM_INFO_UUID);
+    bs_nal.push(ref_frm_cnt);
+    bs_nal.push(num_nalus);
+    bs_nal.push(0x02);
+    bs_nal.extend_from_slice(&ts_ms);
+    nal.extend_from_slice(&(bs_nal.len() as u16).to_be_bytes());
+    nal.extend_from_slice(&bs_nal);
+
+    nal
+}
+
+/// Wraps an RTP H.264 packet's single-NAL or STAP-A payload with an `[MS-H264PF]` PACSI NAL (type 30)
+/// inside a STAP-A (type 24) container (utility for tests/interoperability).
+pub fn inject_ms_h264pf_pacsi_into_rtp(rtp: &[u8]) -> Option<Vec<u8>> {
+    if rtp.len() < 13 {
+        return None;
+    }
+    let payload = &rtp[12..];
+    let nal_type = payload[0] & 0x1F;
+    if nal_type == 28 || nal_type == 29 || nal_type == 30 {
+        return None;
+    }
+    let is_idr = nal_type == 5 || nal_type == 7 || nal_type == 8;
+    let pacsi = build_ms_h264pf_pacsi_nal(is_idr, is_idr, 0, 1, if is_idr { 3 } else { 1 });
+    let mut out = Vec::with_capacity(rtp.len() + pacsi.len() + 6);
+    out.extend_from_slice(&rtp[..12]);
+    out.push(0x78);
+    out.extend_from_slice(&(pacsi.len() as u16).to_be_bytes());
+    out.extend_from_slice(&pacsi);
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+    Some(out)
+}
+
+/// Standalone SRTCP TX/RX bridge for Video RTCP (`component_id = 2`):
+/// - Outbound: `appsrc` (raw RTCP VSR) -> `srtpenc` (`rtcp_sink_0`/`rtcp_src_0`) -> `udpsink`
+/// - Inbound:  `udpsrc` -> `srtpdec` (`rtcp_sink`/`rtcp_src`) -> `fakesink` (logs decrypted RTCP)
+pub struct SrtpRtcpBridge {
+    pipeline: gst::Pipeline,
+    appsrc: gst::Element,
+    rx_decrypted_rtcp: Arc<AtomicU64>,
+    discovered_remote_msi: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl SrtpRtcpBridge {
+    pub fn new(cfg: &SrtpEndpointConfig) -> Result<Self> {
+        let pipeline = gst::Pipeline::with_name("sfb-srtp-rtcp-bridge");
+
+        let rtcp_caps = gst::Caps::builder("application/x-rtcp").build();
+        let appsrc = gst::ElementFactory::make("appsrc")
+            .property("is-live", true)
+            .property("caps", &rtcp_caps)
+            .build()
+            .map_err(|_| MediaError::MissingElement("appsrc".into()))?;
+
+        let srtpenc = gst::ElementFactory::make("srtpenc")
+            .property("key", gst::Buffer::from_slice(cfg.local_key))
+            .property("mki", gst::Buffer::from_slice([1u8]))
+            .property_from_str("rtp-cipher", "aes-128-icm")
+            .property_from_str("rtp-auth", "hmac-sha1-80")
+            .property_from_str("rtcp-cipher", "aes-128-icm")
+            .property_from_str("rtcp-auth", "hmac-sha1-80")
+            .build()
+            .map_err(|_| MediaError::MissingElement("srtpenc".into()))?;
+
+        let udpsink = gst::ElementFactory::make("udpsink")
+            .property("host", &cfg.remote_host)
+            .property("port", i32::from(cfg.remote_port))
+            .property("sync", false)
+            .property("async", false)
+            .build()
+            .map_err(|_| MediaError::MissingElement("udpsink".into()))?;
+
+        let srtcp_caps = gst::Caps::builder("application/x-srtcp")
+            .field("srtp-key", gst::Buffer::from_slice(cfg.remote_key))
+            .field("mki", gst::Buffer::from_slice([1u8]))
+            .field("srtp-cipher", "aes-128-icm")
+            .field("srtp-auth", "hmac-sha1-80")
+            .field("srtcp-cipher", "aes-128-icm")
+            .field("srtcp-auth", "hmac-sha1-80")
+            .field("roc", 0u32)
+            .build();
+
+        let udpsrc = gst::ElementFactory::make("udpsrc")
+            .property("port", i32::from(cfg.local_bind_port))
+            .property("caps", &srtcp_caps)
+            .build()
+            .map_err(|_| MediaError::MissingElement("udpsrc".into()))?;
+
+        let srtpdec = make("srtpdec")?;
+        let caps_for_key = srtcp_caps.clone();
+        srtpdec.connect("request-key", false, move |_args| {
+            Some(caps_for_key.to_value())
+        });
+
+        let fakesink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .map_err(|_| MediaError::MissingElement("fakesink".into()))?;
+
+        pipeline
+            .add_many([&appsrc, &srtpenc, &udpsink, &udpsrc, &srtpdec, &fakesink])
+            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+
+        appsrc
+            .link_pads(Some("src"), &srtpenc, Some("rtcp_sink_0"))
+            .map_err(|e| MediaError::Pipeline(format!("appsrc->srtpenc rtcp failed: {e}")))?;
+        srtpenc
+            .link_pads(Some("rtcp_src_0"), &udpsink, Some("sink"))
+            .map_err(|e| MediaError::Pipeline(format!("srtpenc->udpsink rtcp failed: {e}")))?;
+
+        udpsrc
+            .link_pads(Some("src"), &srtpdec, Some("rtcp_sink"))
+            .map_err(|e| MediaError::Pipeline(format!("udpsrc->srtpdec rtcp failed: {e}")))?;
+        srtpdec
+            .link_pads(Some("rtcp_src"), &fakesink, Some("sink"))
+            .map_err(|e| MediaError::Pipeline(format!("srtpdec->fakesink rtcp failed: {e}")))?;
+
+        let rx_decrypted_rtcp = Arc::new(AtomicU64::new(0));
+        let discovered_remote_msi = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = Arc::clone(&rx_decrypted_rtcp);
+        let msi_slot = Arc::clone(&discovered_remote_msi);
+        if let Some(rtcp_src) = srtpdec.static_pad("rtcp_src") {
+            rtcp_src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let n = counter.fetch_add(1, Ordering::Relaxed);
+                if let Some(gst::PadProbeData::Buffer(ref buf)) = info.data {
+                    if let Ok(map) = buf.map_readable() {
+                        let bytes = map.as_slice();
+                        // Scan compound RTCP sub-packets for SDES (PT=202) carrying a remote MSI
+                        let mut off = 0usize;
+                        while off + 8 <= bytes.len() {
+                            let pt = bytes[off + 1];
+                            let words = u16::from_be_bytes([bytes[off + 2], bytes[off + 3]]) as usize;
+                            let sub_len = (words + 1) * 4;
+                            if sub_len == 0 || off + sub_len > bytes.len() {
+                                break;
+                            }
+                            if pt == 202 && sub_len >= 8 {
+                                let ssrc = u32::from_be_bytes([
+                                    bytes[off + 4],
+                                    bytes[off + 5],
+                                    bytes[off + 6],
+                                    bytes[off + 7],
+                                ]);
+                                if ssrc > 0 && ssrc < 1000 {
+                                    msi_slot.store(ssrc, Ordering::Relaxed);
+                                }
+                            }
+                            off += sub_len;
+                        }
+                        if n < 5 {
+                            let pt = bytes.get(1).copied().unwrap_or(0);
+                            let preview_len = bytes.len().min(160);
+                            let hex: String = bytes[..preview_len]
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect();
+                            info!(
+                                pkt_idx = n,
+                                len = bytes.len(),
+                                rtcp_pt = pt,
+                                hex_prefix = %hex,
+                                "srtpdec decrypted inbound VIDEO RTCP packet!"
+                            );
+                        }
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+
+        Ok(Self {
+            pipeline,
+            appsrc,
+            rx_decrypted_rtcp,
+            discovered_remote_msi,
+        })
+    }
+
+    pub fn start(&self) -> Result<()> {
+        self.pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| MediaError::StateChange(e.to_string()))?;
+        info!("SDES-SRTCP video RTCP/VSR bridge started");
+        Ok(())
+    }
+
+    /// Encrypts and sends a raw RTCP packet (such as an `[MS-RTP]` VSR Video Source Request) via SRTCP.
+    pub fn send_rtcp(&self, rtcp_bytes: &[u8]) {
+        let buf = gst::Buffer::from_slice(rtcp_bytes.to_vec());
+        let _: gst::FlowReturn = self.appsrc.emit_by_name("push-buffer", &[&buf]);
+    }
+
+    pub fn rx_decrypted_count(&self) -> u64 {
+        self.rx_decrypted_rtcp.load(Ordering::Relaxed)
+    }
+
+    pub fn discovered_remote_msi(&self) -> Option<u32> {
+        let v = self.discovered_remote_msi.load(Ordering::Relaxed);
+        (v != 0).then_some(v)
+    }
+
+    pub fn stop(&self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+impl Drop for SrtpRtcpBridge {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn make(factory: &str) -> Result<gst::Element> {
+    gst::ElementFactory::make(factory)
+        .build()
+        .map_err(|_| MediaError::MissingElement(factory.into()))
+}

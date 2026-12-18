@@ -1,0 +1,167 @@
+use crate::error::{Result, SfbError};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+/// Parsed representation of a Skype for Business meeting link.
+///
+/// Supports:
+/// - `https://meet.company.com/organizer/MEETINGID`
+/// - `https://meet.company.com/organizer/MEETINGID?sl=1`
+/// - `http://127.0.0.1:8443/organizer/MEETINGID` (local mock server)
+/// - `lync15:confjoin?url=https%3A%2F%2Fmeet.company.com%2F...`
+/// - `lync://confjoin?url=...`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeetingUrl {
+    pub raw: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub organizer: String,
+    pub meeting_id: Option<String>,
+}
+
+impl MeetingUrl {
+    pub fn parse(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(SfbError::InvalidMeetingUrl("URL is empty".into()));
+        }
+
+        // Unwrap desktop protocol handlers such as `lync15:confjoin?url=...`
+        let unwrapped = if trimmed.starts_with("lync15:")
+            || trimmed.starts_with("lync15classic:")
+            || trimmed.starts_with("lync://")
+            || trimmed.starts_with("conf:")
+        {
+            extract_embedded_url(trimmed)?
+        } else {
+            trimmed.to_string()
+        };
+
+        let parsed = Url::parse(&unwrapped)?;
+        let scheme = parsed.scheme().to_string();
+        if scheme != "https" && scheme != "http" {
+            return Err(SfbError::InvalidMeetingUrl(format!(
+                "unsupported scheme '{scheme}', expected http or https"
+            )));
+        }
+
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| SfbError::InvalidMeetingUrl("missing host".into()))?
+            .to_string();
+        let port = parsed.port();
+
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+            .unwrap_or_default();
+
+        if segments.is_empty() {
+            return Err(SfbError::InvalidMeetingUrl(
+                "missing organizer path segment (expected /<organizer>/<meeting-id>)".into(),
+            ));
+        }
+
+        let organizer = segments[0].to_string();
+        let meeting_id = segments.get(1).map(|s| (*s).to_string());
+
+        Ok(Self {
+            raw: unwrapped,
+            scheme,
+            host,
+            port,
+            organizer,
+            meeting_id,
+        })
+    }
+
+    /// Base origin, e.g. `https://meet.example.com` or `http://127.0.0.1:8443`.
+    pub fn origin(&self) -> String {
+        match self.port {
+            Some(p) => format!("{}://{}:{}", self.scheme, self.host, p),
+            None => format!("{}://{}", self.scheme, self.host),
+        }
+    }
+
+    /// Returns the Join Launcher URL with `?sl=1` (forces Skype for Business Web App flow).
+    pub fn launcher_url(&self) -> String {
+        let mut base = match &self.meeting_id {
+            Some(id) => format!("{}/{}/{}", self.origin(), self.organizer, id),
+            None => format!("{}/{}/", self.origin(), self.organizer),
+        };
+        base.push_str("?sl=1");
+        base
+    }
+
+    /// Derives the base SIP domain by stripping a leading `meet.` subdomain if present.
+    pub fn inferred_domain(&self) -> String {
+        self.host
+            .strip_prefix("meet.")
+            .unwrap_or(&self.host)
+            .to_string()
+    }
+
+    /// Constructs the canonical SIP Conference Focus URI when a meeting ID is present.
+    pub fn inferred_conference_uri(&self) -> Option<String> {
+        let id = self.meeting_id.as_ref()?;
+        Some(format!(
+            "sip:{}@{};gruu;opaque=app:conf:focus:id:{}",
+            self.organizer,
+            self.inferred_domain(),
+            id
+        ))
+    }
+}
+
+fn extract_embedded_url(handler_url: &str) -> Result<String> {
+    let parsed = Url::parse(handler_url)?;
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case("url") {
+            return Ok(v.into_owned());
+        }
+    }
+    Err(SfbError::InvalidMeetingUrl(format!(
+        "protocol handler URL does not contain a 'url=' query parameter: {handler_url}"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_standard_meet_url() {
+        let u = MeetingUrl::parse("https://meet.example.com/alice.organizer/ABCD1234")
+            .unwrap();
+        assert_eq!(u.host, "meet.example.com");
+        assert_eq!(u.organizer, "alice.organizer");
+        assert_eq!(u.meeting_id.as_deref(), Some("ABCD1234"));
+        assert_eq!(
+            u.launcher_url(),
+            "https://meet.example.com/alice.organizer/ABCD1234?sl=1"
+        );
+        assert_eq!(
+            u.inferred_conference_uri().as_deref(),
+            Some("sip:alice.organizer@example.com;gruu;opaque=app:conf:focus:id:ABCD1234")
+        );
+    }
+
+    #[test]
+    fn parses_prefix_without_meeting_id() {
+        let u = MeetingUrl::parse("https://meet.example.com/alice.organizer/").unwrap();
+        assert_eq!(u.organizer, "alice.organizer");
+        assert_eq!(u.meeting_id, None);
+    }
+
+    #[test]
+    fn unwraps_lync15_handler() {
+        let u = MeetingUrl::parse(
+            "lync15:confjoin?url=https%3A%2F%2Fmeet.contoso.com%2Falice%2F12345678",
+        )
+        .unwrap();
+        assert_eq!(u.host, "meet.contoso.com");
+        assert_eq!(u.organizer, "alice");
+        assert_eq!(u.meeting_id.as_deref(), Some("12345678"));
+    }
+}

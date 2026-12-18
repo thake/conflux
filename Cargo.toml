@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sfb-protocol",
+    "crates/sfb-mock-server",
+    "crates/sfb-cli",
+    "crates/sfb-media",
+    "crates/sfb-ui",
+]
+# Keep pure-Rust crates as default members so `cargo test` works even before
+# GTK4 / GStreamer C -dev headers are installed. Use `--workspace` once installed.
+default-members = [
+    "crates/sfb-protocol",
+    "crates/sfb-mock-server",
+    "crates/sfb-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+sfb-protocol = { path = "crates/sfb-protocol" }
+sfb-media = { path = "crates/sfb-media" }
+
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+regex = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["trace", "cors"] }

@@ -1,0 +1,124 @@
+# Skype for Business for Linux (Rust + GTK4)
+
+Native Linux client for joining **Skype for Business Server 2019** meetings via anonymous `https://meet.<domain>/...` links — without a VM or Wine.
+
+## UI Overview
+
+`sfb-ui` is a native GTK4 desktop application styled around a dark, distraction-free meeting stage with a pre-join "Green Room", 5 switchable layouts, multi-pin spotlight, dual-monitor screen share pop-out, and an icon-first control dock.
+
+### Pre-Join "Green Room" & Lobby
+
+Verify your camera and microphone before entering, or wait cleanly in the lobby until admitted.
+
+| Pre-Join ("Green Room") | Lobby Waiting Screen |
+| :---: | :---: |
+| ![Join Screen](docs/screenshots/01_join_screen.png) | ![Lobby Screen](docs/screenshots/02_lobby_screen.png) |
+
+### Meeting Layouts & View Modes
+
+Switch layouts at any time from the HeaderBar **View** menu (`F11` toggles fullscreen presentation mode):
+
+- **Gallery (Grid)** — Balanced multi-column grid of active video feeds and colored circular avatar cards for audio-only attendees (with a **Hide Non-Video Participants** toggle).
+- **Speaker (Stage + Filmstrip)** — Active speaker or pinned spotlight on the main stage with a horizontal participant strip below.
+- **Gallery at Top (Webcam Focus)** — Moves the horizontal participant strip to the top edge so eye gaze stays closer to a top-mounted webcam.
+- **Side-by-Side (Resizable)** — Automatically activates when viewing a remote screen share, pairing the shared screen with a vertical participant strip separated by a draggable divider.
+- **Focus (Full Stage)** — Distraction-free full-stage content or speaker view.
+- **Additional View Controls:** Click any video tile to **Multi-Pin** (up to 4 spotlight tiles), **Pop Out Shared Screen** into a second window for dual-monitor setups, **Hide Self-View**, and toggle the tabbed **Chat / People** drawer.
+
+| Gallery (Grid) | Speaker (Stage + Filmstrip) |
+| :---: | :---: |
+| ![Gallery View](docs/screenshots/03_meeting_gallery.png) | ![Speaker View](docs/screenshots/04_meeting_speaker.png) |
+
+| Gallery at Top (Webcam Focus) | Side-by-Side (Screen Share + Resizable Strip) |
+| :---: | :---: |
+| ![Gallery at Top](docs/screenshots/05_meeting_top_strip.png) | ![Side-by-Side View](docs/screenshots/06_meeting_side_by_side.png) |
+
+| Focus Mode (Full Stage, Sidebar Hidden) | People List Drawer (Collapsible) |
+| :---: | :---: |
+| ![Focus Mode](docs/screenshots/07_meeting_focus.png) | ![People List](docs/screenshots/08_meeting_people.png) |
+
+### Controls & Header Bar
+
+- **HeaderBar:** Device picker popover (Microphone, Speaker, Camera, and local video test), **View** layout menu (shown only during active meetings), and a live call duration pill (`MM:SS`) with connection/ICE diagnostics on hover.
+- **Floating Transparent Control Dock:** Translucent glass controls overlaid at the bottom-center of the stage (auto-hiding after 4 seconds of pointer inactivity) for **Mic**, **Audio (Speaker mute)**, **Camera**, **Share Screen** (Wayland `xdg-desktop-portal`), **Chat / People** drawer toggle (with unread count badge), and **Leave**.
+- **Collapsible Right Sidebar:** Switch between **Chat** (message bubbles + timestamps) and **People** (colored avatar list + roles), or hide the right panel completely via its `×` close button, the floating **Chat** dock button, or **View → Show People & Chat**.
+- **Clean Disconnect:** Closing the window or sending `SIGINT`/`SIGTERM` cleanly leaves the UCWA conference so no ghost participants remain.
+
+> **Updating Screenshots:** All screenshots in `docs/screenshots/` are generated deterministically by the GTK4 snapshot integration test:
+> ```bash
+> SFB_UI_SNAPSHOT_DIR=docs/screenshots cargo test -p sfb-ui --test ui_snapshots
+> ```
+
+---
+
+## Workspace Architecture
+
+- **`crates/sfb-protocol`** — Pure-Rust Skype for Business anonymous meeting engine:
+  - `meet.`, `lync15:`, `lync:`, and `conf:` URL parsing & `?sl=1` normalization
+  - Skype for Business Server 2019 Join Launcher HTML / `escapedXML` parser
+  - UCWA 2.0 anonymous session creation, long-polling event channel, lobby state machine, roster & `participantVideo` MSI discovery, bidirectional meeting chat
+  - `libnice` (`OC2007R2`) + MRAS TURN + SDES-SRTP negotiation (4-channel multiplexed `[MS-SDPEXT]` Gallery View + `[MS-RTP]` VSR) and ICE-TCP/SRTP `x-data` framing for RDP application sharing
+- **`crates/sfb-media`** — Native Linux media engine:
+  - GStreamer 1.28 + PipeWire (`autoaudiosrc`/`autoaudiosink`/device targeting) full-duplex encrypted G.722 audio
+  - Bidirectional `X-H264UC` video with multi-SSRC `rtpssrcdemux` → `gtk4paintablesink`
+  - Pure-Rust `ironrdp` inbound RDP screen share viewer and outbound Wayland (`ashpd` ScreenCast) 16bpp RGB565 Interleaved RLE RDP screen sharer
+- **`crates/sfb-ui`** — Native GTK4 desktop application
+- **`crates/sfb-cli`** — Headless CLI for probing real `meet.` URLs (`probe`) and joining meetings (`join`) with audio/video/screen-share flags
+- **`crates/sfb-mock-server`** — Local Skype for Business Server 2019 mock for offline development and end-to-end tests
+- **`data/`** — Desktop entry and URL handler installer (`data/install-desktop.sh`) for `lync15://`, `lync://`, and `conf://` links
+
+## Prerequisites (Ubuntu 26.04)
+
+The pure-Rust crates (`sfb-protocol`, `sfb-mock-server`, `sfb-cli`) compile and pass tests with only Rust installed.
+
+To compile the native GTK4 + GStreamer crates (`sfb-media`, `sfb-ui`), install the C development headers once:
+
+```bash
+sudo apt install -y \
+  libgtk-4-dev \
+  libgstreamer1.0-dev \
+  libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-gtk4 \
+  gstreamer1.0-pipewire \
+  libnice-dev
+```
+
+## Quick Start
+
+### 1. Run Unit, E2E & UI Snapshot Tests
+```bash
+cargo test --workspace
+```
+
+### 2. Probe a Real Skype for Business Server
+```bash
+cargo run -p sfb-cli -- probe "https://meet.example.com/alice.organizer/MEETINGID"
+```
+
+### 3. Run the Local Mock Server + Native GTK4 App
+Terminal 1:
+```bash
+cargo run -p sfb-mock-server
+```
+
+Terminal 2 (GTK4 desktop app):
+```bash
+cargo run -p sfb-ui -- "http://127.0.0.1:8443/alice.organizer/MOCK1234"
+```
+
+Or test via CLI without GTK4:
+```bash
+cargo run -p sfb-cli -- join "http://127.0.0.1:8443/alice.organizer/MOCK1234" --name "Felix Wagner"
+```
+
+### 4. Install Desktop Launcher & URL Handlers (`lync15://`)
+```bash
+./data/install-desktop.sh
+```
+
+## Roadmap
+- [x] Stage 1: SfB 2019 Join Launcher parser, UCWA anonymous join, lobby, chat, mock server, CLI, GTK4 shell + GStreamer `gtk4paintablesink` + Wayland ScreenCast (`ashpd`)
+- [x] Stage 2: Real SfB 2019 `ReachClient` / `WebTicket` anonymous auth verified against live meetings
+- [x] Stage 3: Full `MS-ICE2` (`libnice` `OC2007R2`) + `MRAS` TURN + `SDES-SRTP` audio (`G.722`) & multi-stream Gallery video (`X-H264UC` + `[MS-RTP]` VSR)
+- [x] Stage 4: Inbound & outbound Wayland RDP screen sharing (`[MS-CONFAS]` / `ironrdp` + 16bpp RGB565 Interleaved RLE)
+- [x] Stage 5: Modern GTK4 UI with Pre-Join Green Room, 5 layouts, multi-pin spotlight, dual-monitor pop-out, fullscreen mode, and automated UI snapshot tests
