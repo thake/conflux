@@ -9,6 +9,7 @@ pub mod screenshare;
 pub mod srtp_transport;
 pub mod video;
 pub mod webrtc;
+pub mod webrtc_media;
 
 pub use audio::{play_notification_chime, play_test_chime, AudioPipeline, MicLevelMonitor};
 pub use devices::{list_audio_inputs, list_audio_outputs, list_cameras, list_devices, MediaDeviceInfo};
@@ -25,6 +26,9 @@ pub use srtp_transport::{
     SrtpEndpointConfig, SrtpRtcpBridge, SrtpVideoReceiver, SrtpVideoSender, MS_RTP_VSR_SOURCE_ANY,
 };
 pub use video::{VideoPipeline, VideoSource};
+pub use webrtc_media::{
+    WebRtcAudioPlayer, WebRtcMicSender, WebRtcVideoDecoderTile, WebRtcVideoSender,
+};
 
 /// Summary of required and optional GStreamer runtime plugins for Skype for Business media.
 #[derive(Debug, Clone, Default)]

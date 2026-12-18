@@ -3,10 +3,10 @@
 
 use crate::protocol::{
     BackendProbeReport, BreakoutController, BreakoutJoinTarget, BreakoutParticipant, BreakoutRoom,
-    Capabilities, ConferenceChatMessage, ConferenceEvent, ConferenceParticipant, ConferenceRole,
-    ConferenceState, CoreError, CoreResult, CreateBreakoutRoomsRequest, MeetingBackend,
-    MeetingProvider, PresentationSlide, PresentationViewer, WhiteboardColor, WhiteboardShape,
-    WhiteboardShapeKind,
+    Capabilities, ConferenceChatMessage, ConferenceEvent, ConferenceMediaBridge,
+    ConferenceParticipant, ConferenceRole, ConferenceState, CoreError, CoreResult,
+    CreateBreakoutRoomsRequest, MeetingBackend, MeetingProvider, PresentationSlide,
+    PresentationViewer, WebRtcMediaCommand, WhiteboardColor, WhiteboardShape, WhiteboardShapeKind,
 };
 use async_trait::async_trait;
 use conflux_bbb::{
@@ -673,6 +673,7 @@ fn map_bbb_event(ev: BbbEvent) -> ConferenceEvent {
             };
             ConferenceEvent::ServerInfo {
                 detail: format!("{} · Media: {}", version.label(), media_str),
+                media_ready: livekit_ready,
             }
         }
         BbbEvent::Error(e) => ConferenceEvent::Error(e),
@@ -847,6 +848,94 @@ impl MeetingBackend for BbbBackend {
     fn presentation(&self) -> Option<Arc<dyn PresentationViewer>> {
         Some(Arc::new(BbbPresentationAdapter {
             client: self.client.clone(),
+        }))
+    }
+
+    async fn start_webrtc_media(&self) -> CoreResult<Option<ConferenceMediaBridge>> {
+        if self.client.livekit_connection_info().await.is_err() {
+            return Ok(None);
+        }
+        let bind_addr = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            0,
+        );
+        let session = self.connect_livekit(bind_addr).await?;
+        let self_uid = self
+            .client
+            .self_user_id()
+            .await
+            .unwrap_or_else(|| "conflux".into());
+        let cam_stream_name = format!("{self_uid}_conflux_cam_1");
+        let (audio_track, video_track) = session
+            .publish_audio_and_video(&cam_stream_name, 640, 480, bind_addr)
+            .await?;
+        let outbound_tx = session
+            .publisher_outbound_tx()
+            .await
+            .ok_or_else(|| CoreError::Media("LiveKit publisher outbound_tx missing".into()))?;
+        let inbound_rx = session.subscribe_inbound_media();
+        let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
+        let mut lk_events = session.client.subscribe();
+        tokio::spawn(async move {
+            while let Ok(ev) = lk_events.recv().await {
+                if let LiveKitEvent::SpeakersChanged(s) = ev {
+                    let _ = speakers_tx.send(s);
+                }
+            }
+        });
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
+        let bbb_client = self.client.clone();
+        let audio_sid = audio_track.sid;
+        let video_sid = video_track.sid;
+        tokio::spawn(async move {
+            let mut cam_announced = false;
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    WebRtcMediaCommand::SetMicMuted(muted) => {
+                        let _ = session.client.mute_track(&audio_sid, muted).await;
+                        let _ = bbb_client.set_audio_muted(muted).await;
+                    }
+                    WebRtcMediaCommand::SetCameraActive { active, .. } => {
+                        let _ = session.client.mute_track(&video_sid, !active).await;
+                        if active && !cam_announced {
+                            let _ = bbb_client
+                                .camera_broadcast_start(&cam_stream_name, "camera", false)
+                                .await;
+                            cam_announced = true;
+                        } else if !active && cam_announced {
+                            let _ = bbb_client.camera_broadcast_stop(&cam_stream_name).await;
+                            cam_announced = false;
+                        }
+                    }
+                    WebRtcMediaCommand::SetScreenShareActive { active, .. } => {
+                        let _ = session.client.mute_track(&video_sid, !active).await;
+                        if active {
+                            let _ = bbb_client
+                                .camera_broadcast_start(&cam_stream_name, "screenshare", false)
+                                .await;
+                            cam_announced = true;
+                        } else if cam_announced {
+                            let _ = bbb_client.camera_broadcast_stop(&cam_stream_name).await;
+                            cam_announced = false;
+                        }
+                    }
+                    WebRtcMediaCommand::Close => {
+                        if cam_announced {
+                            let _ = bbb_client.camera_broadcast_stop(&cam_stream_name).await;
+                        }
+                        session.close().await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Some(ConferenceMediaBridge {
+            outbound_tx,
+            inbound_rx,
+            speakers_rx,
+            cmd_tx,
         }))
     }
 }

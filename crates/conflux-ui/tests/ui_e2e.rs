@@ -621,6 +621,54 @@ fn headless_gtk4_ui_bbb_30_whiteboard_and_breakouts_e2e() {
     );
 }
 
+/// Headless GTK4 UI E2E test for BigBlueButton 4.0 + LiveKit media wiring:
+/// - Auto-detects BBB 4.0 (`V4LiveKit` with hidden `<bbbVersion>`)
+/// - Connects `ConferenceMediaBridge` (LiveKit RTC + `str0m` dual-track Publisher/Subscriber)
+/// - Unmutes `WebRtcMicSender` (`CONFLUX_FAKE_MEDIA=1` -> live Opus packets)
+/// - Enables `WebRtcVideoSender` (`CONFLUX_FAKE_MEDIA=1` -> live VP8 frames + local PiP preview)
+/// - Verifies Whiteboard pill, chat, breakouts, and clean Leave teardown.
+#[test]
+fn headless_gtk4_ui_bbb_40_livekit_media_e2e() {
+    let Some(headless) = common::HeadlessDisplay::start() else {
+        eprintln!("Skipping BBB 4.0 LiveKit UI E2E test: no headless display available");
+        return;
+    };
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let server = rt
+        .block_on(conflux_bbb::start_bbb_mock_server(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            conflux_bbb::BbbMockConfig {
+                lobby_delay: Duration::from_millis(40),
+                deny_lobby: false,
+                moderator: true,
+                include_initial_slide: true,
+                mode: conflux_bbb::BbbMockServerMode::V4LiveKit,
+            },
+        ))
+        .expect("start BBB 4.0 LiveKit mock server");
+    let url = server.greenlight_url();
+
+    let bin = env!("CARGO_BIN_EXE_conflux");
+    let output = headless
+        .command(bin, &["--bbb-e2e-test", &url])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_BBB_TEST_LIVEKIT_MEDIA", "1")
+        .output()
+        .expect("failed to launch conflux --bbb-e2e-test (BBB 4.0 LiveKit)");
+
+    server.shutdown();
+
+    if !output.status.success() {
+        panic!(
+            "headless BBB 4.0 LiveKit UI E2E failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
 /// Live headless GTK4 UI test drive against a real BigBlueButton 3.0/4.0 server
 /// (e.g. `https://my.bigbluebutton.com/demo/<slug>/join`).
 /// Run with: `CONFLUX_LIVE_BBB_URL=<url> cargo test -p conflux-ui --test ui_e2e headless_gtk4_ui_live_bbb_40_e2e -- --ignored --nocapture`

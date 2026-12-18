@@ -13,10 +13,11 @@ pub mod sfb_backend;
 
 pub use protocol::{
     BackendProbeReport, BreakoutController, BreakoutJoinTarget, BreakoutParticipant, BreakoutRoom,
-    Capabilities, ConferenceChatMessage, ConferenceEvent, ConferenceParticipant, ConferenceRole,
-    ConferenceState, CoreError, CoreResult, CreateBreakoutRoomsRequest, MeetingBackend,
-    MeetingProvider, PresentationSlide, PresentationViewer, ProtocolRegistry, WhiteboardColor,
-    WhiteboardShape, WhiteboardShapeKind,
+    Capabilities, ConferenceChatMessage, ConferenceEvent, ConferenceMediaBridge,
+    ConferenceParticipant, ConferenceRole, ConferenceState, CoreError, CoreResult,
+    CreateBreakoutRoomsRequest, MeetingBackend, MeetingProvider, PresentationSlide,
+    PresentationViewer, ProtocolRegistry, WebRtcMediaCommand, WhiteboardColor, WhiteboardShape,
+    WhiteboardShapeKind,
 };
 
 /// Creates a [`ProtocolRegistry`] populated with all compiled-in conferencing protocol providers.

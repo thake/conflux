@@ -293,8 +293,43 @@ pub enum ConferenceEvent {
     BreakoutRoomLeft,
     PresentationUpdated(PresentationSlide),
     PresentationCleared,
-    ServerInfo { detail: String },
+    ServerInfo {
+        detail: String,
+        media_ready: bool,
+    },
     Error(String),
+}
+
+/// Control commands sent from the UI to an active WebRTC media bridge (LiveKit / SFU).
+#[derive(Debug, Clone)]
+pub enum WebRtcMediaCommand {
+    SetMicMuted(bool),
+    SetCameraActive {
+        active: bool,
+        width: u32,
+        height: u32,
+    },
+    SetScreenShareActive {
+        active: bool,
+        width: u32,
+        height: u32,
+    },
+    Close,
+}
+
+/// Protocol-agnostic live WebRTC media channels bridging `conflux-media` pipelines to any
+/// WebRTC backend (BigBlueButton 3.0/4.0 LiveKit, standalone LiveKit Meet, etc.).
+pub struct ConferenceMediaBridge {
+    pub outbound_tx: tokio::sync::mpsc::Sender<conflux_media::webrtc::WebRtcOutboundSample>,
+    pub inbound_rx: tokio::sync::broadcast::Receiver<conflux_media::webrtc::WebRtcInboundSample>,
+    pub speakers_rx: tokio::sync::broadcast::Receiver<Vec<(String, f32)>>,
+    pub cmd_tx: tokio::sync::mpsc::Sender<WebRtcMediaCommand>,
+}
+
+impl std::fmt::Debug for ConferenceMediaBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConferenceMediaBridge").finish_non_exhaustive()
+    }
 }
 
 #[async_trait]
@@ -323,6 +358,12 @@ pub trait MeetingBackend: Send + Sync {
 
     fn presentation(&self) -> Option<Arc<dyn PresentationViewer>> {
         None
+    }
+
+    /// Connects a protocol-agnostic WebRTC media session (LiveKit / SFU) for live audio,
+    /// webcam, and screen sharing inside the UI. Backends without WebRTC media return `Ok(None)`.
+    async fn start_webrtc_media(&self) -> CoreResult<Option<ConferenceMediaBridge>> {
+        Ok(None)
     }
 }
 

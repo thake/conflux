@@ -467,10 +467,15 @@ pub(crate) fn rebuild_stage(
             .collect();
 
         if rdp_inline && pinned_tiles.is_empty() {
+            let stage_label = if media.borrow().stage_is_whiteboard {
+                "Whiteboard"
+            } else {
+                "Shared Screen"
+            };
             return Some((
                 make_screen_card(
                     screen_picture,
-                    "Shared Screen",
+                    stage_label,
                     stage_container,
                     local_preview_frame,
                     media,
@@ -596,10 +601,15 @@ pub(crate) fn rebuild_stage(
             }
             let mut video_items: Vec<gtk4::Widget> = Vec::new();
             if rdp_inline {
+                let stage_label = if media.borrow().stage_is_whiteboard {
+                    "Whiteboard"
+                } else {
+                    "Shared Screen"
+                };
                 video_items.push(
                     make_screen_card(
                         screen_picture,
-                        "Shared Screen",
+                        stage_label,
                         stage_container,
                         local_preview_frame,
                         media,

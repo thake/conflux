@@ -35,8 +35,9 @@ use conflux_core::{
 use conflux_media::{
     new_shared_background_effect, play_notification_chime, play_test_chime,
     request_wayland_screencast, AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor,
-    MultiStreamVideoReceiver, RdpFrame, ScreenCaptureSource, SrtpAudioTransport,
-    SrtpEndpointConfig, SrtpVideoSender, VideoPipeline, VideoSource,
+    MultiStreamVideoReceiver, RdpFrame, RemoteVideoStream, ScreenCaptureSource, SrtpAudioTransport,
+    SrtpEndpointConfig, SrtpVideoSender, VideoPipeline, VideoSource, WebRtcAudioPlayer,
+    WebRtcMicSender, WebRtcVideoDecoderTile, WebRtcVideoSender,
 };
 use conflux_sfb::{
     AppSharingOffer, AppSharingRole, MeetingClient, MeetingEvent, MeetingState, NiceIceSession,
@@ -585,6 +586,14 @@ pub fn build_ui(
         background_effect: new_shared_background_effect(initial_bg_effect),
         settings: loaded_settings,
         persist_settings,
+        webrtc_outbound_tx: None,
+        webrtc_cmd_tx: None,
+        webrtc_mic: None,
+        webrtc_video_tx: None,
+        webrtc_rx_task: None,
+        webrtc_speakers_task: None,
+        webrtc_media_started: false,
+        stage_is_whiteboard: false,
     }));
 
     // Devices popover: Test Mic level monitor & Test Speaker chime
@@ -1370,6 +1379,7 @@ pub fn build_ui(
         let breakout_controls_for_loop = breakout_controls_box.clone();
         let breakout_banner_for_loop = breakout_active_banner.clone();
         let breakout_label_for_loop = breakout_active_label.clone();
+        let active_backend_for_loop = Arc::clone(&active_backend);
         let active_breakouts_for_loop = Arc::clone(&active_breakouts);
         let sidebar_stack_for_loop = sidebar_stack.clone();
         let show_sidebar_for_loop = show_sidebar_check.clone();
@@ -1461,6 +1471,7 @@ pub fn build_ui(
                             {
                                 let mut m = media.borrow_mut();
                                 m.rdp_active = true;
+                                m.stage_is_whiteboard = true;
                                 m.rdp_resolution = Some((slide.width as u32, slide.height as u32));
                             }
                             rebuild_stage(
@@ -1476,6 +1487,7 @@ pub fn build_ui(
                             {
                                 let mut m = media.borrow_mut();
                                 m.rdp_active = false;
+                                m.stage_is_whiteboard = false;
                                 m.rdp_resolution = None;
                             }
                             rebuild_stage(
@@ -1555,10 +1567,37 @@ pub fn build_ui(
                         ConferenceEvent::BreakoutRoomLeft => {
                             breakout_banner_for_loop.set_visible(false);
                         }
-                        ConferenceEvent::ServerInfo { detail } => {
-                            info!(%detail, "Conference server metadata updated");
-                            media.borrow_mut().last_media_detail = detail.clone();
+                        ConferenceEvent::ServerInfo { detail, media_ready } => {
+                            info!(%detail, media_ready, "Conference server metadata updated");
+                            let start_webrtc = {
+                                let mut m = media.borrow_mut();
+                                m.last_media_detail = detail.clone();
+                                if media_ready && !m.webrtc_media_started {
+                                    m.webrtc_media_started = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
                             status_pill.set_tooltip_text(Some(&detail));
+                            if start_webrtc {
+                                let backend_slot = Arc::clone(&active_backend_for_loop);
+                                let tx = tx_for_media.clone();
+                                rt_for_media.spawn(async move {
+                                    let guard = backend_slot.lock().await;
+                                    if let Some(backend) = guard.as_ref() {
+                                        match backend.start_webrtc_media().await {
+                                            Ok(Some(bridge)) => {
+                                                let _ = tx.send(UiMsg::WebRtcMediaReady(bridge)).await;
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) => {
+                                                error!(error = %e, "Failed to start WebRTC/LiveKit media bridge");
+                                            }
+                                        }
+                                    }
+                                });
+                            }
                         }
                         ConferenceEvent::Error(err) => {
                             error!(%err, "Conference backend error");
@@ -1617,6 +1656,134 @@ pub fn build_ui(
                             );
                         }
                     }
+                    UiMsg::WebRtcMediaReady(mut bridge) => {
+                        let (join_muted, cam_wanted, mic_dev, spk_dev) = {
+                            let m = media.borrow();
+                            (
+                                m.prejoin_join_muted,
+                                m.prejoin_cam_wanted,
+                                m.selected_mic.clone(),
+                                m.selected_speaker.clone(),
+                            )
+                        };
+                        match WebRtcMicSender::start(
+                            bridge.outbound_tx.clone(),
+                            mic_dev.as_deref(),
+                            join_muted,
+                        ) {
+                            Ok(mic) => {
+                                media.borrow_mut().webrtc_mic = Some(mic);
+                                set_dock_btn_state(
+                                    &mic_btn_for_media,
+                                    if join_muted {
+                                        "microphone-disabled-symbolic"
+                                    } else {
+                                        "audio-input-microphone-symbolic"
+                                    },
+                                    if join_muted { "Muted" } else { "Mic" },
+                                    if join_muted {
+                                        DockStyle::Danger
+                                    } else {
+                                        DockStyle::Normal
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                error!(error = %e, "Failed to start WebRTC Opus mic sender");
+                            }
+                        }
+                        let _ = bridge
+                            .cmd_tx
+                            .try_send(conflux_core::WebRtcMediaCommand::SetMicMuted(join_muted));
+
+                        // Spawn background inbound pump: Opus -> speaker player, VP8/H.264 -> Gallery tiles
+                        let tx_gal = tx_for_media.clone();
+                        let rx_task = rt_for_media.spawn(async move {
+                            let audio_player = WebRtcAudioPlayer::start(spk_dev.as_deref()).ok();
+                            let mut video_tiles: HashMap<String, WebRtcVideoDecoderTile> =
+                                HashMap::new();
+                            let mut next_ssrc: u32 = 9000;
+                            while let Ok(sample) = bridge.inbound_rx.recv().await {
+                                match sample.kind {
+                                    conflux_media::webrtc::WebRtcMediaKind::Audio => {
+                                        if let Some(ref p) = audio_player {
+                                            p.push_opus(sample.data);
+                                        }
+                                    }
+                                    conflux_media::webrtc::WebRtcMediaKind::Video => {
+                                        if !video_tiles.contains_key(&sample.mid) {
+                                            match WebRtcVideoDecoderTile::start(&sample.codec) {
+                                                Ok(tile) => {
+                                                    let ssrc = next_ssrc;
+                                                    next_ssrc += 1;
+                                                    let _ = tx_gal
+                                                        .send(UiMsg::GalleryStreamAdded(
+                                                            RemoteVideoStream {
+                                                                ssrc,
+                                                                sink: tile.sink_element().clone(),
+                                                            },
+                                                        ))
+                                                        .await;
+                                                    video_tiles.insert(sample.mid.clone(), tile);
+                                                }
+                                                Err(e) => {
+                                                    error!(
+                                                        mid = %sample.mid,
+                                                        codec = %sample.codec,
+                                                        error = %e,
+                                                        "Failed to start WebRTC video decoder tile"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if let Some(tile) = video_tiles.get(&sample.mid) {
+                                            tile.push_frame(sample.data);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        let tx_spk = tx_for_media.clone();
+                        let spk_task = rt_for_media.spawn(async move {
+                            while let Ok(speakers) = bridge.speakers_rx.recv().await {
+                                let ids: Vec<String> =
+                                    speakers.into_iter().map(|(sid, _)| sid).collect();
+                                if tx_spk.send(UiMsg::WebRtcSpeakers(ids)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+
+                        {
+                            let mut m = media.borrow_mut();
+                            m.webrtc_outbound_tx = Some(bridge.outbound_tx);
+                            m.webrtc_cmd_tx = Some(bridge.cmd_tx);
+                            if let Some(old) = m.webrtc_rx_task.replace(rx_task) {
+                                old.abort();
+                            }
+                            if let Some(old) = m.webrtc_speakers_task.replace(spk_task) {
+                                old.abort();
+                            }
+                        }
+                        if cam_wanted {
+                            cam_btn_for_media.emit_clicked();
+                        }
+                    }
+                    UiMsg::WebRtcSpeakers(ids) => {
+                        let speaker_name = {
+                            let m = media.borrow();
+                            ids.first().and_then(|sid| {
+                                m.roster_participants
+                                    .iter()
+                                    .find(|(id, _)| id == sid)
+                                    .map(|(_, name)| name.clone())
+                            })
+                        };
+                        if let Some(name) = speaker_name {
+                            media.borrow_mut().active_speaker_name = Some(name);
+                        }
+                    }
                     UiMsg::RdpScreenFrame(frame) => {
                         let stride = (frame.width * 4) as usize;
                         let bytes = glib::Bytes::from_owned(frame.rgba);
@@ -1633,6 +1800,7 @@ pub fn build_ui(
                             m.rdp_resolution = Some((frame.width, frame.height));
                             if !m.rdp_active {
                                 m.rdp_active = true;
+                                m.stage_is_whiteboard = false;
                                 if !m.screen_popped_out {
                                     m.layout_mode = LayoutMode::SideBySide;
                                 }
@@ -1792,6 +1960,46 @@ pub fn build_ui(
                         let node_id = sc.node_id;
                         let fd = sc.raw_fd();
                         let (share_w, share_h) = (sc.width, sc.height);
+                        if let Some(outbound_tx) = media.borrow().webrtc_outbound_tx.clone() {
+                            match WebRtcVideoSender::start(
+                                VideoSource::PipeWireNode { fd, node_id },
+                                outbound_tx,
+                                None,
+                                None,
+                                (share_w as i32).clamp(320, 1280),
+                                (share_h as i32).clamp(240, 720),
+                                15,
+                            ) {
+                                Ok(vtx) => {
+                                    let mut m = media.borrow_mut();
+                                    m.webrtc_video_tx = Some(vtx);
+                                    m.screencast = Some(sc);
+                                    if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                                        let _ = cmd_tx.try_send(
+                                            conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+                                                active: true,
+                                                width: share_w as u32,
+                                                height: share_h as u32,
+                                            },
+                                        );
+                                    }
+                                    set_dock_btn_state(
+                                        &share_btn_for_loop,
+                                        "screen-shared-symbolic",
+                                        "Stop Share",
+                                        DockStyle::Active,
+                                    );
+                                    status_pill.set_tooltip_text(Some(&format!(
+                                        "Sharing screen over WebRTC ({share_w}x{share_h})"
+                                    )));
+                                }
+                                Err(e) => {
+                                    error!(error = %e, "WebRTC PipeWire screen share start failed");
+                                    status_badge.set_text("Screen Capture Failed");
+                                }
+                            }
+                            continue;
+                        }
                         match ScreenCaptureSource::new_pipewire(fd, node_id, share_w, share_h) {
                             Ok((cap, frame_rx)) => {
                                 {
@@ -2707,6 +2915,20 @@ pub fn build_ui(
         let mic_btn_clone = mic_btn.clone();
         mic_btn.connect_clicked(move |_| {
             let mut m = media.borrow_mut();
+            if let Some(wmic) = m.webrtc_mic.as_ref() {
+                let next = !wmic.is_muted();
+                wmic.set_muted(next);
+                if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                    let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetMicMuted(next));
+                }
+                set_dock_btn_state(
+                    &mic_btn_clone,
+                    if next { "microphone-disabled-symbolic" } else { "audio-input-microphone-symbolic" },
+                    if next { "Muted" } else { "Mic" },
+                    if next { DockStyle::Danger } else { DockStyle::Normal },
+                );
+                return;
+            }
             if let Some(srtp) = m.srtp_audio.as_mut() {
                 let next = !srtp.is_muted();
                 srtp.set_muted(next);
@@ -2754,6 +2976,64 @@ pub fn build_ui(
         let cam_btn_clone = cam_btn.clone();
         cam_btn.connect_clicked(move |_| {
             let mut m = media.borrow_mut();
+            if m.webrtc_video_tx.is_some() {
+                m.webrtc_video_tx = None;
+                local_preview_picture.set_paintable(None::<&gdk::Paintable>);
+                local_preview_frame.set_visible(false);
+                if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                    let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetCameraActive {
+                        active: false,
+                        width: 640,
+                        height: 480,
+                    });
+                }
+                set_dock_btn_state(
+                    &cam_btn_clone,
+                    "camera-disabled-symbolic",
+                    "Camera",
+                    DockStyle::Danger,
+                );
+                return;
+            }
+            if let Some(outbound_tx) = m.webrtc_outbound_tx.clone() {
+                match WebRtcVideoSender::start(
+                    VideoSource::Webcam,
+                    outbound_tx,
+                    m.selected_camera.as_deref(),
+                    Some(Arc::clone(&m.background_effect)),
+                    640,
+                    480,
+                    20,
+                ) {
+                    Ok(vtx) => {
+                        if let Some(sink) = vtx.preview_sink_element() {
+                            let paintable = sink.property::<gdk::Paintable>("paintable");
+                            local_preview_picture.set_paintable(Some(&paintable));
+                            local_preview_frame.set_visible(!m.hide_self_view);
+                        }
+                        m.webrtc_video_tx = Some(vtx);
+                        if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                            let _ = cmd_tx.try_send(
+                                conflux_core::WebRtcMediaCommand::SetCameraActive {
+                                    active: true,
+                                    width: 640,
+                                    height: 480,
+                                },
+                            );
+                        }
+                        set_dock_btn_state(
+                            &cam_btn_clone,
+                            "camera-web-symbolic",
+                            "Camera",
+                            DockStyle::Normal,
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        error!(error = %e, "Failed to start WebRTC/LiveKit webcam sender");
+                    }
+                }
+            }
             if m.srtp_video_tx.is_some() || m.video.is_some() {
                 m.srtp_video_tx = None;
                 m.video = None;
@@ -2977,6 +3257,19 @@ pub fn build_ui(
                     if let Some(h) = m.rdp_task.take() {
                         h.abort();
                     }
+                    let was_webrtc = m.webrtc_cmd_tx.is_some();
+                    if was_webrtc {
+                        m.webrtc_video_tx = None;
+                        if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                            let _ = cmd_tx.try_send(
+                                conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+                                    active: false,
+                                    width: 0,
+                                    height: 0,
+                                },
+                            );
+                        }
+                    }
                     m.screen_capture = None;
                     m.screencast = None;
                     m.rdp_active = false;
@@ -2987,6 +3280,9 @@ pub fn build_ui(
                         DockStyle::Normal,
                     );
                     status_pill_share.set_tooltip_text(Some("Connected to meeting"));
+                    if was_webrtc {
+                        return;
+                    }
                     let client = Arc::clone(&client);
                     let offer_slot = Arc::clone(&offer_slot);
                     rt.spawn(async move {
@@ -3066,6 +3362,20 @@ pub fn build_ui(
                 m.local_srtp_key = SrtpKeyMaterial::generate();
                 m.local_video_srtp_key = SrtpKeyMaterial::generate();
                 m.rdp_active = false;
+                m.stage_is_whiteboard = false;
+                if let Some(cmd_tx) = m.webrtc_cmd_tx.take() {
+                    let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::Close);
+                }
+                m.webrtc_outbound_tx = None;
+                m.webrtc_mic = None;
+                m.webrtc_video_tx = None;
+                m.webrtc_media_started = false;
+                if let Some(h) = m.webrtc_rx_task.take() {
+                    h.abort();
+                }
+                if let Some(h) = m.webrtc_speakers_task.take() {
+                    h.abort();
+                }
                 m.audio_endpoint = None;
                 m.unread_chat_count = 0;
                 m.active_speaker_name = None;
@@ -3601,6 +3911,9 @@ pub fn build_ui(
         let leave_btn_b = leave_btn.clone();
         let sidebar_dock_b = sidebar_dock_btn.clone();
         let raise_hand_b = raise_hand_btn.clone();
+        let mic_btn_b = mic_btn.clone();
+        let cam_btn_b = cam_btn.clone();
+        let local_pip_b = local_preview_picture.clone();
         let media_b = Rc::clone(&media);
         let app_handle = app.clone();
 
@@ -3612,6 +3925,7 @@ pub fn build_ui(
             let tick = || glib::timeout_future(std::time::Duration::from_millis(120));
 
             let viewer_only = std::env::var("CONFLUX_BBB_VIEWER_ONLY").is_ok();
+            let test_lk_media = std::env::var("CONFLUX_BBB_TEST_LIVEKIT_MEDIA").is_ok();
             info!("[bbb-e2e] Step 1: Probing BigBlueButton 3.0+/4.0 URL...");
             probe_btn_b.emit_clicked();
             for _ in 0..50 {
@@ -3658,6 +3972,45 @@ pub fn build_ui(
             }
             if !media_b.borrow().rdp_active || video_picture_b.paintable().is_none() {
                 fail("Read-only BBB whiteboard slide did not render onto stage");
+            }
+
+            if test_lk_media {
+                info!("[bbb-e2e] Verifying LiveKit WebRTC Opus mic + VP8 webcam inside GTK4 UI...");
+                for _ in 0..50 {
+                    tick().await;
+                    if media_b.borrow().webrtc_mic.is_some() {
+                        break;
+                    }
+                }
+                if media_b.borrow().webrtc_mic.is_none() {
+                    fail("LiveKit WebRTC mic sender did not initialize in GTK4 UI");
+                }
+                // Unmute mic if muted, verify real Opus packets produced
+                if media_b.borrow().webrtc_mic.as_ref().is_some_and(|w| w.is_muted()) {
+                    mic_btn_b.emit_clicked();
+                }
+                // Enable webcam -> verify VP8 frames + live PiP paintable
+                cam_btn_b.emit_clicked();
+                let mut media_flowing = false;
+                for _ in 0..40 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    let audio_ok = m
+                        .webrtc_mic
+                        .as_ref()
+                        .is_some_and(|w| w.sent_packet_count() >= 5);
+                    let video_ok = m
+                        .webrtc_video_tx
+                        .as_ref()
+                        .is_some_and(|v| v.sent_frame_count() >= 3);
+                    if audio_ok && video_ok && local_pip_b.paintable().is_some() {
+                        media_flowing = true;
+                        break;
+                    }
+                }
+                if !media_flowing {
+                    fail("LiveKit WebRTC mic/webcam did not emit live Opus/VP8 frames in GTK4 UI");
+                }
             }
 
             info!("[bbb-e2e] Step 4: Sending public chat message...");

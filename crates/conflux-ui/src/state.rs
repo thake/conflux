@@ -5,7 +5,7 @@ use gtk4::{Overlay, Picture, Window};
 use conflux_media::{
     AudioPipeline, MicLevelMonitor, MultiStreamVideoReceiver, RdpFrame, RemoteVideoStream,
     ScreenCaptureSource, ScreenCastSession, SharedBackgroundEffect, SrtpAudioTransport,
-    SrtpEndpointConfig, SrtpVideoSender, VideoPipeline,
+    SrtpEndpointConfig, SrtpVideoSender, VideoPipeline, WebRtcMicSender, WebRtcVideoSender,
 };
 use conflux_sfb::{MeetingEvent, SrtpKeyMaterial};
 use std::collections::HashMap;
@@ -80,6 +80,8 @@ pub(crate) enum UiMsg {
     },
     ScreenCastReady(Result<ScreenCastSession, String>),
     GalleryStreamAdded(RemoteVideoStream),
+    WebRtcMediaReady(conflux_core::ConferenceMediaBridge),
+    WebRtcSpeakers(Vec<String>),
     RdpScreenFrame(RdpFrame),
     RdpScreenStopped,
     Quit,
@@ -131,6 +133,15 @@ pub(crate) struct MediaState {
     pub(crate) settings: UserSettings,
     pub(crate) persist_settings: bool,
     pub(crate) background_effect: SharedBackgroundEffect,
+    pub(crate) webrtc_outbound_tx:
+        Option<tokio::sync::mpsc::Sender<conflux_media::webrtc::WebRtcOutboundSample>>,
+    pub(crate) webrtc_cmd_tx: Option<tokio::sync::mpsc::Sender<conflux_core::WebRtcMediaCommand>>,
+    pub(crate) webrtc_mic: Option<WebRtcMicSender>,
+    pub(crate) webrtc_video_tx: Option<WebRtcVideoSender>,
+    pub(crate) webrtc_rx_task: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) webrtc_speakers_task: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) webrtc_media_started: bool,
+    pub(crate) stage_is_whiteboard: bool,
 }
 
 /// Hot-switches the active SRTP audio pipeline to the newly chosen PipeWire mic/speaker
