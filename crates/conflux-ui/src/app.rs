@@ -134,38 +134,60 @@ pub fn build_ui(
         .xalign(0.0)
         .margin_top(4)
         .build();
-    let bg_row = GtkBox::new(Orientation::Horizontal, 6);
-    let bg_model = StringList::new(&[
-        "Off",
-        "Soft Blur",
-        "Strong Blur",
-        "Modern Office",
-        "Warm Studio",
-        "Minimal Gradient",
-        "Custom Image",
-    ]);
-    let bg_dropdown = DropDown::builder()
-        .model(&bg_model)
-        .hexpand(true)
-        .build();
     let initial_bg_effect = BackgroundEffect::from_key(&loaded_settings.background_effect);
-    bg_dropdown.set_selected(match initial_bg_effect {
-        BackgroundEffect::Off => 0,
-        BackgroundEffect::SoftBlur => 1,
-        BackgroundEffect::StrongBlur => 2,
-        BackgroundEffect::Preset(BackgroundPreset::ModernOffice) => 3,
-        BackgroundEffect::Preset(BackgroundPreset::WarmStudio) => 4,
-        BackgroundEffect::Preset(BackgroundPreset::MinimalGradient) => 5,
-        BackgroundEffect::Image(_) => 6,
-    });
+    let bg_grid = gtk4::Grid::builder()
+        .row_spacing(4)
+        .column_spacing(10)
+        .column_homogeneous(true)
+        .build();
+    let bg_off_radio = CheckButton::with_label("Off");
+    let bg_soft_radio = CheckButton::builder()
+        .label("Soft Blur")
+        .group(&bg_off_radio)
+        .build();
+    let bg_strong_radio = CheckButton::builder()
+        .label("Strong Blur")
+        .group(&bg_off_radio)
+        .build();
+    let bg_office_radio = CheckButton::builder()
+        .label("Modern Office")
+        .group(&bg_off_radio)
+        .build();
+    let bg_studio_radio = CheckButton::builder()
+        .label("Warm Studio")
+        .group(&bg_off_radio)
+        .build();
+    let bg_grad_radio = CheckButton::builder()
+        .label("Gradient")
+        .group(&bg_off_radio)
+        .build();
+    let bg_custom_radio = CheckButton::builder()
+        .label("Custom Image")
+        .group(&bg_off_radio)
+        .build();
+    match initial_bg_effect {
+        BackgroundEffect::Off => bg_off_radio.set_active(true),
+        BackgroundEffect::SoftBlur => bg_soft_radio.set_active(true),
+        BackgroundEffect::StrongBlur => bg_strong_radio.set_active(true),
+        BackgroundEffect::Preset(BackgroundPreset::ModernOffice) => bg_office_radio.set_active(true),
+        BackgroundEffect::Preset(BackgroundPreset::WarmStudio) => bg_studio_radio.set_active(true),
+        BackgroundEffect::Preset(BackgroundPreset::MinimalGradient) => bg_grad_radio.set_active(true),
+        BackgroundEffect::Image(_) => bg_custom_radio.set_active(true),
+    }
     let bg_browse_btn = Button::builder()
-        .label("Image…")
+        .label("Choose Image…")
         .tooltip_text("Choose a virtual background image (PNG / JPEG / WebP)")
         .build();
-    bg_row.append(&bg_dropdown);
-    bg_row.append(&bg_browse_btn);
+    bg_grid.attach(&bg_off_radio, 0, 0, 1, 1);
+    bg_grid.attach(&bg_soft_radio, 1, 0, 1, 1);
+    bg_grid.attach(&bg_strong_radio, 0, 1, 1, 1);
+    bg_grid.attach(&bg_office_radio, 1, 1, 1, 1);
+    bg_grid.attach(&bg_studio_radio, 0, 2, 1, 1);
+    bg_grid.attach(&bg_grad_radio, 1, 2, 1, 1);
+    bg_grid.attach(&bg_custom_radio, 0, 3, 1, 1);
+    bg_grid.attach(&bg_browse_btn, 1, 3, 1, 1);
     devices_box.append(&bg_lbl);
-    devices_box.append(&bg_row);
+    devices_box.append(&bg_grid);
 
     let mic_level_lbl = Label::builder()
         .label("Microphone Level")
@@ -1094,9 +1116,12 @@ pub fn build_ui(
         });
     }
 
-    // Wire device dropdown selections into MediaState + live mid-call hot-switching
+    // Wire device dropdown selections into MediaState + live mid-call hot-switching.
+    // Call devices_popover.popdown() after nested DropDown selection so GTK4 on Wayland
+    // never leaves the parent popover stuck open after the child popup steals grab.
     {
         let media = Rc::clone(&media);
+        let pop = devices_popover.clone();
         mic_dropdown.connect_selected_notify(move |dd| {
             let idx = dd.selected() as usize;
             let mut m = media.borrow_mut();
@@ -1106,10 +1131,14 @@ pub fn build_ui(
                 m.settings.save();
             }
             hot_switch_audio_devices(&mut m);
+            if pop.is_visible() {
+                pop.popdown();
+            }
         });
     }
     {
         let media = Rc::clone(&media);
+        let pop = devices_popover.clone();
         speaker_dropdown.connect_selected_notify(move |dd| {
             let idx = dd.selected() as usize;
             let mut m = media.borrow_mut();
@@ -1119,12 +1148,16 @@ pub fn build_ui(
                 m.settings.save();
             }
             hot_switch_audio_devices(&mut m);
+            if pop.is_visible() {
+                pop.popdown();
+            }
         });
     }
     {
         let media = Rc::clone(&media);
         let local_preview_pic_c = local_preview_picture.clone();
         let local_preview_frm_c = local_preview_frame.clone();
+        let pop = devices_popover.clone();
         camera_dropdown.connect_selected_notify(move |dd| {
             let idx = dd.selected() as usize;
             let mut m = media.borrow_mut();
@@ -1134,46 +1167,60 @@ pub fn build_ui(
                 m.settings.save();
             }
             hot_switch_camera_device(&mut m, &local_preview_pic_c, &local_preview_frm_c);
+            if pop.is_visible() {
+                pop.popdown();
+            }
         });
+    }
+    {
+        let wire_bg = |btn: &CheckButton, eff: BackgroundEffect| {
+            let media = Rc::clone(&media);
+            btn.connect_toggled(move |b| {
+                if !b.is_active() {
+                    return;
+                }
+                let mut m = media.borrow_mut();
+                if let Ok(mut guard) = m.background_effect.write() {
+                    *guard = eff.clone();
+                }
+                m.settings.background_effect = eff.as_key();
+                if m.persist_settings {
+                    m.settings.save();
+                }
+            });
+        };
+        wire_bg(&bg_off_radio, BackgroundEffect::Off);
+        wire_bg(&bg_soft_radio, BackgroundEffect::SoftBlur);
+        wire_bg(&bg_strong_radio, BackgroundEffect::StrongBlur);
+        wire_bg(&bg_office_radio, BackgroundEffect::Preset(BackgroundPreset::ModernOffice));
+        wire_bg(&bg_studio_radio, BackgroundEffect::Preset(BackgroundPreset::WarmStudio));
+        wire_bg(&bg_grad_radio, BackgroundEffect::Preset(BackgroundPreset::MinimalGradient));
     }
     {
         let media = Rc::clone(&media);
         let bg_browse_c = bg_browse_btn.clone();
-        bg_dropdown.connect_selected_notify(move |dd| {
-            let idx = dd.selected();
-            let mut m = media.borrow_mut();
-            let next = match idx {
-                1 => BackgroundEffect::SoftBlur,
-                2 => BackgroundEffect::StrongBlur,
-                3 => BackgroundEffect::Preset(BackgroundPreset::ModernOffice),
-                4 => BackgroundEffect::Preset(BackgroundPreset::WarmStudio),
-                5 => BackgroundEffect::Preset(BackgroundPreset::MinimalGradient),
-                6 => {
-                    let existing = BackgroundEffect::from_key(&m.settings.background_effect);
-                    if matches!(existing, BackgroundEffect::Image(_)) {
-                        existing
-                    } else {
-                        drop(m);
-                        bg_browse_c.emit_clicked();
-                        return;
-                    }
-                }
-                _ => BackgroundEffect::Off,
-            };
-            if let Ok(mut guard) = m.background_effect.write() {
-                *guard = next.clone();
+        bg_custom_radio.connect_toggled(move |b| {
+            if !b.is_active() {
+                return;
             }
-            m.settings.background_effect = next.as_key();
-            if m.persist_settings {
-                m.settings.save();
+            let existing = BackgroundEffect::from_key(&media.borrow().settings.background_effect);
+            if matches!(existing, BackgroundEffect::Image(_)) {
+                let m = media.borrow();
+                if let Ok(mut guard) = m.background_effect.write() {
+                    *guard = existing;
+                }
+            } else {
+                bg_browse_c.emit_clicked();
             }
         });
     }
     {
         let media = Rc::clone(&media);
         let win_c = window.clone();
-        let bg_dd_c = bg_dropdown.clone();
+        let bg_custom_c = bg_custom_radio.clone();
+        let pop = devices_popover.clone();
         bg_browse_btn.connect_clicked(move |_| {
+            pop.popdown();
             let filter = gtk4::FileFilter::new();
             filter.set_name(Some("Images (PNG, JPEG, WebP)"));
             filter.add_mime_type("image/png");
@@ -1186,7 +1233,7 @@ pub fn build_ui(
                 .filters(&filters)
                 .build();
             let media_c = Rc::clone(&media);
-            let dd_c = bg_dd_c.clone();
+            let custom_c = bg_custom_c.clone();
             dialog.open(Some(&win_c), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
                     && let Some(path) = file.path()
@@ -1201,7 +1248,7 @@ pub fn build_ui(
                         m.settings.save();
                     }
                     drop(m);
-                    dd_c.set_selected(6);
+                    custom_c.set_active(true);
                 }
             });
         });
