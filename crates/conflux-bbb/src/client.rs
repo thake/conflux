@@ -200,10 +200,14 @@ struct SharedBbbState {
     media_bridges: BbbMediaBridges,
     state: Option<BbbState>,
     breakout_rooms: Vec<BbbBreakoutRoom>,
+    breakout_duration_secs: Option<u32>,
+    breakout_started_at: Option<DateTime<Utc>>,
+    breakout_free_join: Option<bool>,
     active_breakout_id: Option<String>,
     current_slide: Option<BbbPresentationSlide>,
     participants: HashMap<String, BbbParticipant>,
     seen_chat_ids: std::collections::HashSet<String>,
+    active_typers: HashMap<String, String>,
     seen_screenshare: bool,
 }
 
@@ -680,7 +684,7 @@ impl BbbClient {
 
     pub async fn send_typing(&self) -> Result<()> {
         self.execute_mutation(
-            "mutation UserSetTyping($chatId: String!) { userSetTyping(chatId: $chatId) }",
+            "mutation ChatSetTyping($chatId: String) { chatSetTyping(chatId: $chatId) }",
             json!({ "chatId": "MAIN-PUBLIC-GROUP-CHAT" }),
         )
         .await?;
@@ -688,9 +692,13 @@ impl BbbClient {
     }
 
     pub async fn set_raise_hand(&self, raised: bool) -> Result<()> {
+        let user_id = self.shared.read().await.self_user_id.clone();
         self.execute_mutation(
-            "mutation UserSetRaiseHand($raiseHand: Boolean!) { userSetRaiseHand(raiseHand: $raiseHand) }",
-            json!({ "raiseHand": raised }),
+            "mutation UserSetRaiseHand($raiseHand: Boolean!, $userId: String) { userSetRaiseHand(raiseHand: $raiseHand, userId: $userId) }",
+            json!({
+                "raiseHand": raised,
+                "userId": user_id,
+            }),
         )
         .await?;
         Ok(())
@@ -778,9 +786,10 @@ impl BbbClient {
         &self,
         req: BbbCreateBreakoutRoomsRequest,
     ) -> Result<()> {
+        let is_v4 = self.shared.read().await.server_version.generation == BbbGeneration::V4;
         let rooms: Vec<Value> = (1..=req.room_count.max(1))
             .map(|seq| {
-                let name = req
+                let short_name = req
                     .room_names
                     .get((seq - 1) as usize)
                     .cloned()
@@ -792,50 +801,85 @@ impl BbbClient {
                     .map(|(_, uid)| uid.clone())
                     .collect();
                 json!({
-                    "name": name,
+                    "name": short_name,
+                    "shortName": short_name,
                     "sequence": seq,
                     "isDefaultName": req.room_names.is_empty(),
                     "freeJoin": req.free_join,
                     "users": users,
+                    "captureNotesFilename": format!("Room_{seq}_Notes"),
+                    "captureSlidesFilename": format!("Room_{seq}_Slides"),
                 })
             })
             .collect();
 
-        self.execute_mutation(
-            "mutation BreakoutRoomCreate($durationInMinutes: Int!, $record: Boolean!, $rooms: [BreakoutRoomInput!]!) { breakoutRoomCreate(durationInMinutes: $durationInMinutes, record: $record, captureNotes: false, captureSlides: false, sendInviteToModerators: false, rooms: $rooms) }",
-            json!({
-                "durationInMinutes": req.duration_minutes,
-                "record": req.record,
-                "rooms": rooms,
-            }),
-        )
-        .await?;
+        if is_v4 {
+            self.execute_mutation(
+                "mutation BreakoutRoomCreate($record: Boolean!, $captureNotes: Boolean!, $captureSlides: Boolean!, $durationInSeconds: Int!, $sendInviteToModerators: Boolean!, $inheritLockSettings: Boolean!, $rooms: [BreakoutRoom]!) { breakoutRoomCreate(record: $record, captureNotes: $captureNotes, captureSlides: $captureSlides, durationInSeconds: $durationInSeconds, sendInviteToModerators: $sendInviteToModerators, inheritLockSettings: $inheritLockSettings, rooms: $rooms) }",
+                json!({
+                    "record": req.record,
+                    "captureNotes": false,
+                    "captureSlides": false,
+                    "durationInSeconds": req.duration_minutes.saturating_mul(60),
+                    "sendInviteToModerators": false,
+                    "inheritLockSettings": false,
+                    "rooms": rooms,
+                }),
+            )
+            .await?;
+        } else {
+            self.execute_mutation(
+                "mutation BreakoutRoomCreate($record: Boolean!, $captureNotes: Boolean!, $captureSlides: Boolean!, $durationInMinutes: Int!, $sendInviteToModerators: Boolean!, $inheritLockSettings: Boolean!, $rooms: [BreakoutRoom]!) { breakoutRoomCreate(record: $record, captureNotes: $captureNotes, captureSlides: $captureSlides, durationInMinutes: $durationInMinutes, sendInviteToModerators: $sendInviteToModerators, inheritLockSettings: $inheritLockSettings, rooms: $rooms) }",
+                json!({
+                    "record": req.record,
+                    "captureNotes": false,
+                    "captureSlides": false,
+                    "durationInMinutes": req.duration_minutes,
+                    "sendInviteToModerators": false,
+                    "inheritLockSettings": false,
+                    "rooms": rooms,
+                }),
+            )
+            .await?;
+        }
         Ok(())
     }
 
     pub async fn join_breakout_room(&self, room_id: &str) -> Result<(String, String)> {
         let resp = self
             .execute_mutation(
-                "mutation BreakoutRoomRequestJoinUrl($breakoutRoomId: String!) { breakoutRoomRequestJoinUrl(breakoutRoomId: $breakoutRoomId) }",
-                json!({ "breakoutRoomId": room_id }),
+                "mutation BreakoutRoomRequestJoinUrl($breakoutRoomMeetingId: String!) { breakoutRoomRequestJoinUrl(breakoutRoomMeetingId: $breakoutRoomMeetingId) }",
+                json!({ "breakoutRoomMeetingId": room_id }),
             )
             .await?;
 
-        let join_url = resp
+        // Official BBB 3.0 & 4.0 return `Boolean` (`true`) from `breakoutRoomRequestJoinUrl`
+        // and deliver the actual `joinURL` asynchronously on the `breakoutRoom` subscription.
+        // Also support a direct string return for lightweight mocks.
+        let mut join_url = resp
             .pointer("/data/breakoutRoomRequestJoinUrl")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let (room_name, fallback_url) = {
-            let s = self.shared.read().await;
-            s.breakout_rooms
-                .iter()
-                .find(|r| r.id == room_id)
-                .map(|r| (r.name.clone(), r.join_url.clone()))
-                .unwrap_or_else(|| (room_id.to_string(), None))
-        };
+        let mut room_name = room_id.to_string();
+        for attempt in 0..30 {
+            {
+                let s = self.shared.read().await;
+                if let Some(r) = s.breakout_rooms.iter().find(|r| r.id == room_id) {
+                    room_name = r.name.clone();
+                    if join_url.is_none() && r.join_url.is_some() {
+                        join_url = r.join_url.clone();
+                    }
+                }
+            }
+            if join_url.is_some() || attempt == 29 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
         let url = join_url
-            .or(fallback_url)
             .ok_or_else(|| BbbError::Breakout(format!("No join URL returned for room {room_id}")))?;
 
         self.shared.write().await.active_breakout_id = Some(room_id.to_string());
@@ -865,11 +909,32 @@ impl BbbClient {
     }
 
     pub async fn extend_breakout_rooms(&self, extra_minutes: u32) -> Result<()> {
-        self.execute_mutation(
-            "mutation BreakoutRoomExtendTime($extraMinutes: Int!) { breakoutRoomExtendTime(extraMinutes: $extraMinutes) }",
-            json!({ "extraMinutes": extra_minutes }),
-        )
-        .await?;
+        let (is_v4, base_remaining_secs) = {
+            let s = self.shared.read().await;
+            let rem = s
+                .breakout_rooms
+                .first()
+                .and_then(|r| r.remaining_secs)
+                .or_else(|| compute_breakout_remaining_secs(s.breakout_duration_secs, s.breakout_started_at))
+                .or(s.breakout_duration_secs)
+                .unwrap_or(15 * 60);
+            (s.server_version.generation == BbbGeneration::V4, rem)
+        };
+        let new_total_secs = base_remaining_secs.saturating_add(extra_minutes.saturating_mul(60));
+        if is_v4 {
+            self.execute_mutation(
+                "mutation BreakoutRoomSetTime($timeInSeconds: Int!) { breakoutRoomSetTime(timeInSeconds: $timeInSeconds) }",
+                json!({ "timeInSeconds": new_total_secs }),
+            )
+            .await?;
+        } else {
+            let new_total_mins = new_total_secs.div_ceil(60).max(1);
+            self.execute_mutation(
+                "mutation BreakoutRoomSetTime($timeInMinutes: Int!) { breakoutRoomSetTime(timeInMinutes: $timeInMinutes) }",
+                json!({ "timeInMinutes": new_total_mins }),
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -882,16 +947,33 @@ impl BbbClient {
         Ok(())
     }
 
+    async fn ensure_presenter_if_moderator(&self) {
+        let maybe_uid = {
+            let s = self.shared.read().await;
+            if s.is_moderator && !s.is_presenter {
+                s.self_user_id.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(uid) = maybe_uid {
+            let _ = self.set_presenter(&uid).await;
+        }
+    }
+
     pub async fn create_poll(&self, question: &str, options: Vec<String>) -> Result<()> {
+        self.ensure_presenter_if_moderator().await;
         self.execute_mutation(
-            "mutation PollCreate($pollType: String!, $pollId: String!, $secretPoll: Boolean!, $question: String!, $isMultipleResponse: Boolean!, $answers: [String!]!) { pollCreate(pollType: $pollType, pollId: $pollId, secretPoll: $secretPoll, question: $question, isMultipleResponse: $isMultipleResponse, answers: $answers) }",
+            "mutation PollCreate($pollType: String!, $pollId: String!, $secretPoll: Boolean!, $question: String!, $multipleResponse: Boolean!, $quiz: Boolean!, $answers: [String]!, $correctAnswer: String) { pollCreate(pollType: $pollType, pollId: $pollId, secretPoll: $secretPoll, question: $question, multipleResponse: $multipleResponse, quiz: $quiz, answers: $answers, correctAnswer: $correctAnswer) }",
             json!({
                 "pollType": "CUSTOM",
                 "pollId": format!("poll-{}", Uuid::new_v4()),
                 "secretPoll": false,
                 "question": question,
-                "isMultipleResponse": false,
+                "multipleResponse": false,
+                "quiz": false,
                 "answers": options,
+                "correctAnswer": "",
             }),
         )
         .await?;
@@ -900,7 +982,7 @@ impl BbbClient {
 
     pub async fn vote_poll(&self, poll_id: &str, option_ids: Vec<u32>) -> Result<()> {
         self.execute_mutation(
-            "mutation PollSubmitUserVote($pollId: String!, $answerIds: [Int!]!) { pollSubmitUserVote(pollId: $pollId, answerIds: $answerIds) }",
+            "mutation PollSubmitVote($pollId: String!, $answerIds: [Int]!) { pollSubmitUserVote(pollId: $pollId, answerIds: $answerIds) }",
             json!({
                 "pollId": poll_id,
                 "answerIds": option_ids,
@@ -911,15 +993,17 @@ impl BbbClient {
     }
 
     pub async fn publish_poll_results(&self, poll_id: &str) -> Result<()> {
+        self.ensure_presenter_if_moderator().await;
         self.execute_mutation(
-            "mutation PollPublishResult($pollId: String!) { pollPublishResult(pollId: $pollId) }",
-            json!({ "pollId": poll_id }),
+            "mutation PollPublishResult($pollId: String!, $showAnswer: Boolean) { pollPublishResult(pollId: $pollId, showAnswer: $showAnswer) }",
+            json!({ "pollId": poll_id, "showAnswer": false }),
         )
         .await?;
         Ok(())
     }
 
     pub async fn cancel_poll(&self) -> Result<()> {
+        self.ensure_presenter_if_moderator().await;
         self.execute_mutation("mutation PollCancel { pollCancel }", json!({}))
             .await?;
         Ok(())
@@ -1175,13 +1259,18 @@ async fn handle_graphql_frame(
                 for (op_name, query, vars) in [
                     (
                         "UserListSubscription",
-                        "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter raiseHand voice { joined listenOnly deafened } cameras { streamId } } }",
+                        "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter raiseHand voice { joined listenOnly deafened muted } cameras { streamId } } }",
                         json!({}),
                     ),
                     (
                         "chatMessages",
-                        "subscription chatMessages($limit: Int!, $offset: Int!) { chat_message_public(limit: $limit, offset: $offset, order_by: [{createdAt: asc}]) { messageId message messageType senderName createdAt user { userId name } } }",
+                        "subscription chatMessages($limit: Int!, $offset: Int!) { chat_message_public(limit: $limit, offset: $offset, order_by: [{createdAt: asc}]) { messageId message messageType senderId senderName createdAt user { userId name } } }",
                         json!({ "limit": 50, "offset": 0 }),
+                    ),
+                    (
+                        "IsTyping",
+                        "subscription IsTyping { user_typing_public(order_by: {startedTypingAt: asc}, limit: 4) { chatId userId user { name } } }",
+                        json!({}),
                     ),
                     (
                         "CurrentPresentationPagesSubscription",
@@ -1200,7 +1289,7 @@ async fn handle_graphql_frame(
                     ),
                     (
                         "MeetingSubscription",
-                        "subscription MeetingSubscription { meeting { meetingId voiceSettings { voiceConf } audioBridge cameraBridge screenShareBridge breakoutRoomsCommonProperties { durationInSeconds freeJoin } } }",
+                        "subscription MeetingSubscription { meeting { meetingId voiceSettings { voiceConf } audioBridge cameraBridge screenShareBridge breakoutRoomsCommonProperties { durationInSeconds freeJoin startedAt } } }",
                         json!({}),
                     ),
                     (
@@ -1388,19 +1477,57 @@ async fn handle_graphql_frame(
         }
     }
 
-    // 4. `user_typing_public`
+    // 4. `user_typing_public` (official BBB `IsTyping` pushes active typers list without `isTyping` bool)
     if let Some(typers) = data.get("user_typing_public").and_then(Value::as_array) {
-        for t in typers {
-            let name = t
-                .pointer("/user/name")
-                .and_then(Value::as_str)
-                .unwrap_or("Someone")
-                .to_string();
-            let is_typing = t.get("isTyping").and_then(Value::as_bool).unwrap_or(true);
-            let _ = events_tx.send(BbbEvent::TypingStatus {
-                participant_name: name,
-                is_typing,
-            });
+        let mut events_to_send = Vec::new();
+        {
+            let mut s = shared.write().await;
+            let self_uid = s.self_user_id.clone();
+            let mut current_typers: HashMap<String, String> = HashMap::new();
+            for t in typers {
+                let uid = t
+                    .get("userId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = t
+                    .pointer("/user/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Someone")
+                    .to_string();
+                if let Some(explicit) = t.get("isTyping").and_then(Value::as_bool) {
+                    events_to_send.push(BbbEvent::TypingStatus {
+                        participant_name: name,
+                        is_typing: explicit,
+                    });
+                    continue;
+                }
+                if !uid.is_empty() && self_uid.as_deref() == Some(uid.as_str()) {
+                    continue;
+                }
+                let key = if uid.is_empty() { name.clone() } else { uid };
+                current_typers.insert(key, name);
+            }
+            for (k, prev_name) in &s.active_typers {
+                if !current_typers.contains_key(k) {
+                    events_to_send.push(BbbEvent::TypingStatus {
+                        participant_name: prev_name.clone(),
+                        is_typing: false,
+                    });
+                }
+            }
+            for (k, name) in &current_typers {
+                if !s.active_typers.contains_key(k) {
+                    events_to_send.push(BbbEvent::TypingStatus {
+                        participant_name: name.clone(),
+                        is_typing: true,
+                    });
+                }
+            }
+            s.active_typers = current_typers;
+        }
+        for ev in events_to_send {
+            let _ = events_tx.send(ev);
         }
     }
 
@@ -1518,8 +1645,17 @@ async fn handle_graphql_frame(
         }
     }
 
-    // 7. `breakoutRoom`
+    // 7. `breakoutRoom` (enriched with `meeting.breakoutRoomsCommonProperties`)
     if let Some(rooms_val) = data.get("breakoutRoom").and_then(Value::as_array) {
+        let (common_dur, common_started, common_free) = {
+            let s = shared.read().await;
+            (
+                s.breakout_duration_secs,
+                s.breakout_started_at,
+                s.breakout_free_join,
+            )
+        };
+        let computed_rem = compute_breakout_remaining_secs(common_dur, common_started);
         let mut rooms = Vec::new();
         for r in rooms_val {
             let Some(rid) = r
@@ -1538,12 +1674,19 @@ async fn handle_graphql_frame(
             let duration_secs = r
                 .get("durationInSeconds")
                 .and_then(Value::as_u64)
-                .unwrap_or(900) as u32;
+                .map(|v| v as u32)
+                .or(common_dur)
+                .unwrap_or(900);
             let remaining_secs = r
                 .get("timeRemaining")
                 .and_then(Value::as_u64)
-                .map(|v| v as u32);
-            let is_free_join = r.get("isFreeJoin").and_then(Value::as_bool).unwrap_or(true);
+                .map(|v| v as u32)
+                .or(computed_rem);
+            let is_free_join = r
+                .get("isFreeJoin")
+                .and_then(Value::as_bool)
+                .or(common_free)
+                .unwrap_or(true);
             let join_url = r
                 .get("joinURL")
                 .and_then(Value::as_str)
@@ -1618,6 +1761,24 @@ async fn handle_graphql_frame(
                 if b != BbbMediaBridge::Unknown && s.media_bridges.screenshare != b {
                     s.media_bridges.screenshare = b;
                     updated = true;
+                }
+            }
+            if let Some(bcp) = m.get("breakoutRoomsCommonProperties")
+                && !bcp.is_null()
+            {
+                if let Some(dur) = bcp.get("durationInSeconds").and_then(Value::as_u64) {
+                    s.breakout_duration_secs = Some(dur as u32);
+                }
+                if let Some(fj) = bcp.get("freeJoin").and_then(Value::as_bool) {
+                    s.breakout_free_join = Some(fj);
+                }
+                if let Some(st) = bcp
+                    .get("startedAt")
+                    .and_then(Value::as_str)
+                    .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                {
+                    s.breakout_started_at = Some(st);
                 }
             }
             if updated {
@@ -1837,6 +1998,18 @@ async fn detect_server_version(http: &Client, origin: &str) -> BbbServerVersion 
         return ver;
     }
     BbbServerVersion::default()
+}
+
+fn compute_breakout_remaining_secs(
+    duration_secs: Option<u32>,
+    started_at: Option<DateTime<Utc>>,
+) -> Option<u32> {
+    let dur = duration_secs?;
+    let Some(start) = started_at else {
+        return Some(dur);
+    };
+    let elapsed = (Utc::now() - start).num_seconds().max(0) as u32;
+    Some(dur.saturating_sub(elapsed))
 }
 
 fn urlencoding_simple(s: &str) -> String {

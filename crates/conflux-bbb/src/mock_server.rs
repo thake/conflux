@@ -6,7 +6,7 @@
 //! - Waiting room (`WAIT` -> `ALLOW` or `DENY`), participant roster, public chat & typing
 //! - Read-only presentation slide + `tldraw` v2 whiteboard annotations
 //! - Full interactive **Breakout Rooms** (`breakoutRoomCreate`, `breakoutRoomRequestJoinUrl`,
-//!   `breakoutRoomExtendTime`, `breakoutRoomSendMessageToAll`, `breakoutRoomEndAll`).
+//!   `breakoutRoomSetTime`, `breakoutRoomSendMessageToAll`, `breakoutRoomEndAll`).
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
@@ -744,11 +744,17 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                                 "type": "next",
                                 "payload": { "data": { "chatSendMessage": true } }
                             }).to_string().into())).await;
-                        } else if query.contains("userSetTyping") {
+                        } else if query.contains("chatSetTyping") {
                             let _ = sink.send(Message::Text(json!({
                                 "id": id,
                                 "type": "next",
-                                "payload": { "data": { "userSetTyping": true } }
+                                "payload": { "data": { "chatSetTyping": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("userSetPresenter") {
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "userSetPresenter": true } }
                             }).to_string().into())).await;
                         } else if query.contains("userSetRaiseHand") {
                             let raised = vars.get("raiseHand").and_then(Value::as_bool).unwrap_or(false);
@@ -758,24 +764,49 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                                 "payload": { "data": { "userSetRaiseHand": raised } }
                             }).to_string().into())).await;
                         } else if query.contains("breakoutRoomCreate") {
-                            let dur_min = vars.get("durationInMinutes").and_then(Value::as_u64).unwrap_or(15) as u32;
+                            // Strictly enforce official BBB 3.0 (`durationInMinutes`) / 4.0 (`durationInSeconds`) + `inheritLockSettings` + `[BreakoutRoom]!` fields
+                            let dur_secs = if cfg.mode == BbbMockServerMode::V4LiveKit {
+                                vars.get("durationInSeconds").and_then(Value::as_u64)
+                            } else {
+                                vars.get("durationInMinutes").and_then(Value::as_u64).map(|m| m * 60)
+                            };
+                            let has_lock_flag = vars.get("inheritLockSettings").and_then(Value::as_bool).is_some();
                             let rooms_in = vars.get("rooms").and_then(Value::as_array).cloned().unwrap_or_default();
+                            let rooms_valid = !rooms_in.is_empty() && rooms_in.iter().all(|r| {
+                                r.get("shortName").and_then(Value::as_str).is_some()
+                                    && r.get("captureNotesFilename").and_then(Value::as_str).is_some()
+                                    && r.get("captureSlidesFilename").and_then(Value::as_str).is_some()
+                            });
+                            if dur_secs.is_none() || !has_lock_flag || !rooms_valid || !query.contains("[BreakoutRoom]!") {
+                                let _ = sink.send(Message::Text(json!({
+                                    "id": id,
+                                    "type": "error",
+                                    "payload": [{ "message": "Invalid breakoutRoomCreate schema for BBB 3.0/4.0" }]
+                                }).to_string().into())).await;
+                                continue;
+                            }
+                            let dur_secs = dur_secs.unwrap_or(900) as u32;
                             {
                                 let mut s = state.write().await;
                                 s.breakout_rooms.clear();
                                 for (idx, r) in rooms_in.iter().enumerate() {
                                     let seq = (idx + 1) as u32;
-                                    let rname = r.get("name").and_then(Value::as_str).unwrap_or("Room").to_string();
+                                    let rname = r.get("shortName")
+                                        .or_else(|| r.get("name"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Room")
+                                        .to_string();
                                     let free = r.get("freeJoin").and_then(Value::as_bool).unwrap_or(true);
                                     let rid = format!("br-{seq}");
                                     s.breakout_rooms.push(json!({
-                                        "breakoutRoomId": rid,
+                                        "breakoutRoomMeetingId": rid,
                                         "shortName": rname,
                                         "sequence": seq,
-                                        "durationInSeconds": dur_min * 60,
-                                        "timeRemaining": dur_min * 60,
+                                        "durationInSeconds": dur_secs,
+                                        "timeRemaining": dur_secs,
                                         "isFreeJoin": free,
-                                        "joinURL": format!("{base_url}/html5client/?sessionToken=breakout-{rid}"),
+                                        "isUserCurrentlyInRoom": false,
+                                        "joinURL": Value::Null,
                                         "participants": []
                                     }));
                                 }
@@ -787,42 +818,63 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                                 "payload": { "data": { "breakoutRoomCreate": true } }
                             }).to_string().into())).await;
                         } else if query.contains("breakoutRoomRequestJoinUrl") {
-                            let rid = vars.get("breakoutRoomId").and_then(Value::as_str).unwrap_or("br-1");
+                            let Some(rid) = vars.get("breakoutRoomMeetingId").and_then(Value::as_str) else {
+                                let _ = sink.send(Message::Text(json!({
+                                    "id": id,
+                                    "type": "error",
+                                    "payload": [{ "message": "Missing breakoutRoomMeetingId argument" }]
+                                }).to_string().into())).await;
+                                continue;
+                            };
                             let join_url = format!("{base_url}/html5client/?sessionToken=breakout-{rid}");
                             {
                                 let mut s = state.write().await;
                                 for r in &mut s.breakout_rooms {
-                                    if r.get("breakoutRoomId").and_then(Value::as_str) == Some(rid)
-                                        && let Some(arr) = r.get_mut("participants").and_then(Value::as_array_mut)
-                                    {
-                                        arr.push(json!({
-                                            "userId": user_id,
-                                            "user": { "name": display_name }
-                                        }));
+                                    if r.get("breakoutRoomMeetingId").and_then(Value::as_str) == Some(rid) {
+                                        r["joinURL"] = json!(join_url);
+                                        r["isUserCurrentlyInRoom"] = json!(true);
+                                        if let Some(arr) = r.get_mut("participants").and_then(Value::as_array_mut) {
+                                            arr.push(json!({
+                                                "userId": user_id,
+                                                "user": { "name": display_name }
+                                            }));
+                                        }
                                     }
                                 }
                                 let _ = s.change_tx.send(());
                             }
+                            // Real BBB 3.0/4.0 returns Boolean `true` and delivers `joinURL` on the `breakoutRoom` subscription
                             let _ = sink.send(Message::Text(json!({
                                 "id": id,
                                 "type": "next",
-                                "payload": { "data": { "breakoutRoomRequestJoinUrl": join_url } }
+                                "payload": { "data": { "breakoutRoomRequestJoinUrl": true } }
                             }).to_string().into())).await;
-                        } else if query.contains("breakoutRoomExtendTime") {
-                            let extra = vars.get("extraMinutes").and_then(Value::as_u64).unwrap_or(5);
+                        } else if query.contains("breakoutRoomSetTime") {
+                            let new_secs = if cfg.mode == BbbMockServerMode::V4LiveKit {
+                                vars.get("timeInSeconds").and_then(Value::as_u64)
+                            } else {
+                                vars.get("timeInMinutes").and_then(Value::as_u64).map(|m| m * 60)
+                            };
+                            let Some(new_secs) = new_secs else {
+                                let _ = sink.send(Message::Text(json!({
+                                    "id": id,
+                                    "type": "error",
+                                    "payload": [{ "message": "Invalid breakoutRoomSetTime variable for BBB 3.0/4.0" }]
+                                }).to_string().into())).await;
+                                continue;
+                            };
                             {
                                 let mut s = state.write().await;
                                 for r in &mut s.breakout_rooms {
-                                    if let Some(cur) = r.get("timeRemaining").and_then(Value::as_u64) {
-                                        r["timeRemaining"] = json!(cur + extra * 60);
-                                    }
+                                    r["timeRemaining"] = json!(new_secs);
+                                    r["durationInSeconds"] = json!(new_secs);
                                 }
                                 let _ = s.change_tx.send(());
                             }
                             let _ = sink.send(Message::Text(json!({
                                 "id": id,
                                 "type": "next",
-                                "payload": { "data": { "breakoutRoomExtendTime": true } }
+                                "payload": { "data": { "breakoutRoomSetTime": true } }
                             }).to_string().into())).await;
                         } else if query.contains("breakoutRoomSendMessageToAll") {
                             let msg = vars.get("message").and_then(Value::as_str).unwrap_or("").to_string();
@@ -844,6 +896,16 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                                 "payload": { "data": { "breakoutRoomEndAll": true } }
                             }).to_string().into())).await;
                         } else if query.contains("pollCreate") {
+                            if vars.get("multipleResponse").and_then(Value::as_bool).is_none()
+                                || vars.get("quiz").and_then(Value::as_bool).is_none()
+                            {
+                                let _ = sink.send(Message::Text(json!({
+                                    "id": id,
+                                    "type": "error",
+                                    "payload": [{ "message": "Invalid pollCreate schema: requires multipleResponse & quiz" }]
+                                }).to_string().into())).await;
+                                continue;
+                            }
                             let pid = vars.get("pollId").and_then(Value::as_str).unwrap_or("poll-1").to_string();
                             let question = vars.get("question").and_then(Value::as_str).unwrap_or("Quick Poll").to_string();
                             let raw_answers: Vec<String> = vars
