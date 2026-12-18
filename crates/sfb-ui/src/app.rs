@@ -3,6 +3,8 @@ use crate::chat::{
     update_typing_label,
 };
 use crate::config::UserSettings;
+use crate::meeting_view::MeetingView;
+use crate::prejoin_view::{LobbyView, PreJoinView};
 use crate::snapshot_demo::{
     capture_window_snapshot, load_demo_portrait, make_demo_screen_texture,
 };
@@ -12,18 +14,17 @@ use crate::state::{
     UiMsg,
 };
 use crate::theme::{
-    initials_for, load_app_css, make_dock_button, set_dock_btn_state, set_header_status,
-    set_self_pip_speaking, DockStyle, StatusKind,
+    load_app_css, set_dock_btn_state, set_header_status, set_self_pip_speaking, DockStyle,
+    StatusKind,
 };
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, ContentFit, DropDown,
-    EmojiChooser, Entry, EventControllerKey, EventControllerMotion, HeaderBar, Label, ListBox,
-    MenuButton, Orientation, Overflow, Overlay, Paned, Picture, Popover, ProgressBar,
-    ScrolledWindow, Separator, Spinner, Stack, StackTransitionType, StringList, TextView, WrapMode,
+    Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, DropDown, Entry,
+    EventControllerKey, HeaderBar, Label, MenuButton, Orientation, Popover, ProgressBar, Separator,
+    Stack, StackTransitionType, StringList, TextView,
 };
 use sfb_core::{
     activate_av_bridges, renegotiate_av_video, run_appsharing_session, start_av_negotiation,
@@ -322,651 +323,62 @@ pub fn build_ui(
     }
 
     // --- 1. Join Screen ("Green Room" two-column layout) ---
-    let join_outer = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(32)
-        .halign(gtk4::Align::Center)
-        .valign(gtk4::Align::Center)
-        .margin_top(32)
-        .margin_bottom(32)
-        .margin_start(40)
-        .margin_end(40)
-        .build();
-
-    // Left column: Pre-join camera & audio preview ("Green Room")
-    let preview_col = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(12)
-        .width_request(420)
-        .build();
-    let prejoin_picture = Picture::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .can_shrink(true)
-        .content_fit(ContentFit::Cover)
-        .build();
-    let prejoin_placeholder = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(10)
-        .halign(gtk4::Align::Center)
-        .valign(gtk4::Align::Center)
-        .build();
-    let prejoin_avatar = Label::builder()
-        .label("LG")
-        .halign(gtk4::Align::Center)
-        .css_classes(["avatar-circle", "avatar-c0"])
-        .build();
-    let prejoin_hint = Label::builder()
-        .label("Camera is off")
-        .css_classes(["preview-hint"])
-        .build();
-    prejoin_placeholder.append(&prejoin_avatar);
-    prejoin_placeholder.append(&prejoin_hint);
-
-    let prejoin_overlay = Overlay::builder()
-        .width_request(420)
-        .height_request(248)
-        .overflow(Overflow::Hidden)
-        .css_classes(["preview-card"])
-        .build();
-    prejoin_overlay.set_child(Some(&prejoin_picture));
-    prejoin_overlay.add_overlay(&prejoin_placeholder);
-
-    let prejoin_pill = Label::builder()
-        .label("Preview")
-        .halign(gtk4::Align::Start)
-        .valign(gtk4::Align::End)
-        .margin_start(10)
-        .margin_bottom(10)
-        .css_classes(["name-pill"])
-        .build();
-    prejoin_overlay.add_overlay(&prejoin_pill);
-
-    let prejoin_controls = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(10)
-        .halign(gtk4::Align::Center)
-        .build();
-    let prejoin_cam_btn = make_dock_button(
-        "camera-disabled-symbolic",
-        "Camera Off",
-        "Preview your camera before joining",
-        DockStyle::Danger,
-    );
-    let prejoin_mic_btn = make_dock_button(
-        if loaded_settings.join_muted {
-            "microphone-disabled-symbolic"
-        } else {
-            "audio-input-microphone-symbolic"
-        },
-        if loaded_settings.join_muted {
-            "Join Muted"
-        } else {
-            "Mic Ready"
-        },
-        "Click to toggle whether you join muted",
-        if loaded_settings.join_muted {
-            DockStyle::Danger
-        } else {
-            DockStyle::Normal
-        },
-    );
-    prejoin_controls.append(&prejoin_mic_btn);
-    prejoin_controls.append(&prejoin_cam_btn);
-
-    preview_col.append(&prejoin_overlay);
-    preview_col.append(&prejoin_controls);
-
-    // Right column: Meeting link + guest display name + actions
-    let join_box = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(12)
-        .valign(gtk4::Align::Center)
-        .width_request(400)
-        .css_classes(["join-card"])
-        .build();
-
-    let title = Label::builder()
-        .label("Join Meeting")
-        .css_classes(["title-1"])
-        .xalign(0.0)
-        .build();
-    let subtitle = Label::builder()
-        .label("Skype for Business — Native Linux Client")
-        .css_classes(["dim-label"])
-        .xalign(0.0)
-        .margin_bottom(6)
-        .build();
-
-    let url_label = Label::builder()
-        .label("Meeting Link")
-        .css_classes(["caption-heading"])
-        .xalign(0.0)
-        .build();
-    let url_row = GtkBox::new(Orientation::Horizontal, 6);
-    let url_entry = Entry::builder()
-        .placeholder_text("https://meet.company.com/organizer/MEETINGID")
-        .hexpand(true)
-        .build();
-    if let Some(url) = initial_url {
-        url_entry.set_text(&url);
-    }
-    let recent_popover = Popover::new();
-    let recent_box = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(4)
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(6)
-        .margin_end(6)
-        .width_request(340)
-        .build();
-    if loaded_settings.recent_meetings.is_empty() {
-        recent_box.append(
-            &Label::builder()
-                .label("No recent meetings yet")
-                .css_classes(["dim-label"])
-                .build(),
-        );
-    } else {
-        for url in &loaded_settings.recent_meetings {
-            let item = Button::builder()
-                .label(url)
-                .css_classes(["flat"])
-                .build();
-            let u = url.clone();
-            let entry_c = url_entry.clone();
-            let pop_c = recent_popover.clone();
-            item.connect_clicked(move |_| {
-                entry_c.set_text(&u);
-                pop_c.popdown();
-            });
-            recent_box.append(&item);
-        }
-    }
-    recent_popover.set_child(Some(&recent_box));
-    let recent_btn = MenuButton::builder()
-        .icon_name("document-open-recent-symbolic")
-        .popover(&recent_popover)
-        .tooltip_text("Recent meetings")
-        .visible(!loaded_settings.recent_meetings.is_empty())
-        .build();
-    url_row.append(&url_entry);
-    url_row.append(&recent_btn);
-
-    let name_label = Label::builder()
-        .label("Display Name")
-        .css_classes(["caption-heading"])
-        .xalign(0.0)
-        .build();
-    let name_entry = Entry::builder()
-        .placeholder_text("Your guest display name")
-        .text(&loaded_settings.display_name)
-        .build();
-
-    let join_actions = GtkBox::new(Orientation::Horizontal, 8);
-    join_actions.set_margin_top(6);
-    let probe_btn = Button::with_label("Check Link");
-    let join_btn = Button::builder()
-        .label("Join Now")
-        .css_classes(["suggested-action"])
-        .hexpand(true)
-        .build();
-    join_actions.append(&probe_btn);
-    join_actions.append(&join_btn);
-
-    let join_status = Label::builder()
-        .wrap(true)
-        .xalign(0.0)
-        .css_classes(["dim-label"])
-        .label("Enter a meeting URL above and verify your camera & audio on the left.")
-        .build();
-
-    join_box.append(&title);
-    join_box.append(&subtitle);
-    join_box.append(&url_label);
-    join_box.append(&url_row);
-    join_box.append(&name_label);
-    join_box.append(&name_entry);
-    join_box.append(&join_actions);
-    join_box.append(&join_status);
-
-    join_outer.append(&preview_col);
-    join_outer.append(&join_box);
-    stack.add_named(&join_outer, Some("join"));
-
-    // Keep pre-join avatar initials synced with Display Name entry
-    {
-        let prejoin_avatar_c = prejoin_avatar.clone();
-        name_entry.connect_changed(move |e| {
-            prejoin_avatar_c.set_label(&initials_for(&e.text()));
-        });
-    }
+    let prejoin = PreJoinView::new(&loaded_settings, initial_url);
+    stack.add_named(&prejoin.root, Some("join"));
+    let PreJoinView {
+        prejoin_picture,
+        prejoin_placeholder,
+        prejoin_cam_btn,
+        prejoin_mic_btn,
+        url_entry,
+        name_entry,
+        probe_btn,
+        join_btn,
+        join_status,
+        ..
+    } = prejoin;
 
     // --- 2. Lobby Screen ---
-    let lobby_box = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(16)
-        .halign(gtk4::Align::Center)
-        .valign(gtk4::Align::Center)
-        .css_classes(["join-card"])
-        .width_request(420)
-        .build();
-    let spinner = Spinner::builder()
-        .spinning(true)
-        .width_request(48)
-        .height_request(48)
-        .build();
-    let lobby_title = Label::builder()
-        .label("Waiting in the Lobby")
-        .css_classes(["title-2"])
-        .build();
-    let lobby_label = Label::builder()
-        .label("Someone in the meeting will let you in soon...")
-        .css_classes(["dim-label"])
-        .wrap(true)
-        .justify(gtk4::Justification::Center)
-        .build();
-    let lobby_cancel_btn = make_dock_button(
-        "call-stop-symbolic",
-        "Leave Lobby",
-        "Cancel waiting and return to join screen",
-        DockStyle::Leave,
-    );
-    lobby_cancel_btn.set_halign(gtk4::Align::Center);
-    lobby_box.append(&spinner);
-    lobby_box.append(&lobby_title);
-    lobby_box.append(&lobby_label);
-    lobby_box.append(&lobby_cancel_btn);
-    stack.add_named(&lobby_box, Some("lobby"));
+    let lobby = LobbyView::new();
+    stack.add_named(&lobby.root, Some("lobby"));
+    let LobbyView {
+        lobby_label,
+        lobby_cancel_btn,
+        ..
+    } = lobby;
 
     // --- 3. Active Meeting Screen ---
-    let meeting_root = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(0)
-        .css_classes(["meeting-root"])
-        .build();
-    let paned = Paned::builder()
-        .orientation(Orientation::Horizontal)
-        .vexpand(true)
-        .wide_handle(true)
-        .resize_start_child(true)
-        .resize_end_child(false)
-        .shrink_start_child(true)
-        .shrink_end_child(true)
-        .position(820)
-        .build();
-
-    // Dynamic dark stage container rebuilt according to selected LayoutMode
-    let stage_container = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .hexpand(true)
-        .vexpand(true)
-        .css_classes(["meeting-stage"])
-        .build();
-    let video_picture = Picture::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .can_shrink(true)
-        .content_fit(ContentFit::Contain)
-        .build();
-
-    // Compact rounded self-view PiP strictly clamped to 184x104 regardless of webcam resolution
-    let local_preview_picture = Picture::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .can_shrink(true)
-        .content_fit(ContentFit::Cover)
-        .build();
-    let local_preview_clamp = ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::External)
-        .vscrollbar_policy(gtk4::PolicyType::External)
-        .propagate_natural_width(false)
-        .propagate_natural_height(false)
-        .min_content_width(184)
-        .max_content_width(184)
-        .min_content_height(104)
-        .max_content_height(104)
-        .child(&local_preview_picture)
-        .build();
-    let local_preview_pill = Label::builder()
-        .label("You")
-        .halign(gtk4::Align::Start)
-        .valign(gtk4::Align::End)
-        .margin_start(6)
-        .margin_bottom(6)
-        .css_classes(["name-pill"])
-        .build();
-    let local_preview_hide_btn = Button::builder()
-        .icon_name("window-close-symbolic")
-        .tooltip_text("Hide self-view")
-        .halign(gtk4::Align::End)
-        .valign(gtk4::Align::Start)
-        .margin_end(6)
-        .margin_top(6)
-        .focus_on_click(false)
-        .visible(false)
-        .css_classes(["pip-close-btn"])
-        .build();
-    let local_preview_frame = Overlay::builder()
-        .width_request(184)
-        .height_request(104)
-        .halign(gtk4::Align::End)
-        .valign(gtk4::Align::End)
-        .margin_end(14)
-        .margin_bottom(14)
-        .overflow(Overflow::Hidden)
-        .css_classes(["self-pip"])
-        .visible(false)
-        .build();
-    local_preview_frame.set_child(Some(&local_preview_clamp));
-    local_preview_frame.add_overlay(&local_preview_pill);
-    local_preview_frame.add_overlay(&local_preview_hide_btn);
-    {
-        let pip_motion = EventControllerMotion::new();
-        let hide_enter = local_preview_hide_btn.clone();
-        pip_motion.connect_enter(move |_, _, _| hide_enter.set_visible(true));
-        let hide_leave = local_preview_hide_btn.clone();
-        pip_motion.connect_leave(move |_| hide_leave.set_visible(false));
-        local_preview_frame.add_controller(pip_motion);
-    }
-    {
-        let hide_self_c = hide_self_check.clone();
-        local_preview_hide_btn.connect_clicked(move |_| {
-            hide_self_c.set_active(true);
-        });
-    }
-
-    let exit_fullscreen_btn = make_dock_button(
-        "view-restore-symbolic",
-        "Exit Fullscreen (F11)",
-        "Exit fullscreen mode",
-        DockStyle::Normal,
-    );
-    exit_fullscreen_btn.set_halign(gtk4::Align::End);
-    exit_fullscreen_btn.set_valign(gtk4::Align::Start);
-    exit_fullscreen_btn.set_margin_end(14);
-    exit_fullscreen_btn.set_margin_top(14);
-    exit_fullscreen_btn.set_visible(false);
-
-    let stage_overlay = Overlay::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .margin_top(6)
-        .margin_bottom(8)
-        .margin_start(8)
-        .margin_end(4)
-        .overflow(Overflow::Hidden)
-        .css_classes(["meeting-stage"])
-        .build();
-    stage_overlay.set_child(Some(&stage_container));
-    stage_overlay.add_overlay(&local_preview_frame);
-    stage_overlay.add_overlay(&exit_fullscreen_btn);
-    paned.set_start_child(Some(&stage_overlay));
-
-    // Tabbed Sidebar Drawer: Chat | People
-    let sidebar = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(8)
-        .margin_top(8)
-        .margin_bottom(6)
-        .margin_start(4)
-        .margin_end(8)
-        .width_request(320)
-        .css_classes(["sidebar-drawer"])
-        .build();
-
-    let sidebar_stack = Stack::builder()
-        .transition_type(StackTransitionType::Crossfade)
-        .vexpand(true)
-        .build();
-    let sidebar_header = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(6)
-        .margin_start(4)
-        .build();
-    let sidebar_title = Label::builder()
-        .label("Meeting Chat")
-        .css_classes(["heading"])
-        .xalign(0.0)
-        .hexpand(true)
-        .build();
-    let sidebar_close_btn = Button::builder()
-        .icon_name("window-close-symbolic")
-        .tooltip_text("Close panel")
-        .focus_on_click(false)
-        .css_classes(["flat"])
-        .build();
-    sidebar_header.append(&sidebar_title);
-    sidebar_header.append(&sidebar_close_btn);
-
-    // Chat tab
-    let chat_tab = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(8)
-        .vexpand(true)
-        .build();
-    let chat_list = ListBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .css_classes(["chat-list"])
-        .build();
-    let chat_scroll = ScrolledWindow::builder()
-        .vexpand(true)
-        .child(&chat_list)
-        .build();
-    let chat_input_row = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(6)
-        .valign(gtk4::Align::End)
-        .build();
-    let chat_view = TextView::builder()
-        .wrap_mode(WrapMode::WordChar)
-        .accepts_tab(false)
-        .top_margin(7)
-        .bottom_margin(7)
-        .left_margin(9)
-        .right_margin(9)
-        .hexpand(true)
-        .build();
-    let chat_buffer = chat_view.buffer();
-    let chat_placeholder = Label::builder()
-        .label("Send a message… (Shift+Enter for newline)")
-        .halign(gtk4::Align::Start)
-        .valign(gtk4::Align::Center)
-        .margin_start(10)
-        .css_classes(["dim-label", "chat-placeholder"])
-        .can_target(false)
-        .build();
-    {
-        let ph = chat_placeholder.clone();
-        chat_buffer.connect_changed(move |buf| {
-            ph.set_visible(buf.char_count() == 0);
-        });
-    }
-    let chat_input_scroll = ScrolledWindow::builder()
-        .hexpand(true)
-        .min_content_height(36)
-        .max_content_height(104)
-        .propagate_natural_height(true)
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .css_classes(["chat-input-box"])
-        .child(&chat_view)
-        .build();
-    let chat_input_overlay = Overlay::builder()
-        .hexpand(true)
-        .build();
-    chat_input_overlay.set_child(Some(&chat_input_scroll));
-    chat_input_overlay.add_overlay(&chat_placeholder);
-
-    let emoji_chooser = EmojiChooser::new();
-    {
-        let buf_e = chat_buffer.clone();
-        emoji_chooser.connect_emoji_picked(move |_, emoji| {
-            buf_e.insert_at_cursor(emoji);
-        });
-    }
-    let emoji_btn = MenuButton::builder()
-        .icon_name("face-smile-symbolic")
-        .popover(&emoji_chooser)
-        .tooltip_text("Insert emoji")
-        .valign(gtk4::Align::End)
-        .css_classes(["flat"])
-        .build();
-
-    let chat_send_btn = Button::builder()
-        .icon_name("mail-send-symbolic")
-        .tooltip_text("Send message (Enter)")
-        .valign(gtk4::Align::End)
-        .css_classes(["suggested-action"])
-        .build();
-    chat_input_row.append(&chat_input_overlay);
-    chat_input_row.append(&emoji_btn);
-    chat_input_row.append(&chat_send_btn);
-
-    let typing_label = Label::builder()
-        .label("")
-        .xalign(0.0)
-        .margin_start(6)
-        .visible(false)
-        .css_classes(["dim-label", "typing-indicator"])
-        .build();
-
-    chat_tab.append(&chat_scroll);
-    chat_tab.append(&typing_label);
-    chat_tab.append(&chat_input_row);
-
-    // People tab
-    let participants_list = ListBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .css_classes(["participants-list"])
-        .build();
-    let participants_scroll = ScrolledWindow::builder()
-        .vexpand(true)
-        .child(&participants_list)
-        .build();
-
-    sidebar_stack.add_titled(&chat_tab, Some("chat"), "Chat");
-    sidebar_stack.add_titled(&participants_scroll, Some("people"), "People");
-
-    sidebar.append(&sidebar_header);
-    sidebar.append(&Separator::new(Orientation::Horizontal));
-    sidebar.append(&sidebar_stack);
-    paned.set_end_child(Some(&sidebar));
-
-    // Floating Icon-First Control Dock (overlaid at bottom-center of the dark stage)
-    let controls_wrap = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .halign(gtk4::Align::Center)
-        .valign(gtk4::Align::End)
-        .margin_bottom(14)
-        .build();
-    let controls = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(6)
-        .css_classes(["control-dock"])
-        .build();
-    let mic_btn = make_dock_button(
-        "microphone-disabled-symbolic",
-        "Muted",
-        "Toggle microphone",
-        DockStyle::Danger,
-    );
-    let speaker_btn = make_dock_button(
-        "audio-volume-high-symbolic",
-        "Audio",
-        "Mute or unmute meeting speaker",
-        DockStyle::Normal,
-    );
-    let cam_btn = make_dock_button(
-        "camera-disabled-symbolic",
-        "Camera",
-        "Turn camera on or off",
-        DockStyle::Danger,
-    );
-    let share_btn = make_dock_button(
-        "screen-shared-symbolic",
-        "Share",
-        "Share your screen or window",
-        DockStyle::Normal,
-    );
-    let people_dock_btn = make_dock_button(
-        "system-users-symbolic",
-        "People",
-        "Toggle participant list",
-        DockStyle::Normal,
-    );
-    let sidebar_dock_btn = make_dock_button(
-        "chat-message-new-symbolic",
-        "Chat",
-        "Toggle meeting chat",
-        DockStyle::Active,
-    );
-    let leave_btn = make_dock_button(
-        "call-stop-symbolic",
-        "Leave",
-        "Leave meeting",
-        DockStyle::Leave,
-    );
-
-    controls.append(&mic_btn);
-    controls.append(&speaker_btn);
-    controls.append(&cam_btn);
-    controls.append(&Separator::new(Orientation::Vertical));
-    controls.append(&share_btn);
-    controls.append(&people_dock_btn);
-    controls.append(&sidebar_dock_btn);
-    controls.append(&Separator::new(Orientation::Vertical));
-    controls.append(&leave_btn);
-    controls_wrap.append(&controls);
-    stage_overlay.add_overlay(&controls_wrap);
-
-    // Auto-hide the floating dock after 4s of pointer inactivity on the stage (reappears on move)
-    {
-        let dock_hovered = Rc::new(RefCell::new(false));
-        let last_motion = Rc::new(RefCell::new(std::time::Instant::now()));
-
-        let dock_motion = EventControllerMotion::new();
-        let h_enter = Rc::clone(&dock_hovered);
-        dock_motion.connect_enter(move |_, _, _| *h_enter.borrow_mut() = true);
-        let h_leave = Rc::clone(&dock_hovered);
-        let lm_leave = Rc::clone(&last_motion);
-        dock_motion.connect_leave(move |_| {
-            *h_leave.borrow_mut() = false;
-            *lm_leave.borrow_mut() = std::time::Instant::now();
-        });
-        controls_wrap.add_controller(dock_motion);
-
-        let stage_motion = EventControllerMotion::new();
-        let lm_move = Rc::clone(&last_motion);
-        let dock_show = controls_wrap.clone();
-        let fs_check_ref = fullscreen_check.clone();
-        stage_motion.connect_motion(move |_, _, _| {
-            *lm_move.borrow_mut() = std::time::Instant::now();
-            if !fs_check_ref.is_active() {
-                dock_show.set_visible(true);
-            }
-        });
-        stage_overlay.add_controller(stage_motion);
-
-        let dock_timer = controls_wrap.clone();
-        let h_timer = Rc::clone(&dock_hovered);
-        let lm_timer = Rc::clone(&last_motion);
-        let stack_timer = stack.clone();
-        glib::timeout_add_seconds_local(1, move || {
-            if stack_timer.visible_child_name().as_deref() == Some("meeting")
-                && !*h_timer.borrow()
-                && lm_timer.borrow().elapsed().as_secs() >= 4
-            {
-                dock_timer.set_visible(false);
-            }
-            glib::ControlFlow::Continue
-        });
-    }
-
-    meeting_root.append(&paned);
-    stack.add_named(&meeting_root, Some("meeting"));
+    let meeting = MeetingView::new(&hide_self_check, &fullscreen_check, &stack);
+    stack.add_named(&meeting.root, Some("meeting"));
     stack.set_visible_child_name("join");
+    let MeetingView {
+        stage_container,
+        video_picture,
+        local_preview_picture,
+        local_preview_pill,
+        local_preview_frame,
+        exit_fullscreen_btn,
+        sidebar,
+        sidebar_stack,
+        sidebar_title,
+        sidebar_close_btn,
+        chat_list,
+        chat_scroll,
+        chat_view,
+        chat_buffer,
+        chat_send_btn,
+        typing_label,
+        participants_list,
+        controls_wrap,
+        mic_btn,
+        speaker_btn,
+        cam_btn,
+        share_btn,
+        people_dock_btn,
+        sidebar_dock_btn,
+        leave_btn,
+        ..
+    } = meeting;
 
     // --- Shared State & Async Bridge ---
     let client = Arc::new(Mutex::new(
@@ -980,6 +392,8 @@ pub fn build_ui(
         Arc::new(Mutex::new(HashMap::new()));
     let slot_labels: Arc<Mutex<HashMap<u32, String>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let vsr_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(Mutex::new(None));
     let initial_layout = LayoutMode::from_key(&loaded_settings.default_layout);
     match initial_layout {
         LayoutMode::Gallery => gallery_mode_btn.set_active(true),
@@ -1725,6 +1139,7 @@ pub fn build_ui(
         let sharer_rx_for_media = Arc::clone(&sharer_frame_rx);
         let msis_for_media = Arc::clone(&active_video_msis);
         let slot_labels_for_media = Arc::clone(&slot_labels);
+        let vsr_task_for_media = Arc::clone(&vsr_task);
         let rt_for_media = Arc::clone(&rt);
         let tx_for_media = ui_tx.clone();
         let mic_btn_for_media = mic_btn.clone();
@@ -2409,6 +1824,7 @@ pub fn build_ui(
                             let local_vkey_raw = media.borrow().local_video_srtp_key.raw;
                             let msis_for_av = Arc::clone(&msis_for_media);
                             let slot_labels_for_av = Arc::clone(&slot_labels_for_media);
+                            let vsr_slot = Arc::clone(&vsr_task_for_media);
                             rt_for_media.spawn(async move {
                                 let mut guard = nice_slot.lock().await;
                                 if let Some(nice) = guard.as_mut() {
@@ -2422,6 +1838,12 @@ pub fn build_ui(
                                     )
                                     .await
                                     {
+                                        if let Some(prev) = std::mem::replace(
+                                            &mut *vsr_slot.lock().await,
+                                            res.vsr_task,
+                                        ) {
+                                            prev.abort();
+                                        }
                                         if let Some(a) = res.audio {
                                             let _ = tx
                                                 .send(UiMsg::SrtpAudioReady {
@@ -2979,6 +2401,10 @@ pub fn build_ui(
         let layout_btn = layout_btn.clone();
         let gallery_mode_btn = gallery_mode_btn.clone();
         let active_video_msis = Arc::clone(&active_video_msis);
+        let nice_ice = Arc::clone(&nice_ice);
+        let app_sharing_offer = Arc::clone(&app_sharing_offer);
+        let slot_labels = Arc::clone(&slot_labels);
+        let vsr_task = Arc::clone(&vsr_task);
         let local_preview_picture = local_preview_picture.clone();
         let local_preview_frame = local_preview_frame.clone();
         let participants_list = participants_list.clone();
@@ -3003,6 +2429,10 @@ pub fn build_ui(
                 m.screencast = None;
                 m.screen_capture = None;
                 m.app_sharing_started = false;
+                m.av_started = false;
+                m.sdp_version = 1;
+                m.local_srtp_key = SrtpKeyMaterial::generate();
+                m.local_video_srtp_key = SrtpKeyMaterial::generate();
                 m.rdp_active = false;
                 m.audio_endpoint = None;
                 m.unread_chat_count = 0;
@@ -3048,7 +2478,17 @@ pub fn build_ui(
             }
             let client = Arc::clone(&client);
             let msis = Arc::clone(&active_video_msis);
+            let nice_slot = Arc::clone(&nice_ice);
+            let offer_slot = Arc::clone(&app_sharing_offer);
+            let labels_slot = Arc::clone(&slot_labels);
+            let vsr_slot = Arc::clone(&vsr_task);
             rt.spawn(async move {
+                if let Some(h) = vsr_slot.lock().await.take() {
+                    h.abort();
+                }
+                *nice_slot.lock().await = None;
+                *offer_slot.lock().await = None;
+                labels_slot.lock().await.clear();
                 msis.lock().await.clear();
                 let mut guard = client.lock().await;
                 let _ = guard.leave().await;

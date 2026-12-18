@@ -1,0 +1,459 @@
+use crate::theme::{make_dock_button, DockStyle};
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::{
+    Box as GtkBox, Button, CheckButton, ContentFit, EmojiChooser, EventControllerMotion, Label,
+    ListBox, MenuButton, Orientation, Overflow, Overlay, Paned, Picture, ScrolledWindow, Separator,
+    Stack, StackTransitionType, TextBuffer, TextView, WrapMode,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+pub(crate) struct MeetingView {
+    pub(crate) root: GtkBox,
+    pub(crate) stage_container: GtkBox,
+    pub(crate) video_picture: Picture,
+    pub(crate) local_preview_picture: Picture,
+    pub(crate) local_preview_pill: Label,
+    pub(crate) local_preview_frame: Overlay,
+    pub(crate) exit_fullscreen_btn: Button,
+    pub(crate) sidebar: GtkBox,
+    pub(crate) sidebar_stack: Stack,
+    pub(crate) sidebar_title: Label,
+    pub(crate) sidebar_close_btn: Button,
+    pub(crate) chat_list: ListBox,
+    pub(crate) chat_scroll: ScrolledWindow,
+    pub(crate) chat_view: TextView,
+    pub(crate) chat_buffer: TextBuffer,
+    pub(crate) chat_send_btn: Button,
+    pub(crate) typing_label: Label,
+    pub(crate) participants_list: ListBox,
+    pub(crate) controls_wrap: GtkBox,
+    pub(crate) mic_btn: Button,
+    pub(crate) speaker_btn: Button,
+    pub(crate) cam_btn: Button,
+    pub(crate) share_btn: Button,
+    pub(crate) people_dock_btn: Button,
+    pub(crate) sidebar_dock_btn: Button,
+    pub(crate) leave_btn: Button,
+}
+
+impl MeetingView {
+    pub(crate) fn new(
+        hide_self_check: &CheckButton,
+        fullscreen_check: &CheckButton,
+        stack: &Stack,
+    ) -> Self {
+        let meeting_root = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(0)
+            .css_classes(["meeting-root"])
+            .build();
+        let paned = Paned::builder()
+            .orientation(Orientation::Horizontal)
+            .vexpand(true)
+            .wide_handle(true)
+            .resize_start_child(true)
+            .resize_end_child(false)
+            .shrink_start_child(true)
+            .shrink_end_child(true)
+            .position(820)
+            .build();
+
+        // Dynamic dark stage container rebuilt according to selected LayoutMode
+        let stage_container = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .hexpand(true)
+            .vexpand(true)
+            .css_classes(["meeting-stage"])
+            .build();
+        let video_picture = Picture::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .can_shrink(true)
+            .content_fit(ContentFit::Contain)
+            .build();
+
+        // Compact rounded self-view PiP strictly clamped to 184x104 regardless of webcam resolution
+        let local_preview_picture = Picture::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .can_shrink(true)
+            .content_fit(ContentFit::Cover)
+            .build();
+        let local_preview_clamp = ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::External)
+            .vscrollbar_policy(gtk4::PolicyType::External)
+            .propagate_natural_width(false)
+            .propagate_natural_height(false)
+            .min_content_width(184)
+            .max_content_width(184)
+            .min_content_height(104)
+            .max_content_height(104)
+            .child(&local_preview_picture)
+            .build();
+        let local_preview_pill = Label::builder()
+            .label("You")
+            .halign(gtk4::Align::Start)
+            .valign(gtk4::Align::End)
+            .margin_start(6)
+            .margin_bottom(6)
+            .css_classes(["name-pill"])
+            .build();
+        let local_preview_hide_btn = Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text("Hide self-view")
+            .halign(gtk4::Align::End)
+            .valign(gtk4::Align::Start)
+            .margin_end(6)
+            .margin_top(6)
+            .focus_on_click(false)
+            .visible(false)
+            .css_classes(["pip-close-btn"])
+            .build();
+        let local_preview_frame = Overlay::builder()
+            .width_request(184)
+            .height_request(104)
+            .halign(gtk4::Align::End)
+            .valign(gtk4::Align::End)
+            .margin_end(14)
+            .margin_bottom(14)
+            .overflow(Overflow::Hidden)
+            .css_classes(["self-pip"])
+            .visible(false)
+            .build();
+        local_preview_frame.set_child(Some(&local_preview_clamp));
+        local_preview_frame.add_overlay(&local_preview_pill);
+        local_preview_frame.add_overlay(&local_preview_hide_btn);
+        {
+            let pip_motion = EventControllerMotion::new();
+            let hide_enter = local_preview_hide_btn.clone();
+            pip_motion.connect_enter(move |_, _, _| hide_enter.set_visible(true));
+            let hide_leave = local_preview_hide_btn.clone();
+            pip_motion.connect_leave(move |_| hide_leave.set_visible(false));
+            local_preview_frame.add_controller(pip_motion);
+        }
+        {
+            let hide_self_c = hide_self_check.clone();
+            local_preview_hide_btn.connect_clicked(move |_| {
+                hide_self_c.set_active(true);
+            });
+        }
+
+        let exit_fullscreen_btn = make_dock_button(
+            "view-restore-symbolic",
+            "Exit Fullscreen (F11)",
+            "Exit fullscreen mode",
+            DockStyle::Normal,
+        );
+        exit_fullscreen_btn.set_halign(gtk4::Align::End);
+        exit_fullscreen_btn.set_valign(gtk4::Align::Start);
+        exit_fullscreen_btn.set_margin_end(14);
+        exit_fullscreen_btn.set_margin_top(14);
+        exit_fullscreen_btn.set_visible(false);
+
+        let stage_overlay = Overlay::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .margin_top(6)
+            .margin_bottom(8)
+            .margin_start(8)
+            .margin_end(4)
+            .overflow(Overflow::Hidden)
+            .css_classes(["meeting-stage"])
+            .build();
+        stage_overlay.set_child(Some(&stage_container));
+        stage_overlay.add_overlay(&local_preview_frame);
+        stage_overlay.add_overlay(&exit_fullscreen_btn);
+        paned.set_start_child(Some(&stage_overlay));
+
+        // Tabbed Sidebar Drawer: Chat | People
+        let sidebar = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(8)
+            .margin_top(8)
+            .margin_bottom(6)
+            .margin_start(4)
+            .margin_end(8)
+            .width_request(320)
+            .css_classes(["sidebar-drawer"])
+            .build();
+
+        let sidebar_stack = Stack::builder()
+            .transition_type(StackTransitionType::Crossfade)
+            .vexpand(true)
+            .build();
+        let sidebar_header = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(6)
+            .margin_start(4)
+            .build();
+        let sidebar_title = Label::builder()
+            .label("Meeting Chat")
+            .css_classes(["heading"])
+            .xalign(0.0)
+            .hexpand(true)
+            .build();
+        let sidebar_close_btn = Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text("Close panel")
+            .focus_on_click(false)
+            .css_classes(["flat"])
+            .build();
+        sidebar_header.append(&sidebar_title);
+        sidebar_header.append(&sidebar_close_btn);
+
+        // Chat tab
+        let chat_tab = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(8)
+            .vexpand(true)
+            .build();
+        let chat_list = ListBox::builder()
+            .selection_mode(gtk4::SelectionMode::None)
+            .css_classes(["chat-list"])
+            .build();
+        let chat_scroll = ScrolledWindow::builder()
+            .vexpand(true)
+            .child(&chat_list)
+            .build();
+        let chat_input_row = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(6)
+            .valign(gtk4::Align::End)
+            .build();
+        let chat_view = TextView::builder()
+            .wrap_mode(WrapMode::WordChar)
+            .accepts_tab(false)
+            .top_margin(7)
+            .bottom_margin(7)
+            .left_margin(9)
+            .right_margin(9)
+            .hexpand(true)
+            .build();
+        let chat_buffer = chat_view.buffer();
+        let chat_placeholder = Label::builder()
+            .label("Send a message… (Shift+Enter for newline)")
+            .halign(gtk4::Align::Start)
+            .valign(gtk4::Align::Center)
+            .margin_start(10)
+            .css_classes(["dim-label", "chat-placeholder"])
+            .can_target(false)
+            .build();
+        {
+            let ph = chat_placeholder.clone();
+            chat_buffer.connect_changed(move |buf| {
+                ph.set_visible(buf.char_count() == 0);
+            });
+        }
+        let chat_input_scroll = ScrolledWindow::builder()
+            .hexpand(true)
+            .min_content_height(36)
+            .max_content_height(104)
+            .propagate_natural_height(true)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .css_classes(["chat-input-box"])
+            .child(&chat_view)
+            .build();
+        let chat_input_overlay = Overlay::builder().hexpand(true).build();
+        chat_input_overlay.set_child(Some(&chat_input_scroll));
+        chat_input_overlay.add_overlay(&chat_placeholder);
+
+        let emoji_chooser = EmojiChooser::new();
+        {
+            let buf_e = chat_buffer.clone();
+            emoji_chooser.connect_emoji_picked(move |_, emoji| {
+                buf_e.insert_at_cursor(emoji);
+            });
+        }
+        let emoji_btn = MenuButton::builder()
+            .icon_name("face-smile-symbolic")
+            .popover(&emoji_chooser)
+            .tooltip_text("Insert emoji")
+            .valign(gtk4::Align::End)
+            .css_classes(["flat"])
+            .build();
+
+        let chat_send_btn = Button::builder()
+            .icon_name("mail-send-symbolic")
+            .tooltip_text("Send message (Enter)")
+            .valign(gtk4::Align::End)
+            .css_classes(["suggested-action"])
+            .build();
+        chat_input_row.append(&chat_input_overlay);
+        chat_input_row.append(&emoji_btn);
+        chat_input_row.append(&chat_send_btn);
+
+        let typing_label = Label::builder()
+            .label("")
+            .xalign(0.0)
+            .margin_start(6)
+            .visible(false)
+            .css_classes(["dim-label", "typing-indicator"])
+            .build();
+
+        chat_tab.append(&chat_scroll);
+        chat_tab.append(&typing_label);
+        chat_tab.append(&chat_input_row);
+
+        // People tab
+        let participants_list = ListBox::builder()
+            .selection_mode(gtk4::SelectionMode::None)
+            .css_classes(["participants-list"])
+            .build();
+        let participants_scroll = ScrolledWindow::builder()
+            .vexpand(true)
+            .child(&participants_list)
+            .build();
+
+        sidebar_stack.add_titled(&chat_tab, Some("chat"), "Chat");
+        sidebar_stack.add_titled(&participants_scroll, Some("people"), "People");
+
+        sidebar.append(&sidebar_header);
+        sidebar.append(&Separator::new(Orientation::Horizontal));
+        sidebar.append(&sidebar_stack);
+        paned.set_end_child(Some(&sidebar));
+
+        // Floating Icon-First Control Dock (overlaid at bottom-center of the dark stage)
+        let controls_wrap = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::End)
+            .margin_bottom(14)
+            .build();
+        let controls = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(6)
+            .css_classes(["control-dock"])
+            .build();
+        let mic_btn = make_dock_button(
+            "microphone-disabled-symbolic",
+            "Muted",
+            "Toggle microphone",
+            DockStyle::Danger,
+        );
+        let speaker_btn = make_dock_button(
+            "audio-volume-high-symbolic",
+            "Audio",
+            "Mute or unmute meeting speaker",
+            DockStyle::Normal,
+        );
+        let cam_btn = make_dock_button(
+            "camera-disabled-symbolic",
+            "Camera",
+            "Turn camera on or off",
+            DockStyle::Danger,
+        );
+        let share_btn = make_dock_button(
+            "screen-shared-symbolic",
+            "Share",
+            "Share your screen or window",
+            DockStyle::Normal,
+        );
+        let people_dock_btn = make_dock_button(
+            "system-users-symbolic",
+            "People",
+            "Toggle participant list",
+            DockStyle::Normal,
+        );
+        let sidebar_dock_btn = make_dock_button(
+            "chat-message-new-symbolic",
+            "Chat",
+            "Toggle meeting chat",
+            DockStyle::Active,
+        );
+        let leave_btn = make_dock_button(
+            "call-stop-symbolic",
+            "Leave",
+            "Leave meeting",
+            DockStyle::Leave,
+        );
+
+        controls.append(&mic_btn);
+        controls.append(&speaker_btn);
+        controls.append(&cam_btn);
+        controls.append(&Separator::new(Orientation::Vertical));
+        controls.append(&share_btn);
+        controls.append(&people_dock_btn);
+        controls.append(&sidebar_dock_btn);
+        controls.append(&Separator::new(Orientation::Vertical));
+        controls.append(&leave_btn);
+        controls_wrap.append(&controls);
+        stage_overlay.add_overlay(&controls_wrap);
+
+        // Auto-hide the floating dock after 4s of pointer inactivity on the stage (reappears on move)
+        {
+            let dock_hovered = Rc::new(RefCell::new(false));
+            let last_motion = Rc::new(RefCell::new(std::time::Instant::now()));
+
+            let dock_motion = EventControllerMotion::new();
+            let h_enter = Rc::clone(&dock_hovered);
+            dock_motion.connect_enter(move |_, _, _| *h_enter.borrow_mut() = true);
+            let h_leave = Rc::clone(&dock_hovered);
+            let lm_leave = Rc::clone(&last_motion);
+            dock_motion.connect_leave(move |_| {
+                *h_leave.borrow_mut() = false;
+                *lm_leave.borrow_mut() = std::time::Instant::now();
+            });
+            controls_wrap.add_controller(dock_motion);
+
+            let stage_motion = EventControllerMotion::new();
+            let lm_move = Rc::clone(&last_motion);
+            let dock_show = controls_wrap.clone();
+            let fs_check_ref = fullscreen_check.clone();
+            stage_motion.connect_motion(move |_, _, _| {
+                *lm_move.borrow_mut() = std::time::Instant::now();
+                if !fs_check_ref.is_active() {
+                    dock_show.set_visible(true);
+                }
+            });
+            stage_overlay.add_controller(stage_motion);
+
+            let dock_timer = controls_wrap.clone();
+            let h_timer = Rc::clone(&dock_hovered);
+            let lm_timer = Rc::clone(&last_motion);
+            let stack_timer = stack.clone();
+            glib::timeout_add_seconds_local(1, move || {
+                if stack_timer.visible_child_name().as_deref() == Some("meeting")
+                    && !*h_timer.borrow()
+                    && lm_timer.borrow().elapsed().as_secs() >= 4
+                {
+                    dock_timer.set_visible(false);
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+
+        meeting_root.append(&paned);
+
+        Self {
+            root: meeting_root,
+            stage_container,
+            video_picture,
+            local_preview_picture,
+            local_preview_pill,
+            local_preview_frame,
+            exit_fullscreen_btn,
+            sidebar,
+            sidebar_stack,
+            sidebar_title,
+            sidebar_close_btn,
+            chat_list,
+            chat_scroll,
+            chat_view,
+            chat_buffer,
+            chat_send_btn,
+            typing_label,
+            participants_list,
+            controls_wrap,
+            mic_btn,
+            speaker_btn,
+            cam_btn,
+            share_btn,
+            people_dock_btn,
+            sidebar_dock_btn,
+            leave_btn,
+        }
+    }
+}

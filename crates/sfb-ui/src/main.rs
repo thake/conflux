@@ -1,6 +1,8 @@
 mod app;
 mod chat;
 mod config;
+mod meeting_view;
+mod prejoin_view;
 mod snapshot_demo;
 mod stage;
 mod state;

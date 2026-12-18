@@ -19,6 +19,56 @@ pub use srtp_transport::{
 };
 pub use video::{VideoPipeline, VideoSource};
 
+/// Summary of required and optional GStreamer runtime plugins for Skype for Business media.
+#[derive(Debug, Clone, Default)]
+pub struct PluginDiagnostics {
+    pub missing_required: Vec<&'static str>,
+    pub missing_optional: Vec<&'static str>,
+}
+
+impl PluginDiagnostics {
+    /// Returns a human-readable warning banner if any required GStreamer plugins are missing.
+    pub fn warning_banner(&self) -> Option<String> {
+        if self.missing_required.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "Missing GStreamer plugins: {} (install gstreamer1.0-plugins-bad / -libav / -gtk4)",
+            self.missing_required.join(", ")
+        ))
+    }
+}
+
+/// Checks whether the GStreamer elements needed for SRTP audio/video and GTK4 rendering
+/// are installed on this machine. Call after [`init`].
+pub fn check_runtime_plugins() -> PluginDiagnostics {
+    let mut diag = PluginDiagnostics::default();
+    let required = [
+        "srtpenc",
+        "srtpdec",
+        "avenc_g722",
+        "avdec_g722",
+        "avdec_h264",
+        "gtk4paintablesink",
+    ];
+    for name in required {
+        if gstreamer::ElementFactory::find(name).is_none() {
+            diag.missing_required.push(name);
+        }
+    }
+    if gstreamer::ElementFactory::find("openh264enc").is_none()
+        && gstreamer::ElementFactory::find("x264enc").is_none()
+    {
+        diag.missing_required.push("openh264enc|x264enc");
+    }
+    for name in ["webrtcdsp", "webrtcechoprobe", "pipewiresrc"] {
+        if gstreamer::ElementFactory::find(name).is_none() {
+            diag.missing_optional.push(name);
+        }
+    }
+    diag
+}
+
 /// Initializes GStreamer once for the process.
 pub fn init() -> Result<()> {
     gstreamer::init()?;
@@ -30,6 +80,18 @@ mod tests {
     use super::*;
     use gstreamer as gst;
     use gstreamer::prelude::*;
+
+    #[test]
+    fn checks_runtime_gstreamer_plugins_cleanly() {
+        init().expect("GStreamer init");
+        let diag = check_runtime_plugins();
+        assert!(
+            diag.missing_required.is_empty(),
+            "missing required GStreamer plugins in test environment: {:?}",
+            diag.missing_required
+        );
+        assert_eq!(diag.warning_banner(), None);
+    }
 
     #[test]
     fn initializes_gstreamer_and_builds_audio_and_test_video_pipelines() {
