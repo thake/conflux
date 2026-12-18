@@ -170,11 +170,6 @@ pub(crate) fn load_app_css() {
         .dock-btn:hover {
             background-color: rgba(48, 52, 64, 0.86);
         }
-        .dock-icon-btn {
-            min-width: 40px;
-            min-height: 36px;
-            padding: 0 10px;
-        }
         .dock-btn:focus {
             outline: none;
         }
@@ -225,6 +220,71 @@ pub(crate) fn load_app_css() {
         }
         .dock-leave:hover {
             background-color: rgba(185, 28, 28, 0.96);
+        }
+        .dock-icon-btn {
+            min-width: 40px;
+            min-height: 40px;
+            padding: 0;
+            border-radius: 9999px;
+        }
+        .dock-icon-btn-badged {
+            min-width: 40px;
+            min-height: 40px;
+            padding: 0 12px;
+            border-radius: 9999px;
+        }
+        .dock-more-btn {
+            background-image: none;
+            background-color: transparent;
+            border: none;
+            box-shadow: none;
+            padding: 0;
+        }
+        .dock-more-btn > button {
+            background-image: none;
+            background-color: rgba(24, 26, 32, 0.66);
+            color: #f4f4f5;
+            border-radius: 9999px;
+            min-width: 40px;
+            min-height: 40px;
+            padding: 0;
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+        }
+        .dock-more-btn > button:hover,
+        .dock-more-btn > button:checked {
+            background-color: rgba(48, 52, 64, 0.90);
+        }
+        .dark-popover > contents {
+            background-image: none;
+            background-color: rgba(24, 26, 32, 0.95);
+            color: #f4f4f5;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            border-radius: 12px;
+            box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+        }
+        .dark-popover > arrow {
+            background-color: rgba(24, 26, 32, 0.95);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+        }
+        .dark-popover .dock-btn {
+            background-color: transparent;
+            border-color: transparent;
+            box-shadow: none;
+            border-radius: 8px;
+            padding: 6px 12px;
+        }
+        .dark-popover .dock-btn:hover {
+            background-color: rgba(255, 255, 255, 0.12);
+        }
+        .dark-popover .dock-btn-danger {
+            background-color: rgba(220, 38, 38, 0.78);
+        }
+        .dark-popover .dock-btn-active {
+            background-color: rgba(37, 99, 235, 0.78);
+        }
+        .dark-popover .dock-btn-unread {
+            background-color: rgba(217, 119, 6, 0.85);
         }
         .status-pill {
             padding: 3px 10px;
@@ -356,6 +416,7 @@ pub(crate) fn set_self_pip_speaking(pip: &Overlay, pill: &Label, speaking: bool)
 pub(crate) fn set_dock_btn_state(btn: &Button, icon_name: &str, label: &str, style: DockStyle) {
     let icon_only = btn.widget_name() == "dock-icon-only";
     let img = Image::from_icon_name(icon_name);
+    let mut has_badge = false;
     if icon_only {
         // Show only the icon on primary stage controls (with a compact badge for unread counts / PTT)
         let compact_badge: Option<&str> = if label.contains("(PTT)") {
@@ -368,6 +429,7 @@ pub(crate) fn set_dock_btn_state(btn: &Button, icon_name: &str, label: &str, sty
             None
         };
         if let Some(badge) = compact_badge {
+            has_badge = true;
             let content = GtkBox::builder()
                 .orientation(Orientation::Horizontal)
                 .spacing(4)
@@ -386,8 +448,8 @@ pub(crate) fn set_dock_btn_state(btn: &Button, icon_name: &str, label: &str, sty
     } else {
         let content = GtkBox::builder()
             .orientation(Orientation::Horizontal)
-            .spacing(6)
-            .halign(gtk4::Align::Center)
+            .spacing(8)
+            .halign(gtk4::Align::Start)
             .valign(gtk4::Align::Center)
             .build();
         let lbl = Label::new(Some(label));
@@ -396,9 +458,6 @@ pub(crate) fn set_dock_btn_state(btn: &Button, icon_name: &str, label: &str, sty
         btn.set_child(Some(&content));
     }
     let mut classes: Vec<&str> = vec!["dock-btn"];
-    if icon_only {
-        classes.push("dock-icon-btn");
-    }
     match style {
         DockStyle::Normal => {}
         DockStyle::Speaking => classes.push("dock-btn-speaking"),
@@ -406,6 +465,13 @@ pub(crate) fn set_dock_btn_state(btn: &Button, icon_name: &str, label: &str, sty
         DockStyle::Active => classes.push("dock-btn-active"),
         DockStyle::Unread => classes.push("dock-btn-unread"),
         DockStyle::Leave => classes.push("dock-leave"),
+    }
+    if icon_only {
+        classes.push(if has_badge {
+            "dock-icon-btn-badged"
+        } else {
+            "dock-icon-btn"
+        });
     }
     btn.set_css_classes(&classes);
 }

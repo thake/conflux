@@ -566,6 +566,7 @@ impl MeetingView {
         let more_popover = gtk4::Popover::builder()
             .position(gtk4::PositionType::Top)
             .autohide(true)
+            .css_classes(["dark-popover"])
             .build();
         let more_box = GtkBox::builder()
             .orientation(Orientation::Vertical)
@@ -595,7 +596,7 @@ impl MeetingView {
             .popover(&more_popover)
             .tooltip_text("More actions (Audio, Hand, People, Breakouts, Polls)")
             .focus_on_click(false)
-            .css_classes(["dock-btn", "dock-icon-btn"])
+            .css_classes(["dock-more-btn"])
             .build();
 
         // Keep only the core always-needed call controls on the floating stage bar
