@@ -653,6 +653,7 @@ pub fn build_ui(
         popout_window: None,
         presenter_window: None,
         srtp_video_tx: None,
+        srtp_video_quality: None,
         video_tx_port: None,
         video_payload_type: 96,
         sdp_version: 1,
@@ -690,6 +691,7 @@ pub fn build_ui(
         webrtc_outbound_tx: None,
         webrtc_cmd_tx: None,
         webrtc_keyframe_flag: None,
+        webrtc_quality: None,
         webrtc_mic: None,
         webrtc_video_tx: None,
         webrtc_screen_tx: None,
@@ -963,11 +965,17 @@ pub fn build_ui(
                 stats_audio_t.set_text("Audio: Idle");
             }
             let ssrcs: Vec<String> = m.remote_tiles.iter().map(|t| t.ssrc.to_string()).collect();
+            let tx_quality_str = m
+                .webrtc_quality
+                .as_ref()
+                .or(m.srtp_video_quality.as_ref())
+                .map(|q| format!(" · Tx: {}", q.summary()))
+                .unwrap_or_default();
             if ssrcs.is_empty() {
-                stats_video_t.set_text("Video: 0 remote streams");
+                stats_video_t.set_text(&format!("Video: 0 remote streams{tx_quality_str}"));
             } else {
                 stats_video_t.set_text(&format!(
-                    "Video: {} remote stream(s) [SSRC {}]",
+                    "Video: {} remote stream(s) [SSRC {}]{tx_quality_str}",
                     ssrcs.len(),
                     ssrcs.join(", ")
                 ));
@@ -1898,6 +1906,8 @@ pub fn build_ui(
                     }
                     m.webrtc_outbound_tx = None;
                     m.webrtc_keyframe_flag = None;
+                    m.webrtc_quality = None;
+                    m.srtp_video_quality = None;
                     m.webrtc_mic = None;
                     m.webrtc_video_tx = None;
                     m.webrtc_screen_tx = None;
@@ -3123,6 +3133,7 @@ pub fn build_ui(
                             m.webrtc_outbound_tx = Some(bridge.outbound_tx);
                             m.webrtc_cmd_tx = Some(bridge.cmd_tx);
                             m.webrtc_keyframe_flag = Some(bridge.keyframe_requested);
+                            m.webrtc_quality = Some(bridge.quality);
                             m.webrtc_speaker_dev_tx = Some(spk_dev_tx);
                             if let Some(old) = m.webrtc_rx_task.replace(rx_task) {
                                 old.abort();
@@ -3315,11 +3326,13 @@ pub fn build_ui(
                         remote_tx_port,
                         remote_key,
                         payload_type,
+                        video_quality,
                     } => {
                         let want_cam = {
                             let mut m = media.borrow_mut();
                             m.video_tx_port = Some(remote_tx_port);
                             m.video_payload_type = u32::from(payload_type);
+                            m.srtp_video_quality = video_quality;
                             let cfg = SrtpEndpointConfig {
                                 local_bind_port: local_rx_port,
                                 remote_host: "127.0.0.1".into(),
@@ -3370,6 +3383,9 @@ pub fn build_ui(
                                     let mut m = media.borrow_mut();
                                     if let Some(ref kf) = m.webrtc_keyframe_flag {
                                         vtx.set_keyframe_flag(Arc::clone(kf));
+                                    }
+                                    if let Some(ref q) = m.webrtc_quality {
+                                        vtx.set_quality_controller(Arc::clone(q));
                                     }
                                     m.webrtc_screen_tx = Some(vtx);
                                     m.screencast = Some(sc);
@@ -3935,6 +3951,7 @@ pub fn build_ui(
                                                     remote_tx_port: v.remote_tx_port,
                                                     remote_key: v.remote_key,
                                                     payload_type: v.payload_type,
+                                                    video_quality: res.video_quality,
                                                 })
                                                 .await;
                                         }
@@ -4636,6 +4653,9 @@ pub fn build_ui(
                         if let Some(ref kf) = m.webrtc_keyframe_flag {
                             vtx.set_keyframe_flag(Arc::clone(kf));
                         }
+                        if let Some(ref q) = m.webrtc_quality {
+                            vtx.set_quality_controller(Arc::clone(q));
+                        }
                         if let Some(sink) = vtx.preview_sink_element() {
                             let paintable = sink.property::<gdk::Paintable>("paintable");
                             local_preview_picture.set_paintable(Some(&paintable));
@@ -4729,6 +4749,9 @@ pub fn build_ui(
                             let paintable = sink.property::<gdk::Paintable>("paintable");
                             local_preview_picture.set_paintable(Some(&paintable));
                             local_preview_frame.set_visible(!m.hide_self_view);
+                        }
+                        if let Some(ref q) = m.srtp_video_quality {
+                            tx.set_quality_controller(Arc::clone(q));
                         }
                         if let Err(e) = tx.start() {
                             error!(error = %e, "Failed to start live SRTP webcam sender");
@@ -4982,6 +5005,9 @@ pub fn build_ui(
                             if let Some(ref kf) = m.webrtc_keyframe_flag {
                                 vtx.set_keyframe_flag(Arc::clone(kf));
                             }
+                            if let Some(ref q) = m.webrtc_quality {
+                                vtx.set_quality_controller(Arc::clone(q));
+                            }
                             m.webrtc_screen_tx = Some(vtx);
                             m.fake_screen_sharing = true;
                             if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
@@ -5162,6 +5188,8 @@ pub fn build_ui(
                 }
                 m.webrtc_outbound_tx = None;
                 m.webrtc_keyframe_flag = None;
+                m.webrtc_quality = None;
+                m.srtp_video_quality = None;
                 m.webrtc_mic = None;
                 m.webrtc_video_tx = None;
                 m.webrtc_screen_tx = None;
@@ -5776,6 +5804,36 @@ pub fn build_ui(
                         fail("SfB webcam did not stay active after stopping screen share");
                     }
                 }
+
+                info!("[media-e2e] Step 3d: Verifying live SfB adaptive H.264 bitrate from encrypted RTCP Receiver Reports...");
+                let mut sfb_adapted = false;
+                for _ in 0..45 {
+                    glib::timeout_future(std::time::Duration::from_millis(100)).await;
+                    let m = media_m.borrow();
+                    if m.srtp_video_quality
+                        .as_ref()
+                        .is_some_and(|q| q.adaptation_count() >= 1 && q.target_bps() < 250_000)
+                        && m.srtp_video_tx
+                            .as_ref()
+                            .is_some_and(|tx| tx.current_bitrate_bps() < 250_000)
+                    {
+                        sfb_adapted = true;
+                        break;
+                    }
+                }
+                if !sfb_adapted {
+                    let diag = {
+                        let m = media_m.borrow();
+                        format!(
+                            "quality={:?}, tx_bps={:?}",
+                            m.srtp_video_quality.as_ref().map(|q| (q.target_bps(), q.adaptation_count())),
+                            m.srtp_video_tx.as_ref().map(|t| t.current_bitrate_bps())
+                        )
+                    };
+                    fail(&format!(
+                        "SfB live x264enc bitrate did not adapt down from encrypted RTCP loss reports ({diag})"
+                    ));
+                }
             }
 
             info!("[media-e2e] Step 4: Testing Mute / Unmute on live SRTP audio...");
@@ -6037,6 +6095,51 @@ pub fn build_ui(
                 }
                 if !ss_ok {
                     fail("Standalone LiveKit simultaneous webcam + screen share + Presenter Companion failed in GTK4 UI");
+                }
+                // Verify live adaptive VP8 bitrate downscale & recovery on Standalone LiveKit
+                {
+                    let q = media_b
+                        .borrow()
+                        .webrtc_quality
+                        .clone()
+                        .expect("Standalone LiveKit webrtc_quality missing");
+                    q.on_bwe_estimate(190_000);
+                }
+                let mut lk_adapted_down = false;
+                for _ in 0..25 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    if m.webrtc_video_tx
+                        .as_ref()
+                        .is_some_and(|v| v.current_bitrate_bps() <= 160_000)
+                    {
+                        lk_adapted_down = true;
+                        break;
+                    }
+                }
+                if !lk_adapted_down {
+                    fail("Standalone LiveKit live vp8enc bitrate did not adapt down under low BWE");
+                }
+                {
+                    let q = media_b.borrow().webrtc_quality.clone().unwrap();
+                    for _ in 0..6 {
+                        q.on_bwe_estimate(1_800_000);
+                    }
+                }
+                let mut lk_recovered = false;
+                for _ in 0..25 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    if m.webrtc_video_tx
+                        .as_ref()
+                        .is_some_and(|v| v.current_bitrate_bps() >= 300_000)
+                    {
+                        lk_recovered = true;
+                        break;
+                    }
+                }
+                if !lk_recovered {
+                    fail("Standalone LiveKit live vp8enc bitrate did not recover after BWE restored");
                 }
                 share_btn_b.emit_clicked();
                 tick().await;
@@ -6433,6 +6536,51 @@ pub fn build_ui(
                 if !lk_dual_ok {
                     fail("BBB 4.0 LiveKit simultaneous webcam + screen share + Presenter Companion failed in GTK4 UI");
                 }
+                // Verify live adaptive VP8 bitrate downscale & recovery on BBB 4.0 LiveKit
+                {
+                    let q = media_b
+                        .borrow()
+                        .webrtc_quality
+                        .clone()
+                        .expect("BBB 4.0 LiveKit webrtc_quality missing");
+                    q.on_bwe_estimate(190_000);
+                }
+                let mut bbb4_adapted_down = false;
+                for _ in 0..25 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    if m.webrtc_video_tx
+                        .as_ref()
+                        .is_some_and(|v| v.current_bitrate_bps() <= 160_000)
+                    {
+                        bbb4_adapted_down = true;
+                        break;
+                    }
+                }
+                if !bbb4_adapted_down {
+                    fail("BBB 4.0 LiveKit live vp8enc bitrate did not adapt down under low BWE");
+                }
+                {
+                    let q = media_b.borrow().webrtc_quality.clone().unwrap();
+                    for _ in 0..6 {
+                        q.on_bwe_estimate(1_800_000);
+                    }
+                }
+                let mut bbb4_recovered = false;
+                for _ in 0..25 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    if m.webrtc_video_tx
+                        .as_ref()
+                        .is_some_and(|v| v.current_bitrate_bps() >= 300_000)
+                    {
+                        bbb4_recovered = true;
+                        break;
+                    }
+                }
+                if !bbb4_recovered {
+                    fail("BBB 4.0 LiveKit live vp8enc bitrate did not recover after BWE restored");
+                }
                 share_btn_b.emit_clicked();
                 tick().await;
                 {
@@ -6669,6 +6817,51 @@ pub fn build_ui(
                 }
                 if !bbb3_dual_ok {
                     fail("BBB 3.0 SFU simultaneous webcam + screen share + Presenter Companion failed in GTK4 UI");
+                }
+                // Verify live adaptive VP8 bitrate downscale & recovery on BBB 3.0 SFU
+                {
+                    let q = media_b
+                        .borrow()
+                        .webrtc_quality
+                        .clone()
+                        .expect("BBB 3.0 SFU webrtc_quality missing");
+                    q.on_bwe_estimate(190_000);
+                }
+                let mut bbb3_adapted_down = false;
+                for _ in 0..25 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    if m.webrtc_video_tx
+                        .as_ref()
+                        .is_some_and(|v| v.current_bitrate_bps() <= 160_000)
+                    {
+                        bbb3_adapted_down = true;
+                        break;
+                    }
+                }
+                if !bbb3_adapted_down {
+                    fail("BBB 3.0 SFU live vp8enc bitrate did not adapt down under low BWE");
+                }
+                {
+                    let q = media_b.borrow().webrtc_quality.clone().unwrap();
+                    for _ in 0..6 {
+                        q.on_bwe_estimate(1_800_000);
+                    }
+                }
+                let mut bbb3_recovered = false;
+                for _ in 0..25 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    if m.webrtc_video_tx
+                        .as_ref()
+                        .is_some_and(|v| v.current_bitrate_bps() >= 300_000)
+                    {
+                        bbb3_recovered = true;
+                        break;
+                    }
+                }
+                if !bbb3_recovered {
+                    fail("BBB 3.0 SFU live vp8enc bitrate did not recover after BWE restored");
                 }
                 share_btn_b.emit_clicked();
                 tick().await;

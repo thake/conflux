@@ -4,9 +4,10 @@ use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{Overlay, Picture, Window};
 use conflux_media::{
-    AudioPipeline, MicLevelMonitor, MultiStreamVideoReceiver, RdpFrame, RemoteVideoStream,
-    ScreenCaptureSource, ScreenCastSession, SharedBackgroundEffect, SrtpAudioTransport,
-    SrtpEndpointConfig, SrtpVideoSender, VideoPipeline, WebRtcMicSender, WebRtcVideoSender,
+    AdaptiveVideoQuality, AudioPipeline, MicLevelMonitor, MultiStreamVideoReceiver, RdpFrame,
+    RemoteVideoStream, ScreenCaptureSource, ScreenCastSession, SharedBackgroundEffect,
+    SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoSender, VideoPipeline, WebRtcMicSender,
+    WebRtcVideoSender,
 };
 use conflux_sfb::{MeetingEvent, SrtpKeyMaterial};
 use std::collections::HashMap;
@@ -80,6 +81,7 @@ pub(crate) enum UiMsg {
         remote_tx_port: u16,
         remote_key: [u8; 30],
         payload_type: u8,
+        video_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
     },
     ScreenCastReady(Result<ScreenCastSession, String>),
     GalleryStreamAdded(RemoteVideoStream),
@@ -134,6 +136,7 @@ pub(crate) struct MediaState {
     pub(crate) popout_window: Option<Window>,
     pub(crate) presenter_window: Option<Rc<PresenterWindow>>,
     pub(crate) srtp_video_tx: Option<SrtpVideoSender>,
+    pub(crate) srtp_video_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
     pub(crate) video_tx_port: Option<u16>,
     pub(crate) video_payload_type: u32,
     pub(crate) sdp_version: u32,
@@ -172,6 +175,7 @@ pub(crate) struct MediaState {
         Option<tokio::sync::mpsc::Sender<conflux_media::webrtc::WebRtcOutboundSample>>,
     pub(crate) webrtc_cmd_tx: Option<tokio::sync::mpsc::Sender<conflux_core::WebRtcMediaCommand>>,
     pub(crate) webrtc_keyframe_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) webrtc_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
     pub(crate) webrtc_mic: Option<WebRtcMicSender>,
     pub(crate) webrtc_video_tx: Option<WebRtcVideoSender>,
     pub(crate) webrtc_screen_tx: Option<WebRtcVideoSender>,
@@ -276,6 +280,9 @@ pub(crate) fn hot_switch_camera_device(
                 if let Some(ref kf) = m.webrtc_keyframe_flag {
                     vtx.set_keyframe_flag(std::sync::Arc::clone(kf));
                 }
+                if let Some(ref q) = m.webrtc_quality {
+                    vtx.set_quality_controller(std::sync::Arc::clone(q));
+                }
                 if let Some(sink) = vtx.preview_sink_element() {
                     let paintable = sink.property::<gdk::Paintable>("paintable");
                     local_preview_picture.set_paintable(Some(&paintable));
@@ -321,6 +328,9 @@ pub(crate) fn hot_switch_camera_device(
                 let paintable = sink.property::<gdk::Paintable>("paintable");
                 local_preview_picture.set_paintable(Some(&paintable));
                 local_preview_frame.set_visible(!m.hide_self_view);
+            }
+            if let Some(ref q) = m.srtp_video_quality {
+                tx.set_quality_controller(std::sync::Arc::clone(q));
             }
             if let Err(e) = tx.start() {
                 error!(error = %e, "Failed to restart SRTP webcam on new camera");

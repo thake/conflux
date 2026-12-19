@@ -21,6 +21,7 @@ Complete verification coverage across all 4 supported conferencing protocols (**
 | Speaker Mute & Device Hot-Switch | 🖥️ UI | 🖥️ UI (shared WebRTC) | 🖥️ UI | 🖥️ UI | `ui_e2e.rs` (`headless_gtk4_ui_bbb_40_livekit_media_e2e`, `headless_gtk4_ui_standalone_livekit_e2e`) |
 | Video Send/Recv + PiP Preview | ✅ Core · 🖥️ UI | ✅ Core · 🖥️ UI · 🐳 Live | ✅ Core · 🖥️ UI · 🐳 Live | ✅ Core · 🖥️ UI | `ui_e2e.rs`, `verify-conflux-interop.mjs`, `verify-conflux-ui-live.mjs` |
 | Video Cam `OFF → ON` Cycling | ✅ Core | ✅ Core · 🖥️ UI · 🐳 Live | ✅ Core · 🖥️ UI · 🐳 Live | ✅ Core · 🖥️ UI | `e2e_meeting.rs`, `live_bbb_multiparty.rs`, `verify-conflux-ui-live.mjs`, `resilience_faults.rs` |
+| Automatic Video Quality Adaptation (BWE / RTCP Loss / REMB / VSR) | ✅ Core · 🖥️ UI | ✅ Core · 🖥️ UI | ✅ Core · 🖥️ UI | ✅ Core · 🖥️ UI | `quality.rs`, `webrtc.rs` (40% UDP loss proxy), `conflux-media/src/lib.rs` (encrypted SRTCP RR/REMB), `ui_e2e.rs` (all 4 protocols) |
 | Background Blur / Virtual BG | ✅ Core · 🖥️ UI | ✅ Core (shared) | ✅ Core (shared) | ✅ Core (shared) | `conflux-media/src/effects.rs`, `ui_snapshots.rs` |
 | Screen Share Send (w/ & w/o Cam) | ✅ Core · 🖥️ UI | ✅ Core · 🖥️ UI · 🐳 Live | ✅ Core · 🖥️ UI · 🐳 Live | ✅ Core · 🖥️ UI | `e2e_meeting.rs`, `live_bbb_multiparty.rs`, `verify-conflux-ui-live.mjs`, `ui_e2e.rs` |
 | Simultaneous Webcam + Screen Share | ✅ Core · 🖥️ UI | ✅ Core · 🖥️ UI | ✅ Core · 🖥️ UI | ✅ Core · 🖥️ UI | `webrtc.rs` (`webrtc_dual_video_transceivers_send_camera_and_screenshare_concurrently`), `ui_e2e.rs` (all 4 protocols) |
@@ -60,6 +61,7 @@ Complete verification coverage across all 4 supported conferencing protocols (**
 | Rapid Duplicate Toggles & Idempotent Double Leave | ✅ Core | ✅ Core | ✅ Core | ✅ Core | `rapid_idempotent_media_toggles_and_double_leave_do_not_deadlock`, `sfb_camera_toggle_screenshare_recovery_and_double_leave`, `standalone_livekit_screenshare_cam_toggle_and_multi_participant` |
 | HTTP 500 / 401 Server Fault Handling | ✅ Core | ✅ Core | ✅ Core | ✅ Core | `http_500_and_401_server_faults_handled_cleanly` |
 | Corrupted / Partial User Settings JSON Recovery | ✅ Core | ✅ Core (shared) | ✅ Core (shared) | ✅ Core (shared) | `handles_partial_unknown_and_corrupted_json_gracefully` |
+| Severe Packet Loss / Bandwidth Congestion → Auto Bitrate Backoff & Recovery | ✅ Core · 🖥️ UI (SRTCP RR/REMB) | ✅ Core · 🖥️ UI (`str0m` TWCC/BWE) | ✅ Core · 🖥️ UI (`str0m` TWCC/BWE) | ✅ Core · 🖥️ UI (`str0m` TWCC/BWE) | `webrtc_bwe_adapts_vp8_encoder_bitrate_under_packet_loss_and_recovers`, `sfb_srtp_video_adapts_x264_bitrate_on_encrypted_rtcp_loss_remb_and_vsr`, `ui_e2e.rs` |
 | Pango / HTML Injection in Chat Messages | ✅ Core | ✅ Core · 🐳 Live | ✅ Core · 🐳 Live | — | `linkifies_balanced_parens_emails_multiline_and_blocks_pango_injection`, `live_bbb_capabilities_suite` |
 
 ---

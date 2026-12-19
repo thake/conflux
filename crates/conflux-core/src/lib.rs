@@ -78,6 +78,10 @@ pub struct AvBridgeResult {
     pub audio: Option<AudioBridgeEndpoint>,
     pub video: Option<VideoBridgeEndpoint>,
     pub vsr_task: Option<tokio::task::JoinHandle<()>>,
+    /// Shared adaptive outbound video quality controller driven by decrypted SDES-SRTCP RR/REMB/VSR packets.
+    pub video_quality: Option<Arc<conflux_media::AdaptiveVideoQuality>>,
+    /// Channel to inject raw RTCP feedback packets (e.g. Receiver Reports / REMB) onto the live SDES-SRTCP video bridge.
+    pub rtcp_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
 }
 
 /// Parsed audio & multiplexed video parameters extracted from a SfB 2019 SDP answer.
@@ -220,6 +224,8 @@ pub async fn activate_av_bridges(
 
     let mut video = None;
     let mut vsr_task = None;
+    let mut video_quality = None;
+    let mut rtcp_tx = None;
 
     if let Some(vinfo) = parsed.video {
         let v_rx_addr: SocketAddr = format!("127.0.0.1:{prealloc_v_rx_port}").parse().ok()?;
@@ -244,48 +250,61 @@ pub async fn activate_av_bridges(
                     };
                     if let Ok(rb) = SrtpRtcpBridge::new(&rcfg) {
                         let _ = rb.start();
+                        video_quality = Some(rb.quality());
+                        let (r_tx, mut r_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+                        rtcp_tx = Some(r_tx);
                         let vpt = vinfo.payload_type;
                         let mcu_ssrc = vinfo.primary_mcu_ssrc;
                         let video_mcu_ssrcs = vinfo.video_mcu_ssrcs;
                         vsr_task = Some(tokio::spawn(async move {
                             let mut req_id: u16 = 1;
+                            let mut interval = tokio::time::interval(Duration::from_secs(4));
+                            interval.tick().await;
                             loop {
-                                tokio::time::sleep(Duration::from_secs(4)).await;
-                                let targets: Vec<(u32, String)> = participant_msis
-                                    .lock()
-                                    .await
-                                    .iter()
-                                    .map(|(&msi, name)| (msi, name.clone()))
-                                    .take(6)
-                                    .collect();
-                                if targets.is_empty() {
-                                    let vsr = build_ms_rtp_vsr_rtcp(
-                                        1001,
-                                        mcu_ssrc,
-                                        MS_RTP_VSR_SOURCE_ANY,
-                                        req_id,
-                                        vpt,
-                                    );
-                                    req_id = req_id.wrapping_add(1).max(1);
-                                    rb.send_rtcp(&vsr);
-                                } else {
-                                    let max_slots = video_mcu_ssrcs.len().max(1);
-                                    for (idx, (target_msi, name)) in
-                                        targets.into_iter().take(max_slots).enumerate()
-                                    {
-                                        let sender_ssrc = 1001u32 + (idx as u32) * 100;
-                                        let mcu_s =
-                                            video_mcu_ssrcs.get(idx).copied().unwrap_or(mcu_ssrc);
-                                        slot_labels.lock().await.insert(mcu_s, name);
-                                        let tv = build_ms_rtp_vsr_rtcp(
-                                            sender_ssrc,
-                                            mcu_s,
-                                            target_msi,
-                                            req_id,
-                                            vpt,
-                                        );
-                                        req_id = req_id.wrapping_add(1).max(1);
-                                        rb.send_rtcp(&tv);
+                                tokio::select! {
+                                    Some(raw_rtcp) = r_rx.recv() => {
+                                        rb.send_rtcp(&raw_rtcp);
+                                    }
+                                    _ = interval.tick() => {
+                                        let targets: Vec<(u32, String)> = participant_msis
+                                            .lock()
+                                            .await
+                                            .iter()
+                                            .map(|(&msi, name)| (msi, name.clone()))
+                                            .take(6)
+                                            .collect();
+                                        if targets.is_empty() {
+                                            let vsr = build_ms_rtp_vsr_rtcp(
+                                                1001,
+                                                mcu_ssrc,
+                                                MS_RTP_VSR_SOURCE_ANY,
+                                                req_id,
+                                                vpt,
+                                            );
+                                            req_id = req_id.wrapping_add(1).max(1);
+                                            rb.send_rtcp(&vsr);
+                                        } else {
+                                            let max_slots = video_mcu_ssrcs.len().max(1);
+                                            for (idx, (target_msi, name)) in
+                                                targets.into_iter().take(max_slots).enumerate()
+                                            {
+                                                let sender_ssrc = 1001u32 + (idx as u32) * 100;
+                                                let mcu_s = video_mcu_ssrcs
+                                                    .get(idx)
+                                                    .copied()
+                                                    .unwrap_or(mcu_ssrc);
+                                                slot_labels.lock().await.insert(mcu_s, name);
+                                                let tv = build_ms_rtp_vsr_rtcp(
+                                                    sender_ssrc,
+                                                    mcu_s,
+                                                    target_msi,
+                                                    req_id,
+                                                    vpt,
+                                                );
+                                                req_id = req_id.wrapping_add(1).max(1);
+                                                rb.send_rtcp(&tv);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -301,6 +320,8 @@ pub async fn activate_av_bridges(
         audio,
         video,
         vsr_task,
+        video_quality,
+        rtcp_tx,
     })
 }
 

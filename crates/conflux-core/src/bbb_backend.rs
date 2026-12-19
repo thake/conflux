@@ -673,6 +673,7 @@ impl BbbBackend {
 
         let session = Arc::new(session);
         let keyframe_requested = session.keyframe_flag();
+        let quality = session.quality();
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
         let mut lk_events = session.client.subscribe();
         let lk_events_tx = self.events_tx.clone();
@@ -839,6 +840,7 @@ impl BbbBackend {
             speakers_rx,
             cmd_tx,
             keyframe_requested,
+            quality,
         })
     }
 
@@ -1287,6 +1289,10 @@ impl BbbBackend {
             std::sync::atomic::AtomicU64::new(1);
         let keyframe_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let keyframe_for_sfu = Arc::clone(&keyframe_requested);
+        let quality = Arc::new(conflux_media::AdaptiveVideoQuality::new(
+            conflux_media::AdaptiveBitrateConfig::webrtc_camera(),
+        ));
+        let quality_for_sfu = Arc::clone(&quality);
         tokio::spawn(async move {
             let mut active_cam_sfu: Option<(String, BbbSfuClient, WebRtcHandle)> = None;
             let mut cam_announce_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -1324,6 +1330,7 @@ impl BbbBackend {
                                         // `a=fingerprint:sha-384`, which `str0m` 0.26 cannot hash.
                                         verify_fingerprint: false,
                                         keyframe_flag: Some(Arc::clone(&keyframe_for_sfu)),
+                                        quality: Some(Arc::clone(&quality_for_sfu)),
                                         ..Default::default()
                                     })
                                     .await
@@ -1541,6 +1548,7 @@ impl BbbBackend {
                                         opus_vp8_only: true,
                                         verify_fingerprint: false,
                                         keyframe_flag: Some(Arc::clone(&keyframe_for_sfu)),
+                                        quality: Some(Arc::clone(&quality_for_sfu)),
                                         ..Default::default()
                                     })
                                     .await
@@ -1753,6 +1761,7 @@ impl BbbBackend {
             speakers_rx,
             cmd_tx,
             keyframe_requested,
+            quality,
         })
     }
 }

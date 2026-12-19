@@ -157,10 +157,3 @@ Or build a Debian/Ubuntu `.deb` package with [`cargo-deb`](https://github.com/ko
 ```bash
 cargo deb -p conflux-ui
 ```
-
-## Roadmap
-- [x] Stage 1: SfB 2019 Join Launcher parser, UCWA anonymous join, lobby, chat, mock server, CLI, GTK4 shell + GStreamer `gtk4paintablesink` + Wayland ScreenCast (`ashpd`)
-- [x] Stage 2: Real SfB 2019 `ReachClient` / `WebTicket` anonymous auth verified against live meetings
-- [x] Stage 3: Full `MS-ICE2` (`libnice` `OC2007R2`) + `MRAS` TURN + `SDES-SRTP` audio (`G.722`) & multi-stream Gallery video (`X-H264UC` + `[MS-RTP]` VSR)
-- [x] Stage 4: Inbound & outbound Wayland RDP screen sharing (`[MS-CONFAS]` / `ironrdp` + 16bpp RGB565 Interleaved RLE)
-- [x] Stage 5: Modern GTK4 UI with Pre-Join Green Room, 5 layouts, multi-pin spotlight, dual-monitor pop-out, fullscreen mode, and automated UI snapshot tests

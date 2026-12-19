@@ -5,6 +5,7 @@
 use crate::effects::SharedBackgroundEffect;
 use crate::error::{MediaError, Result};
 use crate::platform;
+use crate::quality::AdaptiveVideoQuality;
 use crate::video::VideoSource;
 use crate::webrtc::{WebRtcMediaKind, WebRtcOutboundSample};
 use gstreamer as gst;
@@ -262,6 +263,8 @@ pub struct WebRtcVideoSender {
     preview_sink: Option<gst::Element>,
     sent_frames: Arc<AtomicU64>,
     keyframe_flag: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
+    quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>>,
+    applied_bitrate_bps: Arc<AtomicU32>,
 }
 
 impl WebRtcVideoSender {
@@ -405,11 +408,12 @@ impl WebRtcVideoSender {
             .property("caps", &i420_caps)
             .build()
             .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+        let initial_bitrate_bps: u32 = if is_screenshare { 1_200_000 } else { 550_000 };
         let vp8 = gst::ElementFactory::make("vp8enc")
             .property("deadline", 1i64)
             .property("cpu-used", 4i32)
             .property("keyframe-max-dist", fps.max(15))
-            .property("target-bitrate", 550_000i32)
+            .property("target-bitrate", initial_bitrate_bps as i32)
             .property_from_str("error-resilient", "default")
             .build()
             .map_err(|_| MediaError::MissingElement("vp8enc".into()))?;
@@ -476,7 +480,13 @@ impl WebRtcVideoSender {
         let keyframe_flag: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
             Arc::new(std::sync::Mutex::new(None));
         let keyframe_cb = Arc::clone(&keyframe_flag);
+        let quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let quality_cb = Arc::clone(&quality);
+        let applied_bitrate_bps = Arc::new(AtomicU32::new(initial_bitrate_bps));
+        let applied_br_cb = Arc::clone(&applied_bitrate_bps);
         let vp8_cb = vp8.clone();
+        let rate_cb = rate.clone();
         let bus_cb = pipeline.bus();
         let frame_ms = (1000 / fps.max(1)) as u32;
         appsink.set_callbacks(
@@ -494,6 +504,33 @@ impl WebRtcVideoSender {
                             is_vp8_kf = is_kf,
                             "WebRtcVideoSender encoded first VP8 frame"
                         );
+                    }
+                    // Apply live adaptive bitrate & framerate updates from str0m BWE (TWCC / REMB)
+                    if let Ok(guard) = quality_cb.try_lock()
+                        && let Some(ref q) = *guard
+                    {
+                        let raw_target = q.target_bps();
+                        let desired = if is_screenshare {
+                            raw_target.clamp(150_000, 2_500_000)
+                        } else {
+                            raw_target.clamp(100_000, 1_500_000)
+                        };
+                        let cur = applied_br_cb.load(Ordering::Relaxed);
+                        if desired.abs_diff(cur) >= (cur / 20).max(15_000) {
+                            vp8_cb.set_property("target-bitrate", desired as i32);
+                            if !is_pipewire_screen && !is_screenshare {
+                                let target_fps = q.tier().recommended_cam_fps().min(fps.max(5));
+                                rate_cb.set_property("max-rate", target_fps);
+                            }
+                            applied_br_cb.store(desired, Ordering::Relaxed);
+                            tracing::info!(
+                                prev_kbps = cur / 1000,
+                                new_kbps = desired / 1000,
+                                tier = q.tier().label(),
+                                is_screenshare,
+                                "WebRtcVideoSender adapted live vp8enc target-bitrate"
+                            );
+                        }
                     }
                     // Honor remote PLI/FIR keyframe requests immediately via GstForceKeyUnit
                     if let Ok(guard) = keyframe_cb.try_lock()
@@ -561,6 +598,8 @@ impl WebRtcVideoSender {
             preview_sink,
             sent_frames,
             keyframe_flag,
+            quality,
+            applied_bitrate_bps,
         })
     }
 
@@ -568,6 +607,16 @@ impl WebRtcVideoSender {
         if let Ok(mut guard) = self.keyframe_flag.lock() {
             *guard = Some(flag);
         }
+    }
+
+    pub fn set_quality_controller(&self, q: Arc<AdaptiveVideoQuality>) {
+        if let Ok(mut guard) = self.quality.lock() {
+            *guard = Some(q);
+        }
+    }
+
+    pub fn current_bitrate_bps(&self) -> u32 {
+        self.applied_bitrate_bps.load(Ordering::Relaxed)
     }
 
     pub fn force_keyframe(&self) {

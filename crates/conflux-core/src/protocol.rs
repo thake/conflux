@@ -359,6 +359,8 @@ pub struct ConferenceMediaBridge {
     pub cmd_tx: tokio::sync::mpsc::Sender<WebRtcMediaCommand>,
     /// Shared flag set by WebRTC peers when the remote SFU requests a keyframe (RTCP PLI/FIR).
     pub keyframe_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Shared adaptive outbound video quality controller driven by `str0m` BWE (TWCC / REMB).
+    pub quality: std::sync::Arc<conflux_media::AdaptiveVideoQuality>,
 }
 
 impl std::fmt::Debug for ConferenceMediaBridge {

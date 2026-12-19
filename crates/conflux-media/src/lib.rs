@@ -3,6 +3,7 @@ pub mod devices;
 pub mod effects;
 pub mod error;
 pub mod platform;
+pub mod quality;
 pub mod rdp_sharer;
 pub mod rdp_viewer;
 pub mod screenshare;
@@ -18,6 +19,10 @@ pub use effects::{
     SharedBackgroundEffect,
 };
 pub use error::{MediaError, Result};
+pub use quality::{
+    build_rtcp_receiver_report, build_rtcp_remb, parse_rtcp_video_feedback, AdaptiveBitrateConfig,
+    AdaptiveVideoQuality, RtcpVideoFeedback, VideoQualityTier,
+};
 pub use rdp_sharer::{spawn_rdp_sharer, ScreenCaptureSource};
 pub use rdp_viewer::{build_sfb_rdp_config, spawn_rdp_viewer, RdpFrame};
 pub use screenshare::{compute_share_dimensions, request_wayland_screencast, ScreenCastSession};
@@ -325,5 +330,113 @@ mod tests {
         assert!(seen.contains(&2001), "missing SSRC 2001, got {seen:?}");
         assert!(seen.contains(&2002), "missing SSRC 2002, got {seen:?}");
         assert!(frames >= 2, "expected >=2 decoded gallery frames, got {frames}");
+    }
+
+    #[test]
+    fn sfb_srtp_video_adapts_x264_bitrate_on_encrypted_rtcp_loss_remb_and_vsr() {
+        init().expect("GStreamer init");
+        let video_key = [0x61u8; 30];
+        let rtcp_key_a = [0x62u8; 30];
+        let rtcp_key_b = [0x63u8; 30];
+
+        let alloc_port = || {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.local_addr().unwrap().port()
+        };
+        let vid_rx_port = alloc_port();
+        let rtcp_a_port = alloc_port();
+        let rtcp_b_port = alloc_port();
+
+        let video_cfg = SrtpEndpointConfig {
+            local_bind_port: vid_rx_port,
+            remote_host: "127.0.0.1".into(),
+            remote_port: vid_rx_port,
+            local_key: video_key,
+            remote_key: video_key,
+        };
+        let rx = SrtpVideoReceiver::new(&video_cfg, 122, true).expect("SrtpVideoReceiver");
+        let tx = SrtpVideoSender::new_test_pattern(&video_cfg, 122).expect("SrtpVideoSender");
+
+        let rtcp_a_cfg = SrtpEndpointConfig {
+            local_bind_port: rtcp_a_port,
+            remote_host: "127.0.0.1".into(),
+            remote_port: rtcp_b_port,
+            local_key: rtcp_key_a,
+            remote_key: rtcp_key_b,
+        };
+        let rtcp_b_cfg = SrtpEndpointConfig {
+            local_bind_port: rtcp_b_port,
+            remote_host: "127.0.0.1".into(),
+            remote_port: rtcp_a_port,
+            local_key: rtcp_key_b,
+            remote_key: rtcp_key_a,
+        };
+        let rtcp_sender = SrtpRtcpBridge::new(&rtcp_a_cfg).expect("sender SRTCP bridge");
+        let rtcp_remote = SrtpRtcpBridge::new(&rtcp_b_cfg).expect("remote SRTCP bridge");
+        let quality = rtcp_sender.quality();
+        tx.set_quality_controller(std::sync::Arc::clone(&quality));
+
+        rtcp_sender.start().expect("rtcp_sender start");
+        rtcp_remote.start().expect("rtcp_remote start");
+        rx.start().expect("video rx start");
+        tx.start().expect("video tx start");
+
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let baseline = tx.current_bitrate_bps();
+        assert_eq!(baseline, 250_000);
+
+        // 1. Remote SfB peer/MCU sends encrypted RTCP Receiver Reports with 25% packet loss
+        let rr_loss = build_rtcp_receiver_report(9001, 1001, 64, 40, 1500);
+        for _ in 0..3 {
+            rtcp_remote.send_rtcp(&rr_loss);
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && tx.current_bitrate_bps() >= baseline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let after_loss = tx.current_bitrate_bps();
+        assert!(
+            after_loss < baseline,
+            "Expected live SfB x264enc bitrate to drop on encrypted RTCP 25% loss (baseline={baseline}, after_loss={after_loss})"
+        );
+
+        // 2. Remote SfB peer sends clean 0% loss Receiver Reports -> bitrate recovers upward!
+        let rr_clean = build_rtcp_receiver_report(9001, 1001, 0, 40, 100);
+        for _ in 0..8 {
+            rtcp_remote.send_rtcp(&rr_clean);
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && tx.current_bitrate_bps() <= baseline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let recovered = tx.current_bitrate_bps();
+        assert!(
+            recovered > baseline,
+            "Expected live SfB x264enc bitrate to recover above baseline after clean RRs (baseline={baseline}, recovered={recovered})"
+        );
+
+        // 3. Remote peer sends encrypted REMB (160 kbps) -> immediately throttles x264enc!
+        let remb = build_rtcp_remb(9001, 1001, 160_000);
+        rtcp_remote.send_rtcp(&remb);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && tx.current_bitrate_bps() > 140_000 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let after_remb = tx.current_bitrate_bps();
+        assert!(
+            after_remb <= 140_000,
+            "Expected encrypted REMB to cap SfB x264enc bitrate <= 140 kbps, got {after_remb}"
+        );
+        assert!(
+            rx.rx_decoded_frames() > 0,
+            "Expected remote SfB H.264 receiver to continue decoding smoothly during adaptation"
+        );
+
+        tx.stop();
+        rx.stop();
+        rtcp_sender.stop();
+        rtcp_remote.stop();
     }
 }

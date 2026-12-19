@@ -1,0 +1,455 @@
+//! Automatic outbound video quality adaptation shared across WebRTC (`str0m` TWCC/REMB BWE
+//! for BBB 3.0 SFU, BBB 4.0 LiveKit, Standalone LiveKit) and Skype for Business 2019
+//! (encrypted SDES-SRTCP Receiver Reports, REMB, and `[MS-RTP]` VSR bitrate ceilings).
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// Discrete visual quality tier derived from the current adapted video target bitrate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoQualityTier {
+    High,
+    Medium,
+    Low,
+}
+
+impl VideoQualityTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::High => "HD",
+            Self::Medium => "SD",
+            Self::Low => "Low",
+        }
+    }
+
+    /// Recommended webcam framerate ceiling so low-bandwidth links preserve per-frame sharpness.
+    pub fn recommended_cam_fps(self) -> i32 {
+        match self {
+            Self::High => 20,
+            Self::Medium => 15,
+            Self::Low => 10,
+        }
+    }
+}
+
+/// Bitrate bounds and audio headroom reservation for an adaptive video sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveBitrateConfig {
+    pub min_bps: u32,
+    pub start_bps: u32,
+    pub max_bps: u32,
+    pub audio_reserve_bps: u32,
+}
+
+impl AdaptiveBitrateConfig {
+    /// Default bounds for WebRTC VP8 webcam streams (BBB 3.0 SFU, BBB 4.0 LiveKit, LiveKit).
+    pub const fn webrtc_camera() -> Self {
+        Self {
+            min_bps: 120_000,
+            start_bps: 550_000,
+            max_bps: 1_500_000,
+            audio_reserve_bps: 64_000,
+        }
+    }
+
+    /// Default bounds for WebRTC VP8 screen share streams.
+    pub const fn webrtc_screenshare() -> Self {
+        Self {
+            min_bps: 200_000,
+            start_bps: 1_200_000,
+            max_bps: 2_500_000,
+            audio_reserve_bps: 64_000,
+        }
+    }
+
+    /// Default bounds for Skype for Business 2019 H.264 / X-H264UC webcam streams.
+    pub const fn sfb_camera() -> Self {
+        Self {
+            min_bps: 80_000,
+            start_bps: 250_000,
+            max_bps: 900_000,
+            audio_reserve_bps: 48_000,
+        }
+    }
+}
+
+/// Parsed video quality feedback extracted from a decrypted RTCP compound packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtcpVideoFeedback {
+    /// RFC 3550 Receiver Report (`PT=201`) or Sender Report (`PT=200`) report block.
+    ReceiverReport {
+        /// Loss fraction in 1/256ths (`26` ≈ 10%, `64` = 25%).
+        fraction_lost: u8,
+        /// Interarrival jitter in RTP timestamp units.
+        jitter: u32,
+    },
+    /// RFC 4585 / Google REMB (`PT=206, FMT=15`, `"REMB"` 4CC).
+    Remb { bitrate_bps: u64 },
+    /// Microsoft `[MS-RTP]` 2.2.12.2 Video Source Request (`PT=206, FMT=15`, AFB Type `0x0001`).
+    MsRtpVsr {
+        max_bitrate_bps: u32,
+        max_width: u16,
+        max_height: u16,
+    },
+}
+
+/// Lock-free adaptive outbound video bitrate controller.
+///
+/// Transport layers (`WebRtcPeer` via `str0m` TWCC/REMB BWE, or `SrtpRtcpBridge` via decrypted
+/// SDES-SRTCP RR/REMB/VSR packets) feed observations into this controller; live GStreamer video
+/// encoders (`vp8enc`, `x264enc`, `openh264enc`) poll [`Self::target_bps`] and adjust encoding
+/// bitrate & framerate dynamically without restarting pipelines.
+#[derive(Debug)]
+pub struct AdaptiveVideoQuality {
+    config: AdaptiveBitrateConfig,
+    target_bps: AtomicU32,
+    vsr_cap_bps: AtomicU32,
+    last_loss_pct_x10: AtomicU32,
+    adaptations: AtomicU64,
+}
+
+impl AdaptiveVideoQuality {
+    pub fn new(config: AdaptiveBitrateConfig) -> Self {
+        let clamped_start = config.start_bps.clamp(config.min_bps, config.max_bps);
+        Self {
+            config,
+            target_bps: AtomicU32::new(clamped_start),
+            vsr_cap_bps: AtomicU32::new(0),
+            last_loss_pct_x10: AtomicU32::new(0),
+            adaptations: AtomicU64::new(0),
+        }
+    }
+
+    pub fn config(&self) -> AdaptiveBitrateConfig {
+        self.config
+    }
+
+    pub fn target_bps(&self) -> u32 {
+        self.target_bps.load(Ordering::Relaxed)
+    }
+
+    pub fn adaptation_count(&self) -> u64 {
+        self.adaptations.load(Ordering::Relaxed)
+    }
+
+    pub fn last_loss_percent(&self) -> f32 {
+        self.last_loss_pct_x10.load(Ordering::Relaxed) as f32 / 10.0
+    }
+
+    pub fn tier(&self) -> VideoQualityTier {
+        let bps = self.target_bps();
+        let mid_thresh = self.config.min_bps + (self.config.start_bps.saturating_sub(self.config.min_bps)) / 2;
+        if bps < mid_thresh.max(180_000) {
+            VideoQualityTier::Low
+        } else if bps < self.config.start_bps.saturating_mul(85) / 100 {
+            VideoQualityTier::Medium
+        } else {
+            VideoQualityTier::High
+        }
+    }
+
+    /// Formats a short diagnostic summary (e.g. `"HD (550 kbps)"` or `"Low (140 kbps · 15% loss)"`).
+    pub fn summary(&self) -> String {
+        let kbps = self.target_bps() / 1000;
+        let tier = self.tier().label();
+        let loss_x10 = self.last_loss_pct_x10.load(Ordering::Relaxed);
+        if loss_x10 >= 20 {
+            format!("{tier} ({kbps} kbps · {:.1}% loss)", loss_x10 as f32 / 10.0)
+        } else {
+            format!("{tier} ({kbps} kbps)")
+        }
+    }
+
+    fn effective_max_bps(&self) -> u32 {
+        let cap = self.vsr_cap_bps.load(Ordering::Relaxed);
+        if cap > 0 {
+            self.config.max_bps.min(cap).max(self.config.min_bps)
+        } else {
+            self.config.max_bps
+        }
+    }
+
+    fn apply_target(&self, next: u32) -> u32 {
+        let clamped = next.clamp(self.config.min_bps, self.effective_max_bps());
+        let prev = self.target_bps.swap(clamped, Ordering::Relaxed);
+        let diff = clamped.abs_diff(prev);
+        if diff >= (prev / 20).max(10_000) {
+            self.adaptations.fetch_add(1, Ordering::Relaxed);
+        }
+        clamped
+    }
+
+    /// Feeds a transport-level egress bandwidth estimate (from `str0m` TWCC `goog_cc` or REMB).
+    /// Reserves audio headroom, reacts immediately to drops, and ramps up smoothly on recovery.
+    pub fn on_bwe_estimate(&self, total_egress_bps: u64) -> u32 {
+        let usable = total_egress_bps
+            .saturating_sub(u64::from(self.config.audio_reserve_bps))
+            .saturating_mul(85)
+            / 100;
+        let desired = usable.min(u64::from(u32::MAX)) as u32;
+        let cur = self.target_bps();
+        let next = if desired <= cur {
+            // Immediate backoff on congestion so packet queues drain quickly
+            desired
+        } else {
+            // Smooth upward ramp (up to +25% + 40 kbps per update) to prevent oscillation
+            let max_step = cur.saturating_add((cur / 4).max(40_000));
+            desired.min(max_step)
+        };
+        self.apply_target(next)
+    }
+
+    /// Feeds a decrypted RTCP feedback observation (RFC 3550 RR/SR, REMB, or `[MS-RTP]` VSR)
+    /// using AIMD (Additive Increase / Multiplicative Decrease) for loss-based control.
+    pub fn on_rtcp_feedback(&self, feedback: RtcpVideoFeedback) -> u32 {
+        match feedback {
+            RtcpVideoFeedback::Remb { bitrate_bps } => self.on_bwe_estimate(bitrate_bps),
+            RtcpVideoFeedback::MsRtpVsr { max_bitrate_bps, .. } => {
+                if max_bitrate_bps > 0 {
+                    self.vsr_cap_bps.store(max_bitrate_bps, Ordering::Relaxed);
+                    let cur = self.target_bps();
+                    self.apply_target(cur.min(max_bitrate_bps))
+                } else {
+                    self.target_bps()
+                }
+            }
+            RtcpVideoFeedback::ReceiverReport { fraction_lost, .. } => {
+                let loss_pct_x10 = ((u32::from(fraction_lost) * 1000) / 256).min(1000);
+                self.last_loss_pct_x10.store(loss_pct_x10, Ordering::Relaxed);
+                let cur = self.target_bps();
+                let next = if fraction_lost >= 26 {
+                    // >= 10% packet loss: aggressive multiplicative decrease (0.65x)
+                    (cur.saturating_mul(65)) / 100
+                } else if fraction_lost >= 5 {
+                    // 2%..10% packet loss: moderate multiplicative decrease (0.85x)
+                    (cur.saturating_mul(85)) / 100
+                } else {
+                    // < 2% loss: smooth additive increase toward ceiling
+                    cur.saturating_add((cur / 6).max(35_000))
+                };
+                self.apply_target(next)
+            }
+        }
+    }
+}
+
+/// Parses a decrypted RFC 3550 compound RTCP packet for video quality feedback:
+/// - RFC 3550 Receiver Report (`PT=201`) & Sender Report (`PT=200`) loss/jitter blocks
+/// - Google REMB (`PT=206, FMT=15`, `"REMB"`)
+/// - Microsoft `[MS-RTP]` VSR (`PT=206, FMT=15`, AFB Type `0x0001`) bitrate ceilings.
+pub fn parse_rtcp_video_feedback(compound_rtcp: &[u8]) -> Vec<RtcpVideoFeedback> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 4 <= compound_rtcp.len() {
+        let first = compound_rtcp[off];
+        if (first >> 6) != 2 {
+            break;
+        }
+        let rc_or_fmt = first & 0x1F;
+        let pt = compound_rtcp[off + 1];
+        let words = u16::from_be_bytes([compound_rtcp[off + 2], compound_rtcp[off + 3]]) as usize;
+        let sub_len = (words + 1) * 4;
+        if sub_len < 4 || off + sub_len > compound_rtcp.len() {
+            break;
+        }
+        let sub = &compound_rtcp[off..off + sub_len];
+        match pt {
+            // RTCP Receiver Report (PT=201): 8B header + N * 24B report blocks
+            201 if rc_or_fmt >= 1 && sub.len() >= 32 => {
+                let fraction_lost = sub[12];
+                let jitter = u32::from_be_bytes([sub[20], sub[21], sub[22], sub[23]]);
+                out.push(RtcpVideoFeedback::ReceiverReport {
+                    fraction_lost,
+                    jitter,
+                });
+            }
+            // RTCP Sender Report (PT=200): 28B header + N * 24B report blocks
+            200 if rc_or_fmt >= 1 && sub.len() >= 52 => {
+                let fraction_lost = sub[32];
+                let jitter = u32::from_be_bytes([sub[40], sub[41], sub[42], sub[43]]);
+                out.push(RtcpVideoFeedback::ReceiverReport {
+                    fraction_lost,
+                    jitter,
+                });
+            }
+            // RFC 4585 PSFB Application Layer Feedback (PT=206, FMT=15)
+            206 if rc_or_fmt == 15 && sub.len() >= 20 => {
+                if &sub[12..16] == b"REMB" {
+                    let exp = (sub[17] >> 2) & 0x3F;
+                    let mantissa = ((u64::from(sub[17] & 0x03)) << 16)
+                        | ((u64::from(sub[18])) << 8)
+                        | u64::from(sub[19]);
+                    let bitrate_bps = mantissa.checked_shl(u32::from(exp)).unwrap_or(u64::MAX);
+                    out.push(RtcpVideoFeedback::Remb { bitrate_bps });
+                } else if sub[12..14] == [0x00, 0x01] && sub.len() >= 32 + 68 {
+                    // [MS-RTP] 2.2.12.2 VSR Header (20B at off 12..32) + Entry (68B at off 32..100)
+                    let entry = &sub[32..100];
+                    let max_width = u16::from_be_bytes([entry[4], entry[5]]);
+                    let max_height = u16::from_be_bytes([entry[6], entry[7]]);
+                    let min_bitrate = u32::from_be_bytes([entry[8], entry[9], entry[10], entry[11]]);
+                    let bpl = u32::from_be_bytes([entry[16], entry[17], entry[18], entry[19]]);
+                    // Find highest occupied bin in the 10-bin bitrate histogram (bytes 20..40)
+                    let mut highest_bin: Option<u32> = None;
+                    for bin in 0..10u32 {
+                        let b_off = 20 + (bin as usize) * 2;
+                        let count = u16::from_be_bytes([entry[b_off], entry[b_off + 1]]);
+                        if count > 0 {
+                            highest_bin = Some(bin);
+                        }
+                    }
+                    let max_bitrate_bps = match highest_bin {
+                        Some(bin) if bpl > 0 => min_bitrate.saturating_add(bpl.saturating_mul(bin + 1)),
+                        _ => bpl.max(min_bitrate),
+                    };
+                    if max_bitrate_bps > 0 {
+                        out.push(RtcpVideoFeedback::MsRtpVsr {
+                            max_bitrate_bps,
+                            max_width,
+                            max_height,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        off += sub_len;
+    }
+    out
+}
+
+/// Builds a valid 32-byte RFC 3550 RTCP Receiver Report (`PT=201, RC=1`) carrying
+/// packet loss (`fraction_lost` in 1/256ths) and `jitter` for adaptive video feedback.
+pub fn build_rtcp_receiver_report(
+    sender_ssrc: u32,
+    media_ssrc: u32,
+    fraction_lost: u8,
+    cumulative_lost: u32,
+    jitter: u32,
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(32);
+    pkt.push(0x81); // V=2, P=0, RC=1
+    pkt.push(201); // PT=201 (RR)
+    pkt.extend_from_slice(&7u16.to_be_bytes()); // length = 7 (32 bytes)
+    pkt.extend_from_slice(&sender_ssrc.to_be_bytes());
+    // 24-byte report block
+    pkt.extend_from_slice(&media_ssrc.to_be_bytes());
+    let lost_word = ((u32::from(fraction_lost)) << 24) | (cumulative_lost & 0x00FF_FFFF);
+    pkt.extend_from_slice(&lost_word.to_be_bytes());
+    pkt.extend_from_slice(&100u32.to_be_bytes()); // extended highest seq received
+    pkt.extend_from_slice(&jitter.to_be_bytes());
+    pkt.extend_from_slice(&0u32.to_be_bytes()); // LSR
+    pkt.extend_from_slice(&0u32.to_be_bytes()); // DLSR
+    debug_assert_eq!(pkt.len(), 32);
+    pkt
+}
+
+/// Builds a valid 24-byte RFC 4585 / Google REMB (`PT=206, FMT=15`) RTCP feedback packet.
+pub fn build_rtcp_remb(sender_ssrc: u32, media_ssrc: u32, bitrate_bps: u64) -> Vec<u8> {
+    let mut mantissa = bitrate_bps;
+    let mut exp: u8 = 0;
+    while mantissa > 0x3FFFF && exp < 63 {
+        mantissa >>= 1;
+        exp += 1;
+    }
+    let mut pkt = Vec::with_capacity(24);
+    pkt.push(0x8F); // V=2, P=0, FMT=15 (AFB)
+    pkt.push(206); // PT=206 (PSFB)
+    pkt.extend_from_slice(&5u16.to_be_bytes()); // length = 5 (24 bytes)
+    pkt.extend_from_slice(&sender_ssrc.to_be_bytes());
+    pkt.extend_from_slice(&0u32.to_be_bytes()); // media source SSRC = 0 per draft-alvestrand-rmcat-remb
+    pkt.extend_from_slice(b"REMB");
+    pkt.push(1); // Num SSRCs = 1
+    pkt.push((exp << 2) | (((mantissa >> 16) as u8) & 0x03));
+    pkt.push((mantissa >> 8) as u8);
+    pkt.push(mantissa as u8);
+    pkt.extend_from_slice(&media_ssrc.to_be_bytes());
+    debug_assert_eq!(pkt.len(), 24);
+    pkt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_ms_rtp_vsr_rtcp;
+
+    #[test]
+    fn bwe_reserves_audio_steps_down_immediately_and_recovers_smoothly() {
+        let q = AdaptiveVideoQuality::new(AdaptiveBitrateConfig::webrtc_camera());
+        assert_eq!(q.target_bps(), 550_000);
+        assert_eq!(q.tier(), VideoQualityTier::High);
+
+        // Severe congestion: 240 kbps total egress -> minus 64k audio = 176k * 0.85 = 149.6k
+        let dropped = q.on_bwe_estimate(240_000);
+        assert!(
+            (120_000..=160_000).contains(&dropped),
+            "expected immediate drop to Low tier, got {dropped}"
+        );
+        assert_eq!(q.tier(), VideoQualityTier::Low);
+        assert_eq!(q.tier().recommended_cam_fps(), 10);
+
+        // Recovery to 2 Mbps: ramps up smoothly rather than jumping straight to 1.5 Mbps
+        let step1 = q.on_bwe_estimate(2_000_000);
+        assert!(step1 > dropped && step1 < 400_000, "expected smooth ramp, got {step1}");
+        for _ in 0..10 {
+            q.on_bwe_estimate(2_000_000);
+        }
+        assert!(q.target_bps() >= 1_000_000);
+        assert_eq!(q.tier(), VideoQualityTier::High);
+    }
+
+    #[test]
+    fn aimd_rtcp_loss_remb_and_ms_rtp_vsr_roundtrip() {
+        let q = AdaptiveVideoQuality::new(AdaptiveBitrateConfig::sfb_camera());
+        let start = q.target_bps();
+        assert_eq!(start, 250_000);
+
+        // 1. Parse & apply 25% packet loss RTCP Receiver Report (fraction_lost = 64)
+        let rr_loss = build_rtcp_receiver_report(999, 1001, 64, 50, 1200);
+        let parsed = parse_rtcp_video_feedback(&rr_loss);
+        assert_eq!(
+            parsed,
+            vec![RtcpVideoFeedback::ReceiverReport {
+                fraction_lost: 64,
+                jitter: 1200,
+            }]
+        );
+        for fb in &parsed {
+            q.on_rtcp_feedback(*fb);
+        }
+        let after_loss = q.target_bps();
+        assert!(after_loss < start, "expected bitrate drop on 25% loss: {after_loss} < {start}");
+        assert!(q.last_loss_percent() > 20.0);
+
+        // 2. Clean 0% loss reports recover upward
+        let rr_clean = build_rtcp_receiver_report(999, 1001, 0, 50, 100);
+        for _ in 0..8 {
+            for fb in parse_rtcp_video_feedback(&rr_clean) {
+                q.on_rtcp_feedback(fb);
+            }
+        }
+        assert!(q.target_bps() > start, "expected recovery above start: {}", q.target_bps());
+
+        // 3. REMB packet roundtrip caps bitrate immediately
+        let remb = build_rtcp_remb(999, 1001, 180_000);
+        let parsed_remb = parse_rtcp_video_feedback(&remb);
+        assert_eq!(parsed_remb.len(), 1);
+        for fb in parsed_remb {
+            q.on_rtcp_feedback(fb);
+        }
+        assert!(q.target_bps() <= 130_000, "expected REMB backoff, got {}", q.target_bps());
+
+        // 4. [MS-RTP] VSR parser extracts ceiling from real 124-byte compound VSR packet
+        let vsr = build_ms_rtp_vsr_rtcp(1001, 2001, 10, 1, 122);
+        let parsed_vsr = parse_rtcp_video_feedback(&vsr);
+        assert!(
+            parsed_vsr.iter().any(|fb| matches!(
+                fb,
+                RtcpVideoFeedback::MsRtpVsr {
+                    max_bitrate_bps: 650_000,
+                    max_width: 1280,
+                    max_height: 720,
+                }
+            )),
+            "expected parsed MS-RTP VSR ceiling, got {parsed_vsr:?}"
+        );
+    }
+}

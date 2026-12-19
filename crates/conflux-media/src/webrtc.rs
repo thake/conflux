@@ -5,6 +5,7 @@
 //! LiveKit, and future Jitsi / Matrix / WebRTC protocols) with zero extra C `-dev` dependencies.
 
 use crate::error::{MediaError, Result};
+use crate::quality::{AdaptiveBitrateConfig, AdaptiveVideoQuality};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -14,6 +15,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::Receive;
@@ -62,6 +64,10 @@ pub struct WebRtcSessionConfig {
     pub verify_fingerprint: bool,
     /// Optional shared flag set whenever the remote peer/SFU requests a video keyframe (RTCP PLI/FIR).
     pub keyframe_flag: Option<Arc<AtomicBool>>,
+    /// Enable `str0m` send-side bandwidth estimation (`goog_cc` TWCC + REMB) for automatic video adaptation.
+    pub enable_bwe: bool,
+    /// Optional shared adaptive video quality controller updated by `Event::EgressBitrateEstimate`.
+    pub quality: Option<Arc<AdaptiveVideoQuality>>,
 }
 
 impl Default for WebRtcSessionConfig {
@@ -78,6 +84,8 @@ impl Default for WebRtcSessionConfig {
             opus_vp8_only: false,
             verify_fingerprint: true,
             keyframe_flag: None,
+            enable_bwe: true,
+            quality: None,
         }
     }
 }
@@ -131,6 +139,8 @@ pub struct WebRtcPeer {
     video_mid: Option<Mid>,
     screen_video_mid: Option<Mid>,
     keyframe_flag: Arc<AtomicBool>,
+    bwe_enabled: bool,
+    quality: Arc<AdaptiveVideoQuality>,
 }
 
 enum WebRtcControl {
@@ -164,6 +174,7 @@ pub struct WebRtcHandle {
     tx_video_samples: Arc<AtomicU64>,
     tx_screen_video_samples: Arc<AtomicU64>,
     keyframe_requested: Arc<AtomicBool>,
+    quality: Arc<AdaptiveVideoQuality>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -206,6 +217,10 @@ impl WebRtcHandle {
 
     pub fn keyframe_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.keyframe_requested)
+    }
+
+    pub fn quality(&self) -> Arc<AdaptiveVideoQuality> {
+        Arc::clone(&self.quality)
     }
 
     /// Feeds a Trickle ICE candidate (`candidate:...` or `a=candidate:...`) to the running peer.
@@ -309,7 +324,18 @@ impl WebRtcPeer {
         let local_ip = discover_local_ip(cfg.bind_addr);
         let local_addr = SocketAddr::new(local_ip, raw_local.port());
 
+        let bwe_enabled = cfg.enable_bwe
+            && cfg.video
+            && cfg.direction != WebRtcDirection::RecvOnly;
+        let quality = cfg
+            .quality
+            .unwrap_or_else(|| Arc::new(AdaptiveVideoQuality::new(AdaptiveBitrateConfig::webrtc_camera())));
         let mut builder = Rtc::builder().set_fingerprint_verification(cfg.verify_fingerprint);
+        if bwe_enabled {
+            builder = builder.enable_bwe(Some(Bitrate::bps(u64::from(
+                quality.config().start_bps.saturating_add(quality.config().audio_reserve_bps),
+            ))));
+        }
         if cfg.opus_vp8_only {
             builder = builder
                 .clear_codecs()
@@ -362,6 +388,8 @@ impl WebRtcPeer {
                 keyframe_flag: cfg
                     .keyframe_flag
                     .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
+                bwe_enabled,
+                quality,
             },
             offer_sdp,
         ))
@@ -413,6 +441,10 @@ impl WebRtcPeer {
                 video_mid: None,
                 screen_video_mid: None,
                 keyframe_flag: Arc::new(AtomicBool::new(false)),
+                bwe_enabled: false,
+                quality: Arc::new(AdaptiveVideoQuality::new(
+                    AdaptiveBitrateConfig::webrtc_camera(),
+                )),
             },
             answer_sdp,
         ))
@@ -475,6 +507,9 @@ impl WebRtcPeer {
         let tx_screen_video_bg = Arc::clone(&tx_screen_video_samples);
         let keyframe_requested = Arc::clone(&self.keyframe_flag);
         let keyframe_bg = Arc::clone(&keyframe_requested);
+        let quality = Arc::clone(&self.quality);
+        let quality_bg = Arc::clone(&quality);
+        let bwe_enabled = self.bwe_enabled;
 
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
@@ -513,11 +548,42 @@ impl WebRtcPeer {
                         }
                         Ok(Output::Event(ev)) => match ev {
                             Event::Connected => {
-                                info!(%local_addr, "WebRTC ICE + DTLS-SRTP connected!");
+                                info!(%local_addr, bwe_enabled, "WebRTC ICE + DTLS-SRTP connected!");
                                 connected_bg.store(true, Ordering::Relaxed);
                                 write_err_logged = false;
+                                if bwe_enabled {
+                                    let qcfg = quality_bg.config();
+                                    self.rtc.bwe().set_bitrate(
+                                        Bitrate::bps(u64::from(qcfg.min_bps)),
+                                        Bitrate::bps(u64::from(
+                                            qcfg.max_bps.saturating_add(qcfg.audio_reserve_bps),
+                                        )),
+                                    );
+                                }
                                 // Request an immediate keyframe once DTLS-SRTP comes up so remote SFUs decode immediately
                                 keyframe_bg.store(true, Ordering::Relaxed);
+                            }
+                            Event::EgressBitrateEstimate(bwe_kind) => {
+                                let est = match bwe_kind {
+                                    BweKind::Twcc { estimate, .. } => Some(("TWCC", estimate.as_u64())),
+                                    BweKind::Remb { estimate, .. } => Some(("REMB", estimate.as_u64())),
+                                    _ => None,
+                                };
+                                if let Some((source, egress_bps)) = est {
+                                    let prev = quality_bg.target_bps();
+                                    let next = quality_bg.on_bwe_estimate(egress_bps);
+                                    if next.abs_diff(prev) >= (prev / 10).max(20_000) {
+                                        info!(
+                                            %local_addr,
+                                            source,
+                                            egress_kbps = egress_bps / 1000,
+                                            prev_kbps = prev / 1000,
+                                            target_kbps = next / 1000,
+                                            tier = quality_bg.tier().label(),
+                                            "WebRTC BWE adapted target video bitrate"
+                                        );
+                                    }
+                                }
                             }
                             Event::IceConnectionStateChange(st) => {
                                 debug!(%local_addr, ?st, "WebRTC ICE state change");
@@ -830,6 +896,7 @@ impl WebRtcPeer {
             tx_video_samples,
             tx_screen_video_samples,
             keyframe_requested,
+            quality,
             task,
         }
     }
@@ -1547,5 +1614,166 @@ mod tests {
         drop(screen_sender);
         handle_a.stop();
         handle_b.stop();
+    }
+
+    #[tokio::test]
+    async fn webrtc_bwe_adapts_vp8_encoder_bitrate_under_packet_loss_and_recovers() {
+        let _ = crate::init();
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+        // Two-socket UDP impairment proxy between Offerer (A) and Answerer (B).
+        // Lets STUN/DTLS/RTCP pass intact while applying controlled RTP packet loss on A -> B
+        // so str0m's real TWCC + LossBasedBweV2 congestion controller reacts organically.
+        let proxy_for_a = Arc::new(UdpSocket::bind(loopback).await.expect("bind proxy_for_a"));
+        let proxy_for_b = Arc::new(UdpSocket::bind(loopback).await.expect("bind proxy_for_b"));
+        let proxy_a_addr = proxy_for_a.local_addr().unwrap();
+        let proxy_b_addr = proxy_for_b.local_addr().unwrap();
+
+        let (mut offerer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio: false,
+            video: true,
+            direction: WebRtcDirection::SendOnly,
+            bind_addr: loopback,
+            opus_vp8_only: true,
+            enable_bwe: true,
+            ..Default::default()
+        })
+        .await
+        .expect("create offerer");
+        let a_real_addr = offerer.local_addr;
+
+        // Rewrite host candidate port in Offer so Answerer sends to proxy_b_addr
+        let offer_via_proxy = offer_sdp.replace(
+            &format!("127.0.0.1 {} typ host", a_real_addr.port()),
+            &format!("127.0.0.1 {} typ host", proxy_b_addr.port()),
+        );
+        let (answerer, answer_sdp) = WebRtcPeer::accept_offer(&offer_via_proxy, loopback)
+            .await
+            .expect("create answerer");
+        let b_real_addr = answerer.local_addr;
+
+        // Rewrite host candidate port in Answer so Offerer sends to proxy_a_addr
+        let answer_via_proxy = answer_sdp.replace(
+            &format!("127.0.0.1 {} typ host", b_real_addr.port()),
+            &format!("127.0.0.1 {} typ host", proxy_a_addr.port()),
+        );
+        offerer
+            .apply_answer(&answer_via_proxy)
+            .expect("apply proxied answer");
+
+        let drop_rtp_pct = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let drop_ab = Arc::clone(&drop_rtp_pct);
+        let pa_rx = Arc::clone(&proxy_for_a);
+        let pb_tx = Arc::clone(&proxy_for_b);
+        let fwd_ab = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            let mut seq: u32 = 0;
+            while let Ok((n, _)) = pa_rx.recv_from(&mut buf).await {
+                let pct = drop_ab.load(Ordering::Relaxed);
+                // RFC 5761 RTP/RTCP demux: RTP has byte[0] in 128..192 and PT outside 200..207
+                let is_rtp = n >= 12
+                    && (buf[0] & 0xC0) == 0x80
+                    && !(200..=207).contains(&buf[1]);
+                if is_rtp && pct > 0 {
+                    seq = seq.wrapping_add(1);
+                    if (seq * 37) % 100 < pct {
+                        continue; // simulate real network packet loss on media packets
+                    }
+                }
+                let _ = pb_tx.send_to(&buf[..n], b_real_addr).await;
+            }
+        });
+        let pb_rx = Arc::clone(&proxy_for_b);
+        let pa_tx = Arc::clone(&proxy_for_a);
+        let fwd_ba = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, _)) = pb_rx.recv_from(&mut buf).await {
+                let _ = pa_tx.send_to(&buf[..n], a_real_addr).await;
+            }
+        });
+
+        let handle_a = offerer.start();
+        let mut handle_b = answerer.start();
+        let quality = handle_a.quality();
+
+        // Drain inbound video on answerer so TWCC feedback keeps flowing cleanly
+        let rx_drain = tokio::spawn(async move {
+            let mut count = 0u64;
+            while let Some(s) = handle_b.inbound_rx.recv().await {
+                if s.kind == WebRtcMediaKind::Video {
+                    count += 1;
+                }
+            }
+            count
+        });
+
+        let sender = crate::WebRtcVideoSender::start(
+            crate::VideoSource::TestPattern,
+            handle_a.outbound_tx.clone(),
+            None,
+            None,
+            640,
+            480,
+            20,
+        )
+        .expect("start WebRtcVideoSender");
+        sender.set_keyframe_flag(handle_a.keyframe_flag());
+        sender.set_quality_controller(Arc::clone(&quality));
+
+        // Phase 1: Wait for DTLS-SRTP + clean TWCC flow
+        let conn_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < conn_deadline
+            && (!handle_a.is_connected() || sender.sent_frame_count() < 15)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(handle_a.is_connected(), "proxied WebRTC peer did not connect");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let baseline_bps = sender.current_bitrate_bps();
+
+        // Phase 2: Inject severe 40% RTP packet loss -> str0m goog_cc TWCC/LossBasedBweV2 backs off!
+        drop_rtp_pct.store(40, Ordering::Relaxed);
+        let mut degraded_bps = baseline_bps;
+        let drop_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < drop_deadline {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let cur = sender.current_bitrate_bps();
+            if cur < degraded_bps {
+                degraded_bps = cur;
+            }
+            if degraded_bps <= (baseline_bps * 75) / 100 {
+                break;
+            }
+        }
+        assert!(
+            degraded_bps < baseline_bps,
+            "Expected str0m BWE to reduce live vp8enc bitrate under 40% packet loss (baseline={baseline_bps}, min={degraded_bps}, target={})",
+            quality.target_bps()
+        );
+
+        // Phase 3: Clear packet loss -> str0m BWE probes and recovers bitrate upward!
+        drop_rtp_pct.store(0, Ordering::Relaxed);
+        let mut recovered_bps = degraded_bps;
+        let rec_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < rec_deadline {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let cur = sender.current_bitrate_bps();
+            if cur > recovered_bps {
+                recovered_bps = cur;
+            }
+            if recovered_bps > degraded_bps + 40_000 {
+                break;
+            }
+        }
+        assert!(
+            recovered_bps > degraded_bps,
+            "Expected str0m BWE to recover live vp8enc bitrate after loss cleared (degraded={degraded_bps}, recovered={recovered_bps})"
+        );
+
+        drop(sender);
+        handle_a.stop();
+        rx_drain.abort();
+        fwd_ab.abort();
+        fwd_ba.abort();
     }
 }

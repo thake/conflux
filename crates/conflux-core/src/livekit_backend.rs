@@ -328,6 +328,7 @@ impl MeetingBackend for LiveKitBackend {
             .ok_or_else(|| CoreError::Media("LiveKit publisher outbound_tx missing".into()))?;
         let inbound_rx = session.subscribe_inbound_media();
         let keyframe_requested = session.keyframe_flag();
+        let quality = session.quality();
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
         let mut lk_events = session.client.subscribe();
         let speakers_task = tokio::spawn(async move {
@@ -395,6 +396,7 @@ impl MeetingBackend for LiveKitBackend {
             speakers_rx,
             cmd_tx,
             keyframe_requested,
+            quality,
         }))
     }
 }

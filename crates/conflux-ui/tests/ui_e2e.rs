@@ -2,8 +2,8 @@ mod common;
 
 use conflux_core::{activate_av_bridges, start_av_negotiation};
 use conflux_media::{
-    spawn_rdp_sharer, RdpFrame, SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoReceiver,
-    SrtpVideoSender,
+    build_rtcp_receiver_report, spawn_rdp_sharer, RdpFrame, SrtpAudioTransport, SrtpEndpointConfig,
+    SrtpVideoReceiver, SrtpVideoSender,
 };
 use conflux_sfb::{
     accept_appsharing_xdata, parse_sdp_answer, MeetingClient, MeetingEvent, MeetingState,
@@ -499,7 +499,24 @@ fn headless_gtk4_ui_nine_streams_and_screenshare_e2e() {
             senders.push(tx);
         }
 
+        // Periodically send real encrypted RTCP Receiver Reports with 25% packet loss over the
+        // live ICE-UDP SDES-SRTCP bridge so the GTK4 UI's SfB adaptive video controller triggers!
+        let rtcp_feeder = bridges.rtcp_tx.clone().map(|rtx| {
+            tokio::spawn(async move {
+                let rr_loss = build_rtcp_receiver_report(9001, 1001, 64, 50, 1400);
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if rtx.send(rr_loss.clone()).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+
         let _ = tokio::time::timeout(Duration::from_secs(40), stop_peer.notified()).await;
+        if let Some(rf) = rtcp_feeder {
+            rf.abort();
+        }
 
         let rx_audio_frames = peer_audio.rx_decoded_frames();
         let rx_video_frames = peer_video_rx.rx_decoded_frames();

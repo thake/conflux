@@ -13,6 +13,7 @@ use conflux_media::webrtc::{
     WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcOutboundSample, WebRtcPeer,
     WebRtcSessionConfig,
 };
+use conflux_media::{AdaptiveBitrateConfig, AdaptiveVideoQuality};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -32,6 +33,7 @@ pub struct LiveKitSession {
     pending_pub_candidates: Arc<Mutex<Vec<String>>>,
     inbound_media_tx: broadcast::Sender<WebRtcInboundSample>,
     keyframe_requested: Arc<AtomicBool>,
+    quality: Arc<AdaptiveVideoQuality>,
     signal_task: tokio::task::JoinHandle<()>,
 }
 
@@ -205,6 +207,9 @@ impl LiveKitSession {
             pending_pub_candidates,
             inbound_media_tx,
             keyframe_requested: Arc::new(AtomicBool::new(false)),
+            quality: Arc::new(AdaptiveVideoQuality::new(
+                AdaptiveBitrateConfig::webrtc_camera(),
+            )),
             signal_task,
         })
     }
@@ -212,6 +217,11 @@ impl LiveKitSession {
     /// Returns the shared RTCP PLI/FIR keyframe request flag wired to the Publisher PeerConnection.
     pub fn keyframe_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.keyframe_requested)
+    }
+
+    /// Returns the shared adaptive outbound video bitrate controller driven by `str0m` BWE.
+    pub fn quality(&self) -> Arc<AdaptiveVideoQuality> {
+        Arc::clone(&self.quality)
     }
 
     /// Subscribes to decrypted inbound audio/video frames arriving on the LiveKit Subscriber PC.
@@ -338,6 +348,8 @@ impl LiveKitSession {
             opus_vp8_only: true,
             verify_fingerprint: true,
             keyframe_flag: Some(Arc::clone(&self.keyframe_requested)),
+            enable_bwe: true,
+            quality: Some(Arc::clone(&self.quality)),
         })
         .await
         .map_err(|e| CoreError::Media(e.to_string()))?;

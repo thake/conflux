@@ -1,7 +1,8 @@
 use crate::error::{MediaError, Result};
+use crate::quality::{parse_rtcp_video_feedback, AdaptiveBitrateConfig, AdaptiveVideoQuality};
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tracing::info;
 
@@ -383,6 +384,8 @@ impl Drop for SrtpAudioTransport {
 pub struct SrtpVideoSender {
     pipeline: gst::Pipeline,
     preview_sink: Option<gst::Element>,
+    quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>>,
+    applied_bitrate_bps: Arc<AtomicU32>,
 }
 
 impl SrtpVideoSender {
@@ -554,17 +557,57 @@ impl SrtpVideoSender {
             .property("caps", &raw_caps)
             .build()
             .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
-        let enc = gst::ElementFactory::make("x264enc")
+        let (enc, enc_is_x264) = match gst::ElementFactory::make("x264enc")
             .property_from_str("tune", "zerolatency")
             .property_from_str("speed-preset", "ultrafast")
-            .property("bitrate", 200u32)
+            .property("bitrate", 250u32)
             .property("key-int-max", 15u32)
             .property("threads", 1u32)
             .property("sliced-threads", false)
             .property("aud", false)
             .build()
-            .or_else(|_| gst::ElementFactory::make("openh264enc").build())
-            .map_err(|_| MediaError::MissingElement("x264enc / openh264enc".into()))?;
+        {
+            Ok(el) => (el, true),
+            Err(_) => (
+                gst::ElementFactory::make("openh264enc")
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("x264enc / openh264enc".into()))?,
+                false,
+            ),
+        };
+        let quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let applied_bitrate_bps = Arc::new(AtomicU32::new(250_000));
+        if let Some(enc_src) = enc.static_pad("src") {
+            let quality_cb = Arc::clone(&quality);
+            let applied_cb = Arc::clone(&applied_bitrate_bps);
+            let enc_weak = enc.downgrade();
+            enc_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if let Ok(guard) = quality_cb.try_lock()
+                    && let Some(ref q) = *guard
+                {
+                    let desired = q.target_bps().clamp(80_000, 1_500_000);
+                    let cur = applied_cb.load(Ordering::Relaxed);
+                    if desired.abs_diff(cur) >= (cur / 20).max(15_000)
+                        && let Some(enc_el) = enc_weak.upgrade()
+                    {
+                        if enc_is_x264 {
+                            enc_el.set_property("bitrate", (desired / 1000).clamp(64, 4000));
+                        } else {
+                            enc_el.set_property("bitrate", desired);
+                        }
+                        applied_cb.store(desired, Ordering::Relaxed);
+                        info!(
+                            prev_kbps = cur / 1000,
+                            new_kbps = desired / 1000,
+                            tier = q.tier().label(),
+                            "SrtpVideoSender adapted live H.264 encoder bitrate from RTCP feedback"
+                        );
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
 
         let h264_caps = gst::Caps::builder("video/x-h264")
             .field("profile", "constrained-baseline")
@@ -878,7 +921,19 @@ impl SrtpVideoSender {
         Ok(Self {
             pipeline,
             preview_sink,
+            quality,
+            applied_bitrate_bps,
         })
+    }
+
+    pub fn set_quality_controller(&self, q: Arc<AdaptiveVideoQuality>) {
+        if let Ok(mut guard) = self.quality.lock() {
+            *guard = Some(q);
+        }
+    }
+
+    pub fn current_bitrate_bps(&self) -> u32 {
+        self.applied_bitrate_bps.load(Ordering::Relaxed)
     }
 
     /// Returns the optional local preview `gtk4paintablesink` element for Picture-in-Picture display.
@@ -1479,10 +1534,21 @@ pub struct SrtpRtcpBridge {
     appsrc: gst::Element,
     rx_decrypted_rtcp: Arc<AtomicU64>,
     discovered_remote_msi: Arc<std::sync::atomic::AtomicU32>,
+    quality: Arc<AdaptiveVideoQuality>,
 }
 
 impl SrtpRtcpBridge {
     pub fn new(cfg: &SrtpEndpointConfig) -> Result<Self> {
+        Self::new_with_quality(
+            cfg,
+            Arc::new(AdaptiveVideoQuality::new(AdaptiveBitrateConfig::sfb_camera())),
+        )
+    }
+
+    pub fn new_with_quality(
+        cfg: &SrtpEndpointConfig,
+        quality: Arc<AdaptiveVideoQuality>,
+    ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-srtp-rtcp-bridge");
 
         let rtcp_caps = gst::Caps::builder("application/x-rtcp").build();
@@ -1559,12 +1625,28 @@ impl SrtpRtcpBridge {
         let discovered_remote_msi = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let counter = Arc::clone(&rx_decrypted_rtcp);
         let msi_slot = Arc::clone(&discovered_remote_msi);
+        let quality_bg = Arc::clone(&quality);
         if let Some(rtcp_src) = srtpdec.static_pad("rtcp_src") {
             rtcp_src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 let n = counter.fetch_add(1, Ordering::Relaxed);
                 if let Some(gst::PadProbeData::Buffer(ref buf)) = info.data
                     && let Ok(map) = buf.map_readable() {
                         let bytes = map.as_slice();
+                        // Feed decrypted RTCP Receiver Reports, REMB, and [MS-RTP] VSR ceilings
+                        // directly into the adaptive video bitrate controller.
+                        for fb in parse_rtcp_video_feedback(bytes) {
+                            let prev = quality_bg.target_bps();
+                            let next = quality_bg.on_rtcp_feedback(fb);
+                            if next.abs_diff(prev) >= (prev / 10).max(15_000) {
+                                info!(
+                                    feedback = ?fb,
+                                    prev_kbps = prev / 1000,
+                                    target_kbps = next / 1000,
+                                    tier = quality_bg.tier().label(),
+                                    "SDES-SRTCP video feedback adapted target bitrate"
+                                );
+                            }
+                        }
                         // Scan compound RTCP sub-packets for SDES (PT=202) carrying a remote MSI
                         let mut off = 0usize;
                         while off + 8 <= bytes.len() {
@@ -1612,7 +1694,12 @@ impl SrtpRtcpBridge {
             appsrc,
             rx_decrypted_rtcp,
             discovered_remote_msi,
+            quality,
         })
+    }
+
+    pub fn quality(&self) -> Arc<AdaptiveVideoQuality> {
+        Arc::clone(&self.quality)
     }
 
     pub fn start(&self) -> Result<()> {
