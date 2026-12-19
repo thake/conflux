@@ -4,3 +4,6 @@ Cargo.lock
 **/*.rs.bk
 *.swp
 .DS_Store
+docker/certs/
+docker/*/data/
+docker/*/.env

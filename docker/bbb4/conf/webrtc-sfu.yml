@@ -1,0 +1,20 @@
+kurento: []
+redisHost: redis
+clientHost: 0.0.0.0
+recordingAdapter: none
+
+log:
+  level: info
+  stdout: true
+  file: false
+
+livekit:
+  enabled: true
+  host: http://livekit:7880
+  bbbDomain: localhost:9443
+  tokenTTL: 14400
+  key: bbb
+  rtcAgent:
+    enabled: true
+  sip:
+    enabled: false

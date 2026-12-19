@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<beans xmlns="http://www.springframework.org/schema/beans"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:schemaLocation="http://www.springframework.org/schema/beans
+        http://www.springframework.org/schema/beans/spring-beans-2.5.xsd">
+
+    <!-- Local Docker test stack: no external STUN/TURN servers required -->
+    <bean id="stunTurnService" class="org.bigbluebutton.web.services.turn.StunTurnService">
+        <property name="stunServers">
+            <set/>
+        </property>
+        <property name="turnServers">
+            <set/>
+        </property>
+        <property name="remoteIceCandidates">
+            <set/>
+        </property>
+    </bean>
+</beans>

@@ -15,6 +15,7 @@ use conflux_media::webrtc::{
 };
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 use tracing::{debug, info, warn};
@@ -25,6 +26,8 @@ pub struct LiveKitSession {
     pub join_info: LiveKitJoinInfo,
     subscriber: Arc<Mutex<Option<WebRtcHandle>>>,
     publisher: Arc<Mutex<Option<WebRtcHandle>>>,
+    pub_offer_id: AtomicU32,
+    cam_video_mid: Arc<Mutex<Option<String>>>,
     pending_pub_candidates: Arc<Mutex<Vec<String>>>,
     inbound_media_tx: broadcast::Sender<WebRtcInboundSample>,
     signal_task: tokio::task::JoinHandle<()>,
@@ -158,10 +161,10 @@ impl LiveKitSession {
                         is_final,
                         ..
                     } => {
-                        if candidate.is_empty() || is_final {
+                        if candidate.is_empty() {
                             continue;
                         }
-                        debug!(?target, %candidate, "Received LiveKit trickle ICE candidate");
+                        debug!(?target, %candidate, is_final, "Received LiveKit trickle ICE candidate");
                         let (slot, pending) = match target {
                             LiveKitTarget::Subscriber => (&sub_bg, &pending_sub_bg),
                             LiveKitTarget::Publisher => (&pub_bg, &pending_pub_bg),
@@ -186,6 +189,8 @@ impl LiveKitSession {
             join_info,
             subscriber,
             publisher,
+            pub_offer_id: AtomicU32::new(1),
+            cam_video_mid: Arc::new(Mutex::new(None)),
             pending_pub_candidates,
             inbound_media_tx,
             signal_task,
@@ -324,12 +329,14 @@ impl LiveKitSession {
         if let Some(m) = peer.audio_mid_str() {
             mid_to_track.insert(m, audio_cid);
         }
-        if let Some(m) = peer.video_mid_str() {
+        let cam_mid = peer.video_mid_str();
+        if let Some(m) = cam_mid.clone() {
             mid_to_track.insert(m, video_cid);
         }
 
+        let offer_id = self.pub_offer_id.fetch_add(1, Ordering::Relaxed);
         self.client
-            .send_offer_with_mids(&offer_sdp, 1, mid_to_track)
+            .send_offer_with_mids(&offer_sdp, offer_id, mid_to_track)
             .await
             .map_err(|e| CoreError::Media(e.to_string()))?;
 
@@ -341,7 +348,6 @@ impl LiveKitSession {
                     LiveKitEvent::TrickleReceived {
                         target: LiveKitTarget::Publisher,
                         candidate,
-                        is_final: false,
                         ..
                     } if !candidate.is_empty() => {
                         early_candidates.push(candidate);
@@ -374,7 +380,85 @@ impl LiveKitSession {
         }
         *pub_guard = Some(handle);
         drop(pub_guard);
+        if video_source == LiveKitTrackSource::Camera {
+            *self.cam_video_mid.lock().await = cam_mid;
+        }
         Ok((audio_track, video_track))
+    }
+
+    /// Renegotiates a dedicated LiveKit `TrackSource::ScreenShare` track on the **existing**
+    /// connected Publisher PeerConnection so ICE/DTLS and audio remain completely uninterrupted.
+    pub async fn publish_screenshare_on_existing_publisher(
+        &self,
+        stream_name: &str,
+        width: u32,
+        height: u32,
+    ) -> CoreResult<LiveKitTrackInfo> {
+        let video_cid = format!("conflux-screen-{}", uuid::Uuid::new_v4());
+        let mut events = self.client.subscribe();
+
+        let video_track = self
+            .client
+            .add_track(
+                &video_cid,
+                stream_name,
+                LiveKitTrackKind::Video,
+                LiveKitTrackSource::ScreenShare,
+                width,
+                height,
+            )
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        let (new_mid, offer_sdp) = {
+            let pub_guard = self.publisher.lock().await;
+            let handle = pub_guard
+                .as_ref()
+                .ok_or_else(|| CoreError::Media("No active LiveKit Publisher PC".into()))?;
+            handle
+                .add_video_track("conflux-screen-stream", &video_cid)
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?
+        };
+
+        let mut mid_to_track = HashMap::new();
+        mid_to_track.insert(new_mid, video_cid);
+        let offer_id = self.pub_offer_id.fetch_add(1, Ordering::Relaxed);
+        self.client
+            .send_offer_with_mids(&offer_sdp, offer_id, mid_to_track)
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        let answer_sdp = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Ok(ev) = events.recv().await {
+                if let LiveKitEvent::AnswerReceived { sdp, .. } = ev {
+                    return Ok(sdp);
+                }
+            }
+            Err(CoreError::Media(
+                "LiveKit closed before answering ScreenShare re-offer".into(),
+            ))
+        })
+        .await
+        .map_err(|_| CoreError::Media("Timed out waiting for LiveKit ScreenShare Answer".into()))??;
+
+        let pub_guard = self.publisher.lock().await;
+        if let Some(handle) = pub_guard.as_ref() {
+            handle
+                .apply_reoffer_answer(&answer_sdp)
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?;
+        }
+        Ok(video_track)
+    }
+
+    /// Restores outbound video routing on the Publisher PeerConnection back to the initial camera `mid`.
+    pub async fn restore_camera_mid(&self) {
+        if let Some(cam_mid) = self.cam_video_mid.lock().await.clone()
+            && let Some(handle) = self.publisher.lock().await.as_ref()
+        {
+            let _ = handle.set_active_video_mid(cam_mid).await;
+        }
     }
 
     /// Publishes a single local audio/video/screenshare track via LiveKit's Publisher PeerConnection.

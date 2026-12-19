@@ -1,0 +1,9 @@
+public:
+  notes:
+    enabled: false
+  pads:
+    url: ""
+  app:
+    defaultSettings:
+      application:
+        chatPushAlerts: false

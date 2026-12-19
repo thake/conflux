@@ -357,7 +357,7 @@ async fn live_bbb_30_sfu_audio_video_and_screenshare() {
 
     // 2. Start synthetic 440 Hz Opus + 640x480 VP8 bouncing-ball producer
     let mut producer =
-        SyntheticWebRtcProducer::start(bridge.outbound_tx.clone(), true, true, 440, 640, 480)
+        SyntheticWebRtcProducer::start(bridge.outbound_tx.clone(), true, true, 640, 480, 20)
             .expect("GStreamer producer");
 
     // 3. Test outbound Webcam publish (`type: "video", role: "share"`)
@@ -435,4 +435,299 @@ async fn live_bbb_30_sfu_audio_video_and_screenshare() {
         "Expected BBB 3.0 GraphQL Screenshare subscription to confirm active outbound screen share"
     );
     println!("[LIVE-SFU] ALL BBB 3.0 SFU Audio + Webcam + Screen Share assertions PASSED!");
+}
+
+/// Full bidirectional Conflux Rust (`BbbBackend::start_webrtc_media`) <-> Official BBB HTML5
+/// Webclient interoperability test for BOTH BBB 3.0 (`bbb-webrtc-sfu`) and BBB 4.0 (`LiveKit`).
+///
+/// Coordinated by `docker/verify-conflux-interop.mjs` via `CONFLUX_INTEROP_DIR`:
+/// - Phase A: Rust publishes 440 Hz Opus + 640x480 SMPTE+clock VP8 webcam; Browser publishes mic + webcam
+/// - Phase B: Rust stops webcam and publishes 1280x720 SMPTE+clock VP8 screen share; Browser verifies `<video id="screenshareVideo">`
+/// - Phase C: Rust stops screen share; Browser publishes 1280x720 animated screen share; Rust decodes Browser's screen share VP8 to PNG
+#[tokio::test]
+#[ignore]
+async fn live_bbb_interop_av_and_screenshare() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,conflux_bbb=info,conflux_core=info,conflux_media=info".into()),
+        )
+        .try_init();
+
+    conflux_media::init().expect("GStreamer init");
+
+    let url = std::env::var("CONFLUX_LIVE_BBB_URL").expect("set CONFLUX_LIVE_BBB_URL");
+    let interop_dir = PathBuf::from(
+        std::env::var("CONFLUX_INTEROP_DIR").expect("set CONFLUX_INTEROP_DIR"),
+    );
+    let _ = std::fs::create_dir_all(&interop_dir);
+    let status_file = interop_dir.join("rust_status.txt");
+    let cmd_file = interop_dir.join("browser_cmd.txt");
+
+    let set_status = |s: &str| {
+        let _ = std::fs::write(&status_file, s);
+    };
+    let wait_cmd = |want: &str, timeout_secs: u64| {
+        let path = cmd_file.clone();
+        let want = want.to_string();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(txt) = std::fs::read_to_string(&path)
+                    && txt.trim() == want
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            false
+        }
+    };
+
+    let mut backend = BbbBackend::new().expect("BbbBackend::new");
+    let mut events = backend.subscribe();
+
+    println!("[INTEROP] Joining BBB room via production BbbBackend...");
+    backend
+        .join(&url, "Conflux Rust")
+        .await
+        .expect("join BBB room");
+
+    // Wait for media_ready (LiveKit token on BBB 4.0 or bbb-webrtc-sfu context on BBB 3.0)
+    let mut media_ready = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ConferenceEvent::ServerInfo {
+            detail,
+            media_ready: ready,
+        })) = tokio::time::timeout(Duration::from_millis(250), events.recv()).await
+        {
+            println!("[INTEROP] ServerInfo: {detail} (media_ready={ready})");
+            if ready {
+                // On BBB 3.0 ensure screenshare_context is populated; on BBB 4.0 ensure LiveKit is ready
+                if backend.inner().livekit_connection_info().await.is_ok()
+                    || backend.inner().screenshare_context().await.is_some()
+                {
+                    media_ready = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(media_ready, "BBB media bridge did not become ready");
+
+    // Start the EXACT production ConferenceMediaBridge used by the GTK4 desktop app
+    let bridge = backend
+        .start_webrtc_media()
+        .await
+        .expect("start_webrtc_media")
+        .expect("expected ConferenceMediaBridge");
+
+    // Collect ALL inbound audio & video samples grouped by stream key (label or mid)
+    type VideoBucket = HashMap<String, (String, Vec<Vec<u8>>)>;
+    let rx_audio: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let rx_video: Arc<Mutex<VideoBucket>> = Arc::new(Mutex::new(HashMap::new()));
+    let rx_audio_bg = Arc::clone(&rx_audio);
+    let rx_video_bg = Arc::clone(&rx_video);
+    let mut inbound_rx = bridge.inbound_rx;
+    let collector = tokio::spawn(async move {
+        loop {
+            let sample = match inbound_rx.recv().await {
+                Ok(s) => s,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            match sample.kind {
+                WebRtcMediaKind::Audio => {
+                    let mut g = rx_audio_bg.lock().await;
+                    if g.len() < 800 {
+                        g.push(sample.data);
+                    }
+                }
+                WebRtcMediaKind::Video => {
+                    let key = sample
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| format!("mid_{}", sample.mid));
+                    let mut g = rx_video_bg.lock().await;
+                    let entry = g
+                        .entry(key)
+                        .or_insert_with(|| (sample.codec.clone(), Vec::new()));
+                    // Keep up to 160 recent frames so late keyframes are always included
+                    if entry.1.len() < 160 {
+                        entry.1.push(sample.data);
+                    }
+                }
+            }
+        }
+    });
+
+    // Unmute microphone
+    let _ = bridge
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetMicMuted(false))
+        .await;
+
+    // Start audio-only producer (stays alive across Phases A, B, C)
+    let mut audio_producer =
+        SyntheticWebRtcProducer::start(bridge.outbound_tx.clone(), true, false, 640, 480, 20)
+            .expect("audio producer");
+
+    // === PHASE A: Rust Webcam (640x480 SMPTE + ticking clock) ===
+    let mut cam_producer = SyntheticWebRtcProducer::start_with_pattern(
+        bridge.outbound_tx.clone(),
+        false,
+        true,
+        640,
+        480,
+        20,
+        "smpte",
+    )
+    .expect("cam producer");
+
+    bridge
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetCameraActive {
+            active: true,
+            width: 640,
+            height: 480,
+        })
+        .await
+        .unwrap();
+    println!("[INTEROP] Phase A active: Rust 440Hz Opus + 640x480 SMPTE VP8 webcam");
+    set_status("PHASE_A_READY");
+
+    assert!(
+        wait_cmd("PHASE_B", 60).await,
+        "Timed out waiting for browser harness to advance to PHASE_B"
+    );
+
+    // === PHASE B: Rust Screen Share (1280x720 SMPTE + ticking clock) ===
+    cam_producer.stop();
+    bridge
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetCameraActive {
+            active: false,
+            width: 0,
+            height: 0,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let mut ss_producer = SyntheticWebRtcProducer::start_with_pattern(
+        bridge.outbound_tx.clone(),
+        false,
+        true,
+        1280,
+        720,
+        15,
+        "smpte",
+    )
+    .expect("screenshare producer");
+
+    bridge
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+            active: true,
+            width: 1280,
+            height: 720,
+        })
+        .await
+        .unwrap();
+    println!("[INTEROP] Phase B active: Rust 1280x720 SMPTE VP8 screen share");
+    set_status("PHASE_B_READY");
+
+    assert!(
+        wait_cmd("PHASE_C", 60).await,
+        "Timed out waiting for browser harness to advance to PHASE_C"
+    );
+
+    // === PHASE C: Stop Rust screen share, receive Browser screen share ===
+    ss_producer.stop();
+    bridge
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+            active: false,
+            width: 0,
+            height: 0,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    println!("[INTEROP] Phase C active: Receiving Browser screen share + webcam + audio");
+    set_status("PHASE_C_READY");
+
+    assert!(
+        wait_cmd("DONE", 60).await,
+        "Timed out waiting for browser harness DONE signal"
+    );
+
+    // Decode all collected inbound audio & video tracks
+    collector.abort();
+    let audio_pkts = rx_audio.lock().await.clone();
+    let (pcm_samples, audio_rms) =
+        decode_opus_packets_rms(&audio_pkts).expect("decode inbound Opus");
+
+    let video_tracks = rx_video.lock().await.clone();
+    let mut track_json_items: Vec<String> = Vec::new();
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    for (idx, (key, (codec, frames))) in video_tracks.iter().enumerate() {
+        let safe_key: String = key
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let out_png = interop_dir.join(format!("rust_rx_{idx}_{safe_key}.png"));
+        match decode_video_frames_to_png(codec, frames, &out_png) {
+            Ok((w, h, n_dec, luma)) => {
+                println!(
+                    "[INTEROP] RUST DECODED VIDEO key={key} codec={codec} raw={} decoded={} size={w}x{h} luma={luma:.1} png={}",
+                    frames.len(),
+                    n_dec,
+                    out_png.display()
+                );
+                track_json_items.push(format!(
+                    r#"{{"key":"{}","codec":"{}","rawFrames":{},"decodedFrames":{},"width":{},"height":{},"meanLuma":{:.2},"png":"{}"}}"#,
+                    esc(key),
+                    esc(codec),
+                    frames.len(),
+                    n_dec,
+                    w,
+                    h,
+                    luma,
+                    esc(&out_png.display().to_string())
+                ));
+            }
+            Err(e) => {
+                println!("[INTEROP] RUST VIDEO DECODE ERR key={key} codec={codec} raw={}: {e}", frames.len());
+                track_json_items.push(format!(
+                    r#"{{"key":"{}","codec":"{}","rawFrames":{},"error":"{}"}}"#,
+                    esc(key),
+                    esc(codec),
+                    frames.len(),
+                    esc(&e.to_string())
+                ));
+            }
+        }
+    }
+
+    let result_json = format!(
+        r#"{{"audioPackets":{},"audioPcmSamples":{},"audioRms":{:.5},"videoTracks":[{}]}}"#,
+        audio_pkts.len(),
+        pcm_samples,
+        audio_rms,
+        track_json_items.join(",")
+    );
+    let _ = std::fs::write(interop_dir.join("rust_result.json"), &result_json);
+    println!("INTEROP_RESULT_JSON:{result_json}");
+
+    // Clean teardown
+    audio_producer.stop();
+    let _ = bridge
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::Close)
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = backend.leave().await;
+    set_status("EXITED");
 }

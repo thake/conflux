@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use conflux_bbb::{
     BbbBreakoutRoom, BbbClient, BbbCreateBreakoutRoomsRequest, BbbEvent, BbbMeetingUrl, BbbPoll,
     BbbPresentationSlide, BbbRole, BbbSfuClient, BbbState, BbbWhiteboardShapeKind, LiveKitEvent,
-    LiveKitTrackSource, SfuEvent, SfuMediaType, SfuRole, SfuScreenshareParams,
+    SfuEvent, SfuMediaType, SfuRole, SfuScreenshareParams,
 };
 use conflux_media::webrtc::{
     WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcMediaKind, WebRtcOutboundSample,
@@ -687,17 +687,15 @@ impl BbbBackend {
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
         let bbb_client = self.client.clone();
-        let mut audio_sid = audio_track.sid;
-        let mut video_sid = video_track.sid;
+        let audio_sid = audio_track.sid;
+        let video_sid = video_track.sid;
         let mut screen_sid: Option<String> = None;
         tokio::spawn(async move {
             let mut cam_announced = false;
             let mut screen_announced = false;
-            let mut last_mic_muted = false;
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     WebRtcMediaCommand::SetMicMuted(muted) => {
-                        last_mic_muted = muted;
                         let _ = session.client.mute_track(&audio_sid, muted).await;
                         let _ = bbb_client.set_audio_muted(muted).await;
                     }
@@ -723,26 +721,18 @@ impl BbbBackend {
                                 let _ = bbb_client.camera_broadcast_stop(&cam_stream_name).await;
                                 cam_announced = false;
                             }
-                            // Publish a dedicated LiveKit TrackSource::ScreenShare track for BBB 4.0
+                            // Renegotiate a dedicated LiveKit TrackSource::ScreenShare track on the
+                            // existing connected Publisher PC (zero ICE/DTLS/audio interruption)
                             match session
-                                .publish_audio_and_video_with_source(
+                                .publish_screenshare_on_existing_publisher(
                                     &screen_stream_name,
-                                    LiveKitTrackSource::ScreenShare,
                                     width.max(1280),
                                     height.max(720),
-                                    bind_addr,
                                 )
                                 .await
                             {
-                                Ok((new_audio, new_screen)) => {
-                                    audio_sid = new_audio.sid;
+                                Ok(new_screen) => {
                                     screen_sid = Some(new_screen.sid.clone());
-                                    if last_mic_muted {
-                                        let _ = session.client.mute_track(&audio_sid, true).await;
-                                    }
-                                    if let Some(new_tx) = session.publisher_outbound_tx().await {
-                                        *active_pub_tx.lock().await = new_tx;
-                                    }
                                     let _ = bbb_client
                                         .camera_broadcast_start(
                                             &screen_stream_name,
@@ -763,21 +753,7 @@ impl BbbBackend {
                             }
                             let _ = bbb_client.camera_broadcast_stop(&screen_stream_name).await;
                             screen_announced = false;
-                            // Restore camera-capable publisher track
-                            if let Ok((new_audio, new_cam)) = session
-                                .publish_audio_and_video(&cam_stream_name, 640, 480, bind_addr)
-                                .await
-                            {
-                                audio_sid = new_audio.sid;
-                                video_sid = new_cam.sid;
-                                let _ = session.client.mute_track(&video_sid, true).await;
-                                if last_mic_muted {
-                                    let _ = session.client.mute_track(&audio_sid, true).await;
-                                }
-                                if let Some(new_tx) = session.publisher_outbound_tx().await {
-                                    *active_pub_tx.lock().await = new_tx;
-                                }
-                            }
+                            session.restore_camera_mid().await;
                         }
                     }
                     WebRtcMediaCommand::Close => {

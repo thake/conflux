@@ -1,0 +1,12 @@
+public:
+  media:
+    livekit:
+      url: "wss://localhost:9443/livekit"
+  notes:
+    enabled: false
+  pads:
+    url: ""
+  app:
+    defaultSettings:
+      application:
+        chatPushAlerts: false

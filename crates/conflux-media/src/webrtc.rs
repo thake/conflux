@@ -17,6 +17,7 @@ use std::time::Instant;
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::Receive;
+use str0m::rtp::{RtpWrite, SeqNo};
 use str0m::{Candidate, Event, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
@@ -136,6 +137,16 @@ enum WebRtcControl {
         offer_sdp: String,
         reply: oneshot::Sender<Result<String>>,
     },
+    AddVideoTrack {
+        stream_id: String,
+        track_id: String,
+        reply: oneshot::Sender<Result<(String, String)>>,
+    },
+    ApplyAnswer {
+        answer_sdp: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SetActiveVideoMid(String),
 }
 
 pub struct WebRtcHandle {
@@ -210,6 +221,49 @@ impl WebRtcHandle {
             .map_err(|_| MediaError::Pipeline("WebRTC peer task is not running".into()))?;
         rx.await
             .map_err(|_| MediaError::Pipeline("WebRTC peer closed before answering re-offer".into()))?
+    }
+
+    /// Adds a new outbound `SendOnly` video track on the existing connected PeerConnection
+    /// (e.g. LiveKit ScreenShare renegotiation without dropping ICE/DTLS or audio) and returns
+    /// `(mid, offer_sdp)`. Follow up with [`Self::apply_reoffer_answer`].
+    pub async fn add_video_track(
+        &self,
+        stream_id: impl Into<String>,
+        track_id: impl Into<String>,
+    ) -> Result<(String, String)> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(WebRtcControl::AddVideoTrack {
+                stream_id: stream_id.into(),
+                track_id: track_id.into(),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| MediaError::Pipeline("WebRTC peer task is not running".into()))?;
+        rx.await
+            .map_err(|_| MediaError::Pipeline("WebRTC peer closed before creating re-offer".into()))?
+    }
+
+    /// Applies the remote SDP answer to a mid-call offer created by [`Self::add_video_track`].
+    pub async fn apply_reoffer_answer(&self, answer_sdp: impl Into<String>) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(WebRtcControl::ApplyAnswer {
+                answer_sdp: answer_sdp.into(),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| MediaError::Pipeline("WebRTC peer task is not running".into()))?;
+        rx.await
+            .map_err(|_| MediaError::Pipeline("WebRTC peer closed before applying answer".into()))?
+    }
+
+    /// Switches which outbound video `mid` receives frames pushed to [`Self::outbound_tx`].
+    pub async fn set_active_video_mid(&self, mid: impl Into<String>) -> Result<()> {
+        self.control_tx
+            .send(WebRtcControl::SetActiveVideoMid(mid.into()))
+            .await
+            .map_err(|_| MediaError::Pipeline("WebRTC peer task is not running".into()))
     }
 
     pub fn stop(&self) {
@@ -316,12 +370,15 @@ impl WebRtcPeer {
         let local_ip = discover_local_ip(bind_addr);
         let local_addr = SocketAddr::new(local_ip, raw_local.port());
 
-        // `str0m` 0.26 only implements sha-256 / sha-1 fingerprint hashing; if a remote SFU
-        // (e.g. mediasoup `bbb-webrtc-sfu`) offers sha-384/sha-512, keep DTLS-SRTP active while
-        // bypassing the unsupported hash check.
+        // `str0m` 0.26 only verifies `sha-256` DTLS fingerprints; mediasoup (`bbb-webrtc-sfu`)
+        // randomly picks from sha-1/sha-224/sha-256/sha-384/sha-512 per worker restart, so
+        // bypass fingerprint hash verification whenever a remote offer uses any non-sha-256 hash.
         let has_unsupported_hash = offer_sdp.lines().any(|l| {
             let t = l.trim();
-            t.starts_with("a=fingerprint:sha-384") || t.starts_with("a=fingerprint:sha-512")
+            t.starts_with("a=fingerprint:")
+                && !t
+                    .to_ascii_lowercase()
+                    .starts_with("a=fingerprint:sha-256 ")
         });
         let mut rtc = Rtc::builder()
             .set_fingerprint_verification(!has_unsupported_hash)
@@ -412,6 +469,8 @@ impl WebRtcPeer {
             let mut buf = vec![0u8; 2048];
             let mut audio_ts: u64 = 0;
             let mut video_ts: u64 = 0;
+            let mut vp8_picture_id: u16 = 0;
+            let mut vp8_seq_no: u64 = 1;
             let mut tx_pkts: u64 = 0;
             let mut rx_pkts: u64 = 0;
             let mut send_err_logged = false;
@@ -549,6 +608,42 @@ impl WebRtcPeer {
                                     });
                                 let _ = reply.send(res);
                             }
+                            WebRtcControl::AddVideoTrack {
+                                stream_id,
+                                track_id,
+                                reply,
+                            } => {
+                                let mut change = self.rtc.sdp_api();
+                                let new_mid = change.add_media(
+                                    MediaKind::Video,
+                                    Direction::SendOnly,
+                                    Some(stream_id),
+                                    Some(track_id),
+                                    None,
+                                );
+                                let res = match change.apply() {
+                                    Some((offer, pending)) => {
+                                        self.pending_offer = Some(pending);
+                                        self.video_mid = Some(new_mid);
+                                        video_mids.insert(new_mid);
+                                        Ok((new_mid.to_string(), offer.to_sdp_string()))
+                                    }
+                                    None => Err(MediaError::Pipeline(
+                                        "str0m add_media produced no SDP offer".into(),
+                                    )),
+                                };
+                                let _ = reply.send(res);
+                            }
+                            WebRtcControl::ApplyAnswer { answer_sdp, reply } => {
+                                let res = self.apply_answer(&answer_sdp);
+                                if res.is_ok() {
+                                    let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
+                                }
+                                let _ = reply.send(res);
+                            }
+                            WebRtcControl::SetActiveVideoMid(mid_str) => {
+                                self.video_mid = Some(Mid::from(mid_str.as_str()));
+                            }
                         }
                     }
                     Some(sample) = outbound_rx.recv() => {
@@ -576,18 +671,63 @@ impl WebRtcPeer {
                                     .map(|p| p.pt())
                                     .or(fallback_pt);
                                 if let Some(pt) = chosen_pt {
+                                    let is_vp8 = sample.kind == WebRtcMediaKind::Video
+                                        && writer
+                                            .payload_params()
+                                            .find(|p| p.pt() == pt)
+                                            .is_some_and(|p| p.spec().codec == str0m::format::Codec::Vp8);
                                     let sample_len = sample.data.len();
                                     let is_vp8_kf = sample.kind == WebRtcMediaKind::Video
                                         && sample.data.first().is_some_and(|b| (b & 0x01) == 0);
-                                    let res = writer.write(
-                                        pt,
-                                        Instant::now(),
-                                        str0m::media::MediaTime::new(
-                                            ts,
-                                            str0m::media::Frequency::new(clock_hz).unwrap(),
-                                        ),
-                                        sample.data,
-                                    );
+                                    let res: std::result::Result<(), String> = if is_vp8 {
+                                        // mediasoup 3.14.x (used by BigBlueButton 3.0) REQUIRES the
+                                        // RFC 7741 extended VP8 payload descriptor (X=1, I=1, M=1
+                                        // 15-bit PictureID) and drops packets where X=0 (str0m's
+                                        // default Vp8Packetizer sets enable_picture_id=false).
+                                        // Packetize with extended 15-bit PictureID and write via
+                                        // str0m DirectApi::stream_tx_by_mid so both mediasoup 3.x
+                                        // AND LiveKit recognize keyframes and forward immediately.
+                                        let packets = packetize_vp8_extended(
+                                            &sample.data,
+                                            1160,
+                                            vp8_picture_id,
+                                        );
+                                        vp8_picture_id = vp8_picture_id.wrapping_add(1) & 0x7FFF;
+                                        let now_wc = Instant::now();
+                                        let rtp_ts = ts as u32;
+                                        if let Some(stream) =
+                                            self.rtc.direct_api().stream_tx_by_mid(mid, None)
+                                        {
+                                            let last_idx = packets.len().saturating_sub(1);
+                                            for (idx, payload) in packets.into_iter().enumerate() {
+                                                let seq = SeqNo::from(vp8_seq_no);
+                                                vp8_seq_no = vp8_seq_no.wrapping_add(1);
+                                                stream.write_rtp(
+                                                    RtpWrite::new(pt, seq, rtp_ts, now_wc, payload)
+                                                        .marker(idx == last_idx)
+                                                        .nackable(true),
+                                                );
+                                            }
+                                            let _ = self
+                                                .rtc
+                                                .handle_input(Input::Timeout(Instant::now()));
+                                            Ok(())
+                                        } else {
+                                            Err("no StreamTx for video mid".into())
+                                        }
+                                    } else {
+                                        writer
+                                            .write(
+                                                pt,
+                                                Instant::now(),
+                                                str0m::media::MediaTime::new(
+                                                    ts,
+                                                    str0m::media::Frequency::new(clock_hz).unwrap(),
+                                                ),
+                                                sample.data,
+                                            )
+                                            .map_err(|e| e.to_string())
+                                    };
                                     match res {
                                         Ok(()) => match sample.kind {
                                             WebRtcMediaKind::Audio => {
@@ -641,6 +781,44 @@ impl WebRtcPeer {
     }
 }
 
+/// Packetizes a raw VP8 encoded frame into RFC 7741 RTP payloads with a 4-byte
+/// extended VP8 payload descriptor carrying a 15-bit PictureID (`X=1, I=1, M=1`).
+///
+/// Required for `mediasoup` 3.14.x (`bbb-webrtc-sfu` in BigBlueButton 3.0), whose
+/// `VP8::Parse()` rejects non-extended (`X=0`) VP8 payload descriptors and drops
+/// keyframes until `X=1` is present.
+pub(crate) fn packetize_vp8_extended(
+    frame: &[u8],
+    max_payload_bytes: usize,
+    picture_id: u16,
+) -> Vec<Vec<u8>> {
+    if frame.is_empty() {
+        return Vec::new();
+    }
+    const DESC_LEN: usize = 4;
+    let chunk_size = max_payload_bytes.saturating_sub(DESC_LEN).max(64);
+    let pic = picture_id & 0x7FFF;
+    let pic_hi = 0x80 | ((pic >> 8) as u8 & 0x7F);
+    let pic_lo = (pic & 0xFF) as u8;
+
+    frame
+        .chunks(chunk_size)
+        .enumerate()
+        .map(|(idx, chunk)| {
+            let mut pkt = Vec::with_capacity(DESC_LEN + chunk.len());
+            // Byte 0: X=1 (0x80), S=1 on first packet (0x10), PID=0
+            pkt.push(if idx == 0 { 0x90 } else { 0x80 });
+            // Byte 1: I=1 (PictureID present), L=0, T=0, K=0
+            pkt.push(0x80);
+            // Bytes 2-3: 15-bit PictureID (M=1)
+            pkt.push(pic_hi);
+            pkt.push(pic_lo);
+            pkt.extend_from_slice(chunk);
+            pkt
+        })
+        .collect()
+}
+
 /// Running GStreamer pipelines encoding synthetic 440Hz Opus audio & animated VP8 video frames
 /// directly into a [`WebRtcHandle::outbound_tx`] channel (for live & headless WebRTC tests).
 pub struct SyntheticWebRtcProducer {
@@ -656,6 +834,18 @@ impl SyntheticWebRtcProducer {
         width: u32,
         height: u32,
         fps: u32,
+    ) -> Result<Self> {
+        Self::start_with_pattern(outbound_tx, audio, video, width, height, fps, "ball")
+    }
+
+    pub fn start_with_pattern(
+        outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
+        audio: bool,
+        video: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        pattern: &str,
     ) -> Result<Self> {
         let audio_pipeline = if audio {
             let desc = "audiotestsrc is-live=true wave=sine freq=440 volume=0.25 ! \
@@ -697,10 +887,15 @@ impl SyntheticWebRtcProducer {
 
         let video_pipeline = if video {
             let frame_ms = (1000 / fps.max(1)).max(1);
+            let overlay = if gst::ElementFactory::find("timeoverlay").is_some() {
+                "timeoverlay shaded-background=true font-desc=\"Sans, 24\" ! "
+            } else {
+                ""
+            };
             let desc = format!(
-                "videotestsrc is-live=true pattern=ball ! \
+                "videotestsrc is-live=true pattern={pattern} ! \
                  video/x-raw,format=I420,width={width},height={height},framerate={fps}/1 ! \
-                 vp8enc deadline=1 keyframe-max-dist={fps} target-bitrate=450000 ! \
+                 {overlay}vp8enc deadline=1 keyframe-max-dist={fps} target-bitrate=650000 ! \
                  appsink name=sink sync=false max-buffers=4 drop=true"
             );
             let pipeline = gst::parse::launch(&desc)
@@ -1132,5 +1327,30 @@ mod tests {
         drop(sender);
         handle_a.stop();
         handle_b.stop();
+    }
+
+    #[test]
+    fn vp8_extended_packetizer_satisfies_mediasoup_3_14_parser() {
+        // Keyframe (first payload byte bit 0 == 0) spanning 3 RTP fragments
+        let mut kf = vec![0x10u8; 2500];
+        kf[0] = 0x30; // P=0 (VP8 keyframe)
+        let pkts = packetize_vp8_extended(&kf, 1160, 0x1234);
+        assert_eq!(pkts.len(), 3);
+        // Packet 0: X=1 (0x80), S=1 (0x10), PID=0 => 0x90; I=1 => 0x80; M=1 + 15-bit pic_id 0x1234
+        assert_eq!(pkts[0][0], 0x90);
+        assert_eq!(pkts[0][1], 0x80);
+        assert_eq!(pkts[0][2], 0x92);
+        assert_eq!(pkts[0][3], 0x34);
+        assert_eq!(pkts[0][4] & 0x01, 0, "keyframe P bit must be 0 at offset 4");
+        // Continuation packets: X=1, S=0 => 0x80, same PictureID
+        for p in &pkts[1..] {
+            assert_eq!(p[0], 0x80);
+            assert_eq!(p[1], 0x80);
+            assert_eq!(p[2], 0x92);
+            assert_eq!(p[3], 0x34);
+        }
+        // Reassembled payload matches input byte-for-byte
+        let reassembled: Vec<u8> = pkts.iter().flat_map(|p| &p[4..]).copied().collect();
+        assert_eq!(reassembled, kf);
     }
 }

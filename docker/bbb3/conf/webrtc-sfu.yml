@@ -1,0 +1,36 @@
+kurento: []
+redisHost: redis
+clientHost: 0.0.0.0
+recordingAdapter: none
+
+mcs-host: 127.0.0.1
+mcs-address: 127.0.0.1
+
+freeswitch:
+  ip: 10.7.7.10
+  sip_ip: 10.7.7.10
+  port: 5066
+  esl_ip: 10.7.7.10
+  esl_port: 8021
+
+log:
+  level: info
+  stdout: true
+  file: false
+
+mediasoup:
+  workers: 1
+  dedicatedMediaTypeWorkers:
+    audio: 0
+    main: 0
+    content: 0
+  workerBalancing:
+    strategy: round-robin
+  worker:
+    logLevel: warn
+    rtcMinPort: 24577
+    rtcMaxPort: 24636
+  plainRtp:
+    listenIp:
+      ip: "0.0.0.0"
+      announcedIp: "10.7.7.40"

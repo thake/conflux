@@ -1,0 +1,16 @@
+defaultWelcomeMessage={{ .Env.WELCOME_MESSAGE }}
+defaultWelcomeMessageFooter={{ .Env.WELCOME_FOOTER }}
+
+disableRecordingDefault=true
+
+bigbluebutton.web.serverURL=https://{{ .Env.DOMAIN }}
+
+securitySalt={{ .Env.SHARED_SECRET }}
+
+redisHost=redis
+
+beans.presentationService.defaultUploadedPresentation=http://nginx:48087/default.pdf
+
+learningDashboardEnabled=false
+defaultNumDigitsForTelVoice=9
+sharedNotesEditor=blockNote

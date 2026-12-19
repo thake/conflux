@@ -1,0 +1,255 @@
+name: conflux-bbb3
+
+services:
+  redis:
+    image: redis:8.4-alpine
+    restart: "no"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    networks:
+      bbb3-net:
+        ipv4_address: 10.7.7.5
+
+  postgres:
+    image: postgres:16-alpine
+    restart: "no"
+    environment:
+      POSTGRES_MULTIPLE_DATABASES: bbb_graphql,hasura_app
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRESQL_SECRET:-bbb3testpass}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - ../shared/initdb.sh:/docker-entrypoint-initdb.d/initdb.sh:ro
+    tmpfs:
+      - /var/lib/postgresql/data
+    networks:
+      bbb3-net:
+        ipv4_address: 10.7.7.22
+
+  freeswitch:
+    image: alangecker/bbb-docker-freeswitch:v1.11.3-v3.0.39
+    restart: "no"
+    cap_add:
+      - IPC_LOCK
+      - NET_ADMIN
+      - NET_RAW
+      - NET_BROADCAST
+      - SYS_NICE
+      - SYS_RESOURCE
+    environment:
+      DOMAIN: ${BBB3_DOMAIN:-localhost:8443}
+      EXTERNAL_IPv4: 10.7.7.10
+      EXTERNAL_IPv6: "::1"
+      SIP_IP_ALLOWLIST: ""
+      DISABLE_SOUND_MUTED: "true"
+      DISABLE_SOUND_ALONE: "true"
+      SOUNDS_LANGUAGE: en-us-callie
+      ESL_PASSWORD: ${FSESL_PASSWORD:-ClueCon}
+    volumes:
+      - freeswitch-meetings:/var/freeswitch/meetings
+    networks:
+      bbb3-net:
+        ipv4_address: 10.7.7.10
+
+  fsesl-akka:
+    image: alangecker/bbb-docker-fsesl-akka:v3.0.39
+    restart: "no"
+    depends_on:
+      redis:
+        condition: service_healthy
+      freeswitch:
+        condition: service_started
+    environment:
+      FSESL_PASSWORD: ${FSESL_PASSWORD:-ClueCon}
+      JAVA_OPTS: "-Xms64m -Xmx192m"
+    networks:
+      bbb3-net:
+        ipv4_address: 10.7.7.14
+
+  bbb-web:
+    image: alangecker/bbb-docker-web:v3.0.39
+    restart: "no"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-proxy --no-verbose --tries=1 --spider http://127.0.0.1:8090/bigbluebutton/api || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    environment:
+      IGNORE_TLS_CERT_ERRORS: "true"
+      DOMAIN: ${BBB3_DOMAIN:-localhost:8443}
+      ENABLE_RECORDING: "false"
+      SHARED_SECRET: ${BBB3_SECRET:-conflux-bbb3-test-secret-0123456789abcdef}
+      WELCOME_MESSAGE: ""
+      WELCOME_FOOTER: ""
+      STUN_SERVER: ""
+      ENABLE_HTTPS_PROXY: "false"
+      TURN_SECRET: ""
+      ENABLE_LEARNING_DASHBOARD: "false"
+      USE_INSECURE_ETHERPAD: "false"
+    volumes:
+      - ./conf/bbb-web.properties.tmpl:/etc/bigbluebutton/bbb-web.properties.tmpl:ro
+      - ../shared/turn-stun-servers.xml:/etc/bigbluebutton/turn-stun-servers.xml.tmpl:ro
+      - bbb-data:/var/bigbluebutton
+      - freeswitch-meetings:/var/freeswitch/meetings
+    networks:
+      bbb3-net:
+        ipv4_address: 10.7.7.2
+
+  apps-akka:
+    image: alangecker/bbb-docker-apps-akka:v3.0.39
+    restart: "no"
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      DOMAIN: ${BBB3_DOMAIN:-localhost:8443}
+      SHARED_SECRET: ${BBB3_SECRET:-conflux-bbb3-test-secret-0123456789abcdef}
+      POSTGRES_PASSWORD: ${POSTGRESQL_SECRET:-bbb3testpass}
+      JAVA_OPTS: "-Xms128m -Xmx384m"
+    volumes:
+      - ./conf/bbb-apps-akka.conf.tmpl:/etc/bigbluebutton/bbb-apps-akka.conf.tmpl:ro
+      - ./conf/bbb-html5.yml:/etc/bigbluebutton/bbb-html5.yml:ro
+      - freeswitch-meetings:/var/freeswitch/meetings
+    networks:
+      bbb3-net:
+        ipv4_address: 10.7.7.15
+
+  webrtc-sfu:
+    image: alangecker/bbb-docker-webrtc-sfu:v2.24.0
+    restart: "no"
+    depends_on:
+      redis:
+        condition: service_healthy
+      freeswitch:
+        condition: service_started
+    environment:
+      ESL_PASSWORD: ${FSESL_PASSWORD:-ClueCon}
+      MS_WEBRTC_LISTEN_IPS: '[{"ip":"0.0.0.0","announcedIp":"${BBB_ICE_IP:-127.0.0.1}"}]'
+    volumes:
+      - ./conf/webrtc-sfu.yml:/etc/bigbluebutton/bbb-webrtc-sfu/production.yml:ro
+    tmpfs:
+      - /var/log/bbb-webrtc-sfu
+    ports:
+      - "24577-24636:24577-24636/udp"
+    security_opt:
+      - seccomp:unconfined
+    networks:
+      bbb3-net:
+        ipv4_address: 10.7.7.40
+
+  bbb-graphql-actions:
+    image: alangecker/bbb-docker-graphql-actions:v3.0.39
+    restart: "no"
+    depends_on:
+      redis:
+        condition: service_healthy
+      apps-akka:
+        condition: service_started
+    networks:
+      bbb3-net:
+        ipv4_address: 10.7.7.30
+
+  bbb-graphql-server:
+    image: alangecker/bbb-docker-graphql-server:v3.0.39
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      bbb-web:
+        condition: service_started
+      apps-akka:
+        condition: service_started
+      bbb-graphql-actions:
+        condition: service_started
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRESQL_SECRET:-bbb3testpass}
+      HASURA_GRAPHQL_ADMIN_SECRET: conflux_local_hasura_secret
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8085/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks:
+      bbb3-net:
+        ipv4_address: 10.7.7.31
+
+  bbb-graphql-middleware:
+    image: alangecker/bbb-docker-graphql-middleware:v3.0.39
+    restart: "no"
+    depends_on:
+      bbb-graphql-server:
+        condition: service_healthy
+      bbb-graphql-actions:
+        condition: service_started
+      bbb-web:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    networks:
+      bbb3-net:
+        ipv4_address: 10.7.7.32
+
+  nginx:
+    image: alangecker/bbb-docker-nginx:v3.0.39-v5.4.8-1.29
+    restart: "no"
+    depends_on:
+      - bbb-web
+      - bbb-graphql-server
+      - bbb-graphql-middleware
+      - webrtc-sfu
+    volumes:
+      - bbb-data:/var/bigbluebutton
+      - ../shared/default.pdf:/www/default.pdf:ro
+      - ../shared/99-fix-nonstandard-port.sh:/docker-entrypoint.d/99-fix-nonstandard-port.sh:ro
+      - ./conf/webrtc-sfu.nginx:/etc/nginx/bbb/webrtc-sfu.nginx:ro
+    tmpfs:
+      - /tmp
+    extra_hosts:
+      - "host.docker.internal:127.0.0.1"
+      - "greenlight:127.0.0.1"
+      - "etherpad:127.0.0.1"
+      - "bbb-shared-notes-server:127.0.0.1"
+    networks:
+      bbb3-net:
+        ipv4_address: 10.7.7.34
+
+  caddy:
+    image: caddy:2-alpine
+    restart: "no"
+    depends_on:
+      - nginx
+    volumes:
+      - ./conf/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../certs:/certs:ro
+    ports:
+      - "8443:8443"
+    networks:
+      bbb3-net:
+        ipv4_address: 10.7.7.35
+
+volumes:
+  bbb-data:
+  freeswitch-meetings:
+
+networks:
+  bbb3-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: "10.7.7.0/24"
