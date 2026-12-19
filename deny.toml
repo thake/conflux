@@ -8,7 +8,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "warn"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; also required transitively by livekit-protocol -> pbjson-types with no upstream replacement yet" },
+]
 
 [licenses]
 version = 2
@@ -36,6 +38,7 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]
