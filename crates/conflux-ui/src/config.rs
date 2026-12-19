@@ -21,6 +21,9 @@ pub struct UserSettings {
     pub breakout_default_minutes: u32,
     pub presenter_window_on_share: bool,
     pub language: String,
+    pub noise_suppression: String,
+    pub echo_cancellation: bool,
+    pub auto_gain_control: bool,
     pub background_effect: String,
     pub recent_meetings: Vec<String>,
 }
@@ -41,6 +44,9 @@ impl Default for UserSettings {
             breakout_default_minutes: 15,
             presenter_window_on_share: true,
             language: "auto".to_string(),
+            noise_suppression: "ai_studio".to_string(),
+            echo_cancellation: true,
+            auto_gain_control: true,
             background_effect: "off".to_string(),
             recent_meetings: Vec::new(),
         }
@@ -48,6 +54,17 @@ impl Default for UserSettings {
 }
 
 impl UserSettings {
+    pub fn audio_processing_config(&self) -> conflux_media::AudioProcessingConfig {
+        conflux_media::AudioProcessingConfig {
+            echo_cancellation: self.echo_cancellation,
+            auto_gain_control: self.auto_gain_control,
+            high_pass_filter: true,
+            noise_suppression: conflux_media::NoiseSuppressionMode::from_key(
+                &self.noise_suppression,
+            ),
+        }
+    }
+
     pub fn config_path() -> Option<PathBuf> {
         directories::ProjectDirs::from("", "", "conflux")
             .map(|dirs| dirs.config_dir().join("settings.json"))

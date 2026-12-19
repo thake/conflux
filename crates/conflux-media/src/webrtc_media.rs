@@ -2,6 +2,11 @@
 //! background effects) to pure-Rust `str0m` WebRTC peers (used by BigBlueButton 3.0/4.0 LiveKit
 //! and standalone LiveKit Meet).
 
+use crate::audio_dsp::{
+    AudioDspStats, AudioProcessingConfig, DSP_SAMPLE_RATE, SharedAudioProcessing,
+    attach_s16le_mono_48k_denoiser_probe, build_webrtc_dsp, build_webrtc_echo_probe,
+    is_external_processed_audio_source, new_shared_audio_processing,
+};
 use crate::effects::SharedBackgroundEffect;
 use crate::error::{MediaError, Result};
 use crate::platform;
@@ -15,12 +20,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
-/// Live microphone capture -> Opus 48 kHz encoder -> `str0m` WebRTC outbound channel.
+/// Live microphone capture -> unified Audio DSP (`webrtcdsp` AEC/AGC/HPF + DeepFilterNet3/RNNoise)
+/// -> Opus 48 kHz encoder -> `str0m` WebRTC outbound channel.
 pub struct WebRtcMicSender {
     pipeline: gst::Pipeline,
     muted: Arc<AtomicBool>,
     sent_packets: Arc<AtomicU64>,
     mic_level_milli: Arc<AtomicU32>,
+    dsp_stats: Arc<AudioDspStats>,
 }
 
 impl WebRtcMicSender {
@@ -28,6 +35,22 @@ impl WebRtcMicSender {
         outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
         mic_device: Option<&str>,
         initially_muted: bool,
+    ) -> Result<Self> {
+        Self::start_with_dsp(
+            outbound_tx,
+            mic_device,
+            initially_muted,
+            new_shared_audio_processing(AudioProcessingConfig::default()),
+            None,
+        )
+    }
+
+    pub fn start_with_dsp(
+        outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
+        mic_device: Option<&str>,
+        initially_muted: bool,
+        audio_dsp: SharedAudioProcessing,
+        echo_probe_name: Option<&str>,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("conflux-webrtc-mic-tx");
         let src = platform::make_audio_source(mic_device)?;
@@ -37,15 +60,22 @@ impl WebRtcMicSender {
         let resample = gst::ElementFactory::make("audioresample")
             .build()
             .map_err(|_| MediaError::MissingElement("audioresample".into()))?;
-        let caps = gst::Caps::builder("audio/x-raw")
+        let mono_48k_caps = gst::Caps::builder("audio/x-raw")
             .field("format", "S16LE")
-            .field("rate", 48_000i32)
-            .field("channels", 2i32)
+            .field("rate", DSP_SAMPLE_RATE)
+            .field("channels", 1i32)
             .build();
-        let capsfilter = gst::ElementFactory::make("capsfilter")
-            .property("caps", &caps)
+        let caps_pre_dsp = gst::ElementFactory::make("capsfilter")
+            .property("caps", &mono_48k_caps)
             .build()
             .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+        let caps_post_dsp = gst::ElementFactory::make("capsfilter")
+            .property("caps", &mono_48k_caps)
+            .build()
+            .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+        let conv_enc = gst::ElementFactory::make("audioconvert")
+            .build()
+            .map_err(|_| MediaError::MissingElement("audioconvert".into()))?;
         let enc = gst::ElementFactory::make("opusenc")
             .property("bitrate", 64_000i32)
             .property_from_str("frame-size", "20")
@@ -60,11 +90,70 @@ impl WebRtcMicSender {
             .downcast::<gst_app::AppSink>()
             .map_err(|_| MediaError::Pipeline("mic sink is not AppSink".into()))?;
 
-        pipeline
-            .add_many([&src, &conv, &resample, &capsfilter, &enc, sink.upcast_ref()])
-            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-        gst::Element::link_many([&src, &conv, &resample, &capsfilter, &enc, sink.upcast_ref()])
+        let dsp_stats = Arc::new(AudioDspStats::default());
+        let skip_external = is_external_processed_audio_source(mic_device);
+        let dsp_snapshot = audio_dsp.read().map(|g| g.clone()).unwrap_or_default();
+        let webrtc_dsp = build_webrtc_dsp(&dsp_snapshot, echo_probe_name, skip_external);
+        if webrtc_dsp.is_some() {
+            dsp_stats.webrtcdsp_active.store(true, Ordering::Relaxed);
+        }
+
+        if let Some(dsp) = webrtc_dsp {
+            let conv_post = gst::ElementFactory::make("audioconvert")
+                .build()
+                .map_err(|_| MediaError::MissingElement("audioconvert".into()))?;
+            pipeline
+                .add_many([
+                    &src,
+                    &conv,
+                    &resample,
+                    &caps_pre_dsp,
+                    &dsp,
+                    &conv_post,
+                    &caps_post_dsp,
+                    &conv_enc,
+                    &enc,
+                    sink.upcast_ref(),
+                ])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            gst::Element::link_many([
+                &src,
+                &conv,
+                &resample,
+                &caps_pre_dsp,
+                &dsp,
+                &conv_post,
+                &caps_post_dsp,
+                &conv_enc,
+                &enc,
+                sink.upcast_ref(),
+            ])
+            .map_err(|e| MediaError::Pipeline(format!("WebRTC mic DSP link failed: {e}")))?;
+        } else {
+            pipeline
+                .add_many([
+                    &src,
+                    &conv,
+                    &resample,
+                    &caps_pre_dsp,
+                    &caps_post_dsp,
+                    &conv_enc,
+                    &enc,
+                    sink.upcast_ref(),
+                ])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            gst::Element::link_many([
+                &src,
+                &conv,
+                &resample,
+                &caps_pre_dsp,
+                &caps_post_dsp,
+                &conv_enc,
+                &enc,
+                sink.upcast_ref(),
+            ])
             .map_err(|e| MediaError::Pipeline(format!("WebRTC mic link failed: {e}")))?;
+        }
 
         let muted = Arc::new(AtomicBool::new(initially_muted));
         let muted_cb = Arc::clone(&muted);
@@ -74,7 +163,17 @@ impl WebRtcMicSender {
         let mic_level_milli = Arc::new(AtomicU32::new(0));
         let level_probe = Arc::clone(&mic_level_milli);
 
-        if let Some(pad) = capsfilter.static_pad("src") {
+        // Attach protocol-independent AI speech denoiser (DeepFilterNet3 / RNNoise) on 48 kHz mono PCM
+        attach_s16le_mono_48k_denoiser_probe(
+            &caps_post_dsp,
+            audio_dsp,
+            Arc::clone(&dsp_stats),
+            Some(Arc::clone(&muted)),
+            skip_external,
+        );
+
+        // Measure microphone level right before opusenc (on the cleaned, post-DSP speech stream)
+        if let Some(pad) = conv_enc.static_pad("src") {
             pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 if muted_probe.load(Ordering::Relaxed) {
                     level_probe.store(0, Ordering::Relaxed);
@@ -131,7 +230,12 @@ impl WebRtcMicSender {
             muted,
             sent_packets,
             mic_level_milli,
+            dsp_stats,
         })
+    }
+
+    pub fn dsp_stats(&self) -> Arc<AudioDspStats> {
+        Arc::clone(&self.dsp_stats)
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -181,6 +285,14 @@ impl WebRtcAudioPlayer {
     }
 
     pub fn start_with_mute(speaker_device: Option<&str>, muted: Arc<AtomicBool>) -> Result<Self> {
+        Self::start_with_mute_and_probe(speaker_device, muted, None)
+    }
+
+    pub fn start_with_mute_and_probe(
+        speaker_device: Option<&str>,
+        muted: Arc<AtomicBool>,
+        echo_probe_name: Option<&str>,
+    ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("conflux-webrtc-audio-rx");
         let caps = gst::Caps::builder("audio/x-opus")
             .field("channel-mapping-family", 0i32)
@@ -208,11 +320,53 @@ impl WebRtcAudioPlayer {
             .map_err(|_| MediaError::MissingElement("audioresample".into()))?;
         let sink = platform::make_audio_sink(speaker_device, false)?;
 
-        pipeline
-            .add_many([src.upcast_ref(), &parse, &dec, &conv, &resample, &sink])
-            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-        gst::Element::link_many([src.upcast_ref(), &parse, &dec, &conv, &resample, &sink])
-            .map_err(|e| MediaError::Pipeline(format!("WebRTC audio rx link failed: {e}")))?;
+        if let Some(probe) = echo_probe_name.and_then(build_webrtc_echo_probe) {
+            let probe_caps = gst::Caps::builder("audio/x-raw")
+                .field("format", "S16LE")
+                .field("rate", DSP_SAMPLE_RATE)
+                .field("channels", 1i32)
+                .build();
+            let caps_probe = gst::ElementFactory::make("capsfilter")
+                .property("caps", &probe_caps)
+                .build()
+                .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+            let conv_post = gst::ElementFactory::make("audioconvert")
+                .build()
+                .map_err(|_| MediaError::MissingElement("audioconvert".into()))?;
+            pipeline
+                .add_many([
+                    src.upcast_ref(),
+                    &parse,
+                    &dec,
+                    &conv,
+                    &resample,
+                    &caps_probe,
+                    &probe,
+                    &conv_post,
+                    &sink,
+                ])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            gst::Element::link_many([
+                src.upcast_ref(),
+                &parse,
+                &dec,
+                &conv,
+                &resample,
+                &caps_probe,
+                &probe,
+                &conv_post,
+                &sink,
+            ])
+            .map_err(|e| {
+                MediaError::Pipeline(format!("WebRTC audio rx AEC probe link failed: {e}"))
+            })?;
+        } else {
+            pipeline
+                .add_many([src.upcast_ref(), &parse, &dec, &conv, &resample, &sink])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            gst::Element::link_many([src.upcast_ref(), &parse, &dec, &conv, &resample, &sink])
+                .map_err(|e| MediaError::Pipeline(format!("WebRTC audio rx link failed: {e}")))?;
+        }
 
         pipeline
             .set_state(gst::State::Playing)

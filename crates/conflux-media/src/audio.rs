@@ -86,6 +86,18 @@ pub struct MicLevelMonitor {
 
 impl MicLevelMonitor {
     pub fn new(mic_target: Option<&str>) -> Result<Self> {
+        Self::new_with_dsp(
+            mic_target,
+            crate::audio_dsp::new_shared_audio_processing(
+                crate::audio_dsp::AudioProcessingConfig::default(),
+            ),
+        )
+    }
+
+    pub fn new_with_dsp(
+        mic_target: Option<&str>,
+        audio_dsp: crate::audio_dsp::SharedAudioProcessing,
+    ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-mic-level-monitor");
         let src = crate::platform::make_audio_source(mic_target)?;
         let convert = gst::ElementFactory::make("audioconvert")
@@ -100,7 +112,7 @@ impl MicLevelMonitor {
                 gst::Caps::builder("audio/x-raw")
                     .field("format", "S16LE")
                     .field("channels", 1i32)
-                    .field("rate", 16000i32)
+                    .field("rate", crate::audio_dsp::DSP_SAMPLE_RATE)
                     .build(),
             )
             .build()
@@ -115,6 +127,16 @@ impl MicLevelMonitor {
             .map_err(|e| MediaError::Pipeline(e.to_string()))?;
         gst::Element::link_many([&src, &convert, &resample, &capsfilter, &sink])
             .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+
+        let stats = std::sync::Arc::new(crate::audio_dsp::AudioDspStats::default());
+        let skip_external = crate::audio_dsp::is_external_processed_audio_source(mic_target);
+        crate::audio_dsp::attach_s16le_mono_48k_denoiser_probe(
+            &capsfilter,
+            audio_dsp,
+            stats,
+            None,
+            skip_external,
+        );
 
         let level_bits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let slot = std::sync::Arc::clone(&level_bits);

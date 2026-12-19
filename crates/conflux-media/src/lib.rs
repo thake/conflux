@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod audio_dsp;
 pub mod devices;
 pub mod effects;
 pub mod error;
@@ -13,6 +14,10 @@ pub mod webrtc;
 pub mod webrtc_media;
 
 pub use audio::{AudioPipeline, MicLevelMonitor, play_notification_chime, play_test_chime};
+pub use audio_dsp::{
+    AudioDspStats, AudioProcessingConfig, NoiseSuppressionMode, SharedAudioProcessing,
+    SpeechDenoiser, is_external_processed_audio_source, new_shared_audio_processing,
+};
 pub use devices::{
     MediaDeviceInfo, list_audio_inputs, list_audio_outputs, list_cameras, list_devices,
 };

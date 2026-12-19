@@ -67,3 +67,16 @@ explicit_iter_loop = "warn"
 manual_let_else = "warn"
 semicolon_if_nothing_returned = "warn"
 rest_pat_in_fully_bound_structs = "warn"
+
+# Keep real-time ML inference (DeepFilterNet3, RNNoise, MediaPipe segmentation) fast even in debug/test builds.
+[profile.dev.package.deep-filter-rt]
+opt-level = 3
+
+[profile.dev.package.nnnoiseless]
+opt-level = 3
+
+[profile.dev.package.tract-linalg]
+opt-level = 3
+
+[profile.dev.package.tract-core]
+opt-level = 2

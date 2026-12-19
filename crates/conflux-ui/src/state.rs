@@ -2,9 +2,9 @@ use crate::config::UserSettings;
 use crate::presenter_window::PresenterWindow;
 use conflux_media::{
     AdaptiveVideoQuality, AudioPipeline, MicLevelMonitor, MultiStreamVideoReceiver, RdpFrame,
-    RemoteVideoStream, ScreenCaptureSource, ScreenCastSession, SharedBackgroundEffect,
-    SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoSender, VideoPipeline, WebRtcMicSender,
-    WebRtcVideoSender,
+    RemoteVideoStream, ScreenCaptureSource, ScreenCastSession, SharedAudioProcessing,
+    SharedBackgroundEffect, SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoSender, VideoPipeline,
+    WebRtcMicSender, WebRtcVideoSender,
 };
 use conflux_sfb::{MeetingEvent, SrtpKeyMaterial};
 use gtk4::gdk;
@@ -171,6 +171,8 @@ pub(crate) struct MediaState {
     pub(crate) settings: UserSettings,
     pub(crate) persist_settings: bool,
     pub(crate) background_effect: SharedBackgroundEffect,
+    pub(crate) audio_dsp: SharedAudioProcessing,
+    pub(crate) webrtc_echo_probe: Option<String>,
     pub(crate) webrtc_outbound_tx:
         Option<tokio::sync::mpsc::Sender<conflux_media::webrtc::WebRtcOutboundSample>>,
     pub(crate) webrtc_cmd_tx: Option<tokio::sync::mpsc::Sender<conflux_core::WebRtcMediaCommand>>,
@@ -203,7 +205,13 @@ pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
         let was_muted = old_mic.is_muted();
         drop(old_mic);
         if let Some(outbound_tx) = m.webrtc_outbound_tx.clone() {
-            match WebRtcMicSender::start(outbound_tx, m.selected_mic.as_deref(), was_muted) {
+            match WebRtcMicSender::start_with_dsp(
+                outbound_tx,
+                m.selected_mic.as_deref(),
+                was_muted,
+                std::sync::Arc::clone(&m.audio_dsp),
+                m.webrtc_echo_probe.as_deref(),
+            ) {
                 Ok(new_mic) => {
                     info!(mic = ?m.selected_mic, "Hot-switched WebRTC mic device mid-call");
                     m.webrtc_mic = Some(new_mic);
@@ -231,11 +239,12 @@ pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
         local_key: m.local_srtp_key.raw,
         remote_key,
     };
-    match SrtpAudioTransport::new_with_devices(
+    match SrtpAudioTransport::new_with_devices_and_dsp(
         &cfg,
         false,
         m.selected_mic.as_deref(),
         m.selected_speaker.as_deref(),
+        std::sync::Arc::clone(&m.audio_dsp),
     ) {
         Ok(mut transport) => {
             transport.set_muted(mic_muted);

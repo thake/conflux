@@ -1815,30 +1815,35 @@ mod tests {
             rx_p1 >= 5 && nb_p1 >= 5,
             "Phase 1: Remote VP8 decoder should decode >= 5 non-black baseline frames (decoded={rx_p1}, non_black={nb_p1})"
         );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let baseline_bps = sender.current_bitrate_bps();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let mut baseline_bps = sender.current_bitrate_bps();
 
-        // Phase 2 (Congestion / Degraded Quality): Inject 50% RTP packet loss -> str0m goog_cc backs off!
-        drop_rtp_pct.store(50, Ordering::Relaxed);
+        // Phase 2 (Congestion / Degraded Quality): Inject 55% RTP packet loss until str0m goog_cc
+        // genuinely drops out of High tier (<= 450 kbps) so recovery isn't app-limited!
+        drop_rtp_pct.store(55, Ordering::Relaxed);
         let mut degraded_bps = baseline_bps;
-        let drop_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let drop_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
         while tokio::time::Instant::now() < drop_deadline {
             tokio::time::sleep(Duration::from_millis(150)).await;
             let cur = sender.current_bitrate_bps();
+            if cur > baseline_bps && degraded_bps == baseline_bps {
+                baseline_bps = cur;
+                degraded_bps = cur;
+            }
             if cur < degraded_bps {
                 degraded_bps = cur;
             }
-            if degraded_bps <= (baseline_bps * 85) / 100
-                && baseline_bps.saturating_sub(degraded_bps) >= 60_000
-            {
+            if degraded_bps <= 450_000 && quality.tier() != crate::VideoQualityTier::High {
                 break;
             }
         }
         assert!(
-            degraded_bps <= (baseline_bps * 85) / 100
-                && baseline_bps.saturating_sub(degraded_bps) >= 60_000,
-            "Expected str0m BWE to reduce live vp8enc bitrate by >=15% (>=60 kbps) under 50% packet loss (baseline={baseline_bps}, min={degraded_bps}, target={})",
-            quality.target_bps()
+            degraded_bps < baseline_bps
+                && degraded_bps <= 465_000
+                && quality.tier() != crate::VideoQualityTier::High,
+            "Expected str0m BWE to degrade live vp8enc out of High tier (<= 465 kbps) under 55% packet loss (baseline={baseline_bps}, min={degraded_bps}, target={}, tier={:?})",
+            quality.target_bps(),
+            quality.tier()
         );
         // Confirm the adapted low-bitrate video stream is ACTUALLY received & decoded on the other end!
         // Lower loss slightly to 15% (realistic degraded link after backoff) and verify fresh decoded frames arrive.

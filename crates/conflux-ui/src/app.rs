@@ -24,10 +24,11 @@ use conflux_core::{
 };
 use conflux_media::{
     AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor, MultiStreamVideoReceiver,
-    RdpFrame, RemoteVideoStream, ScreenCaptureSource, SrtpAudioTransport, SrtpEndpointConfig,
-    SrtpVideoSender, VideoPipeline, VideoQualityTier, VideoSource, WebRtcAudioPlayer,
-    WebRtcMicSender, WebRtcVideoDecoderTile, WebRtcVideoSender, new_shared_background_effect,
-    play_notification_chime, play_test_chime, request_wayland_screencast,
+    NoiseSuppressionMode, RdpFrame, RemoteVideoStream, ScreenCaptureSource, SrtpAudioTransport,
+    SrtpEndpointConfig, SrtpVideoSender, VideoPipeline, VideoQualityTier, VideoSource,
+    WebRtcAudioPlayer, WebRtcMicSender, WebRtcVideoDecoderTile, WebRtcVideoSender,
+    new_shared_audio_processing, new_shared_background_effect, play_notification_chime,
+    play_test_chime, request_wayland_screencast,
 };
 use conflux_sfb::{
     AppSharingOffer, AppSharingRole, MeetingClient, MeetingEvent, MeetingState, NiceIceSession,
@@ -82,7 +83,7 @@ pub fn build_ui(
         .title(format!("{} — Conflux", tr("settings.title")))
         .transient_for(&window)
         .default_width(480)
-        .default_height(500)
+        .default_height(600)
         .resizable(false)
         .hide_on_close(true)
         .build();
@@ -311,7 +312,46 @@ pub fn build_ui(
     let presenter_companion_check = CheckButton::with_label(&tr("settings.presenter_on_share"));
     presenter_companion_check.set_active(loaded_settings.presenter_window_on_share);
     presenter_companion_check.set_tooltip_text(Some(&tr("settings.presenter_on_share_tooltip")));
+
+    // Protocol-independent Audio Processing controls (AI Studio DeepFilterNet3 default!)
+    let ns_lbl = Label::builder()
+        .label(tr("settings.noise_suppression"))
+        .xalign(0.0)
+        .build();
+    let ns_modes = [
+        NoiseSuppressionMode::AiStudio,
+        NoiseSuppressionMode::AiFast,
+        NoiseSuppressionMode::Standard,
+        NoiseSuppressionMode::Off,
+    ];
+    let ns_labels = [
+        tr("settings.ns_ai_studio"),
+        tr("settings.ns_ai_fast"),
+        tr("settings.ns_standard"),
+        tr("settings.ns_off"),
+    ];
+    let ns_label_refs: Vec<&str> = ns_labels.iter().map(String::as_str).collect();
+    let ns_dropdown = DropDown::from_strings(&ns_label_refs);
+    let initial_audio_dsp = loaded_settings.audio_processing_config();
+    let initial_ns_idx = ns_modes
+        .iter()
+        .position(|&m| m == initial_audio_dsp.noise_suppression)
+        .unwrap_or(0);
+    ns_dropdown.set_selected(initial_ns_idx as u32);
+
+    let audio_dsp_checks_row = GtkBox::new(Orientation::Horizontal, 16);
+    let aec_check = CheckButton::with_label(&tr("settings.echo_cancellation"));
+    aec_check.set_active(initial_audio_dsp.echo_cancellation);
+    let agc_check = CheckButton::with_label(&tr("settings.auto_gain_control"));
+    agc_check.set_active(initial_audio_dsp.auto_gain_control);
+    audio_dsp_checks_row.append(&aec_check);
+    audio_dsp_checks_row.append(&agc_check);
+
     let test_video_btn = Button::with_label(&tr("settings.test_video"));
+    devices_box.append(&Separator::new(Orientation::Horizontal));
+    devices_box.append(&ns_lbl);
+    devices_box.append(&ns_dropdown);
+    devices_box.append(&audio_dsp_checks_row);
     devices_box.append(&Separator::new(Orientation::Horizontal));
     devices_box.append(&presenter_companion_check);
     devices_box.append(&Separator::new(Orientation::Horizontal));
@@ -722,6 +762,8 @@ pub fn build_ui(
         last_typing_sent: None,
         last_media_detail: "Not connected".into(),
         background_effect: new_shared_background_effect(initial_bg_effect),
+        audio_dsp: new_shared_audio_processing(initial_audio_dsp),
+        webrtc_echo_probe: None,
         settings: loaded_settings,
         persist_settings,
         webrtc_outbound_tx: None,
@@ -777,6 +819,67 @@ pub fn build_ui(
             if m.persist_settings {
                 m.settings.save();
             }
+        });
+    }
+    {
+        let media_ns = Rc::clone(&media);
+        ns_dropdown.connect_selected_notify(move |dd| {
+            let idx = dd.selected() as usize;
+            let Some(&mode) = ns_modes.get(idx) else {
+                return;
+            };
+            let mut m = media_ns.borrow_mut();
+            let prev_mode = m
+                .audio_dsp
+                .read()
+                .map(|c| c.noise_suppression)
+                .unwrap_or(NoiseSuppressionMode::AiStudio);
+            if prev_mode == mode {
+                return;
+            }
+            if let Ok(mut cfg) = m.audio_dsp.write() {
+                cfg.noise_suppression = mode;
+            }
+            m.settings.noise_suppression = mode.as_key().to_string();
+            if m.persist_settings {
+                m.settings.save();
+            }
+            // Switching to/from WebRTC Standard NS requires rebuilding webrtcdsp;
+            // switching between AI Studio (DeepFilterNet3), AI Fast (RNNoise), and Off is instant in-place!
+            if prev_mode == NoiseSuppressionMode::Standard || mode == NoiseSuppressionMode::Standard
+            {
+                hot_switch_audio_devices(&mut m);
+            }
+        });
+    }
+    {
+        let media_aec = Rc::clone(&media);
+        aec_check.connect_toggled(move |b| {
+            let mut m = media_aec.borrow_mut();
+            let enabled = b.is_active();
+            if let Ok(mut cfg) = m.audio_dsp.write() {
+                cfg.echo_cancellation = enabled;
+            }
+            m.settings.echo_cancellation = enabled;
+            if m.persist_settings {
+                m.settings.save();
+            }
+            hot_switch_audio_devices(&mut m);
+        });
+    }
+    {
+        let media_agc = Rc::clone(&media);
+        agc_check.connect_toggled(move |b| {
+            let mut m = media_agc.borrow_mut();
+            let enabled = b.is_active();
+            if let Ok(mut cfg) = m.audio_dsp.write() {
+                cfg.auto_gain_control = enabled;
+            }
+            m.settings.auto_gain_control = enabled;
+            if m.persist_settings {
+                m.settings.save();
+            }
+            hot_switch_audio_devices(&mut m);
         });
     }
     {
@@ -854,7 +957,8 @@ pub fn build_ui(
                 test_mic_c.set_label("Test Mic");
                 return;
             }
-            match MicLevelMonitor::new(m.selected_mic.as_deref()) {
+            match MicLevelMonitor::new_with_dsp(m.selected_mic.as_deref(), Arc::clone(&m.audio_dsp))
+            {
                 Ok(mon) => {
                     m.mic_monitor = Some(mon);
                     test_mic_c.set_label("Stop Mic Test");
@@ -1698,7 +1802,10 @@ pub fn build_ui(
             }
             if m.mic_monitor.is_some() {
                 m.mic_monitor = None;
-                if let Ok(mon) = MicLevelMonitor::new(m.selected_mic.as_deref()) {
+                if let Ok(mon) = MicLevelMonitor::new_with_dsp(
+                    m.selected_mic.as_deref(),
+                    Arc::clone(&m.audio_dsp),
+                ) {
                     m.mic_monitor = Some(mon);
                 }
             }
@@ -3147,22 +3254,57 @@ pub fn build_ui(
                         });
                     }
                     UiMsg::WebRtcMediaReady(mut bridge) => {
-                        let (join_muted, cam_wanted, mic_dev, spk_dev) = {
+                        let (
+                            join_muted,
+                            cam_wanted,
+                            mic_dev,
+                            spk_dev,
+                            audio_dsp_handle,
+                            echo_probe,
+                        ) = {
                             let mut m = media.borrow_mut();
                             let cam = m.prejoin_cam_wanted;
                             m.prejoin_cam_wanted = false;
                             m.webrtc_media_started = true;
+                            let probe_name = format!(
+                                "conflux-webrtc-echo-probe-{}",
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.subsec_nanos())
+                                    .unwrap_or(1)
+                            );
+                            m.webrtc_echo_probe = Some(probe_name.clone());
                             (
                                 m.prejoin_join_muted,
                                 cam,
                                 m.selected_mic.clone(),
                                 m.selected_speaker.clone(),
+                                Arc::clone(&m.audio_dsp),
+                                probe_name,
                             )
                         };
-                        match WebRtcMicSender::start(
+                        // Spawn background inbound pump FIRST so `webrtcechoprobe` registers before
+                        // `webrtcdsp` looks it up on the WebRTC mic pipeline!
+                        let tx_gal = tx_for_media.clone();
+                        let speaker_muted_flag = Arc::clone(&media.borrow().webrtc_speaker_muted);
+                        let audio_rx_counter = Arc::clone(&media.borrow().webrtc_audio_rx_packets);
+                        audio_rx_counter.store(0, std::sync::atomic::Ordering::Relaxed);
+                        speaker_muted_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                        let (spk_dev_tx, mut spk_dev_rx) =
+                            tokio::sync::watch::channel::<Option<String>>(spk_dev.clone());
+                        let echo_probe_rx = echo_probe.clone();
+                        let initial_audio_player = WebRtcAudioPlayer::start_with_mute_and_probe(
+                            spk_dev.as_deref(),
+                            Arc::clone(&speaker_muted_flag),
+                            Some(&echo_probe_rx),
+                        )
+                        .ok();
+                        match WebRtcMicSender::start_with_dsp(
                             bridge.outbound_tx.clone(),
                             mic_dev.as_deref(),
                             join_muted,
+                            audio_dsp_handle,
+                            Some(&echo_probe),
                         ) {
                             Ok(mic) => {
                                 media.borrow_mut().webrtc_mic = Some(mic);
@@ -3189,21 +3331,8 @@ pub fn build_ui(
                             .cmd_tx
                             .try_send(conflux_core::WebRtcMediaCommand::SetMicMuted(join_muted));
 
-                        // Spawn background inbound pump: Opus -> speaker player (hot-switchable & muteable),
-                        // VP8/H.264 -> Gallery tiles
-                        let tx_gal = tx_for_media.clone();
-                        let speaker_muted_flag = Arc::clone(&media.borrow().webrtc_speaker_muted);
-                        let audio_rx_counter = Arc::clone(&media.borrow().webrtc_audio_rx_packets);
-                        audio_rx_counter.store(0, std::sync::atomic::Ordering::Relaxed);
-                        speaker_muted_flag.store(false, std::sync::atomic::Ordering::Relaxed);
-                        let (spk_dev_tx, mut spk_dev_rx) =
-                            tokio::sync::watch::channel::<Option<String>>(spk_dev.clone());
                         let rx_task = rt_for_media.spawn(async move {
-                            let mut audio_player = WebRtcAudioPlayer::start_with_mute(
-                                spk_dev.as_deref(),
-                                Arc::clone(&speaker_muted_flag),
-                            )
-                            .ok();
+                            let mut audio_player = initial_audio_player;
                             let mut video_tiles: HashMap<String, (u32, WebRtcVideoDecoderTile)> =
                                 HashMap::new();
                             let mut next_ssrc: u32 = 9000;
@@ -3212,9 +3341,10 @@ pub fn build_ui(
                                     Ok(()) = spk_dev_rx.changed() => {
                                         let next_dev = spk_dev_rx.borrow().clone();
                                         drop(audio_player.take());
-                                        audio_player = WebRtcAudioPlayer::start_with_mute(
+                                        audio_player = WebRtcAudioPlayer::start_with_mute_and_probe(
                                             next_dev.as_deref(),
                                             Arc::clone(&speaker_muted_flag),
+                                            Some(&echo_probe_rx),
                                         )
                                         .ok();
                                     }
@@ -3475,11 +3605,12 @@ pub fn build_ui(
                             local_key: m.local_srtp_key.raw,
                             remote_key,
                         };
-                        match SrtpAudioTransport::new_with_devices(
+                        match SrtpAudioTransport::new_with_devices_and_dsp(
                             &cfg,
                             false,
                             m.selected_mic.as_deref(),
                             m.selected_speaker.as_deref(),
+                            Arc::clone(&m.audio_dsp),
                         ) {
                             Ok(mut transport) => {
                                 transport.set_muted(join_muted);
@@ -6274,6 +6405,61 @@ pub fn build_ui(
                 }
             }
 
+            info!(
+                "[media-e2e] Step 3e: Verifying protocol-independent Audio DSP (AI Studio DeepFilterNet3 default + live AI Fast RNNoise hot-switch)..."
+            );
+            {
+                let dsp_stats = {
+                    let m = media_m.borrow();
+                    if m.audio_dsp
+                        .read()
+                        .map(|c| c.noise_suppression)
+                        .unwrap_or(NoiseSuppressionMode::Off)
+                        != NoiseSuppressionMode::AiStudio
+                    {
+                        fail("Audio DSP did not default to AI Studio (DeepFilterNet3)");
+                    }
+                    m.srtp_audio.as_ref().map(|a| a.dsp_stats())
+                };
+                if let Some(stats) = dsp_stats {
+                    if stats.df3_frame_count() < 5 {
+                        fail(&format!(
+                            "SfB SRTP audio did not process live DeepFilterNet3 frames by default (df3_frames={})",
+                            stats.df3_frame_count()
+                        ));
+                    }
+                    // Live hot-switch mid-call to AI Fast (RNNoise)
+                    media_m
+                        .borrow()
+                        .audio_dsp
+                        .write()
+                        .unwrap()
+                        .noise_suppression = NoiseSuppressionMode::AiFast;
+                    let mut rnn_ok = false;
+                    for _ in 0..25 {
+                        glib::timeout_future(std::time::Duration::from_millis(80)).await;
+                        if stats.rnnoise_frame_count() >= 5 {
+                            rnn_ok = true;
+                            break;
+                        }
+                    }
+                    media_m
+                        .borrow()
+                        .audio_dsp
+                        .write()
+                        .unwrap()
+                        .noise_suppression = NoiseSuppressionMode::AiStudio;
+                    if !rnn_ok {
+                        fail(&format!(
+                            "SfB SRTP audio did not hot-switch to RNNoise mid-call (rnnoise_frames={})",
+                            stats.rnnoise_frame_count()
+                        ));
+                    }
+                } else {
+                    fail("srtp_audio missing during Audio DSP verification");
+                }
+            }
+
             info!("[media-e2e] Step 4: Testing Mute / Unmute on live SRTP audio...");
             mic_btn_m.emit_clicked();
             glib::timeout_future(std::time::Duration::from_millis(200)).await;
@@ -6505,6 +6691,56 @@ pub fn build_ui(
                     fail(
                         "Standalone LiveKit mic/webcam did not emit live Opus/VP8 frames in GTK4 UI",
                     );
+                }
+                // Verify protocol-independent Audio DSP (AI Studio DeepFilterNet3 default + live RNNoise hot-switch)
+                // and upgraded video background effects (Guided Filter blur & virtual BG) on Standalone LiveKit!
+                {
+                    let stats = media_b
+                        .borrow()
+                        .webrtc_mic
+                        .as_ref()
+                        .map(|m| m.dsp_stats())
+                        .expect("Standalone LiveKit webrtc_mic missing");
+                    if stats.df3_frame_count() < 5 {
+                        fail(&format!(
+                            "Standalone LiveKit mic did not run DeepFilterNet3 AI Studio by default (df3_frames={})",
+                            stats.df3_frame_count()
+                        ));
+                    }
+                    media_b
+                        .borrow()
+                        .audio_dsp
+                        .write()
+                        .unwrap()
+                        .noise_suppression = NoiseSuppressionMode::AiFast;
+                    let mut rnn_ok = false;
+                    for _ in 0..25 {
+                        tick().await;
+                        if stats.rnnoise_frame_count() >= 5 {
+                            rnn_ok = true;
+                            break;
+                        }
+                    }
+                    media_b
+                        .borrow()
+                        .audio_dsp
+                        .write()
+                        .unwrap()
+                        .noise_suppression = NoiseSuppressionMode::AiStudio;
+                    if !rnn_ok {
+                        fail(
+                            "Standalone LiveKit mic did not hot-switch to RNNoise AI Fast mid-call",
+                        );
+                    }
+                    *media_b.borrow().background_effect.write().unwrap() =
+                        BackgroundEffect::StrongBlur;
+                    tick().await;
+                    tick().await;
+                    *media_b.borrow().background_effect.write().unwrap() =
+                        BackgroundEffect::Preset(BackgroundPreset::ModernOffice);
+                    tick().await;
+                    tick().await;
+                    *media_b.borrow().background_effect.write().unwrap() = BackgroundEffect::Off;
                 }
                 // Simultaneous Webcam + Screen Share + Presenter Companion on Standalone LiveKit!
                 let cam_frames_before = media_b
@@ -7015,6 +7251,54 @@ pub fn build_ui(
                         fail("WebRTC mid-call device hot-switch lost mic or camera pipeline");
                     }
                 }
+                // Verify AI Studio (DeepFilterNet3) default + live RNNoise hot-switch + Guided Filter BG effects on BBB 4.0 LiveKit!
+                {
+                    let stats = media_b
+                        .borrow()
+                        .webrtc_mic
+                        .as_ref()
+                        .map(|m| m.dsp_stats())
+                        .expect("BBB 4.0 LiveKit webrtc_mic missing");
+                    let mut df_ok = false;
+                    for _ in 0..25 {
+                        tick().await;
+                        if stats.df3_frame_count() >= 5 {
+                            df_ok = true;
+                            break;
+                        }
+                    }
+                    if !df_ok {
+                        fail("BBB 4.0 LiveKit mic did not run DeepFilterNet3 AI Studio by default");
+                    }
+                    media_b
+                        .borrow()
+                        .audio_dsp
+                        .write()
+                        .unwrap()
+                        .noise_suppression = NoiseSuppressionMode::AiFast;
+                    let mut rnn_ok = false;
+                    for _ in 0..25 {
+                        tick().await;
+                        if stats.rnnoise_frame_count() >= 5 {
+                            rnn_ok = true;
+                            break;
+                        }
+                    }
+                    media_b
+                        .borrow()
+                        .audio_dsp
+                        .write()
+                        .unwrap()
+                        .noise_suppression = NoiseSuppressionMode::AiStudio;
+                    if !rnn_ok {
+                        fail("BBB 4.0 LiveKit mic did not hot-switch to RNNoise AI Fast mid-call");
+                    }
+                    *media_b.borrow().background_effect.write().unwrap() =
+                        BackgroundEffect::StrongBlur;
+                    tick().await;
+                    tick().await;
+                    *media_b.borrow().background_effect.write().unwrap() = BackgroundEffect::Off;
+                }
                 // Verify BBB 4.0 LiveKit simultaneous Webcam + Screen Share + Presenter Companion!
                 let lk_cam_before = media_b
                     .borrow()
@@ -7214,8 +7498,9 @@ pub fn build_ui(
                 settings_br_dur_b.set_value(15.0);
                 tick().await;
 
-                // Verify Raise Hand is visible on primary dock & toggles cleanly
-                if !raise_hand_b.is_visible() {
+                // Verify Raise Hand is enabled on primary dock & toggles cleanly (use get_visible
+                // so the 4s stage dock auto-hide in headless mode doesn't cause a false negative)
+                if !raise_hand_b.get_visible() {
                     fail("Raise Hand button must be visible on primary stage dock for BBB");
                 }
                 raise_hand_b.emit_clicked();
@@ -7356,6 +7641,54 @@ pub fn build_ui(
                 }
                 if !post_return_cam_ok {
                     fail("Activating camera after returning from breakout room to lobby failed");
+                }
+                // Verify AI Studio (DeepFilterNet3) default + live RNNoise hot-switch + Guided Filter BG effects on BBB 3.0 SFU!
+                {
+                    let stats = media_b
+                        .borrow()
+                        .webrtc_mic
+                        .as_ref()
+                        .map(|m| m.dsp_stats())
+                        .expect("BBB 3.0 SFU webrtc_mic missing");
+                    let mut df_ok = false;
+                    for _ in 0..25 {
+                        tick().await;
+                        if stats.df3_frame_count() >= 5 {
+                            df_ok = true;
+                            break;
+                        }
+                    }
+                    if !df_ok {
+                        fail("BBB 3.0 SFU mic did not run DeepFilterNet3 AI Studio by default");
+                    }
+                    media_b
+                        .borrow()
+                        .audio_dsp
+                        .write()
+                        .unwrap()
+                        .noise_suppression = NoiseSuppressionMode::AiFast;
+                    let mut rnn_ok = false;
+                    for _ in 0..25 {
+                        tick().await;
+                        if stats.rnnoise_frame_count() >= 5 {
+                            rnn_ok = true;
+                            break;
+                        }
+                    }
+                    media_b
+                        .borrow()
+                        .audio_dsp
+                        .write()
+                        .unwrap()
+                        .noise_suppression = NoiseSuppressionMode::AiStudio;
+                    if !rnn_ok {
+                        fail("BBB 3.0 SFU mic did not hot-switch to RNNoise AI Fast mid-call");
+                    }
+                    *media_b.borrow().background_effect.write().unwrap() =
+                        BackgroundEffect::StrongBlur;
+                    tick().await;
+                    tick().await;
+                    *media_b.borrow().background_effect.write().unwrap() = BackgroundEffect::Off;
                 }
                 // Verify BBB 3.0 SFU simultaneous Webcam + Screen Share + Presenter Companion!
                 let bbb3_cam_before = media_b

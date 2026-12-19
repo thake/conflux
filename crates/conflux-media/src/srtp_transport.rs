@@ -32,6 +32,7 @@ pub struct SrtpAudioTransport {
     last_local_speech_ms: Arc<AtomicU64>,
     local_level_bits: Arc<std::sync::atomic::AtomicU32>,
     aec_enabled: bool,
+    dsp_stats: Arc<crate::audio_dsp::AudioDspStats>,
 }
 
 impl SrtpAudioTransport {
@@ -44,6 +45,24 @@ impl SrtpAudioTransport {
         test_loopback: bool,
         mic_target: Option<&str>,
         speaker_target: Option<&str>,
+    ) -> Result<Self> {
+        Self::new_with_devices_and_dsp(
+            cfg,
+            test_loopback,
+            mic_target,
+            speaker_target,
+            crate::audio_dsp::new_shared_audio_processing(
+                crate::audio_dsp::AudioProcessingConfig::default(),
+            ),
+        )
+    }
+
+    pub fn new_with_devices_and_dsp(
+        cfg: &SrtpEndpointConfig,
+        test_loopback: bool,
+        mic_target: Option<&str>,
+        speaker_target: Option<&str>,
+        audio_dsp: crate::audio_dsp::SharedAudioProcessing,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-srtp-audio");
 
@@ -133,8 +152,13 @@ impl SrtpAudioTransport {
             crate::platform::make_audio_sink(speaker_target, true)?
         };
 
-        // Enable WebRTC Acoustic Echo Cancellation + Noise Suppression when available in live calls.
-        let aec_pair = if !test_loopback {
+        // Unified protocol-independent Audio DSP chain at 48 kHz mono S16LE before G.722 resampling:
+        //  1. GStreamer webrtcdsp + webrtcechoprobe (AEC3 + AGC + HPF + optional WebRTC NS)
+        //  2. Neural speech denoiser pad probe (DeepFilterNet3 AI Studio / RNNoise AI Fast)
+        let dsp_stats = Arc::new(crate::audio_dsp::AudioDspStats::default());
+        let skip_external = crate::audio_dsp::is_external_processed_audio_source(mic_target);
+        let dsp_snapshot = audio_dsp.read().map(|g| g.clone()).unwrap_or_default();
+        let aec_pair = if !test_loopback && !skip_external {
             let probe_name = format!(
                 "sfb-echo-probe-{}",
                 std::time::SystemTime::now()
@@ -143,17 +167,13 @@ impl SrtpAudioTransport {
                     .unwrap_or(1)
             );
             match (
-                gst::ElementFactory::make("webrtcdsp")
-                    .property("echo-cancel", true)
-                    .property("noise-suppression", true)
-                    .property("high-pass-filter", true)
-                    .property("probe", &probe_name)
-                    .build(),
-                gst::ElementFactory::make("webrtcechoprobe")
-                    .name(&probe_name)
-                    .build(),
+                crate::audio_dsp::build_webrtc_dsp(&dsp_snapshot, Some(&probe_name), skip_external),
+                crate::audio_dsp::build_webrtc_echo_probe(&probe_name),
             ) {
-                (Ok(dsp), Ok(probe)) => Some((dsp, probe)),
+                (Some(dsp), Some(probe)) => {
+                    dsp_stats.webrtcdsp_active.store(true, Ordering::Relaxed);
+                    Some((dsp, probe))
+                }
                 _ => None,
             }
         } else {
@@ -161,11 +181,31 @@ impl SrtpAudioTransport {
         };
         let aec_enabled = aec_pair.is_some();
 
+        let mono_48k_caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "S16LE")
+            .field("rate", crate::audio_dsp::DSP_SAMPLE_RATE)
+            .field("channels", 1i32)
+            .build();
+        let caps_48k_pre = gst::ElementFactory::make("capsfilter")
+            .property("caps", &mono_48k_caps)
+            .build()
+            .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+        let caps_48k_post = gst::ElementFactory::make("capsfilter")
+            .property("caps", &mono_48k_caps)
+            .build()
+            .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+        let resamp_g722 = make("audioresample")?;
+        let conv_g722 = make("audioconvert")?;
+
         pipeline
             .add_many([
                 &src,
                 &conv_tx,
                 &resamp_tx,
+                &caps_48k_pre,
+                &caps_48k_post,
+                &resamp_g722,
+                &conv_g722,
                 &volume,
                 &enc,
                 &pay,
@@ -184,16 +224,24 @@ impl SrtpAudioTransport {
 
         if let Some((dsp, probe)) = aec_pair {
             let conv_post_aec = make("audioconvert")?;
+            let caps_rx_48k = gst::ElementFactory::make("capsfilter")
+                .property("caps", &mono_48k_caps)
+                .build()
+                .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
             let conv_post_probe = make("audioconvert")?;
             pipeline
-                .add_many([&dsp, &conv_post_aec, &probe, &conv_post_probe])
+                .add_many([&dsp, &conv_post_aec, &caps_rx_48k, &probe, &conv_post_probe])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             gst::Element::link_many([
                 &src,
                 &conv_tx,
                 &resamp_tx,
+                &caps_48k_pre,
                 &dsp,
                 &conv_post_aec,
+                &caps_48k_post,
+                &resamp_g722,
+                &conv_g722,
                 &volume,
                 &enc,
                 &pay,
@@ -215,16 +263,28 @@ impl SrtpAudioTransport {
                 &dec,
                 &conv_rx,
                 &resamp_rx,
+                &caps_rx_48k,
                 &probe,
                 &conv_post_probe,
                 &speaker_volume,
                 &audiosink,
             ])
             .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-            info!("Enabled WebRTC AEC + Noise Suppression on SRTP audio pipeline");
+            info!("Enabled unified WebRTC AEC/AGC + AI speech denoiser on SRTP audio pipeline");
         } else {
-            gst::Element::link_many([&src, &conv_tx, &resamp_tx, &volume, &enc, &pay])
-                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            gst::Element::link_many([
+                &src,
+                &conv_tx,
+                &resamp_tx,
+                &caps_48k_pre,
+                &caps_48k_post,
+                &resamp_g722,
+                &conv_g722,
+                &volume,
+                &enc,
+                &pay,
+            ])
+            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             pay.link_pads(Some("src"), &srtpenc, Some("rtp_sink_0"))
                 .map_err(|e| MediaError::Pipeline(format!("pay->srtpenc link failed: {e}")))?;
             srtpenc
@@ -245,6 +305,18 @@ impl SrtpAudioTransport {
                 &audiosink,
             ])
             .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+        }
+
+        // Attach the protocol-independent AI speech denoiser (DeepFilterNet3 / RNNoise) on 48 kHz mono PCM
+        // in live mode (skip on pure-sine synthetic loopback tests unless explicitly configured via DSP tests).
+        if !test_loopback {
+            crate::audio_dsp::attach_s16le_mono_48k_denoiser_probe(
+                &caps_48k_post,
+                audio_dsp,
+                Arc::clone(&dsp_stats),
+                None,
+                skip_external,
+            );
         }
 
         let rx_decoded_frames = Arc::new(AtomicU64::new(0));
@@ -311,7 +383,13 @@ impl SrtpAudioTransport {
             last_local_speech_ms,
             local_level_bits,
             aec_enabled,
+            dsp_stats,
         })
+    }
+
+    /// Live telemetry handle for the unified Audio DSP chain (`webrtcdsp` + DeepFilterNet3/RNNoise).
+    pub fn dsp_stats(&self) -> Arc<crate::audio_dsp::AudioDspStats> {
+        Arc::clone(&self.dsp_stats)
     }
 
     /// Whether WebRTC Acoustic Echo Cancellation + Noise Suppression is active on this transport.

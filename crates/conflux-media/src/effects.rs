@@ -168,16 +168,44 @@ impl LoadedSegModel {
         let mut input = vec![0.0f32; 3 * MODEL_H * MODEL_W];
         let plane = MODEL_H * MODEL_W;
 
-        // Bilinearly sample RGBA -> normalized RGB [0.0..1.0] in model input layout
+        // Area-averaged downsampling (or bilinear when upscaling) from RGBA -> normalized RGB [0.0..1.0].
+        // Eliminates the aliasing artifacts of point sampling around hair, glasses, and shoulder edges.
+        let scale_x = width as f32 / MODEL_W as f32;
+        let scale_y = height as f32 / MODEL_H as f32;
+
         for my in 0..MODEL_H {
-            let sy = (my * height) / MODEL_H;
-            let row_off = sy * width * 4;
+            let y_start = ((my as f32) * scale_y).floor() as usize;
+            let y_end = (((my + 1) as f32) * scale_y)
+                .ceil()
+                .min(height as f32)
+                .max((y_start + 1) as f32) as usize;
+            let y_end = y_end.min(height);
             for mx in 0..MODEL_W {
-                let sx = (mx * width) / MODEL_W;
-                let px = row_off + sx * 4;
-                let r = f32::from(rgba[px]) * (1.0 / 255.0);
-                let g = f32::from(rgba[px + 1]) * (1.0 / 255.0);
-                let b = f32::from(rgba[px + 2]) * (1.0 / 255.0);
+                let x_start = ((mx as f32) * scale_x).floor() as usize;
+                let x_end = (((mx + 1) as f32) * scale_x)
+                    .ceil()
+                    .min(width as f32)
+                    .max((x_start + 1) as f32) as usize;
+                let x_end = x_end.min(width);
+
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                let mut cnt = 0u32;
+                for sy in y_start..y_end {
+                    let row_off = sy * width * 4;
+                    for sx in x_start..x_end {
+                        let px = row_off + sx * 4;
+                        sr += u32::from(rgba[px]);
+                        sg += u32::from(rgba[px + 1]);
+                        sb += u32::from(rgba[px + 2]);
+                        cnt += 1;
+                    }
+                }
+                let inv = 1.0 / (255.0 * cnt.max(1) as f32);
+                let r = sr as f32 * inv;
+                let g = sg as f32 * inv;
+                let b = sb as f32 * inv;
                 if self.is_nchw {
                     let idx = my * MODEL_W + mx;
                     input[idx] = r;
@@ -265,9 +293,27 @@ pub struct BackgroundProcessor {
     load_failed: bool,
     prev_mask: Vec<f32>,
     curr_mask: Vec<f32>,
+    full_mask: Vec<f32>,
+    guide_luma: Vec<f32>,
+    guided_scratch: GuidedScratch,
     work_buf: Vec<u8>,
     tmp_buf: Vec<u8>,
+    blur_accum: Vec<f32>,
+    blur_tmp: Vec<f32>,
     cached_bg: Option<CachedBackground>,
+}
+
+#[derive(Default)]
+struct GuidedScratch {
+    mean_i: Vec<f32>,
+    mean_p: Vec<f32>,
+    corr_i: Vec<f32>,
+    corr_ip: Vec<f32>,
+    a: Vec<f32>,
+    b: Vec<f32>,
+    mean_a: Vec<f32>,
+    mean_b: Vec<f32>,
+    tmp: Vec<f32>,
 }
 
 impl Default for BackgroundProcessor {
@@ -283,8 +329,13 @@ impl BackgroundProcessor {
             load_failed: false,
             prev_mask: Vec::new(),
             curr_mask: vec![0.0; MODEL_W * MODEL_H],
+            full_mask: Vec::new(),
+            guide_luma: Vec::new(),
+            guided_scratch: GuidedScratch::default(),
             work_buf: Vec::new(),
             tmp_buf: Vec::new(),
+            blur_accum: Vec::new(),
+            blur_tmp: Vec::new(),
             cached_bg: None,
         }
     }
@@ -319,7 +370,7 @@ impl BackgroundProcessor {
             return;
         }
 
-        // 1. Run segmentation inference
+        // 1. Run segmentation inference with area-averaged downsampling
         let mut curr = std::mem::take(&mut self.curr_mask);
         curr.resize(MODEL_W * MODEL_H, 0.0);
         let ok = self
@@ -330,10 +381,18 @@ impl BackgroundProcessor {
             return;
         }
 
-        // 2. Temporal EMA smoothing to eliminate hair/shoulder edge flicker
+        // 2. Motion-adaptive temporal smoothing: rock-steady on static edges, fast response on motion
         if self.prev_mask.len() == curr.len() {
             for (c, p) in curr.iter_mut().zip(self.prev_mask.iter_mut()) {
-                let smoothed = *c * 0.68 + *p * 0.32;
+                let delta = (*c - *p).abs();
+                let w_curr = if delta > 0.35 {
+                    0.92
+                } else if delta > 0.15 {
+                    0.75
+                } else {
+                    0.55
+                };
+                let smoothed = *c * w_curr + *p * (1.0 - w_curr);
                 *c = smoothed;
                 *p = smoothed;
             }
@@ -341,38 +400,96 @@ impl BackgroundProcessor {
             self.prev_mask = curr.clone();
         }
 
-        // 3. Prepare background buffer (blurred copy or cover-scaled custom image)
-        let frame_bytes = width * height * 4;
+        // 3. Upscale mask & snap silhouette onto full-resolution camera RGB edges via Guided Filter
+        let is_blur = matches!(
+            effect,
+            BackgroundEffect::SoftBlur | BackgroundEffect::StrongBlur
+        );
+        let px_count = width * height;
+        self.full_mask.resize(px_count, 0.0);
+        self.guide_luma.resize(px_count, 0.0);
+        upscale_mask_and_luma(
+            rgba,
+            &curr,
+            &mut self.full_mask,
+            &mut self.guide_luma,
+            width,
+            height,
+        );
+
+        // Scale guided filter radius proportionally to resolution (e.g. ~4-6px at 640x480)
+        let base_r = if is_blur { 6usize } else { 4usize };
+        let radius = ((base_r * width) / 640).clamp(2, 10);
+        let eps = if is_blur { 0.008 } else { 0.003 };
+        guided_filter_mask(
+            &self.guide_luma,
+            &mut self.full_mask,
+            &mut self.guided_scratch,
+            width,
+            height,
+            radius,
+            eps,
+        );
+
+        // Shape the refined alpha matte: gentle feathering for blur, tighter anti-fringe for virtual BG
+        let (lo, hi) = if is_blur { (0.14, 0.86) } else { (0.22, 0.84) };
+        let inv_span = 1.0 / (hi - lo);
+        for m in &mut self.full_mask {
+            let t = ((*m - lo) * inv_span).clamp(0.0, 1.0);
+            *m = t * t * (3.0 - 2.0 * t);
+        }
+
+        // 4. Prepare background buffer (halo-free mask-weighted blur or cover-scaled virtual image)
+        let frame_bytes = px_count * 4;
+        let full_mask = std::mem::take(&mut self.full_mask);
         match effect {
             BackgroundEffect::Off => {
+                self.full_mask = full_mask;
                 self.curr_mask = curr;
                 return;
             }
             BackgroundEffect::SoftBlur | BackgroundEffect::StrongBlur => {
-                let radius = if matches!(effect, BackgroundEffect::StrongBlur) {
-                    18usize
+                let blur_r = if matches!(effect, BackgroundEffect::StrongBlur) {
+                    ((18 * width) / 640).clamp(8, 30)
                 } else {
-                    8usize
+                    ((9 * width) / 640).clamp(4, 16)
                 };
                 self.work_buf.resize(frame_bytes, 0);
-                self.work_buf[..frame_bytes].copy_from_slice(&rgba[..frame_bytes]);
                 self.tmp_buf.resize(frame_bytes, 0);
-                // Two-pass separable box blur gives smooth Gaussian-like bokeh in O(W*H)
-                box_blur_rgba(&mut self.work_buf, &mut self.tmp_buf, width, height, radius);
-                box_blur_rgba(&mut self.work_buf, &mut self.tmp_buf, width, height, radius);
-                blend_with_mask(rgba, &self.work_buf, &curr, width, height);
+                // Two-pass mask-weighted separable blur prevents foreground colors from bleeding
+                // outward into the blurred background (eliminating the glowing silhouette halo).
+                masked_box_blur_rgba(
+                    rgba,
+                    &full_mask,
+                    &mut self.work_buf,
+                    &mut self.blur_accum,
+                    &mut self.blur_tmp,
+                    width,
+                    height,
+                    blur_r,
+                );
+                // Second light smoothing pass on the already foreground-free background buffer
+                box_blur_rgba(
+                    &mut self.work_buf,
+                    &mut self.tmp_buf,
+                    width,
+                    height,
+                    (blur_r / 2).max(2),
+                );
+                blend_with_full_mask(rgba, &self.work_buf, &full_mask);
             }
             BackgroundEffect::Preset(preset) => {
                 if let Some(bg_rgba) = self.ensure_preset_bg(*preset, width, height) {
-                    blend_with_mask(rgba, bg_rgba, &curr, width, height);
+                    blend_with_full_mask(rgba, bg_rgba, &full_mask);
                 }
             }
             BackgroundEffect::Image(path) => {
                 if let Some(bg_rgba) = self.ensure_bg_image(path, width, height) {
-                    blend_with_mask(rgba, bg_rgba, &curr, width, height);
+                    blend_with_full_mask(rgba, bg_rgba, &full_mask);
                 }
             }
         }
+        self.full_mask = full_mask;
 
         self.curr_mask = curr;
     }
@@ -479,9 +596,16 @@ fn load_cover_rgba(path: &Path, width: usize, height: usize) -> Result<Vec<u8>, 
     Ok(resized.to_rgba8().into_raw())
 }
 
-/// Bilinearly upscales the `MODEL_W × MODEL_H` segmentation mask and smoothstep-blends
-/// foreground `rgba` over `bg_rgba` in place.
-fn blend_with_mask(rgba: &mut [u8], bg_rgba: &[u8], mask: &[f32], width: usize, height: usize) {
+/// Bilinearly upscales the `MODEL_W × MODEL_H` probability mask to `width × height` while
+/// extracting a normalized BT.601 luminance guide `I` from the full-resolution camera frame.
+fn upscale_mask_and_luma(
+    rgba: &[u8],
+    mask: &[f32],
+    full_mask: &mut [f32],
+    guide_luma: &mut [f32],
+    width: usize,
+    height: usize,
+) {
     let sx_scale = (MODEL_W as f32) / (width as f32);
     let sy_scale = (MODEL_H as f32) / (height as f32);
 
@@ -492,7 +616,7 @@ fn blend_with_mask(rgba: &mut [u8], bg_rgba: &[u8], mask: &[f32], width: usize, 
         let wy = (fy - y0 as f32).clamp(0.0, 1.0);
         let row0 = y0 * MODEL_W;
         let row1 = y1 * MODEL_W;
-        let dst_row = y * width * 4;
+        let out_row = y * width;
 
         for x in 0..width {
             let fx = (x as f32 + 0.5) * sx_scale - 0.5;
@@ -500,26 +624,227 @@ fn blend_with_mask(rgba: &mut [u8], bg_rgba: &[u8], mask: &[f32], width: usize, 
             let x1 = (x0 + 1).min(MODEL_W - 1);
             let wx = (fx - x0 as f32).clamp(0.0, 1.0);
 
-            let m00 = mask[row0 + x0];
-            let m10 = mask[row0 + x1];
-            let m01 = mask[row1 + x0];
-            let m11 = mask[row1 + x1];
-            let top = m00 + (m10 - m00) * wx;
-            let bot = m01 + (m11 - m01) * wx;
-            let raw_m = top + (bot - top) * wy;
+            let top = mask[row0 + x0] + (mask[row0 + x1] - mask[row0 + x0]) * wx;
+            let bot = mask[row1 + x0] + (mask[row1 + x1] - mask[row1 + x0]) * wx;
+            let px_idx = out_row + x;
+            full_mask[px_idx] = (top + (bot - top) * wy).clamp(0.0, 1.0);
 
-            // Smoothstep in [0.22, 0.78] for crisp yet natural foreground edges
-            let t = ((raw_m - 0.22) / (0.78 - 0.22)).clamp(0.0, 1.0);
-            let alpha = t * t * (3.0 - 2.0 * t);
-
-            let idx = dst_row + x * 4;
-            let inv = 1.0 - alpha;
-            rgba[idx] = (f32::from(rgba[idx]) * alpha + f32::from(bg_rgba[idx]) * inv) as u8;
-            rgba[idx + 1] =
-                (f32::from(rgba[idx + 1]) * alpha + f32::from(bg_rgba[idx + 1]) * inv) as u8;
-            rgba[idx + 2] =
-                (f32::from(rgba[idx + 2]) * alpha + f32::from(bg_rgba[idx + 2]) * inv) as u8;
+            let c = px_idx * 4;
+            guide_luma[px_idx] = (0.299 * f32::from(rgba[c])
+                + 0.587 * f32::from(rgba[c + 1])
+                + 0.114 * f32::from(rgba[c + 2]))
+                * (1.0 / 255.0);
         }
+    }
+}
+
+/// O(W × H) separable sliding-window mean filter on a single-channel `f32` plane.
+fn box_mean_f32(
+    src: &[f32],
+    dst: &mut [f32],
+    tmp: &mut Vec<f32>,
+    width: usize,
+    height: usize,
+    radius: usize,
+) {
+    let n = width * height;
+    if n == 0 || radius == 0 {
+        dst[..n].copy_from_slice(&src[..n]);
+        return;
+    }
+    tmp.resize(n, 0.0);
+    let inv_win = 1.0 / (radius * 2 + 1) as f32;
+
+    // Horizontal pass: src -> tmp
+    for y in 0..height {
+        let row = y * width;
+        let mut sum = 0.0f32;
+        for dx in -(radius as isize)..=(radius as isize) {
+            let sx = dx.clamp(0, (width - 1) as isize) as usize;
+            sum += src[row + sx];
+        }
+        for x in 0..width {
+            tmp[row + x] = sum * inv_win;
+            let old_x = x.saturating_sub(radius);
+            let new_x = (x + radius + 1).min(width - 1);
+            sum += src[row + new_x] - src[row + old_x];
+        }
+    }
+
+    // Vertical pass: tmp -> dst
+    for x in 0..width {
+        let mut sum = 0.0f32;
+        for dy in -(radius as isize)..=(radius as isize) {
+            let sy = dy.clamp(0, (height - 1) as isize) as usize;
+            sum += tmp[sy * width + x];
+        }
+        for y in 0..height {
+            dst[y * width + x] = sum * inv_win;
+            let old_y = y.saturating_sub(radius);
+            let new_y = (y + radius + 1).min(height - 1);
+            sum += tmp[new_y * width + x] - tmp[old_y * width + x];
+        }
+    }
+}
+
+/// Fast O(W × H) Guided Image Filter (He et al.) that aligns the coarse `256×144` segmentation
+/// probability mask onto the full-resolution camera's real luminance edges while feathering flat regions.
+fn guided_filter_mask(
+    guide: &[f32],
+    mask: &mut [f32],
+    s: &mut GuidedScratch,
+    width: usize,
+    height: usize,
+    radius: usize,
+    eps: f32,
+) {
+    let n = width * height;
+    if n == 0 || radius == 0 {
+        return;
+    }
+    s.mean_i.resize(n, 0.0);
+    s.mean_p.resize(n, 0.0);
+    s.corr_i.resize(n, 0.0);
+    s.corr_ip.resize(n, 0.0);
+    s.a.resize(n, 0.0);
+    s.b.resize(n, 0.0);
+    s.mean_a.resize(n, 0.0);
+    s.mean_b.resize(n, 0.0);
+
+    box_mean_f32(guide, &mut s.mean_i, &mut s.tmp, width, height, radius);
+    box_mean_f32(mask, &mut s.mean_p, &mut s.tmp, width, height, radius);
+
+    // Reuse `a` and `b` temporarily to hold I*I and I*p
+    for i in 0..n {
+        let gi = guide[i];
+        s.a[i] = gi * gi;
+        s.b[i] = gi * mask[i];
+    }
+    box_mean_f32(&s.a, &mut s.corr_i, &mut s.tmp, width, height, radius);
+    box_mean_f32(&s.b, &mut s.corr_ip, &mut s.tmp, width, height, radius);
+
+    for i in 0..n {
+        let mi = s.mean_i[i];
+        let mp = s.mean_p[i];
+        let var_i = (s.corr_i[i] - mi * mi).max(0.0);
+        let cov_ip = s.corr_ip[i] - mi * mp;
+        let ai = cov_ip / (var_i + eps);
+        s.a[i] = ai;
+        s.b[i] = mp - ai * mi;
+    }
+
+    box_mean_f32(&s.a, &mut s.mean_a, &mut s.tmp, width, height, radius);
+    box_mean_f32(&s.b, &mut s.mean_b, &mut s.tmp, width, height, radius);
+
+    for i in 0..n {
+        mask[i] = (s.mean_a[i] * guide[i] + s.mean_b[i]).clamp(0.0, 1.0);
+    }
+}
+
+/// Mask-weighted separable box blur: weights each pixel by `(1.0 - alpha)` so foreground
+/// silhouette pixels (hair, skin, clothing) do not bleed outward as a halo into the blurred background.
+#[allow(clippy::too_many_arguments)]
+fn masked_box_blur_rgba(
+    src_rgba: &[u8],
+    fg_mask: &[f32],
+    dst_rgba: &mut [u8],
+    accum: &mut Vec<f32>,
+    tmp: &mut Vec<f32>,
+    width: usize,
+    height: usize,
+    radius: usize,
+) {
+    let n = width * height;
+    if n == 0 || radius == 0 {
+        dst_rgba[..n * 4].copy_from_slice(&src_rgba[..n * 4]);
+        return;
+    }
+    // 4 floats per pixel: [weighted_r, weighted_g, weighted_b, weight]
+    accum.resize(n * 4, 0.0);
+    tmp.resize(n * 4, 0.0);
+
+    for (i, &fg) in fg_mask.iter().enumerate().take(n) {
+        let w = (1.0 - fg).clamp(0.005, 1.0);
+        let c = i * 4;
+        accum[c] = f32::from(src_rgba[c]) * w;
+        accum[c + 1] = f32::from(src_rgba[c + 1]) * w;
+        accum[c + 2] = f32::from(src_rgba[c + 2]) * w;
+        accum[c + 3] = w;
+    }
+
+    // Horizontal weighted sum: accum -> tmp
+    for y in 0..height {
+        let row = y * width * 4;
+        let (mut sr, mut sg, mut sb, mut sw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for dx in -(radius as isize)..=(radius as isize) {
+            let sx = dx.clamp(0, (width - 1) as isize) as usize;
+            let i = row + sx * 4;
+            sr += accum[i];
+            sg += accum[i + 1];
+            sb += accum[i + 2];
+            sw += accum[i + 3];
+        }
+        for x in 0..width {
+            let out = row + x * 4;
+            tmp[out] = sr;
+            tmp[out + 1] = sg;
+            tmp[out + 2] = sb;
+            tmp[out + 3] = sw;
+
+            let old_x = x.saturating_sub(radius);
+            let new_x = (x + radius + 1).min(width - 1);
+            let oi = row + old_x * 4;
+            let ni = row + new_x * 4;
+            sr += accum[ni] - accum[oi];
+            sg += accum[ni + 1] - accum[oi + 1];
+            sb += accum[ni + 2] - accum[oi + 2];
+            sw += accum[ni + 3] - accum[oi + 3];
+        }
+    }
+
+    // Vertical weighted sum + normalization: tmp -> dst_rgba
+    let stride = width * 4;
+    for x in 0..width {
+        let col = x * 4;
+        let (mut sr, mut sg, mut sb, mut sw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for dy in -(radius as isize)..=(radius as isize) {
+            let sy = dy.clamp(0, (height - 1) as isize) as usize;
+            let i = sy * stride + col;
+            sr += tmp[i];
+            sg += tmp[i + 1];
+            sb += tmp[i + 2];
+            sw += tmp[i + 3];
+        }
+        for y in 0..height {
+            let out = y * stride + col;
+            let inv = 1.0 / sw.max(1e-4);
+            dst_rgba[out] = (sr * inv).clamp(0.0, 255.0) as u8;
+            dst_rgba[out + 1] = (sg * inv).clamp(0.0, 255.0) as u8;
+            dst_rgba[out + 2] = (sb * inv).clamp(0.0, 255.0) as u8;
+            dst_rgba[out + 3] = 255;
+
+            let old_y = y.saturating_sub(radius);
+            let new_y = (y + radius + 1).min(height - 1);
+            let oi = old_y * stride + col;
+            let ni = new_y * stride + col;
+            sr += tmp[ni] - tmp[oi];
+            sg += tmp[ni + 1] - tmp[oi + 1];
+            sb += tmp[ni + 2] - tmp[oi + 2];
+            sw += tmp[ni + 3] - tmp[oi + 3];
+        }
+    }
+}
+
+/// Blends foreground `rgba` over `bg_rgba` in place using the full-resolution guided alpha matte.
+fn blend_with_full_mask(rgba: &mut [u8], bg_rgba: &[u8], full_mask: &[f32]) {
+    for (i, &alpha) in full_mask.iter().enumerate() {
+        let idx = i * 4;
+        let inv = 1.0 - alpha;
+        rgba[idx] = (f32::from(rgba[idx]) * alpha + f32::from(bg_rgba[idx]) * inv) as u8;
+        rgba[idx + 1] =
+            (f32::from(rgba[idx + 1]) * alpha + f32::from(bg_rgba[idx + 1]) * inv) as u8;
+        rgba[idx + 2] =
+            (f32::from(rgba[idx + 2]) * alpha + f32::from(bg_rgba[idx + 2]) * inv) as u8;
     }
 }
 
@@ -685,5 +1010,269 @@ mod tests {
             "expected background corner to be replaced with green virtual bg, got {:?}",
             &vbg[corner_idx..corner_idx + 4]
         );
+    }
+
+    #[test]
+    fn guided_filter_snaps_coarse_mask_to_sharp_edge_and_masked_blur_prevents_halo() {
+        // 1. Guided filter test: sharp vertical luminance boundary at x = 32 (bright left, dark right)
+        //    with a blurry/misaligned ramp mask across x = 28..36. Guided filter must sharpen transition at x=32!
+        let (w, h) = (64usize, 64usize);
+        let mut guide = vec![0.0f32; w * h];
+        let mut mask = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                guide[i] = if x < 32 { 0.95 } else { 0.05 };
+                mask[i] = if x <= 26 {
+                    1.0
+                } else if x >= 38 {
+                    0.0
+                } else {
+                    (38 - x) as f32 / 12.0
+                };
+            }
+        }
+        let raw_just_left = mask[32 * w + 31];
+        let raw_just_right = mask[32 * w + 32];
+        let mut scratch = GuidedScratch::default();
+        guided_filter_mask(&guide, &mut mask, &mut scratch, w, h, 4, 0.002);
+        let refined_just_left = mask[32 * w + 31];
+        let refined_just_right = mask[32 * w + 32];
+        assert!(
+            (refined_just_left - refined_just_right) > (raw_just_left - raw_just_right) * 3.0,
+            "Guided filter should dramatically sharpen mask transition across the true image edge (raw: {raw_just_left:.3}->{raw_just_right:.3}, refined: {refined_just_left:.3}->{refined_just_right:.3})"
+        );
+
+        // 2. Masked blur anti-halo test: bright red foreground block [16..48, 16..48] on solid dark blue background.
+        //    Mask-weighted blur must keep pixels 2px outside the foreground dark blue (zero red halo!),
+        //    whereas unmasked blur bleeds strong red into the background.
+        let mut src = vec![0u8; w * h * 4];
+        let mut fg_mask = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let inside = (16..48).contains(&x) && (16..48).contains(&y);
+                fg_mask[i] = if inside { 1.0 } else { 0.0 };
+                let c = i * 4;
+                if inside {
+                    src[c] = 250;
+                    src[c + 1] = 20;
+                    src[c + 2] = 20;
+                    src[c + 3] = 255;
+                } else {
+                    src[c] = 10;
+                    src[c + 1] = 20;
+                    src[c + 2] = 180;
+                    src[c + 3] = 255;
+                }
+            }
+        }
+        let mut masked_out = vec![0u8; w * h * 4];
+        let mut accum = Vec::new();
+        let mut ftmp = Vec::new();
+        masked_box_blur_rgba(
+            &src,
+            &fg_mask,
+            &mut masked_out,
+            &mut accum,
+            &mut ftmp,
+            w,
+            h,
+            8,
+        );
+
+        let mut naive_out = src.clone();
+        let mut utmp = vec![0u8; w * h * 4];
+        box_blur_rgba(&mut naive_out, &mut utmp, w, h, 8);
+
+        // Pixel (14, 32) is 2px outside the red foreground boundary in the blue background
+        let probe = (32 * w + 14) * 4;
+        assert!(
+            masked_out[probe] < 25 && masked_out[probe + 2] > 165,
+            "Mask-weighted blur should keep background free of foreground red halo, got RGB=({},{},{})",
+            masked_out[probe],
+            masked_out[probe + 1],
+            masked_out[probe + 2]
+        );
+        assert!(
+            naive_out[probe] > masked_out[probe] + 40,
+            "Sanity check: naive unmasked blur produces strong red halo ({}) vs masked ({})",
+            naive_out[probe],
+            masked_out[probe]
+        );
+    }
+
+    #[test]
+    fn e2e_gstreamer_video_effects_pipeline_hot_switches_blur_and_virtual_bg() {
+        crate::init().expect("GStreamer init");
+        let portrait_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../conflux-ui/assets/demo/anna.jpg");
+        let img = image::open(&portrait_path)
+            .expect("demo portrait anna.jpg should exist")
+            .resize_exact(320, 180, image::imageops::FilterType::Triangle)
+            .to_rgba8();
+        let (w, h) = (img.width() as i32, img.height() as i32);
+        let portrait_rgba = img.into_raw();
+
+        // Full encode/decode GStreamer roundtrip:
+        // appsrc(RGBA) -> capsfilter(attach_rgba_effect_probe) -> videoconvert -> vp8enc -> vp8dec -> videoconvert -> appsink(RGBA)
+        let pipeline = gst::Pipeline::with_name("e2e-video-effects-test");
+        let rgba_caps = gst::Caps::builder("video/x-raw")
+            .field("format", "RGBA")
+            .field("width", w)
+            .field("height", h)
+            .field("framerate", gst::Fraction::new(15, 1))
+            .build();
+        let src = gst::ElementFactory::make("appsrc")
+            .property("is-live", true)
+            .property_from_str("format", "time")
+            .property("caps", &rgba_caps)
+            .build()
+            .unwrap()
+            .downcast::<gstreamer_app::AppSrc>()
+            .unwrap();
+        let effect_caps = gst::ElementFactory::make("capsfilter")
+            .property("caps", &rgba_caps)
+            .build()
+            .unwrap();
+        let conv_enc = gst::ElementFactory::make("videoconvert").build().unwrap();
+        let vp8enc = gst::ElementFactory::make("vp8enc")
+            .property("deadline", 1i64)
+            .property("target-bitrate", 900_000i32)
+            .build()
+            .expect("vp8enc");
+        let vp8dec = gst::ElementFactory::make("vp8dec").build().expect("vp8dec");
+        let conv_dec = gst::ElementFactory::make("videoconvert").build().unwrap();
+        let out_caps = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("format", "RGBA")
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let sink = gst::ElementFactory::make("appsink")
+            .property("sync", false)
+            .property("max-buffers", 4u32)
+            .property("drop", true)
+            .build()
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+
+        pipeline
+            .add_many([
+                src.upcast_ref(),
+                &effect_caps,
+                &conv_enc,
+                &vp8enc,
+                &vp8dec,
+                &conv_dec,
+                &out_caps,
+                sink.upcast_ref(),
+            ])
+            .unwrap();
+        gst::Element::link_many([
+            src.upcast_ref(),
+            &effect_caps,
+            &conv_enc,
+            &vp8enc,
+            &vp8dec,
+            &conv_dec,
+            &out_caps,
+            sink.upcast_ref(),
+        ])
+        .unwrap();
+
+        let shared_effect = new_shared_background_effect(BackgroundEffect::Off);
+        attach_rgba_effect_probe(&effect_caps, Arc::clone(&shared_effect));
+
+        let latest_frame = Arc::new(Mutex::new((0u64, Vec::<u8>::new())));
+        let rx_cb = Arc::clone(&latest_frame);
+        sink.set_callbacks(
+            gstreamer_app::AppSinkCallbacks::builder()
+                .new_sample(move |appsink| {
+                    let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                    let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
+                    if let Ok(mut g) = rx_cb.lock() {
+                        g.0 += 1;
+                        g.1 = map.as_slice().to_vec();
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let mut pts_ms = 0u64;
+        let mut push_and_wait = |target_frames: u64| -> Vec<u8> {
+            let start_cnt = latest_frame.lock().unwrap().0;
+            for _ in 0..30 {
+                let mut buf = gst::Buffer::from_slice(portrait_rgba.clone());
+                if let Some(b) = buf.get_mut() {
+                    b.set_pts(gst::ClockTime::from_mseconds(pts_ms));
+                    b.set_duration(gst::ClockTime::from_mseconds(66));
+                }
+                pts_ms += 66;
+                let _ = src.push_buffer(buf);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                if latest_frame.lock().unwrap().0 >= start_cnt + target_frames {
+                    break;
+                }
+            }
+            let g = latest_frame.lock().unwrap();
+            assert!(
+                g.0 >= start_cnt + target_frames && !g.1.is_empty(),
+                "Expected >= {target_frames} decoded VP8 frames (got delta={})",
+                g.0.saturating_sub(start_cnt)
+            );
+            g.1.clone()
+        };
+
+        let mean_abs_diff =
+            |a: &[u8], b: &[u8], xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| -> f64 {
+                let mut sum = 0u64;
+                let mut cnt = 0u64;
+                let stride = w as usize;
+                for y in ys {
+                    for x in xs.clone() {
+                        let idx = (y * stride + x) * 4;
+                        sum += u64::from(a[idx].abs_diff(b[idx]))
+                            + u64::from(a[idx + 1].abs_diff(b[idx + 1]))
+                            + u64::from(a[idx + 2].abs_diff(b[idx + 2]));
+                        cnt += 3;
+                    }
+                }
+                sum as f64 / cnt.max(1) as f64
+            };
+
+        // 1. Baseline Off
+        let frame_off = push_and_wait(3);
+
+        // 2. Live hot-switch to halo-free StrongBlur
+        *shared_effect.write().unwrap() = BackgroundEffect::StrongBlur;
+        let frame_blur = push_and_wait(4);
+        let bg_diff_blur = mean_abs_diff(&frame_off, &frame_blur, 0..48, 0..48);
+        let fg_diff_blur = mean_abs_diff(&frame_off, &frame_blur, 136..184, 70..115);
+        assert!(
+            bg_diff_blur > fg_diff_blur * 1.5 && fg_diff_blur < 20.0,
+            "StrongBlur should modify background ({bg_diff_blur:.2}) while keeping portrait foreground intact ({fg_diff_blur:.2})"
+        );
+
+        // 3. Live hot-switch to MinimalGradient virtual background
+        *shared_effect.write().unwrap() =
+            BackgroundEffect::Preset(BackgroundPreset::MinimalGradient);
+        let frame_vbg = push_and_wait(4);
+        let bg_diff_vbg = mean_abs_diff(&frame_off, &frame_vbg, 0..48, 0..48);
+        let fg_diff_vbg = mean_abs_diff(&frame_off, &frame_vbg, 136..184, 70..115);
+        assert!(
+            bg_diff_vbg > 40.0 && fg_diff_vbg < 22.0,
+            "Virtual background should replace corner ({bg_diff_vbg:.2}) while preserving center subject ({fg_diff_vbg:.2})"
+        );
+
+        let _ = pipeline.set_state(gst::State::Null);
     }
 }

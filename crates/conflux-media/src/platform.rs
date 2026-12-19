@@ -17,13 +17,64 @@ pub fn fake_media_enabled() -> bool {
 /// Creates the platform-appropriate microphone audio capture element.
 pub fn make_audio_source(device: Option<&str>) -> Result<gst::Element> {
     if fake_media_enabled() {
-        return gst::ElementFactory::make("audiotestsrc")
+        use gstreamer::prelude::*;
+        // Build a live 48 kHz mono synthetic speech-formant source (155–180 Hz fundamental +
+        // harmonics + 3.5 Hz syllabic envelope). Unlike a pure steady 440 Hz sine wave (which
+        // DeepFilterNet3/RNNoise and AEC3 legitimately suppress as hum/echo), voiced formants
+        // pass naturally through the full live AI Studio (DeepFilterNet3) + webrtcdsp chain!
+        let bin = gst::Bin::with_name("conflux-fake-speech-src");
+        let src = gst::ElementFactory::make("audiotestsrc")
             .property("is-live", true)
-            .property_from_str("wave", "sine")
-            .property("freq", 440.0f64)
-            .property("volume", 0.35f64)
+            .property("samplesperbuffer", 960i32)
             .build()
-            .map_err(|_| MediaError::MissingElement("audiotestsrc".into()));
+            .map_err(|_| MediaError::MissingElement("audiotestsrc".into()))?;
+        let caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "S16LE")
+            .field("rate", 48_000i32)
+            .field("channels", 1i32)
+            .build();
+        let capsfilter = gst::ElementFactory::make("capsfilter")
+            .property("caps", &caps)
+            .build()
+            .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+        bin.add_many([&src, &capsfilter])
+            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+        src.link(&capsfilter)
+            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+
+        let sample_idx = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        if let Some(pad) = capsfilter.static_pad("src") {
+            let idx_ref = std::sync::Arc::clone(&sample_idx);
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(gst::PadProbeData::Buffer(buf)) = &mut info.data {
+                    let writable = buf.make_mut();
+                    if let Ok(mut map) = writable.map_writable() {
+                        let raw = map.as_mut_slice();
+                        let count = raw.len() / 2;
+                        let start =
+                            idx_ref.fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+                        for (i, dst) in raw.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                            let t = (start + i as u64) as f64 / 48_000.0;
+                            let env = (0.5 + 0.5 * (2.0 * std::f64::consts::PI * 3.5 * t).sin())
+                                .powf(0.5);
+                            let f0 = 155.0 + 25.0 * (2.0 * std::f64::consts::PI * 1.3 * t).sin();
+                            let s = 0.50 * (2.0 * std::f64::consts::PI * f0 * t).sin()
+                                + 0.30 * (2.0 * std::f64::consts::PI * (f0 * 2.0) * t).sin()
+                                + 0.18 * (2.0 * std::f64::consts::PI * (f0 * 3.0) * t).sin()
+                                + 0.12 * (2.0 * std::f64::consts::PI * (f0 * 5.0) * t).sin();
+                            let sample = (s * env * 0.42 * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                            *dst = sample.to_le_bytes();
+                        }
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+            let ghost = gst::GhostPad::with_target(&pad)
+                .map_err(|e| MediaError::Pipeline(format!("fake speech ghost pad: {e}")))?;
+            bin.add_pad(&ghost)
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+        }
+        return Ok(bin.upcast());
     }
     #[cfg(target_os = "linux")]
     {
