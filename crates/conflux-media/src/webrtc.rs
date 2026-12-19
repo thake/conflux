@@ -119,6 +119,7 @@ impl WebRtcInboundSample {
 pub enum WebRtcMediaKind {
     Audio,
     Video,
+    ScreenVideo,
 }
 
 pub struct WebRtcPeer {
@@ -128,6 +129,7 @@ pub struct WebRtcPeer {
     pending_offer: Option<SdpPendingOffer>,
     audio_mid: Option<Mid>,
     video_mid: Option<Mid>,
+    screen_video_mid: Option<Mid>,
     keyframe_flag: Arc<AtomicBool>,
 }
 
@@ -160,6 +162,7 @@ pub struct WebRtcHandle {
     rx_video_samples: Arc<AtomicU64>,
     tx_audio_samples: Arc<AtomicU64>,
     tx_video_samples: Arc<AtomicU64>,
+    tx_screen_video_samples: Arc<AtomicU64>,
     keyframe_requested: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -191,6 +194,10 @@ impl WebRtcHandle {
 
     pub fn tx_video_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.tx_video_samples)
+    }
+
+    pub fn tx_screen_video_count(&self) -> u64 {
+        self.tx_screen_video_samples.load(Ordering::Relaxed)
     }
 
     pub fn connected_flag(&self) -> Arc<AtomicBool> {
@@ -351,6 +358,7 @@ impl WebRtcPeer {
                 pending_offer: Some(pending),
                 audio_mid,
                 video_mid,
+                screen_video_mid: None,
                 keyframe_flag: cfg
                     .keyframe_flag
                     .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
@@ -403,6 +411,7 @@ impl WebRtcPeer {
                 pending_offer: None,
                 audio_mid: None,
                 video_mid: None,
+                screen_video_mid: None,
                 keyframe_flag: Arc::new(AtomicBool::new(false)),
             },
             answer_sdp,
@@ -462,6 +471,8 @@ impl WebRtcPeer {
         let tx_audio_bg = Arc::clone(&tx_audio_samples);
         let tx_video_samples = Arc::new(AtomicU64::new(0));
         let tx_video_bg = Arc::clone(&tx_video_samples);
+        let tx_screen_video_samples = Arc::new(AtomicU64::new(0));
+        let tx_screen_video_bg = Arc::clone(&tx_screen_video_samples);
         let keyframe_requested = Arc::clone(&self.keyframe_flag);
         let keyframe_bg = Arc::clone(&keyframe_requested);
 
@@ -469,13 +480,17 @@ impl WebRtcPeer {
             let mut buf = vec![0u8; 2048];
             let mut audio_ts: u64 = 0;
             let mut video_ts: u64 = 0;
+            let mut screen_video_ts: u64 = 0;
             let mut vp8_picture_id: u16 = 0;
             let mut vp8_seq_no: u64 = 1;
+            let mut screen_vp8_picture_id: u16 = 0;
+            let mut screen_vp8_seq_no: u64 = 1;
             let mut tx_pkts: u64 = 0;
             let mut rx_pkts: u64 = 0;
             let mut send_err_logged = false;
             let mut write_err_logged = false;
             let mut first_video_tx_logged = false;
+            let mut first_screen_tx_logged = false;
             let mut audio_mids: HashSet<Mid> = self.audio_mid.into_iter().collect();
             let mut video_mids: HashSet<Mid> = self.video_mid.into_iter().collect();
 
@@ -624,7 +639,7 @@ impl WebRtcPeer {
                                 let res = match change.apply() {
                                     Some((offer, pending)) => {
                                         self.pending_offer = Some(pending);
-                                        self.video_mid = Some(new_mid);
+                                        self.screen_video_mid = Some(new_mid);
                                         video_mids.insert(new_mid);
                                         Ok((new_mid.to_string(), offer.to_sdp_string()))
                                     }
@@ -658,6 +673,15 @@ impl WebRtcPeer {
                                 video_ts = video_ts.wrapping_add((sample.duration_ms as u64) * 90);
                                 (self.video_mid, 90_000u32, t)
                             }
+                            WebRtcMediaKind::ScreenVideo => {
+                                let t = screen_video_ts;
+                                screen_video_ts = screen_video_ts
+                                    .wrapping_add((sample.duration_ms as u64) * 90);
+                                // On dual-transceiver PCs (LiveKit/BBB 4.0) route to dedicated
+                                // `screen_video_mid`; on single-track PCs (BBB 3.0 SFU screen PC)
+                                // fall back to `video_mid`.
+                                (self.screen_video_mid.or(self.video_mid), 90_000u32, t)
+                            }
                         };
                         if let Some(mid) = mid_opt {
                             let fallback_pt = self
@@ -671,13 +695,17 @@ impl WebRtcPeer {
                                     .map(|p| p.pt())
                                     .or(fallback_pt);
                                 if let Some(pt) = chosen_pt {
-                                    let is_vp8 = sample.kind == WebRtcMediaKind::Video
+                                    let is_video_kind = matches!(
+                                        sample.kind,
+                                        WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo
+                                    );
+                                    let is_vp8 = is_video_kind
                                         && writer
                                             .payload_params()
                                             .find(|p| p.pt() == pt)
                                             .is_some_and(|p| p.spec().codec == str0m::format::Codec::Vp8);
                                     let sample_len = sample.data.len();
-                                    let is_vp8_kf = sample.kind == WebRtcMediaKind::Video
+                                    let is_vp8_kf = is_video_kind
                                         && sample.data.first().is_some_and(|b| (b & 0x01) == 0);
                                     let res: std::result::Result<(), String> = if is_vp8 {
                                         // mediasoup 3.14.x (used by BigBlueButton 3.0) REQUIRES the
@@ -687,12 +715,18 @@ impl WebRtcPeer {
                                         // Packetize with extended 15-bit PictureID and write via
                                         // str0m DirectApi::stream_tx_by_mid so both mediasoup 3.x
                                         // AND LiveKit recognize keyframes and forward immediately.
+                                        let (pic_id_ref, seq_no_ref) =
+                                            if sample.kind == WebRtcMediaKind::ScreenVideo {
+                                                (&mut screen_vp8_picture_id, &mut screen_vp8_seq_no)
+                                            } else {
+                                                (&mut vp8_picture_id, &mut vp8_seq_no)
+                                            };
                                         let packets = packetize_vp8_extended(
                                             &sample.data,
                                             1160,
-                                            vp8_picture_id,
+                                            *pic_id_ref,
                                         );
-                                        vp8_picture_id = vp8_picture_id.wrapping_add(1) & 0x7FFF;
+                                        *pic_id_ref = pic_id_ref.wrapping_add(1) & 0x7FFF;
                                         let now_wc = Instant::now();
                                         let rtp_ts = ts as u32;
                                         if let Some(stream) =
@@ -700,8 +734,8 @@ impl WebRtcPeer {
                                         {
                                             let last_idx = packets.len().saturating_sub(1);
                                             for (idx, payload) in packets.into_iter().enumerate() {
-                                                let seq = SeqNo::from(vp8_seq_no);
-                                                vp8_seq_no = vp8_seq_no.wrapping_add(1);
+                                                let seq = SeqNo::from(*seq_no_ref);
+                                                *seq_no_ref = seq_no_ref.wrapping_add(1);
                                                 stream.write_rtp(
                                                     RtpWrite::new(pt, seq, rtp_ts, now_wc, payload)
                                                         .marker(idx == last_idx)
@@ -749,6 +783,25 @@ impl WebRtcPeer {
                                                     );
                                                 }
                                             }
+                                            WebRtcMediaKind::ScreenVideo => {
+                                                tx_video_bg.fetch_add(1, Ordering::Relaxed);
+                                                let n = tx_screen_video_bg
+                                                    .fetch_add(1, Ordering::Relaxed)
+                                                    + 1;
+                                                if !first_screen_tx_logged
+                                                    && connected_bg.load(Ordering::Relaxed)
+                                                {
+                                                    first_screen_tx_logged = true;
+                                                    info!(
+                                                        %local_addr,
+                                                        ?pt,
+                                                        bytes = sample_len,
+                                                        is_vp8_kf,
+                                                        frame_num = n,
+                                                        "WebRTC sending outbound VP8 screen share over DTLS-SRTP"
+                                                    );
+                                                }
+                                            }
                                         },
                                         Err(e) if !write_err_logged => {
                                             write_err_logged = true;
@@ -775,6 +828,7 @@ impl WebRtcPeer {
             rx_video_samples,
             tx_audio_samples,
             tx_video_samples,
+            tx_screen_video_samples,
             keyframe_requested,
             task,
         }
@@ -842,6 +896,48 @@ impl SyntheticWebRtcProducer {
         outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
         audio: bool,
         video: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        pattern: &str,
+    ) -> Result<Self> {
+        Self::start_with_pattern_and_kind(
+            outbound_tx,
+            audio,
+            video,
+            WebRtcMediaKind::Video,
+            width,
+            height,
+            fps,
+            pattern,
+        )
+    }
+
+    pub fn start_screenshare_with_pattern(
+        outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
+        width: u32,
+        height: u32,
+        fps: u32,
+        pattern: &str,
+    ) -> Result<Self> {
+        Self::start_with_pattern_and_kind(
+            outbound_tx,
+            false,
+            true,
+            WebRtcMediaKind::ScreenVideo,
+            width,
+            height,
+            fps,
+            pattern,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_pattern_and_kind(
+        outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
+        audio: bool,
+        video: bool,
+        video_kind: WebRtcMediaKind,
         width: u32,
         height: u32,
         fps: u32,
@@ -915,7 +1011,7 @@ impl SyntheticWebRtcProducer {
                         let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
                         let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
                         let _ = tx.try_send(WebRtcOutboundSample {
-                            kind: WebRtcMediaKind::Video,
+                            kind: video_kind,
                             data: map.as_slice().to_vec(),
                             duration_ms: frame_ms,
                         });
@@ -1352,5 +1448,104 @@ mod tests {
         // Reassembled payload matches input byte-for-byte
         let reassembled: Vec<u8> = pkts.iter().flat_map(|p| &p[4..]).copied().collect();
         assert_eq!(reassembled, kf);
+    }
+
+    #[tokio::test]
+    async fn webrtc_dual_video_transceivers_send_camera_and_screenshare_concurrently() {
+        let _ = crate::init();
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let (mut offerer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio: false,
+            video: true,
+            direction: WebRtcDirection::SendOnly,
+            bind_addr: loopback,
+            opus_vp8_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("create offerer");
+        let cam_mid = offerer.video_mid_str().expect("camera mid");
+        let (answerer, answer_sdp) = WebRtcPeer::accept_offer(&offer_sdp, loopback)
+            .await
+            .expect("accept initial offer");
+        offerer.apply_answer(&answer_sdp).expect("apply initial answer");
+
+        let handle_a = offerer.start();
+        let mut handle_b = answerer.start();
+
+        // Wait for DTLS-SRTP connection
+        let conn_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < conn_deadline
+            && !(handle_a.is_connected() && handle_b.is_connected())
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(handle_a.is_connected() && handle_b.is_connected());
+
+        // Mid-call renegotiation: add second m=video transceiver for ScreenVideo while camera stays live
+        let (screen_mid, reoffer_sdp) = handle_a
+            .add_video_track("conflux-screen-stream", "conflux-screen-1")
+            .await
+            .expect("add second video track");
+        assert_ne!(cam_mid, screen_mid, "screenshare must allocate a distinct mid");
+        let reanswer_sdp = handle_b
+            .accept_reoffer(reoffer_sdp)
+            .await
+            .expect("answerer accept reoffer");
+        handle_a
+            .apply_reoffer_answer(reanswer_sdp)
+            .await
+            .expect("offerer apply reoffer answer");
+
+        // Start BOTH webcam (WebRtcMediaKind::Video) and screenshare (WebRtcMediaKind::ScreenVideo) simultaneously
+        let cam_sender = crate::WebRtcVideoSender::start(
+            crate::VideoSource::TestPattern,
+            handle_a.outbound_tx.clone(),
+            None,
+            None,
+            320,
+            240,
+            15,
+        )
+        .expect("start cam sender");
+        let screen_sender = crate::WebRtcVideoSender::start_screenshare(
+            crate::VideoSource::TestPattern,
+            handle_a.outbound_tx.clone(),
+            640,
+            360,
+            10,
+        )
+        .expect("start screenshare sender");
+
+        let mut cam_rx = 0usize;
+        let mut screen_rx = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && (cam_rx < 3 || screen_rx < 3) {
+            if let Ok(Some(s)) =
+                tokio::time::timeout(Duration::from_millis(150), handle_b.inbound_rx.recv()).await
+                && s.kind == WebRtcMediaKind::Video
+            {
+                if s.mid == cam_mid {
+                    cam_rx += 1;
+                } else if s.mid == screen_mid {
+                    screen_rx += 1;
+                }
+            }
+        }
+
+        assert!(
+            cam_rx >= 3 && screen_rx >= 3,
+            "Expected concurrent camera (mid={cam_mid}, rx={cam_rx}) and screenshare (mid={screen_mid}, rx={screen_rx}) frames on one PeerConnection"
+        );
+        assert!(
+            handle_a.tx_screen_video_count() >= 3,
+            "Expected tx_screen_video_count >= 3, got {}",
+            handle_a.tx_screen_video_count()
+        );
+
+        drop(cam_sender);
+        drop(screen_sender);
+        handle_a.stop();
+        handle_b.stop();
     }
 }

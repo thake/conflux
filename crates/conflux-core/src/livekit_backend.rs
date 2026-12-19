@@ -360,7 +360,6 @@ impl MeetingBackend for LiveKitBackend {
                     }
                     WebRtcMediaCommand::SetScreenShareActive { active, width, height } => {
                         if active && screen_sid.is_none() {
-                            let _ = session.client.mute_track(&video_sid, true).await;
                             if let Ok(new_screen) = session
                                 .publish_screenshare_on_existing_publisher(
                                     "screenshare",
@@ -375,7 +374,6 @@ impl MeetingBackend for LiveKitBackend {
                             && let Some(sid) = screen_sid.take()
                         {
                             let _ = session.client.mute_track(&sid, true).await;
-                            session.restore_camera_mid().await;
                         }
                     }
                     WebRtcMediaCommand::Close => {

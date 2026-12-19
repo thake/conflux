@@ -12,13 +12,15 @@ env:
 jobs:
   check-and-test:
     runs-on: ubuntu-24.04
+    container:
+      image: buildpack-deps:trixie
     steps:
       - uses: actions/checkout@v4
 
       - name: Install GTK4, GStreamer, libnice, and desktop-file-utils
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt-get update
+          apt-get install -y --no-install-recommends \
             pkg-config \
             libgtk-4-dev \
             libnice-dev \
@@ -58,4 +60,4 @@ jobs:
           cargo check -p conflux-core --all-targets --no-default-features --features protocol-livekit
 
       - name: Run full workspace test suite (headless Xvfb + AT-SPI2 for GTK4)
-        run: cargo test --workspace
+        run: cargo test --workspace -- --test-threads=1

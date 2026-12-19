@@ -268,7 +268,14 @@ pub fn build_ui(
     audio_test_row.append(&test_mic_btn);
     audio_test_row.append(&test_speaker_btn);
 
+    let presenter_companion_check = CheckButton::with_label("Open Presenter Companion when sharing");
+    presenter_companion_check.set_active(loaded_settings.presenter_window_on_share);
+    presenter_companion_check.set_tooltip_text(Some(
+        "Automatically open a compact floating participant strip with quick controls while sharing your screen",
+    ));
     let test_video_btn = Button::with_label("Test Local Video");
+    devices_box.append(&Separator::new(Orientation::Horizontal));
+    devices_box.append(&presenter_companion_check);
     devices_box.append(&Separator::new(Orientation::Horizontal));
     devices_box.append(&mic_level_lbl);
     devices_box.append(&mic_level_bar);
@@ -582,6 +589,7 @@ pub fn build_ui(
         people_dock_btn,
         breakouts_dock_btn,
         polls_dock_btn,
+        presenter_dock_btn,
         sidebar_dock_btn,
         leave_btn,
         ..
@@ -643,6 +651,7 @@ pub fn build_ui(
         hide_whiteboard: loaded_settings.hide_whiteboard,
         screen_popped_out: false,
         popout_window: None,
+        presenter_window: None,
         srtp_video_tx: None,
         video_tx_port: None,
         video_payload_type: 96,
@@ -683,6 +692,7 @@ pub fn build_ui(
         webrtc_keyframe_flag: None,
         webrtc_mic: None,
         webrtc_video_tx: None,
+        webrtc_screen_tx: None,
         webrtc_audio_rx_packets: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         webrtc_speaker_muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         webrtc_speaker_dev_tx: None,
@@ -694,6 +704,57 @@ pub fn build_ui(
         breakout_active_name: None,
         breakout_active_deadline: None,
     }));
+    {
+        let sidebar_pw = sidebar.clone();
+        let sidebar_stack_pw = sidebar_stack.clone();
+        let sidebar_title_pw = sidebar_title.clone();
+        let sidebar_dock_pw = sidebar_dock_btn.clone();
+        let media_pw_chat = Rc::clone(&media);
+        let pw = crate::presenter_window::PresenterWindow::new(
+            Rc::clone(&media),
+            window.clone(),
+            mic_btn.clone(),
+            cam_btn.clone(),
+            share_btn.clone(),
+            move || {
+                sidebar_pw.set_visible(true);
+                sidebar_stack_pw.set_visible_child_name("chat");
+                sidebar_title_pw.set_text("Meeting Chat");
+                media_pw_chat.borrow_mut().unread_chat_count = 0;
+                set_dock_btn_state(
+                    &sidebar_dock_pw,
+                    "chat-message-new-symbolic",
+                    "Chat",
+                    DockStyle::Active,
+                );
+            },
+        );
+        media.borrow_mut().presenter_window = Some(pw);
+    }
+    {
+        let media_pc = Rc::clone(&media);
+        presenter_companion_check.connect_toggled(move |b| {
+            let mut m = media_pc.borrow_mut();
+            m.settings.presenter_window_on_share = b.is_active();
+            if m.persist_settings {
+                m.settings.save();
+            }
+        });
+    }
+    {
+        let media_pd = Rc::clone(&media);
+        presenter_dock_btn.connect_clicked(move |_| {
+            let pw = media_pd.borrow().presenter_window.clone();
+            if let Some(pw) = pw {
+                if pw.is_visible() {
+                    pw.hide();
+                } else {
+                    let m = media_pd.borrow();
+                    pw.show(&m);
+                }
+            }
+        });
+    }
     breakout_room_count_spin
         .set_value(f64::from(media.borrow().settings.breakout_default_rooms.clamp(1, 24)));
     {
@@ -1166,6 +1227,9 @@ pub fn build_ui(
                 let mut m = media_c.borrow_mut();
                 if open && tab == "chat" {
                     m.unread_chat_count = 0;
+                    if let Some(ref pw) = m.presenter_window {
+                        pw.sync_control_states(&m);
+                    }
                 }
                 (m.roster_participants.len(), m.unread_chat_count)
             };
@@ -1200,6 +1264,9 @@ pub fn build_ui(
                 let count = {
                     let mut m = media_c.borrow_mut();
                     m.unread_chat_count = 0;
+                    if let Some(ref pw) = m.presenter_window {
+                        pw.sync_control_states(&m);
+                    }
                     m.roster_participants.len()
                 };
                 if !open {
@@ -1743,6 +1810,7 @@ pub fn build_ui(
         let gallery_btn_for_loop = gallery_mode_btn.clone();
         let popout_check_for_loop = popout_screen_check.clone();
         let share_btn_for_loop = share_btn.clone();
+        let presenter_dock_for_loop = presenter_dock_btn.clone();
         let media = Rc::clone(&media);
         let client_for_media = Arc::clone(&client);
         let nice_for_media = Arc::clone(&nice_ice);
@@ -1832,6 +1900,7 @@ pub fn build_ui(
                     m.webrtc_keyframe_flag = None;
                     m.webrtc_mic = None;
                     m.webrtc_video_tx = None;
+                    m.webrtc_screen_tx = None;
                     m.webrtc_speaker_dev_tx = None;
                     m.webrtc_speaker_muted
                         .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1845,8 +1914,12 @@ pub fn build_ui(
                     if let Some(h) = m.rdp_task.take() {
                         h.abort();
                     }
+                    if let Some(ref pw) = m.presenter_window {
+                        pw.hide();
+                    }
                     m.popout_window.take()
                 };
+                presenter_dock_for_loop.set_visible(false);
                 if let Some(w) = popout_to_close {
                     w.set_child(None::<&gtk4::Widget>);
                     w.destroy();
@@ -2172,9 +2245,14 @@ pub fn build_ui(
                                     .retain(|t| t.label != "Screen Share" && t.ssrc != 0x5353_0001);
                                 if !is_remote_presenter {
                                     let was_rdp_sharing = m.screen_capture.take().is_some();
-                                    let was_webrtc_sharing = m.screencast.take().is_some();
-                                    if was_webrtc_sharing && m.webrtc_cmd_tx.is_some() {
-                                        m.webrtc_video_tx = None;
+                                    let was_webrtc_sharing = m.screencast.take().is_some()
+                                        || m.webrtc_screen_tx.take().is_some()
+                                        || m.fake_screen_sharing;
+                                    m.fake_screen_sharing = false;
+                                    if (was_rdp_sharing || was_webrtc_sharing)
+                                        && let Some(ref pw) = m.presenter_window
+                                    {
+                                        pw.hide();
                                     }
                                     was_rdp_sharing || was_webrtc_sharing
                                 } else {
@@ -2182,6 +2260,7 @@ pub fn build_ui(
                                 }
                             };
                             if stopped_local {
+                                presenter_dock_for_loop.set_visible(false);
                                 set_dock_btn_state(
                                     &share_btn_for_loop,
                                     "screen-shared-symbolic",
@@ -2213,6 +2292,9 @@ pub fn build_ui(
                                 update_typing_label(&typing_label_for_loop, &m.typing_users);
                                 if !chat.is_self && !chat_visible {
                                     m.unread_chat_count += 1;
+                                    if let Some(ref pw) = m.presenter_window {
+                                        pw.sync_control_states(&m);
+                                    }
                                 }
                                 (m.roster_participants.len(), m.unread_chat_count)
                             };
@@ -2958,7 +3040,8 @@ pub fn build_ui(
                                                     p.push_opus(sample.data);
                                                 }
                                             }
-                                            conflux_media::webrtc::WebRtcMediaKind::Video => {
+                                            conflux_media::webrtc::WebRtcMediaKind::Video
+                                            | conflux_media::webrtc::WebRtcMediaKind::ScreenVideo => {
                                                 if sample.ended {
                                                     if let Some((ssrc, _tile)) = video_tiles.remove(&sample.mid) {
                                                         let _ = tx_gal
@@ -3275,34 +3358,10 @@ pub fn build_ui(
                         let (share_w, share_h) = (sc.width, sc.height);
                         let webrtc_outbound = media.borrow().webrtc_outbound_tx.clone();
                         if let Some(outbound_tx) = webrtc_outbound {
-                            // Cleanly stop any active webcam before switching WebRTC outbound video to screen share
-                            {
-                                let mut m = media.borrow_mut();
-                                if m.webrtc_video_tx.is_some() && m.screencast.is_none() {
-                                    m.webrtc_video_tx = None;
-                                    if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
-                                        let _ = cmd_tx.try_send(
-                                            conflux_core::WebRtcMediaCommand::SetCameraActive {
-                                                active: false,
-                                                width: 640,
-                                                height: 480,
-                                            },
-                                        );
-                                    }
-                                    local_preview_for_loop.set_visible(false);
-                                    set_dock_btn_state(
-                                        &cam_btn_for_media,
-                                        "camera-disabled-symbolic",
-                                        "Camera",
-                                        DockStyle::Danger,
-                                    );
-                                }
-                            }
-                            match WebRtcVideoSender::start(
+                            // Keep any active webcam running concurrently alongside the screen share
+                            match WebRtcVideoSender::start_screenshare(
                                 VideoSource::PipeWireNode { fd, node_id },
                                 outbound_tx,
-                                None,
-                                None,
                                 (share_w as i32).clamp(320, 1280),
                                 (share_h as i32).clamp(240, 720),
                                 15,
@@ -3312,7 +3371,7 @@ pub fn build_ui(
                                     if let Some(ref kf) = m.webrtc_keyframe_flag {
                                         vtx.set_keyframe_flag(Arc::clone(kf));
                                     }
-                                    m.webrtc_video_tx = Some(vtx);
+                                    m.webrtc_screen_tx = Some(vtx);
                                     m.screencast = Some(sc);
                                     if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
                                         let _ = cmd_tx.try_send(
@@ -3323,6 +3382,7 @@ pub fn build_ui(
                                             },
                                         );
                                     }
+                                    presenter_dock_for_loop.set_visible(true);
                                     set_dock_btn_state(
                                         &share_btn_for_loop,
                                         "screen-shared-symbolic",
@@ -3332,6 +3392,10 @@ pub fn build_ui(
                                     status_pill.set_tooltip_text(Some(&format!(
                                         "Sharing screen over WebRTC ({share_w}x{share_h})"
                                     )));
+                                    drop(m);
+                                    crate::presenter_window::show_presenter_window_deferred(
+                                        &media, false,
+                                    );
                                 }
                                 Err(e) => {
                                     error!(error = %e, "WebRTC PipeWire screen share start failed");
@@ -3351,6 +3415,7 @@ pub fn build_ui(
                                     m.screen_capture = Some(cap);
                                     m.screencast = Some(sc);
                                 }
+                                presenter_dock_for_loop.set_visible(true);
                                 set_dock_btn_state(
                                     &share_btn_for_loop,
                                     "screen-shared-symbolic",
@@ -3360,6 +3425,9 @@ pub fn build_ui(
                                 status_pill.set_tooltip_text(Some(&format!(
                                     "Sharing screen ({share_w}x{share_h})"
                                 )));
+                                crate::presenter_window::show_presenter_window_deferred(
+                                    &media, false,
+                                );
                                 let c = Arc::clone(&client_for_media);
                                 let offer_slot = Arc::clone(&as_offer_for_media);
                                 let rx_slot = Arc::clone(&sharer_rx_for_media);
@@ -4477,6 +4545,9 @@ pub fn build_ui(
                     if next { "Muted" } else { "Mic" },
                     if next { DockStyle::Danger } else { DockStyle::Normal },
                 );
+                if let Some(ref pw) = m.presenter_window {
+                    pw.sync_control_states(&m);
+                }
                 return;
             }
             if let Some(srtp) = m.srtp_audio.as_mut() {
@@ -4488,6 +4559,9 @@ pub fn build_ui(
                     if next { "Muted" } else { "Mic" },
                     if next { DockStyle::Danger } else { DockStyle::Normal },
                 );
+                if let Some(ref pw) = m.presenter_window {
+                    pw.sync_control_states(&m);
+                }
                 return;
             }
             if m.audio.is_none() {
@@ -4524,10 +4598,9 @@ pub fn build_ui(
         let local_preview_picture = local_preview_picture.clone();
         let local_preview_frame = local_preview_frame.clone();
         let cam_btn_clone = cam_btn.clone();
-        let share_btn_cam = share_btn.clone();
         cam_btn.connect_clicked(move |_| {
             let mut m = media.borrow_mut();
-            if m.webrtc_video_tx.is_some() && m.screencast.is_none() && !m.fake_screen_sharing {
+            if m.webrtc_video_tx.is_some() {
                 m.webrtc_video_tx = None;
                 local_preview_picture.set_paintable(None::<&gdk::Paintable>);
                 local_preview_frame.set_visible(false);
@@ -4544,26 +4617,10 @@ pub fn build_ui(
                     "Camera",
                     DockStyle::Danger,
                 );
-                return;
-            }
-            // If WebRTC screen share was active, cleanly stop it before starting the webcam
-            if (m.screencast.is_some() || m.fake_screen_sharing) && m.webrtc_cmd_tx.is_some() {
-                m.webrtc_video_tx = None;
-                m.screencast = None;
-                m.fake_screen_sharing = false;
-                if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
-                    let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
-                        active: false,
-                        width: 0,
-                        height: 0,
-                    });
+                if let Some(ref pw) = m.presenter_window {
+                    pw.sync_control_states(&m);
                 }
-                set_dock_btn_state(
-                    &share_btn_cam,
-                    "screen-shared-symbolic",
-                    "Share",
-                    DockStyle::Normal,
-                );
+                return;
             }
             if let Some(outbound_tx) = m.webrtc_outbound_tx.clone() {
                 match WebRtcVideoSender::start(
@@ -4600,6 +4657,9 @@ pub fn build_ui(
                             "Camera",
                             DockStyle::Normal,
                         );
+                        if let Some(ref pw) = m.presenter_window {
+                            pw.sync_control_states(&m);
+                        }
                         return;
                     }
                     Err(e) => {
@@ -4621,13 +4681,16 @@ pub fn build_ui(
                 if m.srtp_video_rx.is_none() {
                     video_picture.set_paintable(None::<&gdk::Paintable>);
                 }
-                set_dock_btn_state(
-                    &cam_btn_clone,
-                    "camera-disabled-symbolic",
-                    "Camera",
-                    DockStyle::Danger,
-                );
-                if m.video_tx_port.is_some() {
+                                set_dock_btn_state(
+                                    &cam_btn_clone,
+                                    "camera-disabled-symbolic",
+                                    "Camera",
+                                    DockStyle::Danger,
+                                );
+                                if let Some(ref pw) = m.presenter_window {
+                                    pw.sync_control_states(&m);
+                                }
+                                if m.video_tx_port.is_some() {
                     m.sdp_version += 1;
                     let ver = m.sdp_version;
                     let ak = m.local_srtp_key.to_sdp_inline_base64();
@@ -4680,6 +4743,9 @@ pub fn build_ui(
                                 "Camera",
                                 DockStyle::Normal,
                             );
+                            if let Some(ref pw) = m.presenter_window {
+                                pw.sync_control_states(&m);
+                            }
                             if m.sdp_version > 1 {
                                 m.sdp_version += 1;
                                 let ver = m.sdp_version;
@@ -4846,19 +4912,23 @@ pub fn build_ui(
         let client = Arc::clone(&client);
         let offer_slot = Arc::clone(&app_sharing_offer);
         let share_btn_clone = share_btn.clone();
-        let cam_btn_for_share = cam_btn.clone();
-        let local_pip_for_share = local_preview_frame.clone();
+        let presenter_dock_share = presenter_dock_btn.clone();
+        let sharer_rx_share = Arc::clone(&sharer_frame_rx);
         let status_pill_share = status_pill.clone();
         share_btn.connect_clicked(move |_| {
             {
                 let mut m = media.borrow_mut();
-                if m.screencast.is_some() || m.screen_capture.is_some() || m.fake_screen_sharing {
+                if m.screencast.is_some()
+                    || m.screen_capture.is_some()
+                    || m.webrtc_screen_tx.is_some()
+                    || m.fake_screen_sharing
+                {
                     if let Some(h) = m.rdp_task.take() {
                         h.abort();
                     }
                     let was_webrtc = m.webrtc_cmd_tx.is_some();
                     if was_webrtc {
-                        m.webrtc_video_tx = None;
+                        m.webrtc_screen_tx = None;
                         if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
                             let _ = cmd_tx.try_send(
                                 conflux_core::WebRtcMediaCommand::SetScreenShareActive {
@@ -4873,6 +4943,10 @@ pub fn build_ui(
                     m.screencast = None;
                     m.fake_screen_sharing = false;
                     m.rdp_active = false;
+                    if let Some(ref pw) = m.presenter_window {
+                        pw.hide();
+                    }
+                    presenter_dock_share.set_visible(false);
                     set_dock_btn_state(
                         &share_btn_clone,
                         "screen-shared-symbolic",
@@ -4894,63 +4968,77 @@ pub fn build_ui(
                     return;
                 }
                 // Headless/synthetic test mode (`CONFLUX_FAKE_MEDIA=1`): drive the exact same
-                // WebRTC screen-share pipeline with a 1280x720 SMPTE test pattern instead of
-                // opening an interactive Wayland xdg-desktop-portal picker.
-                if std::env::var("CONFLUX_FAKE_MEDIA").is_ok()
-                    && let Some(outbound_tx) = m.webrtc_outbound_tx.clone()
-                {
-                    if m.webrtc_video_tx.is_some() {
-                        m.webrtc_video_tx = None;
-                        if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
-                            let _ = cmd_tx.try_send(
-                                conflux_core::WebRtcMediaCommand::SetCameraActive {
-                                    active: false,
-                                    width: 640,
-                                    height: 480,
-                                },
+                // WebRTC or SfB screen-share pipeline with a test pattern instead of opening
+                // an interactive Wayland xdg-desktop-portal picker, while keeping webcam active!
+                if std::env::var("CONFLUX_FAKE_MEDIA").is_ok() {
+                    if let Some(outbound_tx) = m.webrtc_outbound_tx.clone() {
+                        if let Ok(vtx) = WebRtcVideoSender::start_screenshare(
+                            VideoSource::TestPattern,
+                            outbound_tx,
+                            1280,
+                            720,
+                            15,
+                        ) {
+                            if let Some(ref kf) = m.webrtc_keyframe_flag {
+                                vtx.set_keyframe_flag(Arc::clone(kf));
+                            }
+                            m.webrtc_screen_tx = Some(vtx);
+                            m.fake_screen_sharing = true;
+                            if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                                let _ = cmd_tx.try_send(
+                                    conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+                                        active: true,
+                                        width: 1280,
+                                        height: 720,
+                                    },
+                                );
+                            }
+                            presenter_dock_share.set_visible(true);
+                            set_dock_btn_state(
+                                &share_btn_clone,
+                                "screen-shared-symbolic",
+                                "Stop Share",
+                                DockStyle::Active,
                             );
+                            status_pill_share
+                                .set_tooltip_text(Some("Sharing screen over WebRTC (1280x720)"));
+                            drop(m);
+                            crate::presenter_window::show_presenter_window_deferred(&media, false);
                         }
-                        local_pip_for_share.set_visible(false);
-                        set_dock_btn_state(
-                            &cam_btn_for_share,
-                            "camera-disabled-symbolic",
-                            "Camera",
-                            DockStyle::Danger,
-                        );
+                        return;
                     }
-                    if let Ok(vtx) = WebRtcVideoSender::start(
-                        VideoSource::TestPattern,
-                        outbound_tx,
-                        None,
-                        None,
-                        1280,
-                        720,
-                        15,
-                    ) {
-                        if let Some(ref kf) = m.webrtc_keyframe_flag {
-                            vtx.set_keyframe_flag(Arc::clone(kf));
-                        }
-                        m.webrtc_video_tx = Some(vtx);
+                    // SfB 2019 synthetic outbound screen share alongside active SRTP webcam
+                    if let Ok((cap, frame_rx)) =
+                        ScreenCaptureSource::new_test_pattern("smpte", 640, 360)
+                    {
+                        m.screen_capture = Some(cap);
                         m.fake_screen_sharing = true;
-                        if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
-                            let _ = cmd_tx.try_send(
-                                conflux_core::WebRtcMediaCommand::SetScreenShareActive {
-                                    active: true,
-                                    width: 1280,
-                                    height: 720,
-                                },
-                            );
-                        }
+                        presenter_dock_share.set_visible(true);
                         set_dock_btn_state(
                             &share_btn_clone,
                             "screen-shared-symbolic",
                             "Stop Share",
                             DockStyle::Active,
                         );
-                        status_pill_share
-                            .set_tooltip_text(Some("Sharing screen over WebRTC (1280x720)"));
+                        status_pill_share.set_tooltip_text(Some("Sharing screen (640x360)"));
+                        drop(m);
+                        crate::presenter_window::show_presenter_window_deferred(&media, false);
+                        let c = Arc::clone(&client);
+                        let offer_slot = Arc::clone(&offer_slot);
+                        let rx_slot = Arc::clone(&sharer_rx_share);
+                        rt.spawn(async move {
+                            *rx_slot.lock().await = Some((frame_rx, 640, 360));
+                            if let Ok(offer) = c
+                                .lock()
+                                .await
+                                .start_application_sharing_with_role(AppSharingRole::Sharer)
+                                .await
+                            {
+                                *offer_slot.lock().await = Some(offer);
+                            }
+                        });
+                        return;
                     }
-                    return;
                 }
             }
             let tx = tx.clone();
@@ -5013,6 +5101,7 @@ pub fn build_ui(
         let speaker_btn = speaker_btn.clone();
         let cam_btn = cam_btn.clone();
         let share_btn = share_btn.clone();
+        let presenter_dock_leave = presenter_dock_btn.clone();
         let breakout_banner_leave = breakout_active_banner.clone();
         btn.connect_clicked(move |_| {
             stack.set_visible_child_name("join");
@@ -5075,6 +5164,7 @@ pub fn build_ui(
                 m.webrtc_keyframe_flag = None;
                 m.webrtc_mic = None;
                 m.webrtc_video_tx = None;
+                m.webrtc_screen_tx = None;
                 m.webrtc_speaker_dev_tx = None;
                 m.webrtc_speaker_muted
                     .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -5105,8 +5195,12 @@ pub fn build_ui(
                 if let Some(h) = m.rdp_task.take() {
                     h.abort();
                 }
+                if let Some(ref pw) = m.presenter_window {
+                    pw.hide();
+                }
                 m.popout_window.take()
             };
+            presenter_dock_leave.set_visible(false);
             if let Some(w) = popout_to_close {
                 w.set_child(None::<&gtk4::Widget>);
                 w.destroy();
@@ -5204,6 +5298,7 @@ pub fn build_ui(
                 m.webrtc_outbound_tx = None;
                 m.webrtc_mic = None;
                 m.webrtc_video_tx = None;
+                m.webrtc_screen_tx = None;
                 if let Some(h) = m.webrtc_rx_task.take() {
                     h.abort();
                 }
@@ -5212,6 +5307,9 @@ pub fn build_ui(
                 }
                 if let Some(h) = m.rdp_task.take() {
                     h.abort();
+                }
+                if let Some(pw) = m.presenter_window.take() {
+                    pw.destroy();
                 }
                 m.popout_window.take()
             };
@@ -5469,6 +5567,7 @@ pub fn build_ui(
         let prejoin_pic_m = prejoin_picture.clone();
         let join_btn_m = join_btn.clone();
         let mic_btn_m = mic_btn.clone();
+        let share_btn_m = share_btn.clone();
         let leave_btn_m = leave_btn.clone();
         let side_by_side_m = side_by_side_btn.clone();
         let focus_m = focus_mode_btn.clone();
@@ -5615,6 +5714,67 @@ pub fn build_ui(
                 glib::timeout_future(std::time::Duration::from_millis(120)).await;
                 if media_m.borrow().layout_mode != LayoutMode::Focus {
                     fail("Failed to switch to Focus layout with active screen share");
+                }
+
+                info!("[media-e2e] Step 3c: Testing simultaneous SfB webcam + outbound screen share + Presenter Companion...");
+                share_btn_m.emit_clicked();
+                let mut presenter_ok = false;
+                for _ in 0..30 {
+                    glib::timeout_future(std::time::Duration::from_millis(100)).await;
+                    let m = media_m.borrow();
+                    if m.fake_screen_sharing
+                        && m.screen_capture.is_some()
+                        && m.srtp_video_tx.is_some()
+                        && local_preview_pic_m.paintable().is_some()
+                        && m.presenter_window
+                            .as_ref()
+                            .is_some_and(|pw| pw.is_visible() && pw.tile_count() >= 4)
+                    {
+                        presenter_ok = true;
+                        break;
+                    }
+                }
+                if !presenter_ok {
+                    fail("SfB simultaneous webcam + screen share + Presenter Companion (with >=4 live tiles) did not activate");
+                }
+                // Verify Strip <-> Speaker-only mode toggle on Presenter Companion
+                {
+                    let pw = media_m.borrow().presenter_window.clone().unwrap();
+                    {
+                        let m = media_m.borrow();
+                        pw.set_speaker_only(true, &m);
+                    }
+                    if pw.tile_count() != 1 {
+                        fail(&format!(
+                            "Presenter Companion Speaker-only mode expected 1 tile, got {}",
+                            pw.tile_count()
+                        ));
+                    }
+                    {
+                        let m = media_m.borrow();
+                        pw.set_speaker_only(false, &m);
+                    }
+                    if pw.tile_count() < 4 {
+                        fail(&format!(
+                            "Presenter Companion Strip mode expected >= 4 tiles, got {}",
+                            pw.tile_count()
+                        ));
+                    }
+                }
+                // Stop sharing -> Presenter Companion hides while SfB webcam stays active!
+                share_btn_m.emit_clicked();
+                glib::timeout_future(std::time::Duration::from_millis(150)).await;
+                {
+                    let m = media_m.borrow();
+                    if m.fake_screen_sharing || m.screen_capture.is_some() {
+                        fail("Stopping SfB screen share did not clear screen capture");
+                    }
+                    if m.presenter_window.as_ref().is_some_and(|pw| pw.is_visible()) {
+                        fail("Presenter Companion did not hide after stopping SfB screen share");
+                    }
+                    if m.srtp_video_tx.is_none() || local_preview_pic_m.paintable().is_none() {
+                        fail("SfB webcam did not stay active after stopping screen share");
+                    }
                 }
             }
 
@@ -5844,25 +6004,54 @@ pub fn build_ui(
                 if !av_ok {
                     fail("Standalone LiveKit mic/webcam did not emit live Opus/VP8 frames in GTK4 UI");
                 }
-                // Camera OFF -> Screen Share ON -> Screen Share OFF -> Camera ON
-                cam_btn_b.emit_clicked();
-                tick().await;
+                // Simultaneous Webcam + Screen Share + Presenter Companion on Standalone LiveKit!
+                let cam_frames_before = media_b
+                    .borrow()
+                    .webrtc_video_tx
+                    .as_ref()
+                    .map(|v| v.sent_frame_count())
+                    .unwrap_or(0);
                 share_btn_b.emit_clicked();
                 let mut ss_ok = false;
-                for _ in 0..35 {
+                for _ in 0..40 {
                     tick().await;
                     let m = media_b.borrow();
+                    let cam_still_flowing = m
+                        .webrtc_video_tx
+                        .as_ref()
+                        .is_some_and(|v| v.sent_frame_count() > cam_frames_before + 2);
+                    let ss_flowing = m
+                        .webrtc_screen_tx
+                        .as_ref()
+                        .is_some_and(|v| v.sent_frame_count() >= 2);
+                    let pw_open = m.presenter_window.as_ref().is_some_and(|pw| pw.is_visible());
                     if m.fake_screen_sharing
-                        && m.webrtc_video_tx.as_ref().is_some_and(|v| v.sent_frame_count() >= 2)
+                        && ss_flowing
+                        && cam_still_flowing
+                        && local_pip_b.paintable().is_some()
+                        && pw_open
                     {
                         ss_ok = true;
                         break;
                     }
                 }
                 if !ss_ok {
-                    fail("Standalone LiveKit Screen Share did not emit live VP8 frames in GTK4 UI");
+                    fail("Standalone LiveKit simultaneous webcam + screen share + Presenter Companion failed in GTK4 UI");
                 }
                 share_btn_b.emit_clicked();
+                tick().await;
+                {
+                    let m = media_b.borrow();
+                    if m.webrtc_screen_tx.is_some()
+                        || m.presenter_window.as_ref().is_some_and(|pw| pw.is_visible())
+                    {
+                        fail("Standalone LiveKit screen share stop did not clean up screen sender & Presenter Companion");
+                    }
+                    if m.webrtc_video_tx.is_none() || local_pip_b.paintable().is_none() {
+                        fail("Standalone LiveKit webcam did not remain active after stopping screen share");
+                    }
+                }
+                cam_btn_b.emit_clicked();
                 tick().await;
                 speaker_btn_b.emit_clicked();
                 tick().await;
@@ -5960,8 +6149,9 @@ pub fn build_ui(
                         "micSentPackets": m.webrtc_mic.as_ref().map(|w| w.sent_packet_count()).unwrap_or(0),
                         "audioRxPackets": m.webrtc_audio_rx_packets.load(std::sync::atomic::Ordering::Relaxed),
                         "videoTxFrames": m.webrtc_video_tx.as_ref().map(|v| v.sent_frame_count()).unwrap_or(0),
-                        "camActive": m.webrtc_video_tx.is_some() && !m.fake_screen_sharing && m.screencast.is_none(),
-                        "screenSharing": m.fake_screen_sharing || m.screencast.is_some(),
+                        "screenTxFrames": m.webrtc_screen_tx.as_ref().map(|v| v.sent_frame_count()).unwrap_or(0),
+                        "camActive": m.webrtc_video_tx.is_some(),
+                        "screenSharing": m.webrtc_screen_tx.is_some() || m.fake_screen_sharing || m.screencast.is_some(),
                         "localPipVisible": local_pip_frame_b.is_visible(),
                         "localPipWidth": local_pip_b.paintable().map(|p| p.intrinsic_width()).unwrap_or(0),
                         "localPipHeight": local_pip_b.paintable().map(|p| p.intrinsic_height()).unwrap_or(0),
@@ -6015,23 +6205,13 @@ pub fn build_ui(
                             }
                         }
                         "cam_on" => {
-                            let is_cam = {
-                                let m = media_b.borrow();
-                                m.webrtc_video_tx.is_some()
-                                    && !m.fake_screen_sharing
-                                    && m.screencast.is_none()
-                            };
+                            let is_cam = media_b.borrow().webrtc_video_tx.is_some();
                             if !is_cam {
                                 cam_btn_b.emit_clicked();
                             }
                         }
                         "cam_off" => {
-                            let is_cam = {
-                                let m = media_b.borrow();
-                                m.webrtc_video_tx.is_some()
-                                    && !m.fake_screen_sharing
-                                    && m.screencast.is_none()
-                            };
+                            let is_cam = media_b.borrow().webrtc_video_tx.is_some();
                             if is_cam {
                                 cam_btn_b.emit_clicked();
                             }
@@ -6039,7 +6219,9 @@ pub fn build_ui(
                         "ss_on" => {
                             let is_ss = {
                                 let m = media_b.borrow();
-                                m.fake_screen_sharing || m.screencast.is_some()
+                                m.webrtc_screen_tx.is_some()
+                                    || m.fake_screen_sharing
+                                    || m.screencast.is_some()
                             };
                             if !is_ss {
                                 share_btn_b.emit_clicked();
@@ -6048,7 +6230,9 @@ pub fn build_ui(
                         "ss_off" => {
                             let is_ss = {
                                 let m = media_b.borrow();
-                                m.fake_screen_sharing || m.screencast.is_some()
+                                m.webrtc_screen_tx.is_some()
+                                    || m.fake_screen_sharing
+                                    || m.screencast.is_some()
                             };
                             if is_ss {
                                 share_btn_b.emit_clicked();
@@ -6218,6 +6402,48 @@ pub fn build_ui(
                     hot_switch_camera_device(&mut m, &local_pip_b, &local_pip_frame_b);
                     if m.webrtc_mic.is_none() || m.webrtc_video_tx.is_none() {
                         fail("WebRTC mid-call device hot-switch lost mic or camera pipeline");
+                    }
+                }
+                // Verify BBB 4.0 LiveKit simultaneous Webcam + Screen Share + Presenter Companion!
+                let lk_cam_before = media_b
+                    .borrow()
+                    .webrtc_video_tx
+                    .as_ref()
+                    .map(|v| v.sent_frame_count())
+                    .unwrap_or(0);
+                share_btn_b.emit_clicked();
+                let mut lk_dual_ok = false;
+                for _ in 0..40 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    let cam_ok = m
+                        .webrtc_video_tx
+                        .as_ref()
+                        .is_some_and(|v| v.sent_frame_count() > lk_cam_before + 2);
+                    let ss_ok = m
+                        .webrtc_screen_tx
+                        .as_ref()
+                        .is_some_and(|v| v.sent_frame_count() >= 2);
+                    let pw_open = m.presenter_window.as_ref().is_some_and(|pw| pw.is_visible());
+                    if cam_ok && ss_ok && pw_open && local_pip_b.paintable().is_some() {
+                        lk_dual_ok = true;
+                        break;
+                    }
+                }
+                if !lk_dual_ok {
+                    fail("BBB 4.0 LiveKit simultaneous webcam + screen share + Presenter Companion failed in GTK4 UI");
+                }
+                share_btn_b.emit_clicked();
+                tick().await;
+                {
+                    let m = media_b.borrow();
+                    if m.webrtc_screen_tx.is_some()
+                        || m.presenter_window.as_ref().is_some_and(|pw| pw.is_visible())
+                    {
+                        fail("BBB 4.0 LiveKit screen share stop did not close Presenter Companion");
+                    }
+                    if m.webrtc_video_tx.is_none() {
+                        fail("BBB 4.0 LiveKit webcam did not stay live after stopping screen share");
                     }
                 }
             }
@@ -6414,6 +6640,48 @@ pub fn build_ui(
                 }
                 if !post_return_cam_ok {
                     fail("Activating camera after returning from breakout room to lobby failed");
+                }
+                // Verify BBB 3.0 SFU simultaneous Webcam + Screen Share + Presenter Companion!
+                let bbb3_cam_before = media_b
+                    .borrow()
+                    .webrtc_video_tx
+                    .as_ref()
+                    .map(|v| v.sent_frame_count())
+                    .unwrap_or(0);
+                share_btn_b.emit_clicked();
+                let mut bbb3_dual_ok = false;
+                for _ in 0..40 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    let cam_ok = m
+                        .webrtc_video_tx
+                        .as_ref()
+                        .is_some_and(|v| v.sent_frame_count() > bbb3_cam_before + 2);
+                    let ss_ok = m
+                        .webrtc_screen_tx
+                        .as_ref()
+                        .is_some_and(|v| v.sent_frame_count() >= 2);
+                    let pw_open = m.presenter_window.as_ref().is_some_and(|pw| pw.is_visible());
+                    if cam_ok && ss_ok && pw_open {
+                        bbb3_dual_ok = true;
+                        break;
+                    }
+                }
+                if !bbb3_dual_ok {
+                    fail("BBB 3.0 SFU simultaneous webcam + screen share + Presenter Companion failed in GTK4 UI");
+                }
+                share_btn_b.emit_clicked();
+                tick().await;
+                {
+                    let m = media_b.borrow();
+                    if m.webrtc_screen_tx.is_some()
+                        || m.presenter_window.as_ref().is_some_and(|pw| pw.is_visible())
+                    {
+                        fail("BBB 3.0 SFU screen share stop did not close Presenter Companion");
+                    }
+                    if m.webrtc_video_tx.is_none() {
+                        fail("BBB 3.0 SFU webcam did not remain active after stopping screen share");
+                    }
                 }
                 cam_btn_b.emit_clicked();
                 tick().await;
@@ -6937,7 +7205,29 @@ pub fn build_ui(
                 }
             }
 
-            info!(dir = %dir.display(), "Captured all 12 UI snapshots");
+            // 13. Compact Presenter Companion Window (floating participant strip while sharing screen)
+            {
+                let pw = media_s.borrow().presenter_window.clone();
+                if let Some(pw) = pw {
+                    {
+                        let mut m = media_s.borrow_mut();
+                        m.unread_chat_count = 2;
+                        m.active_speaker_name = Some("Anna Weber".into());
+                        pw.show(&m);
+                    }
+                    wait_frame().await;
+                    glib::timeout_future(std::time::Duration::from_millis(120)).await;
+                    if let Err(e) = capture_window_snapshot(
+                        pw.window(),
+                        &dir.join("13_presenter_companion.png"),
+                    ) {
+                        error!(error = %e, "Snapshot 13 failed");
+                    }
+                    pw.hide();
+                }
+            }
+
+            info!(dir = %dir.display(), "Captured all 13 UI snapshots");
             app_handle.quit();
         });
     }

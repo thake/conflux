@@ -274,7 +274,54 @@ impl WebRtcVideoSender {
         height: i32,
         fps: i32,
     ) -> Result<Self> {
-        let pipeline = gst::Pipeline::with_name("conflux-webrtc-video-tx");
+        Self::start_with_kind(
+            source,
+            outbound_tx,
+            WebRtcMediaKind::Video,
+            camera_device,
+            effect,
+            width,
+            height,
+            fps,
+        )
+    }
+
+    pub fn start_screenshare(
+        source: VideoSource,
+        outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
+        width: i32,
+        height: i32,
+        fps: i32,
+    ) -> Result<Self> {
+        Self::start_with_kind(
+            source,
+            outbound_tx,
+            WebRtcMediaKind::ScreenVideo,
+            None,
+            None,
+            width,
+            height,
+            fps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_kind(
+        source: VideoSource,
+        outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
+        media_kind: WebRtcMediaKind,
+        camera_device: Option<&str>,
+        effect: Option<SharedBackgroundEffect>,
+        width: i32,
+        height: i32,
+        fps: i32,
+    ) -> Result<Self> {
+        let is_screenshare = media_kind == WebRtcMediaKind::ScreenVideo;
+        let pipeline = gst::Pipeline::with_name(if is_screenshare {
+            "conflux-webrtc-screen-tx"
+        } else {
+            "conflux-webrtc-video-tx"
+        });
         let is_pipewire_screen = matches!(source, VideoSource::PipeWireNode { .. });
         let src = match source {
             VideoSource::Webcam => platform::make_camera_source(camera_device)?,
@@ -404,6 +451,7 @@ impl WebRtcVideoSender {
 
         // Branch 2 (optional): GTK4 paintable sink for live local PiP preview (webcam only)
         let preview_sink = if !is_pipewire_screen
+            && !is_screenshare
             && let Ok(gtk_sink) = gst::ElementFactory::make("gtk4paintablesink")
                 .property("sync", false)
                 .build()
@@ -462,7 +510,7 @@ impl WebRtcVideoSender {
                         tracing::info!(sent, frame_num = n, "WebRtcVideoSender forced VP8 keyframe (PLI/FIR)");
                     }
                     let _ = outbound_tx.try_send(WebRtcOutboundSample {
-                        kind: WebRtcMediaKind::Video,
+                        kind: media_kind,
                         data: bytes.to_vec(),
                         duration_ms: frame_ms,
                     });

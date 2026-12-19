@@ -1,4 +1,5 @@
 use crate::config::UserSettings;
+use crate::presenter_window::PresenterWindow;
 use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{Overlay, Picture, Window};
@@ -9,6 +10,7 @@ use conflux_media::{
 };
 use conflux_sfb::{MeetingEvent, SrtpKeyMaterial};
 use std::collections::HashMap;
+use std::rc::Rc;
 use tracing::{error, info};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +132,7 @@ pub(crate) struct MediaState {
     pub(crate) hide_whiteboard: bool,
     pub(crate) screen_popped_out: bool,
     pub(crate) popout_window: Option<Window>,
+    pub(crate) presenter_window: Option<Rc<PresenterWindow>>,
     pub(crate) srtp_video_tx: Option<SrtpVideoSender>,
     pub(crate) video_tx_port: Option<u16>,
     pub(crate) video_payload_type: u32,
@@ -171,6 +174,7 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_keyframe_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) webrtc_mic: Option<WebRtcMicSender>,
     pub(crate) webrtc_video_tx: Option<WebRtcVideoSender>,
+    pub(crate) webrtc_screen_tx: Option<WebRtcVideoSender>,
     pub(crate) webrtc_audio_rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) webrtc_speaker_muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) webrtc_speaker_dev_tx: Option<tokio::sync::watch::Sender<Option<String>>>,
@@ -254,9 +258,8 @@ pub(crate) fn hot_switch_camera_device(
     local_preview_picture: &Picture,
     local_preview_frame: &Overlay,
 ) {
-    // 1. WebRTC / LiveKit webcam hot-switch (skip if actively screen-sharing)
+    // 1. WebRTC / LiveKit webcam hot-switch (independent of active screen share!)
     if m.webrtc_video_tx.is_some()
-        && m.screencast.is_none()
         && let Some(outbound_tx) = m.webrtc_outbound_tx.clone()
     {
         m.webrtc_video_tx = None;

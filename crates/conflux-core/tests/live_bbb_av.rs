@@ -108,7 +108,7 @@ async fn live_bbb_40_audio_and_video_rust_and_browser() {
                         guard.push(sample.data);
                     }
                 }
-                WebRtcMediaKind::Video => {
+                WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
                     let mut guard = rx_video_bg.lock().await;
                     let entry = guard
                         .entry(sample.mid)
@@ -384,6 +384,14 @@ async fn live_bbb_30_sfu_audio_video_and_screenshare() {
 
     // 4. Test outbound Screen Share publish (`userSetPresenter` + `type: "screenshare", role: "send"`)
     println!("[LIVE-SFU] Starting screen share publish over bbb-webrtc-sfu...");
+    let mut ss_producer = SyntheticWebRtcProducer::start_screenshare_with_pattern(
+        bridge.outbound_tx.clone(),
+        1280,
+        720,
+        15,
+        "smpte",
+    )
+    .expect("GStreamer screenshare producer");
     bridge
         .cmd_tx
         .send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
@@ -422,6 +430,7 @@ async fn live_bbb_30_sfu_audio_video_and_screenshare() {
         })
         .await;
     tokio::time::sleep(Duration::from_millis(400)).await;
+    ss_producer.stop();
     producer.stop();
     let _ = bridge
         .cmd_tx
@@ -544,7 +553,7 @@ async fn live_bbb_interop_av_and_screenshare() {
                         g.push(sample.data);
                     }
                 }
-                WebRtcMediaKind::Video => {
+                WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
                     let key = sample
                         .label
                         .clone()
@@ -615,10 +624,8 @@ async fn live_bbb_interop_av_and_screenshare() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
 
-    let mut ss_producer = SyntheticWebRtcProducer::start_with_pattern(
+    let mut ss_producer = SyntheticWebRtcProducer::start_screenshare_with_pattern(
         bridge.outbound_tx.clone(),
-        false,
-        true,
         1280,
         720,
         15,

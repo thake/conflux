@@ -53,14 +53,20 @@ Capability-driven controls automatically appear for BigBlueButton meetings: read
 | :---: | :---: |
 | ![BBB Whiteboard & Breakouts](docs/screenshots/11_bbb_whiteboard_breakouts.png) | ![BBB Live Polls](docs/screenshots/12_bbb_live_polls.png) |
 
+### Presenter Mode (Simultaneous Webcam + Screen Share & Presenter Companion)
+
+Conflux keeps your webcam live while sharing your screen across **all 4 protocols** (BBB 3.0 SFU, BBB 4.0 LiveKit, Standalone LiveKit, and SfB 2019), and opens a compact dark **Presenter Companion** window (`Strip` or `Speaker` mode) showing live remote participant camera feeds alongside quick **Mic**, **Camera**, **Unread Chat**, and **Stop Sharing** controls.
+
+![Presenter Companion Window](docs/screenshots/13_presenter_companion.png)
+
 ### Controls & Header Bar
 
-- **HeaderBar:** Settings dialog button, **View** layout menu (shown only during active meetings), compact protocol & transport badge (e.g. `BBB v4.0.3 · LiveKit`), and a live call duration pill (`MM:SS`) with connection/ICE diagnostics on hover.
-- **Floating Round Control Dock:** Translucent glass controls overlaid at the bottom-center of the stage (auto-hiding after 4 seconds of pointer inactivity) for **Mic**, **Camera**, **Share Screen** (Wayland `xdg-desktop-portal`), **Raise Hand** (when supported), **Chat** drawer toggle (with unread count badge), **More (`⋮`)** menu (Audio mute, People, Breakouts, Polls), and **Leave**.
-- **Stage Overlays:** Top-left **Return to Lobby** pill when inside a breakout room, and top-right **Fullscreen (`F11`)** toggle.
+- **HeaderBar:** Settings dialog button, **View** layout menu (shown only during active meetings), compact protocol & transport badge (e.g. `BBB v4.0.3 · LiveKit`), breakout room countdown pill (when in a breakout), and a live call duration pill (`MM:SS`) with connection/ICE diagnostics on hover.
+- **Floating Round Control Dock:** Translucent glass controls overlaid at the bottom-center of the stage (auto-hiding after 4 seconds of pointer inactivity) for **Return to Lobby** (when inside a breakout room), **Mic**, **Camera**, **Share Screen** (Wayland `xdg-desktop-portal`), **Raise Hand** (when supported), **Chat** drawer toggle (with unread count badge), **More (`⋮`)** menu (Audio mute, Presenter View, People, Breakouts, Polls), and **Leave**.
+- **Stage Overlay:** Top-right icon-only **Fullscreen** toggle (`F11`).
 - **Clean Disconnect:** Closing the window or sending `SIGINT`/`SIGTERM` cleanly leaves the conference (including LiveKit `LeaveRequest` and SFU `stop`) so no ghost participants remain.
 
-> **Updating Screenshots:** All 12 screenshots in `docs/screenshots/` are generated deterministically by the headless GTK4 snapshot test:
+> **Updating Screenshots:** All 13 screenshots in `docs/screenshots/` are generated deterministically by the headless GTK4 snapshot test:
 > ```bash
 > CONFLUX_UI_SNAPSHOT_DIR="$PWD/docs/screenshots" cargo test -p conflux-ui --test ui_snapshots
 > ```

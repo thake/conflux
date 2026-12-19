@@ -25,3 +25,19 @@ async-trait = "0.1"
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
+
+[[test]]
+name = "live_bbb_av"
+required-features = ["protocol-bbb"]
+
+[[test]]
+name = "live_bbb_capabilities"
+required-features = ["protocol-bbb"]
+
+[[test]]
+name = "live_bbb_multiparty"
+required-features = ["protocol-bbb"]
+
+[[test]]
+name = "resilience_faults"
+required-features = ["protocol-sfb", "protocol-bbb", "protocol-livekit"]

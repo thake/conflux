@@ -953,4 +953,5 @@ pub(crate) fn rebuild_stage(
             }
         }
     }
+    crate::presenter_window::refresh_presenter_window(media);
 }

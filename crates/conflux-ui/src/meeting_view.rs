@@ -54,6 +54,7 @@ pub(crate) struct MeetingView {
     pub(crate) people_dock_btn: Button,
     pub(crate) breakouts_dock_btn: Button,
     pub(crate) polls_dock_btn: Button,
+    pub(crate) presenter_dock_btn: Button,
     pub(crate) sidebar_dock_btn: Button,
     pub(crate) leave_btn: Button,
 }
@@ -593,6 +594,13 @@ impl MeetingView {
             DockStyle::Normal,
         );
         polls_dock_btn.set_visible(false);
+        let presenter_dock_btn = make_dock_button(
+            "window-new-symbolic",
+            "Presenter View",
+            "Show or hide compact Presenter Companion window",
+            DockStyle::Normal,
+        );
+        presenter_dock_btn.set_visible(false);
         let sidebar_dock_btn = make_dock_button(
             "chat-message-new-symbolic",
             "Chat",
@@ -626,6 +634,7 @@ impl MeetingView {
             .build();
         for btn in [
             &speaker_btn,
+            &presenter_dock_btn,
             &people_dock_btn,
             &breakouts_dock_btn,
             &polls_dock_btn,
@@ -778,6 +787,7 @@ impl MeetingView {
             people_dock_btn,
             breakouts_dock_btn,
             polls_dock_btn,
+            presenter_dock_btn,
             sidebar_dock_btn,
             leave_btn,
         }

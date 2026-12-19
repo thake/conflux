@@ -783,13 +783,9 @@ impl BbbBackend {
                             if bbb_client.is_moderator().await && !bbb_client.is_presenter().await {
                                 let _ = bbb_client.set_presenter(&self_uid).await;
                             }
-                            if cam_announced {
-                                let _ = session.client.mute_track(&video_sid, true).await;
-                                let _ = bbb_client.camera_broadcast_stop(&cam_stream_name).await;
-                                cam_announced = false;
-                            }
                             // Renegotiate a dedicated LiveKit TrackSource::ScreenShare track on the
-                            // existing connected Publisher PC (zero ICE/DTLS/audio interruption)
+                            // existing connected Publisher PC alongside the active camera track
+                            // (zero ICE/DTLS/audio/camera interruption).
                             match session
                                 .publish_screenshare_on_existing_publisher(
                                     &screen_stream_name,
@@ -820,7 +816,6 @@ impl BbbBackend {
                             }
                             let _ = bbb_client.camera_broadcast_stop(&screen_stream_name).await;
                             screen_announced = false;
-                            session.restore_camera_mid().await;
                         }
                     }
                     WebRtcMediaCommand::Close => {
@@ -977,12 +972,15 @@ impl BbbBackend {
             None
         };
 
-        let video_outbound: Arc<Mutex<Option<mpsc::Sender<WebRtcOutboundSample>>>> =
+        let cam_outbound: Arc<Mutex<Option<mpsc::Sender<WebRtcOutboundSample>>>> =
             Arc::new(Mutex::new(None));
-        let video_outbound_tx_loop = Arc::clone(&video_outbound);
+        let cam_outbound_tx_loop = Arc::clone(&cam_outbound);
+        let screen_outbound: Arc<Mutex<Option<mpsc::Sender<WebRtcOutboundSample>>>> =
+            Arc::new(Mutex::new(None));
+        let screen_outbound_tx_loop = Arc::clone(&screen_outbound);
         let audio_out_tx = audio_peer_opt.as_ref().map(|p| p.outbound_tx.clone());
 
-        // Demux UI outbound Opus audio -> audio_peer, VP8 video -> active camera SFU peer
+        // Demux UI outbound Opus audio -> audio_peer, camera VP8 -> cam_sfu, screenshare VP8 -> screen_sfu
         let outbound_router_task = tokio::spawn(async move {
             while let Some(sample) = outbound_rx.recv().await {
                 match sample.kind {
@@ -992,8 +990,13 @@ impl BbbBackend {
                         }
                     }
                     WebRtcMediaKind::Video => {
-                        if let Some(vtx) = video_outbound_tx_loop.lock().await.as_ref() {
+                        if let Some(vtx) = cam_outbound_tx_loop.lock().await.as_ref() {
                             let _ = vtx.try_send(sample);
+                        }
+                    }
+                    WebRtcMediaKind::ScreenVideo => {
+                        if let Some(stx) = screen_outbound_tx_loop.lock().await.as_ref() {
+                            let _ = stx.try_send(sample);
                         }
                     }
                 }
@@ -1297,7 +1300,7 @@ impl BbbBackend {
                     WebRtcMediaCommand::SetCameraActive { active, .. } => {
                         if active {
                             if let Some((_, _, ref handle)) = active_cam_sfu {
-                                *video_outbound.lock().await = Some(handle.outbound_tx.clone());
+                                *cam_outbound.lock().await = Some(handle.outbound_tx.clone());
                                 continue;
                             }
                             let cam_seq = CAM_STREAM_COUNTER
@@ -1345,7 +1348,7 @@ impl BbbBackend {
                                                     match peer.apply_answer(&normalized_ans) {
                                                         Ok(()) => {
                                                             let handle = peer.start();
-                                                            *video_outbound.lock().await =
+                                                            *cam_outbound.lock().await =
                                                                 Some(handle.outbound_tx.clone());
                                                             let cam_connected =
                                                                 handle.connected_flag();
@@ -1489,7 +1492,7 @@ impl BbbBackend {
                             if let Some(h) = cam_announce_task.take() {
                                 h.abort();
                             }
-                            *video_outbound.lock().await = None;
+                            *cam_outbound.lock().await = None;
                             handle.stop();
                             let _ = cam_sfu
                                 .stop_media(
@@ -1508,27 +1511,9 @@ impl BbbBackend {
                         height,
                     } => {
                         if active && active_screen_sfu.is_none() {
-                            // Conflux uses a single outbound video pipeline (`video_outbound`),
-                            // so stop any active webcam SFU producer before starting screen share
-                            // (matching BBB 4.0 LiveKit behavior). This avoids leaving a frozen
-                            // ghost webcam tile and ensures re-enabling the camera after stopping
-                            // screen share starts a fresh live stream cleanly.
-                            if let Some((active_cam_name, cam_sfu, handle)) = active_cam_sfu.take() {
-                                if let Some(h) = cam_announce_task.take() {
-                                    h.abort();
-                                }
-                                *video_outbound.lock().await = None;
-                                handle.stop();
-                                let _ = cam_sfu
-                                    .stop_media(
-                                        SfuMediaType::Video,
-                                        SfuRole::Share,
-                                        Some(&active_cam_name),
-                                    )
-                                    .await;
-                                cam_sfu.close();
-                                let _ = bbb_client.camera_broadcast_stop(&active_cam_name).await;
-                            }
+                            // BBB 3.0 SFU uses independent mediasoup producers for webcam (`active_cam_sfu`)
+                            // and screenshare (`active_screen_sfu`), so keep any active webcam running
+                            // concurrently alongside the screen share.
                             if bbb_client.is_moderator().await && !bbb_client.is_presenter().await {
                                 let _ = bbb_client.set_presenter(&self_uid).await;
                                 // Give akka-bbb-apps a brief moment to apply presenter rights before SFU auth check
@@ -1586,7 +1571,7 @@ impl BbbBackend {
                                                     match peer.apply_answer(&normalized_ans) {
                                                         Ok(()) => {
                                                             let handle = peer.start();
-                                                            *video_outbound.lock().await =
+                                                            *screen_outbound.lock().await =
                                                                 Some(handle.outbound_tx.clone());
                                                             local_sharing_screen.store(
                                                                 true,
@@ -1686,7 +1671,7 @@ impl BbbBackend {
                             }
                             local_sharing_screen
                                 .store(false, std::sync::atomic::Ordering::Relaxed);
-                            *video_outbound.lock().await = None;
+                            *screen_outbound.lock().await = None;
                             handle.stop();
                             let _ = ss_sfu
                                 .stop_media(SfuMediaType::Screenshare, SfuRole::Send, None)
@@ -1708,6 +1693,7 @@ impl BbbBackend {
                         if let Some((ss_sfu, handle)) = active_screen_sfu.take() {
                             local_sharing_screen
                                 .store(false, std::sync::atomic::Ordering::Relaxed);
+                            *screen_outbound.lock().await = None;
                             handle.stop();
                             let _ = ss_sfu
                                 .stop_media(SfuMediaType::Screenshare, SfuRole::Send, None)
@@ -1715,7 +1701,7 @@ impl BbbBackend {
                             ss_sfu.close();
                         }
                         if let Some((active_cam_name, cam_sfu, handle)) = active_cam_sfu.take() {
-                            *video_outbound.lock().await = None;
+                            *cam_outbound.lock().await = None;
                             handle.stop();
                             let _ = cam_sfu
                                 .stop_media(

@@ -19,6 +19,7 @@ pub struct UserSettings {
     pub hide_whiteboard: bool,
     pub breakout_default_rooms: u32,
     pub breakout_default_minutes: u32,
+    pub presenter_window_on_share: bool,
     pub background_effect: String,
     pub recent_meetings: Vec<String>,
 }
@@ -37,6 +38,7 @@ impl Default for UserSettings {
             hide_whiteboard: false,
             breakout_default_rooms: 15,
             breakout_default_minutes: 15,
+            presenter_window_on_share: true,
             background_effect: "off".to_string(),
             recent_meetings: Vec::new(),
         }

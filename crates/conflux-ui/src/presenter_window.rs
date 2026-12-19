@@ -1,0 +1,522 @@
+use crate::state::{MediaState, RemoteTileData};
+use crate::theme::{avatar_color_class, initials_for};
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::{
+    ApplicationWindow, Box as GtkBox, Button, ContentFit, HeaderBar, Label, Orientation, Overflow,
+    Overlay, Picture, PolicyType, ScrolledWindow, Window,
+};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+/// Compact pop-out companion window shown while sharing your screen so the presenter
+/// can keep watching remote participants' camera streams and toggle mic/cam/chat/stop
+/// without switching back to the main meeting window.
+pub(crate) struct PresenterWindow {
+    window: Window,
+    mode_btn: Button,
+    speaker_only: Cell<bool>,
+    tiles_box: GtkBox,
+    mic_btn: Button,
+    cam_btn: Button,
+    chat_btn: Button,
+    chat_badge: Label,
+    rendered_tile_count: Cell<usize>,
+}
+
+impl PresenterWindow {
+    pub(crate) fn new(
+        media: Rc<RefCell<MediaState>>,
+        main_window: ApplicationWindow,
+        main_mic_btn: Button,
+        main_cam_btn: Button,
+        main_share_btn: Button,
+        on_open_chat: impl Fn() + 'static,
+    ) -> Rc<Self> {
+        let window = Window::builder()
+            .title("Presenter — Conflux")
+            .default_width(256)
+            .default_height(460)
+            .resizable(true)
+            .hide_on_close(true)
+            .css_classes(["presenter-window"])
+            .build();
+
+        // Compact dark header with live sharing indicator & Strip / Speaker mode toggle
+        let header = HeaderBar::builder()
+            .show_title_buttons(true)
+            .css_classes(["compact-header", "presenter-header"])
+            .build();
+        let title_box = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(6)
+            .valign(gtk4::Align::Center)
+            .build();
+        let live_dot = GtkBox::builder()
+            .valign(gtk4::Align::Center)
+            .css_classes(["status-dot", "status-dot-live"])
+            .build();
+        let title_lbl = Label::builder()
+            .label("Sharing")
+            .css_classes(["presenter-title"])
+            .build();
+        title_box.append(&live_dot);
+        title_box.append(&title_lbl);
+        header.set_title_widget(Some(&title_box));
+
+        let mode_btn = Button::builder()
+            .label("Strip")
+            .tooltip_text("Switch between participant strip and active speaker only")
+            .focus_on_click(false)
+            .css_classes(["flat", "presenter-mode-btn"])
+            .build();
+        header.pack_end(&mode_btn);
+        window.set_titlebar(Some(&header));
+
+        let root = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(6)
+            .margin_top(6)
+            .margin_bottom(8)
+            .margin_start(8)
+            .margin_end(8)
+            .build();
+
+        let tiles_box = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(6)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        let scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&tiles_box)
+            .build();
+
+        // Compact bottom presenter control bar: Mic | Cam | Chat | Stop Sharing
+        let controls = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(6)
+            .halign(gtk4::Align::Center)
+            .margin_top(2)
+            .css_classes(["presenter-controls"])
+            .build();
+
+        let mic_btn = Button::builder()
+            .icon_name("microphone-disabled-symbolic")
+            .tooltip_text("Toggle microphone")
+            .focus_on_click(false)
+            .css_classes(["presenter-ctrl-btn", "dock-btn-danger"])
+            .build();
+        let cam_btn = Button::builder()
+            .icon_name("camera-disabled-symbolic")
+            .tooltip_text("Toggle camera")
+            .focus_on_click(false)
+            .css_classes(["presenter-ctrl-btn", "dock-btn-danger"])
+            .build();
+
+        let chat_inner = GtkBox::new(Orientation::Horizontal, 4);
+        let chat_icon = gtk4::Image::from_icon_name("chat-message-new-symbolic");
+        let chat_badge = Label::builder()
+            .label("")
+            .visible(false)
+            .css_classes(["presenter-chat-badge"])
+            .build();
+        chat_inner.append(&chat_icon);
+        chat_inner.append(&chat_badge);
+        let chat_btn = Button::builder()
+            .child(&chat_inner)
+            .tooltip_text("Open meeting chat")
+            .focus_on_click(false)
+            .css_classes(["presenter-ctrl-btn"])
+            .build();
+
+        let stop_inner = GtkBox::new(Orientation::Horizontal, 4);
+        stop_inner.append(&gtk4::Image::from_icon_name("media-playback-stop-symbolic"));
+        stop_inner.append(&Label::new(Some("Stop")));
+        let stop_share_btn = Button::builder()
+            .child(&stop_inner)
+            .tooltip_text("Stop sharing screen")
+            .focus_on_click(false)
+            .css_classes(["presenter-stop-btn"])
+            .build();
+
+        controls.append(&mic_btn);
+        controls.append(&cam_btn);
+        controls.append(&chat_btn);
+        controls.append(&stop_share_btn);
+
+        root.append(&scroll);
+        root.append(&controls);
+        window.set_child(Some(&root));
+
+        let pw = Rc::new(Self {
+            window,
+            mode_btn,
+            speaker_only: Cell::new(false),
+            tiles_box,
+            mic_btn,
+            cam_btn,
+            chat_btn,
+            chat_badge,
+            rendered_tile_count: Cell::new(0),
+        });
+
+        // Wire compact controls to main meeting controls
+        {
+            let mic_main = main_mic_btn.clone();
+            let pw_c = Rc::clone(&pw);
+            let media_c = Rc::clone(&media);
+            pw.mic_btn.connect_clicked(move |_| {
+                mic_main.emit_clicked();
+                let m = media_c.borrow();
+                pw_c.sync_control_states(&m);
+            });
+        }
+        {
+            let cam_main = main_cam_btn.clone();
+            let pw_c = Rc::clone(&pw);
+            let media_c = Rc::clone(&media);
+            pw.cam_btn.connect_clicked(move |_| {
+                cam_main.emit_clicked();
+                let m = media_c.borrow();
+                pw_c.sync_control_states(&m);
+            });
+        }
+        {
+            let main_win = main_window.clone();
+            pw.chat_btn.connect_clicked(move |_| {
+                on_open_chat();
+                main_win.present();
+            });
+        }
+        {
+            let share_main = main_share_btn.clone();
+            pw.stop_share_btn_ref(&stop_share_btn, share_main);
+        }
+        {
+            let pw_c = Rc::clone(&pw);
+            let media_c = Rc::clone(&media);
+            pw.mode_btn.connect_clicked(move |_| {
+                let next = !pw_c.speaker_only.get();
+                pw_c.speaker_only.set(next);
+                pw_c.mode_btn.set_label(if next { "Speaker" } else { "Strip" });
+                pw_c.window.set_default_size(256, if next { 226 } else { 460 });
+                let m = media_c.borrow();
+                pw_c.refresh(&m);
+            });
+        }
+
+        pw
+    }
+
+    fn stop_share_btn_ref(&self, stop_btn: &Button, main_share_btn: Button) {
+        stop_btn.connect_clicked(move |_| {
+            main_share_btn.emit_clicked();
+        });
+    }
+
+    pub(crate) fn window(&self) -> &Window {
+        &self.window
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        self.window.is_visible()
+    }
+
+    pub(crate) fn tile_count(&self) -> usize {
+        self.rendered_tile_count.get()
+    }
+
+    pub(crate) fn set_speaker_only(&self, speaker_only: bool, m: &MediaState) {
+        self.speaker_only.set(speaker_only);
+        self.mode_btn
+            .set_label(if speaker_only { "Speaker" } else { "Strip" });
+        self.window
+            .set_default_size(256, if speaker_only { 226 } else { 460 });
+        self.refresh(m);
+    }
+
+    pub(crate) fn show(&self, m: &MediaState) {
+        self.refresh(m);
+        self.window.present();
+    }
+
+    pub(crate) fn hide(&self) {
+        self.window.set_visible(false);
+    }
+
+    pub(crate) fn destroy(&self) {
+        self.window.set_hide_on_close(false);
+        self.window.destroy();
+    }
+
+    pub(crate) fn sync_control_states(&self, m: &MediaState) {
+        let mic_muted = if let Some(ref w) = m.webrtc_mic {
+            w.is_muted()
+        } else if let Some(ref a) = m.srtp_audio {
+            a.is_muted()
+        } else {
+            true
+        };
+        self.mic_btn.set_icon_name(if mic_muted {
+            "microphone-disabled-symbolic"
+        } else {
+            "audio-input-microphone-symbolic"
+        });
+        if mic_muted {
+            self.mic_btn.add_css_class("dock-btn-danger");
+        } else {
+            self.mic_btn.remove_css_class("dock-btn-danger");
+        }
+
+        let cam_on = m.webrtc_video_tx.is_some() || m.srtp_video_tx.is_some() || m.video.is_some();
+        self.cam_btn.set_icon_name(if cam_on {
+            "camera-web-symbolic"
+        } else {
+            "camera-disabled-symbolic"
+        });
+        if cam_on {
+            self.cam_btn.remove_css_class("dock-btn-danger");
+        } else {
+            self.cam_btn.add_css_class("dock-btn-danger");
+        }
+
+        if m.unread_chat_count > 0 {
+            self.chat_badge.set_text(&m.unread_chat_count.to_string());
+            self.chat_badge.set_visible(true);
+            self.chat_btn.add_css_class("dock-btn-unread");
+        } else {
+            self.chat_badge.set_text("");
+            self.chat_badge.set_visible(false);
+            self.chat_btn.remove_css_class("dock-btn-unread");
+        }
+    }
+
+    /// Rebuilds the compact participant video strip from live `MediaState` paintables
+    /// (zero extra video decoding) and syncs bottom control button states.
+    pub(crate) fn refresh(&self, m: &MediaState) {
+        self.sync_control_states(m);
+
+        while let Some(child) = self.tiles_box.first_child() {
+            self.tiles_box.remove(&child);
+        }
+
+        // Exclude synthetic/remote screen-share tiles so the presenter sees people's cameras
+        let mut cam_tiles: Vec<RemoteTileData> = m
+            .remote_tiles
+            .iter()
+            .filter(|t| t.label != "Screen Share" && t.ssrc != 0x5353_0001)
+            .cloned()
+            .collect();
+
+        // Keep the active speaker at the very top of the companion strip
+        if let Some(ref spk) = m.active_speaker_name
+            && let Some(pos) = cam_tiles.iter().position(|t| &t.label == spk)
+            && pos > 0
+        {
+            let tile = cam_tiles.remove(pos);
+            cam_tiles.insert(0, tile);
+        }
+
+        let speaker_only = self.speaker_only.get();
+        let max_video_tiles = if speaker_only { 1 } else { 4 };
+        let mut count = 0usize;
+
+        for tile in cam_tiles.iter().take(max_video_tiles) {
+            let is_speaking = m.active_speaker_name.as_deref() == Some(tile.label.as_str());
+            let card = make_presenter_video_card(tile, is_speaking, speaker_only);
+            self.tiles_box.append(&card);
+            count += 1;
+        }
+
+        // Audio-only roster participants (up to 4 compact chips in Strip mode, or 1 avatar card if no video)
+        let audio_only: Vec<String> = m
+            .roster_participants
+            .iter()
+            .filter(|(_, name)| !cam_tiles.iter().any(|t| &t.label == name))
+            .map(|(_, name)| name.clone())
+            .collect();
+
+        if count == 0 && !audio_only.is_empty() {
+            let first = &audio_only[0];
+            let is_speaking = m.active_speaker_name.as_deref() == Some(first.as_str());
+            self.tiles_box
+                .append(&make_presenter_avatar_card(first, is_speaking));
+            count += 1;
+            if !speaker_only {
+                for name in audio_only.iter().skip(1).take(3) {
+                    let spk = m.active_speaker_name.as_deref() == Some(name.as_str());
+                    self.tiles_box.append(&make_presenter_audio_chip(name, spk));
+                    count += 1;
+                }
+            }
+        } else if !speaker_only && !audio_only.is_empty() {
+            for name in audio_only.iter().take(3) {
+                let spk = m.active_speaker_name.as_deref() == Some(name.as_str());
+                self.tiles_box.append(&make_presenter_audio_chip(name, spk));
+                count += 1;
+            }
+        }
+
+        if cam_tiles.len() > max_video_tiles {
+            let extra = cam_tiles.len() - max_video_tiles;
+            let more_lbl = Label::builder()
+                .label(format!("+{extra} more on camera"))
+                .halign(gtk4::Align::Center)
+                .css_classes(["dim-label", "chat-time"])
+                .build();
+            self.tiles_box.append(&more_lbl);
+        }
+
+        if count == 0 {
+            let empty = Label::builder()
+                .label("Waiting for participants…")
+                .halign(gtk4::Align::Center)
+                .valign(gtk4::Align::Center)
+                .vexpand(true)
+                .css_classes(["dim-label", "preview-hint"])
+                .build();
+            self.tiles_box.append(&empty);
+        }
+
+        self.rendered_tile_count.set(count);
+    }
+}
+
+fn make_presenter_video_card(
+    tile: &RemoteTileData,
+    is_speaking: bool,
+    speaker_only: bool,
+) -> Overlay {
+    let pic = Picture::for_paintable(&tile.paintable);
+    pic.set_can_shrink(true);
+    pic.set_content_fit(ContentFit::Cover);
+    pic.set_hexpand(true);
+    pic.set_vexpand(speaker_only);
+    pic.set_size_request(220, if speaker_only { 132 } else { 118 });
+
+    let pill = Label::builder()
+        .label(&tile.label)
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::End)
+        .margin_start(4)
+        .margin_bottom(4)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .max_width_chars(20)
+        .css_classes(["name-pill"])
+        .build();
+
+    let card = Overlay::builder()
+        .hexpand(true)
+        .vexpand(speaker_only)
+        .overflow(Overflow::Hidden)
+        .css_classes(if is_speaking {
+            &["video-tile", "video-tile-speaking"][..]
+        } else {
+            &["video-tile"][..]
+        })
+        .build();
+    card.set_child(Some(&pic));
+    card.add_overlay(&pill);
+    card
+}
+
+fn make_presenter_avatar_card(name: &str, is_speaking: bool) -> Overlay {
+    let center = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .halign(gtk4::Align::Center)
+        .valign(gtk4::Align::Center)
+        .height_request(118)
+        .hexpand(true)
+        .build();
+    let avatar = Label::builder()
+        .label(initials_for(name))
+        .halign(gtk4::Align::Center)
+        .valign(gtk4::Align::Center)
+        .css_classes(["avatar-circle", avatar_color_class(name)])
+        .build();
+    center.append(&avatar);
+
+    let pill = Label::builder()
+        .label(name)
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::End)
+        .margin_start(4)
+        .margin_bottom(4)
+        .css_classes(["name-pill"])
+        .build();
+
+    let card = Overlay::builder()
+        .hexpand(true)
+        .overflow(Overflow::Hidden)
+        .css_classes(if is_speaking {
+            &["video-tile", "video-tile-speaking"][..]
+        } else {
+            &["video-tile"][..]
+        })
+        .build();
+    card.set_child(Some(&center));
+    card.add_overlay(&pill);
+    card
+}
+
+fn make_presenter_audio_chip(name: &str, is_speaking: bool) -> GtkBox {
+    let chip = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .hexpand(true)
+        .css_classes(if is_speaking {
+            &["audio-chip", "audio-chip-speaking"][..]
+        } else {
+            &["audio-chip"][..]
+        })
+        .build();
+    let avatar = Label::builder()
+        .label(initials_for(name))
+        .halign(gtk4::Align::Center)
+        .valign(gtk4::Align::Center)
+        .css_classes(["avatar-mini", avatar_color_class(name)])
+        .build();
+    let lbl = Label::builder()
+        .label(name)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .css_classes(["audio-chip-name"])
+        .build();
+    chip.append(&avatar);
+    chip.append(&lbl);
+    chip
+}
+
+/// Convenience helper for hiding/refreshing any active presenter window on the main thread.
+pub(crate) fn refresh_presenter_window(media: &Rc<RefCell<MediaState>>) {
+    let pw = media.borrow().presenter_window.clone();
+    if let Some(pw) = pw
+        && pw.is_visible()
+    {
+        let m = media.borrow();
+        pw.refresh(&m);
+    }
+}
+
+/// Ensures the Presenter Companion window opens cleanly (when enabled in settings) after
+/// the current borrow of `MediaState` is released.
+pub(crate) fn show_presenter_window_deferred(media: &Rc<RefCell<MediaState>>, force: bool) {
+    let media_c = Rc::clone(media);
+    glib::idle_add_local_once(move || {
+        let (pw, allow) = {
+            let m = media_c.borrow();
+            (
+                m.presenter_window.clone(),
+                force || m.settings.presenter_window_on_share,
+            )
+        };
+        if allow && let Some(pw) = pw {
+            let m = media_c.borrow();
+            pw.show(&m);
+        }
+    });
+}

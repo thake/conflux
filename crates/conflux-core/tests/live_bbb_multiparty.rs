@@ -34,6 +34,7 @@ struct TestPeer {
     outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
     audio_producer: Option<SyntheticWebRtcProducer>,
     video_producer: Option<SyntheticWebRtcProducer>,
+    screen_producer: Option<SyntheticWebRtcProducer>,
     rx_audio: Arc<Mutex<Vec<Vec<u8>>>>,
     rx_video: Arc<Mutex<VideoBuckets>>,
     ended_keys: Arc<Mutex<Vec<String>>>,
@@ -106,7 +107,7 @@ impl TestPeer {
                             g.push(sample.data);
                         }
                     }
-                    WebRtcMediaKind::Video => {
+                    WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
                         let key = sample
                             .label
                             .clone()
@@ -130,6 +131,7 @@ impl TestPeer {
             outbound_tx: bridge.outbound_tx,
             audio_producer: None,
             video_producer: None,
+            screen_producer: None,
             rx_audio,
             rx_video,
             ended_keys,
@@ -184,21 +186,19 @@ impl TestPeer {
     }
 
     async fn set_screenshare(&mut self, active: bool, pattern: &str) {
-        if let Some(mut p) = self.video_producer.take() {
+        if let Some(mut p) = self.screen_producer.take() {
             p.stop();
         }
         if active {
-            let prod = SyntheticWebRtcProducer::start_with_pattern(
+            let prod = SyntheticWebRtcProducer::start_screenshare_with_pattern(
                 self.outbound_tx.clone(),
-                false,
-                true,
                 1280,
                 720,
                 15,
                 pattern,
             )
             .expect("screenshare producer");
-            self.video_producer = Some(prod);
+            self.screen_producer = Some(prod);
         }
         let _ = self
             .cmd_tx
@@ -255,6 +255,9 @@ impl TestPeer {
     }
 
     async fn leave(mut self) {
+        if let Some(mut p) = self.screen_producer.take() {
+            p.stop();
+        }
         if let Some(mut p) = self.video_producer.take() {
             p.stop();
         }

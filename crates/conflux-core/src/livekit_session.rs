@@ -407,10 +407,7 @@ impl LiveKitSession {
         width: u32,
         height: u32,
     ) -> CoreResult<LiveKitTrackInfo> {
-        if let Some((existing_info, existing_mid)) = self.screen_video_track.lock().await.clone() {
-            if let Some(handle) = self.publisher.lock().await.as_ref() {
-                let _ = handle.set_active_video_mid(existing_mid).await;
-            }
+        if let Some((existing_info, _existing_mid)) = self.screen_video_track.lock().await.clone() {
             let _ = self.client.mute_track(&existing_info.sid, false).await;
             return Ok(existing_info);
         }

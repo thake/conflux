@@ -4,6 +4,7 @@ mod config;
 mod meeting_view;
 mod prejoin_view;
 mod presentation;
+mod presenter_window;
 mod snapshot_demo;
 mod stage;
 mod state;

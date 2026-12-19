@@ -14,13 +14,15 @@ env:
 jobs:
   build-deb:
     runs-on: ubuntu-24.04
+    container:
+      image: buildpack-deps:trixie
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build & packaging dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt-get update
+          apt-get install -y --no-install-recommends \
             pkg-config \
             libgtk-4-dev \
             libnice-dev \

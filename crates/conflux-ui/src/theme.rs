@@ -414,6 +414,88 @@ pub(crate) fn load_app_css() {
         .participant-row {
             padding: 6px 8px;
         }
+        window.presenter-window {
+            background-color: #101218;
+            color: #f4f4f5;
+        }
+        window.presenter-window headerbar.presenter-header {
+            background-image: none;
+            background-color: #161922;
+            color: #f4f4f5;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+            box-shadow: none;
+        }
+        window.presenter-window headerbar.presenter-header windowcontrols button {
+            background-image: none;
+            background-color: rgba(255, 255, 255, 0.10);
+            color: #f4f4f5;
+        }
+        window.presenter-window headerbar.presenter-header windowcontrols button:hover {
+            background-color: rgba(255, 255, 255, 0.22);
+        }
+        window.presenter-window headerbar.presenter-header button.presenter-mode-btn {
+            background-image: none;
+            font-size: 11px;
+            font-weight: 600;
+            padding: 2px 9px;
+            min-height: 24px;
+            border-radius: 6px;
+            color: #f4f4f5;
+            background-color: rgba(255, 255, 255, 0.12);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+        }
+        window.presenter-window headerbar.presenter-header button.presenter-mode-btn:hover {
+            background-color: rgba(255, 255, 255, 0.22);
+        }
+        .presenter-title {
+            font-size: 12px;
+            font-weight: 600;
+            color: #f4f4f5;
+        }
+        .presenter-controls {
+            background-color: rgba(24, 26, 32, 0.92);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            border-radius: 999px;
+            padding: 5px 8px;
+        }
+        .presenter-ctrl-btn {
+            background-image: none;
+            background-color: rgba(255, 255, 255, 0.10);
+            color: #f4f4f5;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            border-radius: 9999px;
+            min-width: 34px;
+            min-height: 34px;
+            padding: 0 8px;
+        }
+        .presenter-ctrl-btn:hover {
+            background-color: rgba(255, 255, 255, 0.20);
+        }
+        .presenter-ctrl-btn.dock-btn-danger {
+            background-color: rgba(220, 38, 38, 0.84);
+        }
+        .presenter-ctrl-btn.dock-btn-unread {
+            background-color: rgba(217, 119, 6, 0.88);
+        }
+        .presenter-chat-badge {
+            font-size: 11px;
+            font-weight: 700;
+            color: #ffffff;
+        }
+        .presenter-stop-btn {
+            background-image: none;
+            background-color: rgba(220, 38, 38, 0.90);
+            color: #ffffff;
+            border: 1px solid rgba(255, 255, 255, 0.18);
+            border-radius: 9999px;
+            min-height: 34px;
+            padding: 0 12px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+        .presenter-stop-btn:hover {
+            background-color: rgba(185, 28, 28, 0.98);
+        }
         "#,
     );
     if let Some(display) = gdk::Display::default() {

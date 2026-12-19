@@ -23,6 +23,8 @@ Complete verification coverage across all 4 supported conferencing protocols (**
 | Video Cam `OFF → ON` Cycling | ✅ Core | ✅ Core · 🖥️ UI · 🐳 Live | ✅ Core · 🖥️ UI · 🐳 Live | ✅ Core · 🖥️ UI | `e2e_meeting.rs`, `live_bbb_multiparty.rs`, `verify-conflux-ui-live.mjs`, `resilience_faults.rs` |
 | Background Blur / Virtual BG | ✅ Core · 🖥️ UI | ✅ Core (shared) | ✅ Core (shared) | ✅ Core (shared) | `conflux-media/src/effects.rs`, `ui_snapshots.rs` |
 | Screen Share Send (w/ & w/o Cam) | ✅ Core · 🖥️ UI | ✅ Core · 🖥️ UI · 🐳 Live | ✅ Core · 🖥️ UI · 🐳 Live | ✅ Core · 🖥️ UI | `e2e_meeting.rs`, `live_bbb_multiparty.rs`, `verify-conflux-ui-live.mjs`, `ui_e2e.rs` |
+| Simultaneous Webcam + Screen Share | ✅ Core · 🖥️ UI | ✅ Core · 🖥️ UI | ✅ Core · 🖥️ UI | ✅ Core · 🖥️ UI | `webrtc.rs` (`webrtc_dual_video_transceivers_send_camera_and_screenshare_concurrently`), `ui_e2e.rs` (all 4 protocols) |
+| Presenter Companion Window (Strip/Speaker + Controls) | 🖥️ UI | 🖥️ UI | 🖥️ UI | 🖥️ UI | `presenter_window.rs`, `ui_e2e.rs` (all 4 protocols), `ui_snapshots.rs` (`13_presenter_companion.png`) |
 | Screen Share Receive & Render | ✅ Core · 🖥️ UI | ✅ Core · 🐳 Live | ✅ Core · 🐳 Live | ✅ Core (shared LiveKit) | `rdp_sharer.rs`, `ui_e2e.rs`, `verify-conflux-interop.mjs`, `live_bbb_multiparty.rs` |
 | Cam Restore After Screen Share | ✅ Core | ✅ Core · 🖥️ UI · 🐳 Live | ✅ Core · 🖥️ UI · 🐳 Live | ✅ Core · 🖥️ UI | `e2e_meeting.rs`, `live_bbb_multiparty.rs`, `verify-conflux-ui-live.mjs`, `resilience_faults.rs` |
 | Multi-Party (3–9 Concurrent Streams) | ✅ Core · 🖥️ UI | 🐳 Live (4-way mixed) | 🐳 Live (4-way mixed) | ✅ Core (3 remote) | `ui_e2e.rs` (9 streams), `verify-conflux-multiparty.mjs`, `resilience_faults.rs` |

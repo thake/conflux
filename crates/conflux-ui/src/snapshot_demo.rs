@@ -6,8 +6,8 @@ pub(crate) fn capture_window_snapshot<W: IsA<gtk4::Widget> + IsA<gtk4::Native>>(
     window: &W,
     path: &std::path::Path,
 ) -> Result<(), String> {
-    let w = window.width().max(480);
-    let h = window.height().max(400);
+    let w = window.width().max(220);
+    let h = window.height().max(200);
     let paintable = gtk4::WidgetPaintable::new(Some(window));
     let mut node = None;
     for _ in 0..3 {
