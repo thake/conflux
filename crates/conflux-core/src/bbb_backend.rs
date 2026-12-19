@@ -657,14 +657,58 @@ impl BbbBackend {
             }
         });
         let inbound_rx = session.subscribe_inbound_media();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
+        let bbb_client = self.client.clone();
+        let audio_sid = audio_track.sid;
+        let video_sid = video_track.sid;
+        let screen_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
         let mut lk_events = session.client.subscribe();
         let lk_events_tx = self.events_tx.clone();
+        let lk_audio_sid = audio_sid.clone();
+        let lk_screen_sid = Arc::clone(&screen_sid);
+        let lk_cmd_tx = cmd_tx.clone();
+        let lk_self_uid = self_uid.clone();
         tokio::spawn(async move {
             while let Ok(ev) = lk_events.recv().await {
                 match ev {
                     LiveKitEvent::SpeakersChanged(s) => {
                         let _ = speakers_tx.send(s);
+                    }
+                    LiveKitEvent::TrackMuted { sid, muted } => {
+                        if sid == lk_audio_sid {
+                            let _ = lk_events_tx.send(ConferenceEvent::LocalAudioMuted(muted));
+                        } else if muted
+                            && lk_screen_sid.lock().await.as_deref() == Some(sid.as_str())
+                        {
+                            warn!(%sid, "BBB 4.0 LiveKit server muted active screen share track");
+                            let _ = lk_cmd_tx
+                                .send(WebRtcMediaCommand::SetScreenShareActive {
+                                    active: false,
+                                    width: 0,
+                                    height: 0,
+                                })
+                                .await;
+                            let _ = lk_events_tx.send(ConferenceEvent::ScreenShareStopped {
+                                presenter_id: lk_self_uid.clone(),
+                            });
+                        }
+                    }
+                    LiveKitEvent::TrackUnpublished { sid } => {
+                        if lk_screen_sid.lock().await.as_deref() == Some(sid.as_str()) {
+                            warn!(%sid, "BBB 4.0 LiveKit server unpublished active screen share track");
+                            let _ = lk_cmd_tx
+                                .send(WebRtcMediaCommand::SetScreenShareActive {
+                                    active: false,
+                                    width: 0,
+                                    height: 0,
+                                })
+                                .await;
+                            let _ = lk_events_tx.send(ConferenceEvent::ScreenShareStopped {
+                                presenter_id: lk_self_uid.clone(),
+                            });
+                        }
                     }
                     LiveKitEvent::Reconnecting { attempt } => {
                         let _ = lk_events_tx.send(ConferenceEvent::Error(format!(
@@ -685,11 +729,7 @@ impl BbbBackend {
             }
         });
 
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
-        let bbb_client = self.client.clone();
-        let audio_sid = audio_track.sid;
-        let video_sid = video_track.sid;
-        let mut screen_sid: Option<String> = None;
+        let cmd_screen_sid = Arc::clone(&screen_sid);
         tokio::spawn(async move {
             let mut cam_announced = false;
             let mut screen_announced = false;
@@ -732,7 +772,7 @@ impl BbbBackend {
                                 .await
                             {
                                 Ok(new_screen) => {
-                                    screen_sid = Some(new_screen.sid.clone());
+                                    *cmd_screen_sid.lock().await = Some(new_screen.sid.clone());
                                     let _ = bbb_client
                                         .camera_broadcast_start(
                                             &screen_stream_name,
@@ -748,7 +788,7 @@ impl BbbBackend {
                                 }
                             }
                         } else if !active && screen_announced {
-                            if let Some(sid) = screen_sid.take() {
+                            if let Some(sid) = cmd_screen_sid.lock().await.take() {
                                 let _ = session.client.mute_track(&sid, true).await;
                             }
                             let _ = bbb_client.camera_broadcast_stop(&screen_stream_name).await;

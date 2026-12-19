@@ -58,6 +58,15 @@ pub struct BbbMockConfig {
     /// When true, the `user` GraphQL subscription emits duplicate rows for the same `userId`
     /// to verify roster deduplication.
     pub emit_duplicate_users: bool,
+    /// When true, `/livekit/rtc` rejects WebSocket upgrades with HTTP 503 (simulating a
+    /// LiveKit outage while BBB 4.0 GraphQL chat/polls/breakouts stay alive).
+    pub fail_livekit_ws: bool,
+    /// When set, drops the very first BBB 4.0 `/livekit/rtc` WebSocket connection after this delay
+    /// to verify automatic LiveKit signaling reconnect inside `BbbBackend`.
+    pub drop_first_livekit_after: Option<Duration>,
+    /// When set, unpublishes the client's LiveKit ScreenShare track (and force-mutes audio)
+    /// after this delay once a `TrackSource::ScreenShare` track is published.
+    pub interrupt_livekit_screenshare_after: Option<Duration>,
 }
 
 impl Default for BbbMockConfig {
@@ -71,6 +80,9 @@ impl Default for BbbMockConfig {
             fail_sfu_audio: false,
             interrupt_screenshare_after: None,
             emit_duplicate_users: false,
+            fail_livekit_ws: false,
+            drop_first_livekit_after: None,
+            interrupt_livekit_screenshare_after: None,
         }
     }
 }
@@ -84,6 +96,7 @@ struct MockRoomState {
     active_poll: Option<Value>,
     change_tx: broadcast::Sender<()>,
     drop_ws_tx: broadcast::Sender<()>,
+    livekit_conn_count: usize,
 }
 
 pub struct RunningBbbMockServer {
@@ -135,6 +148,7 @@ pub async fn start_bbb_mock_server(
         active_poll: None,
         change_tx,
         drop_ws_tx,
+        livekit_conn_count: 0,
     }));
 
     let app = Router::new()
@@ -194,11 +208,34 @@ fn make_mock_livekit_jwt(bridge: &str) -> String {
     format!("eyJhbGciOiJIUzI1NiJ9.{b64}.mock-sig")
 }
 
-async fn livekit_ws_handler(ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(handle_livekit_ws)
+async fn livekit_ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<RwLock<MockRoomState>>>,
+) -> impl IntoResponse {
+    let (fail_ws, conn_num) = {
+        let mut s = state.write().await;
+        let fail = s.config.fail_livekit_ws;
+        let n = s.livekit_conn_count;
+        s.livekit_conn_count += 1;
+        (fail, n)
+    };
+    if fail_ws {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "LiveKit media server unavailable",
+        )
+            .into_response();
+    }
+    ws.on_upgrade(move |socket| handle_livekit_ws(socket, state, conn_num))
+        .into_response()
 }
 
-async fn handle_livekit_ws(socket: WebSocket) {
+async fn handle_livekit_ws(
+    socket: WebSocket,
+    state: Arc<RwLock<MockRoomState>>,
+    conn_num: usize,
+) {
+    let cfg = state.read().await.config.clone();
     let (mut sink, mut stream) = socket.split();
     let join_resp = lk::SignalResponse {
         message: Some(lk::signal_response::Message::Join(lk::JoinResponse {
@@ -237,7 +274,29 @@ async fn handle_livekit_ws(socket: WebSocket) {
         .send(Message::Binary(join_resp.encode_to_vec().into()))
         .await;
 
-    while let Some(Ok(msg)) = stream.next().await {
+    let drop_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = if conn_num == 0 {
+        cfg.drop_first_livekit_after
+            .map(|d| Box::pin(tokio::time::sleep(d)))
+    } else {
+        None
+    };
+    let mut drop_timer = drop_timer;
+    let mut audio_sid: Option<String> = None;
+    let mut pending_ss_interrupt_sid: Option<String> = None;
+
+    loop {
+        let next_msg = if let Some(ref mut timer) = drop_timer {
+            tokio::select! {
+                _ = timer.as_mut() => {
+                    let _ = sink.close().await;
+                    return;
+                }
+                m = stream.next() => m,
+            }
+        } else {
+            stream.next().await
+        };
+        let Some(Ok(msg)) = next_msg else { break };
         let Message::Binary(bin) = msg else { continue };
         let Ok(req) = lk::SignalRequest::decode(bin.as_ref()) else {
             continue;
@@ -254,12 +313,21 @@ async fn handle_livekit_ws(socket: WebSocket) {
                 let _ = sink.send(Message::Binary(pong.encode_to_vec().into())).await;
             }
             lk::signal_request::Message::AddTrack(at) => {
+                let sid = format!("TR_{}", &Uuid::new_v4().to_string()[..8]);
+                if at.r#type == lk::TrackType::Audio as i32 {
+                    audio_sid = Some(sid.clone());
+                }
+                if at.source == lk::TrackSource::ScreenShare as i32
+                    && cfg.interrupt_livekit_screenshare_after.is_some()
+                {
+                    pending_ss_interrupt_sid = Some(sid.clone());
+                }
                 let pub_resp = lk::SignalResponse {
                     message: Some(lk::signal_response::Message::TrackPublished(
                         lk::TrackPublishedResponse {
                             cid: at.cid.clone(),
                             track: Some(lk::TrackInfo {
-                                sid: format!("TR_{}", &Uuid::new_v4().to_string()[..8]),
+                                sid,
                                 name: at.name,
                                 r#type: at.r#type,
                                 source: at.source,
@@ -287,6 +355,32 @@ async fn handle_livekit_ws(socket: WebSocket) {
                     )),
                 };
                 let _ = sink.send(Message::Binary(ans.encode_to_vec().into())).await;
+                if let Some(ss_sid) = pending_ss_interrupt_sid.take()
+                    && let Some(delay) = cfg.interrupt_livekit_screenshare_after
+                {
+                    tokio::time::sleep(delay).await;
+                    if let Some(ref asid) = audio_sid {
+                        let mute_resp = lk::SignalResponse {
+                            message: Some(lk::signal_response::Message::Mute(
+                                lk::MuteTrackRequest {
+                                    sid: asid.clone(),
+                                    muted: true,
+                                },
+                            )),
+                        };
+                        let _ = sink
+                            .send(Message::Binary(mute_resp.encode_to_vec().into()))
+                            .await;
+                    }
+                    let unpub_resp = lk::SignalResponse {
+                        message: Some(lk::signal_response::Message::TrackUnpublished(
+                            lk::TrackUnpublishedResponse { track_sid: ss_sid },
+                        )),
+                    };
+                    let _ = sink
+                        .send(Message::Binary(unpub_resp.encode_to_vec().into()))
+                        .await;
+                }
             }
             lk::signal_request::Message::Leave(_) => break,
             _ => {}

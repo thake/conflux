@@ -167,6 +167,15 @@ pub enum LiveKitEvent {
         cid: String,
         track: LiveKitTrackInfo,
     },
+    /// Server muted or unmuted one of our local published tracks (e.g. moderator force-mute).
+    TrackMuted {
+        sid: String,
+        muted: bool,
+    },
+    /// Server unpublished one of our local tracks (e.g. presenter takeover interrupting screen share).
+    TrackUnpublished {
+        sid: String,
+    },
     SpeakersChanged(Vec<(String, f32)>),
     Reconnecting {
         attempt: u32,
@@ -775,6 +784,13 @@ async fn map_signal_events(
                 track,
             }]
         }
+        lk::signal_response::Message::Mute(m) => vec![LiveKitEvent::TrackMuted {
+            sid: m.sid,
+            muted: m.muted,
+        }],
+        lk::signal_response::Message::TrackUnpublished(tu) => vec![LiveKitEvent::TrackUnpublished {
+            sid: tu.track_sid,
+        }],
         lk::signal_response::Message::SpeakersChanged(sc) => vec![LiveKitEvent::SpeakersChanged(
             sc.speakers.into_iter().map(|s| (s.sid, s.level)).collect(),
         )],

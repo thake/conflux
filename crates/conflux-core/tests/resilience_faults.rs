@@ -562,3 +562,187 @@ async fn bbb_duplicate_participant_updates_never_duplicate_roster() {
     backend.leave().await.expect("leave");
     server.shutdown();
 }
+
+#[tokio::test]
+async fn bbb_40_livekit_media_failure_keeps_graphql_chat_and_controls_alive() {
+    let server = start_bbb_mock_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        BbbMockConfig {
+            lobby_delay: Duration::from_millis(20),
+            mode: BbbMockServerMode::V4LiveKit,
+            fail_livekit_ws: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start BBB 4.0 LiveKit-503 mock");
+
+    let mut backend = BbbBackend::new().expect("BbbBackend");
+    let mut rx = backend.subscribe();
+    backend
+        .join(&server.greenlight_url(), "Alice V4 Degrade")
+        .await
+        .expect("join BBB 4.0");
+    wait_media_ready(&mut rx).await;
+
+    // LiveKit returns 503 -> start_webrtc_media fails cleanly without tearing down GraphQL
+    let media_res = backend.start_webrtc_media().await;
+    assert!(
+        media_res.is_err(),
+        "LiveKit 503 outage must surface clean Err from start_webrtc_media"
+    );
+
+    // GraphQL chat, raise hand, and clean leave MUST remain fully operational
+    backend
+        .send_chat("Chat still works even when LiveKit is down!")
+        .await
+        .expect("chat must keep working despite LiveKit media outage");
+    backend
+        .set_raise_hand(true)
+        .await
+        .expect("raise hand must keep working despite LiveKit media outage");
+    let got_chat = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Ok(ev) = rx.recv().await {
+            if let ConferenceEvent::ChatReceived(m) = ev
+                && m.text.contains("Chat still works")
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(got_chat, "GraphQL chat must remain live during LiveKit outage");
+    backend.leave().await.expect("clean leave");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn bbb_40_livekit_server_screenshare_interrupt_and_force_mute_recover_cleanly() {
+    let server = start_bbb_mock_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        BbbMockConfig {
+            lobby_delay: Duration::from_millis(20),
+            mode: BbbMockServerMode::V4LiveKit,
+            interrupt_livekit_screenshare_after: Some(Duration::from_millis(150)),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start BBB 4.0 LiveKit SS-interrupt mock");
+
+    let mut backend = BbbBackend::new().expect("BbbBackend");
+    let mut rx = backend.subscribe();
+    backend
+        .join(&server.greenlight_url(), "Presenter V4")
+        .await
+        .expect("join BBB 4.0");
+    wait_media_ready(&mut rx).await;
+
+    let bridge = backend
+        .start_webrtc_media()
+        .await
+        .expect("start BBB 4.0 LiveKit bridge")
+        .expect("bridge");
+
+    bridge
+        .cmd_tx
+        .send(WebRtcMediaCommand::SetScreenShareActive {
+            active: true,
+            width: 1280,
+            height: 720,
+        })
+        .await
+        .expect("start SS");
+
+    let mut saw_ss_stopped = false;
+    let mut saw_force_muted = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !(saw_ss_stopped && saw_force_muted) {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+            match ev {
+                ConferenceEvent::ScreenShareStopped { .. } => saw_ss_stopped = true,
+                ConferenceEvent::LocalAudioMuted(true) => saw_force_muted = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_force_muted,
+        "BBB 4.0 server LiveKit Mute must emit ConferenceEvent::LocalAudioMuted(true)"
+    );
+    assert!(
+        saw_ss_stopped,
+        "BBB 4.0 server LiveKit TrackUnpublished must emit ConferenceEvent::ScreenShareStopped"
+    );
+
+    // Recovery: re-enabling camera after server-side LiveKit SS interrupt must succeed cleanly
+    bridge
+        .cmd_tx
+        .send(WebRtcMediaCommand::SetCameraActive {
+            active: true,
+            width: 640,
+            height: 480,
+        })
+        .await
+        .expect("re-enable camera after BBB 4.0 SS interrupt");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    bridge.cmd_tx.send(WebRtcMediaCommand::Close).await.ok();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    backend.leave().await.expect("leave");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn bbb_40_livekit_mid_call_ws_drop_reconnects_automatically() {
+    let server = start_bbb_mock_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        BbbMockConfig {
+            lobby_delay: Duration::from_millis(20),
+            mode: BbbMockServerMode::V4LiveKit,
+            drop_first_livekit_after: Some(Duration::from_millis(250)),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start BBB 4.0 LiveKit WS-drop mock");
+
+    let mut backend = BbbBackend::new().expect("BbbBackend");
+    let mut rx = backend.subscribe();
+    backend
+        .join(&server.greenlight_url(), "Reconnect V4")
+        .await
+        .expect("join BBB 4.0");
+    wait_media_ready(&mut rx).await;
+
+    let bridge = backend
+        .start_webrtc_media()
+        .await
+        .expect("start BBB 4.0 LiveKit bridge")
+        .expect("bridge");
+
+    let mut saw_reconnecting = false;
+    let mut saw_reconnected = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline && !(saw_reconnecting && saw_reconnected) {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+            match ev {
+                ConferenceEvent::Error(msg) if msg.contains("Reconnecting LiveKit") => {
+                    saw_reconnecting = true;
+                }
+                ConferenceEvent::StateChanged(ConferenceState::Connected) if saw_reconnecting => {
+                    saw_reconnected = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_reconnecting, "Expected BBB 4.0 LiveKit Reconnecting event after WS drop");
+    assert!(saw_reconnected, "Expected BBB 4.0 LiveKit automatic reconnect back to Connected");
+
+    bridge.cmd_tx.send(WebRtcMediaCommand::Close).await.ok();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    backend.leave().await.expect("leave");
+    server.shutdown();
+}
