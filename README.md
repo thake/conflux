@@ -1,6 +1,6 @@
 # Conflux (Rust + GTK4)
 
-Native multi-protocol video conferencing client for Linux (with cross-platform macOS/Windows media backends) — currently supporting **Skype for Business Server 2019** anonymous `https://meet.<domain>/...` meetings without a VM or Wine, architected for additional conferencing backends.
+Native multi-protocol video conferencing client for Linux (with cross-platform macOS/Windows media backends) supporting **BigBlueButton 3.0+ (`bbb-webrtc-sfu`)**, **BigBlueButton 4.0+ (LiveKit)**, **Standalone LiveKit**, and **Skype for Business Server 2019** (`https://meet.<domain>/...`) natively without a browser, VM, or Wine.
 
 ## UI Overview
 
@@ -37,16 +37,32 @@ Switch layouts at any time from the HeaderBar **View** menu (`F11` toggles fulls
 | :---: | :---: |
 | ![Focus Mode](docs/screenshots/07_meeting_focus.png) | ![People List](docs/screenshots/08_meeting_people.png) |
 
+### Settings Dialog & Virtual Backgrounds
+
+Configure audio/video devices (with live mic meter, speaker chime, and camera preview), real-time AI background blur / virtual backgrounds, and breakout room defaults from the dedicated **Settings** dialog.
+
+| Settings — Audio & Video | Settings — Virtual Background & Blur |
+| :---: | :---: |
+| ![Settings Audio & Video](docs/screenshots/09_settings_audio_video.png) | ![Settings Background](docs/screenshots/10_settings_background.png) |
+
+### BigBlueButton 3.0 / 4.0 Capabilities (Whiteboard, Breakouts & Live Polls)
+
+Capability-driven controls automatically appear for BigBlueButton meetings: read-only presentation & whiteboard slides (with zoom & hide-whiteboard option), interactive **Breakout Rooms** with live countdowns and a top-left **Return to Lobby** overlay, **Raise Hand** on the primary dock, and **Live Polls**.
+
+| Whiteboard & Breakouts Drawer | Live Polls Drawer |
+| :---: | :---: |
+| ![BBB Whiteboard & Breakouts](docs/screenshots/11_bbb_whiteboard_breakouts.png) | ![BBB Live Polls](docs/screenshots/12_bbb_live_polls.png) |
+
 ### Controls & Header Bar
 
-- **HeaderBar:** Device picker popover (Microphone, Speaker, Camera, and local video test), **View** layout menu (shown only during active meetings), and a live call duration pill (`MM:SS`) with connection/ICE diagnostics on hover.
-- **Floating Transparent Control Dock:** Translucent glass controls overlaid at the bottom-center of the stage (auto-hiding after 4 seconds of pointer inactivity) for **Mic**, **Audio (Speaker mute)**, **Camera**, **Share Screen** (Wayland `xdg-desktop-portal`), **Chat / People** drawer toggle (with unread count badge), and **Leave**.
-- **Collapsible Right Sidebar:** Switch between **Chat** (message bubbles + timestamps) and **People** (colored avatar list + roles), or hide the right panel completely via its `×` close button, the floating **Chat** dock button, or **View → Show People & Chat**.
-- **Clean Disconnect:** Closing the window or sending `SIGINT`/`SIGTERM` cleanly leaves the UCWA conference so no ghost participants remain.
+- **HeaderBar:** Settings dialog button, **View** layout menu (shown only during active meetings), compact protocol & transport badge (e.g. `BBB v4.0.3 · LiveKit`), and a live call duration pill (`MM:SS`) with connection/ICE diagnostics on hover.
+- **Floating Round Control Dock:** Translucent glass controls overlaid at the bottom-center of the stage (auto-hiding after 4 seconds of pointer inactivity) for **Mic**, **Camera**, **Share Screen** (Wayland `xdg-desktop-portal`), **Raise Hand** (when supported), **Chat** drawer toggle (with unread count badge), **More (`⋮`)** menu (Audio mute, People, Breakouts, Polls), and **Leave**.
+- **Stage Overlays:** Top-left **Return to Lobby** pill when inside a breakout room, and top-right **Fullscreen (`F11`)** toggle.
+- **Clean Disconnect:** Closing the window or sending `SIGINT`/`SIGTERM` cleanly leaves the conference (including LiveKit `LeaveRequest` and SFU `stop`) so no ghost participants remain.
 
-> **Updating Screenshots:** All screenshots in `docs/screenshots/` are generated deterministically by the GTK4 snapshot integration test:
+> **Updating Screenshots:** All 12 screenshots in `docs/screenshots/` are generated deterministically by the headless GTK4 snapshot test:
 > ```bash
-> CONFLUX_UI_SNAPSHOT_DIR=docs/screenshots cargo test -p conflux-ui --test ui_snapshots
+> CONFLUX_UI_SNAPSHOT_DIR="$PWD/docs/screenshots" cargo test -p conflux-ui --test ui_snapshots
 > ```
 
 ---

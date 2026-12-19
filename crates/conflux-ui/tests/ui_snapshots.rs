@@ -13,6 +13,8 @@ const EXPECTED_SNAPSHOTS: &[&str] = &[
     "08_meeting_people.png",
     "09_settings_audio_video.png",
     "10_settings_background.png",
+    "11_bbb_whiteboard_breakouts.png",
+    "12_bbb_live_polls.png",
 ];
 
 #[test]

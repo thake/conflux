@@ -5980,6 +5980,16 @@ pub fn build_ui(
         let people_dock_s = people_dock_btn.clone();
         let mic_btn_s = mic_btn.clone();
         let cam_btn_s = cam_btn.clone();
+        let raise_hand_s = raise_hand_btn.clone();
+        let protocol_badge_s = protocol_badge.clone();
+        let breakouts_dock_s = breakouts_dock_btn.clone();
+        let breakouts_list_s = breakouts_list.clone();
+        let breakout_banner_s = breakout_active_banner.clone();
+        let breakout_label_s = breakout_active_label.clone();
+        let polls_dock_s = polls_dock_btn.clone();
+        let poll_q_lbl_s = poll_question_label.clone();
+        let poll_status_s = poll_status_label.clone();
+        let poll_opts_s = poll_options_box.clone();
         let media_s = Rc::clone(&media);
         let app_handle = app.clone();
 
@@ -6282,7 +6292,103 @@ pub fn build_ui(
             }
             settings_window_s.close();
 
-            info!(dir = %dir.display(), "Captured all 10 UI snapshots");
+            // 11. BigBlueButton — Read-Only Presentation & Breakouts Drawer (with Return-to-Lobby overlay & Raise Hand)
+            protocol_badge_s.set_text("BBB v4.0.3 · LiveKit");
+            protocol_badge_s.set_visible(true);
+            raise_hand_s.set_visible(true);
+            breakouts_dock_s.set_visible(true);
+            polls_dock_s.set_visible(true);
+            while let Some(child) = breakouts_list_s.first_child() {
+                breakouts_list_s.remove(&child);
+            }
+            for (rname, pcount, rem_txt) in [
+                ("Room 1 — Architecture", 4, "12:45 left"),
+                ("Room 2 — Media Engine", 3, "12:45 left"),
+                ("Room 3 — Frontend GTK4", 2, "12:45 left"),
+                ("Room 4 — QA & Interop", 3, "12:45 left"),
+            ] {
+                let row = GtkBox::builder()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8)
+                    .margin_top(4)
+                    .margin_bottom(4)
+                    .margin_start(4)
+                    .margin_end(4)
+                    .build();
+                let info_col = GtkBox::new(Orientation::Vertical, 2);
+                info_col.set_hexpand(true);
+                info_col.append(
+                    &Label::builder()
+                        .label(rname)
+                        .xalign(0.0)
+                        .css_classes(["heading"])
+                        .build(),
+                );
+                info_col.append(
+                    &Label::builder()
+                        .label(format!("{pcount} participants · {rem_txt}"))
+                        .xalign(0.0)
+                        .css_classes(["dim-label", "chat-time"])
+                        .build(),
+                );
+                row.append(&info_col);
+                row.append(&Button::with_label("Join"));
+                breakouts_list_s.append(&row);
+            }
+            breakout_label_s.set_text("Room 1 — Architecture · 12:45");
+            breakout_banner_s.set_visible(true);
+            {
+                let mut m = media_s.borrow_mut();
+                m.rdp_active = true;
+                m.stage_is_whiteboard = true;
+                m.layout_mode = LayoutMode::SideBySide;
+            }
+            sidebar_s.set_visible(true);
+            sidebar_stack_s.set_visible_child_name("breakouts");
+            sidebar_title_s.set_text("Breakouts");
+            rebuild_stage(
+                &stage_container_s,
+                &video_picture_s,
+                &local_preview_frame_s,
+                &media_s,
+                &layout_btn_s,
+            );
+            if let Some(wrap) = mic_btn_s.parent().and_then(|p| p.parent()) {
+                wrap.set_visible(true);
+            }
+            wait_frame().await;
+            if let Err(e) = capture_window_snapshot(
+                &window_s,
+                &dir.join("11_bbb_whiteboard_breakouts.png"),
+            ) {
+                error!(error = %e, "Snapshot 11 failed");
+            }
+
+            // 12. BigBlueButton — Live Polls Drawer
+            breakout_banner_s.set_visible(false);
+            while let Some(child) = poll_opts_s.first_child() {
+                poll_opts_s.remove(&child);
+            }
+            poll_q_lbl_s.set_text("Ship Conflux multi-protocol release?");
+            poll_status_s.set_text("Live · 6 vote(s)");
+            for lbl in [
+                "Yes — Ready to ship  (5 · 83%)",
+                "Needs one more check  (1 · 17%)",
+                "No  (0 · 0%)",
+            ] {
+                poll_opts_s.append(&Button::builder().label(lbl).hexpand(true).build());
+            }
+            sidebar_stack_s.set_visible_child_name("polls");
+            sidebar_title_s.set_text("Polls");
+            if let Some(wrap) = mic_btn_s.parent().and_then(|p| p.parent()) {
+                wrap.set_visible(true);
+            }
+            wait_frame().await;
+            if let Err(e) = capture_window_snapshot(&window_s, &dir.join("12_bbb_live_polls.png")) {
+                error!(error = %e, "Snapshot 12 failed");
+            }
+
+            info!(dir = %dir.display(), "Captured all 12 UI snapshots");
             app_handle.quit();
         });
     }
