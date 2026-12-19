@@ -116,8 +116,8 @@ impl MeetingView {
             .label("You")
             .halign(gtk4::Align::Start)
             .valign(gtk4::Align::End)
-            .margin_start(6)
-            .margin_bottom(6)
+            .margin_start(4)
+            .margin_bottom(4)
             .css_classes(["name-pill"])
             .build();
         let local_preview_hide_btn = Button::builder()

@@ -42,8 +42,8 @@ pub(crate) fn load_app_css() {
         .name-pill {
             background-color: rgba(15, 17, 21, 0.74);
             color: #f4f4f5;
-            border-radius: 6px;
-            padding: 3px 9px;
+            border-radius: 5px;
+            padding: 2px 7px;
             font-size: 12px;
             font-weight: 600;
         }

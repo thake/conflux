@@ -141,8 +141,8 @@ fn make_avatar_tile(name: &str, is_speaking: bool) -> Overlay {
         .label(name)
         .halign(gtk4::Align::Start)
         .valign(gtk4::Align::End)
-        .margin_start(10)
-        .margin_bottom(10)
+        .margin_start(6)
+        .margin_bottom(6)
         .css_classes(["name-pill"])
         .build();
 
@@ -174,8 +174,8 @@ fn make_screen_card(
         .label(label)
         .halign(gtk4::Align::Start)
         .valign(gtk4::Align::End)
-        .margin_start(10)
-        .margin_bottom(10)
+        .margin_start(6)
+        .margin_bottom(6)
         .css_classes(["name-pill"])
         .build();
 
@@ -419,12 +419,13 @@ pub(crate) fn rebuild_stage(
             .can_shrink(true)
             .content_fit(ContentFit::Contain)
             .build();
+        let pill_margin = if strip_size.is_some() { 4 } else { 6 };
         let pill = Label::builder()
             .label(&t.label)
             .halign(gtk4::Align::Start)
             .valign(gtk4::Align::End)
-            .margin_start(10)
-            .margin_bottom(10)
+            .margin_start(pill_margin)
+            .margin_bottom(pill_margin)
             .css_classes(["name-pill"])
             .build();
         let pin_badge = Label::builder()
