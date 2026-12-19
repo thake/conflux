@@ -1,4 +1,4 @@
-use crate::theme::{make_dock_button, DockStyle};
+use crate::theme::{make_dock_button, make_name_pill, DockStyle};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
@@ -14,7 +14,7 @@ pub(crate) struct MeetingView {
     pub(crate) stage_container: GtkBox,
     pub(crate) video_picture: Picture,
     pub(crate) local_preview_picture: Picture,
-    pub(crate) local_preview_pill: Label,
+    pub(crate) local_preview_pill: GtkBox,
     pub(crate) local_preview_frame: Overlay,
     pub(crate) fullscreen_overlay_btn: Button,
     pub(crate) sidebar: GtkBox,
@@ -113,14 +113,9 @@ impl MeetingView {
             .max_content_height(104)
             .child(&local_preview_picture)
             .build();
-        let local_preview_pill = Label::builder()
-            .label("You")
-            .halign(gtk4::Align::Start)
-            .valign(gtk4::Align::End)
-            .margin_start(6)
-            .margin_bottom(6)
-            .css_classes(["name-pill"])
-            .build();
+        let local_preview_pill = make_name_pill("You", false);
+        local_preview_pill.set_margin_start(6);
+        local_preview_pill.set_margin_bottom(6);
         let local_preview_hide_btn = Button::builder()
             .icon_name("window-close-symbolic")
             .tooltip_text("Hide self-view")
@@ -189,7 +184,7 @@ impl MeetingView {
         // Top-right stage overlay: Fullscreen toggle (always accessible on the stage)
         let fullscreen_overlay_btn = make_dock_button(
             "view-fullscreen-symbolic",
-            "Fullscreen (F11)",
+            "Fullscreen",
             "Toggle fullscreen (F11)",
             DockStyle::Normal,
         );
@@ -197,9 +192,10 @@ impl MeetingView {
         crate::theme::set_dock_btn_state(
             &fullscreen_overlay_btn,
             "view-fullscreen-symbolic",
-            "Fullscreen (F11)",
+            "Fullscreen",
             DockStyle::Normal,
         );
+        fullscreen_overlay_btn.set_tooltip_text(Some("Toggle fullscreen (F11)"));
         fullscreen_overlay_btn.set_halign(gtk4::Align::End);
         fullscreen_overlay_btn.set_valign(gtk4::Align::Start);
         fullscreen_overlay_btn.set_margin_end(14);

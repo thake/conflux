@@ -1244,9 +1244,10 @@ pub fn build_ui(
                 set_dock_btn_state(
                     &fs_overlay_btn,
                     "view-restore-symbolic",
-                    "Exit Fullscreen (F11)",
+                    "Exit Fullscreen",
                     DockStyle::Active,
                 );
+                fs_overlay_btn.set_tooltip_text(Some("Exit fullscreen (F11)"));
             } else {
                 window_fs.unfullscreen();
                 controls_fs.set_visible(true);
@@ -1254,9 +1255,10 @@ pub fn build_ui(
                 set_dock_btn_state(
                     &fs_overlay_btn,
                     "view-fullscreen-symbolic",
-                    "Fullscreen (F11)",
+                    "Fullscreen",
                     DockStyle::Normal,
                 );
+                fs_overlay_btn.set_tooltip_text(Some("Toggle fullscreen (F11)"));
             }
             layout_popover_fs.popdown();
         });
@@ -1279,6 +1281,10 @@ pub fn build_ui(
         let chat_btn_key = sidebar_dock_btn.clone();
         let people_btn_key = people_dock_btn.clone();
         let media_key = Rc::clone(&media);
+        let stage_key = stage_container.clone();
+        let video_pic_key = video_picture.clone();
+        let pip_key = local_preview_frame.clone();
+        let layout_btn_key = layout_btn.clone();
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             if key == gdk::Key::F11 {
                 fullscreen_check_key.set_active(!fullscreen_check_key.is_active());
@@ -1308,6 +1314,43 @@ pub fn build_ui(
             if ctrl && shift && (key == gdk::Key::p || key == gdk::Key::P) {
                 people_btn_key.emit_clicked();
                 return glib::Propagation::Stop;
+            }
+            if ctrl {
+                let zoom_delta: Option<Option<f64>> = match key {
+                    gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => Some(Some(0.25)),
+                    gdk::Key::minus | gdk::Key::KP_Subtract => Some(Some(-0.25)),
+                    gdk::Key::_0 | gdk::Key::KP_0 => Some(None),
+                    _ => None,
+                };
+                if let Some(delta) = zoom_delta {
+                    let changed = {
+                        let mut m = media_key.borrow_mut();
+                        let rdp_inline = m.rdp_active
+                            && m.popout_window.is_none()
+                            && !(m.stage_is_whiteboard && m.hide_whiteboard);
+                        if rdp_inline {
+                            let next = match delta {
+                                Some(d) => (m.screen_zoom + d).clamp(1.0, 3.0),
+                                None => 1.0,
+                            };
+                            let diff = (next - m.screen_zoom).abs() > 0.01;
+                            m.screen_zoom = next;
+                            diff
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        rebuild_stage(
+                            &stage_key,
+                            &video_pic_key,
+                            &pip_key,
+                            &media_key,
+                            &layout_btn_key,
+                        );
+                    }
+                    return glib::Propagation::Stop;
+                }
             }
             // Push-to-Talk: hold Space while muted (and not typing in an Entry) to unmute temporarily
             if key == gdk::Key::space && !ctrl && !shift {

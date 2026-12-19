@@ -1,10 +1,12 @@
 use crate::state::{LayoutMode, MediaState, RemoteTileData};
-use crate::theme::{avatar_color_class, initials_for};
+use crate::theme::{avatar_color_class, initials_for, make_name_pill, make_speaking_dot};
+use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Box as GtkBox, Button, CheckButton, ContentFit, EventControllerMotion, GestureClick, Grid,
-    Label, MenuButton, Orientation, Overflow, Overlay, Paned, Picture, ScrolledWindow, Window,
+    Box as GtkBox, Button, CheckButton, ContentFit, EventControllerMotion, EventControllerScroll,
+    EventControllerScrollFlags, GestureClick, GestureZoom, Grid, Label, MenuButton, Orientation,
+    Overflow, Overlay, Paned, Picture, ScrolledWindow, Window,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -109,16 +111,13 @@ fn make_compact_audio_chip(name: &str, is_speaking: bool) -> GtkBox {
         .valign(gtk4::Align::Center)
         .css_classes(["avatar-mini", avatar_color_class(name)])
         .build();
-    let lbl_text = if is_speaking {
-        format!("● {name}")
-    } else {
-        name.to_string()
-    };
+    let dot = make_speaking_dot(is_speaking);
     let lbl = Label::builder()
-        .label(&lbl_text)
+        .label(name)
         .css_classes(["audio-chip-name"])
         .build();
     chip.append(&avatar);
+    chip.append(&dot);
     chip.append(&lbl);
     chip
 }
@@ -140,19 +139,9 @@ fn make_avatar_tile(name: &str, is_speaking: bool) -> Overlay {
         .build();
     center.append(&badge);
 
-    let pill_text = if is_speaking {
-        format!("● {name}")
-    } else {
-        name.to_string()
-    };
-    let pill = Label::builder()
-        .label(&pill_text)
-        .halign(gtk4::Align::Start)
-        .valign(gtk4::Align::End)
-        .margin_start(10)
-        .margin_bottom(10)
-        .css_classes(["name-pill"])
-        .build();
+    let pill = make_name_pill(name, is_speaking);
+    pill.set_margin_start(10);
+    pill.set_margin_bottom(10);
 
     let card = Overlay::builder()
         .hexpand(true)
@@ -194,6 +183,7 @@ fn make_screen_card(
         .valign(gtk4::Align::Start)
         .margin_start(10)
         .margin_top(10)
+        .visible(zoom > 1.05)
         .css_classes(["zoom-pill"])
         .build();
     let zoom_out_btn = Button::builder()
@@ -267,6 +257,71 @@ fn make_screen_card(
     }
     card.add_overlay(&pill);
     card.add_overlay(&zoom_bar);
+
+    // Ctrl + Scroll wheel zooming on the shared screen / whiteboard card
+    {
+        let scroll_ctrl = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
+        scroll_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let media_s = Rc::clone(media);
+        let stage_s = stage_container.clone();
+        let screen_s = screen_picture.clone();
+        let pip_s = local_preview_frame.clone();
+        let layout_s = layout_btn.clone();
+        scroll_ctrl.connect_scroll(move |ctrl, _dx, dy| {
+            if !ctrl
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK)
+            {
+                return glib::Propagation::Proceed;
+            }
+            let step = if dy < 0.0 { 0.25 } else { -0.25 };
+            let changed = {
+                let mut m = media_s.borrow_mut();
+                let next = (m.screen_zoom + step).clamp(1.0, 3.0);
+                let diff = (next - m.screen_zoom).abs() > 0.01;
+                m.screen_zoom = next;
+                diff
+            };
+            if changed {
+                rebuild_stage(&stage_s, &screen_s, &pip_s, &media_s, &layout_s);
+            }
+            glib::Propagation::Stop
+        });
+        card.add_controller(scroll_ctrl);
+    }
+
+    // Trackpad pinch-to-zoom gesture on the shared screen / whiteboard card
+    {
+        let pinch = GestureZoom::new();
+        let base_zoom = Rc::new(RefCell::new(zoom));
+        let base_zoom_b = Rc::clone(&base_zoom);
+        let media_b = Rc::clone(media);
+        pinch.connect_begin(move |_, _| {
+            *base_zoom_b.borrow_mut() = media_b.borrow().screen_zoom;
+        });
+        let media_z = Rc::clone(media);
+        let stage_z = stage_container.clone();
+        let screen_z = screen_picture.clone();
+        let pip_z = local_preview_frame.clone();
+        let layout_z = layout_btn.clone();
+        pinch.connect_scale_changed(move |_, scale| {
+            let target = ((*base_zoom.borrow()) * scale).clamp(1.0, 3.0);
+            let snapped = (target * 4.0).round() / 4.0;
+            let changed = {
+                let mut m = media_z.borrow_mut();
+                let diff = (snapped - m.screen_zoom).abs() >= 0.24;
+                if diff {
+                    m.screen_zoom = snapped;
+                }
+                diff
+            };
+            if changed {
+                rebuild_stage(&stage_z, &screen_z, &pip_z, &media_z, &layout_z);
+            }
+        });
+        card.add_controller(pinch);
+    }
+
     card
 }
 
@@ -277,7 +332,7 @@ fn position_self_pip(pip: &Overlay, mode: LayoutMode, has_strip: bool) {
             pip.set_valign(gtk4::Align::End);
             pip.set_margin_start(0);
             pip.set_margin_end(16);
-            pip.set_margin_bottom(152);
+            pip.set_margin_bottom(216);
         }
         LayoutMode::SideBySide if has_strip => {
             // Place PiP at bottom-left above the floating dock so it never obscures the dock or right strip
@@ -361,19 +416,9 @@ pub(crate) fn rebuild_stage(
             .can_shrink(true)
             .content_fit(ContentFit::Contain)
             .build();
-        let pill_label = if is_speaking {
-            format!("● {}", t.label)
-        } else {
-            t.label.clone()
-        };
-        let pill = Label::builder()
-            .label(&pill_label)
-            .halign(gtk4::Align::Start)
-            .valign(gtk4::Align::End)
-            .margin_start(10)
-            .margin_bottom(10)
-            .css_classes(["name-pill"])
-            .build();
+        let pill = make_name_pill(&t.label, is_speaking);
+        pill.set_margin_start(10);
+        pill.set_margin_bottom(10);
         let pin_badge = Label::builder()
             .label(if is_pinned { "Pinned" } else { "Pin" })
             .halign(gtk4::Align::End)
@@ -744,6 +789,10 @@ pub(crate) fn rebuild_stage(
                     has_strip = true;
                     vbox.append(&strip);
                 }
+            }
+            if has_strip {
+                // Keep the bottom participant strip cleanly above the bottom-center floating dock
+                vbox.set_margin_bottom(76);
             }
             position_self_pip(local_preview_frame, mode, has_strip);
             stage_container.append(&vbox);
