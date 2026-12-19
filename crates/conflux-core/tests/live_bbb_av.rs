@@ -149,8 +149,8 @@ async fn live_bbb_40_audio_and_video_rust_and_browser() {
         .await
         .expect("publish Opus audio + VP8 video tracks to live LiveKit");
     println!(
-        "[LIVE-AV] Tracks published to LiveKit: audio_sid={} video_sid={} stream={}",
-        audio_track.sid, video_track.sid, cam_stream_name
+        "[LIVE-AV] Tracks published to LiveKit: audio_sid={} video_sid={}",
+        audio_track.sid, video_track.sid
     );
 
     // Unmute in BBB GraphQL if the room starts muted (`muteOnStart: true`)
@@ -168,7 +168,7 @@ async fn live_bbb_40_audio_and_video_rust_and_browser() {
     {
         println!("[LIVE-AV] Note: cameraBroadcastStart returned {e}");
     } else {
-        println!("[LIVE-AV] Announced cameraBroadcastStart({cam_stream_name}) via BBB GraphQL");
+        println!("[LIVE-AV] Announced cameraBroadcastStart via BBB GraphQL");
     }
 
     // 4. Wait for real ICE + DTLS-SRTP handshake to connect over the internet

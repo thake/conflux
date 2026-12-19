@@ -218,10 +218,18 @@ fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// Sanitizes untrusted URL path segments before embedding them in mock HTML/JS responses.
+fn sanitize_mock_path_segment(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+        .collect()
+}
+
 async fn join_launcher_missing_id(
     State(state): State<Arc<AppState>>,
     Path(organizer): Path<String>,
 ) -> impl IntoResponse {
+    let safe_organizer = sanitize_mock_path_segment(&organizer);
     let html = format!(
         r#"<html xmlns="http://www.w3.org/1999/xhtml" class="reachJoinHtml">
 <head><title>Skype for Business</title>
@@ -232,7 +240,7 @@ async fn join_launcher_missing_id(
     var reachClientProductName = "Skype for Business Web App";
     var isLwaEnabled = "False";
     var errorCode = "1";
-    var diagInfo = "Machine\x3aMOCK-SFB Error\x3a Meeting URL format may be invalid for {organizer}";
+    var diagInfo = "Machine\x3aMOCK-SFB Error\x3a Meeting URL format may be invalid for {safe_organizer}";
     var resourceUrl = "/Meet/tgt-mock/JavaScriptResourceHandler.ashx?lcs_se_w17_ship7.0.2046.123&language=";
 </script></head><body>Invalid meeting link</body></html>"#
     );
@@ -253,6 +261,8 @@ async fn join_launcher_valid(
     State(state): State<Arc<AppState>>,
     Path((organizer, meeting_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
+    let organizer = sanitize_mock_path_segment(&organizer);
+    let meeting_id = sanitize_mock_path_segment(&meeting_id);
     let conf_uri = format!("sip:{organizer}@mock.local;gruu;opaque=app:conf:focus:id:{meeting_id}");
     let ucwa_public_url = format!("{}/ucwa/oauth/v1/applications", state.base_url);
     let reach_url = format!(

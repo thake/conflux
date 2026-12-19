@@ -121,6 +121,19 @@ impl UcwaClient {
         conference_uri: &str,
         conference_key: Option<&str>,
     ) -> Result<AnonymousTokenResponse> {
+        // Enforce HTTPS for non-loopback token endpoints so conference keys are never sent in cleartext.
+        let parsed_token_url =
+            Url::parse(token_url).map_err(|e| SfbError::Ucwa(format!("invalid token URL: {e}")))?;
+        let is_loopback = matches!(
+            parsed_token_url.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        );
+        if parsed_token_url.scheme() != "https" && !is_loopback {
+            return Err(SfbError::Ucwa(
+                "refusing to transmit conference credentials over non-HTTPS token endpoint".into(),
+            ));
+        }
+
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "urn:microsoft.rtc:anonmeeting"),
             ("ms_rtc_conferenceuri", conference_uri),
@@ -131,7 +144,7 @@ impl UcwaClient {
 
         let resp = self
             .http
-            .post(token_url)
+            .post(parsed_token_url)
             .header(reqwest::header::ACCEPT, "application/json")
             .form(&form)
             .send()

@@ -54,10 +54,12 @@ impl SrtpSession {
     /// Creates an SRTP session from 30-byte SDES inline key material (`16B key + 14B salt`).
     /// For SfB `a=crypto:2 ... |2^31|1:1`, pass `mki_len = 1, mki_value = 1`.
     pub fn new(km: &SrtpKeyMaterial, mki_len: usize, mki_value: u8) -> Self {
-        let mut master_key = [0u8; 16];
-        master_key.copy_from_slice(&km.raw[..16]);
-        let mut master_salt = [0u8; 14];
-        master_salt.copy_from_slice(&km.raw[16..30]);
+        let master_key: [u8; 16] = km.raw[..16]
+            .try_into()
+            .expect("SRTP master key is 16 bytes");
+        let master_salt: [u8; 14] = km.raw[16..30]
+            .try_into()
+            .expect("SRTP master salt is 14 bytes");
         let enc_key = derive_key_16(&master_key, &master_salt, 0x00);
         let auth_key = derive_key_20(&master_key, &master_salt, 0x01);
         let salt = derive_key_14(&master_key, &master_salt, 0x02);
@@ -254,48 +256,42 @@ impl SrtpSession {
     }
 }
 
-fn derive_prf(master_key: &[u8; 16], master_salt: &[u8; 14], label: u8, out: &mut [u8]) {
-    let mut iv = [0u8; 16];
-    iv[..14].copy_from_slice(master_salt);
-    iv[7] ^= label;
+fn derive_prf<const N: usize>(master_key: &[u8; 16], master_salt: &[u8; 14], label: u8) -> [u8; N] {
+    let iv: [u8; 16] = std::array::from_fn(|i| match i {
+        7 => master_salt[7] ^ label,
+        0..=13 => master_salt[i],
+        _ => 0,
+    });
     let mut cipher = Aes128Ctr::new(master_key.into(), &iv.into());
-    out.fill(0);
-    cipher.apply_keystream(out);
+    let mut out: [u8; N] = std::array::from_fn(|_| 0u8);
+    cipher.apply_keystream(&mut out);
+    out
 }
 
 fn derive_key_16(master_key: &[u8; 16], master_salt: &[u8; 14], label: u8) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    derive_prf(master_key, master_salt, label, &mut out);
-    out
+    derive_prf(master_key, master_salt, label)
 }
 
 fn derive_key_20(master_key: &[u8; 16], master_salt: &[u8; 14], label: u8) -> [u8; 20] {
-    let mut out = [0u8; 20];
-    derive_prf(master_key, master_salt, label, &mut out);
-    out
+    derive_prf(master_key, master_salt, label)
 }
 
 fn derive_key_14(master_key: &[u8; 16], master_salt: &[u8; 14], label: u8) -> [u8; 14] {
-    let mut out = [0u8; 14];
-    derive_prf(master_key, master_salt, label, &mut out);
-    out
+    derive_prf(master_key, master_salt, label)
 }
 
 fn build_srtp_iv(salt: &[u8; 14], ssrc: u32, roc: u32, seq: u16) -> [u8; 16] {
-    let mut iv = [0u8; 16];
-    iv[..14].copy_from_slice(salt);
     let ssrc_b = ssrc.to_be_bytes();
-    for i in 0..4 {
-        iv[4 + i] ^= ssrc_b[i];
-    }
     let roc_b = roc.to_be_bytes();
-    for i in 0..4 {
-        iv[8 + i] ^= roc_b[i];
-    }
     let seq_b = seq.to_be_bytes();
-    iv[12] ^= seq_b[0];
-    iv[13] ^= seq_b[1];
-    iv
+    std::array::from_fn(|i| match i {
+        0..=3 => salt[i],
+        4..=7 => salt[i] ^ ssrc_b[i - 4],
+        8..=11 => salt[i] ^ roc_b[i - 8],
+        12 => salt[12] ^ seq_b[0],
+        13 => salt[13] ^ seq_b[1],
+        _ => 0,
+    })
 }
 
 fn compute_auth_tag(auth_key: &[u8; 20], auth_portion: &[u8], roc: u32) -> [u8; SRTP_AUTH_TAG_LEN] {
