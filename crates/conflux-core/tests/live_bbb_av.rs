@@ -109,7 +109,7 @@ async fn live_bbb_40_audio_and_video_rust_and_browser() {
                 WebRtcMediaKind::Audio => {
                     let mut guard = rx_audio_bg.lock().await;
                     if guard.len() < 400 {
-                        guard.push(sample.data);
+                        guard.push(sample.data.to_vec());
                     }
                 }
                 WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
@@ -118,7 +118,7 @@ async fn live_bbb_40_audio_and_video_rust_and_browser() {
                         .entry(sample.mid)
                         .or_insert_with(|| (sample.codec, Vec::new()));
                     if entry.1.len() < 120 {
-                        entry.1.push(sample.data);
+                        entry.1.push(sample.data.to_vec());
                     }
                 }
             }
@@ -563,7 +563,7 @@ async fn live_bbb_interop_av_and_screenshare() {
                 WebRtcMediaKind::Audio => {
                     let mut g = rx_audio_bg.lock().await;
                     if g.len() < 800 {
-                        g.push(sample.data);
+                        g.push(sample.data.to_vec());
                     }
                 }
                 WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
@@ -577,7 +577,7 @@ async fn live_bbb_interop_av_and_screenshare() {
                         .or_insert_with(|| (sample.codec.clone(), Vec::new()));
                     // Keep up to 160 recent frames so late keyframes are always included
                     if entry.1.len() < 160 {
-                        entry.1.push(sample.data);
+                        entry.1.push(sample.data.to_vec());
                     }
                 }
             }

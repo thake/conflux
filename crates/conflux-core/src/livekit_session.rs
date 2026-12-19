@@ -136,7 +136,9 @@ impl LiveKitSession {
                                     let ml_fwd = Arc::clone(&mid_labels_bg);
                                     tokio::spawn(async move {
                                         while let Some(mut sample) = sub_rx.recv().await {
-                                            if sample.label.is_none()
+                                            if sample.kind
+                                                != conflux_media::webrtc::WebRtcMediaKind::Audio
+                                                && sample.label.is_none()
                                                 && let Some(lbl) =
                                                     ml_fwd.read().await.get(&sample.mid)
                                             {
@@ -346,6 +348,8 @@ impl LiveKitSession {
         let (mut peer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
             audio: true,
             video: true,
+            screen_video: false,
+            screen_video_direction: None,
             direction: WebRtcDirection::SendOnly,
             bind_addr,
             audio_stream_id: Some("conflux-av-stream".into()),
@@ -356,7 +360,9 @@ impl LiveKitSession {
             verify_fingerprint: true,
             keyframe_flag: Some(Arc::clone(&self.keyframe_requested)),
             enable_bwe: true,
+            extended_vp8_descriptor: true,
             quality: Some(Arc::clone(&self.quality)),
+            stun_servers: Vec::new(),
         })
         .await
         .map_err(|e| CoreError::Media(e.to_string()))?;

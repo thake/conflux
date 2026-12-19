@@ -223,6 +223,25 @@ pub struct WhiteboardShape {
     pub kind: WhiteboardShapeKind,
 }
 
+mod opt_arc_bytes {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(
+        val: &Option<Arc<[u8]>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        val.as_deref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Arc<[u8]>>, D::Error> {
+        let opt = Option::<Vec<u8>>::deserialize(deserializer)?;
+        Ok(opt.map(Arc::from))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PresentationSlide {
     pub presentation_id: String,
@@ -230,7 +249,8 @@ pub struct PresentationSlide {
     pub page_num: u32,
     pub total_pages: u32,
     pub image_url: Option<String>,
-    pub image_bytes: Option<Vec<u8>>,
+    #[serde(with = "opt_arc_bytes")]
+    pub image_bytes: Option<Arc<[u8]>>,
     pub width: f64,
     pub height: f64,
     pub annotations: Vec<WhiteboardShape>,

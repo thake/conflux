@@ -5,6 +5,7 @@ members = [
     "crates/conflux-sfb-mock",
     "crates/conflux-livekit",
     "crates/conflux-bbb",
+    "crates/conflux-cms",
     "crates/conflux-cli",
     "crates/conflux-media",
     "crates/conflux-core",
@@ -17,6 +18,7 @@ default-members = [
     "crates/conflux-sfb-mock",
     "crates/conflux-livekit",
     "crates/conflux-bbb",
+    "crates/conflux-cms",
 ]
 
 [workspace.package]
@@ -28,6 +30,7 @@ license = "MIT OR Apache-2.0"
 conflux-sfb = { path = "crates/conflux-sfb" }
 conflux-livekit = { path = "crates/conflux-livekit" }
 conflux-bbb = { path = "crates/conflux-bbb" }
+conflux-cms = { path = "crates/conflux-cms" }
 conflux-media = { path = "crates/conflux-media" }
 conflux-core = { path = "crates/conflux-core" }
 

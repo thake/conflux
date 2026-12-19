@@ -107,7 +107,7 @@ impl TestPeer {
                     WebRtcMediaKind::Audio => {
                         let mut g = rx_a.lock().await;
                         if g.len() < 400 {
-                            g.push(sample.data);
+                            g.push(sample.data.to_vec());
                         }
                     }
                     WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
@@ -120,7 +120,7 @@ impl TestPeer {
                             .entry(key)
                             .or_insert_with(|| (sample.codec.clone(), Vec::new()));
                         if entry.1.len() < 120 {
-                            entry.1.push(sample.data);
+                            entry.1.push(sample.data.to_vec());
                         }
                     }
                 }

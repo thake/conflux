@@ -102,7 +102,7 @@ pub struct BbbPresentationSlide {
     pub page_num: u32,
     pub total_pages: u32,
     pub image_url: Option<String>,
-    pub image_bytes: Option<Vec<u8>>,
+    pub image_bytes: Option<Arc<[u8]>>,
     pub width: f64,
     pub height: f64,
     pub annotations: Vec<BbbWhiteboardShape>,
@@ -560,12 +560,10 @@ impl BbbClient {
                                     debug!(frame = %txt, "BBB GraphQL rx frame");
                                     if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                                         if v.get("type").and_then(Value::as_str) == Some("ping") {
+                                            const PONG_FRAME: &str =
+                                                r#"{"type":"pong","payload":{"message":"keepalive"}}"#;
                                             let _ = ws_sink
-                                                .send(Message::Text(
-                                                    json!({ "type": "pong", "payload": { "message": "keepalive" } })
-                                                        .to_string()
-                                                        .into(),
-                                                ))
+                                                .send(Message::Text(PONG_FRAME.into()))
                                                 .await;
                                             continue;
                                         }
@@ -1805,7 +1803,7 @@ async fn handle_graphql_frame(
                                 && sl.presentation_id == pres_id_bg
                                 && sl.page_num == page_num
                             {
-                                sl.image_bytes = Some(bytes);
+                                sl.image_bytes = Some(Arc::from(bytes));
                                 Some(sl.clone())
                             } else {
                                 None

@@ -2,8 +2,9 @@ use crate::error::{MediaError, Result};
 use crate::quality::{AdaptiveBitrateConfig, AdaptiveVideoQuality, parse_rtcp_video_feedback};
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use tracing::info;
 
 /// Configuration for a bidirectional SDES-SRTP (`AES_CM_128_HMAC_SHA1_80`) media stream.
@@ -26,6 +27,7 @@ pub struct SrtpAudioTransport {
     volume: gst::Element,
     speaker_volume: gst::Element,
     muted: bool,
+    muted_flag: Arc<AtomicBool>,
     speaker_muted: bool,
     rx_decoded_frames: Arc<AtomicU64>,
     start_instant: std::time::Instant,
@@ -309,12 +311,13 @@ impl SrtpAudioTransport {
 
         // Attach the protocol-independent AI speech denoiser (DeepFilterNet3 / RNNoise) on 48 kHz mono PCM
         // in live mode (skip on pure-sine synthetic loopback tests unless explicitly configured via DSP tests).
+        let muted_flag = Arc::new(AtomicBool::new(!test_loopback));
         if !test_loopback {
             crate::audio_dsp::attach_s16le_mono_48k_denoiser_probe(
                 &caps_48k_post,
                 audio_dsp,
                 Arc::clone(&dsp_stats),
-                None,
+                Some(Arc::clone(&muted_flag)),
                 skip_external,
             );
         }
@@ -377,6 +380,7 @@ impl SrtpAudioTransport {
             volume,
             speaker_volume,
             muted: !test_loopback,
+            muted_flag,
             speaker_muted: false,
             rx_decoded_frames,
             start_instant,
@@ -436,6 +440,7 @@ impl SrtpAudioTransport {
 
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
+        self.muted_flag.store(muted, Ordering::Relaxed);
         self.volume.set_property("mute", muted);
     }
 
@@ -757,7 +762,9 @@ impl SrtpVideoSender {
                 .property("is-live", true)
                 .property("caps", &rtp_caps)
                 .build()
-                .map_err(|_| MediaError::MissingElement("appsrc".into()))?;
+                .map_err(|_| MediaError::MissingElement("appsrc".into()))?
+                .downcast::<gst_app::AppSrc>()
+                .map_err(|_| MediaError::Pipeline("rtp_appsrc is not AppSrc".into()))?;
 
             pipeline
                 .add_many([
@@ -772,7 +779,7 @@ impl SrtpVideoSender {
                     &capsfilter,
                     &pay,
                     &handoff_sink,
-                    &rtp_appsrc,
+                    rtp_appsrc.upcast_ref(),
                     &srtpenc,
                     &udpsink,
                 ])
@@ -784,9 +791,9 @@ impl SrtpVideoSender {
                     .map_err(|e| MediaError::Pipeline(e.to_string()))?;
                 gst::Element::link_many([
                     &src,
-                    &conv,
-                    &scale,
                     &rate,
+                    &scale,
+                    &conv,
                     rgba_filter,
                     post_conv,
                     &raw_capsfilter,
@@ -794,7 +801,7 @@ impl SrtpVideoSender {
                 ])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             } else {
-                gst::Element::link_many([&src, &conv, &scale, &rate, &raw_capsfilter, &tee])
+                gst::Element::link_many([&src, &rate, &scale, &conv, &raw_capsfilter, &tee])
                     .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             }
             gst::Element::link_many([&tee, &enc_queue, &enc, &capsfilter, &pay, &handoff_sink])
@@ -900,7 +907,7 @@ impl SrtpVideoSender {
                             );
                         }
                         let pbuf = gst::Buffer::from_slice(pacsi_rtp);
-                        let _: gst::FlowReturn = appsrc.emit_by_name("push-buffer", &[&pbuf]);
+                        let _ = appsrc.push_buffer(pbuf);
 
                         // Forward all buffered H.264 RTP packets of this AU with monotonic sequence numbers
                         let last_idx = au_pkts.len().saturating_sub(1);
@@ -913,8 +920,7 @@ impl SrtpVideoSender {
                                 pkt[1] &= 0x7F;
                             }
                             let out_buf = gst::Buffer::from_slice(pkt);
-                            let _: gst::FlowReturn =
-                                appsrc.emit_by_name("push-buffer", &[&out_buf]);
+                            let _ = appsrc.push_buffer(out_buf);
                         }
                     }
                 }
@@ -944,9 +950,9 @@ impl SrtpVideoSender {
                     .map_err(|e| MediaError::Pipeline(e.to_string()))?;
                 gst::Element::link_many([
                     &src,
-                    &conv,
-                    &scale,
                     &rate,
+                    &scale,
+                    &conv,
                     rgba_filter,
                     post_conv,
                     &raw_capsfilter,
@@ -954,7 +960,7 @@ impl SrtpVideoSender {
                 ])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             } else {
-                gst::Element::link_many([&src, &conv, &scale, &rate, &raw_capsfilter, &tee])
+                gst::Element::link_many([&src, &rate, &scale, &conv, &raw_capsfilter, &tee])
                     .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             }
             gst::Element::link_many([&tee, &enc_queue, &enc, &capsfilter, &pay])

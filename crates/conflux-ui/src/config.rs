@@ -145,7 +145,7 @@ impl UserSettings {
 }
 
 /// Strips sensitive bearer/session query parameters (`access_token`, `sessionToken`,
-/// `checksum`, `password`, `token`, `secret`) from a URL before logging or persisting.
+/// `checksum`, `password`, `passcode`, `token`, `secret`) from a URL before logging or persisting.
 pub fn redact_url_secrets(raw: &str) -> String {
     let Some((base, rest)) = raw.split_once('?') else {
         return raw.to_string();
@@ -165,6 +165,7 @@ pub fn redact_url_secrets(raw: &str) -> String {
                     | "session_token"
                     | "checksum"
                     | "password"
+                    | "passcode"
                     | "token"
                     | "secret"
                     | "authtoken"
@@ -288,5 +289,16 @@ mod tests {
         let mut s = UserSettings::default();
         s.record_recent_meeting("livekit://lk.example.com/room?access_token=supersecret");
         assert_eq!(s.recent_meetings[0], "livekit://lk.example.com/room");
+
+        s.record_recent_meeting("https://example.com/en-US/meeting/5543327?passcode=9850559056");
+        assert_eq!(
+            s.recent_meetings[0],
+            "https://example.com/en-US/meeting/5543327"
+        );
+        s.record_recent_meeting("https://cms.example.com/invited.sf?id=10091500&secret=MySecret");
+        assert_eq!(
+            s.recent_meetings[0],
+            "https://cms.example.com/invited.sf?id=10091500"
+        );
     }
 }

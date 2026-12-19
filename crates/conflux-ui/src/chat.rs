@@ -106,29 +106,46 @@ pub(crate) fn make_participant_row(name: &str, role: &str) -> GtkBox {
 /// Converts plain chat text into safe Pango markup with auto-detected clickable
 /// URLs and email addresses using the `linkify` crate.
 pub(crate) fn linkify_pango_markup(text: &str) -> String {
-    let mut finder = linkify::LinkFinder::new();
-    finder.kinds(&[linkify::LinkKind::Url, linkify::LinkKind::Email]);
-    let mut out = String::with_capacity(text.len() + 32);
-    for span in finder.spans(text) {
-        let raw = span.as_str();
-        let escaped = glib::markup_escape_text(raw);
-        match span.kind() {
-            Some(linkify::LinkKind::Url) => {
-                let lower = raw.to_ascii_lowercase();
-                if lower.starts_with("http://") || lower.starts_with("https://") {
-                    out.push_str(&format!("<a href=\"{escaped}\">{escaped}</a>"));
-                } else {
-                    out.push_str(&escaped);
-                }
-            }
-            Some(linkify::LinkKind::Email) => {
-                out.push_str(&format!("<a href=\"mailto:{escaped}\">{escaped}</a>"));
-            }
-            None => out.push_str(&escaped),
-            _ => out.push_str(&escaped),
-        }
+    if !text.contains('.') && !text.contains('@') {
+        return glib::markup_escape_text(text).to_string();
     }
-    out
+    thread_local! {
+        static FINDER: linkify::LinkFinder = {
+            let mut f = linkify::LinkFinder::new();
+            f.kinds(&[linkify::LinkKind::Url, linkify::LinkKind::Email]);
+            f
+        };
+    }
+    FINDER.with(|finder| {
+        let mut out = String::with_capacity(text.len() + 32);
+        for span in finder.spans(text) {
+            let raw = span.as_str();
+            let escaped = glib::markup_escape_text(raw);
+            match span.kind() {
+                Some(linkify::LinkKind::Url) => {
+                    let lower = raw.to_ascii_lowercase();
+                    if lower.starts_with("http://") || lower.starts_with("https://") {
+                        out.push_str("<a href=\"");
+                        out.push_str(&escaped);
+                        out.push_str("\">");
+                        out.push_str(&escaped);
+                        out.push_str("</a>");
+                    } else {
+                        out.push_str(&escaped);
+                    }
+                }
+                Some(linkify::LinkKind::Email) => {
+                    out.push_str("<a href=\"mailto:");
+                    out.push_str(&escaped);
+                    out.push_str("\">");
+                    out.push_str(&escaped);
+                    out.push_str("</a>");
+                }
+                _ => out.push_str(&escaped),
+            }
+        }
+        out
+    })
 }
 
 pub(crate) fn update_typing_label(lbl: &Label, typing_users: &HashMap<String, std::time::Instant>) {

@@ -649,19 +649,10 @@ impl BbbBackend {
         let (audio_track, video_track) = session
             .publish_audio_and_video(&cam_stream_name, 640, 480, bind_addr)
             .await?;
-        let initial_pub_tx = session
+        let outbound_tx = session
             .publisher_outbound_tx()
             .await
             .ok_or_else(|| CoreError::Media("LiveKit publisher outbound_tx missing".into()))?;
-        let active_pub_tx = Arc::new(Mutex::new(initial_pub_tx));
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<WebRtcOutboundSample>(128);
-        let active_pub_router = Arc::clone(&active_pub_tx);
-        let router_task = tokio::spawn(async move {
-            while let Some(sample) = outbound_rx.recv().await {
-                let tx = active_pub_router.lock().await.clone();
-                let _ = tx.try_send(sample);
-            }
-        });
         let inbound_rx = session.subscribe_inbound_media();
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
         let bbb_client = self.client.clone();
@@ -822,7 +813,6 @@ impl BbbBackend {
                         }
                     }
                     WebRtcMediaCommand::Close => {
-                        router_task.abort();
                         if screen_announced {
                             let _ = bbb_client.camera_broadcast_stop(&screen_stream_name).await;
                         }

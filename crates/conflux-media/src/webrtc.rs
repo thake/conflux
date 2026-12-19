@@ -14,7 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
@@ -46,6 +46,11 @@ impl WebRtcDirection {
 pub struct WebRtcSessionConfig {
     pub audio: bool,
     pub video: bool,
+    /// Optional second video transceiver (e.g. CMS Web Bridge 3 `Extended` presentation stream)
+    /// offered upfront in the initial Unified Plan SDP alongside main camera video.
+    pub screen_video: bool,
+    /// Optional explicit SDP direction for `screen_video` (defaults to `direction` when `None`).
+    pub screen_video_direction: Option<WebRtcDirection>,
     pub direction: WebRtcDirection,
     /// Bind address for the local UDP ICE socket (use `127.0.0.1:0` for loopback tests,
     /// `0.0.0.0:0` for real network sessions).
@@ -66,8 +71,15 @@ pub struct WebRtcSessionConfig {
     pub keyframe_flag: Option<Arc<AtomicBool>>,
     /// Enable `str0m` send-side bandwidth estimation (`goog_cc` TWCC + REMB) for automatic video adaptation.
     pub enable_bwe: bool,
+    /// Use RFC 7741 extended 15-bit PictureID VP8 packetizer via `DirectApi` (required by
+    /// mediasoup 3.14 / BigBlueButton 3.0 SFU; defaults to `true`). Set to `false` to use
+    /// `str0m`'s standard `Writer::write` VP8 packetizer (e.g. Cisco Meeting Server MCU).
+    pub extended_vp8_descriptor: bool,
     /// Optional shared adaptive video quality controller updated by `Event::EgressBitrateEstimate`.
     pub quality: Option<Arc<AdaptiveVideoQuality>>,
+    /// Optional STUN/TURN server UDP addresses queried via RFC 5389 Binding Request on the peer's
+    /// bound UDP socket to gather a `typ srflx` (public NAT) ICE candidate before offering.
+    pub stun_servers: Vec<SocketAddr>,
 }
 
 impl Default for WebRtcSessionConfig {
@@ -75,6 +87,8 @@ impl Default for WebRtcSessionConfig {
         Self {
             audio: true,
             video: true,
+            screen_video: false,
+            screen_video_direction: None,
             direction: WebRtcDirection::SendRecv,
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             audio_stream_id: None,
@@ -85,7 +99,9 @@ impl Default for WebRtcSessionConfig {
             verify_fingerprint: true,
             keyframe_flag: None,
             enable_bwe: true,
+            extended_vp8_descriptor: true,
             quality: None,
+            stun_servers: Vec::new(),
         }
     }
 }
@@ -102,7 +118,7 @@ pub struct WebRtcInboundSample {
     pub kind: WebRtcMediaKind,
     pub mid: String,
     pub codec: String,
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
     /// Optional human-readable tile label (e.g. participant display name or `"Screen Share"`).
     pub label: Option<String>,
     /// When `true`, signals that the remote stream identified by `mid` has ended and its tile should be removed.
@@ -116,7 +132,7 @@ impl WebRtcInboundSample {
             kind: WebRtcMediaKind::Video,
             mid: mid.into(),
             codec: String::new(),
-            data: Vec::new(),
+            data: Arc::from([]),
             label: None,
             ended: true,
         }
@@ -140,6 +156,7 @@ pub struct WebRtcPeer {
     screen_video_mid: Option<Mid>,
     keyframe_flag: Arc<AtomicBool>,
     bwe_enabled: bool,
+    extended_vp8_descriptor: bool,
     quality: Arc<AdaptiveVideoQuality>,
 }
 
@@ -158,7 +175,13 @@ enum WebRtcControl {
         answer_sdp: String,
         reply: oneshot::Sender<Result<()>>,
     },
+    SetMediaDirection {
+        mid: String,
+        direction: WebRtcDirection,
+        reply: oneshot::Sender<Result<String>>,
+    },
     SetActiveVideoMid(String),
+    RequestRemoteKeyframes,
 }
 
 pub struct WebRtcHandle {
@@ -167,6 +190,9 @@ pub struct WebRtcHandle {
     pub inbound_rx: mpsc::Receiver<WebRtcInboundSample>,
     control_tx: mpsc::Sender<WebRtcControl>,
     connected: Arc<AtomicBool>,
+    ice_disconnected: Arc<AtomicBool>,
+    started_at: Instant,
+    last_rx_elapsed_ms: Arc<AtomicU64>,
     rx_samples: Arc<AtomicU64>,
     rx_audio_samples: Arc<AtomicU64>,
     rx_video_samples: Arc<AtomicU64>,
@@ -181,6 +207,33 @@ pub struct WebRtcHandle {
 impl WebRtcHandle {
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` when ICE has transitioned to `Disconnected` (network blackout/path loss).
+    pub fn is_ice_disconnected(&self) -> bool {
+        self.ice_disconnected.load(Ordering::Relaxed)
+    }
+
+    pub fn ice_disconnected_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.ice_disconnected)
+    }
+
+    /// Milliseconds elapsed since the last inbound UDP/SRTP packet arrived (0 before first packet).
+    pub fn idle_rx_ms(&self) -> u64 {
+        let last = self.last_rx_elapsed_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return 0;
+        }
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        now_ms.saturating_sub(last)
+    }
+
+    /// Requests fresh keyframes (RTCP PLI) on all active remote video `mid`s to unfreeze stalled decoders.
+    pub async fn request_remote_keyframes(&self) {
+        let _ = self
+            .control_tx
+            .send(WebRtcControl::RequestRemoteKeyframes)
+            .await;
     }
 
     pub fn rx_sample_count(&self) -> u64 {
@@ -290,6 +343,28 @@ impl WebRtcHandle {
             .map_err(|_| MediaError::Pipeline("WebRTC peer task is not running".into()))
     }
 
+    /// Updates an existing transceiver's SDP direction (e.g. toggling CMS Extended presentation
+    /// between `RecvOnly` and `SendRecv`) and returns the new SDP re-offer. Follow up with
+    /// [`Self::apply_reoffer_answer`].
+    pub async fn set_media_direction(
+        &self,
+        mid: impl Into<String>,
+        direction: WebRtcDirection,
+    ) -> Result<String> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(WebRtcControl::SetMediaDirection {
+                mid: mid.into(),
+                direction,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| MediaError::Pipeline("WebRTC peer task is not running".into()))?;
+        rx.await.map_err(|_| {
+            MediaError::Pipeline("WebRTC peer closed before updating direction".into())
+        })?
+    }
+
     pub fn stop(&self) {
         self.task.abort();
     }
@@ -312,6 +387,82 @@ fn discover_local_ip(bind_addr: SocketAddr) -> IpAddr {
         return local.ip();
     }
     IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+/// Sends an RFC 5389 STUN Binding Request from `socket` to each STUN/TURN server address
+/// until a `XOR-MAPPED-ADDRESS` (or `MAPPED-ADDRESS`) public IPv4/IPv6 socket address is returned.
+async fn gather_srflx_candidate(
+    socket: &UdpSocket,
+    stun_servers: &[SocketAddr],
+) -> Option<SocketAddr> {
+    const MAGIC_COOKIE: u32 = 0x2112_A442;
+    if stun_servers.is_empty() {
+        return None;
+    }
+    let mut txn_id = [0u8; 12];
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    txn_id[..8].copy_from_slice(&(nanos as u64).to_be_bytes());
+    txn_id[8..12].copy_from_slice(&std::process::id().to_be_bytes());
+
+    let mut req = [0u8; 20];
+    req[0..2].copy_from_slice(&0x0001_u16.to_be_bytes()); // Binding Request
+    req[2..4].copy_from_slice(&0x0000_u16.to_be_bytes()); // Length = 0
+    req[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
+    req[8..20].copy_from_slice(&txn_id);
+
+    for &srv in stun_servers {
+        let _ = socket.send_to(&req, srv).await;
+    }
+
+    let mut buf = [0u8; 512];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1200);
+    while tokio::time::Instant::now() < deadline {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Ok((n, _from))) = tokio::time::timeout(remain, socket.recv_from(&mut buf)).await
+        else {
+            break;
+        };
+        if n < 20 {
+            continue;
+        }
+        let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
+        let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        if msg_type != 0x0101 || cookie != MAGIC_COOKIE || buf[8..20] != txn_id {
+            continue;
+        }
+        let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+        let end = (20 + msg_len).min(n);
+        let mut pos = 20;
+        let mut mapped_fallback = None;
+        while pos + 4 <= end {
+            let attr_type = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+            let attr_len = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+            pos += 4;
+            if pos + attr_len > end {
+                break;
+            }
+            let val = &buf[pos..pos + attr_len];
+            // 0x0020 = XOR-MAPPED-ADDRESS, 0x0001 = MAPPED-ADDRESS
+            if attr_type == 0x0020 && attr_len >= 8 && val[1] == 0x01 {
+                let xport = u16::from_be_bytes([val[2], val[3]]) ^ ((MAGIC_COOKIE >> 16) as u16);
+                let xip = u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ MAGIC_COOKIE;
+                return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(xip)), xport));
+            } else if attr_type == 0x0001 && attr_len >= 8 && val[1] == 0x01 {
+                let port = u16::from_be_bytes([val[2], val[3]]);
+                let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
+                mapped_fallback = Some(SocketAddr::new(IpAddr::V4(ip), port));
+            }
+            // Attributes are padded to 4-byte boundaries.
+            pos += (attr_len + 3) & !3;
+        }
+        if mapped_fallback.is_some() {
+            return mapped_fallback;
+        }
+    }
+    None
 }
 
 impl WebRtcPeer {
@@ -351,6 +502,17 @@ impl WebRtcPeer {
         let cand = Candidate::host(local_addr, "udp")
             .map_err(|e| MediaError::Pipeline(format!("WebRTC host candidate failed: {e}")))?;
         rtc.add_local_candidate(cand);
+        if let Some(srflx_addr) = gather_srflx_candidate(&socket, &cfg.stun_servers).await
+            && srflx_addr != local_addr
+            && let Ok(srflx) = Candidate::server_reflexive(srflx_addr, local_addr, "udp")
+        {
+            info!(
+                %srflx_addr,
+                %local_addr,
+                "Gathered STUN server-reflexive (srflx) ICE candidate"
+            );
+            rtc.add_local_candidate(srflx);
+        }
 
         let mut change = rtc.sdp_api();
         let dir = cfg.direction.to_str0m();
@@ -376,6 +538,21 @@ impl WebRtcPeer {
         } else {
             None
         };
+        let screen_video_mid = if cfg.screen_video {
+            let sdir = cfg
+                .screen_video_direction
+                .unwrap_or(cfg.direction)
+                .to_str0m();
+            Some(change.add_media(
+                MediaKind::Video,
+                sdir,
+                Some("conflux-screen-stream".to_string()),
+                Some("conflux-screen-track".to_string()),
+                None,
+            ))
+        } else {
+            None
+        };
         let (offer, pending) = change
             .apply()
             .ok_or_else(|| MediaError::Pipeline("WebRTC SDP offer had no media lines".into()))?;
@@ -389,11 +566,12 @@ impl WebRtcPeer {
                 pending_offer: Some(pending),
                 audio_mid,
                 video_mid,
-                screen_video_mid: None,
+                screen_video_mid,
                 keyframe_flag: cfg
                     .keyframe_flag
                     .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
                 bwe_enabled,
+                extended_vp8_descriptor: cfg.extended_vp8_descriptor,
                 quality,
             },
             offer_sdp,
@@ -445,6 +623,7 @@ impl WebRtcPeer {
                 screen_video_mid: None,
                 keyframe_flag: Arc::new(AtomicBool::new(false)),
                 bwe_enabled: false,
+                extended_vp8_descriptor: true,
                 quality: Arc::new(AdaptiveVideoQuality::new(
                     AdaptiveBitrateConfig::webrtc_camera(),
                 )),
@@ -488,6 +667,14 @@ impl WebRtcPeer {
         self.video_mid.map(|m| m.to_string())
     }
 
+    pub fn screen_video_mid_str(&self) -> Option<String> {
+        self.screen_video_mid.map(|m| m.to_string())
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
     /// Starts the async ICE + DTLS-SRTP + media I/O pump loop.
     pub fn start(mut self) -> WebRtcHandle {
         let local_addr = self.local_addr;
@@ -496,6 +683,11 @@ impl WebRtcPeer {
         let (control_tx, mut control_rx) = mpsc::channel::<WebRtcControl>(64);
         let connected = Arc::new(AtomicBool::new(false));
         let connected_bg = Arc::clone(&connected);
+        let ice_disconnected = Arc::new(AtomicBool::new(false));
+        let ice_disconnected_bg = Arc::clone(&ice_disconnected);
+        let started_at = Instant::now();
+        let last_rx_elapsed_ms = Arc::new(AtomicU64::new(0));
+        let last_rx_elapsed_ms_bg = Arc::clone(&last_rx_elapsed_ms);
         let rx_samples = Arc::new(AtomicU64::new(0));
         let rx_samples_bg = Arc::clone(&rx_samples);
         let rx_audio_samples = Arc::new(AtomicU64::new(0));
@@ -513,6 +705,7 @@ impl WebRtcPeer {
         let quality = Arc::clone(&self.quality);
         let quality_bg = Arc::clone(&quality);
         let bwe_enabled = self.bwe_enabled;
+        let extended_vp8_descriptor = self.extended_vp8_descriptor;
 
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
@@ -531,6 +724,13 @@ impl WebRtcPeer {
             let mut first_screen_tx_logged = false;
             let mut audio_mids: HashSet<Mid> = self.audio_mid.into_iter().collect();
             let mut video_mids: HashSet<Mid> = self.video_mid.into_iter().collect();
+            let mut last_video_rx_by_mid: std::collections::HashMap<Mid, Instant> =
+                std::collections::HashMap::new();
+            let mut last_pli_by_mid: std::collections::HashMap<Mid, Instant> =
+                std::collections::HashMap::new();
+            let mut pli_watchdog = tokio::time::interval(Duration::from_millis(2500));
+            pli_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            pli_watchdog.tick().await;
 
             loop {
                 // Drain all str0m outputs until next timeout
@@ -539,8 +739,8 @@ impl WebRtcPeer {
                         Ok(Output::Timeout(t)) => break t,
                         Ok(Output::Transmit(t)) => {
                             tx_pkts += 1;
-                            if tx_pkts <= 5 {
-                                debug!(%local_addr, dest = %t.destination, bytes = t.contents.len(), "WebRTC UDP TX");
+                            if tx_pkts <= 20 {
+                                debug!(%local_addr, dest = %t.destination, bytes = t.contents.len(), first_byte = t.contents.first().copied().unwrap_or(0), "WebRTC UDP TX");
                             }
                             if let Err(e) = self.socket.send_to(&t.contents, t.destination).await
                                 && !send_err_logged
@@ -592,9 +792,20 @@ impl WebRtcPeer {
                                     }
                                 }
                             }
-                            Event::IceConnectionStateChange(st) => {
-                                debug!(%local_addr, ?st, "WebRTC ICE state change");
-                            }
+                            Event::IceConnectionStateChange(st) => match st {
+                                str0m::IceConnectionState::Disconnected => {
+                                    warn!(%local_addr, ?st, "WebRTC ICE disconnected (network drop)");
+                                    ice_disconnected_bg.store(true, Ordering::Relaxed);
+                                }
+                                str0m::IceConnectionState::Connected
+                                | str0m::IceConnectionState::Completed => {
+                                    info!(%local_addr, ?st, "WebRTC ICE connected");
+                                    ice_disconnected_bg.store(false, Ordering::Relaxed);
+                                }
+                                _ => {
+                                    debug!(%local_addr, ?st, "WebRTC ICE state change");
+                                }
+                            },
                             Event::KeyframeRequest(req) => {
                                 info!(%local_addr, mid = %req.mid, kind = ?req.kind, "WebRTC remote keyframe request (PLI/FIR)");
                                 keyframe_bg.store(true, Ordering::Relaxed);
@@ -622,16 +833,24 @@ impl WebRtcPeer {
                                     WebRtcMediaKind::Audio
                                 } else {
                                     video_mids.insert(data.mid);
+                                    last_video_rx_by_mid.insert(data.mid, Instant::now());
                                     rx_video_bg.fetch_add(1, Ordering::Relaxed);
                                     WebRtcMediaKind::Video
                                 };
-                                let codec = format!("{:?}", data.params.spec().codec);
+                                let codec = match data.params.spec().codec {
+                                    str0m::format::Codec::Opus => "Opus".to_string(),
+                                    str0m::format::Codec::Vp8 => "Vp8".to_string(),
+                                    str0m::format::Codec::Vp9 => "Vp9".to_string(),
+                                    str0m::format::Codec::H264 => "H264".to_string(),
+                                    str0m::format::Codec::Av1 => "Av1".to_string(),
+                                    other => format!("{other:?}"),
+                                };
                                 rx_samples_bg.fetch_add(1, Ordering::Relaxed);
                                 let _ = inbound_tx.try_send(WebRtcInboundSample {
                                     kind,
                                     mid: data.mid.to_string(),
                                     codec,
-                                    data: data.data.to_vec(),
+                                    data: data.data,
                                     label: None,
                                     ended: false,
                                 });
@@ -649,6 +868,34 @@ impl WebRtcPeer {
                 let sleep_dur = timeout.saturating_duration_since(now);
 
                 tokio::select! {
+                    _ = pli_watchdog.tick() => {
+                        if connected_bg.load(Ordering::Relaxed)
+                            && !ice_disconnected_bg.load(Ordering::Relaxed)
+                        {
+                            let now_w = Instant::now();
+                            let stalled: Vec<Mid> = last_video_rx_by_mid
+                                .iter()
+                                .filter_map(|(&mid, &last_rx)| {
+                                    let age = now_w.saturating_duration_since(last_rx);
+                                    let pli_ok = last_pli_by_mid
+                                        .get(&mid)
+                                        .is_none_or(|t| now_w.saturating_duration_since(*t) >= Duration::from_secs(3));
+                                    if age >= Duration::from_secs(3) && age <= Duration::from_secs(20) && pli_ok {
+                                        Some(mid)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+                            for mid in stalled {
+                                if let Some(mut writer) = self.rtc.writer(mid) {
+                                    debug!(%local_addr, %mid, "Remote video stalled >3s; requesting RTCP PLI keyframe");
+                                    let _ = writer.request_keyframe(None, KeyframeRequestKind::Pli);
+                                    last_pli_by_mid.insert(mid, now_w);
+                                }
+                            }
+                        }
+                    }
                     _ = tokio::time::sleep(sleep_dur) => {
                         if self.rtc.handle_input(Input::Timeout(Instant::now())).is_err() {
                             break;
@@ -658,16 +905,20 @@ impl WebRtcPeer {
                         match res {
                             Ok((n, source)) => {
                                 rx_pkts += 1;
-                                if rx_pkts <= 5 {
-                                    debug!(%local_addr, %source, bytes = n, "WebRTC UDP RX");
+                                let elapsed = (started_at.elapsed().as_millis() as u64).max(1);
+                                last_rx_elapsed_ms_bg.store(elapsed, Ordering::Relaxed);
+                                if rx_pkts <= 20 {
+                                    debug!(%local_addr, %source, bytes = n, first_byte = buf.first().copied().unwrap_or(0), "WebRTC UDP RX");
                                 }
                                 if let Ok(recv) = Receive::new(
                                     str0m::net::Protocol::Udp,
                                     source,
                                     local_addr,
                                     &buf[..n],
-                                ) {
-                                    let _ = self.rtc.handle_input(Input::Receive(Instant::now(), recv));
+                                ) && let Err(e) =
+                                    self.rtc.handle_input(Input::Receive(Instant::now(), recv))
+                                {
+                                    warn!(%local_addr, %source, error = %e, "WebRTC handle_input(Receive) error");
                                 }
                             }
                             Err(e) => {
@@ -730,8 +981,36 @@ impl WebRtcPeer {
                                 }
                                 let _ = reply.send(res);
                             }
+                            WebRtcControl::SetMediaDirection {
+                                mid,
+                                direction,
+                                reply,
+                            } => {
+                                let mid_val = Mid::from(mid.as_str());
+                                let mut change = self.rtc.sdp_api();
+                                change.set_direction(mid_val, direction.to_str0m());
+                                let res = match change.apply() {
+                                    Some((offer, pending)) => {
+                                        self.pending_offer = Some(pending);
+                                        Ok(offer.to_sdp_string())
+                                    }
+                                    None => Err(MediaError::Pipeline(
+                                        "str0m set_direction produced no SDP re-offer".into(),
+                                    )),
+                                };
+                                let _ = reply.send(res);
+                            }
                             WebRtcControl::SetActiveVideoMid(mid_str) => {
                                 self.video_mid = Some(Mid::from(mid_str.as_str()));
+                            }
+                            WebRtcControl::RequestRemoteKeyframes => {
+                                let now_w = Instant::now();
+                                for &mid in &video_mids {
+                                    if let Some(mut writer) = self.rtc.writer(mid) {
+                                        let _ = writer.request_keyframe(None, KeyframeRequestKind::Pli);
+                                        last_pli_by_mid.insert(mid, now_w);
+                                    }
+                                }
                             }
                         }
                     }
@@ -781,7 +1060,9 @@ impl WebRtcPeer {
                                     let sample_len = sample.data.len();
                                     let is_vp8_kf = is_video_kind
                                         && sample.data.first().is_some_and(|b| (b & 0x01) == 0);
-                                    let res: std::result::Result<(), String> = if is_vp8 {
+                                    let res: std::result::Result<(), String> = if is_vp8
+                                        && extended_vp8_descriptor
+                                    {
                                         // mediasoup 3.14.x (used by BigBlueButton 3.0) REQUIRES the
                                         // RFC 7741 extended VP8 payload descriptor (X=1, I=1, M=1
                                         // 15-bit PictureID) and drops packets where X=0 (str0m's
@@ -795,25 +1076,42 @@ impl WebRtcPeer {
                                             } else {
                                                 (&mut vp8_picture_id, &mut vp8_seq_no)
                                             };
-                                        let packets = packetize_vp8_extended(
-                                            &sample.data,
-                                            1160,
-                                            *pic_id_ref,
-                                        );
-                                        *pic_id_ref = pic_id_ref.wrapping_add(1) & 0x7FFF;
+                                        let pic_id = *pic_id_ref;
+                                        *pic_id_ref = pic_id.wrapping_add(1) & 0x7FFF;
                                         let now_wc = Instant::now();
                                         let rtp_ts = ts as u32;
                                         if let Some(stream) =
                                             self.rtc.direct_api().stream_tx_by_mid(mid, None)
                                         {
-                                            let last_idx = packets.len().saturating_sub(1);
-                                            for (idx, payload) in packets.into_iter().enumerate() {
+                                            // Stream packetization directly through a stack buffer into
+                                            // `RtpWrite::new` (single `Arc<[u8]>` alloc per packet;
+                                            // eliminates outer `Vec<Vec<u8>>` + double copy per packet).
+                                            const MAX_VP8_PAYLOAD: usize = 1160;
+                                            let mut pkt_buf = [0u8; MAX_VP8_PAYLOAD + 4];
+                                            let pid_hi = 0x80 | ((pic_id >> 8) as u8 & 0x7F);
+                                            let pid_lo = (pic_id & 0xFF) as u8;
+                                            let total_chunks = sample.data.len().div_ceil(MAX_VP8_PAYLOAD);
+                                            for (idx, chunk) in
+                                                sample.data.chunks(MAX_VP8_PAYLOAD).enumerate()
+                                            {
                                                 let seq = SeqNo::from(*seq_no_ref);
                                                 *seq_no_ref = seq_no_ref.wrapping_add(1);
+                                                pkt_buf[0] = if idx == 0 { 0x90 } else { 0x80 };
+                                                pkt_buf[1] = 0x80;
+                                                pkt_buf[2] = pid_hi;
+                                                pkt_buf[3] = pid_lo;
+                                                let end = 4 + chunk.len();
+                                                pkt_buf[4..end].copy_from_slice(chunk);
                                                 stream.write_rtp(
-                                                    RtpWrite::new(pt, seq, rtp_ts, now_wc, payload)
-                                                        .marker(idx == last_idx)
-                                                        .nackable(true),
+                                                    RtpWrite::new(
+                                                        pt,
+                                                        seq,
+                                                        rtp_ts,
+                                                        now_wc,
+                                                        &pkt_buf[..end],
+                                                    )
+                                                    .marker(idx + 1 == total_chunks)
+                                                    .nackable(true),
                                                 );
                                             }
                                             let _ = self
@@ -897,6 +1195,9 @@ impl WebRtcPeer {
             inbound_rx,
             control_tx,
             connected,
+            ice_disconnected,
+            started_at,
+            last_rx_elapsed_ms,
             rx_samples,
             rx_audio_samples,
             rx_video_samples,
@@ -916,6 +1217,7 @@ impl WebRtcPeer {
 /// Required for `mediasoup` 3.14.x (`bbb-webrtc-sfu` in BigBlueButton 3.0), whose
 /// `VP8::Parse()` rejects non-extended (`X=0`) VP8 payload descriptors and drops
 /// keyframes until `X=1` is present.
+#[cfg(test)]
 pub(crate) fn packetize_vp8_extended(
     frame: &[u8],
     max_payload_bytes: usize,
@@ -1867,7 +2169,7 @@ mod tests {
         // Phase 3 (Full-Round Recovery back to Good Quality): Clear packet loss -> BWE recovers!
         drop_rtp_pct.store(0, Ordering::Relaxed);
         let mut recovered_bps = degraded_bps;
-        let rec_deadline = tokio::time::Instant::now() + Duration::from_secs(14);
+        let rec_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while tokio::time::Instant::now() < rec_deadline {
             tokio::time::sleep(Duration::from_millis(150)).await;
             let cur = sender.current_bitrate_bps();

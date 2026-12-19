@@ -24,7 +24,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              Supported protocols:\n  \
                - Skype for Business Server 2019 (https://..., lync15://..., sfb://...)\n  \
                - BigBlueButton 3.0 / 4.0 (Greenlight & sessionToken URLs, LiveKit & SFU)\n  \
-               - LiveKit Meet (livekit://..., wss://.../rtc?access_token=..., https://meet.livekit.io/...)\n\n\
+               - LiveKit Meet (livekit://..., wss://.../rtc?access_token=..., https://meet.livekit.io/...)\n  \
+               - Cisco Meeting Server Web Bridge 3 (https://.../invited.sf?id=...&secret=..., https://.../en-US/meeting/<id>?passcode=...)\n\n\
              Options:\n  \
                -h, --help                 Show this help message and exit\n  \
                -V, --version              Show version and exit\n  \

@@ -1,8 +1,8 @@
 use crate::error::{Result, SfbError};
 use crate::media_negotiation::MediaRelayAccessToken;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
-use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -142,9 +142,10 @@ struct CallbackState {
     srtp_rx_packets: Arc<AtomicU64>,
     video_srtp_rx_packets: Arc<AtomicU64>,
     video_rtcp_rx_packets: Arc<AtomicU64>,
-    gst_rx_addr: Mutex<Option<SocketAddr>>,
-    video_gst_rx_addr: Mutex<Option<SocketAddr>>,
-    video_rtcp_gst_rx_addr: Mutex<Option<SocketAddr>>,
+    /// Loopback destination ports (`127.0.0.1:<port>`, `0` = unset) for lock-free per-packet RX forwarding.
+    gst_rx_port: AtomicU16,
+    video_gst_rx_port: AtomicU16,
+    video_rtcp_gst_rx_port: AtomicU16,
     fwd_sock: StdUdpSocket,
 }
 
@@ -229,9 +230,9 @@ extern "C" fn on_nice_recv(
                     "libnice inbound VIDEO SRTCP packet"
                 );
             }
-            if let Ok(guard) = cb.video_rtcp_gst_rx_addr.lock()
-                && let Some(target) = *guard
-            {
+            let port = cb.video_rtcp_gst_rx_port.load(Ordering::Acquire);
+            if port != 0 {
+                let target = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
                 let _ = cb.fwd_sock.send_to(data, target);
             }
         }
@@ -254,9 +255,9 @@ extern "C" fn on_nice_recv(
                 "libnice inbound VIDEO SRTP packet"
             );
         }
-        if let Ok(guard) = cb.video_gst_rx_addr.lock()
-            && let Some(target) = *guard
-        {
+        let port = cb.video_gst_rx_port.load(Ordering::Acquire);
+        if port != 0 {
+            let target = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
             let _ = cb.fwd_sock.send_to(data, target);
         }
     } else {
@@ -272,9 +273,9 @@ extern "C" fn on_nice_recv(
                 "libnice inbound AUDIO SRTP packet"
             );
         }
-        if let Ok(guard) = cb.gst_rx_addr.lock()
-            && let Some(target) = *guard
-        {
+        let port = cb.gst_rx_port.load(Ordering::Acquire);
+        if port != 0 {
+            let target = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
             let _ = cb.fwd_sock.send_to(data, target);
         }
     }
@@ -390,9 +391,9 @@ impl NiceIceSession {
                 srtp_rx_packets: Arc::clone(&srtp_rx_packets),
                 video_srtp_rx_packets: Arc::clone(&video_srtp_rx_packets),
                 video_rtcp_rx_packets: Arc::clone(&video_rtcp_rx_packets),
-                gst_rx_addr: Mutex::new(None),
-                video_gst_rx_addr: Mutex::new(None),
-                video_rtcp_gst_rx_addr: Mutex::new(None),
+                gst_rx_port: AtomicU16::new(0),
+                video_gst_rx_port: AtomicU16::new(0),
+                video_rtcp_gst_rx_port: AtomicU16::new(0),
                 fwd_sock,
             });
             let cb_addr = Box::into_raw(cb_box) as usize;
@@ -799,9 +800,7 @@ impl NiceIceSession {
     ) -> Result<SocketAddr> {
         unsafe {
             let cb = &*self.cb_state;
-            if let Ok(mut guard) = cb.gst_rx_addr.lock() {
-                *guard = Some(gst_rx_addr);
-            }
+            cb.gst_rx_port.store(gst_rx_addr.port(), Ordering::Release);
         }
         self.apply_remote_section(self.stream_id, remote_sdp, "audio")?;
 
@@ -860,9 +859,8 @@ impl NiceIceSession {
         };
         unsafe {
             let cb = &*self.cb_state;
-            if let Ok(mut guard) = cb.video_gst_rx_addr.lock() {
-                *guard = Some(video_gst_rx_addr);
-            }
+            cb.video_gst_rx_port
+                .store(video_gst_rx_addr.port(), Ordering::Release);
         }
         self.apply_remote_section(vid_sid, remote_sdp, "video")?;
 
@@ -919,9 +917,8 @@ impl NiceIceSession {
         };
         unsafe {
             let cb = &*self.cb_state;
-            if let Ok(mut guard) = cb.video_rtcp_gst_rx_addr.lock() {
-                *guard = Some(video_rtcp_gst_rx_addr);
-            }
+            cb.video_rtcp_gst_rx_port
+                .store(video_rtcp_gst_rx_addr.port(), Ordering::Release);
         }
         let rtcp_bridge_sock = UdpSocket::bind("127.0.0.1:0").await.map_err(|e| {
             SfbError::MediaNegotiation(format!("nice video rtcp bridge bind failed: {e}"))

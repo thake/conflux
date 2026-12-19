@@ -1000,22 +1000,19 @@ pub fn build_ui(
                 };
                 (s, mu, m.ptt_active, lv)
             };
-            mic_bar_sp.set_fraction(level);
+            if mic_bar_sp.is_mapped() {
+                mic_bar_sp.set_fraction(level);
+            }
             let mut prev = was_speaking.borrow_mut();
             if *prev != speaking {
                 *prev = speaking;
                 set_self_pip_speaking(&pip_frame_sp, speaking);
                 if !is_muted && !ptt_active {
-                    set_dock_btn_state(
-                        &mic_btn_sp,
-                        "audio-input-microphone-symbolic",
-                        "Mic",
-                        if speaking {
-                            DockStyle::Speaking
-                        } else {
-                            DockStyle::Normal
-                        },
-                    );
+                    if speaking {
+                        mic_btn_sp.add_css_class("dock-btn-speaking");
+                    } else {
+                        mic_btn_sp.remove_css_class("dock-btn-speaking");
+                    }
                 }
             }
             glib::ControlFlow::Continue
@@ -1070,6 +1067,9 @@ pub fn build_ui(
             let mut m = media_t.borrow_mut();
             let now = std::time::Instant::now();
             for entry in &m.breakout_timers {
+                if !entry.meta_label.is_mapped() {
+                    continue;
+                }
                 let rem_text = if let Some(deadline) = entry.deadline {
                     let rem = deadline.saturating_duration_since(now).as_secs();
                     format!("{} left", format_breakout_countdown(rem))
@@ -1110,51 +1110,54 @@ pub fn build_ui(
                     status_badge_t.set_text(&format!("{:02}:{:02}", mins, rem));
                 }
             }
-            stats_conn_t.set_text(&format!("Status: {}", m.last_media_detail));
-            if let Some(a) = m.srtp_audio.as_ref() {
-                stats_audio_t.set_text(&format!(
-                    "Audio: G.722 · {} frames rx · AEC/NS: {}",
-                    a.rx_decoded_frames(),
-                    if a.aec_enabled() { "On" } else { "Off" }
-                ));
-            } else if let Some(w) = m.webrtc_mic.as_ref() {
-                stats_audio_t.set_text(&format!(
-                    "Audio: WebRTC Opus · {} pkts tx{}",
-                    w.sent_packet_count(),
-                    if w.is_muted() { " (muted)" } else { "" }
-                ));
-            } else {
-                stats_audio_t.set_text("Audio: Idle");
-            }
-            let ssrcs: Vec<String> = m.remote_tiles.iter().map(|t| t.ssrc.to_string()).collect();
-            let tx_quality_str = m
-                .webrtc_quality
-                .as_ref()
-                .or(m.srtp_video_quality.as_ref())
-                .map(|q| format!(" · Tx: {}", q.summary()))
-                .unwrap_or_default();
-            if ssrcs.is_empty() {
-                stats_video_t.set_text(&format!("Video: 0 remote streams{tx_quality_str}"));
-            } else {
-                stats_video_t.set_text(&format!(
-                    "Video: {} remote stream(s) [SSRC {}]{tx_quality_str}",
-                    ssrcs.len(),
-                    ssrcs.join(", ")
-                ));
-            }
-            if m.rdp_active {
-                let res = m
-                    .rdp_resolution
-                    .map(|(w, h)| format!("{w}x{h}"))
-                    .unwrap_or_else(|| "active".into());
-                stats_screen_t.set_text(&format!(
-                    "Screen Share: {res} ({}% zoom)",
-                    (m.screen_zoom * 100.0).round() as i32
-                ));
-            } else if m.screen_capture.is_some() {
-                stats_screen_t.set_text("Screen Share: Sharing your screen (16bpp RLE)");
-            } else {
-                stats_screen_t.set_text("Screen Share: Inactive");
+            if stats_conn_t.is_mapped() {
+                stats_conn_t.set_text(&format!("Status: {}", m.last_media_detail));
+                if let Some(a) = m.srtp_audio.as_ref() {
+                    stats_audio_t.set_text(&format!(
+                        "Audio: G.722 · {} frames rx · AEC/NS: {}",
+                        a.rx_decoded_frames(),
+                        if a.aec_enabled() { "On" } else { "Off" }
+                    ));
+                } else if let Some(w) = m.webrtc_mic.as_ref() {
+                    stats_audio_t.set_text(&format!(
+                        "Audio: WebRTC Opus · {} pkts tx{}",
+                        w.sent_packet_count(),
+                        if w.is_muted() { " (muted)" } else { "" }
+                    ));
+                } else {
+                    stats_audio_t.set_text("Audio: Idle");
+                }
+                let ssrcs: Vec<String> =
+                    m.remote_tiles.iter().map(|t| t.ssrc.to_string()).collect();
+                let tx_quality_str = m
+                    .webrtc_quality
+                    .as_ref()
+                    .or(m.srtp_video_quality.as_ref())
+                    .map(|q| format!(" · Tx: {}", q.summary()))
+                    .unwrap_or_default();
+                if ssrcs.is_empty() {
+                    stats_video_t.set_text(&format!("Video: 0 remote streams{tx_quality_str}"));
+                } else {
+                    stats_video_t.set_text(&format!(
+                        "Video: {} remote stream(s) [SSRC {}]{tx_quality_str}",
+                        ssrcs.len(),
+                        ssrcs.join(", ")
+                    ));
+                }
+                if m.rdp_active {
+                    let res = m
+                        .rdp_resolution
+                        .map(|(w, h)| format!("{w}x{h}"))
+                        .unwrap_or_else(|| "active".into());
+                    stats_screen_t.set_text(&format!(
+                        "Screen Share: {res} ({}% zoom)",
+                        (m.screen_zoom * 100.0).round() as i32
+                    ));
+                } else if m.screen_capture.is_some() {
+                    stats_screen_t.set_text("Screen Share: Sharing your screen (16bpp RLE)");
+                } else {
+                    stats_screen_t.set_text("Screen Share: Inactive");
+                }
             }
             glib::ControlFlow::Continue
         });
@@ -2612,20 +2615,25 @@ pub fn build_ui(
                         ConferenceEvent::PresentationUpdated(slide) => {
                             if let Some(tex) = render_presentation_slide_texture(&slide) {
                                 video_picture.set_paintable(Some(&tex));
-                                {
+                                let needs_rebuild = {
                                     let mut m = media.borrow_mut();
+                                    let was_wb = m.rdp_active && m.stage_is_whiteboard;
+                                    let new_res = Some((slide.width as u32, slide.height as u32));
+                                    let res_changed = m.rdp_resolution != new_res;
                                     m.rdp_active = true;
                                     m.stage_is_whiteboard = true;
-                                    m.rdp_resolution =
-                                        Some((slide.width as u32, slide.height as u32));
+                                    m.rdp_resolution = new_res;
+                                    !was_wb || (res_changed && m.screen_zoom > 1.05)
+                                };
+                                if needs_rebuild {
+                                    rebuild_stage(
+                                        &stage_container,
+                                        &video_picture,
+                                        &local_preview_for_loop,
+                                        &media,
+                                        &layout_btn_for_loop,
+                                    );
                                 }
-                                rebuild_stage(
-                                    &stage_container,
-                                    &video_picture,
-                                    &local_preview_for_loop,
-                                    &media,
-                                    &layout_btn_for_loop,
-                                );
                             }
                         }
                         ConferenceEvent::PresentationCleared => {
@@ -3491,7 +3499,11 @@ pub fn build_ui(
                             );
                         }
                     }
-                    UiMsg::RdpScreenFrame(frame) => {
+                    UiMsg::RdpScreenFrameReady { slot, pending } => {
+                        pending.store(false, std::sync::atomic::Ordering::Release);
+                        let Some(frame) = slot.lock().ok().and_then(|mut g| g.take()) else {
+                            continue;
+                        };
                         let Some(stride_u32) = frame.width.checked_mul(4) else {
                             continue;
                         };
@@ -4439,9 +4451,26 @@ pub fn build_ui(
                                 let (viewer_tx, mut viewer_rx) =
                                     tokio::sync::mpsc::channel::<RdpFrame>(8);
                                 let tx_fwd = tx.clone();
+                                // Latest-only coalescing slot so stale 8.3 MB RDP frames are dropped
+                                // immediately instead of queuing unboundedly in `ui_tx`.
+                                let latest_slot: Arc<std::sync::Mutex<Option<RdpFrame>>> =
+                                    Arc::new(std::sync::Mutex::new(None));
+                                let pending_flag =
+                                    Arc::new(std::sync::atomic::AtomicBool::new(false));
                                 let fwd = tokio::spawn(async move {
                                     while let Some(frame) = viewer_rx.recv().await {
-                                        if tx_fwd.send(UiMsg::RdpScreenFrame(frame)).await.is_err()
+                                        if let Ok(mut g) = latest_slot.lock() {
+                                            *g = Some(frame);
+                                        }
+                                        if !pending_flag
+                                            .swap(true, std::sync::atomic::Ordering::AcqRel)
+                                            && tx_fwd
+                                                .send(UiMsg::RdpScreenFrameReady {
+                                                    slot: Arc::clone(&latest_slot),
+                                                    pending: Arc::clone(&pending_flag),
+                                                })
+                                                .await
+                                                .is_err()
                                         {
                                             break;
                                         }
@@ -6553,6 +6582,7 @@ pub fn build_ui(
             let viewer_only = std::env::var("CONFLUX_BBB_VIEWER_ONLY").is_ok();
             let test_lk_media = std::env::var("CONFLUX_BBB_TEST_LIVEKIT_MEDIA").is_ok();
             let standalone_livekit = std::env::var("CONFLUX_LIVEKIT_UI_E2E").is_ok();
+            let cms_ui_e2e = std::env::var("CONFLUX_CMS_UI_E2E").is_ok();
             let expect_fail = std::env::var("CONFLUX_UI_EXPECT_FAIL").ok();
 
             if let Some(expected_mode) = expect_fail {
@@ -6914,18 +6944,302 @@ pub fn build_ui(
                 return;
             }
 
-            info!("[bbb-e2e] Step 1: Probing BigBlueButton 3.0+/4.0 URL...");
+            if cms_ui_e2e {
+                info!("[cms-ui-e2e] Step 1: Probing Cisco Meeting Server URL...");
+                probe_btn_b.emit_clicked();
+                for _ in 0..50 {
+                    tick().await;
+                    if join_status_b.text().contains("Cisco Meeting Server") {
+                        break;
+                    }
+                }
+                if !join_status_b.text().contains("Cisco Meeting Server") {
+                    fail(&format!(
+                        "Expected Cisco Meeting Server probe summary, got '{}'",
+                        join_status_b.text()
+                    ));
+                }
+
+                info!("[cms-ui-e2e] Step 2: Joining Cisco Meeting Server room...");
+                join_btn_b.emit_clicked();
+                for _ in 0..80 {
+                    tick().await;
+                    if stack_b.visible_child_name().as_deref() == Some("meeting") {
+                        break;
+                    }
+                }
+                if stack_b.visible_child_name().as_deref() != Some("meeting") {
+                    fail(&format!(
+                        "Did not enter 'meeting' view on CMS join (status='{}')",
+                        join_status_b.text()
+                    ));
+                }
+                for _ in 0..60 {
+                    tick().await;
+                    if media_b.borrow().webrtc_mic.is_some()
+                        && media_b.borrow().webrtc_outbound_tx.is_some()
+                    {
+                        break;
+                    }
+                }
+                if media_b.borrow().webrtc_mic.is_none() {
+                    fail("CMS WebRTC mic did not initialize in GTK4 UI");
+                }
+
+                // Capability-driven UI assertions: CMS exposes Raise Hand + Chat, NOT Breakouts or Polls
+                if breakouts_dock_b.property::<bool>("visible") {
+                    fail("Breakouts dock button must be hidden for Cisco Meeting Server");
+                }
+                if polls_dock_b.property::<bool>("visible") {
+                    fail("Polls dock button must be hidden for Cisco Meeting Server");
+                }
+                if !raise_hand_b.get_visible() {
+                    fail("Raise Hand button must be visible for Cisco Meeting Server");
+                }
+                // Exercise Raise Hand toggle
+                raise_hand_b.emit_clicked();
+                tick().await;
+                raise_hand_b.emit_clicked();
+                tick().await;
+
+                // Exercise Chat send & rendered row
+                chat_buf_b.set_text("Hello CMS from GTK4 UI!");
+                chat_send_b.emit_clicked();
+                let mut chat_rendered = false;
+                for _ in 0..35 {
+                    tick().await;
+                    let mut child = chat_list_b.first_child();
+                    while let Some(w) = child {
+                        if w.first_child().is_some() {
+                            chat_rendered = true;
+                            break;
+                        }
+                        child = w.next_sibling();
+                    }
+                    if chat_rendered {
+                        break;
+                    }
+                }
+                if !chat_rendered {
+                    fail("CMS chat message did not render in GTK4 chat list");
+                }
+
+                // Unmute mic + Camera ON
+                if media_b
+                    .borrow()
+                    .webrtc_mic
+                    .as_ref()
+                    .is_some_and(|w| w.is_muted())
+                {
+                    mic_btn_b.emit_clicked();
+                }
+                cam_btn_b.emit_clicked();
+                let mut av_ok = false;
+                for _ in 0..45 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    if m.webrtc_mic
+                        .as_ref()
+                        .is_some_and(|w| w.sent_packet_count() >= 5)
+                        && m.webrtc_video_tx
+                            .as_ref()
+                            .is_some_and(|v| v.sent_frame_count() >= 3)
+                        && local_pip_b.paintable().is_some()
+                    {
+                        av_ok = true;
+                        break;
+                    }
+                }
+                if !av_ok {
+                    fail("CMS mic/webcam did not emit live Opus/VP8 frames in GTK4 UI");
+                }
+
+                // Verify protocol-independent Audio DSP (DeepFilterNet3 AI Studio default + RNNoise hot-switch)
+                // and Guided-Filter video background effects on CMS!
+                {
+                    let stats = media_b
+                        .borrow()
+                        .webrtc_mic
+                        .as_ref()
+                        .map(|m| m.dsp_stats())
+                        .expect("CMS webrtc_mic missing");
+                    if stats.df3_frame_count() < 5 {
+                        fail(&format!(
+                            "CMS mic did not run DeepFilterNet3 AI Studio by default (df3_frames={})",
+                            stats.df3_frame_count()
+                        ));
+                    }
+                    media_b
+                        .borrow()
+                        .audio_dsp
+                        .write()
+                        .unwrap()
+                        .noise_suppression = NoiseSuppressionMode::AiFast;
+                    let mut rnn_ok = false;
+                    for _ in 0..25 {
+                        tick().await;
+                        if stats.rnnoise_frame_count() >= 5 {
+                            rnn_ok = true;
+                            break;
+                        }
+                    }
+                    media_b
+                        .borrow()
+                        .audio_dsp
+                        .write()
+                        .unwrap()
+                        .noise_suppression = NoiseSuppressionMode::AiStudio;
+                    if !rnn_ok {
+                        fail("CMS mic did not hot-switch to RNNoise AI Fast mid-call");
+                    }
+                    *media_b.borrow().background_effect.write().unwrap() =
+                        BackgroundEffect::StrongBlur;
+                    tick().await;
+                    tick().await;
+                    *media_b.borrow().background_effect.write().unwrap() =
+                        BackgroundEffect::Preset(BackgroundPreset::ModernOffice);
+                    tick().await;
+                    tick().await;
+                    *media_b.borrow().background_effect.write().unwrap() = BackgroundEffect::Off;
+                }
+
+                // Simultaneous Webcam + Screen Share + Presenter Companion on CMS!
+                let cam_frames_before = media_b
+                    .borrow()
+                    .webrtc_video_tx
+                    .as_ref()
+                    .map(|v| v.sent_frame_count())
+                    .unwrap_or(0);
+                share_btn_b.emit_clicked();
+                let mut ss_ok = false;
+                for _ in 0..40 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    let cam_still_flowing = m
+                        .webrtc_video_tx
+                        .as_ref()
+                        .is_some_and(|v| v.sent_frame_count() > cam_frames_before + 2);
+                    let ss_flowing = m
+                        .webrtc_screen_tx
+                        .as_ref()
+                        .is_some_and(|v| v.sent_frame_count() >= 2);
+                    let pw_open = m
+                        .presenter_window
+                        .as_ref()
+                        .is_some_and(|pw| pw.is_visible());
+                    if m.fake_screen_sharing
+                        && ss_flowing
+                        && cam_still_flowing
+                        && local_pip_b.paintable().is_some()
+                        && pw_open
+                    {
+                        ss_ok = true;
+                        break;
+                    }
+                }
+                if !ss_ok {
+                    fail(
+                        "CMS simultaneous webcam + screen share + Presenter Companion failed in GTK4 UI",
+                    );
+                }
+
+                // Adaptive VP8 bitrate full round (Degraded -> Recovered to High) on CMS!
+                {
+                    let q = media_b
+                        .borrow()
+                        .webrtc_quality
+                        .clone()
+                        .expect("CMS webrtc_quality missing");
+                    q.on_bwe_estimate(190_000);
+                }
+                let mut cms_adapted_down = false;
+                for _ in 0..25 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    if m.webrtc_video_tx
+                        .as_ref()
+                        .is_some_and(|v| v.current_bitrate_bps() <= 160_000)
+                    {
+                        cms_adapted_down = true;
+                        break;
+                    }
+                }
+                if !cms_adapted_down {
+                    fail("CMS live vp8enc bitrate did not adapt down under low BWE");
+                }
+                {
+                    let q = media_b.borrow().webrtc_quality.clone().unwrap();
+                    for _ in 0..10 {
+                        q.on_bwe_estimate(1_800_000);
+                    }
+                }
+                let mut cms_recovered = false;
+                for _ in 0..25 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    if m.webrtc_quality
+                        .as_ref()
+                        .is_some_and(|q| q.tier() == VideoQualityTier::High)
+                        && m.webrtc_video_tx
+                            .as_ref()
+                            .is_some_and(|v| v.current_bitrate_bps() >= 470_000)
+                    {
+                        cms_recovered = true;
+                        break;
+                    }
+                }
+                if !cms_recovered {
+                    fail("CMS live vp8enc bitrate did not recover back to High quality");
+                }
+
+                // Stop Screen Share -> verify webcam stays active & Presenter Companion closes
+                share_btn_b.emit_clicked();
+                tick().await;
+                {
+                    let m = media_b.borrow();
+                    if m.webrtc_screen_tx.is_some()
+                        || m.presenter_window
+                            .as_ref()
+                            .is_some_and(|pw| pw.is_visible())
+                    {
+                        fail(
+                            "CMS screen share stop did not clean up screen sender & Presenter Companion",
+                        );
+                    }
+                    if m.webrtc_video_tx.is_none() || local_pip_b.paintable().is_none() {
+                        fail("CMS webcam did not remain active after stopping screen share");
+                    }
+                }
+
+                cam_btn_b.emit_clicked();
+                tick().await;
+                leave_btn_b.emit_clicked();
+                tick().await;
+                if stack_b.visible_child_name().as_deref() != Some("join") {
+                    fail("Did not return to Pre-Join view after leaving Cisco Meeting Server");
+                }
+                info!("[cms-ui-e2e] ALL Cisco Meeting Server GTK4 UI assertions PASSED!");
+                app_handle.quit();
+                return;
+            }
+
+            let is_interop = std::env::var("CONFLUX_BBB_UI_INTEROP_DIR").is_ok();
+            info!("[bbb-e2e] Step 1: Probing meeting URL...");
             probe_btn_b.emit_clicked();
             for _ in 0..50 {
                 tick().await;
-                if join_status_b.text().contains("BigBlueButton") {
+                let t = join_status_b.text();
+                if t.contains("BigBlueButton") || (is_interop && t.contains("Cisco Meeting Server"))
+                {
                     break;
                 }
             }
-            if !join_status_b.text().contains("BigBlueButton") {
+            let probe_txt = join_status_b.text();
+            if !(probe_txt.contains("BigBlueButton")
+                || (is_interop && probe_txt.contains("Cisco Meeting Server")))
+            {
                 fail(&format!(
-                    "Expected BigBlueButton probe summary, got '{}'",
-                    join_status_b.text()
+                    "Expected BigBlueButton or Cisco Meeting Server probe summary, got '{probe_txt}'"
                 ));
             }
 

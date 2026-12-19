@@ -264,7 +264,9 @@ fn make_screen_card(
     card.add_overlay(&pill);
     card.add_overlay(&zoom_bar);
 
-    // Ctrl + Scroll wheel zooming on the shared screen / whiteboard card
+    // Ctrl + Scroll wheel zooming on the shared screen / whiteboard card:
+    // resizes in-place when staying on the same side of the 105% ScrolledWindow threshold
+    // so smooth-scrolling trackpads never tear down all live 30fps video tiles per tick.
     {
         let scroll_ctrl = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
         scroll_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -273,6 +275,8 @@ fn make_screen_card(
         let screen_s = screen_picture.clone();
         let pip_s = local_preview_frame.clone();
         let layout_s = layout_btn.clone();
+        let reset_s = zoom_reset_btn.clone();
+        let bar_s = zoom_bar.clone();
         scroll_ctrl.connect_scroll(move |ctrl, _dx, dy| {
             if !ctrl
                 .current_event_state()
@@ -281,15 +285,26 @@ fn make_screen_card(
                 return glib::Propagation::Proceed;
             }
             let step = if dy < 0.0 { 0.25 } else { -0.25 };
-            let changed = {
+            let (changed, prev_zoom, next_zoom, res) = {
                 let mut m = media_s.borrow_mut();
-                let next = (m.screen_zoom + step).clamp(1.0, 3.0);
-                let diff = (next - m.screen_zoom).abs() > 0.01;
+                let prev = m.screen_zoom;
+                let next = (prev + step).clamp(1.0, 3.0);
+                let diff = (next - prev).abs() > 0.01;
                 m.screen_zoom = next;
-                diff
+                (diff, prev, next, m.rdp_resolution.unwrap_or((1280, 720)))
             };
             if changed {
-                rebuild_stage(&stage_s, &screen_s, &pip_s, &media_s, &layout_s);
+                let crossed_threshold = (prev_zoom > 1.05) != (next_zoom > 1.05);
+                if crossed_threshold {
+                    rebuild_stage(&stage_s, &screen_s, &pip_s, &media_s, &layout_s);
+                } else {
+                    if next_zoom > 1.05 {
+                        screen_s.set_width_request((res.0 as f64 * next_zoom).round() as i32);
+                        screen_s.set_height_request((res.1 as f64 * next_zoom).round() as i32);
+                    }
+                    reset_s.set_label(&format!("{}%", (next_zoom * 100.0).round() as i32));
+                    bar_s.set_visible(next_zoom > 1.05);
+                }
             }
             glib::Propagation::Stop
         });

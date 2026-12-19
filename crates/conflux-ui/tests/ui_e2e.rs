@@ -813,6 +813,15 @@ fn headless_gtk4_ui_live_bbb_interop_peer() {
         .output()
         .expect("failed to launch conflux --bbb-e2e-test in live UI interop mode");
 
+    let _ = std::fs::write(
+        std::path::Path::new(&interop_dir).join("conflux_stderr.log"),
+        &output.stderr,
+    );
+    let _ = std::fs::write(
+        std::path::Path::new(&interop_dir).join("conflux_stdout.log"),
+        &output.stdout,
+    );
+
     if !output.status.success() {
         panic!(
             "live BBB GTK4 UI interop peer failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -859,6 +868,112 @@ fn headless_gtk4_ui_standalone_livekit_e2e() {
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+/// Real headless GTK4 UI E2E test for Cisco Meeting Server (Web Bridge 3):
+/// Exercises BOTH `/en-US/meeting/<id>?passcode=<passcode>` AND `/invited.sf?id=<id>&secret=<secret>`
+/// against a real local `MockCmsServer` backed by a real `str0m` DTLS-SRTP answering peer,
+/// verifying auto-detection, probe, join, capability visibility (Chat + Raise Hand shown;
+/// Breakouts/Polls hidden), live DeepFilterNet3 AI Studio + RNNoise Audio DSP, Guided-Filter
+/// blur & virtual backgrounds, simultaneous Webcam + Screen Share + Presenter Companion,
+/// full-round adaptive VP8 bitrate recovery, chat, raise hand, and clean leave.
+#[test]
+fn headless_gtk4_ui_cms_e2e() {
+    let Some(headless) = common::HeadlessDisplay::start() else {
+        eprintln!("Skipping Cisco Meeting Server UI E2E test: no headless display available");
+        return;
+    };
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let bin = env!("CARGO_BIN_EXE_conflux");
+
+    // 1. Test `/en-US/meeting/5543327?passcode=9850559056` format with real str0m peer!
+    let (mock_passcode, peer_holder_1) = rt.block_on(async {
+        let holder: Arc<Mutex<Option<conflux_media::webrtc::WebRtcHandle>>> =
+            Arc::new(Mutex::new(None));
+        let holder_cb = Arc::clone(&holder);
+        let offer_handler: conflux_cms::mock_server::OfferAnswerHandler =
+            Arc::new(move |offer_sdp: String| {
+                let h = Arc::clone(&holder_cb);
+                Box::pin(async move {
+                    let mut guard = h.lock().await;
+                    if let Some(existing) = guard.as_ref() {
+                        return existing.accept_reoffer(&offer_sdp).await.ok();
+                    }
+                    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                    let (peer, answer_sdp) =
+                        conflux_media::webrtc::WebRtcPeer::accept_offer(&offer_sdp, bind)
+                            .await
+                            .ok()?;
+                    *guard = Some(peer.start());
+                    Some(answer_sdp)
+                })
+            });
+        let server = conflux_cms::MockCmsServer::start(conflux_cms::MockCmsConfig {
+            expected_numeric_id: Some("5543327".into()),
+            expected_passcode: Some("9850559056".into()),
+            offer_handler: Some(offer_handler),
+            ..Default::default()
+        })
+        .await;
+        (server, holder)
+    });
+    let passcode_url = mock_passcode.locale_meeting_url("en-US", "5543327", "9850559056");
+    let out1 = headless
+        .command(bin, &["--bbb-e2e-test", &passcode_url])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_CMS_UI_E2E", "1")
+        .output()
+        .expect("failed to launch conflux for CMS locale+passcode UI E2E");
+    let rx_counts_1 = rt.block_on(async {
+        let mut guard = peer_holder_1.lock().await;
+        let counts = guard
+            .as_ref()
+            .map(|p| (p.is_connected(), p.rx_audio_count(), p.rx_video_count()));
+        if let Some(p) = guard.take() {
+            p.stop();
+        }
+        counts
+    });
+    drop(mock_passcode);
+    if !out1.status.success() {
+        panic!(
+            "headless CMS (locale+passcode) UI E2E failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out1.status,
+            String::from_utf8_lossy(&out1.stdout),
+            String::from_utf8_lossy(&out1.stderr),
+        );
+    }
+    let (conn1, rx_a1, rx_v1) = rx_counts_1.expect("CMS mock server peer must have been created");
+    assert!(
+        conn1 && rx_a1 > 0 && rx_v1 > 0,
+        "Expected real DTLS-SRTP Opus + VP8 frames received by CMS server peer (connected={conn1}, audio={rx_a1}, video={rx_v1})"
+    );
+
+    // 2. Test `/invited.sf?id=10091500&secret=MyInviteSecret` format too!
+    let mock_invite = rt.block_on(conflux_cms::MockCmsServer::start(
+        conflux_cms::MockCmsConfig {
+            expected_numeric_id: Some("10091500".into()),
+            expected_secret: Some("MyInviteSecret".into()),
+            ..Default::default()
+        },
+    ));
+    let invite_url = mock_invite.invited_sf_url("10091500", "MyInviteSecret");
+    let out2 = headless
+        .command(bin, &["--bbb-e2e-test", &invite_url])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_CMS_UI_E2E", "1")
+        .output()
+        .expect("failed to launch conflux for CMS invited.sf UI E2E");
+    drop(mock_invite);
+    if !out2.status.success() {
+        panic!(
+            "headless CMS (invited.sf) UI E2E failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out2.status,
+            String::from_utf8_lossy(&out2.stdout),
+            String::from_utf8_lossy(&out2.stderr),
         );
     }
 }
@@ -925,6 +1040,49 @@ fn headless_gtk4_ui_fault_recovery_e2e() {
             out_dead.status,
             String::from_utf8_lossy(&out_dead.stdout),
             String::from_utf8_lossy(&out_dead.stderr),
+        );
+    }
+
+    // 3. CMS Lobby Denial in real headless GTK4 UI
+    let cms_denied = rt.block_on(conflux_cms::MockCmsServer::start(
+        conflux_cms::MockCmsConfig {
+            lobby_delay_ms: Some(80),
+            deny_lobby: true,
+            ..Default::default()
+        },
+    ));
+    let cms_denied_url = cms_denied.locale_meeting_url("de-DE", "5543327", "9850559056");
+    let out_cms_denied = headless
+        .command(bin, &["--bbb-e2e-test", &cms_denied_url])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_UI_EXPECT_FAIL", "lobby_denied")
+        .output()
+        .expect("failed to launch conflux for CMS lobby-denied UI fault test");
+    drop(cms_denied);
+    if !out_cms_denied.status.success() {
+        panic!(
+            "CMS UI lobby-denied fault recovery failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out_cms_denied.status,
+            String::from_utf8_lossy(&out_cms_denied.stdout),
+            String::from_utf8_lossy(&out_cms_denied.stderr),
+        );
+    }
+
+    // 4. Unreachable CMS server in real headless GTK4 UI
+    let dead_cms_url =
+        format!("http://127.0.0.1:{dead_port}/de-DE/meeting/5543327?passcode=9850559056");
+    let out_cms_dead = headless
+        .command(bin, &["--bbb-e2e-test", &dead_cms_url])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_UI_EXPECT_FAIL", "unreachable")
+        .output()
+        .expect("failed to launch conflux for CMS unreachable-server UI fault test");
+    if !out_cms_dead.status.success() {
+        panic!(
+            "CMS UI unreachable-server fault recovery failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out_cms_dead.status,
+            String::from_utf8_lossy(&out_cms_dead.stdout),
+            String::from_utf8_lossy(&out_cms_dead.stderr),
         );
     }
 }

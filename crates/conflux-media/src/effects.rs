@@ -83,13 +83,15 @@ pub fn attach_rgba_effect_probe(capsfilter: &gst::Element, effect: SharedBackgro
     };
     let processor = Arc::new(Mutex::new(BackgroundProcessor::new()));
     pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-        let current = effect
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or(BackgroundEffect::Off);
-        if matches!(current, BackgroundEffect::Off) {
-            return gst::PadProbeReturn::Ok;
-        }
+        let current = match effect.read() {
+            Ok(g) => {
+                if matches!(&*g, BackgroundEffect::Off) {
+                    return gst::PadProbeReturn::Ok;
+                }
+                g.clone()
+            }
+            Err(_) => return gst::PadProbeReturn::Ok,
+        };
         let Some(caps) = pad.current_caps() else {
             return gst::PadProbeReturn::Ok;
         };
@@ -168,30 +170,35 @@ impl LoadedSegModel {
         let mut input = vec![0.0f32; 3 * MODEL_H * MODEL_W];
         let plane = MODEL_H * MODEL_W;
 
-        // Area-averaged downsampling (or bilinear when upscaling) from RGBA -> normalized RGB [0.0..1.0].
-        // Eliminates the aliasing artifacts of point sampling around hair, glasses, and shoulder edges.
+        // Area-averaged downsampling from RGBA -> normalized RGB [0.0..1.0].
+        // Precompute the horizontal source ranges once per frame (saves MODEL_H redundant passes).
         let scale_x = width as f32 / MODEL_W as f32;
         let scale_y = height as f32 / MODEL_H as f32;
+        let mut x_ranges = [(0usize, 1usize); MODEL_W];
+        for (mx, slot) in x_ranges.iter_mut().enumerate() {
+            let x_start = ((mx as f32) * scale_x).floor() as usize;
+            let x_end = ((((mx + 1) as f32) * scale_x)
+                .ceil()
+                .min(width as f32)
+                .max((x_start + 1) as f32) as usize)
+                .min(width);
+            *slot = (x_start, x_end);
+        }
 
+        let is_nchw = self.is_nchw;
         for my in 0..MODEL_H {
             let y_start = ((my as f32) * scale_y).floor() as usize;
-            let y_end = (((my + 1) as f32) * scale_y)
+            let y_end = ((((my + 1) as f32) * scale_y)
                 .ceil()
                 .min(height as f32)
-                .max((y_start + 1) as f32) as usize;
-            let y_end = y_end.min(height);
-            for mx in 0..MODEL_W {
-                let x_start = ((mx as f32) * scale_x).floor() as usize;
-                let x_end = (((mx + 1) as f32) * scale_x)
-                    .ceil()
-                    .min(width as f32)
-                    .max((x_start + 1) as f32) as usize;
-                let x_end = x_end.min(width);
-
+                .max((y_start + 1) as f32) as usize)
+                .min(height);
+            let y_cnt = (y_end.saturating_sub(y_start)).max(1);
+            let out_row = my * MODEL_W;
+            for (mx, &(x_start, x_end)) in x_ranges.iter().enumerate() {
                 let mut sr = 0u32;
                 let mut sg = 0u32;
                 let mut sb = 0u32;
-                let mut cnt = 0u32;
                 for sy in y_start..y_end {
                     let row_off = sy * width * 4;
                     for sx in x_start..x_end {
@@ -199,20 +206,20 @@ impl LoadedSegModel {
                         sr += u32::from(rgba[px]);
                         sg += u32::from(rgba[px + 1]);
                         sb += u32::from(rgba[px + 2]);
-                        cnt += 1;
                     }
                 }
-                let inv = 1.0 / (255.0 * cnt.max(1) as f32);
+                let cnt = (y_cnt * (x_end.saturating_sub(x_start)).max(1)) as f32;
+                let inv = 1.0 / (255.0 * cnt);
                 let r = sr as f32 * inv;
                 let g = sg as f32 * inv;
                 let b = sb as f32 * inv;
-                if self.is_nchw {
-                    let idx = my * MODEL_W + mx;
+                if is_nchw {
+                    let idx = out_row + mx;
                     input[idx] = r;
                     input[plane + idx] = g;
                     input[2 * plane + idx] = b;
                 } else {
-                    let idx = (my * MODEL_W + mx) * 3;
+                    let idx = (out_row + mx) * 3;
                     input[idx] = r;
                     input[idx + 1] = g;
                     input[idx + 2] = b;
@@ -311,9 +318,8 @@ struct GuidedScratch {
     corr_ip: Vec<f32>,
     a: Vec<f32>,
     b: Vec<f32>,
-    mean_a: Vec<f32>,
-    mean_b: Vec<f32>,
     tmp: Vec<f32>,
+    col_sum: Vec<f32>,
 }
 
 impl Default for BackgroundProcessor {
@@ -528,12 +534,13 @@ impl BackgroundProcessor {
     }
 
     fn ensure_bg_image(&mut self, path: &Path, width: usize, height: usize) -> Option<&[u8]> {
-        let key = BgCacheKey::File(path.to_path_buf());
-        let needs_reload = self
-            .cached_bg
-            .as_ref()
-            .is_none_or(|c| c.key != key || c.width != width || c.height != height);
+        let needs_reload = self.cached_bg.as_ref().is_none_or(|c| {
+            !matches!(&c.key, BgCacheKey::File(p) if p.as_path() == path)
+                || c.width != width
+                || c.height != height
+        });
         if needs_reload {
+            let key = BgCacheKey::File(path.to_path_buf());
             match load_cover_rgba(path, width, height) {
                 Ok(rgba) => {
                     self.cached_bg = Some(CachedBackground {
@@ -608,41 +615,55 @@ fn upscale_mask_and_luma(
 ) {
     let sx_scale = (MODEL_W as f32) / (width as f32);
     let sy_scale = (MODEL_H as f32) / (height as f32);
+    // Fold `1.0 / 255.0` directly into the BT.601 luma coefficients.
+    const WR: f32 = 0.299 / 255.0;
+    const WG: f32 = 0.587 / 255.0;
+    const WB: f32 = 0.114 / 255.0;
+
+    // Precompute horizontal bilinear weights once per frame instead of `height` times.
+    let mut x_lut: Vec<(usize, usize, f32)> = Vec::with_capacity(width);
+    for x in 0..width {
+        let fx = (x as f32 + 0.5) * sx_scale - 0.5;
+        let x0 = (fx.floor().max(0.0) as usize).min(MODEL_W - 1);
+        let x1 = (x0 + 1).min(MODEL_W - 1);
+        let wx = (fx - x0 as f32).clamp(0.0, 1.0);
+        x_lut.push((x0, x1, wx));
+    }
 
     for y in 0..height {
         let fy = (y as f32 + 0.5) * sy_scale - 0.5;
         let y0 = (fy.floor().max(0.0) as usize).min(MODEL_H - 1);
         let y1 = (y0 + 1).min(MODEL_H - 1);
         let wy = (fy - y0 as f32).clamp(0.0, 1.0);
-        let row0 = y0 * MODEL_W;
-        let row1 = y1 * MODEL_W;
+        let row0 = &mask[y0 * MODEL_W..(y0 + 1) * MODEL_W];
+        let row1 = &mask[y1 * MODEL_W..(y1 + 1) * MODEL_W];
         let out_row = y * width;
+        let mask_row = &mut full_mask[out_row..out_row + width];
+        let luma_row = &mut guide_luma[out_row..out_row + width];
+        let rgba_row = &rgba[out_row * 4..(out_row + width) * 4];
 
-        for x in 0..width {
-            let fx = (x as f32 + 0.5) * sx_scale - 0.5;
-            let x0 = (fx.floor().max(0.0) as usize).min(MODEL_W - 1);
-            let x1 = (x0 + 1).min(MODEL_W - 1);
-            let wx = (fx - x0 as f32).clamp(0.0, 1.0);
+        for (x, &(x0, x1, wx)) in x_lut.iter().enumerate() {
+            let r00 = row0[x0];
+            let r10 = row1[x0];
+            let top = r00 + (row0[x1] - r00) * wx;
+            let bot = r10 + (row1[x1] - r10) * wx;
+            mask_row[x] = (top + (bot - top) * wy).clamp(0.0, 1.0);
 
-            let top = mask[row0 + x0] + (mask[row0 + x1] - mask[row0 + x0]) * wx;
-            let bot = mask[row1 + x0] + (mask[row1 + x1] - mask[row1 + x0]) * wx;
-            let px_idx = out_row + x;
-            full_mask[px_idx] = (top + (bot - top) * wy).clamp(0.0, 1.0);
-
-            let c = px_idx * 4;
-            guide_luma[px_idx] = (0.299 * f32::from(rgba[c])
-                + 0.587 * f32::from(rgba[c + 1])
-                + 0.114 * f32::from(rgba[c + 2]))
-                * (1.0 / 255.0);
+            let c = x * 4;
+            luma_row[x] = WR * f32::from(rgba_row[c])
+                + WG * f32::from(rgba_row[c + 1])
+                + WB * f32::from(rgba_row[c + 2]);
         }
     }
 }
 
 /// O(W × H) separable sliding-window mean filter on a single-channel `f32` plane.
+/// Both horizontal AND vertical passes traverse memory in cache-friendly row-major order.
 fn box_mean_f32(
     src: &[f32],
     dst: &mut [f32],
     tmp: &mut Vec<f32>,
+    col_sum: &mut Vec<f32>,
     width: usize,
     height: usize,
     radius: usize,
@@ -655,34 +676,45 @@ fn box_mean_f32(
     tmp.resize(n, 0.0);
     let inv_win = 1.0 / (radius * 2 + 1) as f32;
 
-    // Horizontal pass: src -> tmp
+    // Horizontal pass: src -> tmp (row-major)
     for y in 0..height {
-        let row = y * width;
+        let srow = &src[y * width..(y + 1) * width];
+        let trow = &mut tmp[y * width..(y + 1) * width];
         let mut sum = 0.0f32;
         for dx in -(radius as isize)..=(radius as isize) {
             let sx = dx.clamp(0, (width - 1) as isize) as usize;
-            sum += src[row + sx];
+            sum += srow[sx];
         }
-        for x in 0..width {
-            tmp[row + x] = sum * inv_win;
+        let last = width - 1;
+        for (x, out) in trow.iter_mut().enumerate() {
+            *out = sum * inv_win;
             let old_x = x.saturating_sub(radius);
-            let new_x = (x + radius + 1).min(width - 1);
-            sum += src[row + new_x] - src[row + old_x];
+            let new_x = (x + radius + 1).min(last);
+            sum += srow[new_x] - srow[old_x];
         }
     }
 
-    // Vertical pass: tmp -> dst
-    for x in 0..width {
-        let mut sum = 0.0f32;
-        for dy in -(radius as isize)..=(radius as isize) {
-            let sy = dy.clamp(0, (height - 1) as isize) as usize;
-            sum += tmp[sy * width + x];
+    // Vertical pass: tmp -> dst (row-major using running `col_sum` row for sequential L1 access & SIMD)
+    col_sum.clear();
+    col_sum.resize(width, 0.0);
+    let last_y = height - 1;
+    for dy in -(radius as isize)..=(radius as isize) {
+        let sy = dy.clamp(0, last_y as isize) as usize;
+        let trow = &tmp[sy * width..(sy + 1) * width];
+        for (acc, &v) in col_sum.iter_mut().zip(trow.iter()) {
+            *acc += v;
         }
-        for y in 0..height {
-            dst[y * width + x] = sum * inv_win;
-            let old_y = y.saturating_sub(radius);
-            let new_y = (y + radius + 1).min(height - 1);
-            sum += tmp[new_y * width + x] - tmp[old_y * width + x];
+    }
+    for y in 0..height {
+        let drow = &mut dst[y * width..(y + 1) * width];
+        let old_y = y.saturating_sub(radius);
+        let new_y = (y + radius + 1).min(last_y);
+        let old_row = &tmp[old_y * width..(old_y + 1) * width];
+        let new_row = &tmp[new_y * width..(new_y + 1) * width];
+        for x in 0..width {
+            let acc = col_sum[x];
+            drow[x] = acc * inv_win;
+            col_sum[x] = acc + (new_row[x] - old_row[x]);
         }
     }
 }
@@ -708,11 +740,25 @@ fn guided_filter_mask(
     s.corr_ip.resize(n, 0.0);
     s.a.resize(n, 0.0);
     s.b.resize(n, 0.0);
-    s.mean_a.resize(n, 0.0);
-    s.mean_b.resize(n, 0.0);
 
-    box_mean_f32(guide, &mut s.mean_i, &mut s.tmp, width, height, radius);
-    box_mean_f32(mask, &mut s.mean_p, &mut s.tmp, width, height, radius);
+    box_mean_f32(
+        guide,
+        &mut s.mean_i,
+        &mut s.tmp,
+        &mut s.col_sum,
+        width,
+        height,
+        radius,
+    );
+    box_mean_f32(
+        mask,
+        &mut s.mean_p,
+        &mut s.tmp,
+        &mut s.col_sum,
+        width,
+        height,
+        radius,
+    );
 
     // Reuse `a` and `b` temporarily to hold I*I and I*p
     for i in 0..n {
@@ -720,8 +766,24 @@ fn guided_filter_mask(
         s.a[i] = gi * gi;
         s.b[i] = gi * mask[i];
     }
-    box_mean_f32(&s.a, &mut s.corr_i, &mut s.tmp, width, height, radius);
-    box_mean_f32(&s.b, &mut s.corr_ip, &mut s.tmp, width, height, radius);
+    box_mean_f32(
+        &s.a,
+        &mut s.corr_i,
+        &mut s.tmp,
+        &mut s.col_sum,
+        width,
+        height,
+        radius,
+    );
+    box_mean_f32(
+        &s.b,
+        &mut s.corr_ip,
+        &mut s.tmp,
+        &mut s.col_sum,
+        width,
+        height,
+        radius,
+    );
 
     for i in 0..n {
         let mi = s.mean_i[i];
@@ -733,11 +795,28 @@ fn guided_filter_mask(
         s.b[i] = mp - ai * mi;
     }
 
-    box_mean_f32(&s.a, &mut s.mean_a, &mut s.tmp, width, height, radius);
-    box_mean_f32(&s.b, &mut s.mean_b, &mut s.tmp, width, height, radius);
+    // Reuse dead `corr_i` / `corr_ip` buffers for `mean_a` / `mean_b` (saves 2 full-frame f32 planes).
+    box_mean_f32(
+        &s.a,
+        &mut s.corr_i,
+        &mut s.tmp,
+        &mut s.col_sum,
+        width,
+        height,
+        radius,
+    );
+    box_mean_f32(
+        &s.b,
+        &mut s.corr_ip,
+        &mut s.tmp,
+        &mut s.col_sum,
+        width,
+        height,
+        radius,
+    );
 
     for i in 0..n {
-        mask[i] = (s.mean_a[i] * guide[i] + s.mean_b[i]).clamp(0.0, 1.0);
+        mask[i] = (s.corr_i[i] * guide[i] + s.corr_ip[i]).clamp(0.0, 1.0);
     }
 }
 
@@ -772,147 +851,168 @@ fn masked_box_blur_rgba(
         accum[c + 3] = w;
     }
 
-    // Horizontal weighted sum: accum -> tmp
+    // Horizontal weighted sum: accum -> tmp (row-major)
+    let stride = width * 4;
+    let last_x = width - 1;
     for y in 0..height {
-        let row = y * width * 4;
+        let row = y * stride;
+        let arow = &accum[row..row + stride];
+        let trow = &mut tmp[row..row + stride];
         let (mut sr, mut sg, mut sb, mut sw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         for dx in -(radius as isize)..=(radius as isize) {
-            let sx = dx.clamp(0, (width - 1) as isize) as usize;
-            let i = row + sx * 4;
-            sr += accum[i];
-            sg += accum[i + 1];
-            sb += accum[i + 2];
-            sw += accum[i + 3];
+            let sx = dx.clamp(0, last_x as isize) as usize;
+            let i = sx * 4;
+            sr += arow[i];
+            sg += arow[i + 1];
+            sb += arow[i + 2];
+            sw += arow[i + 3];
         }
         for x in 0..width {
-            let out = row + x * 4;
-            tmp[out] = sr;
-            tmp[out + 1] = sg;
-            tmp[out + 2] = sb;
-            tmp[out + 3] = sw;
+            let out = x * 4;
+            trow[out] = sr;
+            trow[out + 1] = sg;
+            trow[out + 2] = sb;
+            trow[out + 3] = sw;
 
-            let old_x = x.saturating_sub(radius);
-            let new_x = (x + radius + 1).min(width - 1);
-            let oi = row + old_x * 4;
-            let ni = row + new_x * 4;
-            sr += accum[ni] - accum[oi];
-            sg += accum[ni + 1] - accum[oi + 1];
-            sb += accum[ni + 2] - accum[oi + 2];
-            sw += accum[ni + 3] - accum[oi + 3];
+            let oi = x.saturating_sub(radius) * 4;
+            let ni = (x + radius + 1).min(last_x) * 4;
+            sr += arow[ni] - arow[oi];
+            sg += arow[ni + 1] - arow[oi + 1];
+            sb += arow[ni + 2] - arow[oi + 2];
+            sw += arow[ni + 3] - arow[oi + 3];
         }
     }
 
-    // Vertical weighted sum + normalization: tmp -> dst_rgba
-    let stride = width * 4;
-    for x in 0..width {
-        let col = x * 4;
-        let (mut sr, mut sg, mut sb, mut sw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        for dy in -(radius as isize)..=(radius as isize) {
-            let sy = dy.clamp(0, (height - 1) as isize) as usize;
-            let i = sy * stride + col;
-            sr += tmp[i];
-            sg += tmp[i + 1];
-            sb += tmp[i + 2];
-            sw += tmp[i + 3];
+    // Vertical weighted sum + normalization: tmp -> dst_rgba (row-major; reuse `accum[..stride]` as col_sum!)
+    let col_sum = &mut accum[..stride];
+    col_sum.fill(0.0);
+    let last_y = height - 1;
+    for dy in -(radius as isize)..=(radius as isize) {
+        let sy = dy.clamp(0, last_y as isize) as usize;
+        let trow = &tmp[sy * stride..(sy + 1) * stride];
+        for (acc, &v) in col_sum.iter_mut().zip(trow.iter()) {
+            *acc += v;
         }
-        for y in 0..height {
-            let out = y * stride + col;
+    }
+    for y in 0..height {
+        let drow = &mut dst_rgba[y * stride..(y + 1) * stride];
+        let old_y = y.saturating_sub(radius);
+        let new_y = (y + radius + 1).min(last_y);
+        let old_row = &tmp[old_y * stride..(old_y + 1) * stride];
+        let new_row = &tmp[new_y * stride..(new_y + 1) * stride];
+        for x in 0..width {
+            let c = x * 4;
+            let sr = col_sum[c];
+            let sg = col_sum[c + 1];
+            let sb = col_sum[c + 2];
+            let sw = col_sum[c + 3];
             let inv = 1.0 / sw.max(1e-4);
-            dst_rgba[out] = (sr * inv).clamp(0.0, 255.0) as u8;
-            dst_rgba[out + 1] = (sg * inv).clamp(0.0, 255.0) as u8;
-            dst_rgba[out + 2] = (sb * inv).clamp(0.0, 255.0) as u8;
-            dst_rgba[out + 3] = 255;
+            drow[c] = (sr * inv).clamp(0.0, 255.0) as u8;
+            drow[c + 1] = (sg * inv).clamp(0.0, 255.0) as u8;
+            drow[c + 2] = (sb * inv).clamp(0.0, 255.0) as u8;
+            drow[c + 3] = 255;
 
-            let old_y = y.saturating_sub(radius);
-            let new_y = (y + radius + 1).min(height - 1);
-            let oi = old_y * stride + col;
-            let ni = new_y * stride + col;
-            sr += tmp[ni] - tmp[oi];
-            sg += tmp[ni + 1] - tmp[oi + 1];
-            sb += tmp[ni + 2] - tmp[oi + 2];
-            sw += tmp[ni + 3] - tmp[oi + 3];
+            col_sum[c] = sr + (new_row[c] - old_row[c]);
+            col_sum[c + 1] = sg + (new_row[c + 1] - old_row[c + 1]);
+            col_sum[c + 2] = sb + (new_row[c + 2] - old_row[c + 2]);
+            col_sum[c + 3] = sw + (new_row[c + 3] - old_row[c + 3]);
         }
     }
 }
 
 /// Blends foreground `rgba` over `bg_rgba` in place using the full-resolution guided alpha matte.
 fn blend_with_full_mask(rgba: &mut [u8], bg_rgba: &[u8], full_mask: &[f32]) {
-    for (i, &alpha) in full_mask.iter().enumerate() {
-        let idx = i * 4;
+    let (dst_px, _) = rgba.as_chunks_mut::<4>();
+    let (bg_px, _) = bg_rgba.as_chunks::<4>();
+    for ((dst, bg), &alpha) in dst_px.iter_mut().zip(bg_px.iter()).zip(full_mask.iter()) {
+        if alpha >= 1.0 {
+            continue;
+        }
+        if alpha <= 0.0 {
+            dst[0] = bg[0];
+            dst[1] = bg[1];
+            dst[2] = bg[2];
+            continue;
+        }
         let inv = 1.0 - alpha;
-        rgba[idx] = (f32::from(rgba[idx]) * alpha + f32::from(bg_rgba[idx]) * inv) as u8;
-        rgba[idx + 1] =
-            (f32::from(rgba[idx + 1]) * alpha + f32::from(bg_rgba[idx + 1]) * inv) as u8;
-        rgba[idx + 2] =
-            (f32::from(rgba[idx + 2]) * alpha + f32::from(bg_rgba[idx + 2]) * inv) as u8;
+        dst[0] = (f32::from(dst[0]) * alpha + f32::from(bg[0]) * inv) as u8;
+        dst[1] = (f32::from(dst[1]) * alpha + f32::from(bg[1]) * inv) as u8;
+        dst[2] = (f32::from(dst[2]) * alpha + f32::from(bg[2]) * inv) as u8;
     }
 }
 
-/// O(W × H) separable horizontal + vertical box blur on an RGBA buffer.
+/// O(W × H) separable horizontal + vertical box blur on an RGBA buffer (both passes row-major).
 fn box_blur_rgba(buf: &mut [u8], tmp: &mut [u8], width: usize, height: usize, radius: usize) {
     if radius == 0 || width == 0 || height == 0 {
         return;
     }
     let window = (radius * 2 + 1) as u32;
+    let stride = width * 4;
+    let last_x = width - 1;
+    let last_y = height - 1;
 
-    // Horizontal pass: buf -> tmp
+    // Horizontal pass: buf -> tmp (row-major)
     for y in 0..height {
-        let row = y * width * 4;
+        let brow = &buf[y * stride..(y + 1) * stride];
+        let trow = &mut tmp[y * stride..(y + 1) * stride];
         let mut sr: u32 = 0;
         let mut sg: u32 = 0;
         let mut sb: u32 = 0;
         for dx in -(radius as isize)..=(radius as isize) {
-            let sx = dx.clamp(0, (width - 1) as isize) as usize;
-            let i = row + sx * 4;
-            sr += u32::from(buf[i]);
-            sg += u32::from(buf[i + 1]);
-            sb += u32::from(buf[i + 2]);
+            let sx = dx.clamp(0, last_x as isize) as usize;
+            let i = sx * 4;
+            sr += u32::from(brow[i]);
+            sg += u32::from(brow[i + 1]);
+            sb += u32::from(brow[i + 2]);
         }
         for x in 0..width {
-            let out = row + x * 4;
-            tmp[out] = (sr / window) as u8;
-            tmp[out + 1] = (sg / window) as u8;
-            tmp[out + 2] = (sb / window) as u8;
-            tmp[out + 3] = 255;
+            let out = x * 4;
+            trow[out] = (sr / window) as u8;
+            trow[out + 1] = (sg / window) as u8;
+            trow[out + 2] = (sb / window) as u8;
+            trow[out + 3] = 255;
 
-            let old_x = x.saturating_sub(radius);
-            let new_x = (x + radius + 1).min(width - 1);
-            let oi = row + old_x * 4;
-            let ni = row + new_x * 4;
-            sr = sr + u32::from(buf[ni]) - u32::from(buf[oi]);
-            sg = sg + u32::from(buf[ni + 1]) - u32::from(buf[oi + 1]);
-            sb = sb + u32::from(buf[ni + 2]) - u32::from(buf[oi + 2]);
+            let oi = x.saturating_sub(radius) * 4;
+            let ni = (x + radius + 1).min(last_x) * 4;
+            sr = sr + u32::from(brow[ni]) - u32::from(brow[oi]);
+            sg = sg + u32::from(brow[ni + 1]) - u32::from(brow[oi + 1]);
+            sb = sb + u32::from(brow[ni + 2]) - u32::from(brow[oi + 2]);
         }
     }
 
-    // Vertical pass: tmp -> buf
-    let stride = width * 4;
-    for x in 0..width {
-        let col = x * 4;
-        let mut sr: u32 = 0;
-        let mut sg: u32 = 0;
-        let mut sb: u32 = 0;
-        for dy in -(radius as isize)..=(radius as isize) {
-            let sy = dy.clamp(0, (height - 1) as isize) as usize;
-            let i = sy * stride + col;
-            sr += u32::from(tmp[i]);
-            sg += u32::from(tmp[i + 1]);
-            sb += u32::from(tmp[i + 2]);
+    // Vertical pass: tmp -> buf (row-major via 3*width running column sums)
+    let mut col_sum = vec![0u32; width * 3];
+    for dy in -(radius as isize)..=(radius as isize) {
+        let sy = dy.clamp(0, last_y as isize) as usize;
+        let trow = &tmp[sy * stride..(sy + 1) * stride];
+        for x in 0..width {
+            let i = x * 4;
+            let c = x * 3;
+            col_sum[c] += u32::from(trow[i]);
+            col_sum[c + 1] += u32::from(trow[i + 1]);
+            col_sum[c + 2] += u32::from(trow[i + 2]);
         }
-        for y in 0..height {
-            let out = y * stride + col;
-            buf[out] = (sr / window) as u8;
-            buf[out + 1] = (sg / window) as u8;
-            buf[out + 2] = (sb / window) as u8;
-            buf[out + 3] = 255;
+    }
+    for y in 0..height {
+        let brow = &mut buf[y * stride..(y + 1) * stride];
+        let old_y = y.saturating_sub(radius);
+        let new_y = (y + radius + 1).min(last_y);
+        let old_row = &tmp[old_y * stride..(old_y + 1) * stride];
+        let new_row = &tmp[new_y * stride..(new_y + 1) * stride];
+        for x in 0..width {
+            let i = x * 4;
+            let c = x * 3;
+            let sr = col_sum[c];
+            let sg = col_sum[c + 1];
+            let sb = col_sum[c + 2];
+            brow[i] = (sr / window) as u8;
+            brow[i + 1] = (sg / window) as u8;
+            brow[i + 2] = (sb / window) as u8;
+            brow[i + 3] = 255;
 
-            let old_y = y.saturating_sub(radius);
-            let new_y = (y + radius + 1).min(height - 1);
-            let oi = old_y * stride + col;
-            let ni = new_y * stride + col;
-            sr = sr + u32::from(tmp[ni]) - u32::from(tmp[oi]);
-            sg = sg + u32::from(tmp[ni + 1]) - u32::from(tmp[oi + 1]);
-            sb = sb + u32::from(tmp[ni + 2]) - u32::from(tmp[oi + 2]);
+            col_sum[c] = sr + u32::from(new_row[i]) - u32::from(old_row[i]);
+            col_sum[c + 1] = sg + u32::from(new_row[i + 1]) - u32::from(old_row[i + 1]);
+            col_sum[c + 2] = sb + u32::from(new_row[i + 2]) - u32::from(old_row[i + 2]);
         }
     }
 }

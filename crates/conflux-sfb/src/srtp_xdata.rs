@@ -35,7 +35,7 @@ pub const XDATA_PAYLOAD_TYPE: u8 = 127;
 #[derive(Clone)]
 pub struct SrtpSession {
     enc_key: [u8; 16],
-    auth_key: [u8; 20],
+    hmac_template: HmacSha1,
     salt: [u8; 14],
     mki_len: usize,
     mki_value: u8,
@@ -65,9 +65,10 @@ impl SrtpSession {
         let salt = derive_key_14(&master_key, &master_salt, 0x02);
         let mut ssrc_bytes = [0u8; 4];
         rand::rng().fill_bytes(&mut ssrc_bytes);
+        let hmac_template = HmacSha1::new_from_slice(&auth_key).expect("HMAC-SHA1 key");
         Self {
             enc_key,
-            auth_key,
+            hmac_template,
             salt,
             mki_len,
             mki_value,
@@ -104,15 +105,14 @@ impl SrtpSession {
         pkt.extend_from_slice(&ts.to_be_bytes());
         pkt.extend_from_slice(&ssrc.to_be_bytes());
 
-        // Encrypt payload in-place with AES-128-CTR
-        let mut enc_payload = payload.to_vec();
+        // Encrypt payload in-place directly inside `pkt` (avoids temporary `payload.to_vec()` copy)
+        pkt.extend_from_slice(payload);
         let iv = build_srtp_iv(&self.salt, ssrc, roc, seq);
         let mut cipher = Aes128Ctr::new(&self.enc_key.into(), &iv.into());
-        cipher.apply_keystream(&mut enc_payload);
-        pkt.extend_from_slice(&enc_payload);
+        cipher.apply_keystream(&mut pkt[12..]);
 
         // Compute HMAC-SHA1-80 over (RTP header + encrypted payload + ROC)
-        let tag = compute_auth_tag(&self.auth_key, &pkt, roc);
+        let tag = compute_auth_tag(&self.hmac_template, &pkt, roc);
 
         // Append MKI if configured (SfB uses `|1:1` -> 1 byte = 0x01)
         if self.mki_len == 1 {
@@ -186,7 +186,7 @@ impl SrtpSession {
         for candidate_mki in [self.mki_len, if self.mki_len == 1 { 0 } else { 1 }] {
             if pkt.len() >= hdr_len + candidate_mki + SRTP_AUTH_TAG_LEN {
                 let auth_end = pkt.len() - SRTP_AUTH_TAG_LEN - candidate_mki;
-                let expected = compute_auth_tag(&self.auth_key, &pkt[..auth_end], est_roc);
+                let expected = compute_auth_tag(&self.hmac_template, &pkt[..auth_end], est_roc);
                 if constant_time_eq(&expected, recv_tag) {
                     matched_mki = Some(candidate_mki);
                     break;
@@ -294,8 +294,12 @@ fn build_srtp_iv(salt: &[u8; 14], ssrc: u32, roc: u32, seq: u16) -> [u8; 16] {
     })
 }
 
-fn compute_auth_tag(auth_key: &[u8; 20], auth_portion: &[u8], roc: u32) -> [u8; SRTP_AUTH_TAG_LEN] {
-    let mut mac = HmacSha1::new_from_slice(auth_key).expect("HMAC-SHA1 key");
+fn compute_auth_tag(
+    hmac_template: &HmacSha1,
+    auth_portion: &[u8],
+    roc: u32,
+) -> [u8; SRTP_AUTH_TAG_LEN] {
+    let mut mac = hmac_template.clone();
     mac.update(auth_portion);
     mac.update(&roc.to_be_bytes());
     let digest = mac.finalize().into_bytes();
@@ -377,7 +381,7 @@ pub async fn connect_appsharing_xdata(
     let _ = stream.set_nodelay(true);
     info!(%remote_tcp_peer, %local_addr, "Connected TCP socket for applicationSharing");
 
-    let (mut tcp_rx, mut tcp_tx) = stream.into_split();
+    let (tcp_rx, mut tcp_tx) = stream.into_split();
     let ice_connected = Arc::new(AtomicBool::new(false));
     let ice_ok = Arc::clone(&ice_connected);
     let prflx_addr = Arc::new(std::sync::Mutex::new(None));
@@ -387,15 +391,17 @@ pub async fn connect_appsharing_xdata(
     let (app_rx_tx, app_rx) = mpsc::channel::<Vec<u8>>(512);
     let (wire_tx, mut wire_rx) = mpsc::channel::<Vec<u8>>(512);
 
-    // Writer task: RFC 4571 2-byte big-endian length framing
+    // Writer task: RFC 4571 2-byte big-endian length framing in ONE syscall (avoids 2-byte TCP segments under TCP_NODELAY)
     let writer_task = tokio::spawn(async move {
+        let mut framed = Vec::<u8>::with_capacity(2048);
         while let Some(frame) = wire_rx.recv().await {
             if frame.len() > u16::MAX as usize {
                 continue;
             }
-            let len_hdr = (frame.len() as u16).to_be_bytes();
-            if tcp_tx.write_all(&len_hdr).await.is_err() || tcp_tx.write_all(&frame).await.is_err()
-            {
+            framed.clear();
+            framed.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&frame);
+            if tcp_tx.write_all(&framed).await.is_err() {
                 break;
             }
         }
@@ -404,9 +410,10 @@ pub async fn connect_appsharing_xdata(
     let mut srtp_tx = SrtpSession::new(&local_key, mki_len, 1);
     let mut srtp_rx = SrtpSession::new(&remote_key, mki_len, 1);
 
-    // Dedicated RFC 4571 TCP reader task (cancel-safe: read_exact is never dropped mid-frame by select!)
+    // Dedicated buffered RFC 4571 TCP reader task (amortizes read syscalls across coalesced frames)
     let (tcp_in_tx, mut tcp_in_rx) = mpsc::channel::<Vec<u8>>(256);
     let reader_task = tokio::spawn(async move {
+        let mut tcp_rx = tokio::io::BufReader::with_capacity(64 * 1024, tcp_rx);
         let mut len_buf = [0u8; 2];
         loop {
             if let Err(e) = tcp_rx.read_exact(&mut len_buf).await {
@@ -558,7 +565,7 @@ pub async fn accept_appsharing_xdata(
         .unwrap_or_else(|_| "127.0.0.1:0".parse().unwrap());
     let _ = stream.set_nodelay(true);
 
-    let (mut tcp_read, mut tcp_write) = stream.into_split();
+    let (tcp_read, mut tcp_write) = stream.into_split();
     let (app_tx, mut app_tx_rx) = mpsc::channel::<Vec<u8>>(256);
     let (app_rx_tx, app_rx) = mpsc::channel::<Vec<u8>>(256);
     let (wire_tx, mut wire_rx) = mpsc::channel::<Vec<u8>>(256);
@@ -567,10 +574,12 @@ pub async fn accept_appsharing_xdata(
     let prflx_addr = Arc::new(std::sync::Mutex::new(None));
 
     let writer_task = tokio::spawn(async move {
+        let mut framed = Vec::<u8>::with_capacity(2048);
         while let Some(pkt) = wire_rx.recv().await {
-            let len = (pkt.len() as u16).to_be_bytes();
-            if tcp_write.write_all(&len).await.is_err() || tcp_write.write_all(&pkt).await.is_err()
-            {
+            framed.clear();
+            framed.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&pkt);
+            if tcp_write.write_all(&framed).await.is_err() {
                 break;
             }
         }
@@ -578,6 +587,7 @@ pub async fn accept_appsharing_xdata(
 
     let (tcp_in_tx, mut tcp_in_rx) = mpsc::channel::<Vec<u8>>(256);
     let reader_task = tokio::spawn(async move {
+        let mut tcp_read = tokio::io::BufReader::with_capacity(64 * 1024, tcp_read);
         let mut len_buf = [0u8; 2];
         loop {
             if tcp_read.read_exact(&mut len_buf).await.is_err() {

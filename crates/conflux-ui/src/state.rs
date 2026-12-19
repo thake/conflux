@@ -98,7 +98,10 @@ pub(crate) enum UiMsg {
     WebRtcMediaReady(conflux_core::ConferenceMediaBridge),
     WebRtcMediaFailed,
     WebRtcSpeakers(Vec<String>),
-    RdpScreenFrame(RdpFrame),
+    RdpScreenFrameReady {
+        slot: std::sync::Arc<std::sync::Mutex<Option<RdpFrame>>>,
+        pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
     RdpScreenStopped,
     Quit,
 }

@@ -96,9 +96,9 @@ impl VideoPipeline {
                     .map_err(|e| MediaError::Pipeline(e.to_string()))?;
                 gst::Element::link_many([
                     &src,
-                    &convert,
-                    &scale,
                     &rate,
+                    &scale,
+                    &convert,
                     &rgba_filter,
                     &flip,
                     &sink,
@@ -110,7 +110,7 @@ impl VideoPipeline {
             pipeline
                 .add_many([&src, &convert, &scale, &rate, &rgba_filter, &sink])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-            gst::Element::link_many([&src, &convert, &scale, &rate, &rgba_filter, &sink])
+            gst::Element::link_many([&src, &rate, &scale, &convert, &rgba_filter, &sink])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             return Ok(Self { pipeline, sink });
         }

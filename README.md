@@ -1,6 +1,6 @@
 # Conflux (Rust + GTK4)
 
-Native multi-protocol video conferencing client for Linux (with cross-platform macOS/Windows media backends) supporting **BigBlueButton 3.0+ (`bbb-webrtc-sfu`)**, **BigBlueButton 4.0+ (LiveKit)**, **Standalone LiveKit**, and **Skype for Business Server 2019** (`https://meet.<domain>/...`) natively without a browser, VM, or Wine.
+Native multi-protocol video conferencing client for Linux (with cross-platform macOS/Windows media backends) supporting **BigBlueButton 3.0+ (`bbb-webrtc-sfu`)**, **BigBlueButton 4.0+ (LiveKit)**, **Standalone LiveKit**, **Cisco Meeting Server (Web Bridge 3)**, and **Skype for Business Server 2019** (`https://meet.<domain>/...`) natively without a browser, VM, or Wine.
 
 ## UI Overview
 
@@ -55,7 +55,7 @@ Capability-driven controls automatically appear for BigBlueButton meetings: read
 
 ### Presenter Mode (Simultaneous Webcam + Screen Share & Presenter Companion)
 
-Conflux keeps your webcam live while sharing your screen across **all 4 protocols** (BBB 3.0 SFU, BBB 4.0 LiveKit, Standalone LiveKit, and SfB 2019), and opens a compact dark **Presenter Companion** window (`Strip` or `Speaker` mode) showing live remote participant camera feeds alongside quick **Mic**, **Camera**, **Unread Chat**, and **Stop Sharing** controls.
+Conflux keeps your webcam live while sharing your screen across **all 5 protocols** (BBB 3.0 SFU, BBB 4.0 LiveKit, Standalone LiveKit, Cisco Meeting Server, and SfB 2019), and opens a compact dark **Presenter Companion** window (`Strip` or `Speaker` mode) showing live remote participant camera feeds alongside quick **Mic**, **Camera**, **Unread Chat**, and **Stop Sharing** controls.
 
 ![Presenter Companion Window](docs/screenshots/13_presenter_companion.png)
 
@@ -75,6 +75,10 @@ Conflux keeps your webcam live while sharing your screen across **all 4 protocol
 
 ## Workspace Architecture
 
+- **`crates/conflux-cms`** — Pure-Rust Cisco Meeting Server (Web Bridge 3) protocol client & local mock server:
+  - URL parsing for `/invited.sf?id=...&secret=...`, `/<locale>/meeting/<id>?passcode=...`, `/meeting/<id>`, SIP URIs, and `cms://`
+  - REST join (`GET /api/configuration`, `POST /api/join`) and HTTP-over-WebSocket (`/websockify/`) JSON-RPC signaling
+  - Unified Plan 3-transceiver WebRTC negotiation (Main audio/camera + Extended presentation), Acano SDP normalization, RFC 5389 STUN `srflx` gathering, roster, lobby waiting, public chat, and raise/lower hand
 - **`crates/conflux-sfb`** — Pure-Rust Skype for Business anonymous meeting backend:
   - `meet.`, `lync15:`, `lync:`, and `conf:` URL parsing & `?sl=1` normalization
   - Skype for Business Server 2019 Join Launcher HTML / `escapedXML` parser
@@ -96,6 +100,7 @@ Conflux keeps your webcam live while sharing your screen across **all 4 protocol
 ```bash
 sudo apt install -y \
   pkg-config \
+  libssl-dev \
   libgtk-4-dev \
   libgstreamer1.0-dev \
   libgstreamer-plugins-base1.0-dev \

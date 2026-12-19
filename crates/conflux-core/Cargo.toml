@@ -6,15 +6,17 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["protocol-sfb", "protocol-bbb", "protocol-livekit"]
+default = ["protocol-sfb", "protocol-bbb", "protocol-livekit", "protocol-cms"]
 protocol-sfb = ["dep:conflux-sfb"]
 protocol-bbb = ["dep:conflux-bbb", "dep:conflux-livekit"]
 protocol-livekit = ["dep:conflux-livekit"]
+protocol-cms = ["dep:conflux-cms"]
 
 [dependencies]
 conflux-sfb = { workspace = true, optional = true }
 conflux-bbb = { workspace = true, optional = true }
 conflux-livekit = { workspace = true, optional = true }
+conflux-cms = { workspace = true, optional = true }
 conflux-media.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -41,7 +43,11 @@ required-features = ["protocol-bbb"]
 
 [[test]]
 name = "resilience_faults"
-required-features = ["protocol-sfb", "protocol-bbb", "protocol-livekit"]
+required-features = ["protocol-sfb", "protocol-bbb", "protocol-livekit", "protocol-cms"]
+
+[[test]]
+name = "live_cms_av"
+required-features = ["protocol-cms"]
 
 [lints]
 workspace = true

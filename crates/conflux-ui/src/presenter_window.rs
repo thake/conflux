@@ -238,6 +238,14 @@ impl PresenterWindow {
                 pw_c.refresh(&m);
             });
         }
+        {
+            let pw_h = Rc::downgrade(&pw);
+            pw.window.connect_hide(move |_| {
+                if let Some(p) = pw_h.upgrade() {
+                    p.clear_tiles();
+                }
+            });
+        }
 
         pw
     }
@@ -277,7 +285,15 @@ impl PresenterWindow {
         self.window.present();
     }
 
+    pub(crate) fn clear_tiles(&self) {
+        while let Some(child) = self.tiles_box.first_child() {
+            self.tiles_box.remove(&child);
+        }
+        self.rendered_tile_count.set(0);
+    }
+
     pub(crate) fn hide(&self) {
+        self.clear_tiles();
         self.window.set_visible(false);
     }
 

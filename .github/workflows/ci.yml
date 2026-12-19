@@ -25,6 +25,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             pkg-config \
+            libssl-dev \
             libgtk-4-dev \
             libnice-dev \
             libgstreamer1.0-dev \
@@ -72,6 +73,7 @@ jobs:
           cargo check -p conflux-core --all-targets --no-default-features --features protocol-sfb
           cargo check -p conflux-core --all-targets --no-default-features --features protocol-bbb
           cargo check -p conflux-core --all-targets --no-default-features --features protocol-livekit
+          cargo check -p conflux-core --all-targets --no-default-features --features protocol-cms
 
       - name: Run full workspace test suite (headless Xvfb + AT-SPI2 for GTK4)
         env:

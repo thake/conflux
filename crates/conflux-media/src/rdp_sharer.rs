@@ -245,24 +245,47 @@ impl RdpServerDisplayUpdates for SharedDisplayUpdates {
                 return Ok(None);
             }
 
-            // Pack multiple RLE-compressed 16bpp tiles into unfragmented (<14 KB) Fast-Path Bitmap PDUs.
-            let mut batch: Vec<Vec<u8>> = Vec::new();
-            let mut batch_bytes: usize = 4; // updateType (2) + numberRectangles (2)
+            // Pack multiple RLE-compressed 16bpp tiles into unfragmented (<14 KB) Fast-Path Bitmap PDUs,
+            // reusing scratch buffers to avoid ~1,500 heap allocations per 1080p frame.
+            let mut pixels_scratch = Vec::<u16>::with_capacity(64 * 64);
+            let mut rle_scratch = Vec::<u8>::with_capacity(64 * 64 * 2);
+            let mut body = Vec::<u8>::with_capacity(16 * 1024);
+            let mut rect_count: u16 = 0;
+            body.extend_from_slice(&1u16.to_le_bytes()); // updateType = UPDATETYPE_BITMAP
+            body.extend_from_slice(&0u16.to_le_bytes()); // placeholder numberRectangles
+
             for (x0, y0, tw, th) in dirty_tiles {
-                let rect_entry = encode_16bpp_tile_record(&frame.rgba, w, x0, y0, tw, th);
-                if !batch.is_empty() && batch_bytes + rect_entry.len() > 14_000 {
-                    let pdu = build_fastpath_bitmap_pdu(&batch);
+                let start_len = body.len();
+                append_16bpp_tile_record(
+                    &frame.rgba,
+                    w,
+                    x0,
+                    y0,
+                    tw,
+                    th,
+                    &mut pixels_scratch,
+                    &mut rle_scratch,
+                    &mut body,
+                );
+                if rect_count > 0 && body.len() > 14_000 {
+                    // Flush everything before the just-appended tile, then move that tile to the new batch.
+                    body[2..4].copy_from_slice(&rect_count.to_le_bytes());
+                    let pdu = wrap_fastpath_single(0x01, &body[..start_len]);
                     if self.xdata_tx.send(pdu).await.is_err() {
                         return Ok(None);
                     }
-                    batch.clear();
-                    batch_bytes = 4;
+                    let tile_len = body.len() - start_len;
+                    body.copy_within(start_len.., 4);
+                    body.truncate(4 + tile_len);
+                    body[0..2].copy_from_slice(&1u16.to_le_bytes());
+                    rect_count = 1;
+                } else {
+                    rect_count += 1;
                 }
-                batch_bytes += rect_entry.len();
-                batch.push(rect_entry);
             }
-            if !batch.is_empty() {
-                let pdu = build_fastpath_bitmap_pdu(&batch);
+            if rect_count > 0 {
+                body[2..4].copy_from_slice(&rect_count.to_le_bytes());
+                let pdu = wrap_fastpath_single(0x01, &body);
                 if self.xdata_tx.send(pdu).await.is_err() {
                     return Ok(None);
                 }
@@ -407,13 +430,23 @@ pub fn spawn_rdp_sharer(
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
                                 pending.extend_from_slice(&buf[..n]);
-                                while let Ok(Some(info)) = ironrdp::pdu::find_size(&pending) {
-                                    if pending.len() < info.length {
+                                let mut pos = 0usize;
+                                while let Ok(Some(info)) = ironrdp::pdu::find_size(&pending[pos..])
+                                {
+                                    if pending.len() - pos < info.length {
                                         break;
                                     }
-                                    let pdu: Vec<u8> = pending.drain(..info.length).collect();
+                                    let pdu = pending[pos..pos + info.length].to_vec();
+                                    pos += info.length;
                                     if xdata_tx.send(pdu).await.is_err() {
                                         return;
+                                    }
+                                }
+                                if pos > 0 {
+                                    if pos >= pending.len() {
+                                        pending.clear();
+                                    } else {
+                                        pending.drain(..pos);
                                     }
                                 }
                             }
@@ -514,9 +547,9 @@ fn wrap_fastpath_single(update_code: u8, body: &[u8]) -> Vec<u8> {
 }
 
 /// Encodes a slice of 16bpp RGB565 pixels (bottom-up row order) using `[MS-RDPBCGR]`
-/// §3.1.9.1.2 Interleaved RLE (`COLOR_RUN` + `COLOR_IMAGE` opcodes).
-pub(crate) fn encode_16bpp_rle(pixels: &[u16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pixels.len());
+/// §3.1.9.1.2 Interleaved RLE (`COLOR_RUN` + `COLOR_IMAGE` opcodes) into `out`.
+fn encode_16bpp_rle_into(pixels: &[u16], out: &mut Vec<u8>) {
+    out.clear();
     let n = pixels.len();
     let mut i = 0;
 
@@ -565,21 +598,31 @@ pub(crate) fn encode_16bpp_rle(pixels: &[u16]) -> Vec<u8> {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn encode_16bpp_rle(pixels: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels.len());
+    encode_16bpp_rle_into(pixels, &mut out);
     out
 }
 
-/// Encodes a single `tw × th` RGBA tile at `(x0, y0)` into a `TS_BITMAP_DATA` record
-/// (18-byte header + RLE-compressed or uncompressed bottom-up 16bpp RGB565 payload).
-fn encode_16bpp_tile_record(
+/// Appends a single `tw × th` RGBA tile at `(x0, y0)` as a `TS_BITMAP_DATA` record
+/// directly into `rec`, reusing `pixels` and `rle` scratch buffers across tiles.
+#[allow(clippy::too_many_arguments)]
+fn append_16bpp_tile_record(
     rgba: &[u8],
     frame_w: usize,
     x0: usize,
     y0: usize,
     tw: usize,
     th: usize,
-) -> Vec<u8> {
+    pixels: &mut Vec<u16>,
+    rle: &mut Vec<u8>,
+    rec: &mut Vec<u8>,
+) {
     // Convert tile to bottom-up 16bpp RGB565 (MS-RDPBCGR §2.2.9.1.1.3.1.2.2)
-    let mut pixels = Vec::with_capacity(tw * th);
+    pixels.clear();
     for dy in (0..th).rev() {
         let row_off = ((y0 + dy) * frame_w + x0) * 4;
         for dx in 0..tw {
@@ -592,7 +635,7 @@ fn encode_16bpp_tile_record(
     }
 
     let raw_len = pixels.len() * 2;
-    let rle = encode_16bpp_rle(&pixels);
+    encode_16bpp_rle_into(pixels, rle);
     let use_rle = rle.len() < raw_len;
     // 0x0401 = BITMAP_COMPRESSION (0x0001) | NO_BITMAP_COMPRESSION_HDR (0x0400)
     let (flags, data_len) = if use_rle {
@@ -601,7 +644,7 @@ fn encode_16bpp_tile_record(
         (0x0000u16, raw_len)
     };
 
-    let mut rec = Vec::with_capacity(18 + data_len);
+    rec.reserve(18 + data_len);
     rec.extend_from_slice(&(x0 as u16).to_le_bytes()); // destLeft
     rec.extend_from_slice(&(y0 as u16).to_le_bytes()); // destTop
     rec.extend_from_slice(&((x0 + tw - 1) as u16).to_le_bytes()); // destRight (inclusive)
@@ -612,26 +655,12 @@ fn encode_16bpp_tile_record(
     rec.extend_from_slice(&flags.to_le_bytes()); // flags
     rec.extend_from_slice(&(data_len as u16).to_le_bytes()); // bitmapLength
     if use_rle {
-        rec.extend_from_slice(&rle);
+        rec.extend_from_slice(rle);
     } else {
-        for px in pixels {
+        for &px in pixels.iter() {
             rec.extend_from_slice(&px.to_le_bytes());
         }
     }
-    rec
-}
-
-/// Wraps one or more `TS_BITMAP_DATA` tile records into a single unfragmented
-/// `FASTPATH_UPDATETYPE_BITMAP` (`0x01`) PDU.
-fn build_fastpath_bitmap_pdu(records: &[Vec<u8>]) -> Vec<u8> {
-    let total_rec_bytes: usize = records.iter().map(|r| r.len()).sum();
-    let mut body = Vec::with_capacity(4 + total_rec_bytes);
-    body.extend_from_slice(&1u16.to_le_bytes()); // updateType = UPDATETYPE_BITMAP
-    body.extend_from_slice(&(records.len() as u16).to_le_bytes()); // numberRectangles
-    for rec in records {
-        body.extend_from_slice(rec);
-    }
-    wrap_fastpath_single(0x01, &body)
 }
 
 #[cfg(test)]

@@ -209,17 +209,29 @@ pub fn spawn_rdp_viewer(
         let mut frame_count: u64 = 0;
 
         loop {
-            // Drain all complete PDUs currently in rx_buf
+            // Coalesce any already-queued x-data chunks before decoding so a multi-PDU frame
+            // triggers only one 8.3 MB RGBA snapshot instead of one per TCP chunk.
+            while let Ok(chunk) = xdata_rx.try_recv() {
+                rx_buf.extend_from_slice(&chunk);
+            }
+
+            // Drain all complete PDUs currently in rx_buf using a read cursor (single compaction).
             let mut got_graphics = false;
+            let mut rx_pos = 0usize;
             loop {
-                match ironrdp::pdu::find_size(&rx_buf) {
-                    Ok(Some(info)) if rx_buf.len() >= info.length => {
-                        let pdu: Vec<u8> = rx_buf.drain(..info.length).collect();
+                let remaining = &rx_buf[rx_pos..];
+                match ironrdp::pdu::find_size(remaining) {
+                    Ok(Some(info)) if remaining.len() >= info.length => {
+                        let pdu_slice = &remaining[..info.length];
 
                         // SfB Application Sharing MCU sends an unsolicited Server Demand Active PDU
                         // (without a preceding Deactivate All PDU) to switch to the presenter's
                         // actual desktop resolution. Handle it via ConnectionActivationSequence!
-                        if info.action == Action::X224 && is_server_demand_active(&pdu) {
+                        if info.action == Action::X224 && is_server_demand_active(pdu_slice) {
+                            let pdu = pdu_slice.to_vec();
+                            rx_pos += info.length;
+                            rx_buf.drain(..rx_pos);
+                            rx_pos = 0;
                             info!(
                                 "Received unsolicited Server Demand Active PDU (SfB presenter switch) — reactivating!"
                             );
@@ -315,7 +327,24 @@ pub fn spawn_rdp_viewer(
                             continue;
                         }
 
-                        match active_stage.process(&mut image, info.action, &pdu, None) {
+                        let pdu_len = info.length;
+                        let process_res =
+                            active_stage.process(&mut image, info.action, pdu_slice, None);
+                        let err_head_hex = if process_res.is_err() {
+                            Some(
+                                pdu_slice
+                                    .iter()
+                                    .take(32)
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" "),
+                            )
+                        } else {
+                            None
+                        };
+                        rx_pos += pdu_len;
+
+                        match process_res {
                             Ok(outputs) => {
                                 for out in outputs {
                                     match out {
@@ -325,11 +354,7 @@ pub fn spawn_rdp_viewer(
                                             }
                                         }
                                         ActiveStageOutput::GraphicsUpdate(rect) => {
-                                            debug!(
-                                                ?rect,
-                                                pdu_len = pdu.len(),
-                                                "Viewer GraphicsUpdate"
-                                            );
+                                            debug!(?rect, pdu_len, "Viewer GraphicsUpdate");
                                             got_graphics = true;
                                         }
                                         ActiveStageOutput::Terminate(reason) => {
@@ -341,17 +366,11 @@ pub fn spawn_rdp_viewer(
                                 }
                             }
                             Err(e) => {
-                                let hex: String = pdu
-                                    .iter()
-                                    .take(32)
-                                    .map(|b| format!("{b:02x}"))
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
                                 warn!(
                                     error = ?e,
                                     action = ?info.action,
-                                    pdu_len = pdu.len(),
-                                    head_hex = %hex,
+                                    pdu_len,
+                                    head_hex = %err_head_hex.unwrap_or_default(),
                                     "IronRDP ActiveStage process error (continuing)"
                                 );
                             }
@@ -365,6 +384,14 @@ pub fn spawn_rdp_viewer(
                 }
             }
 
+            if rx_pos > 0 {
+                if rx_pos >= rx_buf.len() {
+                    rx_buf.clear();
+                } else {
+                    rx_buf.drain(..rx_pos);
+                }
+            }
+
             if got_graphics {
                 frame_count += 1;
                 if frame_count == 1 || frame_count.is_multiple_of(30) {
@@ -375,13 +402,14 @@ pub fn spawn_rdp_viewer(
                         "Decoded RDP screen-share frame"
                     );
                 }
-                let frame = RdpFrame {
-                    width: image.width() as u32,
-                    height: image.height() as u32,
-                    rgba: image.data().to_vec(),
-                };
-                // Non-blocking send so UI backpressure never stalls the RDP protocol loop
-                let _ = frame_tx.try_send(frame);
+                // Check channel capacity BEFORE allocating the 8.3 MB framebuffer copy.
+                if let Ok(permit) = frame_tx.try_reserve() {
+                    permit.send(RdpFrame {
+                        width: image.width() as u32,
+                        height: image.height() as u32,
+                        rgba: image.data().to_vec(),
+                    });
+                }
             }
 
             match xdata_rx.recv().await {

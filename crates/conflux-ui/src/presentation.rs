@@ -12,6 +12,58 @@ use gtk4::gdk::prelude::GdkCairoContextExt;
 use gtk4::gdk_pixbuf;
 use gtk4::gdk_pixbuf::prelude::PixbufLoaderExt;
 use gtk4::glib;
+use std::cell::RefCell;
+
+struct CachedSlidePixbuf {
+    presentation_id: String,
+    page_num: u32,
+    bytes_ptr: usize,
+    bytes_len: usize,
+    pixbuf: gdk_pixbuf::Pixbuf,
+}
+
+thread_local! {
+    static SLIDE_PIXBUF_CACHE: RefCell<Option<CachedSlidePixbuf>> = const { RefCell::new(None) };
+}
+
+fn decode_slide_pixbuf_cached(
+    presentation_id: &str,
+    page_num: u32,
+    bytes: &[u8],
+    target_w: i32,
+    target_h: i32,
+) -> Option<gdk_pixbuf::Pixbuf> {
+    let ptr = bytes.as_ptr() as usize;
+    let len = bytes.len();
+    if let Some(cached) = SLIDE_PIXBUF_CACHE.with(|c| {
+        let g = c.borrow();
+        g.as_ref().and_then(|entry| {
+            if entry.presentation_id == presentation_id
+                && entry.page_num == page_num
+                && entry.bytes_ptr == ptr
+                && entry.bytes_len == len
+            {
+                Some(entry.pixbuf.clone())
+            } else {
+                None
+            }
+        })
+    }) {
+        return Some(cached);
+    }
+
+    let pixbuf = decode_slide_pixbuf(bytes, target_w, target_h)?;
+    SLIDE_PIXBUF_CACHE.with(|c| {
+        *c.borrow_mut() = Some(CachedSlidePixbuf {
+            presentation_id: presentation_id.to_string(),
+            page_num,
+            bytes_ptr: ptr,
+            bytes_len: len,
+            pixbuf: pixbuf.clone(),
+        });
+    });
+    Some(pixbuf)
+}
 
 fn decode_slide_pixbuf(bytes: &[u8], target_w: i32, target_h: i32) -> Option<gdk_pixbuf::Pixbuf> {
     let loader = gdk_pixbuf::PixbufLoader::new();
@@ -33,7 +85,11 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
     let h = 720i32;
     let header_h = 46i32;
     let content_h = h - header_h;
-    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).ok()?;
+    let stride = cairo::Format::ARgb32.stride_for_width(w as u32).ok()? as usize;
+    let buf = vec![0u8; stride * (h as usize)];
+    let surface =
+        cairo::ImageSurface::create_for_data(buf, cairo::Format::ARgb32, w, h, stride as i32)
+            .ok()?;
 
     {
         let cr = cairo::Context::new(&surface).ok()?;
@@ -42,9 +98,15 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
         cr.set_source_rgb(0.97, 0.98, 0.99);
         let _ = cr.paint();
 
-        // If the backend provided actual slide bytes (SVG/PNG/JPEG), render them scaled cleanly
+        // If the backend provided actual slide bytes (SVG/PNG/JPEG), decode once & reuse from cache
         if let Some(ref bytes) = slide.image_bytes
-            && let Some(pixbuf) = decode_slide_pixbuf(bytes, w, content_h)
+            && let Some(pixbuf) = decode_slide_pixbuf_cached(
+                &slide.presentation_id,
+                slide.page_num,
+                bytes,
+                w,
+                content_h,
+            )
         {
             let dx = ((w - pixbuf.width()) as f64 * 0.5).max(0.0);
             let dy = header_h as f64 + ((content_h - pixbuf.height()) as f64 * 0.5).max(0.0);
@@ -167,8 +229,8 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
     }
 
     surface.flush();
-    let stride = surface.stride() as usize;
-    let data = surface.data().ok()?.to_vec();
+    // Move the owned Cairo backing buffer directly into `glib::Bytes` (eliminates 3.68 MB copy/stroke).
+    let data = surface.take_data().ok()?;
     let bytes = glib::Bytes::from_owned(data);
     Some(
         gdk::MemoryTexture::new(

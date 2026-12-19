@@ -388,7 +388,7 @@ impl WebRtcAudioPlayer {
         self.muted.load(Ordering::Relaxed)
     }
 
-    pub fn push_opus(&self, packet: Vec<u8>) {
+    pub fn push_opus<T: AsRef<[u8]> + Send + 'static>(&self, packet: T) {
         if self.muted.load(Ordering::Relaxed) {
             return;
         }
@@ -526,9 +526,13 @@ impl WebRtcVideoSender {
                 .map_err(|_| MediaError::MissingElement("videorate".into()))?
         };
         let mut rgba_caps_builder = gst::Caps::builder("video/x-raw")
-            .field("format", "RGBA")
             .field("width", width)
             .field("height", height);
+        // Only force RGBA when the background-effects pad probe is attached; otherwise let
+        // GStreamer negotiate native YUV (I420) directly to vp8enc and skip a full RGBA->I420 pass.
+        if effect.is_some() {
+            rgba_caps_builder = rgba_caps_builder.field("format", "RGBA");
+        }
         if is_pipewire_screen {
             rgba_caps_builder =
                 rgba_caps_builder.field("framerate", gst::Fraction::new(fps.max(5), 1));
@@ -595,8 +599,15 @@ impl WebRtcVideoSender {
                 appsink.upcast_ref(),
             ])
             .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-        gst::Element::link_many([&src, &conv_in, &scale, &rate, &rgba_filter, &tee])
-            .map_err(|e| MediaError::Pipeline(format!("WebRTC video input link failed: {e}")))?;
+        // Webcam (`drop-only=true`): drop excess frames BEFORE scaling/CSC, and scale BEFORE CSC.
+        // PipeWire screenshare (variable 0/1 fps): scale BEFORE CSC, keep `videorate` after so
+        // duplicated static desktop frames are not re-scaled/re-converted 15x/sec.
+        if is_pipewire_screen {
+            gst::Element::link_many([&src, &scale, &conv_in, &rate, &rgba_filter, &tee])
+        } else {
+            gst::Element::link_many([&src, &rate, &scale, &conv_in, &rgba_filter, &tee])
+        }
+        .map_err(|e| MediaError::Pipeline(format!("WebRTC video input link failed: {e}")))?;
         gst::Element::link_many([
             &tee,
             &q_enc,
@@ -875,7 +886,7 @@ impl WebRtcVideoDecoderTile {
         })
     }
 
-    pub fn push_frame(&self, frame: Vec<u8>) {
+    pub fn push_frame<T: AsRef<[u8]> + Send + 'static>(&self, frame: T) {
         let pts = self.pts_ms.fetch_add(40, Ordering::Relaxed);
         let mut buf = gst::Buffer::from_slice(frame);
         if let Some(b) = buf.get_mut() {

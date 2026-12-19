@@ -207,7 +207,7 @@ pub async fn spawn_ice_tcp_srtp_bridge(
     let _ = stream.set_nodelay(true);
     info!(%remote_tcp_peer, "Connected TCP socket to SfB Edge tcp-pass candidate");
 
-    let (mut tcp_rx, mut tcp_tx) = stream.into_split();
+    let (tcp_rx, mut tcp_tx) = stream.into_split();
 
     let gst_bridge_sock = UdpSocket::bind("127.0.0.1:0")
         .await
@@ -226,23 +226,26 @@ pub async fn spawn_ice_tcp_srtp_bridge(
 
     let (tx_chan, mut rx_chan) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
 
-    // Writer task: frames every STUN or SRTP packet with RFC 4571 2-byte big-endian length
+    // Writer task: frames every STUN or SRTP packet with RFC 4571 2-byte big-endian length in ONE syscall
     let writer_task = tokio::spawn(async move {
+        let mut framed = Vec::<u8>::with_capacity(2048);
         while let Some(frame) = rx_chan.recv().await {
             if frame.len() > u16::MAX as usize {
                 continue;
             }
-            let len_hdr = (frame.len() as u16).to_be_bytes();
-            if tcp_tx.write_all(&len_hdr).await.is_err() || tcp_tx.write_all(&frame).await.is_err()
-            {
+            framed.clear();
+            framed.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&frame);
+            if tcp_tx.write_all(&framed).await.is_err() {
                 break;
             }
         }
     });
 
-    // Dedicated RFC 4571 TCP reader task (cancel-safe: read_exact is never dropped mid-frame by select!)
+    // Dedicated buffered RFC 4571 TCP reader task (amortizes syscalls across coalesced frames)
     let (tcp_in_tx, mut tcp_in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
     let reader_task = tokio::spawn(async move {
+        let mut tcp_rx = tokio::io::BufReader::with_capacity(64 * 1024, tcp_rx);
         let mut len_buf = [0u8; 2];
         loop {
             if let Err(e) = tcp_rx.read_exact(&mut len_buf).await {
