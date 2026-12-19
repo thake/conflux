@@ -387,6 +387,23 @@ impl LiveKitClient {
                                     match lk::SignalResponse::decode(bin.as_ref()) {
                                         Ok(sig) => {
                                             if let Some(msg) = sig.message {
+                                                // If LiveKit asks us to reconnect (can_reconnect / Action::Reconnect),
+                                                // drop out of the inner WS loop so automatic reconnect runs.
+                                                if let lk::signal_response::Message::Leave(ref l) = msg
+                                                    && (l.can_reconnect
+                                                        || l.action
+                                                            == lk::leave_request::Action::Reconnect
+                                                                as i32)
+                                                {
+                                                    warn!(
+                                                        reason = l.reason,
+                                                        "LiveKit server requested reconnect"
+                                                    );
+                                                    break format!(
+                                                        "Server requested reconnect (reason={})",
+                                                        l.reason
+                                                    );
+                                                }
                                                 let evs = map_signal_events(msg, Some(&pending_bg)).await;
                                                 for ev in evs {
                                                     if matches!(ev, LiveKitEvent::Disconnected { .. }) {
@@ -574,23 +591,37 @@ impl LiveKitClient {
             Vec::new()
         };
 
-        self.send_signal(lk::signal_request::Message::AddTrack(lk::AddTrackRequest {
-            cid: cid.to_string(),
-            name: name.to_string(),
-            r#type: kind.to_proto(),
-            width,
-            height,
-            muted: false,
-            source: source.to_proto(),
-            layers,
-            ..Default::default()
-        }))
-        .await?;
-
-        tokio::time::timeout(Duration::from_secs(10), rx)
+        if let Err(e) = self
+            .send_signal(lk::signal_request::Message::AddTrack(lk::AddTrackRequest {
+                cid: cid.to_string(),
+                name: name.to_string(),
+                r#type: kind.to_proto(),
+                width,
+                height,
+                muted: false,
+                source: source.to_proto(),
+                layers,
+                ..Default::default()
+            }))
             .await
-            .map_err(|_| LiveKitError::WebSocket("Timed out waiting for LiveKit TrackPublished".into()))?
-            .map_err(|_| LiveKitError::NotConnected)
+        {
+            self.pending_tracks.lock().await.remove(cid);
+            return Err(e);
+        }
+
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(info)) => Ok(info),
+            Ok(Err(_)) => {
+                self.pending_tracks.lock().await.remove(cid);
+                Err(LiveKitError::NotConnected)
+            }
+            Err(_) => {
+                self.pending_tracks.lock().await.remove(cid);
+                Err(LiveKitError::WebSocket(
+                    "Timed out waiting for LiveKit TrackPublished".into(),
+                ))
+            }
+        }
     }
 
     /// Mutes or unmutes a published LiveKit track.

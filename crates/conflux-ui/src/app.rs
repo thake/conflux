@@ -2,9 +2,9 @@ use crate::chat::{
     make_chat_bubble, make_participant_row, make_system_divider, sync_drawer_ui,
     update_typing_label,
 };
-use crate::config::UserSettings;
+use crate::config::{redact_url_secrets, UserSettings};
 use crate::meeting_view::MeetingView;
-use crate::prejoin_view::{LobbyView, PreJoinView};
+use crate::prejoin_view::{refresh_recent_meetings_popover, LobbyView, PreJoinView};
 use crate::presentation::render_presentation_slide_texture;
 use crate::snapshot_demo::{
     capture_window_snapshot, load_demo_portrait, make_demo_screen_texture,
@@ -75,6 +75,7 @@ pub fn build_ui(
         .build();
 
     let header = HeaderBar::new();
+    header.add_css_class("compact-header");
 
     // Proper Settings Dialog Window (Audio & Video | Background)
     let settings_window = gtk4::Window::builder()
@@ -156,16 +157,21 @@ pub fn build_ui(
     let (speaker_dropdown, speaker_targets) = build_device_dropdown("Speaker", &speaker_devices);
     let (camera_dropdown, camera_targets) = build_device_dropdown("Camera", &camera_devices);
 
-    // Restore persisted device selections if still present
-    let select_saved = |dd: &DropDown, targets: &[Option<String>], saved: Option<&str>| {
+    // Restore persisted device selections if still present; otherwise fall back to System Default
+    let select_saved = |dd: &DropDown, targets: &[Option<String>], saved: Option<&str>| -> Option<String> {
         if let Some(target) = saved
-            && let Some(pos) = targets.iter().position(|t| t.as_deref() == Some(target)) {
-                dd.set_selected(pos as u32);
-            }
+            && let Some(pos) = targets.iter().position(|t| t.as_deref() == Some(target))
+        {
+            dd.set_selected(pos as u32);
+            return Some(target.to_string());
+        }
+        None
     };
-    select_saved(&mic_dropdown, &mic_targets, loaded_settings.selected_mic.as_deref());
-    select_saved(&speaker_dropdown, &speaker_targets, loaded_settings.selected_speaker.as_deref());
-    select_saved(&camera_dropdown, &camera_targets, loaded_settings.selected_camera.as_deref());
+    let initial_selected_mic = select_saved(&mic_dropdown, &mic_targets, loaded_settings.selected_mic.as_deref());
+    let initial_selected_speaker =
+        select_saved(&speaker_dropdown, &speaker_targets, loaded_settings.selected_speaker.as_deref());
+    let initial_selected_camera =
+        select_saved(&camera_dropdown, &camera_targets, loaded_settings.selected_camera.as_deref());
 
     let bg_page = GtkBox::builder()
         .orientation(Orientation::Vertical)
@@ -509,6 +515,9 @@ pub fn build_ui(
         prejoin_cam_btn,
         prejoin_mic_btn,
         url_entry,
+        recent_box,
+        recent_btn,
+        recent_popover,
         name_entry,
         probe_btn,
         join_btn,
@@ -588,8 +597,12 @@ pub fn build_ui(
     let parked_main_backend: Arc<Mutex<Option<Box<dyn MeetingBackend>>>> =
         Arc::new(Mutex::new(None));
     let in_breakout_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let main_event_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(Mutex::new(None));
     let breakout_event_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
         Arc::new(Mutex::new(None));
+    let raised_state = Rc::new(RefCell::new(false));
+    let programmatic_layout = Rc::new(std::cell::Cell::new(false));
     let active_breakouts: Arc<Mutex<Option<Arc<dyn BreakoutController>>>> =
         Arc::new(Mutex::new(None));
     let active_polls: Arc<Mutex<Option<Arc<dyn PollController>>>> =
@@ -645,9 +658,9 @@ pub fn build_ui(
         screencast: None,
         screen_capture: None,
         fake_screen_sharing: false,
-        selected_mic: loaded_settings.selected_mic.clone(),
-        selected_speaker: loaded_settings.selected_speaker.clone(),
-        selected_camera: loaded_settings.selected_camera.clone(),
+        selected_mic: initial_selected_mic,
+        selected_speaker: initial_selected_speaker,
+        selected_camera: initial_selected_camera,
         audio_endpoint: None,
         prejoin_join_muted: loaded_settings.join_muted,
         prejoin_cam_wanted: false,
@@ -740,15 +753,19 @@ pub fn build_ui(
 
     // Poll outbound microphone voice activity & level meter (200ms)
     {
+        let win_weak = window.downgrade();
         let media_sp = Rc::clone(&media);
         let pip_frame_sp = local_preview_frame.clone();
         let mic_btn_sp = mic_btn.clone();
         let mic_bar_sp = mic_level_bar.clone();
         let was_speaking = Rc::new(RefCell::new(false));
         glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
-            let (speaking, is_muted, level) = {
+            if win_weak.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            let (speaking, is_muted, ptt_active, level) = {
                 let m = media_sp.borrow();
-                if let Some(a) = m.srtp_audio.as_ref() {
+                let (s, mu, lv) = if let Some(a) = m.srtp_audio.as_ref() {
                     (a.is_local_speaking(), a.is_muted(), a.local_mic_level())
                 } else if let Some(w) = m.webrtc_mic.as_ref() {
                     (w.is_local_speaking(), w.is_muted(), w.local_mic_level())
@@ -756,14 +773,15 @@ pub fn build_ui(
                     (false, true, mon.level())
                 } else {
                     (false, true, 0.0)
-                }
+                };
+                (s, mu, m.ptt_active, lv)
             };
             mic_bar_sp.set_fraction(level);
             let mut prev = was_speaking.borrow_mut();
             if *prev != speaking {
                 *prev = speaking;
                 set_self_pip_speaking(&pip_frame_sp, speaking);
-                if !is_muted {
+                if !is_muted && !ptt_active {
                     set_dock_btn_state(
                         &mic_btn_sp,
                         "audio-input-microphone-symbolic",
@@ -812,6 +830,7 @@ pub fn build_ui(
 
     // Live 1-second call duration timer + Connection & Call Stats popover refresh + typing expiry
     {
+        let win_weak = window.downgrade();
         let media_t = Rc::clone(&media);
         let status_badge_t = status_badge.clone();
         let stats_conn_t = stats_conn_lbl.clone();
@@ -821,6 +840,9 @@ pub fn build_ui(
         let typing_lbl_t = typing_label.clone();
         let br_active_lbl_t = breakout_active_label.clone();
         glib::timeout_add_seconds_local(1, move || {
+            if win_weak.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
             let mut m = media_t.borrow_mut();
             let now = std::time::Instant::now();
             for entry in &m.breakout_timers {
@@ -967,16 +989,23 @@ pub fn build_ui(
                 Ok(v) => {
                     let paintable = v.sink_element().property::<gdk::Paintable>("paintable");
                     prejoin_pic.set_paintable(Some(&paintable));
-                    if v.start().is_ok() {
-                        prejoin_ph.set_visible(false);
-                        m.prejoin_video = Some(v);
-                        m.prejoin_cam_wanted = true;
-                        set_dock_btn_state(
-                            &prejoin_cam_c,
-                            "camera-web-symbolic",
-                            "Camera On",
-                            DockStyle::Normal,
-                        );
+                    match v.start() {
+                        Ok(()) => {
+                            prejoin_ph.set_visible(false);
+                            m.prejoin_video = Some(v);
+                            m.prejoin_cam_wanted = true;
+                            set_dock_btn_state(
+                                &prejoin_cam_c,
+                                "camera-web-symbolic",
+                                "Camera On",
+                                DockStyle::Normal,
+                            );
+                        }
+                        Err(e) => {
+                            error!(error = %e, "Failed to start pre-join webcam preview");
+                            prejoin_pic.set_paintable(None::<&gdk::Paintable>);
+                            prejoin_ph.set_visible(true);
+                        }
                     }
                 }
                 Err(e) => error!(error = %e, "Pre-join webcam preview failed"),
@@ -993,6 +1022,7 @@ pub fn build_ui(
         &layout_btn,
     );
     {
+        let prog_layout_ref = Rc::clone(&programmatic_layout);
         let wire_layout = |btn: &CheckButton, mode: LayoutMode| {
             let media = Rc::clone(&media);
             let stage_container = stage_container.clone();
@@ -1000,14 +1030,18 @@ pub fn build_ui(
             let local_preview_frame = local_preview_frame.clone();
             let layout_btn = layout_btn.clone();
             let layout_popover = layout_popover.clone();
+            let prog_flag = Rc::clone(&prog_layout_ref);
             btn.connect_toggled(move |b| {
                 if b.is_active() {
+                    let is_programmatic = prog_flag.get();
                     {
                         let mut m = media.borrow_mut();
                         m.layout_mode = mode;
-                        m.settings.default_layout = mode.as_key().to_string();
-                        if m.persist_settings {
-                            m.settings.save();
+                        if !is_programmatic {
+                            m.settings.default_layout = mode.as_key().to_string();
+                            if m.persist_settings {
+                                m.settings.save();
+                            }
                         }
                     }
                     rebuild_stage(
@@ -1017,7 +1051,9 @@ pub fn build_ui(
                         &media,
                         &layout_btn,
                     );
-                    layout_popover.popdown();
+                    if !is_programmatic {
+                        layout_popover.popdown();
+                    }
                 }
             });
         };
@@ -1026,6 +1062,27 @@ pub fn build_ui(
         wire_layout(&top_strip_btn, LayoutMode::TopStrip);
         wire_layout(&side_by_side_btn, LayoutMode::SideBySide);
         wire_layout(&focus_mode_btn, LayoutMode::Focus);
+
+        // Keep layout radio buttons in sync when stage.rs switches to Speaker on click-to-pin
+        let media_sync = Rc::clone(&media);
+        let prog_sync = Rc::clone(&programmatic_layout);
+        let g_btn = gallery_mode_btn.clone();
+        let s_btn = speaker_mode_btn.clone();
+        let t_btn = top_strip_btn.clone();
+        let sb_btn = side_by_side_btn.clone();
+        let f_btn = focus_mode_btn.clone();
+        layout_popover.connect_show(move |_| {
+            let mode = media_sync.borrow().layout_mode;
+            prog_sync.set(true);
+            match mode {
+                LayoutMode::Gallery => g_btn.set_active(true),
+                LayoutMode::Speaker => s_btn.set_active(true),
+                LayoutMode::TopStrip => t_btn.set_active(true),
+                LayoutMode::SideBySide => sb_btn.set_active(true),
+                LayoutMode::Focus => f_btn.set_active(true),
+            }
+            prog_sync.set(false);
+        });
     }
     {
         let media = Rc::clone(&media);
@@ -1263,6 +1320,15 @@ pub fn build_ui(
         });
     }
     {
+        let fullscreen_check_sync = fullscreen_check.clone();
+        window.connect_fullscreened_notify(move |w| {
+            let is_fs = w.is_fullscreen();
+            if fullscreen_check_sync.is_active() != is_fs {
+                fullscreen_check_sync.set_active(is_fs);
+            }
+        });
+    }
+    {
         let fullscreen_check_toggle = fullscreen_check.clone();
         fullscreen_overlay_btn.connect_clicked(move |_| {
             fullscreen_check_toggle.set_active(!fullscreen_check_toggle.is_active());
@@ -1286,8 +1352,13 @@ pub fn build_ui(
         let layout_btn_key = layout_btn.clone();
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             if key == gdk::Key::F11 {
-                fullscreen_check_key.set_active(!fullscreen_check_key.is_active());
-                return glib::Propagation::Stop;
+                if stack_key.visible_child_name().as_deref() == Some("meeting")
+                    || fullscreen_check_key.is_active()
+                {
+                    fullscreen_check_key.set_active(!fullscreen_check_key.is_active());
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
             }
             if key == gdk::Key::Escape && fullscreen_check_key.is_active() {
                 fullscreen_check_key.set_active(false);
@@ -1424,6 +1495,34 @@ pub fn build_ui(
             }
         });
         window.add_controller(key_ctrl);
+
+        // Release Push-to-Talk automatically if the window loses focus while Spacebar is held
+        let media_blur = Rc::clone(&media);
+        let mic_btn_blur = mic_btn.clone();
+        window.connect_is_active_notify(move |w| {
+            if !w.is_active() {
+                let mut m = media_blur.borrow_mut();
+                if m.ptt_active {
+                    m.ptt_active = false;
+                    if let Some(wmic) = m.webrtc_mic.as_ref() {
+                        wmic.set_muted(true);
+                        if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                            let _ = cmd_tx
+                                .try_send(conflux_core::WebRtcMediaCommand::SetMicMuted(true));
+                        }
+                    }
+                    if let Some(srtp) = m.srtp_audio.as_mut() {
+                        srtp.set_muted(true);
+                    }
+                    set_dock_btn_state(
+                        &mic_btn_blur,
+                        "microphone-disabled-symbolic",
+                        "Muted",
+                        DockStyle::Danger,
+                    );
+                }
+            }
+        });
     }
     {
         let media = Rc::clone(&media);
@@ -1456,6 +1555,12 @@ pub fn build_ui(
             if m.persist_settings {
                 m.settings.save();
             }
+            if m.mic_monitor.is_some() {
+                m.mic_monitor = None;
+                if let Ok(mon) = MicLevelMonitor::new(m.selected_mic.as_deref()) {
+                    m.mic_monitor = Some(mon);
+                }
+            }
             hot_switch_audio_devices(&mut m);
         });
     }
@@ -1476,6 +1581,8 @@ pub fn build_ui(
         let media = Rc::clone(&media);
         let local_preview_pic_c = local_preview_picture.clone();
         let local_preview_frm_c = local_preview_frame.clone();
+        let prejoin_pic_c = prejoin_picture.clone();
+        let prejoin_ph_c = prejoin_placeholder.clone();
         camera_dropdown.connect_selected_notify(move |dd| {
             let idx = dd.selected() as usize;
             let mut m = media.borrow_mut();
@@ -1483,6 +1590,31 @@ pub fn build_ui(
             m.settings.selected_camera = m.selected_camera.clone();
             if m.persist_settings {
                 m.settings.save();
+            }
+            if m.prejoin_video.is_some() {
+                m.prejoin_video = None;
+                match VideoPipeline::new_with_device_and_effect(
+                    VideoSource::Webcam,
+                    m.selected_camera.as_deref(),
+                    Some(Arc::clone(&m.background_effect)),
+                ) {
+                    Ok(v) => {
+                        let paintable = v.sink_element().property::<gdk::Paintable>("paintable");
+                        prejoin_pic_c.set_paintable(Some(&paintable));
+                        if v.start().is_ok() {
+                            prejoin_ph_c.set_visible(false);
+                            m.prejoin_video = Some(v);
+                        } else {
+                            prejoin_pic_c.set_paintable(None::<&gdk::Paintable>);
+                            prejoin_ph_c.set_visible(true);
+                        }
+                    }
+                    Err(e) => {
+                        error!(error = %e, "Failed to hot-switch pre-join camera");
+                        prejoin_pic_c.set_paintable(None::<&gdk::Paintable>);
+                        prejoin_ph_c.set_visible(true);
+                    }
+                }
             }
             hot_switch_camera_device(&mut m, &local_preview_pic_c, &local_preview_frm_c);
         });
@@ -1574,9 +1706,17 @@ pub fn build_ui(
         let mut rx = client_guard.subscribe();
         let tx = ui_tx.clone();
         rt.spawn(async move {
-            while let Ok(ev) = rx.recv().await {
-                if tx.send(UiMsg::Meeting(ev)).await.is_err() {
-                    break;
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if tx.send(UiMsg::Meeting(ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "SfB UI event forwarder lagged");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -1634,7 +1774,13 @@ pub fn build_ui(
         let active_backend_for_loop = Arc::clone(&active_backend);
         let parked_main_for_loop = Arc::clone(&parked_main_backend);
         let in_breakout_for_loop = Arc::clone(&in_breakout_mode);
+        let main_task_for_loop = Arc::clone(&main_event_task);
         let breakout_task_for_loop = Arc::clone(&breakout_event_task);
+        let raised_state_for_loop = Rc::clone(&raised_state);
+        let prog_layout_for_loop = Rc::clone(&programmatic_layout);
+        let fullscreen_check_for_loop = fullscreen_check.clone();
+        let speaker_btn_for_loop = speaker_btn.clone();
+        let local_preview_pic_for_loop = local_preview_picture.clone();
         let active_breakouts_for_loop = Arc::clone(&active_breakouts);
         let active_polls_for_loop = Arc::clone(&active_polls);
         let current_poll_id_for_loop = Rc::clone(&current_poll_id);
@@ -1667,7 +1813,18 @@ pub fn build_ui(
                     m.rdp_active = false;
                     m.stage_is_whiteboard = false;
                     m.rdp_resolution = None;
+                    m.screen_zoom = 1.0;
+                    m.screen_popped_out = false;
+                    m.fake_screen_sharing = false;
+                    m.av_started = false;
+                    m.app_sharing_started = false;
                     m.connected_since = None;
+                    m.breakout_timers.clear();
+                    m.typing_users.clear();
+                    m.unread_chat_count = 0;
+                    m.active_speaker_name = None;
+                    m.ptt_active = false;
+                    m.prejoin_cam_wanted = false;
                     if let Some(cmd_tx) = m.webrtc_cmd_tx.take() {
                         let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::Close);
                     }
@@ -1695,11 +1852,67 @@ pub fn build_ui(
                     w.destroy();
                 }
                 video_pic.set_paintable(None::<&gdk::Paintable>);
+                local_preview_pic_for_loop.set_paintable(None::<&gdk::Paintable>);
                 local_prev.set_visible(false);
-                set_dock_btn_state(mic_b, "microphone-sensitivity-muted-symbolic", "Mic Off", DockStyle::Normal);
-                set_dock_btn_state(cam_b, "camera-disabled-symbolic", "Camera", DockStyle::Normal);
-                set_dock_btn_state(share_b, "video-display-symbolic", "Share Screen", DockStyle::Normal);
+                typing_label_for_loop.set_visible(false);
+                typing_label_for_loop.set_text("");
+                set_dock_btn_state(mic_b, "microphone-disabled-symbolic", "Muted", DockStyle::Danger);
+                set_dock_btn_state(&speaker_btn_for_loop, "audio-volume-high-symbolic", "Audio", DockStyle::Normal);
+                set_dock_btn_state(cam_b, "camera-disabled-symbolic", "Camera", DockStyle::Danger);
+                set_dock_btn_state(share_b, "screen-shared-symbolic", "Share", DockStyle::Normal);
                 rebuild_stage(stage_box, video_pic, local_prev, media, layout_b);
+            };
+            let cleanup_session_on_exit = || {
+                *raised_state_for_loop.borrow_mut() = false;
+                set_dock_btn_state(&raise_hand_for_loop, "conflux-hand-symbolic", "Raise Hand", DockStyle::Normal);
+                fullscreen_check_for_loop.set_active(false);
+                popout_check_for_loop.set_active(false);
+                *current_poll_id_for_loop.borrow_mut() = None;
+                media.borrow_mut().breakout_active_name = None;
+                media.borrow_mut().breakout_active_deadline = None;
+                while let Some(child) = participants_list.first_child() {
+                    participants_list.remove(&child);
+                }
+                while let Some(child) = chat_list.first_child() {
+                    chat_list.remove(&child);
+                }
+                while let Some(child) = breakouts_list_for_loop.first_child() {
+                    breakouts_list_for_loop.remove(&child);
+                }
+                let active_slot = Arc::clone(&active_backend_for_loop);
+                let parked_slot = Arc::clone(&parked_main_for_loop);
+                let br_slot = Arc::clone(&active_breakouts_for_loop);
+                let polls_slot = Arc::clone(&active_polls_for_loop);
+                let br_task_slot = Arc::clone(&breakout_task_for_loop);
+                let main_task_slot = Arc::clone(&main_task_for_loop);
+                let in_br_slot = Arc::clone(&in_breakout_for_loop);
+                let nice_slot = Arc::clone(&nice_for_media);
+                let offer_slot = Arc::clone(&as_offer_for_media);
+                let vsr_slot = Arc::clone(&vsr_task_for_media);
+                let msis_slot = Arc::clone(&msis_for_media);
+                let labels_slot = Arc::clone(&slot_labels_for_media);
+                rt_for_media.spawn(async move {
+                    in_br_slot.store(false, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(h) = br_task_slot.lock().await.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = main_task_slot.lock().await.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = vsr_slot.lock().await.take() {
+                        h.abort();
+                    }
+                    *nice_slot.lock().await = None;
+                    *offer_slot.lock().await = None;
+                    msis_slot.lock().await.clear();
+                    labels_slot.lock().await.clear();
+                    *br_slot.lock().await = None;
+                    *polls_slot.lock().await = None;
+                    *active_slot.lock().await = None;
+                    if let Some(mut main_b) = parked_slot.lock().await.take() {
+                        let _ = main_b.leave().await;
+                    }
+                });
             };
             while let Ok(msg) = ui_rx.recv().await {
                 match msg {
@@ -1768,6 +1981,7 @@ pub fn build_ui(
                                     &local_preview_for_loop,
                                     &layout_btn_for_loop,
                                 );
+                                cleanup_session_on_exit();
                                 stack.set_visible_child_name("join");
                                 layout_btn_for_loop.set_visible(false);
                                 protocol_badge_for_loop.set_visible(false);
@@ -1786,9 +2000,7 @@ pub fn build_ui(
                                     &local_preview_for_loop,
                                     &layout_btn_for_loop,
                                 );
-                                while let Some(child) = participants_list.first_child() {
-                                    participants_list.remove(&child);
-                                }
+                                cleanup_session_on_exit();
                                 stack.set_visible_child_name("join");
                                 layout_btn_for_loop.set_visible(false);
                                 protocol_badge_for_loop.set_visible(false);
@@ -1806,6 +2018,7 @@ pub fn build_ui(
                                     &local_preview_for_loop,
                                     &layout_btn_for_loop,
                                 );
+                                cleanup_session_on_exit();
                                 stack.set_visible_child_name("join");
                                 layout_btn_for_loop.set_visible(false);
                                 protocol_badge_for_loop.set_visible(false);
@@ -1816,9 +2029,16 @@ pub fn build_ui(
                         },
                         ConferenceEvent::ParticipantJoined(p) => {
                             let status_lbl = format_participant_status_label(&p);
-                            let mut m = media.borrow_mut();
-                            if !m.roster_participants.iter().any(|(id, _)| id == &p.id) {
-                                m.roster_participants.push((p.id.clone(), p.display_name.clone()));
+                            let local_name = name_entry_for_media.text().to_string();
+                            let (added, count, unread) = {
+                                let mut m = media.borrow_mut();
+                                let already = m.roster_participants.iter().any(|(id, _)| id == &p.id);
+                                if !already && !p.display_name.eq_ignore_ascii_case(&local_name) {
+                                    m.roster_participants.push((p.id.clone(), p.display_name.clone()));
+                                }
+                                (!already, m.roster_participants.len(), m.unread_chat_count)
+                            };
+                            if added {
                                 let row = gtk4::ListBoxRow::builder()
                                     .name(&p.id)
                                     .selectable(false)
@@ -1826,6 +2046,28 @@ pub fn build_ui(
                                     .child(&make_participant_row(&p.display_name, &status_lbl))
                                     .build();
                                 participants_list.append(&row);
+                                let tab = sidebar_stack_for_loop
+                                    .visible_child_name()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| "chat".into());
+                                sync_drawer_ui(
+                                    &sidebar_for_loop,
+                                    &sidebar_stack_for_loop,
+                                    &sidebar_title_for_loop,
+                                    &sidebar_dock_for_loop,
+                                    &people_dock_for_loop,
+                                    sidebar_for_loop.is_visible(),
+                                    &tab,
+                                    count,
+                                    unread,
+                                );
+                                rebuild_stage(
+                                    &stage_container,
+                                    &video_picture,
+                                    &local_preview_for_loop,
+                                    &media,
+                                    &layout_btn_for_loop,
+                                );
                             }
                         }
                         ConferenceEvent::ParticipantUpdated(p) => {
@@ -1877,10 +2119,11 @@ pub fn build_ui(
                             }
                         }
                         ConferenceEvent::ParticipantLeft { id } => {
-                            {
+                            let (count, unread) = {
                                 let mut m = media.borrow_mut();
                                 m.roster_participants.retain(|(pid, _)| pid != &id);
-                            }
+                                (m.roster_participants.len(), m.unread_chat_count)
+                            };
                             let mut child = participants_list.first_child();
                             while let Some(w) = child {
                                 let next = w.next_sibling();
@@ -1892,22 +2135,51 @@ pub fn build_ui(
                                 }
                                 child = next;
                             }
+                            let tab = sidebar_stack_for_loop
+                                .visible_child_name()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| "chat".into());
+                            sync_drawer_ui(
+                                &sidebar_for_loop,
+                                &sidebar_stack_for_loop,
+                                &sidebar_title_for_loop,
+                                &sidebar_dock_for_loop,
+                                &people_dock_for_loop,
+                                sidebar_for_loop.is_visible(),
+                                &tab,
+                                count,
+                                unread,
+                            );
+                            rebuild_stage(
+                                &stage_container,
+                                &video_picture,
+                                &local_preview_for_loop,
+                                &media,
+                                &layout_btn_for_loop,
+                            );
                         }
                         ConferenceEvent::ScreenShareStarted { presenter_name, .. } => {
                             status_pill.set_tooltip_text(Some(&format!(
                                 "{presenter_name} is sharing their screen"
                             )));
                         }
-                        ConferenceEvent::ScreenShareStopped { .. } => {
+                        ConferenceEvent::ScreenShareStopped { presenter_id } => {
                             let stopped_local = {
                                 let mut m = media.borrow_mut();
-                                m.remote_tiles.retain(|t| t.label != "Screen Share" && t.ssrc != 0x5353_0001);
-                                let was_rdp_sharing = m.screen_capture.take().is_some();
-                                let was_webrtc_sharing = m.screencast.take().is_some();
-                                if was_webrtc_sharing && m.webrtc_cmd_tx.is_some() {
-                                    m.webrtc_video_tx = None;
+                                let is_remote_presenter = !presenter_id.is_empty()
+                                    && m.roster_participants.iter().any(|(id, _)| id == &presenter_id);
+                                m.remote_tiles
+                                    .retain(|t| t.label != "Screen Share" && t.ssrc != 0x5353_0001);
+                                if !is_remote_presenter {
+                                    let was_rdp_sharing = m.screen_capture.take().is_some();
+                                    let was_webrtc_sharing = m.screencast.take().is_some();
+                                    if was_webrtc_sharing && m.webrtc_cmd_tx.is_some() {
+                                        m.webrtc_video_tx = None;
+                                    }
+                                    was_rdp_sharing || was_webrtc_sharing
+                                } else {
+                                    false
                                 }
-                                was_rdp_sharing || was_webrtc_sharing
                             };
                             if stopped_local {
                                 set_dock_btn_state(
@@ -1928,31 +2200,69 @@ pub fn build_ui(
                         ConferenceEvent::ChatReceived(chat) => {
                             let time = chat.timestamp.format("%H:%M").to_string();
                             chat_list.append(&make_chat_bubble(&chat.sender_name, &chat.text, &time, chat.is_self));
+                            let scroll_c = chat_scroll_for_loop.clone();
+                            glib::idle_add_local_once(move || {
+                                let adj = scroll_c.vadjustment();
+                                adj.set_value(adj.upper() - adj.page_size());
+                            });
+                            let chat_visible = sidebar_for_loop.is_visible()
+                                && sidebar_stack_for_loop.visible_child_name().as_deref() == Some("chat");
+                            let (count, unread) = {
+                                let mut m = media.borrow_mut();
+                                m.typing_users.remove(&chat.sender_name);
+                                update_typing_label(&typing_label_for_loop, &m.typing_users);
+                                if !chat.is_self && !chat_visible {
+                                    m.unread_chat_count += 1;
+                                }
+                                (m.roster_participants.len(), m.unread_chat_count)
+                            };
+                            if !chat.is_self && !chat_visible {
+                                let tab = sidebar_stack_for_loop
+                                    .visible_child_name()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| "chat".into());
+                                sync_drawer_ui(
+                                    &sidebar_for_loop,
+                                    &sidebar_stack_for_loop,
+                                    &sidebar_title_for_loop,
+                                    &sidebar_dock_for_loop,
+                                    &people_dock_for_loop,
+                                    sidebar_for_loop.is_visible(),
+                                    &tab,
+                                    count,
+                                    unread,
+                                );
+                            }
                         }
                         ConferenceEvent::TypingStatus { participant_name, is_typing } => {
-                            if is_typing {
-                                typing_label_for_loop.set_text(&format!("{participant_name} is typing…"));
-                                typing_label_for_loop.set_visible(true);
-                            } else {
-                                typing_label_for_loop.set_visible(false);
+                            let local_name = name_entry_for_media.text().to_string();
+                            if !participant_name.eq_ignore_ascii_case(&local_name) {
+                                let mut m = media.borrow_mut();
+                                if is_typing {
+                                    m.typing_users.insert(participant_name, std::time::Instant::now());
+                                } else {
+                                    m.typing_users.remove(&participant_name);
+                                }
+                                update_typing_label(&typing_label_for_loop, &m.typing_users);
                             }
                         }
                         ConferenceEvent::PresentationUpdated(slide) => {
-                            let tex = render_presentation_slide_texture(&slide);
-                            video_picture.set_paintable(Some(&tex));
-                            {
-                                let mut m = media.borrow_mut();
-                                m.rdp_active = true;
-                                m.stage_is_whiteboard = true;
-                                m.rdp_resolution = Some((slide.width as u32, slide.height as u32));
+                            if let Some(tex) = render_presentation_slide_texture(&slide) {
+                                video_picture.set_paintable(Some(&tex));
+                                {
+                                    let mut m = media.borrow_mut();
+                                    m.rdp_active = true;
+                                    m.stage_is_whiteboard = true;
+                                    m.rdp_resolution = Some((slide.width as u32, slide.height as u32));
+                                }
+                                rebuild_stage(
+                                    &stage_container,
+                                    &video_picture,
+                                    &local_preview_for_loop,
+                                    &media,
+                                    &layout_btn_for_loop,
+                                );
                             }
-                            rebuild_stage(
-                                &stage_container,
-                                &video_picture,
-                                &local_preview_for_loop,
-                                &media,
-                                &layout_btn_for_loop,
-                            );
                         }
                         ConferenceEvent::PresentationCleared => {
                             video_picture.set_paintable(None::<&gdk::Paintable>);
@@ -2219,17 +2529,28 @@ pub fn build_ui(
                                 let backend_slot = Arc::clone(&active_backend_for_loop);
                                 let tx = tx_for_media.clone();
                                 rt_for_media.spawn(async move {
-                                    let guard = backend_slot.lock().await;
-                                    if let Some(backend) = guard.as_ref() {
-                                        match backend.start_webrtc_media().await {
-                                            Ok(Some(bridge)) => {
-                                                let _ = tx.send(UiMsg::WebRtcMediaReady(bridge)).await;
+                                    // Wait briefly if join() is still storing the newly-connected backend into active_slot
+                                    let mut started = false;
+                                    for _ in 0..20 {
+                                        let guard = backend_slot.lock().await;
+                                        if let Some(backend) = guard.as_ref() {
+                                            match backend.start_webrtc_media().await {
+                                                Ok(Some(bridge)) => {
+                                                    let _ = tx.send(UiMsg::WebRtcMediaReady(bridge)).await;
+                                                    started = true;
+                                                }
+                                                Ok(None) => {}
+                                                Err(e) => {
+                                                    error!(error = %e, "Failed to start WebRTC/LiveKit media bridge");
+                                                }
                                             }
-                                            Ok(None) => {}
-                                            Err(e) => {
-                                                error!(error = %e, "Failed to start WebRTC/LiveKit media bridge");
-                                            }
+                                            break;
                                         }
+                                        drop(guard);
+                                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                    }
+                                    if !started {
+                                        let _ = tx.send(UiMsg::WebRtcMediaFailed).await;
                                     }
                                 });
                             }
@@ -2347,7 +2668,8 @@ pub fn build_ui(
                         }
                     }
                     UiMsg::SwitchToBreakoutRoom { room_name, join_url } => {
-                        info!(%room_name, %join_url, "Switching in-place to breakout room");
+                        let safe_url = redact_url_secrets(&join_url);
+                        info!(%room_name, join_url = %safe_url, "Switching in-place to breakout room");
                         {
                             let mut m = media.borrow_mut();
                             m.breakout_active_name = Some(room_name.clone());
@@ -2368,7 +2690,6 @@ pub fn build_ui(
                             &local_preview_for_loop,
                             &layout_btn_for_loop,
                         );
-                        media.borrow_mut().webrtc_media_started = true;
                         while let Some(child) = participants_list.first_child() {
                             participants_list.remove(&child);
                         }
@@ -2405,7 +2726,15 @@ pub fn build_ui(
                                     let flag = Arc::clone(&in_br_flag);
                                     let fwd = tokio::spawn(async move {
                                         let mut saw_connected = false;
-                                        while let Ok(ev) = rx.recv().await {
+                                        loop {
+                                            let ev = match rx.recv().await {
+                                                Ok(ev) => ev,
+                                                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                                    tracing::warn!(skipped, "Breakout room event forwarder lagged");
+                                                    continue;
+                                                }
+                                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                            };
                                             if !flag.load(std::sync::atomic::Ordering::SeqCst) {
                                                 break;
                                             }
@@ -2526,9 +2855,12 @@ pub fn build_ui(
                                     Ok(Some(bridge)) => {
                                         let _ = tx_ret.send(UiMsg::WebRtcMediaReady(bridge)).await;
                                     }
-                                    Ok(None) => {}
+                                    Ok(None) => {
+                                        let _ = tx_ret.send(UiMsg::WebRtcMediaFailed).await;
+                                    }
                                     Err(e) => {
                                         tracing::warn!(error = %e, "Failed to restart main-room media after returning from breakout");
+                                        let _ = tx_ret.send(UiMsg::WebRtcMediaFailed).await;
                                     }
                                 }
                                 *active_slot.lock().await = Some(main_backend);
@@ -2611,8 +2943,13 @@ pub fn build_ui(
                                         .ok();
                                     }
                                     res = bridge.inbound_rx.recv() => {
-                                        let Ok(sample) = res else {
-                                            break;
+                                        let sample = match res {
+                                            Ok(sample) => sample,
+                                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                                tracing::warn!(skipped, "WebRTC inbound media receiver lagged");
+                                                continue;
+                                            }
+                                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                                         };
                                         match sample.kind {
                                             conflux_media::webrtc::WebRtcMediaKind::Audio => {
@@ -2681,11 +3018,19 @@ pub fn build_ui(
 
                         let tx_spk = tx_for_media.clone();
                         let spk_task = rt_for_media.spawn(async move {
-                            while let Ok(speakers) = bridge.speakers_rx.recv().await {
-                                let ids: Vec<String> =
-                                    speakers.into_iter().map(|(sid, _)| sid).collect();
-                                if tx_spk.send(UiMsg::WebRtcSpeakers(ids)).await.is_err() {
-                                    break;
+                            loop {
+                                match bridge.speakers_rx.recv().await {
+                                    Ok(speakers) => {
+                                        let ids: Vec<String> =
+                                            speakers.into_iter().map(|(sid, _)| sid).collect();
+                                        if tx_spk.send(UiMsg::WebRtcSpeakers(ids)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                        tracing::warn!(skipped, "WebRTC speakers receiver lagged");
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                                 }
                             }
                         });
@@ -2707,22 +3052,49 @@ pub fn build_ui(
                             cam_btn_for_media.emit_clicked();
                         }
                     }
+                    UiMsg::WebRtcMediaFailed => {
+                        media.borrow_mut().webrtc_media_started = false;
+                    }
                     UiMsg::WebRtcSpeakers(ids) => {
-                        let speaker_name = {
-                            let m = media.borrow();
-                            ids.first().and_then(|sid| {
+                        let changed = {
+                            let mut m = media.borrow_mut();
+                            let next_speaker = ids.first().and_then(|sid| {
                                 m.roster_participants
                                     .iter()
                                     .find(|(id, _)| id == sid)
                                     .map(|(_, name)| name.clone())
-                            })
+                            });
+                            if m.active_speaker_name != next_speaker {
+                                m.active_speaker_name = next_speaker;
+                                true
+                            } else {
+                                false
+                            }
                         };
-                        if let Some(name) = speaker_name {
-                            media.borrow_mut().active_speaker_name = Some(name);
+                        if changed {
+                            rebuild_stage(
+                                &stage_container,
+                                &video_picture,
+                                &local_preview_for_loop,
+                                &media,
+                                &layout_btn_for_loop,
+                            );
                         }
                     }
                     UiMsg::RdpScreenFrame(frame) => {
-                        let stride = (frame.width * 4) as usize;
+                        let Some(stride_u32) = frame.width.checked_mul(4) else {
+                            continue;
+                        };
+                        let stride = stride_u32 as usize;
+                        let Some(expected_bytes) = stride.checked_mul(frame.height as usize) else {
+                            continue;
+                        };
+                        if frame.width == 0
+                            || frame.height == 0
+                            || frame.rgba.len() < expected_bytes
+                        {
+                            continue;
+                        }
                         let bytes = glib::Bytes::from_owned(frame.rgba);
                         let tex = gdk::MemoryTexture::new(
                             frame.width as i32,
@@ -2748,7 +3120,9 @@ pub fn build_ui(
                         };
                         if became_active {
                             if !popped_out {
+                                prog_layout_for_loop.set(true);
                                 side_by_side_for_loop.set_active(true);
+                                prog_layout_for_loop.set(false);
                             }
                             status_pill.set_tooltip_text(Some("Viewing remote screen share"));
                             sync_popout_window(
@@ -2793,7 +3167,9 @@ pub fn build_ui(
                         });
                         video_picture.set_paintable(None::<&gdk::Paintable>);
                         if media.borrow().layout_mode == LayoutMode::Gallery {
+                            prog_layout_for_loop.set(true);
                             gallery_btn_for_loop.set_active(true);
+                            prog_layout_for_loop.set(false);
                         }
                         rebuild_stage(
                             &stage_container,
@@ -2897,7 +3273,8 @@ pub fn build_ui(
                         let node_id = sc.node_id;
                         let fd = sc.raw_fd();
                         let (share_w, share_h) = (sc.width, sc.height);
-                        if let Some(outbound_tx) = media.borrow().webrtc_outbound_tx.clone() {
+                        let webrtc_outbound = media.borrow().webrtc_outbound_tx.clone();
+                        if let Some(outbound_tx) = webrtc_outbound {
                             // Cleanly stop any active webcam before switching WebRTC outbound video to screen share
                             {
                                 let mut m = media.borrow_mut();
@@ -3144,18 +3521,48 @@ pub fn build_ui(
                                 }
                             }
                             MeetingState::Denied { reason } => {
-                                media.borrow_mut().connected_since = None;
+                                teardown_media(
+                                    &media,
+                                    &mic_btn_for_media,
+                                    &cam_btn_for_media,
+                                    &share_btn_for_loop,
+                                    &video_picture,
+                                    &stage_container,
+                                    &local_preview_for_loop,
+                                    &layout_btn_for_loop,
+                                );
+                                cleanup_session_on_exit();
                                 set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Off, "Denied", &reason);
                                 join_status.set_text(&format!("Lobby denied: {reason}"));
                                 stack.set_visible_child_name("join");
                             }
                             MeetingState::Left => {
-                                media.borrow_mut().connected_since = None;
+                                teardown_media(
+                                    &media,
+                                    &mic_btn_for_media,
+                                    &cam_btn_for_media,
+                                    &share_btn_for_loop,
+                                    &video_picture,
+                                    &stage_container,
+                                    &local_preview_for_loop,
+                                    &layout_btn_for_loop,
+                                );
+                                cleanup_session_on_exit();
                                 set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Off, "Ready", "Not connected to a meeting");
                                 stack.set_visible_child_name("join");
                             }
                             MeetingState::Disconnected => {
-                                media.borrow_mut().connected_since = None;
+                                teardown_media(
+                                    &media,
+                                    &mic_btn_for_media,
+                                    &cam_btn_for_media,
+                                    &share_btn_for_loop,
+                                    &video_picture,
+                                    &stage_container,
+                                    &local_preview_for_loop,
+                                    &layout_btn_for_loop,
+                                );
+                                cleanup_session_on_exit();
                                 set_header_status(&status_pill, &status_dot, &status_badge, StatusKind::Off, "Disconnected", "Connection lost");
                                 join_status.set_text("Connection lost — click Join Now to reconnect.");
                                 stack.set_visible_child_name("join");
@@ -3307,8 +3714,26 @@ pub fn build_ui(
                                 if name.eq_ignore_ascii_case(&local_name) {
                                     continue;
                                 }
-                                if let Some(tile) = media.borrow_mut().remote_tiles.iter_mut().find(|t| t.ssrc == msi) {
-                                    tile.label = name.clone();
+                                let label_changed = if let Some(tile) =
+                                    media.borrow_mut().remote_tiles.iter_mut().find(|t| t.ssrc == msi)
+                                {
+                                    if tile.label != name {
+                                        tile.label = name.clone();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if label_changed {
+                                    rebuild_stage(
+                                        &stage_container,
+                                        &video_picture,
+                                        &local_preview_for_loop,
+                                        &media,
+                                        &layout_btn_for_loop,
+                                    );
                                 }
                                 let msis = Arc::clone(&msis_for_media);
                                 rt_for_media.spawn(async move {
@@ -3579,7 +4004,7 @@ pub fn build_ui(
     {
         let backend_slot = Arc::clone(&active_backend);
         let rt_c = Arc::clone(&rt);
-        let raised_state = Rc::new(RefCell::new(false));
+        let raised_state = Rc::clone(&raised_state);
         let btn_c = raise_hand_btn.clone();
         raise_hand_btn.connect_clicked(move |_| {
             let next = {
@@ -3626,10 +4051,10 @@ pub fn build_ui(
                 sidebar.set_visible(false);
                 show_sidebar_check.set_active(false);
             } else {
-                sidebar.set_visible(true);
-                show_sidebar_check.set_active(true);
                 sidebar_stack.set_visible_child_name("breakouts");
                 sidebar_title.set_text("Breakout Rooms");
+                sidebar.set_visible(true);
+                show_sidebar_check.set_active(true);
             }
         });
     }
@@ -3734,10 +4159,10 @@ pub fn build_ui(
                 show_sidebar_check.set_active(false);
                 set_dock_btn_state(&polls_btn_c, "view-list-symbolic", "Polls", DockStyle::Normal);
             } else {
-                sidebar.set_visible(true);
-                show_sidebar_check.set_active(true);
                 sidebar_stack.set_visible_child_name("polls");
                 sidebar_title.set_text("Live Polls");
+                sidebar.set_visible(true);
+                show_sidebar_check.set_active(true);
                 set_dock_btn_state(&polls_btn_c, "view-list-symbolic", "Polls", DockStyle::Active);
             }
         });
@@ -3848,19 +4273,24 @@ pub fn build_ui(
     {
         let client = Arc::clone(&client);
         let backend_slot = Arc::clone(&active_backend);
+        let main_task_join = Arc::clone(&main_event_task);
         let in_br_join = Arc::clone(&in_breakout_mode);
         let breakouts_slot = Arc::clone(&active_breakouts);
         let polls_slot = Arc::clone(&active_polls);
         let rt = Arc::clone(&rt);
         let url_entry = url_entry.clone();
+        let recent_box_j = recent_box.clone();
+        let recent_btn_j = recent_btn.clone();
+        let recent_pop_j = recent_popover.clone();
         let name_entry = name_entry.clone();
         let media_join = Rc::clone(&media);
         let tx = ui_tx.clone();
         join_btn.connect_clicked(move |_| {
             let url = url_entry.text().to_string();
             let name = name_entry.text().to_string();
-            info!(%url, %name, "Join button clicked");
-            {
+            let safe_url = redact_url_secrets(&url);
+            info!(url = %safe_url, %name, "Join button clicked");
+            let updated_recent = {
                 let mut m = media_join.borrow_mut();
                 m.prejoin_video = None;
                 m.mic_monitor = None;
@@ -3870,21 +4300,41 @@ pub fn build_ui(
                     }
                     m.settings.record_recent_meeting(&url);
                     m.settings.save();
+                    Some(m.settings.recent_meetings.clone())
+                } else {
+                    None
                 }
+            };
+            if let Some(meetings) = updated_recent {
+                refresh_recent_meetings_popover(
+                    &recent_box_j,
+                    &recent_btn_j,
+                    &recent_pop_j,
+                    &url_entry,
+                    &meetings,
+                );
             }
             let client = Arc::clone(&client);
             let backend_slot = Arc::clone(&backend_slot);
+            let main_task_slot = Arc::clone(&main_task_join);
             let in_br_flag = Arc::clone(&in_br_join);
             let breakouts_slot = Arc::clone(&breakouts_slot);
             let polls_slot = Arc::clone(&polls_slot);
             let tx = tx.clone();
             rt.spawn(async move {
                 in_br_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                if let Some(prev) = main_task_slot.lock().await.take() {
+                    prev.abort();
+                }
+                if let Some(mut prev_b) = backend_slot.lock().await.take() {
+                    let _ = prev_b.leave().await;
+                }
                 let registry = default_registry();
                 if let Some(provider) = registry.detect(&url)
                     && provider.protocol_id() != "sfb"
                 {
-                    info!(protocol = provider.protocol_id(), %url, "Joining via detected conference backend");
+                    let safe_url = redact_url_secrets(&url);
+                    info!(protocol = provider.protocol_id(), url = %safe_url, "Joining via detected conference backend");
                     match provider.create_backend() {
                         Ok(mut backend) => {
                             let caps = backend.capabilities();
@@ -3895,8 +4345,16 @@ pub fn build_ui(
                             let mut rx = backend.subscribe();
                             let tx_ev = tx.clone();
                             let in_br_ev = Arc::clone(&in_br_flag);
-                            tokio::spawn(async move {
-                                while let Ok(ev) = rx.recv().await {
+                            let fwd_handle = tokio::spawn(async move {
+                                loop {
+                                    let ev = match rx.recv().await {
+                                        Ok(ev) => ev,
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                            tracing::warn!(skipped, "Conference backend event forwarder lagged");
+                                            continue;
+                                        }
+                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                    };
                                     if in_br_ev.load(std::sync::atomic::Ordering::SeqCst) {
                                         match ev {
                                             ConferenceEvent::BreakoutRoomsUpdated(rooms) => {
@@ -3924,6 +4382,7 @@ pub fn build_ui(
                                     }
                                 }
                             });
+                            *main_task_slot.lock().await = Some(fwd_handle);
                             if let Err(e) = backend.join(&url, &name).await {
                                 error!(error = %e, "Conference backend join failed");
                                 let _ = tx.send(UiMsg::JoinError(e.to_string())).await;
@@ -4005,6 +4464,7 @@ pub fn build_ui(
         let mic_btn_clone = mic_btn.clone();
         mic_btn.connect_clicked(move |_| {
             let mut m = media.borrow_mut();
+            m.ptt_active = false;
             if let Some(wmic) = m.webrtc_mic.as_ref() {
                 let next = !wmic.is_muted();
                 wmic.set_muted(next);
@@ -4205,7 +4665,7 @@ pub fn build_ui(
                         if let Some(sink) = tx.preview_sink_element() {
                             let paintable = sink.property::<gdk::Paintable>("paintable");
                             local_preview_picture.set_paintable(Some(&paintable));
-                            local_preview_frame.set_visible(true);
+                            local_preview_frame.set_visible(!m.hide_self_view);
                         }
                         if let Err(e) = tx.start() {
                             error!(error = %e, "Failed to start live SRTP webcam sender");
@@ -4257,10 +4717,13 @@ pub fn build_ui(
             ) {
                 Ok(vp) => {
                     let paintable = vp.sink_element().property::<gdk::Paintable>("paintable");
-                    video_picture.set_paintable(Some(&paintable));
+                    local_preview_picture.set_paintable(Some(&paintable));
                     if let Err(e) = vp.start() {
                         error!(error = %e, "Failed to start webcam");
+                        local_preview_picture.set_paintable(None::<&gdk::Paintable>);
+                        local_preview_frame.set_visible(false);
                     } else {
+                        local_preview_frame.set_visible(!m.hide_self_view);
                         m.video = Some(vp);
                         set_dock_btn_state(
                             &cam_btn_clone,
@@ -4505,7 +4968,20 @@ pub fn build_ui(
         let active_backend = Arc::clone(&active_backend);
         let parked_main = Arc::clone(&parked_main_backend);
         let in_br = Arc::clone(&in_breakout_mode);
+        let main_task = Arc::clone(&main_event_task);
         let br_task = Arc::clone(&breakout_event_task);
+        let raised_state = Rc::clone(&raised_state);
+        let raise_hand_btn = raise_hand_btn.clone();
+        let prog_layout_leave = Rc::clone(&programmatic_layout);
+        let fullscreen_check = fullscreen_check.clone();
+        let popout_screen_check = popout_screen_check.clone();
+        let typing_label = typing_label.clone();
+        let breakouts_list = breakouts_list.clone();
+        let chat_buffer = chat_buffer.clone();
+        let prejoin_picture = prejoin_picture.clone();
+        let prejoin_placeholder = prejoin_placeholder.clone();
+        let prejoin_cam_btn = prejoin_cam_btn.clone();
+        let test_mic_btn = test_mic_btn.clone();
         let active_breakouts = Arc::clone(&active_breakouts);
         let active_polls = Arc::clone(&active_polls);
         let current_poll_id = Rc::clone(&current_poll_id);
@@ -4544,6 +5020,17 @@ pub fn build_ui(
             protocol_badge.set_visible(false);
             protocol_badge.set_text("");
             breakout_banner_leave.set_visible(false);
+            *raised_state.borrow_mut() = false;
+            set_dock_btn_state(&raise_hand_btn, "conflux-hand-symbolic", "Raise Hand", DockStyle::Normal);
+            fullscreen_check.set_active(false);
+            popout_screen_check.set_active(false);
+            typing_label.set_visible(false);
+            typing_label.set_text("");
+            chat_buffer.set_text("");
+            prejoin_picture.set_paintable(None::<&gdk::Paintable>);
+            prejoin_placeholder.set_visible(true);
+            set_dock_btn_state(&prejoin_cam_btn, "camera-disabled-symbolic", "Camera Off", DockStyle::Danger);
+            test_mic_btn.set_label("Test Mic");
             *current_poll_id.borrow_mut() = None;
             poll_question_label.set_text("No active poll");
             poll_status_label.set_text("Start a poll or wait for the presenter.");
@@ -4585,12 +5072,15 @@ pub fn build_ui(
                     let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::Close);
                 }
                 m.webrtc_outbound_tx = None;
+                m.webrtc_keyframe_flag = None;
                 m.webrtc_mic = None;
                 m.webrtc_video_tx = None;
                 m.webrtc_speaker_dev_tx = None;
                 m.webrtc_speaker_muted
                     .store(false, std::sync::atomic::Ordering::Relaxed);
                 m.webrtc_media_started = false;
+                m.prejoin_cam_wanted = false;
+                m.screen_popped_out = false;
                 m.breakout_timers.clear();
                 m.breakout_active_name = None;
                 m.breakout_active_deadline = None;
@@ -4622,7 +5112,9 @@ pub fn build_ui(
                 w.destroy();
             }
             video_picture.set_paintable(None::<&gdk::Paintable>);
+            prog_layout_leave.set(true);
             gallery_mode_btn.set_active(true);
+            prog_layout_leave.set(false);
             rebuild_stage(
                 &stage_container,
                 &video_picture,
@@ -4642,10 +5134,14 @@ pub fn build_ui(
             while let Some(child) = chat_list.first_child() {
                 chat_list.remove(&child);
             }
+            while let Some(child) = breakouts_list.first_child() {
+                breakouts_list.remove(&child);
+            }
             let client = Arc::clone(&client);
             let backend_slot = Arc::clone(&active_backend);
             let parked_slot = Arc::clone(&parked_main);
             let in_br_slot = Arc::clone(&in_br);
+            let main_task_slot = Arc::clone(&main_task);
             let br_task_slot = Arc::clone(&br_task);
             let breakouts_slot = Arc::clone(&active_breakouts);
             let polls_slot = Arc::clone(&active_polls);
@@ -4657,6 +5153,9 @@ pub fn build_ui(
             rt.spawn(async move {
                 in_br_slot.store(false, std::sync::atomic::Ordering::SeqCst);
                 if let Some(h) = br_task_slot.lock().await.take() {
+                    h.abort();
+                }
+                if let Some(h) = main_task_slot.lock().await.take() {
                     h.abort();
                 }
                 if let Some(h) = vsr_slot.lock().await.take() {

@@ -358,7 +358,7 @@ fn headless_gtk4_ui_nine_streams_and_screenshare_e2e() {
             .remote_srtp_key
             .expect("client appsharing SDP missing SRTP key");
 
-        let tr = accept_appsharing_xdata(
+        let mut tr = accept_appsharing_xdata(
             rdp_listener,
             rdp_pwd.to_string(),
             rdp_server_key,
@@ -369,7 +369,7 @@ fn headless_gtk4_ui_nine_streams_and_screenshare_e2e() {
         .expect("accept ICE-TCP x-data connection");
 
         let (frame_tx, frame_rx) = tokio::sync::mpsc::channel::<RdpFrame>(4);
-        let sharer = spawn_rdp_sharer(tr.tx.clone(), tr.rx, frame_rx, 640, 360);
+        let sharer = spawn_rdp_sharer(tr.tx.clone(), tr.take_rx(), frame_rx, 640, 360);
 
         // Push periodic synthetic 640x360 SMPTE frames until the test completes
         let frame = make_synthetic_screen_frame(640, 360);

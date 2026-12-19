@@ -55,6 +55,8 @@ pub(crate) fn sync_popout_window(
         let needs_window = media.borrow().popout_window.is_none();
         if needs_window {
             detach_picture(screen_picture);
+            // Reset any inline zoom minimum size so the pop-out window remains freely resizable
+            screen_picture.set_size_request(-1, -1);
             let pop = Window::builder()
                 .title("Shared Screen — Conflux")
                 .default_width(1024)
@@ -293,7 +295,9 @@ fn make_screen_card(
         card.add_controller(scroll_ctrl);
     }
 
-    // Trackpad pinch-to-zoom gesture on the shared screen / whiteboard card
+    // Trackpad pinch-to-zoom gesture on the shared screen / whiteboard card:
+    // resizes in-place during the gesture so continuous pinch is never aborted by rebuild_stage,
+    // and only rebuilds the ScrolledWindow container on gesture end when crossing the 100% Fit threshold.
     {
         let pinch = GestureZoom::new();
         let base_zoom = Rc::new(RefCell::new(zoom));
@@ -302,24 +306,39 @@ fn make_screen_card(
         pinch.connect_begin(move |_, _| {
             *base_zoom_b.borrow_mut() = media_b.borrow().screen_zoom;
         });
+        let base_zoom_s = Rc::clone(&base_zoom);
         let media_z = Rc::clone(media);
-        let stage_z = stage_container.clone();
         let screen_z = screen_picture.clone();
-        let pip_z = local_preview_frame.clone();
-        let layout_z = layout_btn.clone();
+        let zoom_bar_z = zoom_bar.clone();
+        let zoom_reset_z = zoom_reset_btn.clone();
         pinch.connect_scale_changed(move |_, scale| {
-            let target = ((*base_zoom.borrow()) * scale).clamp(1.0, 3.0);
-            let snapped = (target * 4.0).round() / 4.0;
-            let changed = {
+            let target = ((*base_zoom_s.borrow()) * scale).clamp(1.0, 3.0);
+            let (base_w, base_h) = {
                 let mut m = media_z.borrow_mut();
-                let diff = (snapped - m.screen_zoom).abs() >= 0.24;
-                if diff {
-                    m.screen_zoom = snapped;
-                }
-                diff
+                m.screen_zoom = target;
+                m.rdp_resolution.unwrap_or((1280, 720))
             };
-            if changed {
-                rebuild_stage(&stage_z, &screen_z, &pip_z, &media_z, &layout_z);
+            if target > 1.05 {
+                screen_z.set_width_request(((base_w as f64) * target * 0.85) as i32);
+                screen_z.set_height_request(((base_h as f64) * target * 0.85) as i32);
+                zoom_reset_z.set_label(&format!("{}%", (target * 100.0).round() as i32));
+                zoom_bar_z.set_visible(true);
+            } else {
+                screen_z.set_size_request(-1, -1);
+                zoom_reset_z.set_label("Fit");
+                zoom_bar_z.set_visible(false);
+            }
+        });
+        let media_e = Rc::clone(media);
+        let stage_e = stage_container.clone();
+        let screen_e = screen_picture.clone();
+        let pip_e = local_preview_frame.clone();
+        let layout_e = layout_btn.clone();
+        pinch.connect_end(move |_, _| {
+            let start_zoom = *base_zoom.borrow();
+            let final_zoom = media_e.borrow().screen_zoom;
+            if (start_zoom > 1.05) != (final_zoom > 1.05) {
+                rebuild_stage(&stage_e, &screen_e, &pip_e, &media_e, &layout_e);
             }
         });
         card.add_controller(pinch);
@@ -696,12 +715,12 @@ pub(crate) fn rebuild_stage(
                 let grid = Grid::builder()
                     .row_homogeneous(true)
                     .column_homogeneous(true)
-                    .row_spacing(10)
-                    .column_spacing(10)
-                    .margin_top(10)
-                    .margin_bottom(10)
-                    .margin_start(10)
-                    .margin_end(10)
+                    .row_spacing(6)
+                    .column_spacing(6)
+                    .margin_top(6)
+                    .margin_bottom(6)
+                    .margin_start(6)
+                    .margin_end(6)
                     .hexpand(true)
                     .vexpand(true)
                     .build();
@@ -712,11 +731,11 @@ pub(crate) fn rebuild_stage(
             } else {
                 let vbox = GtkBox::builder()
                     .orientation(Orientation::Vertical)
-                    .spacing(8)
-                    .margin_top(10)
-                    .margin_bottom(10)
-                    .margin_start(10)
-                    .margin_end(10)
+                    .spacing(6)
+                    .margin_top(6)
+                    .margin_bottom(6)
+                    .margin_start(6)
+                    .margin_end(6)
                     .hexpand(true)
                     .vexpand(true)
                     .build();
@@ -728,8 +747,8 @@ pub(crate) fn rebuild_stage(
                 let grid = Grid::builder()
                     .row_homogeneous(true)
                     .column_homogeneous(true)
-                    .row_spacing(10)
-                    .column_spacing(10)
+                    .row_spacing(6)
+                    .column_spacing(6)
                     .hexpand(true)
                     .vexpand(true)
                     .build();
@@ -777,11 +796,11 @@ pub(crate) fn rebuild_stage(
             }
             let vbox = GtkBox::builder()
                 .orientation(Orientation::Vertical)
-                .spacing(10)
-                .margin_top(10)
-                .margin_bottom(10)
-                .margin_start(10)
-                .margin_end(10)
+                .spacing(6)
+                .margin_top(6)
+                .margin_bottom(6)
+                .margin_start(6)
+                .margin_end(6)
                 .hexpand(true)
                 .vexpand(true)
                 .build();
@@ -801,7 +820,7 @@ pub(crate) fn rebuild_stage(
             }
             if has_strip {
                 // Keep the bottom participant strip cleanly above the bottom-center floating dock
-                vbox.set_margin_bottom(76);
+                vbox.set_margin_bottom(72);
             }
             position_self_pip(local_preview_frame, mode, has_strip);
             stage_container.append(&vbox);
@@ -814,11 +833,11 @@ pub(crate) fn rebuild_stage(
             }
             let vbox = GtkBox::builder()
                 .orientation(Orientation::Vertical)
-                .spacing(10)
-                .margin_top(10)
-                .margin_bottom(10)
-                .margin_start(10)
-                .margin_end(10)
+                .spacing(6)
+                .margin_top(6)
+                .margin_bottom(6)
+                .margin_start(6)
+                .margin_end(6)
                 .hexpand(true)
                 .vexpand(true)
                 .build();
@@ -866,10 +885,10 @@ pub(crate) fn rebuild_stage(
 
             if strip_tiles.is_empty() && remaining_avatars.is_empty() {
                 position_self_pip(local_preview_frame, mode, false);
-                main_widget.set_margin_top(10);
-                main_widget.set_margin_bottom(10);
-                main_widget.set_margin_start(10);
-                main_widget.set_margin_end(10);
+                main_widget.set_margin_top(6);
+                main_widget.set_margin_bottom(6);
+                main_widget.set_margin_start(6);
+                main_widget.set_margin_end(6);
                 stage_container.append(&main_widget);
                 return;
             }
@@ -878,8 +897,8 @@ pub(crate) fn rebuild_stage(
 
             let strip = GtkBox::builder()
                 .orientation(Orientation::Vertical)
-                .spacing(10)
-                .margin_start(6)
+                .spacing(6)
+                .margin_start(4)
                 .build();
             for t in &strip_tiles {
                 strip.append(&make_tile(t, pinned.contains(&t.ssrc), Some((196, 118))));
@@ -905,10 +924,10 @@ pub(crate) fn rebuild_stage(
                 .resize_end_child(false)
                 .shrink_start_child(true)
                 .shrink_end_child(true)
-                .margin_top(10)
-                .margin_bottom(10)
-                .margin_start(10)
-                .margin_end(10)
+                .margin_top(6)
+                .margin_bottom(6)
+                .margin_start(6)
+                .margin_end(6)
                 .start_child(&main_widget)
                 .end_child(&scroll)
                 .build();
@@ -917,17 +936,17 @@ pub(crate) fn rebuild_stage(
         LayoutMode::Focus => {
             position_self_pip(local_preview_frame, mode, false);
             if let Some((main_widget, _)) = build_spotlight(&tiles) {
-                main_widget.set_margin_top(10);
-                main_widget.set_margin_bottom(10);
-                main_widget.set_margin_start(10);
-                main_widget.set_margin_end(10);
+                main_widget.set_margin_top(6);
+                main_widget.set_margin_bottom(6);
+                main_widget.set_margin_start(6);
+                main_widget.set_margin_end(6);
                 stage_container.append(&main_widget);
             } else if let Some(first_name) = audio_only_names.first() {
                 let av = make_avatar_tile(first_name, is_speaking_name(first_name));
-                av.set_margin_top(10);
-                av.set_margin_bottom(10);
-                av.set_margin_start(10);
-                av.set_margin_end(10);
+                av.set_margin_top(6);
+                av.set_margin_bottom(6);
+                av.set_margin_start(6);
+                av.set_margin_end(6);
                 stage_container.append(&av);
             } else {
                 stage_container.append(&empty_placeholder());

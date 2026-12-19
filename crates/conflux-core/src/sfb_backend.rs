@@ -79,9 +79,17 @@ impl SfbBackend {
         let (events_tx, _) = broadcast::channel(256);
         let tx = events_tx.clone();
         let bridge_task = tokio::spawn(async move {
-            while let Ok(ev) = sfb_rx.recv().await {
-                if let Some(mapped) = map_sfb_event(ev) {
-                    let _ = tx.send(mapped);
+            loop {
+                match sfb_rx.recv().await {
+                    Ok(ev) => {
+                        if let Some(mapped) = map_sfb_event(ev) {
+                            let _ = tx.send(mapped);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "SfB backend event bridge lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });

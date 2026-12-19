@@ -235,9 +235,9 @@ impl MeetingView {
         let stage_overlay = Overlay::builder()
             .hexpand(true)
             .vexpand(true)
-            .margin_top(6)
-            .margin_bottom(8)
-            .margin_start(8)
+            .margin_top(2)
+            .margin_bottom(4)
+            .margin_start(4)
             .margin_end(4)
             .overflow(Overflow::Hidden)
             .css_classes(["meeting-stage"])
@@ -709,12 +709,17 @@ impl MeetingView {
                 });
             }
 
-            let dock_timer = controls_wrap.clone();
+            let dock_timer = controls_wrap.downgrade();
             let h_timer = Rc::clone(&dock_hovered);
             let mo_timer = Rc::clone(&more_open);
             let lm_timer = Rc::clone(&last_motion);
-            let stack_timer = stack.clone();
+            let stack_timer = stack.downgrade();
             glib::timeout_add_seconds_local(1, move || {
+                let (Some(dock_timer), Some(stack_timer)) =
+                    (dock_timer.upgrade(), stack_timer.upgrade())
+                else {
+                    return glib::ControlFlow::Break;
+                };
                 if stack_timer.visible_child_name().as_deref() == Some("meeting")
                     && !*h_timer.borrow()
                     && !*mo_timer.borrow()

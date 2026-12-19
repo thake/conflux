@@ -249,7 +249,7 @@ pub async fn activate_av_bridges(
                         let video_mcu_ssrcs = vinfo.video_mcu_ssrcs;
                         vsr_task = Some(tokio::spawn(async move {
                             let mut req_id: u16 = 1;
-                            for _ in 0..60 {
+                            loop {
                                 tokio::time::sleep(Duration::from_secs(4)).await;
                                 let targets: Vec<(u32, String)> = participant_msis
                                     .lock()
@@ -343,7 +343,7 @@ pub async fn run_appsharing_session(
         .parse()
         .map_err(|e| SfbError::MediaNegotiation(format!("Invalid applicationSharing peer: {e}")))?;
 
-    let tr = connect_appsharing_xdata(
+    let mut tr = connect_appsharing_xdata(
         peer,
         offer.ice_ufrag.clone(),
         offer.ice_pwd.clone(),
@@ -360,6 +360,12 @@ pub async fn run_appsharing_session(
             break;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    if !tr.ice_connected.load(Ordering::Relaxed) {
+        tr.stop();
+        return Err(SfbError::MediaNegotiation(
+            "AppSharing ICE-TCP STUN check timed out".into(),
+        ));
     }
 
     let prflx = tr.prflx_addr.lock().ok().and_then(|g| *g);
@@ -378,11 +384,12 @@ pub async fn run_appsharing_session(
                 "Starting IronRDP server for outbound screen share"
             );
             let sharer_handle =
-                spawn_rdp_sharer(tr.tx.clone(), tr.rx, src.frame_rx, src.width, src.height);
+                spawn_rdp_sharer(tr.tx.clone(), tr.take_rx(), src.frame_rx, src.width, src.height);
             let _ = sharer_handle.await;
         }
     } else if let Some(tx) = viewer_frame_tx {
-        let (mut frame_rx, rdp_handle) = spawn_rdp_viewer(tr.tx.clone(), tr.rx, tr.local_addr);
+        let (mut frame_rx, rdp_handle) =
+            spawn_rdp_viewer(tr.tx.clone(), tr.take_rx(), tr.local_addr);
         while let Some(frame) = frame_rx.recv().await {
             if tx.send(frame).await.is_err() {
                 break;

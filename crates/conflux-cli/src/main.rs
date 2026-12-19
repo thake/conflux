@@ -795,6 +795,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut rdp_frame_rx: Option<tokio::sync::mpsc::Receiver<conflux_media::RdpFrame>> = None;
             let mut rdp_handle: Option<tokio::task::JoinHandle<()>> = None;
             let mut _capture_guard: Option<ScreenCaptureSource> = None;
+            let mut _xdata_guard: Option<conflux_sfb::AppSharingXDataTransport> = None;
             let mut frames_saved = 0u32;
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
 
@@ -845,7 +846,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             rdp_started = true;
                                             let peer: SocketAddr = format!("{rip}:{rport}").parse()?;
                                             println!("[appshare] Connecting ICE-TCP to {peer} (ufrag={rufrag})...");
-                                            let tr = connect_appsharing_xdata(
+                                            let mut tr = connect_appsharing_xdata(
                                                 peer,
                                                 o.ice_ufrag.clone(),
                                                 o.ice_pwd.clone(),
@@ -876,13 +877,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             if share {
                                                 let (cap, frame_rx) = ScreenCaptureSource::new_test_pattern("smpte", 1280, 720)?;
                                                 _capture_guard = Some(cap);
-                                                rdp_handle = Some(spawn_rdp_sharer(tr.tx.clone(), tr.rx, frame_rx, 1280, 720));
+                                                rdp_handle = Some(spawn_rdp_sharer(tr.tx.clone(), tr.take_rx(), frame_rx, 1280, 720));
                                                 println!("[appshare] IronRDP SHARER running (1280x720 SMPTE)! Check Windows SfB...");
                                             } else {
-                                                let (frx, rh) = spawn_rdp_viewer(tr.tx.clone(), tr.rx, tr.local_addr);
+                                                let (frx, rh) = spawn_rdp_viewer(tr.tx.clone(), tr.take_rx(), tr.local_addr);
                                                 rdp_frame_rx = Some(frx);
                                                 rdp_handle = Some(rh);
                                             }
+                                            _xdata_guard = Some(tr);
                                         } else {
                                             println!("[appshare] Missing tcp-pass/ice/key in answer:\n{sdp_answer}");
                                         }

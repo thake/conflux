@@ -92,6 +92,7 @@ pub(crate) enum UiMsg {
     },
     ReturnToMainRoom,
     WebRtcMediaReady(conflux_core::ConferenceMediaBridge),
+    WebRtcMediaFailed,
     WebRtcSpeakers(Vec<String>),
     RdpScreenFrame(RdpFrame),
     RdpScreenStopped,
@@ -327,7 +328,11 @@ pub(crate) fn hot_switch_camera_device(
                 m.srtp_video_tx = Some(tx);
             }
         }
-        Err(e) => error!(error = %e, "Failed to open newly selected camera"),
+        Err(e) => {
+            error!(error = %e, "Failed to open newly selected camera");
+            local_preview_picture.set_paintable(None::<&gdk::Paintable>);
+            local_preview_frame.set_visible(false);
+        }
     }
 }
 

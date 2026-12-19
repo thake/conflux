@@ -45,9 +45,21 @@ pub struct MeetingClient {
     poll_task: Option<JoinHandle<()>>,
 }
 
+impl Drop for MeetingClient {
+    fn drop(&mut self) {
+        if let Some(task) = self.poll_task.take() {
+            task.abort();
+        }
+    }
+}
+
 impl MeetingClient {
     pub fn new() -> Result<Self> {
-        let http = Client::builder().cookie_store(true).build()?;
+        let http = Client::builder()
+            .cookie_store(true)
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(120))
+            .build()?;
         let ucwa = UcwaClient::new(http.clone());
         let (events_tx, _) = broadcast::channel(256);
         Ok(Self {
@@ -487,26 +499,24 @@ impl MeetingClient {
                         next_url = batch.next_events_url;
 
                         if let Some(avs_url) = batch.discovered_audio_video_session_url
-                            && let Ok(avs_json) = ucwa.fetch_resource(&avs_url, &token).await {
-                                info!(body = %avs_json, "Fetched UCWA audioVideoSession resource");
-                                if let Some(href) = avs_json
-                                    .pointer("/_links/renegotiations/href")
-                                    .and_then(|v| v.as_str())
-                                {
-                                    let full = if href.starts_with("http://")
-                                        || href.starts_with("https://")
-                                    {
-                                        href.to_string()
-                                    } else {
-                                        format!("{origin}{href}")
-                                    };
-                                    let mut guard = session.write().await;
-                                    if let Some(sess) = guard.as_mut() {
-                                        sess.renegotiations_url = Some(full.clone());
-                                        info!(renegotiations_url = %full, "Conference renegotiations endpoint ready");
-                                    }
+                            && let Ok(avs_json) = ucwa.fetch_resource(&avs_url, &token).await
+                        {
+                            info!(
+                                state = avs_json.get("state").and_then(|v| v.as_str()).unwrap_or(""),
+                                "Fetched UCWA audioVideoSession resource"
+                            );
+                            if let Some(href) = avs_json
+                                .pointer("/_links/renegotiations/href")
+                                .and_then(|v| v.as_str())
+                                && let Some(full) = crate::ucwa::resolve_href(&origin, href)
+                            {
+                                let mut guard = session.write().await;
+                                if let Some(sess) = guard.as_mut() {
+                                    sess.renegotiations_url = Some(full.clone());
+                                    info!(renegotiations_url = %full, "Conference renegotiations endpoint ready");
                                 }
                             }
+                        }
 
                         if let Some(add_msg_url) = batch.discovered_add_messaging_url
                             && !messaging_requested {
@@ -526,47 +536,39 @@ impl MeetingClient {
                             };
                             if need_fetch
                                 && let Ok(as_json) = ucwa.fetch_resource(&as_url, &token).await
-                                    && let Some(href) = as_json
-                                        .pointer("/_links/addScreenViewing/href")
-                                        .or_else(|| as_json.pointer("/_links/addApplicationSharing/href"))
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        let full = if href.starts_with("http://")
-                                            || href.starts_with("https://")
-                                        {
-                                            href.to_string()
-                                        } else {
-                                            format!("{origin}{href}")
-                                        };
-                                        let mut guard = session.write().await;
-                                        if let Some(sess) = guard.as_mut() {
-                                            sess.add_application_sharing_url = Some(full.clone());
-                                            info!(add_application_sharing_url = %full, "Conference addApplicationSharing endpoint ready");
-                                        }
-                                    }
+                                && let Some(href) = as_json
+                                    .pointer("/_links/addScreenViewing/href")
+                                    .or_else(|| as_json.pointer("/_links/addApplicationSharing/href"))
+                                    .and_then(|v| v.as_str())
+                                && let Some(full) = crate::ucwa::resolve_href(&origin, href)
+                            {
+                                let mut guard = session.write().await;
+                                if let Some(sess) = guard.as_mut() {
+                                    sess.add_application_sharing_url = Some(full.clone());
+                                    info!(add_application_sharing_url = %full, "Conference addApplicationSharing endpoint ready");
+                                }
+                            }
                         }
 
                         if let Some(ass_url) = batch.discovered_application_sharing_session_url
-                            && let Ok(ass_json) = ucwa.fetch_resource(&ass_url, &token).await {
-                                info!(body = %ass_json, "Fetched UCWA applicationSharingSession resource");
-                                if let Some(href) = ass_json
-                                    .pointer("/_links/renegotiations/href")
-                                    .and_then(|v| v.as_str())
-                                {
-                                    let full = if href.starts_with("http://")
-                                        || href.starts_with("https://")
-                                    {
-                                        href.to_string()
-                                    } else {
-                                        format!("{origin}{href}")
-                                    };
-                                    let mut guard = session.write().await;
-                                    if let Some(sess) = guard.as_mut() {
-                                        sess.app_sharing_renegotiations_url = Some(full.clone());
-                                        info!(app_sharing_renegotiations_url = %full, "Conference applicationSharing renegotiations endpoint ready");
-                                    }
+                            && let Ok(ass_json) = ucwa.fetch_resource(&ass_url, &token).await
+                        {
+                            info!(
+                                state = ass_json.get("state").and_then(|v| v.as_str()).unwrap_or(""),
+                                "Fetched UCWA applicationSharingSession resource"
+                            );
+                            if let Some(href) = ass_json
+                                .pointer("/_links/renegotiations/href")
+                                .and_then(|v| v.as_str())
+                                && let Some(full) = crate::ucwa::resolve_href(&origin, href)
+                            {
+                                let mut guard = session.write().await;
+                                if let Some(sess) = guard.as_mut() {
+                                    sess.app_sharing_renegotiations_url = Some(full.clone());
+                                    info!(app_sharing_renegotiations_url = %full, "Conference applicationSharing renegotiations endpoint ready");
                                 }
                             }
+                        }
 
                         if batch.discovered_send_message_url.is_some()
                             || batch.discovered_set_is_typing_url.is_some()

@@ -77,6 +77,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gtk_app = app_builder.build();
 
     gtk_app.connect_activate(move |application| {
+        if !self_test
+            && !media_e2e_test
+            && !bbb_e2e_test
+            && snapshot_dir.is_none()
+            && let Some(win) = application.active_window()
+        {
+            win.present();
+            return;
+        }
         app::build_ui(
             application,
             Arc::clone(&rt),

@@ -13,10 +13,50 @@ pub(crate) struct PreJoinView {
     pub(crate) prejoin_cam_btn: Button,
     pub(crate) prejoin_mic_btn: Button,
     pub(crate) url_entry: Entry,
+    pub(crate) recent_box: GtkBox,
+    pub(crate) recent_btn: MenuButton,
+    pub(crate) recent_popover: Popover,
     pub(crate) name_entry: Entry,
     pub(crate) probe_btn: Button,
     pub(crate) join_btn: Button,
     pub(crate) join_status: Label,
+}
+
+pub(crate) fn refresh_recent_meetings_popover(
+    recent_box: &GtkBox,
+    recent_btn: &MenuButton,
+    recent_popover: &Popover,
+    url_entry: &Entry,
+    meetings: &[String],
+) {
+    while let Some(child) = recent_box.first_child() {
+        recent_box.remove(&child);
+    }
+    if meetings.is_empty() {
+        recent_box.append(
+            &Label::builder()
+                .label("No recent meetings yet")
+                .css_classes(["dim-label"])
+                .build(),
+        );
+        recent_btn.set_visible(false);
+    } else {
+        for url in meetings {
+            let item = Button::builder()
+                .label(url)
+                .css_classes(["flat"])
+                .build();
+            let u = url.clone();
+            let entry_c = url_entry.clone();
+            let pop_c = recent_popover.clone();
+            item.connect_clicked(move |_| {
+                entry_c.set_text(&u);
+                pop_c.popdown();
+            });
+            recent_box.append(&item);
+        }
+        recent_btn.set_visible(true);
+    }
 }
 
 impl PreJoinView {
@@ -160,36 +200,20 @@ impl PreJoinView {
             .margin_end(6)
             .width_request(340)
             .build();
-        if loaded_settings.recent_meetings.is_empty() {
-            recent_box.append(
-                &Label::builder()
-                    .label("No recent meetings yet")
-                    .css_classes(["dim-label"])
-                    .build(),
-            );
-        } else {
-            for url in &loaded_settings.recent_meetings {
-                let item = Button::builder()
-                    .label(url)
-                    .css_classes(["flat"])
-                    .build();
-                let u = url.clone();
-                let entry_c = url_entry.clone();
-                let pop_c = recent_popover.clone();
-                item.connect_clicked(move |_| {
-                    entry_c.set_text(&u);
-                    pop_c.popdown();
-                });
-                recent_box.append(&item);
-            }
-        }
-        recent_popover.set_child(Some(&recent_box));
         let recent_btn = MenuButton::builder()
             .icon_name("document-open-recent-symbolic")
             .popover(&recent_popover)
             .tooltip_text("Recent meetings")
             .visible(!loaded_settings.recent_meetings.is_empty())
             .build();
+        refresh_recent_meetings_popover(
+            &recent_box,
+            &recent_btn,
+            &recent_popover,
+            &url_entry,
+            &loaded_settings.recent_meetings,
+        );
+        recent_popover.set_child(Some(&recent_box));
         url_row.append(&url_entry);
         url_row.append(&recent_btn);
 
@@ -253,6 +277,9 @@ impl PreJoinView {
             prejoin_cam_btn,
             prejoin_mic_btn,
             url_entry,
+            recent_box,
+            recent_btn,
+            recent_popover,
             name_entry,
             probe_btn,
             join_btn,

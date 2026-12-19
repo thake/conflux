@@ -53,21 +53,59 @@ impl UserSettings {
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "Failed to read settings.json");
+                return Self::default();
+            }
+        };
+        match serde_json::from_str(&raw) {
+            Ok(settings) => settings,
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "Corrupted settings.json; falling back to defaults");
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) {
         let Some(path) = Self::config_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!(error = %e, path = %parent.display(), "Failed to create config directory");
+            return;
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(&path, json);
+        let json = match serde_json::to_string_pretty(self) {
+            Ok(j) => j,
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to serialize settings.json");
+                return;
+            }
+        };
+        let tmp_path = path.with_extension("json.tmp");
+        #[cfg(unix)]
+        let write_res = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp_path, &path)
+        })();
+        #[cfg(not(unix))]
+        let write_res = std::fs::write(&tmp_path, json).and_then(|_| std::fs::rename(&tmp_path, &path));
+        if let Err(e) = write_res {
+            tracing::warn!(error = %e, path = %path.display(), "Failed to save settings.json");
         }
     }
 
@@ -76,10 +114,51 @@ impl UserSettings {
         if trimmed.is_empty() {
             return;
         }
-        self.recent_meetings.retain(|u| !u.eq_ignore_ascii_case(trimmed));
-        self.recent_meetings.insert(0, trimmed.to_string());
+        let clean = redact_url_secrets(trimmed);
+        self.recent_meetings.retain(|u| !u.eq_ignore_ascii_case(&clean));
+        self.recent_meetings.insert(0, clean);
         self.recent_meetings.truncate(MAX_RECENT_MEETINGS);
     }
+}
+
+/// Strips sensitive bearer/session query parameters (`access_token`, `sessionToken`,
+/// `checksum`, `password`, `token`, `secret`) from a URL before logging or persisting.
+pub fn redact_url_secrets(raw: &str) -> String {
+    let Some((base, rest)) = raw.split_once('?') else {
+        return raw.to_string();
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (rest, None),
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+            !matches!(
+                key.as_str(),
+                "access_token"
+                    | "sessiontoken"
+                    | "session_token"
+                    | "checksum"
+                    | "password"
+                    | "token"
+                    | "secret"
+                    | "authtoken"
+                    | "auth_token"
+            )
+        })
+        .collect();
+    let mut out = base.to_string();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(frag) = fragment {
+        out.push('#');
+        out.push_str(frag);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -172,5 +251,19 @@ mod tests {
         assert_eq!(fallback, UserSettings::default());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn redacts_secret_query_params_on_recent_meetings() {
+        let raw = "https://bbb.example.com/html5client/join?sessionToken=abc123&room=main&access_token=jwt.secret.sig&checksum=deadbeef#top";
+        let clean = redact_url_secrets(raw);
+        assert_eq!(clean, "https://bbb.example.com/html5client/join?room=main#top");
+        assert!(!clean.contains("abc123"));
+        assert!(!clean.contains("jwt.secret.sig"));
+        assert!(!clean.contains("deadbeef"));
+
+        let mut s = UserSettings::default();
+        s.record_recent_meeting("livekit://lk.example.com/room?access_token=supersecret");
+        assert_eq!(s.recent_meetings[0], "livekit://lk.example.com/room");
     }
 }

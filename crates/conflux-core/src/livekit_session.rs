@@ -15,7 +15,7 @@ use conflux_media::webrtc::{
 };
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 use tracing::{debug, info, warn};
@@ -28,8 +28,10 @@ pub struct LiveKitSession {
     publisher: Arc<Mutex<Option<WebRtcHandle>>>,
     pub_offer_id: AtomicU32,
     cam_video_mid: Arc<Mutex<Option<String>>>,
+    screen_video_track: Arc<Mutex<Option<(LiveKitTrackInfo, String)>>>,
     pending_pub_candidates: Arc<Mutex<Vec<String>>>,
     inbound_media_tx: broadcast::Sender<WebRtcInboundSample>,
+    keyframe_requested: Arc<AtomicBool>,
     signal_task: tokio::task::JoinHandle<()>,
 }
 
@@ -72,7 +74,15 @@ impl LiveKitSession {
         let mid_labels_bg = Arc::clone(&mid_labels);
         let active_mids_bg = Arc::clone(&active_video_mids);
         let signal_task = tokio::spawn(async move {
-            while let Ok(ev) = rx.recv().await {
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(skipped, "LiveKit session signal receiver lagged");
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
                 match ev {
                     LiveKitEvent::ParticipantUpdated(p) => {
                         let mut tl = track_labels_bg.write().await;
@@ -191,10 +201,17 @@ impl LiveKitSession {
             publisher,
             pub_offer_id: AtomicU32::new(1),
             cam_video_mid: Arc::new(Mutex::new(None)),
+            screen_video_track: Arc::new(Mutex::new(None)),
             pending_pub_candidates,
             inbound_media_tx,
+            keyframe_requested: Arc::new(AtomicBool::new(false)),
             signal_task,
         })
+    }
+
+    /// Returns the shared RTCP PLI/FIR keyframe request flag wired to the Publisher PeerConnection.
+    pub fn keyframe_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.keyframe_requested)
     }
 
     /// Subscribes to decrypted inbound audio/video frames arriving on the LiveKit Subscriber PC.
@@ -320,7 +337,7 @@ impl LiveKitSession {
             video_track_id: Some(video_cid.clone()),
             opus_vp8_only: true,
             verify_fingerprint: true,
-            keyframe_flag: None,
+            keyframe_flag: Some(Arc::clone(&self.keyframe_requested)),
         })
         .await
         .map_err(|e| CoreError::Media(e.to_string()))?;
@@ -340,34 +357,29 @@ impl LiveKitSession {
             .await
             .map_err(|e| CoreError::Media(e.to_string()))?;
 
-        let mut early_candidates = Vec::new();
         let answer_sdp = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while let Ok(ev) = events.recv().await {
-                match ev {
-                    LiveKitEvent::AnswerReceived { sdp, .. } => return Ok(sdp),
-                    LiveKitEvent::TrickleReceived {
-                        target: LiveKitTarget::Publisher,
-                        candidate,
-                        ..
-                    } if !candidate.is_empty() => {
-                        early_candidates.push(candidate);
+            loop {
+                match events.recv().await {
+                    Ok(LiveKitEvent::AnswerReceived { sdp, id }) if id == 0 || id == offer_id => {
+                        return Ok(sdp);
                     }
-                    _ => {}
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(skipped, "LiveKit Publisher Answer receiver lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(CoreError::Media(
+                            "LiveKit closed before sending Publisher SDP Answer".into(),
+                        ));
+                    }
                 }
             }
-            Err(CoreError::Media(
-                "LiveKit closed before sending Publisher SDP Answer".into(),
-            ))
         })
         .await
         .map_err(|_| CoreError::Media("Timed out waiting for LiveKit Publisher SDP Answer".into()))??;
 
         peer.apply_answer(&answer_sdp)
             .map_err(|e| CoreError::Media(e.to_string()))?;
-        for cand in &early_candidates {
-            debug!(%cand, "Applying early Publisher trickle ICE candidate");
-            let _ = peer.add_remote_candidate(cand);
-        }
         let handle = peer.start();
         let mut pub_guard = self.publisher.lock().await;
         let queued: Vec<String> = {
@@ -387,13 +399,22 @@ impl LiveKitSession {
     }
 
     /// Renegotiates a dedicated LiveKit `TrackSource::ScreenShare` track on the **existing**
-    /// connected Publisher PeerConnection so ICE/DTLS and audio remain completely uninterrupted.
+    /// connected Publisher PeerConnection (or reuses the already-published screenshare transceiver
+    /// if toggled back on) so ICE/DTLS and audio remain completely uninterrupted.
     pub async fn publish_screenshare_on_existing_publisher(
         &self,
         stream_name: &str,
         width: u32,
         height: u32,
     ) -> CoreResult<LiveKitTrackInfo> {
+        if let Some((existing_info, existing_mid)) = self.screen_video_track.lock().await.clone() {
+            if let Some(handle) = self.publisher.lock().await.as_ref() {
+                let _ = handle.set_active_video_mid(existing_mid).await;
+            }
+            let _ = self.client.mute_track(&existing_info.sid, false).await;
+            return Ok(existing_info);
+        }
+
         let video_cid = format!("conflux-screen-{}", uuid::Uuid::new_v4());
         let mut events = self.client.subscribe();
 
@@ -422,7 +443,7 @@ impl LiveKitSession {
         };
 
         let mut mid_to_track = HashMap::new();
-        mid_to_track.insert(new_mid, video_cid);
+        mid_to_track.insert(new_mid.clone(), video_cid);
         let offer_id = self.pub_offer_id.fetch_add(1, Ordering::Relaxed);
         self.client
             .send_offer_with_mids(&offer_sdp, offer_id, mid_to_track)
@@ -430,14 +451,22 @@ impl LiveKitSession {
             .map_err(|e| CoreError::Media(e.to_string()))?;
 
         let answer_sdp = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while let Ok(ev) = events.recv().await {
-                if let LiveKitEvent::AnswerReceived { sdp, .. } = ev {
-                    return Ok(sdp);
+            loop {
+                match events.recv().await {
+                    Ok(LiveKitEvent::AnswerReceived { sdp, id }) if id == 0 || id == offer_id => {
+                        return Ok(sdp);
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(skipped, "LiveKit ScreenShare Answer receiver lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(CoreError::Media(
+                            "LiveKit closed before answering ScreenShare re-offer".into(),
+                        ));
+                    }
                 }
             }
-            Err(CoreError::Media(
-                "LiveKit closed before answering ScreenShare re-offer".into(),
-            ))
         })
         .await
         .map_err(|_| CoreError::Media("Timed out waiting for LiveKit ScreenShare Answer".into()))??;
@@ -449,7 +478,13 @@ impl LiveKitSession {
                 .await
                 .map_err(|e| CoreError::Media(e.to_string()))?;
         }
+        *self.screen_video_track.lock().await = Some((video_track.clone(), new_mid));
         Ok(video_track)
+    }
+
+    /// Clears cached screenshare track metadata (e.g. if the server unpublished the track).
+    pub async fn clear_cached_screenshare(&self) {
+        *self.screen_video_track.lock().await = None;
     }
 
     /// Restores outbound video routing on the Publisher PeerConnection back to the initial camera `mid`.
@@ -495,14 +530,20 @@ impl LiveKitSession {
             .map_err(|e| CoreError::Media(e.to_string()))?;
 
         let answer_sdp = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while let Ok(ev) = events.recv().await {
-                if let LiveKitEvent::AnswerReceived { sdp, .. } = ev {
-                    return Ok(sdp);
+            loop {
+                match events.recv().await {
+                    Ok(LiveKitEvent::AnswerReceived { sdp, .. }) => return Ok(sdp),
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(skipped, "LiveKit Publisher Answer receiver lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(CoreError::Media(
+                            "LiveKit closed before sending Publisher SDP Answer".into(),
+                        ));
+                    }
                 }
             }
-            Err(CoreError::Media(
-                "LiveKit closed before sending Publisher SDP Answer".into(),
-            ))
         })
         .await
         .map_err(|_| CoreError::Media("Timed out waiting for LiveKit Publisher SDP Answer".into()))??;

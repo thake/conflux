@@ -98,6 +98,8 @@ pub struct TurnAllocation {
     pub username_bytes: Vec<u8>,
     pub password: String,
     pub md5_key: [u8; 16],
+    /// Whether `MS-VERSION >= 3` (HMAC-SHA256) was negotiated for long-term TURN auth.
+    pub use_sha256: bool,
     /// 24-byte `[MS-TURN]` MS-SEQUENCE-NUMBER (`0x8050`) returned by `Allocate Success` (if any).
     pub ms_seq_num: Option<Vec<u8>>,
 }
@@ -135,7 +137,12 @@ impl TurnAllocation {
             (ATTR_NONCE, self.nonce.as_bytes().to_vec()),
         ];
         let key = turn_long_term_key(&self.username, &self.realm, &self.password);
-        let pkt = build_stun_message(MSG_CREATE_PERM_REQUEST, tx_id, &attrs, Some((&key, false)));
+        let pkt = build_stun_message(
+            MSG_CREATE_PERM_REQUEST,
+            tx_id,
+            &attrs,
+            Some((&key, self.use_sha256)),
+        );
         sock.send_to(&pkt, self.relay_server)
             .await
             .map_err(|e| SfbError::MediaNegotiation(format!("TURN CreatePermission send failed: {e}")))?;
@@ -191,6 +198,12 @@ pub struct TurnUdpBridge {
 
 impl TurnUdpBridge {
     pub fn stop(self) {
+        drop(self);
+    }
+}
+
+impl Drop for TurnUdpBridge {
+    fn drop(&mut self) {
         self.task.abort();
     }
 }
@@ -351,6 +364,7 @@ pub async fn allocate_turn_udp(
             username_bytes: username.as_bytes().to_vec(),
             password: password.to_string(),
             md5_key: [0u8; 16],
+            use_sha256: false,
             ms_seq_num: None,
         });
     }
@@ -412,6 +426,7 @@ pub async fn allocate_turn_udp(
         username_bytes: username.as_bytes().to_vec(),
         password: password.to_string(),
         md5_key: key,
+        use_sha256,
         ms_seq_num: None,
     })
 }
@@ -493,6 +508,7 @@ pub async fn allocate_turn_pseudo_tls(
             username_bytes,
             password: password.to_string(),
             md5_key: [0u8; 16],
+            use_sha256: false,
             ms_seq_num: resp1.attr_bytes(ATTR_MS_SEQUENCE_NUMBER),
         });
     }
@@ -584,6 +600,7 @@ pub async fn allocate_turn_pseudo_tls(
         username_bytes,
         password: password.to_string(),
         md5_key,
+        use_sha256: false,
         ms_seq_num,
     })
 }
@@ -596,6 +613,7 @@ pub struct MsTurnTcpBridge {
     pub srtp_tx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub srtp_rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
     task: tokio::task::JoinHandle<()>,
+    extra_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl MsTurnTcpBridge {
@@ -612,7 +630,16 @@ impl MsTurnTcpBridge {
     }
 
     pub fn stop(self) {
+        drop(self);
+    }
+}
+
+impl Drop for MsTurnTcpBridge {
+    fn drop(&mut self) {
         self.task.abort();
+        for t in self.extra_tasks.drain(..) {
+            t.abort();
+        }
     }
 }
 
@@ -935,9 +962,6 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
             }
         }
     });
-    // Keep helper tasks tied to bridge lifetime via detach (aborted on process exit)
-    let _ = (writer_task, reader_task);
-
     Ok(MsTurnTcpBridge {
         relayed_addr,
         gst_tx_target,
@@ -945,6 +969,7 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
         srtp_tx_packets,
         srtp_rx_packets,
         task,
+        extra_tasks: vec![writer_task, reader_task],
     })
 }
 

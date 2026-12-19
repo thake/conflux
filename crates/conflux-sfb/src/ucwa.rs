@@ -546,9 +546,9 @@ impl UcwaClient {
                                 if let Some(state) = av.get("state").and_then(Value::as_str) {
                                     let reason = av.get("reason");
                                     if state.eq_ignore_ascii_case("Failed") || reason.is_some() {
-                                        warn!(rel, state, body = %av, "UCWA audioVideo status/error");
+                                        warn!(rel, state, ?reason, "UCWA audioVideo status/error");
                                     } else if rel == "audioVideo" && state.eq_ignore_ascii_case("Connected") {
-                                        info!(rel, state, body = %av, "UCWA audioVideo Connected resource");
+                                        info!(rel, state, "UCWA audioVideo Connected resource");
                                     } else {
                                         info!(rel, state, "UCWA audioVideo state update");
                                     }
@@ -686,9 +686,9 @@ impl UcwaClient {
                                 if let Some(state) = asv.get("state").and_then(Value::as_str) {
                                     let reason = asv.get("reason");
                                     if state.eq_ignore_ascii_case("Failed") || reason.is_some() {
-                                        warn!(rel, state, body = %asv, "UCWA applicationSharing status/error");
+                                        warn!(rel, state, ?reason, "UCWA applicationSharing status/error");
                                     } else {
-                                        info!(rel, state, body = %asv, "UCWA applicationSharing state update");
+                                        info!(rel, state, "UCWA applicationSharing state update");
                                     }
                                     let presenter = asv
                                         .get("presenterName")
@@ -1210,11 +1210,22 @@ fn extract_link(val: &Value, path: &[&str], origin: &str) -> Option<String> {
 }
 
 pub fn resolve_href(origin: &str, href: &str) -> Option<String> {
-    if href.starts_with("http://") || href.starts_with("https://") {
-        return Some(href.to_string());
-    }
     let base = Url::parse(origin).ok()?;
-    base.join(href).ok().map(|u| u.to_string())
+    let resolved = if href.starts_with("http://") || href.starts_with("https://") {
+        Url::parse(href).ok()?
+    } else {
+        base.join(href).ok()?
+    };
+    // Enforce same-origin (and prevent https -> http downgrades) so Bearer tokens are never sent elsewhere.
+    if resolved.origin() != base.origin() {
+        warn!(
+            expected = %base.origin().ascii_serialization(),
+            got = %resolved.origin().ascii_serialization(),
+            "Rejected cross-origin UCWA href"
+        );
+        return None;
+    }
+    Some(resolved.to_string())
 }
 
 fn parse_participant(fallback_id: &str, v: &Value) -> Participant {

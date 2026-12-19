@@ -183,6 +183,12 @@ struct ActiveConnection {
     task: tokio::task::JoinHandle<()>,
 }
 
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 #[derive(Default)]
 struct SharedBbbState {
     self_user_id: Option<String>,
@@ -234,6 +240,8 @@ impl BbbClient {
         let http = Client::builder()
             .cookie_provider(Arc::clone(&cookie_jar))
             .redirect(reqwest::redirect::Policy::limited(10))
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(30))
             .build()?;
         let (events_tx, _) = broadcast::channel(256);
         Ok(Self {
@@ -526,7 +534,6 @@ impl BbbClient {
         let ws_graphql_url = parsed.ws_graphql_url.clone();
         let ws_session_token = session_token.clone();
         let ws_cookie_bg = ws_cookie.clone();
-        let ws_tx_bg = ws_tx.clone();
 
         let task = tokio::spawn(async move {
             'outer: loop {
@@ -558,6 +565,7 @@ impl BbbClient {
                                                 .await;
                                             continue;
                                         }
+                                        let mut out_frames = Vec::new();
                                         handle_graphql_frame(
                                             &v,
                                             &events_tx,
@@ -565,9 +573,20 @@ impl BbbClient {
                                             &pending_bg,
                                             &http,
                                             &origin,
-                                            &ws_tx_bg,
+                                            &mut out_frames,
                                         )
                                         .await;
+                                        let mut send_failed = false;
+                                        for frame in out_frames {
+                                            debug!(frame = %frame, "BBB GraphQL tx follow-up frame");
+                                            if ws_sink.send(Message::Text(frame.into())).await.is_err() {
+                                                send_failed = true;
+                                                break;
+                                            }
+                                        }
+                                        if send_failed {
+                                            break;
+                                        }
                                     }
                                 }
                                 Some(Ok(Message::Ping(p))) => {
@@ -648,9 +667,16 @@ impl BbbClient {
                                     "extensions": {}
                                 }
                             });
-                            let _ = ws_sink.send(Message::Text(resub_msg.to_string().into())).await;
+                            if let Err(e) =
+                                ws_sink.send(Message::Text(resub_msg.to_string().into())).await
+                            {
+                                warn!(attempt, error = %e, "BBB GraphQL resubscribe send failed");
+                                continue;
+                            }
                             info!(attempt, "Reconnected to BigBlueButton GraphQL WebSocket");
-                            let _ = events_tx.send(BbbEvent::StateChanged(BbbState::Connected));
+                            if matches!(shared.read().await.state, Some(BbbState::Connected)) {
+                                let _ = events_tx.send(BbbEvent::StateChanged(BbbState::Connected));
+                            }
                             reconnected = true;
                             break;
                         }
@@ -706,15 +732,22 @@ impl BbbClient {
             "type": "subscribe",
             "payload": inner,
         });
-        ws_tx
-            .send(payload.to_string())
-            .await
-            .map_err(|_| BbbError::NotConnected)?;
+        if ws_tx.send(payload.to_string()).await.is_err() {
+            pending_map.lock().await.remove(&id);
+            return Err(BbbError::NotConnected);
+        }
 
-        tokio::time::timeout(std::time::Duration::from_secs(10), rx)
-            .await
-            .map_err(|_| BbbError::GraphQl("GraphQL mutation timed out".into()))?
-            .map_err(|_| BbbError::GraphQl("GraphQL mutation channel closed".into()))?
+        match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => {
+                pending_map.lock().await.remove(&id);
+                Err(BbbError::GraphQl("GraphQL mutation channel closed".into()))
+            }
+            Err(_) => {
+                pending_map.lock().await.remove(&id);
+                Err(BbbError::GraphQl("GraphQL mutation timed out".into()))
+            }
+        }
     }
 
     pub async fn send_chat(&self, text: &str) -> Result<()> {
@@ -1093,7 +1126,7 @@ async fn handle_graphql_frame(
     pending_mutations: &PendingMutations,
     http: &Client,
     origin: &str,
-    ws_tx: &mpsc::Sender<String>,
+    out_frames: &mut Vec<String>,
 ) {
     let msg_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
     let id = frame.get("id").and_then(Value::as_str).unwrap_or("");
@@ -1141,7 +1174,7 @@ async fn handle_graphql_frame(
                     "extensions": {}
                 }
             });
-            let _ = ws_tx.send(fallback_msg.to_string()).await;
+            out_frames.push(fallback_msg.to_string());
         }
         return;
     }
@@ -1273,7 +1306,7 @@ async fn handle_graphql_frame(
                             "extensions": {}
                         }
                     });
-                    let _ = ws_tx.send(join_mut.to_string()).await;
+                    out_frames.push(join_mut.to_string());
                 }
             }
 
@@ -1395,7 +1428,7 @@ async fn handle_graphql_frame(
                             "extensions": {}
                         }
                     });
-                    let _ = ws_tx.send(msg.to_string()).await;
+                    out_frames.push(msg.to_string());
                 }
 
                 // Subscribe to version-appropriate LiveKit token field (with V4->V3 auto-fallback on error)
@@ -1416,7 +1449,7 @@ async fn handle_graphql_frame(
                         "extensions": {}
                     }
                 });
-                let _ = ws_tx.send(lk_msg.to_string()).await;
+                out_frames.push(lk_msg.to_string());
             }
             if changed {
                 let _ = events_tx.send(BbbEvent::StateChanged(new_state));
@@ -1678,8 +1711,43 @@ async fn handle_graphql_frame(
                     }
                 });
             let session_tok = shared.read().await.session_token.clone();
-            let fetched = if let Some(ref url) = raw_url {
-                let fetch_url = if let Some(ref tok) = session_tok
+            let (slide, need_fetch) = {
+                let mut s = shared.write().await;
+                let same_slide = s
+                    .current_slide
+                    .as_ref()
+                    .filter(|sl| sl.presentation_id == pres_id && sl.page_num == page_num);
+                let prev_ann = same_slide
+                    .map(|sl| sl.annotations.clone())
+                    .unwrap_or_default();
+                let prev_bytes = same_slide
+                    .filter(|sl| sl.image_url == raw_url)
+                    .and_then(|sl| sl.image_bytes.clone());
+                let need_fetch = raw_url.is_some() && prev_bytes.is_none();
+                let sl = BbbPresentationSlide {
+                    presentation_id: pres_id.clone(),
+                    presentation_name: pres_name,
+                    page_num,
+                    total_pages,
+                    image_url: raw_url.clone(),
+                    image_bytes: prev_bytes,
+                    width,
+                    height,
+                    annotations: prev_ann,
+                };
+                s.current_slide = Some(sl.clone());
+                (sl, need_fetch)
+            };
+            let _ = events_tx.send(BbbEvent::PresentationUpdated(slide));
+
+            // Fetch slide SVG asynchronously so slow HTTP responses never stall GraphQL ping/pong.
+            if need_fetch && let Some(url) = raw_url {
+                let is_same_origin = url::Url::parse(origin)
+                    .ok()
+                    .zip(url::Url::parse(&url).ok())
+                    .is_some_and(|(base, target)| target.origin() == base.origin());
+                let fetch_url = if is_same_origin
+                    && let Some(ref tok) = session_tok
                     && !url.contains("sessionToken=")
                 {
                     if url.contains('?') {
@@ -1690,46 +1758,44 @@ async fn handle_graphql_frame(
                 } else {
                     url.clone()
                 };
-                match http.get(&fetch_url).send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        resp.bytes().await.ok().map(|b| b.to_vec())
+                let log_url = url.split('?').next().unwrap_or(&url).to_string();
+                let http_bg = http.clone();
+                let shared_bg = Arc::clone(shared);
+                let events_bg = events_tx.clone();
+                let pres_id_bg = pres_id;
+                tokio::spawn(async move {
+                    let fetched = match http_bg.get(&fetch_url).send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            resp.bytes().await.ok().map(|b| b.to_vec())
+                        }
+                        Ok(resp) => {
+                            warn!(status = %resp.status(), url = %log_url, "Failed to fetch BBB slide image");
+                            None
+                        }
+                        Err(e) => {
+                            warn!(error = %e, url = %log_url, "Error fetching BBB slide image");
+                            None
+                        }
+                    };
+                    if let Some(bytes) = fetched {
+                        let updated = {
+                            let mut s = shared_bg.write().await;
+                            if let Some(sl) = s.current_slide.as_mut()
+                                && sl.presentation_id == pres_id_bg
+                                && sl.page_num == page_num
+                            {
+                                sl.image_bytes = Some(bytes);
+                                Some(sl.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(sl) = updated {
+                            let _ = events_bg.send(BbbEvent::PresentationUpdated(sl));
+                        }
                     }
-                    Ok(resp) => {
-                        warn!(status = %resp.status(), url = %url, "Failed to fetch BBB slide image");
-                        None
-                    }
-                    Err(e) => {
-                        warn!(error = %e, url = %url, "Error fetching BBB slide image");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
-            let slide = {
-                let mut s = shared.write().await;
-                let prev_ann = s
-                    .current_slide
-                    .as_ref()
-                    .filter(|sl| sl.presentation_id == pres_id && sl.page_num == page_num)
-                    .map(|sl| sl.annotations.clone())
-                    .unwrap_or_default();
-                let sl = BbbPresentationSlide {
-                    presentation_id: pres_id,
-                    presentation_name: pres_name,
-                    page_num,
-                    total_pages,
-                    image_url: raw_url,
-                    image_bytes: fetched,
-                    width,
-                    height,
-                    annotations: prev_ann,
-                };
-                s.current_slide = Some(sl.clone());
-                sl
-            };
-            let _ = events_tx.send(BbbEvent::PresentationUpdated(slide));
+                });
+            }
         } else {
             shared.write().await.current_slide = None;
             let _ = events_tx.send(BbbEvent::PresentationCleared);

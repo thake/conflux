@@ -26,6 +26,7 @@ pub struct IceSrtpBridge {
     pub srtp_rx_packets: Arc<AtomicU64>,
     pub srtp_tx_packets: Arc<AtomicU64>,
     task: tokio::task::JoinHandle<()>,
+    extra_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl IceSrtpBridge {
@@ -42,7 +43,16 @@ impl IceSrtpBridge {
     }
 
     pub fn stop(self) {
+        drop(self);
+    }
+}
+
+impl Drop for IceSrtpBridge {
+    fn drop(&mut self) {
         self.task.abort();
+        for t in self.extra_tasks.drain(..) {
+            t.abort();
+        }
     }
 }
 
@@ -170,6 +180,7 @@ pub async fn spawn_ice_srtp_bridge(
         srtp_rx_packets,
         srtp_tx_packets,
         task,
+        extra_tasks: Vec::new(),
     })
 }
 
@@ -229,6 +240,27 @@ pub async fn spawn_ice_tcp_srtp_bridge(
         }
     });
 
+    // Dedicated RFC 4571 TCP reader task (cancel-safe: read_exact is never dropped mid-frame by select!)
+    let (tcp_in_tx, mut tcp_in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+    let reader_task = tokio::spawn(async move {
+        let mut len_buf = [0u8; 2];
+        loop {
+            if let Err(e) = tcp_rx.read_exact(&mut len_buf).await {
+                warn!(error = %e, "ICE-TCP stream closed");
+                break;
+            }
+            let frame_len = u16::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; frame_len];
+            if tcp_rx.read_exact(&mut payload).await.is_err() {
+                warn!("ICE-TCP stream closed while reading frame body");
+                break;
+            }
+            if tcp_in_tx.send(payload).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let task = tokio::spawn(async move {
         let mut gst_buf = [0u8; 2048];
         let mut stun_tick = tokio::time::interval(Duration::from_millis(250));
@@ -237,7 +269,6 @@ pub async fn spawn_ice_tcp_srtp_bridge(
 
         let username_req = format!("{remote_ufrag}:{local_ufrag}");
         let mut stun_attempts = 0u32;
-        let mut len_buf = [0u8; 2];
 
         loop {
             tokio::select! {
@@ -268,57 +299,45 @@ pub async fn spawn_ice_tcp_srtp_bridge(
                             tx_cnt.fetch_add(1, Ordering::Relaxed);
                         }
                 }
-                res = tcp_rx.read_exact(&mut len_buf) => {
-                    match res {
-                        Ok(_) => {
-                            let frame_len = u16::from_be_bytes(len_buf) as usize;
-                            let mut payload = vec![0u8; frame_len];
-                            if tcp_rx.read_exact(&mut payload).await.is_err() {
-                                warn!("ICE-TCP stream closed while reading frame body");
-                                break;
-                            }
-                            if payload.is_empty() {
-                                continue;
-                            }
-                            let first = payload[0];
-                            if first < 2 {
-                                if let Some(msg) = parse_stun_message(&payload) {
-                                    match msg.msg_type {
-                                        MSG_BINDING_SUCCESS => {
-                                            if !ice_ok.swap(true, Ordering::Relaxed) {
-                                                info!(%remote_tcp_peer, "ICE-TCP STUN Binding Success — Edge A/V TCP tunnel OPEN!");
-                                            }
-                                        }
-                                        MSG_BINDING_REQUEST => {
-                                            let xaddr = encode_xor_address(remote_tcp_peer);
-                                            let resp = build_stun_message(
-                                                MSG_BINDING_SUCCESS,
-                                                msg.tx_id,
-                                                &[(ATTR_XOR_MAPPED_ADDRESS, xaddr)],
-                                                Some((local_pwd.as_bytes(), false)),
-                                            );
-                                            let _ = tx_chan.try_send(resp);
-                                            if !ice_ok.swap(true, Ordering::Relaxed) {
-                                                info!(%remote_tcp_peer, "ICE-TCP confirmed via inbound Binding Request!");
-                                            }
-                                        }
-                                        _ => {}
+                maybe_payload = tcp_in_rx.recv() => {
+                    let Some(payload) = maybe_payload else {
+                        break;
+                    };
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    let first = payload[0];
+                    if first < 2 {
+                        if let Some(msg) = parse_stun_message(&payload) {
+                            match msg.msg_type {
+                                MSG_BINDING_SUCCESS => {
+                                    if !ice_ok.swap(true, Ordering::Relaxed) {
+                                        info!(%remote_tcp_peer, "ICE-TCP STUN Binding Success — Edge A/V TCP tunnel OPEN!");
                                     }
                                 }
-                            } else if (128..=191).contains(&first) {
-                                rx_cnt.fetch_add(1, Ordering::Relaxed);
-                                let _ = gst_bridge_sock.send_to(&payload, gst_rx_addr).await;
+                                MSG_BINDING_REQUEST => {
+                                    let xaddr = encode_xor_address(remote_tcp_peer);
+                                    let resp = build_stun_message(
+                                        MSG_BINDING_SUCCESS,
+                                        msg.tx_id,
+                                        &[(ATTR_XOR_MAPPED_ADDRESS, xaddr)],
+                                        Some((local_pwd.as_bytes(), false)),
+                                    );
+                                    let _ = tx_chan.try_send(resp);
+                                    if !ice_ok.swap(true, Ordering::Relaxed) {
+                                        info!(%remote_tcp_peer, "ICE-TCP confirmed via inbound Binding Request!");
+                                    }
+                                }
+                                _ => {}
                             }
                         }
-                        Err(e) => {
-                            warn!(error = %e, "ICE-TCP stream closed");
-                            break;
-                        }
+                    } else if (128..=191).contains(&first) {
+                        rx_cnt.fetch_add(1, Ordering::Relaxed);
+                        let _ = gst_bridge_sock.send_to(&payload, gst_rx_addr).await;
                     }
                 }
             }
         }
-        writer_task.abort();
     });
 
     Ok(IceSrtpBridge {
@@ -328,6 +347,7 @@ pub async fn spawn_ice_tcp_srtp_bridge(
         srtp_rx_packets,
         srtp_tx_packets,
         task,
+        extra_tasks: vec![reader_task, writer_task],
     })
 }
 

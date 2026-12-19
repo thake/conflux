@@ -47,6 +47,7 @@ pub struct SrtpSession {
     rx_max_seq: u16,
     rx_roc: u32,
     rx_initialized: bool,
+    rx_replay_mask: u64,
 }
 
 impl SrtpSession {
@@ -76,6 +77,7 @@ impl SrtpSession {
             rx_max_seq: 0,
             rx_roc: 0,
             rx_initialized: false,
+            rx_replay_mask: 0,
         }
     }
 
@@ -160,21 +162,18 @@ impl SrtpSession {
             return Err(SfbError::MediaNegotiation("SRTP header exceeds packet".into()));
         }
 
-        // Estimate ROC for this packet (handles wrap-around & SSRC switch)
-        if self.rx_ssrc != Some(ssrc) {
-            self.rx_ssrc = Some(ssrc);
-            self.rx_max_seq = seq;
-            self.rx_roc = 0;
-            self.rx_initialized = true;
-        }
-        let est_roc = if !self.rx_initialized {
-            self.rx_max_seq = seq;
-            self.rx_initialized = true;
+        // Estimate candidate ROC without mutating receiver state before HMAC authentication succeeds.
+        let is_new_ssrc = !self.rx_initialized || self.rx_ssrc != Some(ssrc);
+        let est_roc = if is_new_ssrc {
             0
         } else if self.rx_max_seq > 0xC000 && seq < 0x4000 {
             self.rx_roc.wrapping_add(1)
         } else if self.rx_max_seq < 0x4000 && seq > 0xC000 {
-            self.rx_roc.wrapping_sub(1)
+            if self.rx_roc > 0 {
+                self.rx_roc - 1
+            } else {
+                0
+            }
         } else {
             self.rx_roc
         };
@@ -186,7 +185,7 @@ impl SrtpSession {
             if pkt.len() >= hdr_len + candidate_mki + SRTP_AUTH_TAG_LEN {
                 let auth_end = pkt.len() - SRTP_AUTH_TAG_LEN - candidate_mki;
                 let expected = compute_auth_tag(&self.auth_key, &pkt[..auth_end], est_roc);
-                if expected == recv_tag {
+                if constant_time_eq(&expected, recv_tag) {
                     matched_mki = Some(candidate_mki);
                     break;
                 }
@@ -198,15 +197,40 @@ impl SrtpSession {
                 pkt.len()
             ))
         })?;
+
+        // Check & update 64-packet sliding replay window (RFC 3711 §3.3.2) after auth succeeds
+        let pkt_idx = ((est_roc as u64) << 16) | (seq as u64);
+        if is_new_ssrc {
+            self.rx_ssrc = Some(ssrc);
+            self.rx_roc = est_roc;
+            self.rx_max_seq = seq;
+            self.rx_initialized = true;
+            self.rx_replay_mask = 1;
+        } else {
+            let max_idx = ((self.rx_roc as u64) << 16) | (self.rx_max_seq as u64);
+            if pkt_idx > max_idx {
+                let delta = pkt_idx - max_idx;
+                self.rx_replay_mask = if delta >= 64 {
+                    1
+                } else {
+                    (self.rx_replay_mask << delta) | 1
+                };
+                self.rx_roc = est_roc;
+                self.rx_max_seq = seq;
+            } else {
+                let delta = max_idx - pkt_idx;
+                if delta >= 64 || (self.rx_replay_mask & (1u64 << delta)) != 0 {
+                    return Err(SfbError::MediaNegotiation(format!(
+                        "SRTP replay detected (seq={seq}, ssrc={ssrc:#x})"
+                    )));
+                }
+                self.rx_replay_mask |= 1u64 << delta;
+            }
+        }
+
         if used_mki != self.mki_len {
             debug!(old = self.mki_len, new = used_mki, "Auto-adjusted SRTP RX MKI length");
             self.mki_len = used_mki;
-        }
-
-        // Advance ROC / max_seq
-        if est_roc > self.rx_roc || (est_roc == self.rx_roc && seq > self.rx_max_seq) {
-            self.rx_roc = est_roc;
-            self.rx_max_seq = seq;
         }
 
         let enc_end = pkt.len() - SRTP_AUTH_TAG_LEN - used_mki;
@@ -280,6 +304,17 @@ fn compute_auth_tag(auth_key: &[u8; 20], auth_portion: &[u8], roc: u32) -> [u8; 
     tag
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Active bidirectional `x-data` (`PT=127`) byte stream over ICE-TCP + RFC 4571 SRTP.
 pub struct AppSharingXDataTransport {
     pub local_addr: SocketAddr,
@@ -289,11 +324,25 @@ pub struct AppSharingXDataTransport {
     pub ice_connected: Arc<AtomicBool>,
     pub prflx_addr: Arc<std::sync::Mutex<Option<SocketAddr>>>,
     task: tokio::task::JoinHandle<()>,
+    extra_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl AppSharingXDataTransport {
+    pub fn take_rx(&mut self) -> mpsc::Receiver<Vec<u8>> {
+        std::mem::replace(&mut self.rx, mpsc::channel(1).1)
+    }
+
     pub fn stop(self) {
+        drop(self);
+    }
+}
+
+impl Drop for AppSharingXDataTransport {
+    fn drop(&mut self) {
         self.task.abort();
+        for t in self.extra_tasks.drain(..) {
+            t.abort();
+        }
     }
 }
 
@@ -350,13 +399,33 @@ pub async fn connect_appsharing_xdata(
     let mut srtp_tx = SrtpSession::new(&local_key, mki_len, 1);
     let mut srtp_rx = SrtpSession::new(&remote_key, mki_len, 1);
 
+    // Dedicated RFC 4571 TCP reader task (cancel-safe: read_exact is never dropped mid-frame by select!)
+    let (tcp_in_tx, mut tcp_in_rx) = mpsc::channel::<Vec<u8>>(256);
+    let reader_task = tokio::spawn(async move {
+        let mut len_buf = [0u8; 2];
+        loop {
+            if let Err(e) = tcp_rx.read_exact(&mut len_buf).await {
+                warn!(error = %e, "AppSharing ICE-TCP stream closed");
+                break;
+            }
+            let frame_len = u16::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; frame_len];
+            if tcp_rx.read_exact(&mut payload).await.is_err() {
+                warn!("AppSharing ICE-TCP stream closed while reading body");
+                break;
+            }
+            if tcp_in_tx.send(payload).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let task = tokio::spawn(async move {
         let mut stun_tick = tokio::time::interval(Duration::from_millis(250));
         let mut tie_breaker = [0u8; 8];
         rand::rng().fill_bytes(&mut tie_breaker);
         let username_req = format!("{remote_ufrag}:{local_ufrag}");
         let mut stun_attempts = 0u32;
-        let mut len_buf = [0u8; 2];
 
         loop {
             tokio::select! {
@@ -381,7 +450,10 @@ pub async fn connect_appsharing_xdata(
                         let _ = wire_tx.try_send(pkt);
                     }
                 }
-                Some(plain) = app_tx_rx.recv() => {
+                maybe_plain = app_tx_rx.recv() => {
+                    let Some(plain) = maybe_plain else {
+                        break;
+                    };
                     // Chunk outgoing RDP bytes into <= 1200-byte SRTP x-data packets
                     for chunk in plain.chunks(1200) {
                         let srtp = srtp_tx.encrypt_xdata(chunk);
@@ -390,75 +462,64 @@ pub async fn connect_appsharing_xdata(
                         }
                     }
                 }
-                res = tcp_rx.read_exact(&mut len_buf) => {
-                    match res {
-                        Ok(_) => {
-                            let frame_len = u16::from_be_bytes(len_buf) as usize;
-                            let mut payload = vec![0u8; frame_len];
-                            if tcp_rx.read_exact(&mut payload).await.is_err() {
-                                warn!("AppSharing ICE-TCP stream closed while reading body");
-                                break;
-                            }
-                            if payload.is_empty() {
-                                continue;
-                            }
-                            let first = payload[0];
-                            if first < 2 {
-                                if let Some(msg) = parse_stun_message(&payload) {
-                                    match msg.msg_type {
-                                        MSG_BINDING_SUCCESS => {
-                                            if let Some(xor_val) = msg.attr_bytes(ATTR_XOR_MAPPED_ADDRESS)
-                                                && let Some(mapped) = decode_xor_address(&xor_val)
-                                                    && let Ok(mut g) = prflx_slot.lock() {
-                                                        *g = Some(mapped);
-                                                    }
-                                            if !ice_ok.swap(true, Ordering::Relaxed) {
-                                                let mapped = prflx_slot.lock().ok().and_then(|g| *g);
-                                                info!(%remote_tcp_peer, ?mapped, "AppSharing ICE-TCP STUN Binding Success!");
-                                            }
-                                        }
-                                        MSG_BINDING_REQUEST => {
-                                            let xaddr = encode_xor_address(remote_tcp_peer);
-                                            let resp = build_stun_message(
-                                                MSG_BINDING_SUCCESS,
-                                                msg.tx_id,
-                                                &[(ATTR_XOR_MAPPED_ADDRESS, xaddr)],
-                                                Some((local_pwd.as_bytes(), false)),
-                                            );
-                                            let _ = wire_tx.try_send(resp);
-                                            if !ice_ok.swap(true, Ordering::Relaxed) {
-                                                info!(%remote_tcp_peer, "AppSharing ICE-TCP confirmed via inbound Binding Request!");
-                                            }
-                                        }
-                                        _ => {}
+                maybe_payload = tcp_in_rx.recv() => {
+                    let Some(payload) = maybe_payload else {
+                        break;
+                    };
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    let first = payload[0];
+                    if first < 2 {
+                        if let Some(msg) = parse_stun_message(&payload) {
+                            match msg.msg_type {
+                                MSG_BINDING_SUCCESS => {
+                                    if let Some(xor_val) = msg.attr_bytes(ATTR_XOR_MAPPED_ADDRESS)
+                                        && let Some(mapped) = decode_xor_address(&xor_val)
+                                        && let Ok(mut g) = prflx_slot.lock()
+                                    {
+                                        *g = Some(mapped);
+                                    }
+                                    if !ice_ok.swap(true, Ordering::Relaxed) {
+                                        let mapped = prflx_slot.lock().ok().and_then(|g| *g);
+                                        info!(%remote_tcp_peer, ?mapped, "AppSharing ICE-TCP STUN Binding Success!");
                                     }
                                 }
-                            } else if (128..=191).contains(&first) {
-                                match srtp_rx.decrypt_rtp(&payload) {
-                                    Ok(Some((pt, data))) => {
-                                        debug!(pt, len = data.len(), "Decrypted AppSharing SRTP packet");
-                                        if pt == XDATA_PAYLOAD_TYPE && !data.is_empty() {
-                                            let _ = app_rx_tx.send(data).await;
-                                        }
-                                    }
-                                    Ok(None) => {
-                                        // RTCP packet, ignore
-                                    }
-                                    Err(e) => {
-                                        warn!(error = %e, "Failed to decrypt AppSharing SRTP packet");
+                                MSG_BINDING_REQUEST => {
+                                    let xaddr = encode_xor_address(remote_tcp_peer);
+                                    let resp = build_stun_message(
+                                        MSG_BINDING_SUCCESS,
+                                        msg.tx_id,
+                                        &[(ATTR_XOR_MAPPED_ADDRESS, xaddr)],
+                                        Some((local_pwd.as_bytes(), false)),
+                                    );
+                                    let _ = wire_tx.try_send(resp);
+                                    if !ice_ok.swap(true, Ordering::Relaxed) {
+                                        info!(%remote_tcp_peer, "AppSharing ICE-TCP confirmed via inbound Binding Request!");
                                     }
                                 }
+                                _ => {}
                             }
                         }
-                        Err(e) => {
-                            warn!(error = %e, "AppSharing ICE-TCP stream closed");
-                            break;
+                    } else if (128..=191).contains(&first) {
+                        match srtp_rx.decrypt_rtp(&payload) {
+                            Ok(Some((pt, data))) => {
+                                debug!(pt, len = data.len(), "Decrypted AppSharing SRTP packet");
+                                if pt == XDATA_PAYLOAD_TYPE && !data.is_empty() {
+                                    let _ = app_rx_tx.send(data).await;
+                                }
+                            }
+                            Ok(None) => {
+                                // RTCP packet, ignore
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "Failed to decrypt AppSharing SRTP packet");
+                            }
                         }
                     }
                 }
             }
         }
-        writer_task.abort();
     });
 
     Ok(AppSharingXDataTransport {
@@ -469,6 +530,7 @@ pub async fn connect_appsharing_xdata(
         ice_connected,
         prflx_addr,
         task,
+        extra_tasks: vec![reader_task, writer_task],
     })
 }
 
@@ -509,14 +571,34 @@ pub async fn accept_appsharing_xdata(
         }
     });
 
+    let (tcp_in_tx, mut tcp_in_rx) = mpsc::channel::<Vec<u8>>(256);
+    let reader_task = tokio::spawn(async move {
+        let mut len_buf = [0u8; 2];
+        loop {
+            if tcp_read.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            let frame_len = u16::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; frame_len];
+            if tcp_read.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            if tcp_in_tx.send(payload).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let task = tokio::spawn(async move {
         let mut srtp_tx = SrtpSession::new(&local_srtp_key, mki_len, 1);
         let mut srtp_rx = SrtpSession::new(&remote_srtp_key, mki_len, 1);
-        let mut len_buf = [0u8; 2];
 
         loop {
             tokio::select! {
-                Some(plain) = app_tx_rx.recv() => {
+                maybe_plain = app_tx_rx.recv() => {
+                    let Some(plain) = maybe_plain else {
+                        break;
+                    };
                     for chunk in plain.chunks(1200) {
                         let srtp_pkt = srtp_tx.encrypt_xdata(chunk);
                         if wire_tx.send(srtp_pkt).await.is_err() {
@@ -524,46 +606,38 @@ pub async fn accept_appsharing_xdata(
                         }
                     }
                 }
-                res = tcp_read.read_exact(&mut len_buf) => {
-                    match res {
-                        Ok(_) => {
-                            let frame_len = u16::from_be_bytes(len_buf) as usize;
-                            let mut payload = vec![0u8; frame_len];
-                            if tcp_read.read_exact(&mut payload).await.is_err() {
-                                break;
-                            }
-                            if payload.is_empty() {
-                                continue;
-                            }
-                            let first = payload[0];
-                            if first < 2 {
-                                if let Some(msg) = parse_stun_message(&payload)
-                                    && msg.msg_type == MSG_BINDING_REQUEST
-                                {
-                                    let xaddr = encode_xor_address(remote_tcp_peer);
-                                    let resp = build_stun_message(
-                                        MSG_BINDING_SUCCESS,
-                                        msg.tx_id,
-                                        &[(ATTR_XOR_MAPPED_ADDRESS, xaddr)],
-                                        Some((local_pwd.as_bytes(), false)),
-                                    );
-                                    let _ = wire_tx.try_send(resp);
-                                    ice_ok.store(true, Ordering::Relaxed);
-                                }
-                            } else if (128..=191).contains(&first)
-                                && let Ok(Some((pt, data))) = srtp_rx.decrypt_rtp(&payload)
-                                && pt == XDATA_PAYLOAD_TYPE
-                                && !data.is_empty()
-                            {
-                                let _ = app_rx_tx.send(data).await;
-                            }
+                maybe_payload = tcp_in_rx.recv() => {
+                    let Some(payload) = maybe_payload else {
+                        break;
+                    };
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    let first = payload[0];
+                    if first < 2 {
+                        if let Some(msg) = parse_stun_message(&payload)
+                            && msg.msg_type == MSG_BINDING_REQUEST
+                        {
+                            let xaddr = encode_xor_address(remote_tcp_peer);
+                            let resp = build_stun_message(
+                                MSG_BINDING_SUCCESS,
+                                msg.tx_id,
+                                &[(ATTR_XOR_MAPPED_ADDRESS, xaddr)],
+                                Some((local_pwd.as_bytes(), false)),
+                            );
+                            let _ = wire_tx.try_send(resp);
+                            ice_ok.store(true, Ordering::Relaxed);
                         }
-                        Err(_) => break,
+                    } else if (128..=191).contains(&first)
+                        && let Ok(Some((pt, data))) = srtp_rx.decrypt_rtp(&payload)
+                        && pt == XDATA_PAYLOAD_TYPE
+                        && !data.is_empty()
+                    {
+                        let _ = app_rx_tx.send(data).await;
                     }
                 }
             }
         }
-        writer_task.abort();
     });
 
     Ok(AppSharingXDataTransport {
@@ -574,6 +648,7 @@ pub async fn accept_appsharing_xdata(
         ice_connected,
         prflx_addr,
         task,
+        extra_tasks: vec![reader_task, writer_task],
     })
 }
 
@@ -736,5 +811,28 @@ mod tests {
             .unwrap();
         assert_eq!(reply.as_slice(), b"RDP-SERVER-ACK");
         assert_eq!(server.await.unwrap().as_slice(), b"RDP-CLIENT-HELLO");
+    }
+
+    #[test]
+    fn srtp_rejects_replay_and_preserves_state_on_spoofed_auth_failure() {
+        let km = SrtpKeyMaterial::generate();
+        let mut tx = SrtpSession::new(&km, 1, 1);
+        let mut rx = SrtpSession::new(&km, 1, 1);
+
+        let pkt1 = tx.encrypt_xdata(b"frame-1");
+        let pkt2 = tx.encrypt_xdata(b"frame-2");
+
+        // Decrypt packet 1
+        assert_eq!(rx.decrypt_rtp(&pkt1).unwrap().unwrap().1, b"frame-1");
+        // Replaying packet 1 must fail
+        assert!(rx.decrypt_rtp(&pkt1).is_err());
+
+        // Inject a spoofed packet with different SSRC and invalid tag -> must fail AND not corrupt rx state
+        let mut spoofed = pkt2.clone();
+        spoofed[8..12].copy_from_slice(&0xDEADBEEFu32.to_be_bytes());
+        assert!(rx.decrypt_rtp(&spoofed).is_err());
+
+        // Legitimate packet 2 must still decrypt cleanly!
+        assert_eq!(rx.decrypt_rtp(&pkt2).unwrap().unwrap().1, b"frame-2");
     }
 }

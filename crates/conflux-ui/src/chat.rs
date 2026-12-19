@@ -114,7 +114,12 @@ pub(crate) fn linkify_pango_markup(text: &str) -> String {
         let escaped = glib::markup_escape_text(raw);
         match span.kind() {
             Some(linkify::LinkKind::Url) => {
-                out.push_str(&format!("<a href=\"{escaped}\">{escaped}</a>"));
+                let lower = raw.to_ascii_lowercase();
+                if lower.starts_with("http://") || lower.starts_with("https://") {
+                    out.push_str(&format!("<a href=\"{escaped}\">{escaped}</a>"));
+                } else {
+                    out.push_str(&escaped);
+                }
             }
             Some(linkify::LinkKind::Email) => {
                 out.push_str(&format!("<a href=\"mailto:{escaped}\">{escaped}</a>"));
@@ -239,5 +244,13 @@ mod tests {
         ));
         assert!(out.contains("<a href=\"mailto:alice@example.com\">alice@example.com</a>"));
         assert!(out.contains("&lt;span foreground=&quot;red&quot;&gt;fake&lt;/span&gt;"));
+    }
+
+    #[test]
+    fn rejects_non_http_uri_schemes_in_chat_links() {
+        let input = "Do not open file:///etc/passwd or ssh://attacker.example/box";
+        let out = linkify_pango_markup(input);
+        assert!(!out.contains("<a href="), "dangerous scheme linkified: {out}");
+        assert!(out.contains("file:///etc/passwd"));
     }
 }

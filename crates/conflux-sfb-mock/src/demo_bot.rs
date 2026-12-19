@@ -134,7 +134,7 @@ pub fn spawn_demo_screenshare_bot(
             return;
         };
 
-        let tr = match accept_appsharing_xdata(listener, ice_pwd, server_key, client_key, 1).await {
+        let mut tr = match accept_appsharing_xdata(listener, ice_pwd, server_key, client_key, 1).await {
             Ok(t) => t,
             Err(e) => {
                 warn!(error = %e, "Demo RDP bot failed to accept ICE-TCP x-data");
@@ -144,7 +144,7 @@ pub fn spawn_demo_screenshare_bot(
 
         info!("Demo RDP screen-share bot connected — streaming animated 640×360 presentation");
         let (frame_tx, frame_rx) = tokio::sync::mpsc::channel::<RdpFrame>(4);
-        let sharer = spawn_rdp_sharer(tr.tx.clone(), tr.rx, frame_rx, 640, 360);
+        let sharer = spawn_rdp_sharer(tr.tx.clone(), tr.take_rx(), frame_rx, 640, 360);
 
         let mut tick = 0usize;
         loop {

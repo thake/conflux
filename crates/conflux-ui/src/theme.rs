@@ -25,7 +25,42 @@ pub(crate) fn load_app_css() {
         r#"
         .meeting-stage {
             background-color: #18181b;
-            border-radius: 12px;
+            border-radius: 10px;
+        }
+        headerbar.compact-header {
+            min-height: 28px;
+            padding-top: 2px;
+            padding-bottom: 2px;
+            padding-left: 6px;
+            padding-right: 6px;
+        }
+        headerbar.compact-header > windowhandle > box {
+            margin-top: 0;
+            margin-bottom: 0;
+            padding-top: 0;
+            padding-bottom: 0;
+        }
+        headerbar.compact-header button,
+        headerbar.compact-header menubutton > button {
+            min-height: 24px;
+            min-width: 24px;
+            padding: 1px 7px;
+            font-size: 12px;
+        }
+        headerbar.compact-header windowcontrols button {
+            min-height: 22px;
+            min-width: 22px;
+            padding: 0;
+        }
+        headerbar.compact-header .title {
+            font-size: 12px;
+            font-weight: 700;
+        }
+        headerbar.compact-header .protocol-badge,
+        headerbar.compact-header .status-pill {
+            padding: 1px 8px;
+            font-size: 11px;
+            min-height: 20px;
         }
         .video-tile {
             background-color: #24262b;
@@ -285,19 +320,6 @@ pub(crate) fn load_app_css() {
         }
         .dark-popover .dock-btn-unread {
             background-color: rgba(217, 119, 6, 0.85);
-        }
-        .stage-overlay-pill {
-            background-color: rgba(24, 26, 32, 0.78);
-            color: #f4f4f5;
-            border: 1px solid rgba(255, 255, 255, 0.16);
-            border-radius: 999px;
-            padding: 4px 12px 4px 6px;
-            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.40);
-        }
-        .stage-overlay-pill-label {
-            color: #f4f4f5;
-            font-size: 12px;
-            font-weight: 600;
         }
         .status-pill {
             padding: 3px 10px;

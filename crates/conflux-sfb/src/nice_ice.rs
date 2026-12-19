@@ -54,6 +54,7 @@ unsafe extern "C" {
     fn g_main_loop_quit(loop_: *mut GMainLoop);
     fn g_main_loop_unref(loop_: *mut GMainLoop);
     fn g_free(mem: *mut c_void);
+    fn g_object_ref(object: *mut c_void) -> *mut c_void;
     fn g_object_unref(object: *mut c_void);
     fn g_slist_append(list: *mut GSList, data: *mut c_void) -> *mut GSList;
     fn g_slist_free(list: *mut GSList);
@@ -330,6 +331,8 @@ impl NiceIceSession {
             let main_loop = g_main_loop_new(ctx, 1);
             let agent = nice_agent_new(ctx, NICE_COMPATIBILITY_OC2007R2);
             if agent.is_null() {
+                g_main_loop_unref(main_loop);
+                g_main_context_unref(ctx);
                 return Err(SfbError::MediaNegotiation(
                     "nice_agent_new returned NULL".into(),
                 ));
@@ -402,9 +405,14 @@ impl NiceIceSession {
                 nice_agent_attach_recv(agent, sid, 2, ctx, on_nice_recv, cb_ptr as *mut c_void);
 
                 for (ip, udp_port, tcp_port, user, pass) in &resolved_relays {
-                    let c_ip = CString::new(ip.as_str()).unwrap();
-                    let c_user = CString::new(user.as_str()).unwrap();
-                    let c_pass = CString::new(pass.as_str()).unwrap();
+                    let (Ok(c_ip), Ok(c_user), Ok(c_pass)) = (
+                        CString::new(ip.as_str()),
+                        CString::new(user.as_str()),
+                        CString::new(pass.as_str()),
+                    ) else {
+                        warn!(%ip, "Skipping MRAS relay entry containing NUL byte");
+                        continue;
+                    };
                     for comp in [1u32, 2u32] {
                         if let Some(tp) = tcp_port {
                             let ok = nice_agent_set_relay_info(
@@ -443,14 +451,22 @@ impl NiceIceSession {
             }
 
             let loop_addr = main_loop as usize;
-            let mainloop_thread = std::thread::Builder::new()
+            let mainloop_thread = match std::thread::Builder::new()
                 .name("libnice-mainloop".into())
                 .spawn(move || {
                     g_main_loop_run(loop_addr as *mut GMainLoop);
-                })
-                .map_err(|e| {
-                    SfbError::MediaNegotiation(format!("spawn libnice thread failed: {e}"))
-                })?;
+                }) {
+                Ok(t) => t,
+                Err(e) => {
+                    g_object_unref(agent as *mut c_void);
+                    g_main_loop_unref(main_loop);
+                    g_main_context_unref(ctx);
+                    drop(Box::from_raw(cb_ptr));
+                    return Err(SfbError::MediaNegotiation(format!(
+                        "spawn libnice thread failed: {e}"
+                    )));
+                }
+            };
 
             for &sid in &all_streams {
                 let ok = nice_agent_gather_candidates(agent, sid);
@@ -470,9 +486,8 @@ impl NiceIceSession {
             )
         };
 
-        let _ = tokio::time::timeout(Duration::from_secs(6), gather_rx).await;
-
-        Ok(Self {
+        // Construct Self BEFORE awaiting gather_rx so async cancellation drops and frees all GLib resources.
+        let session = Self {
             agent,
             main_loop,
             main_ctx: ctx,
@@ -489,7 +504,11 @@ impl NiceIceSession {
             video_tx_task: None,
             video_rtcp_tx_task: None,
             mainloop_thread: Some(mainloop_thread),
-        })
+        };
+
+        let _ = tokio::time::timeout(Duration::from_secs(6), gather_rx).await;
+
+        Ok(session)
     }
 
     /// Generates an audio-only `[MS-SDPEXT]` + RFC 3711 SDES-SRTP SDP offer.
@@ -770,7 +789,10 @@ impl NiceIceSession {
             .local_addr()
             .map_err(|e| SfbError::MediaNegotiation(e.to_string()))?;
 
-        let agent_addr = self.agent;
+        if let Some(prev) = self.tx_task.take() {
+            prev.abort();
+        }
+        let agent_ref = NiceAgentRef::from_raw(self.agent as *mut NiceAgent);
         let stream_id = self.stream_id;
         let tx_cnt = Arc::clone(&self.srtp_tx_packets);
         let task = tokio::spawn(async move {
@@ -780,7 +802,7 @@ impl NiceIceSession {
                     Ok((n, _)) if n > 0 => {
                         let sent = unsafe {
                             nice_agent_send(
-                                agent_addr as *mut NiceAgent,
+                                agent_ref.as_ptr(),
                                 stream_id,
                                 1,
                                 n as c_uint,
@@ -830,7 +852,10 @@ impl NiceIceSession {
             .local_addr()
             .map_err(|e| SfbError::MediaNegotiation(e.to_string()))?;
 
-        let agent_addr = self.agent;
+        if let Some(prev) = self.video_tx_task.take() {
+            prev.abort();
+        }
+        let agent_ref = NiceAgentRef::from_raw(self.agent as *mut NiceAgent);
         let tx_cnt = Arc::clone(&self.video_srtp_tx_packets);
         let task = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
@@ -839,7 +864,7 @@ impl NiceIceSession {
                     Ok((n, _)) if n > 0 => {
                         let sent = unsafe {
                             nice_agent_send(
-                                agent_addr as *mut NiceAgent,
+                                agent_ref.as_ptr(),
                                 vid_sid,
                                 1,
                                 n as c_uint,
@@ -884,7 +909,10 @@ impl NiceIceSession {
             .local_addr()
             .map_err(|e| SfbError::MediaNegotiation(e.to_string()))?;
 
-        let agent_addr = self.agent;
+        if let Some(prev) = self.video_rtcp_tx_task.take() {
+            prev.abort();
+        }
+        let agent_ref = NiceAgentRef::from_raw(self.agent as *mut NiceAgent);
         let task = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             loop {
@@ -892,7 +920,7 @@ impl NiceIceSession {
                     Ok((n, _)) if n > 0 => {
                         let sent = unsafe {
                             nice_agent_send(
-                                agent_addr as *mut NiceAgent,
+                                agent_ref.as_ptr(),
                                 vid_sid,
                                 2,
                                 n as c_uint,
@@ -971,8 +999,12 @@ impl NiceIceSession {
         }
 
         if let (Some(u), Some(p)) = (remote_ufrag, remote_pwd) {
-            let c_u = CString::new(u).unwrap();
-            let c_p = CString::new(p).unwrap();
+            let c_u = CString::new(u).map_err(|_| {
+                SfbError::MediaNegotiation("remote ICE ufrag contains NUL byte".into())
+            })?;
+            let c_p = CString::new(p).map_err(|_| {
+                SfbError::MediaNegotiation("remote ICE pwd contains NUL byte".into())
+            })?;
             let ok = unsafe {
                 nice_agent_set_remote_credentials(
                     self.agent as *mut NiceAgent,
@@ -1077,6 +1109,31 @@ fn random_ice_pwd() -> String {
     (0..24)
         .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
         .collect()
+}
+
+/// RAII GLib strong reference to `NiceAgent` so spawned TX tasks can never dereference
+/// a freed agent during concurrent `NiceIceSession::drop`.
+struct NiceAgentRef(usize);
+
+impl NiceAgentRef {
+    fn from_raw(ptr: *mut NiceAgent) -> Self {
+        unsafe {
+            g_object_ref(ptr as *mut c_void);
+        }
+        Self(ptr as usize)
+    }
+
+    fn as_ptr(&self) -> *mut NiceAgent {
+        self.0 as *mut NiceAgent
+    }
+}
+
+impl Drop for NiceAgentRef {
+    fn drop(&mut self) {
+        unsafe {
+            g_object_unref(self.0 as *mut c_void);
+        }
+    }
 }
 
 impl Drop for NiceIceSession {

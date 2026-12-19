@@ -63,6 +63,7 @@ pub struct LiveKitBackend {
     participants: Arc<Mutex<HashMap<String, ConferenceParticipant>>>,
     events_tx: broadcast::Sender<ConferenceEvent>,
     event_task: Option<tokio::task::JoinHandle<()>>,
+    media_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl Default for LiveKitBackend {
@@ -79,6 +80,15 @@ impl LiveKitBackend {
             participants: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             event_task: None,
+            media_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn abort_media_tasks(&self) {
+        if let Ok(mut tasks) = self.media_tasks.lock() {
+            for t in tasks.drain(..) {
+                t.abort();
+            }
         }
     }
 }
@@ -88,6 +98,7 @@ impl Drop for LiveKitBackend {
         if let Some(h) = self.event_task.take() {
             h.abort();
         }
+        self.abort_media_tasks();
     }
 }
 
@@ -214,7 +225,15 @@ impl MeetingBackend for LiveKitBackend {
             old.abort();
         }
         self.event_task = Some(tokio::spawn(async move {
-            while let Ok(ev) = lk_rx.recv().await {
+            loop {
+                let ev = match lk_rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "LiveKit backend event receiver lagged");
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
                 match ev {
                     LiveKitEvent::ParticipantUpdated(p) => {
                         let mapped = map_lk_participant(&p);
@@ -284,6 +303,7 @@ impl MeetingBackend for LiveKitBackend {
         if let Some(h) = self.event_task.take() {
             h.abort();
         }
+        self.abort_media_tasks();
         self.participants.lock().await.clear();
         if let Some(sess) = self.session.lock().await.take() {
             sess.close().await;
@@ -307,12 +327,20 @@ impl MeetingBackend for LiveKitBackend {
             .await
             .ok_or_else(|| CoreError::Media("LiveKit publisher outbound_tx missing".into()))?;
         let inbound_rx = session.subscribe_inbound_media();
+        let keyframe_requested = session.keyframe_flag();
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
         let mut lk_events = session.client.subscribe();
-        tokio::spawn(async move {
-            while let Ok(ev) = lk_events.recv().await {
-                if let LiveKitEvent::SpeakersChanged(s) = ev {
-                    let _ = speakers_tx.send(s);
+        let speakers_task = tokio::spawn(async move {
+            loop {
+                match lk_events.recv().await {
+                    Ok(LiveKitEvent::SpeakersChanged(s)) => {
+                        let _ = speakers_tx.send(s);
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "LiveKit speakers receiver lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -321,7 +349,7 @@ impl MeetingBackend for LiveKitBackend {
         let audio_sid = audio_track.sid;
         let video_sid = video_track.sid;
         let mut screen_sid: Option<String> = None;
-        tokio::spawn(async move {
+        let cmd_task = tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     WebRtcMediaCommand::SetMicMuted(muted) => {
@@ -358,12 +386,17 @@ impl MeetingBackend for LiveKitBackend {
             }
         });
 
+        if let Ok(mut tasks) = self.media_tasks.lock() {
+            tasks.push(speakers_task);
+            tasks.push(cmd_task);
+        }
+
         Ok(Some(ConferenceMediaBridge {
             outbound_tx,
             inbound_rx,
             speakers_rx,
             cmd_tx,
-            keyframe_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            keyframe_requested,
         }))
     }
 }

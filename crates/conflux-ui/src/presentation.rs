@@ -15,22 +15,28 @@ use gtk4::glib;
 
 fn decode_slide_pixbuf(bytes: &[u8], target_w: i32, target_h: i32) -> Option<gdk_pixbuf::Pixbuf> {
     let loader = gdk_pixbuf::PixbufLoader::new();
-    loader.set_size(target_w, target_h);
+    loader.connect_size_prepared(move |l, img_w, img_h| {
+        if img_w > 0 && img_h > 0 && target_w > 0 && target_h > 0 {
+            let scale = (target_w as f64 / img_w as f64).min(target_h as f64 / img_h as f64);
+            let scaled_w = ((img_w as f64) * scale).round().max(1.0) as i32;
+            let scaled_h = ((img_h as f64) * scale).round().max(1.0) as i32;
+            l.set_size(scaled_w, scaled_h);
+        }
+    });
     loader.write(bytes).ok()?;
     loader.close().ok()?;
     loader.pixbuf()
 }
 
-pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> gdk::Texture {
+pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Option<gdk::Texture> {
     let w = 1280i32;
     let h = 720i32;
     let header_h = 46i32;
     let content_h = h - header_h;
-    let mut surface =
-        cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).expect("cairo image surface");
+    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).ok()?;
 
     {
-        let cr = cairo::Context::new(&surface).expect("cairo context");
+        let cr = cairo::Context::new(&surface).ok()?;
 
         // Crisp white slide fallback background
         cr.set_source_rgb(0.97, 0.98, 0.99);
@@ -81,18 +87,29 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> gd
         let area_h = content_h as f64;
 
         for shape in &slide.annotations {
+            if !shape.color.r.is_finite()
+                || !shape.color.g.is_finite()
+                || !shape.color.b.is_finite()
+                || !shape.color.a.is_finite()
+                || !shape.stroke_width.is_finite()
+            {
+                continue;
+            }
             cr.set_source_rgba(
-                shape.color.r,
-                shape.color.g,
-                shape.color.b,
-                shape.color.a,
+                shape.color.r.clamp(0.0, 1.0),
+                shape.color.g.clamp(0.0, 1.0),
+                shape.color.b.clamp(0.0, 1.0),
+                shape.color.a.clamp(0.0, 1.0),
             );
-            cr.set_line_width(shape.stroke_width.max(1.5));
+            cr.set_line_width(shape.stroke_width.clamp(1.5, 48.0));
             cr.set_line_cap(cairo::LineCap::Round);
             cr.set_line_join(cairo::LineJoin::Round);
 
             match &shape.kind {
                 WhiteboardShapeKind::Rectangle { x, y, w: rw, h: rh } => {
+                    if !x.is_finite() || !y.is_finite() || !rw.is_finite() || !rh.is_finite() {
+                        continue;
+                    }
                     cr.rectangle(
                         area_x + x * area_w,
                         area_y + y * area_h,
@@ -102,28 +119,41 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> gd
                     let _ = cr.stroke();
                 }
                 WhiteboardShapeKind::Ellipse { cx, cy, rx, ry } => {
+                    if !cx.is_finite() || !cy.is_finite() || !rx.is_finite() || !ry.is_finite() {
+                        continue;
+                    }
                     let _ = cr.save();
                     cr.translate(area_x + cx * area_w, area_y + cy * area_h);
-                    cr.scale((rx * area_w).max(1.0), (ry * area_h).max(1.0));
+                    cr.scale((rx * area_w).clamp(1.0, 4096.0), (ry * area_h).clamp(1.0, 4096.0));
                     cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
                     let _ = cr.restore();
                     let _ = cr.stroke();
                 }
                 WhiteboardShapeKind::Line { x1, y1, x2, y2 } => {
+                    if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+                        continue;
+                    }
                     cr.move_to(area_x + x1 * area_w, area_y + y1 * area_h);
                     cr.line_to(area_x + x2 * area_w, area_y + y2 * area_h);
                     let _ = cr.stroke();
                 }
                 WhiteboardShapeKind::Polyline { points } => {
-                    if let Some((x0, y0)) = points.first() {
+                    let mut valid = points
+                        .iter()
+                        .copied()
+                        .filter(|(px, py)| px.is_finite() && py.is_finite());
+                    if let Some((x0, y0)) = valid.next() {
                         cr.move_to(area_x + x0 * area_w, area_y + y0 * area_h);
-                        for (px, py) in points.iter().skip(1) {
+                        for (px, py) in valid {
                             cr.line_to(area_x + px * area_w, area_y + py * area_h);
                         }
                         let _ = cr.stroke();
                     }
                 }
                 WhiteboardShapeKind::Text { x, y, text } => {
+                    if !x.is_finite() || !y.is_finite() {
+                        continue;
+                    }
                     cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
                     cr.set_font_size(24.0);
                     cr.move_to(area_x + x * area_w, area_y + y * area_h + 22.0);
@@ -135,14 +165,16 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> gd
 
     surface.flush();
     let stride = surface.stride() as usize;
-    let data = surface.data().expect("cairo surface data").to_vec();
+    let data = surface.data().ok()?.to_vec();
     let bytes = glib::Bytes::from_owned(data);
-    gdk::MemoryTexture::new(
-        w,
-        h,
-        gdk::MemoryFormat::B8g8r8a8Premultiplied,
-        &bytes,
-        stride,
+    Some(
+        gdk::MemoryTexture::new(
+            w,
+            h,
+            gdk::MemoryFormat::B8g8r8a8Premultiplied,
+            &bytes,
+            stride,
+        )
+        .into(),
     )
-    .into()
 }
