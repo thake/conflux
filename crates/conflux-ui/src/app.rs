@@ -533,7 +533,6 @@ pub fn build_ui(
         stage_container,
         video_picture,
         local_preview_picture,
-        local_preview_pill,
         local_preview_frame,
         fullscreen_overlay_btn,
         sidebar,
@@ -578,6 +577,7 @@ pub fn build_ui(
         leave_btn,
         ..
     } = meeting;
+    header.pack_end(&breakout_active_label);
 
     // --- Shared State & Async Bridge ---
     let client = Arc::new(Mutex::new(
@@ -742,7 +742,6 @@ pub fn build_ui(
     {
         let media_sp = Rc::clone(&media);
         let pip_frame_sp = local_preview_frame.clone();
-        let pip_pill_sp = local_preview_pill.clone();
         let mic_btn_sp = mic_btn.clone();
         let mic_bar_sp = mic_level_bar.clone();
         let was_speaking = Rc::new(RefCell::new(false));
@@ -763,7 +762,7 @@ pub fn build_ui(
             let mut prev = was_speaking.borrow_mut();
             if *prev != speaking {
                 *prev = speaking;
-                set_self_pip_speaking(&pip_frame_sp, &pip_pill_sp, speaking);
+                set_self_pip_speaking(&pip_frame_sp, speaking);
                 if !is_muted {
                     set_dock_btn_state(
                         &mic_btn_sp,
@@ -5861,12 +5860,12 @@ pub fn build_ui(
                 }
                 for _ in 0..25 {
                     tick().await;
-                    if breakout_banner_b.is_visible() {
+                    if breakout_banner_b.property::<bool>("visible") {
                         break;
                     }
                 }
-                if !breakout_banner_b.is_visible() {
-                    fail("Joining breakout room did not show top-left Return to Lobby stage overlay");
+                if !breakout_banner_b.property::<bool>("visible") {
+                    fail("Joining breakout room did not show Return to Lobby button in bottom dock");
                 }
 
                 // Send broadcast message
@@ -5889,14 +5888,14 @@ pub fn build_ui(
                 breakout_leave_b.emit_clicked();
                 for _ in 0..35 {
                     tick().await;
-                    if !breakout_banner_b.is_visible()
+                    if !breakout_banner_b.property::<bool>("visible")
                         && media_b.borrow().webrtc_outbound_tx.is_some()
                     {
                         break;
                     }
                 }
-                if breakout_banner_b.is_visible() {
-                    fail("Top-left Return to Lobby overlay did not hide after returning to main room");
+                if breakout_banner_b.property::<bool>("visible") {
+                    fail("Return to Lobby button did not hide after returning to main room");
                 }
                 if media_b.borrow().webrtc_outbound_tx.is_none() {
                     fail("Main-room WebRTC media bridge did not restart after returning from breakout room");
@@ -6008,7 +6007,6 @@ pub fn build_ui(
         let video_picture_s = video_picture.clone();
         let local_preview_picture_s = local_preview_picture.clone();
         let local_preview_frame_s = local_preview_frame.clone();
-        let local_preview_pill_s = local_preview_pill.clone();
         let layout_btn_s = layout_btn.clone();
         let gallery_btn_s = gallery_mode_btn.clone();
         let speaker_btn_s = speaker_mode_btn.clone();
@@ -6222,7 +6220,7 @@ pub fn build_ui(
             // 5. Meeting — Gallery at Top (Webcam Focus, local mic sending -> self PiP + Mic speaking)
             media_s.borrow_mut().layout_mode = LayoutMode::TopStrip;
             top_strip_btn_s.set_active(true);
-            set_self_pip_speaking(&local_preview_frame_s, &local_preview_pill_s, true);
+            set_self_pip_speaking(&local_preview_frame_s, true);
             set_dock_btn_state(
                 &mic_btn_s,
                 "audio-input-microphone-symbolic",
@@ -6240,7 +6238,7 @@ pub fn build_ui(
             if let Err(e) = capture_window_snapshot(&window_s, &dir.join("05_meeting_top_strip.png")) {
                 error!(error = %e, "Snapshot 05 failed");
             }
-            set_self_pip_speaking(&local_preview_frame_s, &local_preview_pill_s, false);
+            set_self_pip_speaking(&local_preview_frame_s, false);
             set_dock_btn_state(
                 &mic_btn_s,
                 "audio-input-microphone-symbolic",
@@ -6400,6 +6398,10 @@ pub fn build_ui(
                 wrap.set_visible(true);
             }
             wait_frame().await;
+            if let Some(wrap) = mic_btn_s.parent().and_then(|p| p.parent()) {
+                wrap.set_visible(true);
+            }
+            glib::timeout_future(std::time::Duration::from_millis(80)).await;
             if let Err(e) = capture_window_snapshot(
                 &window_s,
                 &dir.join("11_bbb_whiteboard_breakouts.png"),
@@ -6428,7 +6430,12 @@ pub fn build_ui(
             }
             wait_frame().await;
             if let Err(e) = capture_window_snapshot(&window_s, &dir.join("12_bbb_live_polls.png")) {
-                error!(error = %e, "Snapshot 12 failed");
+                glib::timeout_future(std::time::Duration::from_millis(200)).await;
+                if let Err(e2) =
+                    capture_window_snapshot(&window_s, &dir.join("12_bbb_live_polls.png"))
+                {
+                    error!(error = %e, retry_error = %e2, "Snapshot 12 failed");
+                }
             }
 
             info!(dir = %dir.display(), "Captured all 12 UI snapshots");

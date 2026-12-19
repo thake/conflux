@@ -1,5 +1,5 @@
 use crate::state::{LayoutMode, MediaState, RemoteTileData};
-use crate::theme::{avatar_color_class, initials_for, make_name_pill, make_speaking_dot};
+use crate::theme::{avatar_color_class, initials_for};
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -111,13 +111,11 @@ fn make_compact_audio_chip(name: &str, is_speaking: bool) -> GtkBox {
         .valign(gtk4::Align::Center)
         .css_classes(["avatar-mini", avatar_color_class(name)])
         .build();
-    let dot = make_speaking_dot(is_speaking);
     let lbl = Label::builder()
         .label(name)
         .css_classes(["audio-chip-name"])
         .build();
     chip.append(&avatar);
-    chip.append(&dot);
     chip.append(&lbl);
     chip
 }
@@ -139,9 +137,14 @@ fn make_avatar_tile(name: &str, is_speaking: bool) -> Overlay {
         .build();
     center.append(&badge);
 
-    let pill = make_name_pill(name, is_speaking);
-    pill.set_margin_start(10);
-    pill.set_margin_bottom(10);
+    let pill = Label::builder()
+        .label(name)
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::End)
+        .margin_start(10)
+        .margin_bottom(10)
+        .css_classes(["name-pill"])
+        .build();
 
     let card = Overlay::builder()
         .hexpand(true)
@@ -416,9 +419,14 @@ pub(crate) fn rebuild_stage(
             .can_shrink(true)
             .content_fit(ContentFit::Contain)
             .build();
-        let pill = make_name_pill(&t.label, is_speaking);
-        pill.set_margin_start(10);
-        pill.set_margin_bottom(10);
+        let pill = Label::builder()
+            .label(&t.label)
+            .halign(gtk4::Align::Start)
+            .valign(gtk4::Align::End)
+            .margin_start(10)
+            .margin_bottom(10)
+            .css_classes(["name-pill"])
+            .build();
         let pin_badge = Label::builder()
             .label(if is_pinned { "Pinned" } else { "Pin" })
             .halign(gtk4::Align::End)

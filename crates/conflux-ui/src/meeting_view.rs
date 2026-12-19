@@ -1,4 +1,4 @@
-use crate::theme::{make_dock_button, make_name_pill, DockStyle};
+use crate::theme::{make_dock_button, DockStyle};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
@@ -14,7 +14,6 @@ pub(crate) struct MeetingView {
     pub(crate) stage_container: GtkBox,
     pub(crate) video_picture: Picture,
     pub(crate) local_preview_picture: Picture,
-    pub(crate) local_preview_pill: GtkBox,
     pub(crate) local_preview_frame: Overlay,
     pub(crate) fullscreen_overlay_btn: Button,
     pub(crate) sidebar: GtkBox,
@@ -113,9 +112,14 @@ impl MeetingView {
             .max_content_height(104)
             .child(&local_preview_picture)
             .build();
-        let local_preview_pill = make_name_pill("You", false);
-        local_preview_pill.set_margin_start(6);
-        local_preview_pill.set_margin_bottom(6);
+        let local_preview_pill = Label::builder()
+            .label("You")
+            .halign(gtk4::Align::Start)
+            .valign(gtk4::Align::End)
+            .margin_start(6)
+            .margin_bottom(6)
+            .css_classes(["name-pill"])
+            .build();
         let local_preview_hide_btn = Button::builder()
             .icon_name("window-close-symbolic")
             .tooltip_text("Hide self-view")
@@ -156,15 +160,10 @@ impl MeetingView {
             });
         }
 
-        // Top-left stage overlay: Return to Lobby (visible while inside a breakout room)
+        // Return to Lobby button (placed inside the bottom floating control dock so it never covers video)
         let breakout_active_banner = GtkBox::builder()
             .orientation(Orientation::Horizontal)
-            .spacing(8)
-            .halign(gtk4::Align::Start)
-            .valign(gtk4::Align::Start)
-            .margin_start(14)
-            .margin_top(14)
-            .css_classes(["stage-overlay-pill"])
+            .spacing(4)
             .visible(false)
             .build();
         let breakout_leave_btn = make_dock_button(
@@ -173,13 +172,45 @@ impl MeetingView {
             "Return to the main room (lobby)",
             DockStyle::Active,
         );
+        breakout_leave_btn.set_widget_name("dock-icon-only");
+        crate::theme::set_dock_btn_state(
+            &breakout_leave_btn,
+            "go-previous-symbolic",
+            "Return to Lobby",
+            DockStyle::Active,
+        );
+        breakout_leave_btn.set_tooltip_text(Some("Return to Lobby"));
+        breakout_active_banner.append(&breakout_leave_btn);
+        breakout_active_banner.append(&Separator::new(Orientation::Vertical));
+
+        // Breakout room name & countdown pill (mounted in the HeaderBar by app.rs)
         let breakout_active_label = Label::builder()
             .label("In Breakout Room")
-            .xalign(0.0)
-            .css_classes(["stage-overlay-pill-label"])
+            .valign(gtk4::Align::Center)
+            .visible(false)
+            .css_classes(["protocol-badge"])
             .build();
-        breakout_active_banner.append(&breakout_leave_btn);
-        breakout_active_banner.append(&breakout_active_label);
+        {
+            let lbl_vis = breakout_active_label.clone();
+            breakout_active_banner.connect_visible_notify(move |b| {
+                let active = b.property::<bool>("visible");
+                lbl_vis.set_visible(active);
+                if active
+                    && let Some(wrap) = b.parent().and_then(|p| p.parent())
+                {
+                    wrap.set_visible(true);
+                }
+            });
+            let btn_tip = breakout_leave_btn.clone();
+            breakout_active_label.connect_label_notify(move |lbl| {
+                let text = lbl.text();
+                if text.is_empty() {
+                    btn_tip.set_tooltip_text(Some("Return to Lobby"));
+                } else {
+                    btn_tip.set_tooltip_text(Some(&format!("Return to Lobby ({text})")));
+                }
+            });
+        }
 
         // Top-right stage overlay: Fullscreen toggle (always accessible on the stage)
         let fullscreen_overlay_btn = make_dock_button(
@@ -213,7 +244,6 @@ impl MeetingView {
             .build();
         stage_overlay.set_child(Some(&stage_container));
         stage_overlay.add_overlay(&local_preview_frame);
-        stage_overlay.add_overlay(&breakout_active_banner);
         stage_overlay.add_overlay(&fullscreen_overlay_btn);
         paned.set_start_child(Some(&stage_overlay));
 
@@ -617,6 +647,7 @@ impl MeetingView {
 
         // Keep only the core always-needed call controls on the floating stage bar
         // so it never overflows or gets cut off on narrower windows.
+        controls.append(&breakout_active_banner);
         controls.append(&mic_btn);
         controls.append(&cam_btn);
         controls.append(&share_btn);
@@ -669,6 +700,15 @@ impl MeetingView {
             });
             stage_overlay.add_controller(stage_motion);
 
+            {
+                let lm_vis = Rc::clone(&last_motion);
+                controls_wrap.connect_visible_notify(move |w| {
+                    if w.property::<bool>("visible") {
+                        *lm_vis.borrow_mut() = std::time::Instant::now();
+                    }
+                });
+            }
+
             let dock_timer = controls_wrap.clone();
             let h_timer = Rc::clone(&dock_hovered);
             let mo_timer = Rc::clone(&more_open);
@@ -693,7 +733,6 @@ impl MeetingView {
             stage_container,
             video_picture,
             local_preview_picture,
-            local_preview_pill,
             local_preview_frame,
             fullscreen_overlay_btn,
             sidebar,

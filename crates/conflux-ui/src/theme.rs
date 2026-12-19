@@ -47,12 +47,6 @@ pub(crate) fn load_app_css() {
             font-size: 12px;
             font-weight: 600;
         }
-        .speaking-dot {
-            min-width: 7px;
-            min-height: 7px;
-            border-radius: 999px;
-            background-color: #22c55e;
-        }
         .pin-badge {
             background-color: rgba(15, 17, 21, 0.74);
             color: #e4e4e7;
@@ -423,36 +417,7 @@ pub(crate) fn make_dock_button(
     btn
 }
 
-pub(crate) fn make_speaking_dot(speaking: bool) -> GtkBox {
-    GtkBox::builder()
-        .width_request(7)
-        .height_request(7)
-        .halign(gtk4::Align::Center)
-        .valign(gtk4::Align::Center)
-        .opacity(if speaking { 1.0 } else { 0.0 })
-        .css_classes(["speaking-dot"])
-        .build()
-}
-
-pub(crate) fn make_name_pill(name: &str, speaking: bool) -> GtkBox {
-    let pill = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(6)
-        .halign(gtk4::Align::Start)
-        .valign(gtk4::Align::End)
-        .css_classes(["name-pill"])
-        .build();
-    let dot = make_speaking_dot(speaking);
-    let lbl = Label::new(Some(name));
-    pill.append(&dot);
-    pill.append(&lbl);
-    pill
-}
-
-pub(crate) fn set_self_pip_speaking(pip: &Overlay, pill: &GtkBox, speaking: bool) {
-    if let Some(dot) = pill.first_child() {
-        dot.set_opacity(if speaking { 1.0 } else { 0.0 });
-    }
+pub(crate) fn set_self_pip_speaking(pip: &Overlay, speaking: bool) {
     pip.set_css_classes(if speaking {
         &["self-pip", "self-pip-speaking"][..]
     } else {
