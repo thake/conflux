@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
 /// Windows Edge User-Agent so SfB Server 2019 serves the full Join Launcher & ReachClient metadata.
-pub const WINDOWS_BROWSER_UA: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+pub const WINDOWS_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
 /// Parsed metadata from a Skype for Business Server Join Launcher HTML page.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,7 +31,10 @@ pub struct JoinLauncherInfo {
 }
 
 /// Fetch and parse the SfB Server Join Launcher page for a meeting URL.
-pub async fn fetch_join_launcher(client: &Client, meeting: &MeetingUrl) -> Result<JoinLauncherInfo> {
+pub async fn fetch_join_launcher(
+    client: &Client,
+    meeting: &MeetingUrl,
+) -> Result<JoinLauncherInfo> {
     let url = meeting.launcher_url();
     let resp = client
         .get(&url)
@@ -77,8 +79,8 @@ pub fn parse_join_launcher_html(
     let is_on_prem =
         extract_html_attr(html, "sb-data-isOnPrem").map(|v| v.eq_ignore_ascii_case("true"));
 
-    let reach_url = extract_attr_or_js(html, "sb-data-reachUrl", "reachURL")
-        .filter(|s| !s.is_empty());
+    let reach_url =
+        extract_attr_or_js(html, "sb-data-reachUrl", "reachURL").filter(|s| !s.is_empty());
     let product_name = extract_js_var(html, "reachClientProductName")
         .filter(|s| !s.is_empty())
         .or_else(|| {
@@ -163,10 +165,7 @@ fn extract_attr_or_js(html: &str, attr_name: &str, js_name: &str) -> Option<Stri
 }
 
 fn extract_html_attr(html: &str, name: &str) -> Option<String> {
-    let pattern = format!(
-        r#"{}\s*=\s*(?:"([^"]*)"|'([^']*)')"#,
-        regex::escape(name)
-    );
+    let pattern = format!(r#"{}\s*=\s*(?:"([^"]*)"|'([^']*)')"#, regex::escape(name));
     let re = Regex::new(&pattern).ok()?;
     re.captures(html)
         .and_then(|c| c.get(1).or_else(|| c.get(2)))
@@ -181,9 +180,8 @@ fn extract_js_var(html: &str, name: &str) -> Option<String> {
 
 fn extract_server_build(html: &str) -> Option<String> {
     static BUILD_RE: OnceLock<Regex> = OnceLock::new();
-    let re = BUILD_RE.get_or_init(|| {
-        Regex::new(r#"lcs_se_[a-zA-Z0-9_.-]+"#).expect("valid server build regex")
-    });
+    let re = BUILD_RE
+        .get_or_init(|| Regex::new(r#"lcs_se_[a-zA-Z0-9_.-]+"#).expect("valid server build regex"));
     re.find(html).map(|m| m.as_str().to_string())
 }
 
@@ -200,8 +198,7 @@ pub fn decode_sfb_escaped(input: &str) -> String {
 
     let hex_re =
         HEX_RE.get_or_init(|| Regex::new(r"\\x([0-9a-fA-F]{2})").expect("valid hex regex"));
-    let dec_re =
-        DEC_ENT_RE.get_or_init(|| Regex::new(r"&#([0-9]+);").expect("valid entity regex"));
+    let dec_re = DEC_ENT_RE.get_or_init(|| Regex::new(r"&#([0-9]+);").expect("valid entity regex"));
 
     let step1 = hex_re.replace_all(input, |caps: &regex::Captures| {
         u8::from_str_radix(&caps[1], 16)
@@ -260,7 +257,12 @@ mod tests {
             Some("lcs_se_w17_ship7.0.2046.123")
         );
         assert_eq!(info.error_code.as_deref(), Some("1"));
-        assert!(info.diag_info.as_deref().unwrap().contains("Machine:B0301626"));
+        assert!(
+            info.diag_info
+                .as_deref()
+                .unwrap()
+                .contains("Machine:B0301626")
+        );
     }
 
     #[test]
@@ -327,11 +329,12 @@ mod tests {
         assert!(info.valid_meeting);
         assert!(info.is_lwa_enabled);
         assert_eq!(info.conference_key.as_deref(), Some("XYZ98765"));
-        assert!(info
-            .conference_uri
-            .as_deref()
-            .unwrap()
-            .contains("bob.o'neil@example.com"));
+        assert!(
+            info.conference_uri
+                .as_deref()
+                .unwrap()
+                .contains("bob.o'neil@example.com")
+        );
         assert_eq!(
             info.ucwa_public_url.as_deref(),
             Some("https://webext.example.com/ucwa/oauth/v1/applications?a=1&b=2")

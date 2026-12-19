@@ -1,7 +1,7 @@
 use conflux_bbb::{
-    start_bbb_mock_server, BbbClient, BbbCreateBreakoutRoomsRequest, BbbEvent, BbbGeneration,
-    BbbLiveKitClient, BbbMockConfig, BbbMockServerMode, BbbState, BbbWhiteboardShapeKind,
-    LiveKitEvent, LiveKitTrackKind, LiveKitTrackSource,
+    BbbClient, BbbCreateBreakoutRoomsRequest, BbbEvent, BbbGeneration, BbbLiveKitClient,
+    BbbMockConfig, BbbMockServerMode, BbbState, BbbWhiteboardShapeKind, LiveKitEvent,
+    LiveKitTrackKind, LiveKitTrackSource, start_bbb_mock_server,
 };
 use std::time::Duration;
 
@@ -132,7 +132,10 @@ async fn bbb_30_full_lifecycle_read_only_whiteboard_and_breakout_control() {
     })
     .await
     .unwrap_or(false);
-    assert!(extended, "Expected breakout remaining time to extend to 1200s");
+    assert!(
+        extended,
+        "Expected breakout remaining time to extend to 1200s"
+    );
 
     client
         .send_breakout_broadcast("5 minutes remaining!")
@@ -157,7 +160,10 @@ async fn bbb_30_full_lifecycle_read_only_whiteboard_and_breakout_control() {
     })
     .await
     .unwrap_or(false);
-    assert!(closed, "Expected breakout rooms list to become empty after close_all");
+    assert!(
+        closed,
+        "Expected breakout rooms list to become empty after close_all"
+    );
 
     // 5. Live Polls lifecycle: create -> vote -> publish -> cancel
     client
@@ -305,7 +311,10 @@ async fn bbb_30_sfu_webrtc_signaling_svg_slide_and_raise_hand() {
             got_svg_bytes = true;
         }
     }
-    assert!(got_svg_bytes, "Expected real SVG slide bytes from /slides/1.svg");
+    assert!(
+        got_svg_bytes,
+        "Expected real SVG slide bytes from /slides/1.svg"
+    );
 
     // Raise & lower hand via GraphQL mutation
     client.set_raise_hand(true).await.unwrap();
@@ -389,13 +398,18 @@ async fn bbb_40_version_detection_and_livekit_signaling() {
     let mut lk_ready = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     while tokio::time::Instant::now() < deadline && !lk_ready {
-        if let Ok(Ok(BbbEvent::ServerInfo { livekit_ready: true, .. })) =
-            tokio::time::timeout(Duration::from_millis(250), events.recv()).await
+        if let Ok(Ok(BbbEvent::ServerInfo {
+            livekit_ready: true,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(250), events.recv()).await
         {
             lk_ready = true;
         }
     }
-    assert!(lk_ready, "Expected LiveKit credentials from BBB 4.0 livekitRooms");
+    assert!(
+        lk_ready,
+        "Expected LiveKit credentials from BBB 4.0 livekitRooms"
+    );
     assert_eq!(client.server_version().await.generation, BbbGeneration::V4);
     assert!(client.media_bridges().await.uses_livekit());
 
@@ -476,13 +490,18 @@ async fn bbb_30_livekit_token_fallback_and_legacy_2x_rejection() {
     let mut lk_ready = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     while tokio::time::Instant::now() < deadline && !lk_ready {
-        if let Ok(Ok(BbbEvent::ServerInfo { livekit_ready: true, .. })) =
-            tokio::time::timeout(Duration::from_millis(250), events.recv()).await
+        if let Ok(Ok(BbbEvent::ServerInfo {
+            livekit_ready: true,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(250), events.recv()).await
         {
             lk_ready = true;
         }
     }
-    assert!(lk_ready, "Expected LiveKit token from BBB 3.0 user_current.livekit");
+    assert!(
+        lk_ready,
+        "Expected LiveKit token from BBB 3.0 user_current.livekit"
+    );
     let (lk_url, lk_token, _) = client.livekit_connection_info().await.unwrap();
     let (lk_client, join_info) = BbbLiveKitClient::connect(&lk_url, &lk_token)
         .await
@@ -580,8 +599,14 @@ async fn bbb_graphql_interrupt_reconnects_and_v4_breakouts_use_seconds_schema() 
             }
         }
     }
-    assert!(saw_reconnecting, "Expected Reconnecting event after WS interrupt");
-    assert!(saw_reconnected, "Expected automatic reconnect back to Connected");
+    assert!(
+        saw_reconnecting,
+        "Expected Reconnecting event after WS interrupt"
+    );
+    assert!(
+        saw_reconnected,
+        "Expected automatic reconnect back to Connected"
+    );
 
     // Verify mutations work immediately after reconnect AND BBB 4.0 uses `durationInSeconds`/`timeInSeconds`
     client
@@ -615,7 +640,10 @@ async fn live_bbb_smoke() {
     let client = BbbClient::new().unwrap();
     let mut events = client.subscribe();
     println!("Joining live BBB URL: {url}");
-    client.join(&url, "Conflux Live Tester").await.expect("live BBB join");
+    client
+        .join(&url, "Conflux Live Tester")
+        .await
+        .expect("live BBB join");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut got_connected = false;
     let mut tested_livekit = false;
@@ -635,9 +663,18 @@ async fn live_bbb_smoke() {
             }
             if matches!(ev, BbbEvent::StateChanged(BbbState::Connected)) && !got_connected {
                 got_connected = true;
-                let _ = client.send_chat("Hello from Conflux native Rust client!").await;
+                let _ = client
+                    .send_chat("Hello from Conflux native Rust client!")
+                    .await;
             }
-            if matches!(ev, BbbEvent::ServerInfo { livekit_ready: true, .. }) && !tested_livekit {
+            if matches!(
+                ev,
+                BbbEvent::ServerInfo {
+                    livekit_ready: true,
+                    ..
+                }
+            ) && !tested_livekit
+            {
                 tested_livekit = true;
                 if let Ok((lk_url, lk_token, room)) = client.livekit_connection_info().await {
                     println!("Connecting to LIVE LiveKit RTC at {lk_url} (room={room:?})...");

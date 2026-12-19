@@ -121,20 +121,21 @@ impl MicLevelMonitor {
         if let Some(pad) = sink.static_pad("sink") {
             pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 if let Some(gst::PadProbeData::Buffer(buf)) = &info.data
-                    && let Ok(map) = buf.map_readable() {
-                        let bytes = map.as_slice();
-                        let samples = bytes.len() / 2;
-                        if samples > 0 {
-                            let mut sum_sq: u64 = 0;
-                            for chunk in bytes.as_chunks::<2>().0 {
-                                let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i64;
-                                sum_sq += (s * s) as u64;
-                            }
-                            let rms = ((sum_sq as f64) / (samples as f64)).sqrt();
-                            let norm = ((rms / 8000.0).clamp(0.0, 1.0)) as f32;
-                            slot.store(norm.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                    && let Ok(map) = buf.map_readable()
+                {
+                    let bytes = map.as_slice();
+                    let samples = bytes.len() / 2;
+                    if samples > 0 {
+                        let mut sum_sq: u64 = 0;
+                        for chunk in bytes.as_chunks::<2>().0 {
+                            let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i64;
+                            sum_sq += (s * s) as u64;
                         }
+                        let rms = ((sum_sq as f64) / (samples as f64)).sqrt();
+                        let norm = ((rms / 8000.0).clamp(0.0, 1.0)) as f32;
+                        slot.store(norm.to_bits(), std::sync::atomic::Ordering::Relaxed);
                     }
+                }
                 gst::PadProbeReturn::Ok
             });
         }

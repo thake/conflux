@@ -33,7 +33,9 @@ impl LiveKitMeetingUrl {
         let path = parsed.path().to_ascii_lowercase();
 
         // Never steal BigBlueButton URLs (BBB handles its own embedded LiveKit via GraphQL)
-        if path.contains("/bigbluebutton") || path.contains("/html5client") || path.starts_with("/b/")
+        if path.contains("/bigbluebutton")
+            || path.contains("/html5client")
+            || path.starts_with("/b/")
         {
             return 0;
         }
@@ -48,7 +50,10 @@ impl LiveKitMeetingUrl {
         if host == "meet.livekit.io" || host.contains("livekit") {
             return 95;
         }
-        if matches!(scheme, "http" | "https") && has_token && (path.starts_with("/rooms/") || path.ends_with("/rtc")) {
+        if matches!(scheme, "http" | "https")
+            && has_token
+            && (path.starts_with("/rooms/") || path.ends_with("/rtc"))
+        {
             return 92;
         }
         0
@@ -84,12 +89,9 @@ impl LiveKitMeetingUrl {
         };
 
         let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-        let token = parsed
-            .query_pairs()
-            .find_map(|(k, v)| {
-                ((k == "access_token" || k == "token") && !v.trim().is_empty())
-                    .then(|| v.into_owned())
-            });
+        let token = parsed.query_pairs().find_map(|(k, v)| {
+            ((k == "access_token" || k == "token") && !v.trim().is_empty()).then(|| v.into_owned())
+        });
 
         // Extract explicit server URL override (`?livekitUrl=wss://...` or `?url=wss://...`) if present
         let server_override = parsed.query_pairs().find_map(|(k, v)| {
@@ -108,18 +110,16 @@ impl LiveKitMeetingUrl {
             }
         };
 
-        let path_room = parsed
-            .path_segments()
-            .and_then(|mut segs| {
-                let first = segs.next()?;
-                if first == "rooms" {
-                    segs.next().filter(|s| !s.is_empty()).map(str::to_string)
-                } else if !first.is_empty() && first != "rtc" {
-                    Some(first.to_string())
-                } else {
-                    None
-                }
-            });
+        let path_room = parsed.path_segments().and_then(|mut segs| {
+            let first = segs.next()?;
+            if first == "rooms" {
+                segs.next().filter(|s| !s.is_empty()).map(str::to_string)
+            } else if !first.is_empty() && first != "rtc" {
+                Some(first.to_string())
+            } else {
+                None
+            }
+        });
 
         let jwt_room = token.as_deref().and_then(extract_room_from_jwt);
         let room_name = path_room.or(jwt_room);
@@ -180,7 +180,9 @@ mod tests {
         assert!(LiveKitMeetingUrl::match_score("https://meet.livekit.io/rooms/team-sync") >= 90);
         // Must not match BBB URLs
         assert_eq!(
-            LiveKitMeetingUrl::match_score("https://bbb.example.com/bigbluebutton/api/join?token=x"),
+            LiveKitMeetingUrl::match_score(
+                "https://bbb.example.com/bigbluebutton/api/join?token=x"
+            ),
             0
         );
         assert_eq!(

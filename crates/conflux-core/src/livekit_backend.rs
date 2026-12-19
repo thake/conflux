@@ -17,7 +17,7 @@ use conflux_livekit::{
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{Mutex, broadcast, mpsc};
 
 pub fn livekit_capabilities() -> Capabilities {
     Capabilities {
@@ -109,10 +109,9 @@ fn map_lk_participant(p: &LiveKitParticipant) -> ConferenceParticipant {
         .find(|t| t.kind == LiveKitTrackKind::Audio)
         .map(|t| t.muted)
         .unwrap_or(true);
-    let video_active = p
-        .tracks
-        .iter()
-        .any(|t| t.kind == LiveKitTrackKind::Video && t.source == LiveKitTrackSource::Camera && !t.muted);
+    let video_active = p.tracks.iter().any(|t| {
+        t.kind == LiveKitTrackKind::Video && t.source == LiveKitTrackSource::Camera && !t.muted
+    });
     let screen_sharing = p
         .tracks
         .iter()
@@ -155,11 +154,9 @@ impl MeetingBackend for LiveKitBackend {
     }
 
     async fn probe(&self, url: &str) -> CoreResult<BackendProbeReport> {
-        let parsed = LiveKitMeetingUrl::parse(url).map_err(|e| CoreError::Protocol(e.to_string()))?;
-        let room_part = parsed
-            .room_name
-            .as_deref()
-            .unwrap_or("(from token)");
+        let parsed =
+            LiveKitMeetingUrl::parse(url).map_err(|e| CoreError::Protocol(e.to_string()))?;
+        let room_part = parsed.room_name.as_deref().unwrap_or("(from token)");
         let summary = format!(
             "LiveKit Meet {} | room={} | token={}",
             parsed.host,
@@ -177,7 +174,8 @@ impl MeetingBackend for LiveKitBackend {
     }
 
     async fn join(&mut self, url: &str, display_name: &str) -> CoreResult<()> {
-        let parsed = LiveKitMeetingUrl::parse(url).map_err(|e| CoreError::Protocol(e.to_string()))?;
+        let parsed =
+            LiveKitMeetingUrl::parse(url).map_err(|e| CoreError::Protocol(e.to_string()))?;
         let token = parsed.token.ok_or_else(|| {
             CoreError::Auth(
                 "LiveKit URL requires an access token (?token=<jwt> or ?access_token=<jwt>)".into(),
@@ -189,7 +187,8 @@ impl MeetingBackend for LiveKitBackend {
             .send(ConferenceEvent::StateChanged(ConferenceState::Connecting));
 
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        let session = Arc::new(LiveKitSession::connect(&parsed.ws_base_url, &token, bind_addr).await?);
+        let session =
+            Arc::new(LiveKitSession::connect(&parsed.ws_base_url, &token, bind_addr).await?);
 
         if !display_name.trim().is_empty() {
             let _ = session.client.update_name(display_name.trim()).await;
@@ -359,7 +358,11 @@ impl MeetingBackend for LiveKitBackend {
                     WebRtcMediaCommand::SetCameraActive { active, .. } => {
                         let _ = session.client.mute_track(&video_sid, !active).await;
                     }
-                    WebRtcMediaCommand::SetScreenShareActive { active, width, height } => {
+                    WebRtcMediaCommand::SetScreenShareActive {
+                        active,
+                        width,
+                        height,
+                    } => {
                         if active && screen_sid.is_none() {
                             if let Ok(new_screen) = session
                                 .publish_screenshare_on_existing_publisher(
@@ -371,9 +374,7 @@ impl MeetingBackend for LiveKitBackend {
                             {
                                 screen_sid = Some(new_screen.sid);
                             }
-                        } else if !active
-                            && let Some(sid) = screen_sid.take()
-                        {
+                        } else if !active && let Some(sid) = screen_sid.take() {
                             let _ = session.client.mute_track(&sid, true).await;
                         }
                     }
@@ -405,17 +406,15 @@ impl MeetingBackend for LiveKitBackend {
 mod tests {
     use super::*;
     use crate::default_registry;
-    use conflux_livekit::{start_livekit_mock_server, LiveKitMockConfig};
+    use conflux_livekit::{LiveKitMockConfig, start_livekit_mock_server};
     use std::time::Duration;
 
     #[tokio::test]
     async fn standalone_livekit_provider_detect_probe_join_media_and_leave() {
-        let server = start_livekit_mock_server(
-            "127.0.0.1:0".parse().unwrap(),
-            LiveKitMockConfig::default(),
-        )
-        .await
-        .expect("start standalone LiveKit mock server");
+        let server =
+            start_livekit_mock_server("127.0.0.1:0".parse().unwrap(), LiveKitMockConfig::default())
+                .await
+                .expect("start standalone LiveKit mock server");
 
         let url = server.meeting_url("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig");
         let reg = default_registry();
@@ -443,7 +442,8 @@ mod tests {
         while tokio::time::Instant::now() < deadline
             && !(saw_connected && saw_remote && saw_media_ready)
         {
-            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv()).await
             {
                 match ev {
                     ConferenceEvent::StateChanged(ConferenceState::Connected) => {
@@ -463,7 +463,10 @@ mod tests {
             }
         }
         assert!(saw_connected, "Expected Connected state");
-        assert!(saw_remote, "Expected initial remote participant Ada Lovelace");
+        assert!(
+            saw_remote,
+            "Expected initial remote participant Ada Lovelace"
+        );
         assert!(saw_media_ready, "Expected ServerInfo with media_ready=true");
 
         let bridge = backend

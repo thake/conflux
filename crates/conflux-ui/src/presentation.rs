@@ -124,7 +124,10 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
                     }
                     let _ = cr.save();
                     cr.translate(area_x + cx * area_w, area_y + cy * area_h);
-                    cr.scale((rx * area_w).clamp(1.0, 4096.0), (ry * area_h).clamp(1.0, 4096.0));
+                    cr.scale(
+                        (rx * area_w).clamp(1.0, 4096.0),
+                        (ry * area_h).clamp(1.0, 4096.0),
+                    );
                     cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
                     let _ = cr.restore();
                     let _ = cr.stroke();

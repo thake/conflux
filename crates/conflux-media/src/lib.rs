@@ -12,23 +12,25 @@ pub mod video;
 pub mod webrtc;
 pub mod webrtc_media;
 
-pub use audio::{play_notification_chime, play_test_chime, AudioPipeline, MicLevelMonitor};
-pub use devices::{list_audio_inputs, list_audio_outputs, list_cameras, list_devices, MediaDeviceInfo};
+pub use audio::{AudioPipeline, MicLevelMonitor, play_notification_chime, play_test_chime};
+pub use devices::{
+    MediaDeviceInfo, list_audio_inputs, list_audio_outputs, list_cameras, list_devices,
+};
 pub use effects::{
-    new_shared_background_effect, BackgroundEffect, BackgroundPreset, BackgroundProcessor,
-    SharedBackgroundEffect,
+    BackgroundEffect, BackgroundPreset, BackgroundProcessor, SharedBackgroundEffect,
+    new_shared_background_effect,
 };
 pub use error::{MediaError, Result};
 pub use quality::{
-    build_rtcp_receiver_report, build_rtcp_remb, parse_rtcp_video_feedback, AdaptiveBitrateConfig,
-    AdaptiveVideoQuality, RtcpVideoFeedback, VideoQualityTier,
+    AdaptiveBitrateConfig, AdaptiveVideoQuality, RtcpVideoFeedback, VideoQualityTier,
+    build_rtcp_receiver_report, build_rtcp_remb, parse_rtcp_video_feedback,
 };
-pub use rdp_sharer::{spawn_rdp_sharer, ScreenCaptureSource};
-pub use rdp_viewer::{build_sfb_rdp_config, spawn_rdp_viewer, RdpFrame};
-pub use screenshare::{compute_share_dimensions, request_wayland_screencast, ScreenCastSession};
+pub use rdp_sharer::{ScreenCaptureSource, spawn_rdp_sharer};
+pub use rdp_viewer::{RdpFrame, build_sfb_rdp_config, spawn_rdp_viewer};
+pub use screenshare::{ScreenCastSession, compute_share_dimensions, request_wayland_screencast};
 pub use srtp_transport::{
-    build_ms_rtp_vsr_rtcp, MultiStreamVideoReceiver, RemoteVideoStream, SrtpAudioTransport,
-    SrtpEndpointConfig, SrtpRtcpBridge, SrtpVideoReceiver, SrtpVideoSender, MS_RTP_VSR_SOURCE_ANY,
+    MS_RTP_VSR_SOURCE_ANY, MultiStreamVideoReceiver, RemoteVideoStream, SrtpAudioTransport,
+    SrtpEndpointConfig, SrtpRtcpBridge, SrtpVideoReceiver, SrtpVideoSender, build_ms_rtp_vsr_rtcp,
 };
 pub use video::{VideoPipeline, VideoSource};
 pub use webrtc_media::{
@@ -140,7 +142,8 @@ mod tests {
             local_key: key,
             remote_key: key,
         };
-        let mut transport = SrtpAudioTransport::new(&cfg, true).expect("SRTP G.722 audio transport");
+        let mut transport =
+            SrtpAudioTransport::new(&cfg, true).expect("SRTP G.722 audio transport");
         transport.start().expect("SRTP audio starts");
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(
@@ -218,8 +221,14 @@ mod tests {
         assert_eq!(vsr[9], 202); // PT=202 (SDES)
         assert_eq!(vsr[24], 0x8F); // PSFB V=2, FMT=15 (AFB)
         assert_eq!(vsr[25], 206); // PT=206 (PSFB)
-        assert_eq!(u32::from_be_bytes([vsr[28], vsr[29], vsr[30], vsr[31]]), 1001);
-        assert_eq!(u32::from_be_bytes([vsr[32], vsr[33], vsr[34], vsr[35]]), 1029);
+        assert_eq!(
+            u32::from_be_bytes([vsr[28], vsr[29], vsr[30], vsr[31]]),
+            1001
+        );
+        assert_eq!(
+            u32::from_be_bytes([vsr[32], vsr[33], vsr[34], vsr[35]]),
+            1029
+        );
         assert_eq!(
             u32::from_be_bytes([vsr[40], vsr[41], vsr[42], vsr[43]]),
             MS_RTP_VSR_SOURCE_ANY
@@ -228,9 +237,18 @@ mod tests {
         assert_eq!(vsr[56], 122); // X-H264UC payload type
         // Verify multi-slot Gallery VSR targeting a specific participant MSI on slot 2
         let vsr_slot2 = build_ms_rtp_vsr_rtcp(1101, 4928, 88123, 7, 122);
-        assert_eq!(u32::from_be_bytes([vsr_slot2[28], vsr_slot2[29], vsr_slot2[30], vsr_slot2[31]]), 1101);
-        assert_eq!(u32::from_be_bytes([vsr_slot2[32], vsr_slot2[33], vsr_slot2[34], vsr_slot2[35]]), 4928);
-        assert_eq!(u32::from_be_bytes([vsr_slot2[40], vsr_slot2[41], vsr_slot2[42], vsr_slot2[43]]), 88123);
+        assert_eq!(
+            u32::from_be_bytes([vsr_slot2[28], vsr_slot2[29], vsr_slot2[30], vsr_slot2[31]]),
+            1101
+        );
+        assert_eq!(
+            u32::from_be_bytes([vsr_slot2[32], vsr_slot2[33], vsr_slot2[34], vsr_slot2[35]]),
+            4928
+        );
+        assert_eq!(
+            u32::from_be_bytes([vsr_slot2[40], vsr_slot2[41], vsr_slot2[42], vsr_slot2[43]]),
+            88123
+        );
         assert_eq!(u16::from_be_bytes([vsr_slot2[44], vsr_slot2[45]]), 7);
         for _ in 0..20 {
             bridge.send_rtcp(&vsr);
@@ -304,8 +322,10 @@ mod tests {
                 .unwrap();
             p.add_many([&src, &cf, &enc, &pay, &srtp, &sink]).unwrap();
             gst::Element::link_many([&src, &cf, &enc, &pay]).unwrap();
-            pay.link_pads(Some("src"), &srtp, Some("rtp_sink_0")).unwrap();
-            srtp.link_pads(Some("rtp_src_0"), &sink, Some("sink")).unwrap();
+            pay.link_pads(Some("src"), &srtp, Some("rtp_sink_0"))
+                .unwrap();
+            srtp.link_pads(Some("rtp_src_0"), &sink, Some("sink"))
+                .unwrap();
             p.set_state(gst::State::Playing).unwrap();
             p
         };
@@ -329,7 +349,10 @@ mod tests {
 
         assert!(seen.contains(&2001), "missing SSRC 2001, got {seen:?}");
         assert!(seen.contains(&2002), "missing SSRC 2002, got {seen:?}");
-        assert!(frames >= 2, "expected >=2 decoded gallery frames, got {frames}");
+        assert!(
+            frames >= 2,
+            "expected >=2 decoded gallery frames, got {frames}"
+        );
     }
 
     #[test]
@@ -381,11 +404,20 @@ mod tests {
         rx.start().expect("video rx start");
         tx.start().expect("video tx start");
 
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        // Phase 1 (Good Baseline): Confirm initial bitrate and remote H.264 decoding
+        let p1_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < p1_deadline && rx.rx_decoded_frames() < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let baseline = tx.current_bitrate_bps();
         assert_eq!(baseline, 250_000);
+        let rx_p1 = rx.rx_decoded_frames();
+        assert!(
+            rx_p1 >= 3,
+            "Phase 1: Remote SfB H.264 receiver should decode >= 3 baseline frames (got {rx_p1})"
+        );
 
-        // 1. Remote SfB peer/MCU sends encrypted RTCP Receiver Reports with 25% packet loss
+        // Phase 2 (Degraded Quality): Remote SfB peer/MCU sends encrypted RTCP RRs with 25% loss
         let rr_loss = build_rtcp_receiver_report(9001, 1001, 64, 40, 1500);
         for _ in 0..3 {
             rtcp_remote.send_rtcp(&rr_loss);
@@ -398,28 +430,56 @@ mod tests {
         let after_loss = tx.current_bitrate_bps();
         assert!(
             after_loss < baseline,
-            "Expected live SfB x264enc bitrate to drop on encrypted RTCP 25% loss (baseline={baseline}, after_loss={after_loss})"
+            "Phase 2: Expected live SfB x264enc bitrate to drop on encrypted RTCP 25% loss (baseline={baseline}, after_loss={after_loss})"
+        );
+        // Verify remote H.264 receiver actively decodes NEW frames at the adapted degraded bitrate
+        let rx_before_p2 = rx.rx_decoded_frames();
+        let p2_rx_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < p2_rx_deadline
+            && rx.rx_decoded_frames() < rx_before_p2 + 3
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let rx_p2 = rx.rx_decoded_frames();
+        assert!(
+            rx_p2 >= rx_before_p2 + 3,
+            "Phase 2: Remote SfB H.264 receiver should decode >= 3 new frames at degraded bitrate (before={rx_before_p2}, after={rx_p2})"
         );
 
-        // 2. Remote SfB peer sends clean 0% loss Receiver Reports -> bitrate recovers upward!
+        // Phase 3 (Full-Round Recovery back to Good Quality): Clean 0% loss Receiver Reports
         let rr_clean = build_rtcp_receiver_report(9001, 1001, 0, 40, 100);
         for _ in 0..8 {
             rtcp_remote.send_rtcp(&rr_clean);
             std::thread::sleep(std::time::Duration::from_millis(80));
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while std::time::Instant::now() < deadline && tx.current_bitrate_bps() <= baseline {
+        while std::time::Instant::now() < deadline
+            && (tx.current_bitrate_bps() <= baseline || quality.tier() != VideoQualityTier::High)
+        {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let recovered = tx.current_bitrate_bps();
         assert!(
-            recovered > baseline,
-            "Expected live SfB x264enc bitrate to recover above baseline after clean RRs (baseline={baseline}, recovered={recovered})"
+            recovered > baseline && quality.tier() == VideoQualityTier::High,
+            "Phase 3: Expected live SfB x264enc bitrate to recover to High quality above baseline (baseline={baseline}, recovered={recovered}, tier={:?})",
+            quality.tier()
+        );
+        let rx_before_p3 = rx.rx_decoded_frames();
+        let p3_rx_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < p3_rx_deadline
+            && rx.rx_decoded_frames() < rx_before_p3 + 3
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let rx_p3 = rx.rx_decoded_frames();
+        assert!(
+            rx_p3 >= rx_before_p3 + 3,
+            "Phase 3: Remote SfB H.264 receiver should decode >= 3 new frames at recovered good quality (before={rx_before_p3}, after={rx_p3})"
         );
 
-        // 3. Remote peer sends encrypted REMB (160 kbps) -> immediately throttles x264enc!
-        let remb = build_rtcp_remb(9001, 1001, 160_000);
-        rtcp_remote.send_rtcp(&remb);
+        // Phase 4 (Encrypted REMB Cap -> Degraded): Immediately throttles x264enc <= 140 kbps
+        let remb_low = build_rtcp_remb(9001, 1001, 160_000);
+        rtcp_remote.send_rtcp(&remb_low);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while std::time::Instant::now() < deadline && tx.current_bitrate_bps() > 140_000 {
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -427,11 +487,50 @@ mod tests {
         let after_remb = tx.current_bitrate_bps();
         assert!(
             after_remb <= 140_000,
-            "Expected encrypted REMB to cap SfB x264enc bitrate <= 140 kbps, got {after_remb}"
+            "Phase 4: Expected encrypted REMB to cap SfB x264enc bitrate <= 140 kbps, got {after_remb}"
         );
+        let rx_before_p4 = rx.rx_decoded_frames();
+        let p4_rx_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < p4_rx_deadline
+            && rx.rx_decoded_frames() < rx_before_p4 + 3
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let rx_p4 = rx.rx_decoded_frames();
         assert!(
-            rx.rx_decoded_frames() > 0,
-            "Expected remote SfB H.264 receiver to continue decoding smoothly during adaptation"
+            rx_p4 >= rx_before_p4 + 3,
+            "Phase 4: Remote SfB H.264 receiver should keep decoding under REMB cap (before={rx_before_p4}, after={rx_p4})"
+        );
+
+        // Phase 5 (REMB Lifted -> Full-Round Recovery back to High Quality)
+        let remb_high = build_rtcp_remb(9001, 1001, 1_500_000);
+        for _ in 0..8 {
+            rtcp_remote.send_rtcp(&remb_high);
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline
+            && (tx.current_bitrate_bps() < 400_000 || quality.tier() != VideoQualityTier::High)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let after_remb_recovery = tx.current_bitrate_bps();
+        assert!(
+            after_remb_recovery >= 400_000 && quality.tier() == VideoQualityTier::High,
+            "Phase 5: Expected SfB x264enc to recover back to High (>=400 kbps) after REMB lifted (got {after_remb_recovery}, tier={:?})",
+            quality.tier()
+        );
+        let rx_before_p5 = rx.rx_decoded_frames();
+        let p5_rx_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < p5_rx_deadline
+            && rx.rx_decoded_frames() < rx_before_p5 + 3
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let rx_p5 = rx.rx_decoded_frames();
+        assert!(
+            rx_p5 >= rx_before_p5 + 3,
+            "Phase 5: Remote SfB H.264 receiver should decode >= 3 new frames after REMB recovery (before={rx_before_p5}, after={rx_p5})"
         );
 
         tx.stop();

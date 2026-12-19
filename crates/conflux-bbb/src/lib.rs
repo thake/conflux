@@ -24,7 +24,7 @@ pub use livekit::{
     LiveKitTarget, LiveKitTrackInfo, LiveKitTrackKind, LiveKitTrackSource,
 };
 pub use mock_server::{
-    start_bbb_mock_server, BbbMockConfig, BbbMockServerMode, RunningBbbMockServer,
+    BbbMockConfig, BbbMockServerMode, RunningBbbMockServer, start_bbb_mock_server,
 };
 pub use sfu::{BbbSfuClient, SfuEvent, SfuMediaType, SfuRole, SfuScreenshareParams};
 pub use url::BbbMeetingUrl;

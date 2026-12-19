@@ -1,5 +1,5 @@
-use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
@@ -361,27 +361,26 @@ pub fn parse_sdp_sections(sdp: &str) -> Vec<ParsedSdpMediaSection> {
                         parts[1].parse::<u8>(),
                         parts[3].parse::<u32>(),
                         parts[5].parse::<u16>(),
-                    ) {
-                        sec.candidates.push(IceCandidate {
-                            foundation: parts[0].to_string(),
-                            component_id: comp,
-                            transport: parts[2].to_string(),
-                            priority: prio,
-                            ip: parts[4].to_string(),
-                            port,
-                            cand_type: parts[7].to_string(),
-                        });
-                    }
+                    )
+                {
+                    sec.candidates.push(IceCandidate {
+                        foundation: parts[0].to_string(),
+                        component_id: comp,
+                        transport: parts[2].to_string(),
+                        priority: prio,
+                        ip: parts[4].to_string(),
+                        port,
+                        cand_type: parts[7].to_string(),
+                    });
+                }
             }
         }
     }
 
     for sec in &mut sections {
-        if let Some(relay) = sec
-            .candidates
-            .iter()
-            .find(|c| c.component_id == 1 && c.transport.eq_ignore_ascii_case("UDP") && c.cand_type == "relay")
-        {
+        if let Some(relay) = sec.candidates.iter().find(|c| {
+            c.component_id == 1 && c.transport.eq_ignore_ascii_case("UDP") && c.cand_type == "relay"
+        }) {
             sec.remote_ip = relay.ip.clone();
             sec.remote_port = relay.port;
         }
@@ -439,17 +438,18 @@ pub fn parse_sdp_answer(sdp: &str) -> Option<ParsedSdpAnswer> {
                     parts[1].parse::<u8>(),
                     parts[3].parse::<u32>(),
                     parts[5].parse::<u16>(),
-                ) {
-                    candidates.push(IceCandidate {
-                        foundation: parts[0].to_string(),
-                        component_id: comp,
-                        transport: parts[2].to_string(),
-                        priority: prio,
-                        ip: parts[4].to_string(),
-                        port,
-                        cand_type: parts[7].to_string(),
-                    });
-                }
+                )
+            {
+                candidates.push(IceCandidate {
+                    foundation: parts[0].to_string(),
+                    component_id: comp,
+                    transport: parts[2].to_string(),
+                    priority: prio,
+                    ip: parts[4].to_string(),
+                    port,
+                    cand_type: parts[7].to_string(),
+                });
+            }
         }
     }
 
@@ -466,11 +466,9 @@ pub fn parse_sdp_answer(sdp: &str) -> Option<ParsedSdpAnswer> {
 
     // If the SfB A/V MCU advertised a public UDP `typ relay` candidate for component 1 (RTP),
     // prefer that over the internal `c=IN IP4` private host address.
-    if let Some(relay) = parsed
-        .candidates
-        .iter()
-        .find(|c| c.component_id == 1 && c.transport.eq_ignore_ascii_case("UDP") && c.cand_type == "relay")
-    {
+    if let Some(relay) = parsed.candidates.iter().find(|c| {
+        c.component_id == 1 && c.transport.eq_ignore_ascii_case("UDP") && c.cand_type == "relay"
+    }) {
         parsed.remote_ip = relay.ip.clone();
         parsed.remote_port = relay.port;
     }
@@ -576,7 +574,10 @@ mod tests {
     fn roundtrips_srtp_key_material_and_sdp() {
         let key = SrtpKeyMaterial::generate();
         let b64 = key.to_sdp_inline_base64();
-        assert_eq!(SrtpKeyMaterial::from_sdp_inline_base64(&b64), Some(key.clone()));
+        assert_eq!(
+            SrtpKeyMaterial::from_sdp_inline_base64(&b64),
+            Some(key.clone())
+        );
         assert_eq!(key.to_hex().len(), 60);
 
         let sdp = build_audio_sdp_offer("42", "10.0.0.5", 50004, &b64);
@@ -593,7 +594,8 @@ mod tests {
     #[test]
     fn builds_vbss_video_sdp_offer() {
         let key = SrtpKeyMaterial::generate();
-        let sdp = build_video_sdp_offer("99", "127.0.0.1", 50010, &key.to_sdp_inline_base64(), true);
+        let sdp =
+            build_video_sdp_offer("99", "127.0.0.1", 50010, &key.to_sdp_inline_base64(), true);
         assert!(sdp.contains("a=content:applicationsharing"));
         assert!(sdp.contains("X-H264UC/90000"));
         assert!(sdp.contains("H264/90000"));

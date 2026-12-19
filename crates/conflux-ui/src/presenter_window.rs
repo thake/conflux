@@ -1,10 +1,11 @@
+use crate::i18n::{tr, tr_fmt};
 use crate::state::{MediaState, RemoteTileData};
 use crate::theme::{avatar_color_class, initials_for};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    ApplicationWindow, Box as GtkBox, Button, ContentFit, HeaderBar, Label, Orientation, Overflow,
-    Overlay, Picture, PolicyType, ScrolledWindow, Window,
+    ApplicationWindow, Box as GtkBox, Button, ContentFit, Label, Orientation, Overflow, Overlay,
+    Picture, PolicyType, ScrolledWindow, Separator, Window, WindowHandle,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -34,59 +35,72 @@ impl PresenterWindow {
         on_open_chat: impl Fn() + 'static,
     ) -> Rc<Self> {
         let window = Window::builder()
-            .title("Presenter — Conflux")
+            .title(tr("presenter.window_title"))
             .default_width(256)
-            .default_height(460)
+            .default_height(482)
             .resizable(true)
             .hide_on_close(true)
             .css_classes(["presenter-window"])
             .build();
 
-        // Compact dark header with live sharing indicator & Strip / Speaker mode toggle
-        let header = HeaderBar::builder()
-            .show_title_buttons(true)
-            .css_classes(["compact-header", "presenter-header"])
-            .build();
-        let title_box = GtkBox::builder()
+        // Ultra-slim minimal window frame (WindowHandle for native dragging + close-only chrome)
+        let title_bar = GtkBox::builder()
             .orientation(Orientation::Horizontal)
             .spacing(6)
-            .valign(gtk4::Align::Center)
+            .css_classes(["presenter-minibar"])
             .build();
         let live_dot = GtkBox::builder()
             .valign(gtk4::Align::Center)
             .css_classes(["status-dot", "status-dot-live"])
             .build();
         let title_lbl = Label::builder()
-            .label("Sharing")
+            .label(tr("presenter.sharing"))
+            .xalign(0.0)
+            .hexpand(true)
             .css_classes(["presenter-title"])
             .build();
-        title_box.append(&live_dot);
-        title_box.append(&title_lbl);
-        header.set_title_widget(Some(&title_box));
-
         let mode_btn = Button::builder()
-            .label("Strip")
-            .tooltip_text("Switch between participant strip and active speaker only")
+            .label(tr("presenter.mode_strip"))
+            .tooltip_text(tr("presenter.mode_tooltip"))
+            .valign(gtk4::Align::Center)
             .focus_on_click(false)
-            .css_classes(["flat", "presenter-mode-btn"])
+            .css_classes(["presenter-mode-btn"])
             .build();
-        header.pack_end(&mode_btn);
-        window.set_titlebar(Some(&header));
+        let close_btn = Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text(tr("presenter.hide_tooltip"))
+            .valign(gtk4::Align::Center)
+            .focus_on_click(false)
+            .css_classes(["presenter-close-btn"])
+            .build();
+        {
+            let win_c = window.clone();
+            close_btn.connect_clicked(move |_| win_c.set_visible(false));
+        }
+        title_bar.append(&live_dot);
+        title_bar.append(&title_lbl);
+        title_bar.append(&mode_btn);
+        title_bar.append(&close_btn);
+
+        let title_handle = WindowHandle::builder()
+            .child(&title_bar)
+            .css_classes(["presenter-handle"])
+            .build();
+        window.set_titlebar(Some(&title_handle));
 
         let root = GtkBox::builder()
             .orientation(Orientation::Vertical)
-            .spacing(6)
-            .margin_top(6)
-            .margin_bottom(8)
-            .margin_start(8)
-            .margin_end(8)
+            .spacing(0)
             .build();
 
         let tiles_box = GtkBox::builder()
             .orientation(Orientation::Vertical)
             .spacing(6)
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(6)
+            .margin_end(6)
             .hexpand(true)
-            .vexpand(true)
             .build();
         let scroll = ScrolledWindow::builder()
             .hscrollbar_policy(PolicyType::Never)
@@ -96,24 +110,32 @@ impl PresenterWindow {
             .child(&tiles_box)
             .build();
 
-        // Compact bottom presenter control bar: Mic | Cam | Chat | Stop Sharing
+        // Dedicated bottom presenter footer strictly BELOW the video strip (never overlaps video)
+        let footer_sep = Separator::builder()
+            .orientation(Orientation::Horizontal)
+            .css_classes(["presenter-sep"])
+            .build();
+        let footer = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .halign(gtk4::Align::Fill)
+            .css_classes(["presenter-footer"])
+            .build();
         let controls = GtkBox::builder()
             .orientation(Orientation::Horizontal)
             .spacing(6)
             .halign(gtk4::Align::Center)
-            .margin_top(2)
-            .css_classes(["presenter-controls"])
+            .hexpand(true)
             .build();
 
         let mic_btn = Button::builder()
             .icon_name("microphone-disabled-symbolic")
-            .tooltip_text("Toggle microphone")
+            .tooltip_text(tr("dock.mic_tooltip"))
             .focus_on_click(false)
             .css_classes(["presenter-ctrl-btn", "dock-btn-danger"])
             .build();
         let cam_btn = Button::builder()
             .icon_name("camera-disabled-symbolic")
-            .tooltip_text("Toggle camera")
+            .tooltip_text(tr("dock.camera_tooltip"))
             .focus_on_click(false)
             .css_classes(["presenter-ctrl-btn", "dock-btn-danger"])
             .build();
@@ -129,17 +151,17 @@ impl PresenterWindow {
         chat_inner.append(&chat_badge);
         let chat_btn = Button::builder()
             .child(&chat_inner)
-            .tooltip_text("Open meeting chat")
+            .tooltip_text(tr("presenter.open_chat_tooltip"))
             .focus_on_click(false)
             .css_classes(["presenter-ctrl-btn"])
             .build();
 
         let stop_inner = GtkBox::new(Orientation::Horizontal, 4);
         stop_inner.append(&gtk4::Image::from_icon_name("media-playback-stop-symbolic"));
-        stop_inner.append(&Label::new(Some("Stop")));
+        stop_inner.append(&Label::new(Some(&tr("presenter.stop"))));
         let stop_share_btn = Button::builder()
             .child(&stop_inner)
-            .tooltip_text("Stop sharing screen")
+            .tooltip_text(tr("presenter.stop_tooltip"))
             .focus_on_click(false)
             .css_classes(["presenter-stop-btn"])
             .build();
@@ -148,9 +170,11 @@ impl PresenterWindow {
         controls.append(&cam_btn);
         controls.append(&chat_btn);
         controls.append(&stop_share_btn);
+        footer.append(&controls);
 
         root.append(&scroll);
-        root.append(&controls);
+        root.append(&footer_sep);
+        root.append(&footer);
         window.set_child(Some(&root));
 
         let pw = Rc::new(Self {
@@ -203,8 +227,13 @@ impl PresenterWindow {
             pw.mode_btn.connect_clicked(move |_| {
                 let next = !pw_c.speaker_only.get();
                 pw_c.speaker_only.set(next);
-                pw_c.mode_btn.set_label(if next { "Speaker" } else { "Strip" });
-                pw_c.window.set_default_size(256, if next { 226 } else { 460 });
+                pw_c.mode_btn.set_label(&tr(if next {
+                    "presenter.mode_speaker"
+                } else {
+                    "presenter.mode_strip"
+                }));
+                pw_c.window
+                    .set_default_size(256, if next { 218 } else { 482 });
                 let m = media_c.borrow();
                 pw_c.refresh(&m);
             });
@@ -233,10 +262,13 @@ impl PresenterWindow {
 
     pub(crate) fn set_speaker_only(&self, speaker_only: bool, m: &MediaState) {
         self.speaker_only.set(speaker_only);
-        self.mode_btn
-            .set_label(if speaker_only { "Speaker" } else { "Strip" });
+        self.mode_btn.set_label(&tr(if speaker_only {
+            "presenter.mode_speaker"
+        } else {
+            "presenter.mode_strip"
+        }));
         self.window
-            .set_default_size(256, if speaker_only { 226 } else { 460 });
+            .set_default_size(256, if speaker_only { 218 } else { 482 });
         self.refresh(m);
     }
 
@@ -365,7 +397,10 @@ impl PresenterWindow {
         if cam_tiles.len() > max_video_tiles {
             let extra = cam_tiles.len() - max_video_tiles;
             let more_lbl = Label::builder()
-                .label(format!("+{extra} more on camera"))
+                .label(tr_fmt(
+                    "presenter.more_on_camera",
+                    &[("count", &extra.to_string())],
+                ))
                 .halign(gtk4::Align::Center)
                 .css_classes(["dim-label", "chat-time"])
                 .build();
@@ -374,7 +409,7 @@ impl PresenterWindow {
 
         if count == 0 {
             let empty = Label::builder()
-                .label("Waiting for participants…")
+                .label(tr("presenter.waiting"))
                 .halign(gtk4::Align::Center)
                 .valign(gtk4::Align::Center)
                 .vexpand(true)
@@ -397,7 +432,7 @@ fn make_presenter_video_card(
     pic.set_content_fit(ContentFit::Cover);
     pic.set_hexpand(true);
     pic.set_vexpand(speaker_only);
-    pic.set_size_request(220, if speaker_only { 132 } else { 118 });
+    pic.set_size_request(236, if speaker_only { 132 } else { 116 });
 
     let pill = Label::builder()
         .label(&tile.label)

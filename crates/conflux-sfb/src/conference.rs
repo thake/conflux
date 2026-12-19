@@ -50,7 +50,9 @@ pub enum MeetingEvent {
     StateChanged(MeetingState),
     ParticipantJoined(Participant),
     ParticipantUpdated(Participant),
-    ParticipantLeft { participant_id: String },
+    ParticipantLeft {
+        participant_id: String,
+    },
     ParticipantVideoChanged {
         participant_id: String,
         display_name: Option<String>,
@@ -58,9 +60,17 @@ pub enum MeetingEvent {
         active: bool,
     },
     ChatReceived(ChatMessage),
-    TypingStatus { participant_name: String, is_typing: bool },
-    ScreenShareStarted { presenter_id: String, presenter_name: String },
-    ScreenShareStopped { presenter_id: String },
+    TypingStatus {
+        participant_name: String,
+        is_typing: bool,
+    },
+    ScreenShareStarted {
+        presenter_id: String,
+        presenter_name: String,
+    },
+    ScreenShareStopped {
+        presenter_id: String,
+    },
     MediaSessionReady {
         mras_relays: Vec<String>,
         remote_ip: Option<String>,

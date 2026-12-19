@@ -417,46 +417,59 @@ pub(crate) fn load_app_css() {
         window.presenter-window {
             background-color: #101218;
             color: #f4f4f5;
+            border: 1px solid rgba(255, 255, 255, 0.10);
         }
-        window.presenter-window headerbar.presenter-header {
-            background-image: none;
-            background-color: #161922;
-            color: #f4f4f5;
-            border-bottom: 1px solid rgba(255, 255, 255, 0.10);
-            box-shadow: none;
+        window.presenter-window .presenter-handle {
+            background-color: #141720;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
         }
-        window.presenter-window headerbar.presenter-header windowcontrols button {
-            background-image: none;
-            background-color: rgba(255, 255, 255, 0.10);
-            color: #f4f4f5;
-        }
-        window.presenter-window headerbar.presenter-header windowcontrols button:hover {
-            background-color: rgba(255, 255, 255, 0.22);
-        }
-        window.presenter-window headerbar.presenter-header button.presenter-mode-btn {
-            background-image: none;
-            font-size: 11px;
-            font-weight: 600;
-            padding: 2px 9px;
+        window.presenter-window .presenter-minibar {
             min-height: 24px;
-            border-radius: 6px;
-            color: #f4f4f5;
-            background-color: rgba(255, 255, 255, 0.12);
-            border: 1px solid rgba(255, 255, 255, 0.14);
+            padding: 2px 5px 2px 8px;
         }
-        window.presenter-window headerbar.presenter-header button.presenter-mode-btn:hover {
-            background-color: rgba(255, 255, 255, 0.22);
+        window.presenter-window button.presenter-mode-btn {
+            background-image: none;
+            font-size: 10.5px;
+            font-weight: 600;
+            padding: 1px 7px;
+            min-height: 18px;
+            min-width: 0;
+            margin: 0;
+            border-radius: 5px;
+            color: #e4e4e7;
+            background-color: rgba(255, 255, 255, 0.10);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+        }
+        window.presenter-window button.presenter-mode-btn:hover {
+            background-color: rgba(255, 255, 255, 0.20);
+        }
+        window.presenter-window button.presenter-close-btn {
+            background-image: none;
+            background-color: transparent;
+            color: #a1a1aa;
+            border: none;
+            border-radius: 9999px;
+            min-width: 20px;
+            min-height: 20px;
+            padding: 0;
+            margin: 0;
+        }
+        window.presenter-window button.presenter-close-btn:hover {
+            background-color: rgba(239, 68, 68, 0.85);
+            color: #ffffff;
         }
         .presenter-title {
-            font-size: 12px;
+            font-size: 11.5px;
             font-weight: 600;
             color: #f4f4f5;
         }
-        .presenter-controls {
-            background-color: rgba(24, 26, 32, 0.92);
-            border: 1px solid rgba(255, 255, 255, 0.12);
-            border-radius: 999px;
-            padding: 5px 8px;
+        .presenter-sep {
+            background-color: rgba(255, 255, 255, 0.08);
+            min-height: 1px;
+        }
+        .presenter-footer {
+            background-color: #141720;
+            padding: 7px 8px;
         }
         .presenter-ctrl-btn {
             background-image: none;
@@ -629,9 +642,9 @@ pub(crate) fn set_header_status(
 }
 
 pub(crate) fn avatar_color_class(name: &str) -> &'static str {
-    let hash: usize = name
-        .bytes()
-        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    let hash: usize = name.bytes().fold(0usize, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(b as usize)
+    });
     match hash % 6 {
         0 => "avatar-c0",
         1 => "avatar-c1",

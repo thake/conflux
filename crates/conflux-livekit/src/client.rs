@@ -9,10 +9,10 @@ use livekit_protocol as lk;
 use prost::Message as ProstMessage;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 use url::Url;
@@ -148,9 +148,15 @@ pub struct LiveKitJoinInfo {
 #[derive(Debug, Clone)]
 pub enum LiveKitEvent {
     /// Server sent an SDP offer for the subscriber PeerConnection.
-    OfferReceived { sdp: String, id: u32 },
+    OfferReceived {
+        sdp: String,
+        id: u32,
+    },
     /// Server sent an SDP answer for our publisher PeerConnection.
-    AnswerReceived { sdp: String, id: u32 },
+    AnswerReceived {
+        sdp: String,
+        id: u32,
+    },
     /// Trickle ICE candidate received from LiveKit.
     TrickleReceived {
         target: LiveKitTarget,
@@ -232,8 +238,9 @@ impl LiveKitClient {
         if !normalized.ends_with("/rtc") {
             normalized.push_str("/rtc");
         }
-        let mut parsed = Url::parse(&normalized)
-            .map_err(|e| LiveKitError::InvalidUrl(format!("Invalid LiveKit URL '{base_url}': {e}")))?;
+        let mut parsed = Url::parse(&normalized).map_err(|e| {
+            LiveKitError::InvalidUrl(format!("Invalid LiveKit URL '{base_url}': {e}"))
+        })?;
         {
             let mut pairs = parsed.query_pairs_mut();
             pairs
@@ -310,7 +317,9 @@ impl LiveKitClient {
             ))
         })
         .await
-        .map_err(|_| LiveKitError::WebSocket("Timed out waiting for LiveKit JoinResponse".into()))??;
+        .map_err(|_| {
+            LiveKitError::WebSocket("Timed out waiting for LiveKit JoinResponse".into())
+        })??;
 
         let join_info = parse_join_response(&join_resp);
         info!(
@@ -329,13 +338,9 @@ impl LiveKitClient {
         let ping_secs = join_info.ping_interval_secs.clamp(5, 60);
         let intentional_leave = Arc::new(AtomicBool::new(false));
         let intentional_bg = Arc::clone(&intentional_leave);
-        let reconnect_url = Self::build_reconnect_url(
-            livekit_url,
-            token,
-            true,
-            &join_info.local_sid,
-        )
-        .unwrap_or_else(|_| rtc_url.clone());
+        let reconnect_url =
+            Self::build_reconnect_url(livekit_url, token, true, &join_info.local_sid)
+                .unwrap_or_else(|_| rtc_url.clone());
         let fresh_rtc_url = rtc_url.clone();
 
         for ev in buffered_events {
@@ -810,18 +815,15 @@ async fn map_signal_events(
             {
                 let _ = tx.send(track.clone());
             }
-            vec![LiveKitEvent::TrackPublished {
-                cid: tp.cid,
-                track,
-            }]
+            vec![LiveKitEvent::TrackPublished { cid: tp.cid, track }]
         }
         lk::signal_response::Message::Mute(m) => vec![LiveKitEvent::TrackMuted {
             sid: m.sid,
             muted: m.muted,
         }],
-        lk::signal_response::Message::TrackUnpublished(tu) => vec![LiveKitEvent::TrackUnpublished {
-            sid: tu.track_sid,
-        }],
+        lk::signal_response::Message::TrackUnpublished(tu) => {
+            vec![LiveKitEvent::TrackUnpublished { sid: tu.track_sid }]
+        }
         lk::signal_response::Message::SpeakersChanged(sc) => vec![LiveKitEvent::SpeakersChanged(
             sc.speakers.into_iter().map(|s| (s.sid, s.level)).collect(),
         )],
@@ -842,19 +844,16 @@ mod tests {
 
     #[test]
     fn builds_normalized_livekit_rtc_ws_url() {
-        let u1 = LiveKitClient::build_rtc_url(
-            "https://livekit.example.com/livekit/",
-            "tok123",
-            true,
-        )
-        .unwrap();
+        let u1 =
+            LiveKitClient::build_rtc_url("https://livekit.example.com/livekit/", "tok123", true)
+                .unwrap();
         assert!(u1.starts_with("wss://livekit.example.com/livekit/rtc?"));
         assert!(u1.contains("access_token=tok123"));
         assert!(u1.contains("auto_subscribe=1"));
         assert!(u1.contains("protocol=15"));
 
-        let u2 = LiveKitClient::build_rtc_url("ws://127.0.0.1:7880/livekit/rtc", "abc", false)
-            .unwrap();
+        let u2 =
+            LiveKitClient::build_rtc_url("ws://127.0.0.1:7880/livekit/rtc", "abc", false).unwrap();
         assert!(u2.starts_with("ws://127.0.0.1:7880/livekit/rtc?"));
         assert!(u2.contains("auto_subscribe=0"));
 
@@ -903,8 +902,14 @@ mod tests {
                 }
             }
         }
-        assert!(saw_reconnecting, "Expected Reconnecting event after transient drop");
-        assert!(saw_reconnected, "Expected Reconnected event after transient drop");
+        assert!(
+            saw_reconnecting,
+            "Expected Reconnecting event after transient drop"
+        );
+        assert!(
+            saw_reconnected,
+            "Expected Reconnected event after transient drop"
+        );
 
         // Verify signaling still works on the reconnected WebSocket
         let track = client

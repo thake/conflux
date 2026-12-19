@@ -11,8 +11,8 @@ use crate::webrtc::{WebRtcMediaKind, WebRtcOutboundSample};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
 /// Live microphone capture -> Opus 48 kHz encoder -> `str0m` WebRTC outbound channel.
@@ -704,8 +704,9 @@ impl WebRtcVideoDecoderTile {
             pipeline
                 .add_many([src.upcast_ref(), &dec, &conv, &sink])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-            gst::Element::link_many([src.upcast_ref(), &dec, &conv, &sink])
-                .map_err(|e| MediaError::Pipeline(format!("WebRTC {dec_name} rx link failed: {e}")))?;
+            gst::Element::link_many([src.upcast_ref(), &dec, &conv, &sink]).map_err(|e| {
+                MediaError::Pipeline(format!("WebRTC {dec_name} rx link failed: {e}"))
+            })?;
         }
 
         pipeline

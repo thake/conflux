@@ -43,3 +43,6 @@ assets = [
     ["packaging/org.thake.Conflux.desktop", "usr/share/applications/org.thake.Conflux.desktop", "644"],
     ["packaging/org.thake.Conflux.svg", "usr/share/icons/hicolor/scalable/apps/org.thake.Conflux.svg", "644"],
 ]
+
+[lints]
+workspace = true

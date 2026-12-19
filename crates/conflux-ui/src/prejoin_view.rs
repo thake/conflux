@@ -1,5 +1,6 @@
 use crate::config::UserSettings;
-use crate::theme::{initials_for, make_dock_button, DockStyle};
+use crate::i18n::tr;
+use crate::theme::{DockStyle, initials_for, make_dock_button};
 use gtk4::prelude::*;
 use gtk4::{
     Box as GtkBox, Button, ContentFit, Entry, Label, MenuButton, Orientation, Overflow, Overlay,
@@ -35,17 +36,14 @@ pub(crate) fn refresh_recent_meetings_popover(
     if meetings.is_empty() {
         recent_box.append(
             &Label::builder()
-                .label("No recent meetings yet")
+                .label(tr("prejoin.no_recent_meetings"))
                 .css_classes(["dim-label"])
                 .build(),
         );
         recent_btn.set_visible(false);
     } else {
         for url in meetings {
-            let item = Button::builder()
-                .label(url)
-                .css_classes(["flat"])
-                .build();
+            let item = Button::builder().label(url).css_classes(["flat"]).build();
             let u = url.clone();
             let entry_c = url_entry.clone();
             let pop_c = recent_popover.clone();
@@ -96,7 +94,7 @@ impl PreJoinView {
             .css_classes(["avatar-circle", "avatar-c0"])
             .build();
         let prejoin_hint = Label::builder()
-            .label("Camera is off")
+            .label(tr("prejoin.camera_is_off"))
             .css_classes(["preview-hint"])
             .build();
         prejoin_placeholder.append(&prejoin_avatar);
@@ -112,7 +110,7 @@ impl PreJoinView {
         prejoin_overlay.add_overlay(&prejoin_placeholder);
 
         let prejoin_pill = Label::builder()
-            .label("Preview")
+            .label(tr("prejoin.preview"))
             .halign(gtk4::Align::Start)
             .valign(gtk4::Align::End)
             .margin_start(10)
@@ -128,8 +126,8 @@ impl PreJoinView {
             .build();
         let prejoin_cam_btn = make_dock_button(
             "camera-disabled-symbolic",
-            "Camera Off",
-            "Preview your camera before joining",
+            &tr("prejoin.camera_off"),
+            &tr("prejoin.camera_preview_tooltip"),
             DockStyle::Danger,
         );
         let prejoin_mic_btn = make_dock_button(
@@ -138,12 +136,12 @@ impl PreJoinView {
             } else {
                 "audio-input-microphone-symbolic"
             },
-            if loaded_settings.join_muted {
-                "Join Muted"
+            &tr(if loaded_settings.join_muted {
+                "prejoin.join_muted"
             } else {
-                "Mic Ready"
-            },
-            "Click to toggle whether you join muted",
+                "prejoin.mic_ready"
+            }),
+            &tr("prejoin.mic_toggle_tooltip"),
             if loaded_settings.join_muted {
                 DockStyle::Danger
             } else {
@@ -166,19 +164,19 @@ impl PreJoinView {
             .build();
 
         let title = Label::builder()
-            .label("Join Meeting")
+            .label(tr("prejoin.title"))
             .css_classes(["title-1"])
             .xalign(0.0)
             .build();
         let subtitle = Label::builder()
-            .label("Conflux — Native Video Conferencing")
+            .label(tr("prejoin.subtitle"))
             .css_classes(["dim-label"])
             .xalign(0.0)
             .margin_bottom(6)
             .build();
 
         let url_label = Label::builder()
-            .label("Meeting Link")
+            .label(tr("prejoin.meeting_link"))
             .css_classes(["caption-heading"])
             .xalign(0.0)
             .build();
@@ -203,7 +201,7 @@ impl PreJoinView {
         let recent_btn = MenuButton::builder()
             .icon_name("document-open-recent-symbolic")
             .popover(&recent_popover)
-            .tooltip_text("Recent meetings")
+            .tooltip_text(tr("prejoin.recent_meetings"))
             .visible(!loaded_settings.recent_meetings.is_empty())
             .build();
         refresh_recent_meetings_popover(
@@ -218,20 +216,20 @@ impl PreJoinView {
         url_row.append(&recent_btn);
 
         let name_label = Label::builder()
-            .label("Display Name")
+            .label(tr("prejoin.display_name"))
             .css_classes(["caption-heading"])
             .xalign(0.0)
             .build();
         let name_entry = Entry::builder()
-            .placeholder_text("Your guest display name")
+            .placeholder_text(tr("prejoin.display_name_placeholder"))
             .text(&loaded_settings.display_name)
             .build();
 
         let join_actions = GtkBox::new(Orientation::Horizontal, 8);
         join_actions.set_margin_top(6);
-        let probe_btn = Button::with_label("Check Link");
+        let probe_btn = Button::with_label(&tr("prejoin.check_link"));
         let join_btn = Button::builder()
-            .label("Join Now")
+            .label(tr("prejoin.join_now"))
             .css_classes(["suggested-action"])
             .hexpand(true)
             .build();
@@ -240,9 +238,7 @@ impl PreJoinView {
 
         let initial_hint = conflux_media::check_runtime_plugins()
             .warning_banner()
-            .unwrap_or_else(|| {
-                "Enter a meeting URL above and verify your camera & audio on the left.".into()
-            });
+            .unwrap_or_else(|| tr("prejoin.initial_hint"));
         let join_status = Label::builder()
             .wrap(true)
             .xalign(0.0)
@@ -310,19 +306,19 @@ impl LobbyView {
             .height_request(48)
             .build();
         let lobby_title = Label::builder()
-            .label("Waiting in the Lobby")
+            .label(tr("lobby.title"))
             .css_classes(["title-2"])
             .build();
         let lobby_label = Label::builder()
-            .label("Someone in the meeting will let you in soon...")
+            .label(tr("lobby.subtitle"))
             .css_classes(["dim-label"])
             .wrap(true)
             .justify(gtk4::Justification::Center)
             .build();
         let lobby_cancel_btn = make_dock_button(
             "call-stop-symbolic",
-            "Leave Lobby",
-            "Cancel waiting and return to join screen",
+            &tr("lobby.leave"),
+            &tr("lobby.leave_tooltip"),
             DockStyle::Leave,
         );
         lobby_cancel_btn.set_halign(gtk4::Align::Center);

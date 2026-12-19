@@ -132,8 +132,7 @@ mod tests {
 
     #[test]
     fn parses_standard_meet_url() {
-        let u = MeetingUrl::parse("https://meet.example.com/alice.organizer/ABCD1234")
-            .unwrap();
+        let u = MeetingUrl::parse("https://meet.example.com/alice.organizer/ABCD1234").unwrap();
         assert_eq!(u.host, "meet.example.com");
         assert_eq!(u.organizer, "alice.organizer");
         assert_eq!(u.meeting_id.as_deref(), Some("ABCD1234"));

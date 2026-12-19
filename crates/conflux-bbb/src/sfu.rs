@@ -8,13 +8,13 @@
 
 use crate::error::{BbbError, Result};
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use serde_json::{Value, json};
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 static AUDIO_SESSION_COUNTER: AtomicU32 = AtomicU32::new(1);
@@ -375,7 +375,9 @@ impl BbbSfuClient {
 
         tokio::time::timeout(std::time::Duration::from_secs(10), rx)
             .await
-            .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu audio startResponse timed out".into()))?
+            .map_err(|_| {
+                BbbError::WebSocket("bbb-webrtc-sfu audio startResponse timed out".into())
+            })?
             .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu channel closed".into()))?
     }
 
@@ -419,7 +421,9 @@ impl BbbSfuClient {
 
         tokio::time::timeout(std::time::Duration::from_secs(10), rx)
             .await
-            .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu video viewer startResponse timed out".into()))?
+            .map_err(|_| {
+                BbbError::WebSocket("bbb-webrtc-sfu video viewer startResponse timed out".into())
+            })?
             .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu channel closed".into()))?
     }
 
@@ -471,7 +475,11 @@ impl BbbSfuClient {
 
         tokio::time::timeout(std::time::Duration::from_secs(10), rx)
             .await
-            .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu screenshare send startResponse timed out".into()))?
+            .map_err(|_| {
+                BbbError::WebSocket(
+                    "bbb-webrtc-sfu screenshare send startResponse timed out".into(),
+                )
+            })?
             .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu channel closed".into()))?
     }
 
@@ -501,7 +509,11 @@ impl BbbSfuClient {
 
         tokio::time::timeout(std::time::Duration::from_secs(10), rx)
             .await
-            .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu screenshare viewer startResponse timed out".into()))?
+            .map_err(|_| {
+                BbbError::WebSocket(
+                    "bbb-webrtc-sfu screenshare viewer startResponse timed out".into(),
+                )
+            })?
             .map_err(|_| BbbError::WebSocket("bbb-webrtc-sfu channel closed".into()))?
     }
 

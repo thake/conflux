@@ -6,9 +6,9 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use tracing::{info, warn};
 use tract_onnx::prelude::*;
 use tract_onnx::tract_hir::infer::Factoid;
-use tracing::{info, warn};
 
 const MODEL_BYTES: &[u8] = include_bytes!("../assets/selfie_segmentation_landscape.onnx");
 const PRESET_OFFICE_JPG: &[u8] = include_bytes!("../assets/backgrounds/modern_office.jpg");
@@ -390,9 +390,15 @@ impl BackgroundProcessor {
             .is_none_or(|c| c.key != key || c.width != width || c.height != height);
         if needs_reload {
             let rgba = match preset {
-                BackgroundPreset::ModernOffice => load_cover_rgba_bytes(PRESET_OFFICE_JPG, width, height).ok(),
-                BackgroundPreset::WarmStudio => load_cover_rgba_bytes(PRESET_STUDIO_JPG, width, height).ok(),
-                BackgroundPreset::MinimalGradient => Some(render_minimal_gradient_rgba(width, height)),
+                BackgroundPreset::ModernOffice => {
+                    load_cover_rgba_bytes(PRESET_OFFICE_JPG, width, height).ok()
+                }
+                BackgroundPreset::WarmStudio => {
+                    load_cover_rgba_bytes(PRESET_STUDIO_JPG, width, height).ok()
+                }
+                BackgroundPreset::MinimalGradient => {
+                    Some(render_minimal_gradient_rgba(width, height))
+                }
             };
             self.cached_bg = rgba.map(|rgba| CachedBackground {
                 key,
@@ -615,8 +621,8 @@ mod tests {
 
     #[test]
     fn segments_real_portrait_and_applies_blur_and_virtual_background() {
-        let portrait_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../conflux-ui/assets/demo/anna.jpg");
+        let portrait_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../conflux-ui/assets/demo/anna.jpg");
         let img = image::open(&portrait_path)
             .expect("demo portrait anna.jpg should exist")
             .resize_exact(320, 180, image::imageops::FilterType::Triangle)
@@ -658,7 +664,10 @@ mod tests {
         ] {
             let mut frame = original.clone();
             proc.process_rgba_in_place(&mut frame, w, h, &BackgroundEffect::Preset(preset));
-            assert_ne!(frame, original, "preset {preset:?} should modify background");
+            assert_ne!(
+                frame, original,
+                "preset {preset:?} should modify background"
+            );
         }
 
         // 5. Virtual background image must replace the background corner with the solid green image

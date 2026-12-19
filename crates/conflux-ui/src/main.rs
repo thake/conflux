@@ -1,6 +1,7 @@
 mod app;
 mod chat;
 mod config;
+mod i18n;
 mod meeting_view;
 mod prejoin_view;
 mod presentation;
@@ -10,8 +11,8 @@ mod stage;
 mod state;
 mod theme;
 
-use gtk4::prelude::*;
 use gtk4::Application;
+use gtk4::prelude::*;
 use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,8 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 

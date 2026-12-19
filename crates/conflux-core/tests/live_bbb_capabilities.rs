@@ -140,7 +140,11 @@ async fn live_bbb_capabilities_suite() {
     .await;
     let a_roster = alice.participants().await;
     let b_roster = bob.participants().await;
-    println!("[CAP][C1] Alice roster ({}): {:?}", a_roster.len(), a_roster);
+    println!(
+        "[CAP][C1] Alice roster ({}): {:?}",
+        a_roster.len(),
+        a_roster
+    );
     println!("[CAP][C1] Bob roster ({}): {:?}", b_roster.len(), b_roster);
     assert!(
         roster_ok,
@@ -245,7 +249,10 @@ async fn live_bbb_capabilities_suite() {
         .clone()
         .expect("[C5] Bob never received active PollUpdated");
     assert!(poll_seen, "[C5] Active poll did not arrive on Bob");
-    println!("[CAP][C5] Bob received poll: id={} q='{}' opts={:?}", poll.id, poll.question, poll.options);
+    println!(
+        "[CAP][C5] Bob received poll: id={} q='{}' opts={:?}",
+        poll.id, poll.question, poll.options
+    );
 
     let first_opt_id = poll.options[0].id;
     bob_polls
@@ -285,12 +292,16 @@ async fn live_bbb_capabilities_suite() {
     .await;
     assert!(published_ok, "[C5] Poll publish was not observed");
     let _ = alice_polls.cancel_poll().await;
-    println!("[CAP][C5] PASS: Live Polls (create -> vote -> tally -> publish -> cancel) succeeded!");
+    println!(
+        "[CAP][C5] PASS: Live Polls (create -> vote -> tally -> publish -> cancel) succeeded!"
+    );
 
     // -------------------------------------------------------------------------
     // C6. Breakout Rooms Full Lifecycle (Create -> Countdown -> Join URL -> Broadcast -> Close All)
     // -------------------------------------------------------------------------
-    let alice_br = alice.breakouts().expect("BBB must expose BreakoutController");
+    let alice_br = alice
+        .breakouts()
+        .expect("BBB must expose BreakoutController");
     let bob_br = bob.breakouts().expect("BBB must expose BreakoutController");
 
     alice_br
@@ -312,7 +323,11 @@ async fn live_bbb_capabilities_suite() {
     })
     .await;
     let rooms = bob_br.list_rooms().await.unwrap_or_default();
-    println!("[CAP][C6] Breakout rooms on Bob ({}): {:?}", rooms.len(), rooms);
+    println!(
+        "[CAP][C6] Breakout rooms on Bob ({}): {:?}",
+        rooms.len(),
+        rooms
+    );
     assert!(
         rooms_ok && rooms.len() == 2,
         "[C6] Expected 2 breakout rooms on both clients, got {}",
@@ -351,7 +366,10 @@ async fn live_bbb_capabilities_suite() {
         alice_br.list_rooms().await.unwrap_or_default().is_empty()
     })
     .await;
-    assert!(closed_ok, "[C6] Breakout rooms did not clear after close_all_rooms");
+    assert!(
+        closed_ok,
+        "[C6] Breakout rooms did not clear after close_all_rooms"
+    );
     println!("[CAP][C6] PASS: Breakout Rooms full lifecycle succeeded!");
 
     // -------------------------------------------------------------------------

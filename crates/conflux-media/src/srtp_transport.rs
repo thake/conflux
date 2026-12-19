@@ -1,9 +1,9 @@
 use crate::error::{MediaError, Result};
-use crate::quality::{parse_rtcp_video_feedback, AdaptiveBitrateConfig, AdaptiveVideoQuality};
+use crate::quality::{AdaptiveBitrateConfig, AdaptiveVideoQuality, parse_rtcp_video_feedback};
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use tracing::info;
 
 /// Configuration for a bidirectional SDES-SRTP (`AES_CM_128_HMAC_SHA1_80`) media stream.
@@ -236,8 +236,15 @@ impl SrtpAudioTransport {
             srtpdec
                 .link_pads(Some("rtp_src"), &depay, Some("sink"))
                 .map_err(|e| MediaError::Pipeline(format!("srtpdec->depay link failed: {e}")))?;
-            gst::Element::link_many([&depay, &dec, &conv_rx, &resamp_rx, &speaker_volume, &audiosink])
-                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            gst::Element::link_many([
+                &depay,
+                &dec,
+                &conv_rx,
+                &resamp_rx,
+                &speaker_volume,
+                &audiosink,
+            ])
+            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
         }
 
         let rx_decoded_frames = Arc::new(AtomicU64::new(0));
@@ -268,25 +275,26 @@ impl SrtpAudioTransport {
             if let Some(enc_sink) = enc.static_pad("sink") {
                 enc_sink.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                     if let Some(gst::PadProbeData::Buffer(buf)) = &info.data
-                        && let Ok(map) = buf.map_readable() {
-                            let bytes = map.as_slice();
-                            let samples = bytes.len() / 2;
-                            if samples > 0 {
-                                let mut sum_sq: u64 = 0;
-                                for chunk in bytes.as_chunks::<2>().0 {
-                                    let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i64;
-                                    sum_sq += (s * s) as u64;
-                                }
-                                let rms = ((sum_sq as f64) / (samples as f64)).sqrt();
-                                let norm = ((rms / 8000.0).clamp(0.0, 1.0)) as f32;
-                                lvl_slot.store(norm.to_bits(), Ordering::Relaxed);
-                                // ~ -38 dBFS speech activity threshold on 16-bit signed PCM
-                                if rms > 400.0 {
-                                    let elapsed = start_instant.elapsed().as_millis() as u64 + 1;
-                                    speech_ts.store(elapsed, Ordering::Relaxed);
-                                }
+                        && let Ok(map) = buf.map_readable()
+                    {
+                        let bytes = map.as_slice();
+                        let samples = bytes.len() / 2;
+                        if samples > 0 {
+                            let mut sum_sq: u64 = 0;
+                            for chunk in bytes.as_chunks::<2>().0 {
+                                let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i64;
+                                sum_sq += (s * s) as u64;
+                            }
+                            let rms = ((sum_sq as f64) / (samples as f64)).sqrt();
+                            let norm = ((rms / 8000.0).clamp(0.0, 1.0)) as f32;
+                            lvl_slot.store(norm.to_bits(), Ordering::Relaxed);
+                            // ~ -38 dBFS speech activity threshold on 16-bit signed PCM
+                            if rms > 400.0 {
+                                let elapsed = start_instant.elapsed().as_millis() as u64 + 1;
+                                speech_ts.store(elapsed, Ordering::Relaxed);
                             }
                         }
+                    }
                     gst::PadProbeReturn::Ok
                 });
             }
@@ -488,11 +496,7 @@ impl SrtpVideoSender {
         Self::new_with_preview(src, cfg, payload_type, with_preview)
     }
 
-    pub fn new(
-        src: gst::Element,
-        cfg: &SrtpEndpointConfig,
-        payload_type: u32,
-    ) -> Result<Self> {
+    pub fn new(src: gst::Element, cfg: &SrtpEndpointConfig, payload_type: u32) -> Result<Self> {
         Self::new_with_preview(src, cfg, payload_type, false)
     }
 
@@ -712,25 +716,11 @@ impl SrtpVideoSender {
                 ])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             } else {
-                gst::Element::link_many([
-                    &src,
-                    &conv,
-                    &scale,
-                    &rate,
-                    &raw_capsfilter,
-                    &tee,
-                ])
-                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                gst::Element::link_many([&src, &conv, &scale, &rate, &raw_capsfilter, &tee])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             }
-            gst::Element::link_many([
-                &tee,
-                &enc_queue,
-                &enc,
-                &capsfilter,
-                &pay,
-                &handoff_sink,
-            ])
-            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            gst::Element::link_many([&tee, &enc_queue, &enc, &capsfilter, &pay, &handoff_sink])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             rtp_appsrc
                 .link_pads(Some("src"), &srtpenc, Some("rtp_sink_0"))
                 .map_err(|e| MediaError::Pipeline(format!("appsrc->srtpenc failed: {e}")))?;
@@ -837,8 +827,7 @@ impl SrtpVideoSender {
                         // Forward all buffered H.264 RTP packets of this AU with monotonic sequence numbers
                         let last_idx = au_pkts.len().saturating_sub(1);
                         for (i, mut pkt) in au_pkts.into_iter().enumerate() {
-                            let seq =
-                                (seq_counter.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
+                            let seq = (seq_counter.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
                             pkt[2..4].copy_from_slice(&seq.to_be_bytes());
                             if i == last_idx {
                                 pkt[1] |= 0x80; // Ensure RTP marker bit is set on final packet of AU
@@ -855,7 +844,20 @@ impl SrtpVideoSender {
             });
         } else {
             pipeline
-                .add_many([&src, &conv, &scale, &rate, &raw_capsfilter, &tee, &enc_queue, &enc, &capsfilter, &pay, &srtpenc, &udpsink])
+                .add_many([
+                    &src,
+                    &conv,
+                    &scale,
+                    &rate,
+                    &raw_capsfilter,
+                    &tee,
+                    &enc_queue,
+                    &enc,
+                    &capsfilter,
+                    &pay,
+                    &srtpenc,
+                    &udpsink,
+                ])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
 
             if let Some((ref rgba_filter, ref post_conv)) = effect_stage {
@@ -890,33 +892,33 @@ impl SrtpVideoSender {
             && let Ok(gtk_sink) = gst::ElementFactory::make("gtk4paintablesink")
                 .name("srtp-local-preview-sink")
                 .build()
+        {
+            let prev_queue = gst::ElementFactory::make("queue")
+                .property_from_str("leaky", "downstream")
+                .property("max-size-buffers", 2u32)
+                .build()
+                .map_err(|_| MediaError::MissingElement("queue".into()))?;
+            let prev_conv = make("videoconvert")?;
+            // Mirror only the local self-view preview horizontally (like Zoom/Teams/Meet)
+            // while keeping the outbound H.264 stream un-mirrored for remote participants.
+            if let Ok(flip) = gst::ElementFactory::make("videoflip")
+                .property_from_str("video-direction", "horiz")
+                .build()
             {
-                let prev_queue = gst::ElementFactory::make("queue")
-                    .property_from_str("leaky", "downstream")
-                    .property("max-size-buffers", 2u32)
-                    .build()
-                    .map_err(|_| MediaError::MissingElement("queue".into()))?;
-                let prev_conv = make("videoconvert")?;
-                // Mirror only the local self-view preview horizontally (like Zoom/Teams/Meet)
-                // while keeping the outbound H.264 stream un-mirrored for remote participants.
-                if let Ok(flip) = gst::ElementFactory::make("videoflip")
-                    .property_from_str("video-direction", "horiz")
-                    .build()
-                {
-                    pipeline
-                        .add_many([&prev_queue, &prev_conv, &flip, &gtk_sink])
-                        .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-                    gst::Element::link_many([&tee, &prev_queue, &prev_conv, &flip, &gtk_sink])
-                        .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-                } else {
-                    pipeline
-                        .add_many([&prev_queue, &prev_conv, &gtk_sink])
-                        .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-                    gst::Element::link_many([&tee, &prev_queue, &prev_conv, &gtk_sink])
-                        .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-                }
-                preview_sink = Some(gtk_sink);
+                pipeline
+                    .add_many([&prev_queue, &prev_conv, &flip, &gtk_sink])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                gst::Element::link_many([&tee, &prev_queue, &prev_conv, &flip, &gtk_sink])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            } else {
+                pipeline
+                    .add_many([&prev_queue, &prev_conv, &gtk_sink])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                gst::Element::link_many([&tee, &prev_queue, &prev_conv, &gtk_sink])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             }
+            preview_sink = Some(gtk_sink);
+        }
 
         Ok(Self {
             pipeline,
@@ -968,11 +970,7 @@ pub struct SrtpVideoReceiver {
 }
 
 impl SrtpVideoReceiver {
-    pub fn new(
-        cfg: &SrtpEndpointConfig,
-        payload_type: i32,
-        headless_test: bool,
-    ) -> Result<Self> {
+    pub fn new(cfg: &SrtpEndpointConfig, payload_type: i32, headless_test: bool) -> Result<Self> {
         Self::new_with_frame_dump(cfg, payload_type, headless_test, None)
     }
 
@@ -1068,36 +1066,39 @@ impl SrtpVideoReceiver {
                         if n == 5
                             && let (Some(caps), Some(gst::PadProbeData::Buffer(buf))) =
                                 (pad.current_caps(), &info.data)
-                                && let Some(s) = caps.structure(0) {
-                                    let w = s.get::<i32>("width").unwrap_or(0) as usize;
-                                    let h = s.get::<i32>("height").unwrap_or(0) as usize;
-                                    if w > 0 && h > 0
-                                        && let Ok(map) = buf.map_readable() {
-                                            let data = map.as_slice();
-                                            let expected = w * h * 3;
-                                            if data.len() >= expected {
-                                                let mut header = format!("P6\n{w} {h}\n255\n").into_bytes();
-                                                header.extend_from_slice(&data[..expected]);
-                                                let _ = std::fs::write(&path, &header);
-                                                let pixels = w * h;
-                                                let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
-                                                for chunk in data[..expected].as_chunks::<3>().0 {
-                                                    sr += u64::from(chunk[0]);
-                                                    sg += u64::from(chunk[1]);
-                                                    sb += u64::from(chunk[2]);
-                                                }
-                                                info!(
-                                                    %path,
-                                                    width = w,
-                                                    height = h,
-                                                    avg_r = sr / pixels as u64,
-                                                    avg_g = sg / pixels as u64,
-                                                    avg_b = sb / pixels as u64,
-                                                    "Saved decoded RX video frame (PPM) with RGB stats!"
-                                                );
-                                            }
-                                        }
+                            && let Some(s) = caps.structure(0)
+                        {
+                            let w = s.get::<i32>("width").unwrap_or(0) as usize;
+                            let h = s.get::<i32>("height").unwrap_or(0) as usize;
+                            if w > 0
+                                && h > 0
+                                && let Ok(map) = buf.map_readable()
+                            {
+                                let data = map.as_slice();
+                                let expected = w * h * 3;
+                                if data.len() >= expected {
+                                    let mut header = format!("P6\n{w} {h}\n255\n").into_bytes();
+                                    header.extend_from_slice(&data[..expected]);
+                                    let _ = std::fs::write(&path, &header);
+                                    let pixels = w * h;
+                                    let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
+                                    for chunk in data[..expected].as_chunks::<3>().0 {
+                                        sr += u64::from(chunk[0]);
+                                        sg += u64::from(chunk[1]);
+                                        sb += u64::from(chunk[2]);
+                                    }
+                                    info!(
+                                        %path,
+                                        width = w,
+                                        height = h,
+                                        avg_r = sr / pixels as u64,
+                                        avg_g = sg / pixels as u64,
+                                        avg_b = sb / pixels as u64,
+                                        "Saved decoded RX video frame (PPM) with RGB stats!"
+                                    );
                                 }
+                            }
+                        }
                         gst::PadProbeReturn::Ok
                     });
                 }
@@ -1121,20 +1122,21 @@ impl SrtpVideoReceiver {
                 let c = vid_dec_logged.fetch_add(1, Ordering::Relaxed);
                 if c < 6
                     && let Some(gst::PadProbeData::Buffer(buf)) = &info.data
-                        && let Ok(map) = buf.map_readable() {
-                            let bytes = map.as_slice();
-                            let preview_len = bytes.len().min(160);
-                            let hex: String = bytes[..preview_len]
-                                .iter()
-                                .map(|b| format!("{b:02x}"))
-                                .collect();
-                            info!(
-                                pkt_idx = c,
-                                len = bytes.len(),
-                                hex_prefix = %hex,
-                                "srtpdec decrypted inbound VIDEO RTP packet"
-                            );
-                        }
+                    && let Ok(map) = buf.map_readable()
+                {
+                    let bytes = map.as_slice();
+                    let preview_len = bytes.len().min(160);
+                    let hex: String = bytes[..preview_len]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    info!(
+                        pkt_idx = c,
+                        len = bytes.len(),
+                        hex_prefix = %hex,
+                        "srtpdec decrypted inbound VIDEO RTP packet"
+                    );
+                }
                 gst::PadProbeReturn::Ok
             });
         }
@@ -1196,7 +1198,10 @@ impl MultiStreamVideoReceiver {
         cfg: &SrtpEndpointConfig,
         payload_type: i32,
         headless_test: bool,
-    ) -> Result<(Self, tokio::sync::mpsc::UnboundedReceiver<RemoteVideoStream>)> {
+    ) -> Result<(
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<RemoteVideoStream>,
+    )> {
         let pipeline = gst::Pipeline::with_name("sfb-srtp-video-gallery-rx");
 
         let srtp_caps = gst::Caps::builder("application/x-srtp")
@@ -1283,10 +1288,7 @@ impl MultiStreamVideoReceiver {
                 return;
             };
 
-            if pipe
-                .add_many([&queue, &depay, &dec, &conv, &sink])
-                .is_err()
-            {
+            if pipe.add_many([&queue, &depay, &dec, &conv, &sink]).is_err() {
                 return;
             }
             if gst::Element::link_many([&queue, &depay, &dec, &conv, &sink]).is_err() {
@@ -1305,10 +1307,11 @@ impl MultiStreamVideoReceiver {
             }
 
             if let Some(q_sink) = queue.static_pad("sink")
-                && src_pad.link(&q_sink).is_ok() {
-                    info!(ssrc, "Gallery View: linked new remote H.264 video stream");
-                    let _ = stream_tx.send(RemoteVideoStream { ssrc, sink });
-                }
+                && src_pad.link(&q_sink).is_ok()
+            {
+                info!(ssrc, "Gallery View: linked new remote H.264 video stream");
+                let _ = stream_tx.send(RemoteVideoStream { ssrc, sink });
+            }
         });
 
         Ok((
@@ -1421,14 +1424,12 @@ pub fn build_ms_rtp_vsr_rtcp(
 
 /// Microsoft `[MS-H264PF]` Stream Layout SEI UUID (`{139FB1A9-446A-4DEC-8CBF-65B1E12D2CFD}`).
 const MS_H264PF_STREAM_LAYOUT_UUID: [u8; 16] = [
-    0x13, 0x9f, 0xb1, 0xa9, 0x44, 0x6a, 0x4d, 0xec,
-    0x8c, 0xbf, 0x65, 0xb1, 0xe1, 0x2d, 0x2c, 0xfd,
+    0x13, 0x9f, 0xb1, 0xa9, 0x44, 0x6a, 0x4d, 0xec, 0x8c, 0xbf, 0x65, 0xb1, 0xe1, 0x2d, 0x2c, 0xfd,
 ];
 
 /// Microsoft `[MS-H264PF]` Bitstream Information SEI UUID (`{05FBC6B9-5A80-40E5-A22A-AB4020267E26}`).
 const MS_H264PF_BITSTREAM_INFO_UUID: [u8; 16] = [
-    0x05, 0xfb, 0xc6, 0xb9, 0x5a, 0x80, 0x40, 0xe5,
-    0xa2, 0x2a, 0xab, 0x40, 0x20, 0x26, 0x7e, 0x26,
+    0x05, 0xfb, 0xc6, 0xb9, 0x5a, 0x80, 0x40, 0xe5, 0xa2, 0x2a, 0xab, 0x40, 0x20, 0x26, 0x7e, 0x26,
 ];
 
 /// Builds an `[MS-H264PF]` PACSI NAL unit (NAL type 30) matching native Skype for Business 2019:
@@ -1487,7 +1488,7 @@ pub fn build_ms_h264pf_pacsi_nal(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u16)
         .unwrap_or(0))
-        .to_be_bytes();
+    .to_be_bytes();
     let mut bs_nal = Vec::with_capacity(24);
     bs_nal.push(0x06); // SEI NAL type 6
     bs_nal.push(0x05); // payloadType = 5 (user_data_unregistered)
@@ -1541,7 +1542,9 @@ impl SrtpRtcpBridge {
     pub fn new(cfg: &SrtpEndpointConfig) -> Result<Self> {
         Self::new_with_quality(
             cfg,
-            Arc::new(AdaptiveVideoQuality::new(AdaptiveBitrateConfig::sfb_camera())),
+            Arc::new(AdaptiveVideoQuality::new(
+                AdaptiveBitrateConfig::sfb_camera(),
+            )),
         )
     }
 
@@ -1630,61 +1633,62 @@ impl SrtpRtcpBridge {
             rtcp_src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 let n = counter.fetch_add(1, Ordering::Relaxed);
                 if let Some(gst::PadProbeData::Buffer(ref buf)) = info.data
-                    && let Ok(map) = buf.map_readable() {
-                        let bytes = map.as_slice();
-                        // Feed decrypted RTCP Receiver Reports, REMB, and [MS-RTP] VSR ceilings
-                        // directly into the adaptive video bitrate controller.
-                        for fb in parse_rtcp_video_feedback(bytes) {
-                            let prev = quality_bg.target_bps();
-                            let next = quality_bg.on_rtcp_feedback(fb);
-                            if next.abs_diff(prev) >= (prev / 10).max(15_000) {
-                                info!(
-                                    feedback = ?fb,
-                                    prev_kbps = prev / 1000,
-                                    target_kbps = next / 1000,
-                                    tier = quality_bg.tier().label(),
-                                    "SDES-SRTCP video feedback adapted target bitrate"
-                                );
-                            }
-                        }
-                        // Scan compound RTCP sub-packets for SDES (PT=202) carrying a remote MSI
-                        let mut off = 0usize;
-                        while off + 8 <= bytes.len() {
-                            let pt = bytes[off + 1];
-                            let words = u16::from_be_bytes([bytes[off + 2], bytes[off + 3]]) as usize;
-                            let sub_len = (words + 1) * 4;
-                            if sub_len == 0 || off + sub_len > bytes.len() {
-                                break;
-                            }
-                            if pt == 202 && sub_len >= 8 {
-                                let ssrc = u32::from_be_bytes([
-                                    bytes[off + 4],
-                                    bytes[off + 5],
-                                    bytes[off + 6],
-                                    bytes[off + 7],
-                                ]);
-                                if ssrc > 0 && ssrc < 1000 {
-                                    msi_slot.store(ssrc, Ordering::Relaxed);
-                                }
-                            }
-                            off += sub_len;
-                        }
-                        if n < 5 {
-                            let pt = bytes.get(1).copied().unwrap_or(0);
-                            let preview_len = bytes.len().min(160);
-                            let hex: String = bytes[..preview_len]
-                                .iter()
-                                .map(|b| format!("{b:02x}"))
-                                .collect();
+                    && let Ok(map) = buf.map_readable()
+                {
+                    let bytes = map.as_slice();
+                    // Feed decrypted RTCP Receiver Reports, REMB, and [MS-RTP] VSR ceilings
+                    // directly into the adaptive video bitrate controller.
+                    for fb in parse_rtcp_video_feedback(bytes) {
+                        let prev = quality_bg.target_bps();
+                        let next = quality_bg.on_rtcp_feedback(fb);
+                        if next.abs_diff(prev) >= (prev / 10).max(15_000) {
                             info!(
-                                pkt_idx = n,
-                                len = bytes.len(),
-                                rtcp_pt = pt,
-                                hex_prefix = %hex,
-                                "srtpdec decrypted inbound VIDEO RTCP packet!"
+                                feedback = ?fb,
+                                prev_kbps = prev / 1000,
+                                target_kbps = next / 1000,
+                                tier = quality_bg.tier().label(),
+                                "SDES-SRTCP video feedback adapted target bitrate"
                             );
                         }
                     }
+                    // Scan compound RTCP sub-packets for SDES (PT=202) carrying a remote MSI
+                    let mut off = 0usize;
+                    while off + 8 <= bytes.len() {
+                        let pt = bytes[off + 1];
+                        let words = u16::from_be_bytes([bytes[off + 2], bytes[off + 3]]) as usize;
+                        let sub_len = (words + 1) * 4;
+                        if sub_len == 0 || off + sub_len > bytes.len() {
+                            break;
+                        }
+                        if pt == 202 && sub_len >= 8 {
+                            let ssrc = u32::from_be_bytes([
+                                bytes[off + 4],
+                                bytes[off + 5],
+                                bytes[off + 6],
+                                bytes[off + 7],
+                            ]);
+                            if ssrc > 0 && ssrc < 1000 {
+                                msi_slot.store(ssrc, Ordering::Relaxed);
+                            }
+                        }
+                        off += sub_len;
+                    }
+                    if n < 5 {
+                        let pt = bytes.get(1).copied().unwrap_or(0);
+                        let preview_len = bytes.len().min(160);
+                        let hex: String = bytes[..preview_len]
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect();
+                        info!(
+                            pkt_idx = n,
+                            len = bytes.len(),
+                            rtcp_pt = pt,
+                            hex_prefix = %hex,
+                            "srtpdec decrypted inbound VIDEO RTCP packet!"
+                        );
+                    }
+                }
                 gst::PadProbeReturn::Ok
             });
         }

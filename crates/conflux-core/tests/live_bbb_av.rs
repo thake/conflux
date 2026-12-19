@@ -15,7 +15,7 @@
 use conflux_core::bbb_backend::BbbBackend;
 use conflux_core::{ConferenceEvent, MeetingBackend};
 use conflux_media::webrtc::{
-    decode_opus_packets_rms, decode_video_frames_to_png, SyntheticWebRtcProducer, WebRtcMediaKind,
+    SyntheticWebRtcProducer, WebRtcMediaKind, decode_opus_packets_rms, decode_video_frames_to_png,
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -29,8 +29,9 @@ use tokio::sync::Mutex;
 async fn live_bbb_40_audio_and_video_rust_and_browser() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,conflux_bbb=info,conflux_core=info,conflux_media=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "info,conflux_bbb=info,conflux_core=info,conflux_media=info".into()
+            }),
         )
         .try_init();
 
@@ -68,7 +69,10 @@ async fn live_bbb_40_audio_and_video_rust_and_browser() {
             }
         }
     }
-    assert!(lk_ready, "Expected LiveKit credentials from live BBB 4.0 room");
+    assert!(
+        lk_ready,
+        "Expected LiveKit credentials from live BBB 4.0 room"
+    );
 
     let self_uid = backend
         .inner()
@@ -131,7 +135,9 @@ async fn live_bbb_40_audio_and_video_rust_and_browser() {
                 presenter_name,
             } = ev
             {
-                println!("[LIVE-AV] BBB GraphQL ScreenShareStarted: {presenter_name} ({presenter_id})");
+                println!(
+                    "[LIVE-AV] BBB GraphQL ScreenShareStarted: {presenter_name} ({presenter_id})"
+                );
                 ss_flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -177,7 +183,10 @@ async fn live_bbb_40_audio_and_video_rust_and_browser() {
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
     if !pub_connected {
-        let _ = backend.inner().camera_broadcast_stop(&cam_stream_name).await;
+        let _ = backend
+            .inner()
+            .camera_broadcast_stop(&cam_stream_name)
+            .await;
         lk_session.close().await;
         let _ = backend.leave().await;
         panic!("str0m Publisher PeerConnection did not complete ICE + DTLS-SRTP with live LiveKit");
@@ -262,7 +271,10 @@ async fn live_bbb_40_audio_and_video_rust_and_browser() {
 
     // Clean teardown BEFORE asserting so we never orphan a guest slot on failure
     producer.stop();
-    let _ = backend.inner().camera_broadcast_stop(&cam_stream_name).await;
+    let _ = backend
+        .inner()
+        .camera_broadcast_stop(&cam_stream_name)
+        .await;
     lk_session.close().await;
     backend.leave().await.expect("leave BBB cleanly");
     println!("[LIVE-AV] Cleanly stopped A/V streams and left BBB 4.0 room.");
@@ -301,8 +313,9 @@ async fn live_bbb_40_audio_and_video_rust_and_browser() {
 async fn live_bbb_30_sfu_audio_video_and_screenshare() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,conflux_bbb=info,conflux_core=info,conflux_media=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "info,conflux_bbb=info,conflux_core=info,conflux_media=info".into()
+            }),
         )
         .try_init();
 
@@ -458,17 +471,17 @@ async fn live_bbb_30_sfu_audio_video_and_screenshare() {
 async fn live_bbb_interop_av_and_screenshare() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,conflux_bbb=info,conflux_core=info,conflux_media=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "info,conflux_bbb=info,conflux_core=info,conflux_media=info".into()
+            }),
         )
         .try_init();
 
     conflux_media::init().expect("GStreamer init");
 
     let url = std::env::var("CONFLUX_LIVE_BBB_URL").expect("set CONFLUX_LIVE_BBB_URL");
-    let interop_dir = PathBuf::from(
-        std::env::var("CONFLUX_INTEROP_DIR").expect("set CONFLUX_INTEROP_DIR"),
-    );
+    let interop_dir =
+        PathBuf::from(std::env::var("CONFLUX_INTEROP_DIR").expect("set CONFLUX_INTEROP_DIR"));
     let _ = std::fs::create_dir_all(&interop_dir);
     let status_file = interop_dir.join("rust_status.txt");
     let cmd_file = interop_dir.join("browser_cmd.txt");
@@ -682,7 +695,13 @@ async fn live_bbb_interop_av_and_screenshare() {
     for (idx, (key, (codec, frames))) in video_tracks.iter().enumerate() {
         let safe_key: String = key
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let out_png = interop_dir.join(format!("rust_rx_{idx}_{safe_key}.png"));
         match decode_video_frames_to_png(codec, frames, &out_png) {
@@ -706,7 +725,10 @@ async fn live_bbb_interop_av_and_screenshare() {
                 ));
             }
             Err(e) => {
-                println!("[INTEROP] RUST VIDEO DECODE ERR key={key} codec={codec} raw={}: {e}", frames.len());
+                println!(
+                    "[INTEROP] RUST VIDEO DECODE ERR key={key} codec={codec} raw={}: {e}",
+                    frames.len()
+                );
                 track_json_items.push(format!(
                     r#"{{"key":"{}","codec":"{}","rawFrames":{},"error":"{}"}}"#,
                     esc(key),

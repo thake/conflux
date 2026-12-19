@@ -9,10 +9,7 @@ pub enum HeadlessBackend {
     /// Uses `xvfb-run -a` (headless X11, used in CI and systems with xvfb installed).
     Xvfb,
     /// Uses `gnome-shell --headless --virtual-monitor` (isolated headless Wayland compositor).
-    GnomeHeadless {
-        socket_name: String,
-        child: Child,
-    },
+    GnomeHeadless { socket_name: String, child: Child },
 }
 
 pub struct HeadlessDisplay {
@@ -26,8 +23,7 @@ impl HeadlessDisplay {
     pub fn start() -> Option<Self> {
         let seq = DISPLAY_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let temp_config_dir =
-            std::env::temp_dir().join(format!("conflux-test-cfg-{pid}-{seq}"));
+        let temp_config_dir = std::env::temp_dir().join(format!("conflux-test-cfg-{pid}-{seq}"));
         let _ = std::fs::create_dir_all(&temp_config_dir);
 
         if command_exists("xvfb-run") {
@@ -100,9 +96,7 @@ impl HeadlessDisplay {
             HeadlessBackend::Xvfb => {
                 let mut c = Command::new("xvfb-run");
                 c.arg("-a");
-                if !already_dbus
-                    && let Some(dbus) = find_dbus_run_session()
-                {
+                if !already_dbus && let Some(dbus) = find_dbus_run_session() {
                     c.arg(dbus).arg("--");
                 }
                 c.arg(program).args(args);
@@ -111,9 +105,7 @@ impl HeadlessDisplay {
                 c
             }
             HeadlessBackend::GnomeHeadless { socket_name, .. } => {
-                let mut c = if !already_dbus
-                    && let Some(dbus) = find_dbus_run_session()
-                {
+                let mut c = if !already_dbus && let Some(dbus) = find_dbus_run_session() {
                     let mut d = Command::new(dbus);
                     d.arg("--").arg(program).args(args);
                     d
@@ -129,6 +121,9 @@ impl HeadlessDisplay {
             }
         };
         cmd.env("XDG_CONFIG_HOME", &self.temp_config_dir);
+        if std::env::var_os("CONFLUX_LANG").is_none() {
+            cmd.env("CONFLUX_LANG", "en");
+        }
         cmd
     }
 }

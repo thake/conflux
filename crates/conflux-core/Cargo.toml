@@ -41,3 +41,6 @@ required-features = ["protocol-bbb"]
 [[test]]
 name = "resilience_faults"
 required-features = ["protocol-sfb", "protocol-bbb", "protocol-livekit"]
+
+[lints]
+workspace = true

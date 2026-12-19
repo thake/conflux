@@ -21,7 +21,9 @@ const EXPECTED_SNAPSHOTS: &[&str] = &[
 #[test]
 fn captures_gtk4_ui_snapshots_for_all_views_and_layouts() {
     let Some(headless) = common::HeadlessDisplay::start() else {
-        eprintln!("Skipping UI snapshot test: neither xvfb-run nor gnome-shell --headless is available");
+        eprintln!(
+            "Skipping UI snapshot test: neither xvfb-run nor gnome-shell --headless is available"
+        );
         return;
     };
 

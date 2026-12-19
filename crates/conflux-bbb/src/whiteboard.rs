@@ -17,32 +17,11 @@ pub struct BbbColor {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BbbWhiteboardShapeKind {
-    Line {
-        x1: f64,
-        y1: f64,
-        x2: f64,
-        y2: f64,
-    },
-    Rectangle {
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-    },
-    Ellipse {
-        cx: f64,
-        cy: f64,
-        rx: f64,
-        ry: f64,
-    },
-    Polyline {
-        points: Vec<(f64, f64)>,
-    },
-    Text {
-        x: f64,
-        y: f64,
-        text: String,
-    },
+    Line { x1: f64, y1: f64, x2: f64, y2: f64 },
+    Rectangle { x: f64, y: f64, w: f64, h: f64 },
+    Ellipse { cx: f64, cy: f64, rx: f64, ry: f64 },
+    Polyline { points: Vec<(f64, f64)> },
+    Text { x: f64, y: f64, text: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,12 +108,7 @@ pub fn parse_tldraw_annotation(
             .and_then(Value::as_str)
             .unwrap_or("black"),
     );
-    let stroke_width = map_tldraw_size(
-        props
-            .get("size")
-            .and_then(Value::as_str)
-            .unwrap_or("m"),
-    );
+    let stroke_width = map_tldraw_size(props.get("size").and_then(Value::as_str).unwrap_or("m"));
 
     let kind = match shape_type {
         "geo" => {

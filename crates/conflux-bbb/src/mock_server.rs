@@ -8,25 +8,25 @@
 //! - Full interactive **Breakout Rooms** (`breakoutRoomCreate`, `breakoutRoomRequestJoinUrl`,
 //!   `breakoutRoomSetTime`, `breakoutRoomSendMessageToAll`, `breakoutRoomEndAll`).
 
+use axum::Json;
+use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
-use axum::Json;
-use axum::Router;
 use base64::Engine as _;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use livekit_protocol as lk;
 use prost::Message as ProstMessage;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{RwLock, broadcast};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -156,7 +156,10 @@ pub async fn start_bbb_mock_server(
         .route("/b/{slug}", get(greenlight_redirect))
         .route("/rooms/{slug}/join", get(|| async { "Greenlight v3 Room" }))
         .route("/api/v1/rooms/{slug}/join.json", post(greenlight_v3_join))
-        .route("/html5client/", get(|| async { "BigBlueButton 3.0+ HTML5" }))
+        .route(
+            "/html5client/",
+            get(|| async { "BigBlueButton 3.0+ HTML5" }),
+        )
         .route("/slides/1.svg", get(serve_demo_slide_svg))
         .route("/graphql", get(graphql_ws_handler))
         .route("/bbb-webrtc-sfu", get(sfu_ws_handler))
@@ -230,11 +233,7 @@ async fn livekit_ws_handler(
         .into_response()
 }
 
-async fn handle_livekit_ws(
-    socket: WebSocket,
-    state: Arc<RwLock<MockRoomState>>,
-    conn_num: usize,
-) {
+async fn handle_livekit_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>, conn_num: usize) {
     let cfg = state.read().await.config.clone();
     let (mut sink, mut stream) = socket.split();
     let join_resp = lk::SignalResponse {
@@ -310,7 +309,9 @@ async fn handle_livekit_ws(
                         timestamp: p.timestamp + 1,
                     })),
                 };
-                let _ = sink.send(Message::Binary(pong.encode_to_vec().into())).await;
+                let _ = sink
+                    .send(Message::Binary(pong.encode_to_vec().into()))
+                    .await;
             }
             lk::signal_request::Message::AddTrack(at) => {
                 let sid = format!("TR_{}", &Uuid::new_v4().to_string()[..8]);
@@ -607,11 +608,16 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
             && let Ok(v) = serde_json::from_str::<Value>(&txt)
             && v.get("type").and_then(Value::as_str) == Some("connection_init")
         {
-            if let Some(n) = v.pointer("/payload/headers/X-ClientName").and_then(Value::as_str) {
+            if let Some(n) = v
+                .pointer("/payload/headers/X-ClientName")
+                .and_then(Value::as_str)
+            {
                 display_name = n.to_string();
             }
             let _ = sink
-                .send(Message::Text(json!({ "type": "connection_ack" }).to_string().into()))
+                .send(Message::Text(
+                    json!({ "type": "connection_ack" }).to_string().into(),
+                ))
                 .await;
             break;
         }

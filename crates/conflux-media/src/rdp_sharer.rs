@@ -15,10 +15,10 @@ use std::net::SocketAddr;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use ironrdp::pdu::PduResult;
 use ironrdp::pdu::gcc::ChannelName;
 use ironrdp::pdu::surface_commands::{FrameAction, FrameMarkerPdu, SurfaceCommand};
-use ironrdp::pdu::PduResult;
-use ironrdp::svc::{impl_as_any, SvcMessage, SvcProcessor};
+use ironrdp::svc::{SvcMessage, SvcProcessor, impl_as_any};
 use ironrdp_server::{
     Acceptor, DesktopSize, DisplayContext, DisplayUpdate, RdpServer, RdpServerDisplay,
     RdpServerDisplayUpdates, ServerResult, StaticChannelFactory,
@@ -74,12 +74,16 @@ impl ScreenCaptureSource {
         Self::from_launch(&launch, width, height)
     }
 
-    fn from_launch(launch: &str, width: u16, height: u16) -> Result<(Self, mpsc::Receiver<RdpFrame>)> {
+    fn from_launch(
+        launch: &str,
+        width: u16,
+        height: u16,
+    ) -> Result<(Self, mpsc::Receiver<RdpFrame>)> {
         gst::init()?;
         let elem = gst::parse::launch(launch)?;
-        let pipeline = elem
-            .downcast::<gst::Pipeline>()
-            .map_err(|_| MediaError::Pipeline("screen capture pipeline is not a gst::Pipeline".into()))?;
+        let pipeline = elem.downcast::<gst::Pipeline>().map_err(|_| {
+            MediaError::Pipeline("screen capture pipeline is not a gst::Pipeline".into())
+        })?;
 
         let sink = pipeline
             .by_name("sink")
@@ -113,8 +117,18 @@ impl ScreenCaptureSource {
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| MediaError::Pipeline(format!("failed to start screen capture: {e}")))?;
-        info!(width, height, "Started RGBA screen capture pipeline for RDP sharing");
-        Ok((Self { pipeline, width, height }, rx))
+        info!(
+            width,
+            height, "Started RGBA screen capture pipeline for RDP sharing"
+        );
+        Ok((
+            Self {
+                pipeline,
+                width,
+                height,
+            },
+            rx,
+        ))
     }
 
     pub fn stop(&self) {
@@ -197,7 +211,8 @@ impl RdpServerDisplayUpdates for SharedDisplayUpdates {
                 for tx in 0..tiles_x {
                     let x0 = tx * TILE_SIZE;
                     let tw = (w - x0).min(TILE_SIZE);
-                    if full_refresh || tile_changed(&self.prev_rgba, &frame.rgba, w, x0, y0, tw, th) {
+                    if full_refresh || tile_changed(&self.prev_rgba, &frame.rgba, w, x0, y0, tw, th)
+                    {
                         dirty_tiles.push((x0, y0, tw, th));
                     }
                 }
@@ -709,8 +724,11 @@ mod tests {
             };
 
             let sharer = spawn_rdp_sharer(s2v_tx, v2s_rx, in_frame_rx, w, h);
-            let (mut out_rx, viewer) =
-                crate::rdp_viewer::spawn_rdp_viewer(v2s_tx, s2v_rx, "127.0.0.1:3389".parse().unwrap());
+            let (mut out_rx, viewer) = crate::rdp_viewer::spawn_rdp_viewer(
+                v2s_tx,
+                s2v_rx,
+                "127.0.0.1:3389".parse().unwrap(),
+            );
 
             let feeder = tokio::spawn(async move {
                 for _ in 0..10 {
@@ -723,10 +741,33 @@ mod tests {
             let mut last = None;
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             while tokio::time::Instant::now() < deadline {
-                if let Ok(Some(f)) = tokio::time::timeout(std::time::Duration::from_millis(500), out_rx.recv()).await {
-                    let max_r = f.rgba.as_chunks::<4>().0.iter().map(|p| p[0]).max().unwrap_or(0);
-                    let max_g = f.rgba.as_chunks::<4>().0.iter().map(|p| p[1]).max().unwrap_or(0);
-                    let max_b = f.rgba.as_chunks::<4>().0.iter().map(|p| p[2]).max().unwrap_or(0);
+                if let Ok(Some(f)) =
+                    tokio::time::timeout(std::time::Duration::from_millis(500), out_rx.recv()).await
+                {
+                    let max_r = f
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|p| p[0])
+                        .max()
+                        .unwrap_or(0);
+                    let max_g = f
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|p| p[1])
+                        .max()
+                        .unwrap_or(0);
+                    let max_b = f
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|p| p[2])
+                        .max()
+                        .unwrap_or(0);
                     last = Some((f.width, f.height, max_r, max_g, max_b));
                     if max_r > 200 && max_g > 200 && max_b > 200 {
                         break;

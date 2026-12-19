@@ -206,7 +206,9 @@ pub fn make_camera_source(device: Option<&str>) -> Result<gst::Element> {
                         .build()
                 })
                 .or_else(|_| gst::ElementFactory::make("autovideosrc").build())
-                .map_err(|_| MediaError::MissingElement("v4l2src / pipewiresrc / autovideosrc".into()))
+                .map_err(|_| {
+                    MediaError::MissingElement("v4l2src / pipewiresrc / autovideosrc".into())
+                })
         }
     }
     #[cfg(target_os = "macos")]

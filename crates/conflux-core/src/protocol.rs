@@ -208,32 +208,11 @@ impl WhiteboardColor {
 /// Protocol-agnostic read-only whiteboard annotation primitive in normalized `0.0..=1.0` slide coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum WhiteboardShapeKind {
-    Line {
-        x1: f64,
-        y1: f64,
-        x2: f64,
-        y2: f64,
-    },
-    Rectangle {
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-    },
-    Ellipse {
-        cx: f64,
-        cy: f64,
-        rx: f64,
-        ry: f64,
-    },
-    Polyline {
-        points: Vec<(f64, f64)>,
-    },
-    Text {
-        x: f64,
-        y: f64,
-        text: String,
-    },
+    Line { x1: f64, y1: f64, x2: f64, y2: f64 },
+    Rectangle { x: f64, y: f64, w: f64, h: f64 },
+    Ellipse { cx: f64, cy: f64, rx: f64, ry: f64 },
+    Polyline { points: Vec<(f64, f64)> },
+    Text { x: f64, y: f64, text: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -302,7 +281,9 @@ pub enum ConferenceEvent {
     StateChanged(ConferenceState),
     ParticipantJoined(ConferenceParticipant),
     ParticipantUpdated(ConferenceParticipant),
-    ParticipantLeft { id: String },
+    ParticipantLeft {
+        id: String,
+    },
     ChatReceived(ConferenceChatMessage),
     TypingStatus {
         participant_name: String,
@@ -365,7 +346,8 @@ pub struct ConferenceMediaBridge {
 
 impl std::fmt::Debug for ConferenceMediaBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConferenceMediaBridge").finish_non_exhaustive()
+        f.debug_struct("ConferenceMediaBridge")
+            .finish_non_exhaustive()
     }
 }
 

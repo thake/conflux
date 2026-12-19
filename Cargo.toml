@@ -45,3 +45,25 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["trace", "cors"] }
+
+# Industry-standard workspace-wide static analysis (convention over configuration).
+# Inherited by every crate via `[lints] workspace = true`.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_must_use = "deny"
+future_incompatible = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+lossy_float_literal = "warn"
+empty_structs_with_brackets = "warn"
+verbose_file_reads = "warn"
+needless_pass_by_ref_mut = "warn"
+inefficient_to_string = "warn"
+explicit_iter_loop = "warn"
+manual_let_else = "warn"
+semicolon_if_nothing_returned = "warn"
+rest_pat_in_fully_bound_structs = "warn"

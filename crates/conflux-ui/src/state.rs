@@ -1,8 +1,5 @@
 use crate::config::UserSettings;
 use crate::presenter_window::PresenterWindow;
-use gtk4::gdk;
-use gtk4::prelude::*;
-use gtk4::{Overlay, Picture, Window};
 use conflux_media::{
     AdaptiveVideoQuality, AudioPipeline, MicLevelMonitor, MultiStreamVideoReceiver, RdpFrame,
     RemoteVideoStream, ScreenCaptureSource, ScreenCastSession, SharedBackgroundEffect,
@@ -10,6 +7,9 @@ use conflux_media::{
     WebRtcVideoSender,
 };
 use conflux_sfb::{MeetingEvent, SrtpKeyMaterial};
+use gtk4::gdk;
+use gtk4::prelude::*;
+use gtk4::{Overlay, Picture, Window};
 use std::collections::HashMap;
 use std::rc::Rc;
 use tracing::{error, info};
@@ -24,13 +24,13 @@ pub(crate) enum LayoutMode {
 }
 
 impl LayoutMode {
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> String {
         match self {
-            LayoutMode::Gallery => "View: Gallery",
-            LayoutMode::Speaker => "View: Speaker",
-            LayoutMode::TopStrip => "View: Top Strip",
-            LayoutMode::SideBySide => "View: Side-by-Side",
-            LayoutMode::Focus => "View: Focus",
+            LayoutMode::Gallery => crate::i18n::tr("view.gallery"),
+            LayoutMode::Speaker => crate::i18n::tr("view.speaker"),
+            LayoutMode::TopStrip => crate::i18n::tr("view.top_strip"),
+            LayoutMode::SideBySide => crate::i18n::tr("view.side_by_side"),
+            LayoutMode::Focus => crate::i18n::tr("view.focus"),
         }
     }
 

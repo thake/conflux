@@ -1,16 +1,16 @@
 use crate::error::{Result, SfbError};
 use crate::media_negotiation::{IceCandidate, MediaRelayAccessToken};
-pub use crate::stun::{build_stun_message, parse_stun_message, ParsedStunMessage};
-use crate::stun::{
-    decode_plain_address, decode_xor_address, decode_xor_address_with_cookie, encode_xor_address,
-    ATTR_ICE_CONTROLLING, ATTR_MESSAGE_INTEGRITY, ATTR_MS_VERSION, ATTR_PRIORITY, ATTR_USERNAME,
-    ATTR_USE_CANDIDATE, ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST, MSG_BINDING_SUCCESS,
-    STUN_MAGIC_COOKIE,
-};
 #[cfg(test)]
 use crate::stun::{ATTR_ERROR_CODE, ATTR_FINGERPRINT};
-use base64::engine::general_purpose::STANDARD as B64;
+use crate::stun::{
+    ATTR_ICE_CONTROLLING, ATTR_MESSAGE_INTEGRITY, ATTR_MS_VERSION, ATTR_PRIORITY,
+    ATTR_USE_CANDIDATE, ATTR_USERNAME, ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST,
+    MSG_BINDING_SUCCESS, STUN_MAGIC_COOKIE, decode_plain_address, decode_xor_address,
+    decode_xor_address_with_cookie, encode_xor_address,
+};
+pub use crate::stun::{ParsedStunMessage, build_stun_message, parse_stun_message};
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use hmac::{Hmac, Mac};
 use md5::{Digest as Md5Digest, Md5};
 use rand::RngCore;
@@ -143,9 +143,9 @@ impl TurnAllocation {
             &attrs,
             Some((&key, self.use_sha256)),
         );
-        sock.send_to(&pkt, self.relay_server)
-            .await
-            .map_err(|e| SfbError::MediaNegotiation(format!("TURN CreatePermission send failed: {e}")))?;
+        sock.send_to(&pkt, self.relay_server).await.map_err(|e| {
+            SfbError::MediaNegotiation(format!("TURN CreatePermission send failed: {e}"))
+        })?;
         Ok(())
     }
 
@@ -315,10 +315,14 @@ pub async fn allocate_turn_udp(
 ) -> Result<TurnAllocation> {
     let server_addr = tokio::net::lookup_host(server_host_port)
         .await
-        .map_err(|e| SfbError::MediaNegotiation(format!("DNS lookup {server_host_port} failed: {e}")))?
+        .map_err(|e| {
+            SfbError::MediaNegotiation(format!("DNS lookup {server_host_port} failed: {e}"))
+        })?
         .find(|a| a.is_ipv4())
         .ok_or_else(|| {
-            SfbError::MediaNegotiation(format!("no IPv4 address for TURN server {server_host_port}"))
+            SfbError::MediaNegotiation(format!(
+                "no IPv4 address for TURN server {server_host_port}"
+            ))
         })?;
 
     let socket = UdpSocket::bind("0.0.0.0:0")
@@ -385,7 +389,12 @@ pub async fn allocate_turn_udp(
         (ATTR_NONCE, nonce.as_bytes().to_vec()),
     ];
     let key = turn_long_term_key(username, &realm, password);
-    let req2 = build_stun_message(MSG_ALLOCATE_REQUEST, tx2, &auth_attrs, Some((&key, use_sha256)));
+    let req2 = build_stun_message(
+        MSG_ALLOCATE_REQUEST,
+        tx2,
+        &auth_attrs,
+        Some((&key, use_sha256)),
+    );
     socket
         .send_to(&req2, server_addr)
         .await
@@ -440,7 +449,9 @@ pub async fn allocate_turn_pseudo_tls(
 ) -> Result<TurnAllocation> {
     let server_addr = tokio::net::lookup_host(server_host_port)
         .await
-        .map_err(|e| SfbError::MediaNegotiation(format!("DNS lookup {server_host_port} failed: {e}")))?
+        .map_err(|e| {
+            SfbError::MediaNegotiation(format!("DNS lookup {server_host_port} failed: {e}"))
+        })?
         .find(|a| a.is_ipv4())
         .ok_or_else(|| {
             SfbError::MediaNegotiation(format!("no IPv4 address for {server_host_port}"))
@@ -448,14 +459,16 @@ pub async fn allocate_turn_pseudo_tls(
 
     let mut tcp = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(server_addr))
         .await
-        .map_err(|_| SfbError::MediaNegotiation(format!("TCP connect timeout to {server_host_port}")))?
+        .map_err(|_| {
+            SfbError::MediaNegotiation(format!("TCP connect timeout to {server_host_port}"))
+        })?
         .map_err(|e| SfbError::MediaNegotiation(format!("TCP connect failed: {e}")))?;
 
     // 1. Send [MS-TURN] Pseudo-TLS ClientHello (cipher 0x0018) and consume ServerHello+ServerHelloDone
     let client_hello = build_pseudo_tls_client_hello();
-    tcp.write_all(&client_hello)
-        .await
-        .map_err(|e| SfbError::MediaNegotiation(format!("Pseudo-TLS ClientHello write failed: {e}")))?;
+    tcp.write_all(&client_hello).await.map_err(|e| {
+        SfbError::MediaNegotiation(format!("Pseudo-TLS ClientHello write failed: {e}"))
+    })?;
 
     let (rec_type, _hello_payload) = read_tls_record(&mut tcp).await?;
     if rec_type != 0x16 {
@@ -469,15 +482,18 @@ pub async fn allocate_turn_pseudo_tls(
     let username_bytes = B64
         .decode(username.trim())
         .unwrap_or_else(|_| username.as_bytes().to_vec());
-    let key = B64
-        .decode(password.trim())
-        .unwrap_or_else(|_| turn_long_term_key(username, "communicationsserver", password).to_vec());
+    let key = B64.decode(password.trim()).unwrap_or_else(|_| {
+        turn_long_term_key(username, "communicationsserver", password).to_vec()
+    });
 
     // 2. Unauthenticated [MS-TURN] Allocate (request MS-VERSION=2 -> HMAC-SHA1 with MD5 key)
     let mut tx1 = [0u8; 16];
     rand::rng().fill_bytes(&mut tx1);
     let init_attrs = vec![
-        (ATTR_MAGIC_COOKIE, MS_TURN_MAGIC_COOKIE.to_be_bytes().to_vec()),
+        (
+            ATTR_MAGIC_COOKIE,
+            MS_TURN_MAGIC_COOKIE.to_be_bytes().to_vec(),
+        ),
         (ATTR_LIFETIME, 600u32.to_be_bytes().to_vec()),
         (ATTR_BANDWIDTH, 100u32.to_be_bytes().to_vec()),
         (ATTR_MS_VERSION, 2u32.to_be_bytes().to_vec()),
@@ -487,8 +503,9 @@ pub async fn allocate_turn_pseudo_tls(
     write_ms_turn_tcp_frame(&mut tcp, 0x02, &req1).await?;
 
     let (_, resp1_bytes) = read_ms_turn_tcp_frame(&mut tcp).await?;
-    let resp1 = parse_ms_turn_message(&resp1_bytes)
-        .ok_or_else(|| SfbError::MediaNegotiation("invalid [MS-TURN] response over TCP 443".into()))?;
+    let resp1 = parse_ms_turn_message(&resp1_bytes).ok_or_else(|| {
+        SfbError::MediaNegotiation("invalid [MS-TURN] response over TCP 443".into())
+    })?;
 
     if resp1.msg_type == MSG_ALLOCATE_SUCCESS {
         let relayed = extract_relayed_addr(&resp1)?;
@@ -517,11 +534,12 @@ pub async fn allocate_turn_pseudo_tls(
     let attr20 = resp1.attr_bytes(0x0014).unwrap_or_default();
     let attr21 = resp1.attr_bytes(0x0015).unwrap_or_default();
     // Detect which one is printable ASCII REALM vs binary NONCE
-    let (realm_bytes, nonce_bytes) = if attr21.iter().all(|b| b.is_ascii_graphic() || *b == b' ') && !attr21.is_empty() {
-        (attr21, attr20)
-    } else {
-        (attr20, attr21)
-    };
+    let (realm_bytes, nonce_bytes) =
+        if attr21.iter().all(|b| b.is_ascii_graphic() || *b == b' ') && !attr21.is_empty() {
+            (attr21, attr20)
+        } else {
+            (attr20, attr21)
+        };
     let realm = String::from_utf8_lossy(&realm_bytes).to_string();
     let nonce = String::from_utf8_lossy(&nonce_bytes).to_string();
     debug!(%realm, nonce_len = nonce_bytes.len(), "Received [MS-TURN] 401 challenge (MS-VERSION=2)");
@@ -539,7 +557,10 @@ pub async fn allocate_turn_pseudo_tls(
     let mut tx2 = [0u8; 16];
     rand::rng().fill_bytes(&mut tx2);
     let mut auth_attrs = vec![
-        (ATTR_MAGIC_COOKIE, MS_TURN_MAGIC_COOKIE.to_be_bytes().to_vec()),
+        (
+            ATTR_MAGIC_COOKIE,
+            MS_TURN_MAGIC_COOKIE.to_be_bytes().to_vec(),
+        ),
         (ATTR_LIFETIME, 600u32.to_be_bytes().to_vec()),
         (ATTR_BANDWIDTH, 100u32.to_be_bytes().to_vec()),
         (ATTR_MS_VERSION, 2u32.to_be_bytes().to_vec()),
@@ -550,7 +571,12 @@ pub async fn allocate_turn_pseudo_tls(
     }
     auth_attrs.push((0x0015, realm_bytes.clone()));
 
-    let req2 = build_ms_turn_message(MSG_ALLOCATE_REQUEST, tx2, &auth_attrs, Some((&md5_key, false)));
+    let req2 = build_ms_turn_message(
+        MSG_ALLOCATE_REQUEST,
+        tx2,
+        &auth_attrs,
+        Some((&md5_key, false)),
+    );
     write_ms_turn_tcp_frame(&mut tcp, 0x02, &req2).await?;
 
     let (_, resp2_bytes) = read_ms_turn_tcp_frame(&mut tcp).await?;
@@ -618,15 +644,18 @@ pub struct MsTurnTcpBridge {
 
 impl MsTurnTcpBridge {
     pub fn is_ice_connected(&self) -> bool {
-        self.ice_connected.load(std::sync::atomic::Ordering::Relaxed)
+        self.ice_connected
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn srtp_tx_count(&self) -> u64 {
-        self.srtp_tx_packets.load(std::sync::atomic::Ordering::Relaxed)
+        self.srtp_tx_packets
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn srtp_rx_count(&self) -> u64 {
-        self.srtp_rx_packets.load(std::sync::atomic::Ordering::Relaxed)
+        self.srtp_rx_packets
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn stop(self) {
@@ -673,7 +702,10 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
             MSG_BINDING_REQUEST,
             init_tid,
             &[
-                (ATTR_USERNAME, format!("{remote_ufrag}:{local_ufrag}").as_bytes().to_vec()),
+                (
+                    ATTR_USERNAME,
+                    format!("{remote_ufrag}:{local_ufrag}").as_bytes().to_vec(),
+                ),
                 (ATTR_PRIORITY, 16777215u32.to_be_bytes().to_vec()),
                 (ATTR_USE_CANDIDATE, Vec::new()),
             ],
@@ -688,7 +720,10 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
             MSG_MS_SEND_REQUEST,
             send_tid,
             &[
-                (ATTR_MAGIC_COOKIE, MS_TURN_MAGIC_COOKIE.to_be_bytes().to_vec()),
+                (
+                    ATTR_MAGIC_COOKIE,
+                    MS_TURN_MAGIC_COOKIE.to_be_bytes().to_vec(),
+                ),
                 (ATTR_DESTINATION_ADDRESS, dest_attr.clone()),
                 (ATTR_DATA, rfc4571_init),
             ],
@@ -705,14 +740,25 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
             .unwrap_or(0);
 
         for (label, msg_type, addr_attr) in [
-            ("SetActiveDest(0x0006, 0x0011 DEST)", 0x0006u16, ATTR_DESTINATION_ADDRESS),
+            (
+                "SetActiveDest(0x0006, 0x0011 DEST)",
+                0x0006u16,
+                ATTR_DESTINATION_ADDRESS,
+            ),
             ("SetActiveDest(0x0006, 0x0012 REMOTE)", 0x0006u16, 0x0012u16),
-            ("Connect(0x0005, 0x0011 DEST)", 0x0005u16, ATTR_DESTINATION_ADDRESS),
+            (
+                "Connect(0x0005, 0x0011 DEST)",
+                0x0005u16,
+                ATTR_DESTINATION_ADDRESS,
+            ),
         ] {
             let mut sad_tid = [0u8; 16];
             rand::rng().fill_bytes(&mut sad_tid);
             let mut sad_attrs = vec![
-                (ATTR_MAGIC_COOKIE, MS_TURN_MAGIC_COOKIE.to_be_bytes().to_vec()),
+                (
+                    ATTR_MAGIC_COOKIE,
+                    MS_TURN_MAGIC_COOKIE.to_be_bytes().to_vec(),
+                ),
                 (addr_attr, dest_attr.clone()),
                 (ATTR_MS_VERSION, 2u32.to_be_bytes().to_vec()),
                 (ATTR_USERNAME, alloc.username_bytes.clone()),
@@ -724,14 +770,18 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
                 sad_attrs.push((0x0015, alloc.realm_bytes.clone()));
             }
             if let Some(mut seq_blob) = alloc.ms_seq_num.clone()
-                && seq_blob.len() == 24 {
-                    seq_counter = seq_counter.wrapping_add(1);
-                    seq_blob[20..24].copy_from_slice(&seq_counter.to_be_bytes());
-                    sad_attrs.push((ATTR_MS_SEQUENCE_NUMBER, seq_blob));
-                }
-            let req = build_ms_turn_message(msg_type, sad_tid, &sad_attrs, Some((&alloc.md5_key, false)));
+                && seq_blob.len() == 24
+            {
+                seq_counter = seq_counter.wrapping_add(1);
+                seq_blob[20..24].copy_from_slice(&seq_counter.to_be_bytes());
+                sad_attrs.push((ATTR_MS_SEQUENCE_NUMBER, seq_blob));
+            }
+            let req =
+                build_ms_turn_message(msg_type, sad_tid, &sad_attrs, Some((&alloc.md5_key, false)));
             let _ = write_ms_turn_tcp_frame(&mut tcp, 0x02, &req).await;
-            match tokio::time::timeout(Duration::from_millis(600), read_ms_turn_tcp_frame(&mut tcp)).await {
+            match tokio::time::timeout(Duration::from_millis(600), read_ms_turn_tcp_frame(&mut tcp))
+                .await
+            {
                 Ok(Ok((ftype, body))) => {
                     if let Some(m) = parse_ms_turn_message(&body) {
                         info!(
@@ -789,7 +839,10 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
                 let mut tid = [0u8; 16];
                 rand::rng().fill_bytes(&mut tid);
                 let attrs = vec![
-                    (ATTR_MAGIC_COOKIE, MS_TURN_MAGIC_COOKIE.to_be_bytes().to_vec()),
+                    (
+                        ATTR_MAGIC_COOKIE,
+                        MS_TURN_MAGIC_COOKIE.to_be_bytes().to_vec(),
+                    ),
                     (ATTR_DESTINATION_ADDRESS, dest_attr.clone()),
                     (ATTR_DATA, rfc4571),
                 ];
@@ -824,10 +877,11 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
             let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
             let mut payload = vec![0u8; len];
             if len > 0
-                && let Err(e) = tcp_rx.read_exact(&mut payload).await {
-                    info!(error = %e, "[MS-TURN] TCP 443 reader body closed");
-                    break;
-                }
+                && let Err(e) = tcp_rx.read_exact(&mut payload).await
+            {
+                info!(error = %e, "[MS-TURN] TCP 443 reader body closed");
+                break;
+            }
 
             if logged_frames < 5 {
                 logged_frames += 1;
@@ -860,7 +914,10 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
                     }
                 })
             } else {
-                info!(ftype = format_args!("0x{:02x}", ftype), len, "[MS-TURN] unknown TCP 443 frame");
+                info!(
+                    ftype = format_args!("0x{:02x}", ftype),
+                    len, "[MS-TURN] unknown TCP 443 frame"
+                );
                 None
             };
 
@@ -909,7 +966,10 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
                                 }
                             }
                             other => {
-                                info!(msg_type = format_args!("0x{:04x}", other), "Inbound STUN over TCP 443");
+                                info!(
+                                    msg_type = format_args!("0x{:04x}", other),
+                                    "Inbound STUN over TCP 443"
+                                );
                             }
                         }
                     }
@@ -1008,7 +1068,9 @@ async fn read_ms_turn_tcp_frame<S: AsyncReadExt + Unpin>(stream: &mut S) -> Resu
     tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut hdr))
         .await
         .map_err(|_| SfbError::MediaNegotiation("[MS-TURN] TCP read timeout".into()))?
-        .map_err(|e| SfbError::MediaNegotiation(format!("[MS-TURN] TCP header read failed: {e}")))?;
+        .map_err(|e| {
+            SfbError::MediaNegotiation(format!("[MS-TURN] TCP header read failed: {e}"))
+        })?;
 
     let frame_type = hdr[0];
     let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
@@ -1017,7 +1079,9 @@ async fn read_ms_turn_tcp_frame<S: AsyncReadExt + Unpin>(stream: &mut S) -> Resu
         tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut payload))
             .await
             .map_err(|_| SfbError::MediaNegotiation("[MS-TURN] TCP body timeout".into()))?
-            .map_err(|e| SfbError::MediaNegotiation(format!("[MS-TURN] TCP body read failed: {e}")))?;
+            .map_err(|e| {
+                SfbError::MediaNegotiation(format!("[MS-TURN] TCP body read failed: {e}"))
+            })?;
     }
     Ok((frame_type, payload))
 }
@@ -1147,7 +1211,9 @@ fn extract_relayed_addr(msg: &ParsedStunMessage) -> Result<SocketAddr> {
                 .find(|(t, _)| *t == 0x0001)
                 .and_then(|(_, v)| decode_plain_address(v))
         })
-        .ok_or_else(|| SfbError::MediaNegotiation("TURN Allocate missing XOR-RELAYED-ADDRESS".into()))
+        .ok_or_else(|| {
+            SfbError::MediaNegotiation("TURN Allocate missing XOR-RELAYED-ADDRESS".into())
+        })
 }
 
 fn extract_mapped_addr(msg: &ParsedStunMessage) -> Option<SocketAddr> {
@@ -1186,7 +1252,12 @@ mod tests {
         let parsed = parse_stun_message(&pkt).unwrap();
         assert_eq!(parsed.msg_type, MSG_ALLOCATE_REQUEST);
         assert_eq!(extract_relayed_addr(&parsed).unwrap(), peer);
-        assert!(parsed.attrs.iter().any(|(t, _)| *t == ATTR_MESSAGE_INTEGRITY));
+        assert!(
+            parsed
+                .attrs
+                .iter()
+                .any(|(t, _)| *t == ATTR_MESSAGE_INTEGRITY)
+        );
         assert!(parsed.attrs.iter().any(|(t, _)| *t == ATTR_FINGERPRINT));
     }
 
@@ -1219,7 +1290,9 @@ mod tests {
                 ],
                 None,
             );
-            write_ms_turn_tcp_frame(&mut sock, 0x02, &resp1).await.unwrap();
+            write_ms_turn_tcp_frame(&mut sock, 0x02, &resp1)
+                .await
+                .unwrap();
 
             let (rt2, b2) = read_ms_turn_tcp_frame(&mut sock).await.unwrap();
             assert_eq!(rt2, 0x02);
@@ -1234,7 +1307,9 @@ mod tests {
                 &[(ATTR_XOR_RELAYED_ADDRESS, encode_xor_address(relayed))],
                 None,
             );
-            write_ms_turn_tcp_frame(&mut sock, 0x02, &resp2).await.unwrap();
+            write_ms_turn_tcp_frame(&mut sock, 0x02, &resp2)
+                .await
+                .unwrap();
         });
 
         let alloc = allocate_turn_pseudo_tls(&addr.to_string(), "guest", "pass")
@@ -1282,7 +1357,8 @@ mod tests {
             let (n3, src3) = server_sock.recv_from(&mut buf).await.unwrap();
             let send_ind = parse_stun_message(&buf[..n3]).unwrap();
             assert_eq!(send_ind.msg_type, MSG_SEND_INDICATION);
-            let data_ind = build_stun_message(MSG_DATA_INDICATION, send_ind.tx_id, &send_ind.attrs, None);
+            let data_ind =
+                build_stun_message(MSG_DATA_INDICATION, send_ind.tx_id, &send_ind.attrs, None);
             server_sock.send_to(&data_ind, src3).await.unwrap();
         });
 

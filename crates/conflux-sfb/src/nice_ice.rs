@@ -1,6 +1,6 @@
 use crate::error::{Result, SfbError};
 use crate::media_negotiation::MediaRelayAccessToken;
-use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -163,9 +163,10 @@ extern "C" fn on_candidate_gathering_done(
     );
     if done >= state.expected_streams
         && let Ok(mut guard) = state.gathering_done.lock()
-            && let Some(tx) = guard.take() {
-                let _ = tx.send(());
-            }
+        && let Some(tx) = guard.take()
+    {
+        let _ = tx.send(());
+    }
 }
 
 extern "C" fn on_component_state_changed(
@@ -221,12 +222,18 @@ extern "C" fn on_nice_recv(
             let n = cb.video_rtcp_rx_packets.fetch_add(1, Ordering::Relaxed);
             if n < 5 && data.len() >= 8 {
                 let pt = data[1];
-                info!(pkt_idx = n, len = data.len(), rtcp_pt = pt, "libnice inbound VIDEO SRTCP packet");
+                info!(
+                    pkt_idx = n,
+                    len = data.len(),
+                    rtcp_pt = pt,
+                    "libnice inbound VIDEO SRTCP packet"
+                );
             }
             if let Ok(guard) = cb.video_rtcp_gst_rx_addr.lock()
-                && let Some(target) = *guard {
-                    let _ = cb.fwd_sock.send_to(data, target);
-                }
+                && let Some(target) = *guard
+            {
+                let _ = cb.fwd_sock.send_to(data, target);
+            }
         }
         return;
     }
@@ -239,23 +246,37 @@ extern "C" fn on_nice_recv(
         if n < 3 && data.len() >= 12 {
             let pt = data[1] & 0x7F;
             let seq = u16::from_be_bytes([data[2], data[3]]);
-            info!(pkt_idx = n, len = data.len(), pt, seq, "libnice inbound VIDEO SRTP packet");
+            info!(
+                pkt_idx = n,
+                len = data.len(),
+                pt,
+                seq,
+                "libnice inbound VIDEO SRTP packet"
+            );
         }
         if let Ok(guard) = cb.video_gst_rx_addr.lock()
-            && let Some(target) = *guard {
-                let _ = cb.fwd_sock.send_to(data, target);
-            }
+            && let Some(target) = *guard
+        {
+            let _ = cb.fwd_sock.send_to(data, target);
+        }
     } else {
         let n = cb.srtp_rx_packets.fetch_add(1, Ordering::Relaxed);
         if n < 3 && data.len() >= 12 {
             let pt = data[1] & 0x7F;
             let seq = u16::from_be_bytes([data[2], data[3]]);
-            info!(pkt_idx = n, len = data.len(), pt, seq, "libnice inbound AUDIO SRTP packet");
+            info!(
+                pkt_idx = n,
+                len = data.len(),
+                pt,
+                seq,
+                "libnice inbound AUDIO SRTP packet"
+            );
         }
         if let Ok(guard) = cb.gst_rx_addr.lock()
-            && let Some(target) = *guard {
-                let _ = cb.fwd_sock.send_to(data, target);
-            }
+            && let Some(target) = *guard
+        {
+            let _ = cb.fwd_sock.send_to(data, target);
+        }
     }
 }
 
@@ -301,15 +322,16 @@ impl NiceIceSession {
             for r in &tok.relays {
                 let target = format!("{}:{}", r.host_name, r.tcp_port.unwrap_or(443));
                 if let Ok(mut addrs) = tokio::net::lookup_host(&target).await
-                    && let Some(v4) = addrs.find(|a| a.is_ipv4()) {
-                        resolved_relays.push((
-                            v4.ip().to_string(),
-                            r.udp_port,
-                            r.tcp_port,
-                            tok.username.clone(),
-                            tok.password.clone(),
-                        ));
-                    }
+                    && let Some(v4) = addrs.find(|a| a.is_ipv4())
+                {
+                    resolved_relays.push((
+                        v4.ip().to_string(),
+                        r.udp_port,
+                        r.tcp_port,
+                        tok.username.clone(),
+                        tok.password.clone(),
+                    ));
+                }
             }
         }
 
@@ -627,7 +649,11 @@ impl NiceIceSession {
                 offer.push_str(l);
                 offer.push_str("\r\n");
             }
-            let dir_line = if video_recvonly { "a=recvonly" } else { "a=sendrecv" };
+            let dir_line = if video_recvonly {
+                "a=recvonly"
+            } else {
+                "a=sendrecv"
+            };
             offer.push_str(&format!(
                 "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{vid_key}|2^31|1:1\r\n\
                  a=rtpmap:122 X-H264UC/90000\r\n\
@@ -671,8 +697,7 @@ impl NiceIceSession {
 
     fn extract_stream_candidates(&self, sid: c_uint) -> Result<GatheredStreamSdp> {
         let stream_sdp = unsafe {
-            let ptr =
-                nice_agent_generate_local_stream_sdp(self.agent as *mut NiceAgent, sid, 1);
+            let ptr = nice_agent_generate_local_stream_sdp(self.agent as *mut NiceAgent, sid, 1);
             if ptr.is_null() {
                 return Err(SfbError::MediaNegotiation(
                     "nice_agent_generate_local_stream_sdp returned NULL".into(),
@@ -734,9 +759,7 @@ impl NiceIceSession {
             .find(|h| h.0 == 2 && h.2 == preferred_host_ip)
             .or_else(|| udp_hosts.iter().find(|h| h.0 == 2));
 
-        let origin_ip = host_rtp
-            .map(|h| h.2.clone())
-            .unwrap_or(preferred_host_ip);
+        let origin_ip = host_rtp.map(|h| h.2.clone()).unwrap_or(preferred_host_ip);
         let rtp_port = host_rtp
             .map(|h| h.3.clone())
             .unwrap_or_else(|| "50004".into());
@@ -843,11 +866,9 @@ impl NiceIceSession {
         }
         self.apply_remote_section(vid_sid, remote_sdp, "video")?;
 
-        let gst_bridge_sock = UdpSocket::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| {
-                SfbError::MediaNegotiation(format!("nice video gst bridge bind failed: {e}"))
-            })?;
+        let gst_bridge_sock = UdpSocket::bind("127.0.0.1:0").await.map_err(|e| {
+            SfbError::MediaNegotiation(format!("nice video gst bridge bind failed: {e}"))
+        })?;
         let gst_tx_target = gst_bridge_sock
             .local_addr()
             .map_err(|e| SfbError::MediaNegotiation(e.to_string()))?;
@@ -928,7 +949,10 @@ impl NiceIceSession {
                             )
                         };
                         if sent > 0 {
-                            info!(len = n, "Sent outbound VIDEO SRTCP packet via libnice component 2");
+                            info!(
+                                len = n,
+                                "Sent outbound VIDEO SRTCP packet via libnice component 2"
+                            );
                         }
                     }
                     Ok(_) => {}
@@ -1210,8 +1234,14 @@ mod tests {
 
         let audio_rx: SocketAddr = "127.0.0.1:54398".parse().unwrap();
         let video_rx: SocketAddr = "127.0.0.1:54399".parse().unwrap();
-        let audio_tx = session.start_media_bridge(remote_sdp, audio_rx).await.unwrap();
-        let video_tx = session.start_video_bridge(remote_sdp, video_rx).await.unwrap();
+        let audio_tx = session
+            .start_media_bridge(remote_sdp, audio_rx)
+            .await
+            .unwrap();
+        let video_tx = session
+            .start_video_bridge(remote_sdp, video_rx)
+            .await
+            .unwrap();
         assert_eq!(audio_tx.ip().to_string(), "127.0.0.1");
         assert_eq!(video_tx.ip().to_string(), "127.0.0.1");
     }

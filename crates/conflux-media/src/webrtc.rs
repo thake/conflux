@@ -12,8 +12,8 @@ use gstreamer_app as gst_app;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
@@ -241,8 +241,9 @@ impl WebRtcHandle {
             })
             .await
             .map_err(|_| MediaError::Pipeline("WebRTC peer task is not running".into()))?;
-        rx.await
-            .map_err(|_| MediaError::Pipeline("WebRTC peer closed before answering re-offer".into()))?
+        rx.await.map_err(|_| {
+            MediaError::Pipeline("WebRTC peer closed before answering re-offer".into())
+        })?
     }
 
     /// Adds a new outbound `SendOnly` video track on the existing connected PeerConnection
@@ -262,8 +263,9 @@ impl WebRtcHandle {
             })
             .await
             .map_err(|_| MediaError::Pipeline("WebRTC peer task is not running".into()))?;
-        rx.await
-            .map_err(|_| MediaError::Pipeline("WebRTC peer closed before creating re-offer".into()))?
+        rx.await.map_err(|_| {
+            MediaError::Pipeline("WebRTC peer closed before creating re-offer".into())
+        })?
     }
 
     /// Applies the remote SDP answer to a mid-call offer created by [`Self::add_video_track`].
@@ -324,16 +326,19 @@ impl WebRtcPeer {
         let local_ip = discover_local_ip(cfg.bind_addr);
         let local_addr = SocketAddr::new(local_ip, raw_local.port());
 
-        let bwe_enabled = cfg.enable_bwe
-            && cfg.video
-            && cfg.direction != WebRtcDirection::RecvOnly;
-        let quality = cfg
-            .quality
-            .unwrap_or_else(|| Arc::new(AdaptiveVideoQuality::new(AdaptiveBitrateConfig::webrtc_camera())));
+        let bwe_enabled = cfg.enable_bwe && cfg.video && cfg.direction != WebRtcDirection::RecvOnly;
+        let quality = cfg.quality.unwrap_or_else(|| {
+            Arc::new(AdaptiveVideoQuality::new(
+                AdaptiveBitrateConfig::webrtc_camera(),
+            ))
+        });
         let mut builder = Rtc::builder().set_fingerprint_verification(cfg.verify_fingerprint);
         if bwe_enabled {
             builder = builder.enable_bwe(Some(Bitrate::bps(u64::from(
-                quality.config().start_bps.saturating_add(quality.config().audio_reserve_bps),
+                quality
+                    .config()
+                    .start_bps
+                    .saturating_add(quality.config().audio_reserve_bps),
             ))));
         }
         if cfg.opus_vp8_only {
@@ -412,9 +417,7 @@ impl WebRtcPeer {
         let has_unsupported_hash = offer_sdp.lines().any(|l| {
             let t = l.trim();
             t.starts_with("a=fingerprint:")
-                && !t
-                    .to_ascii_lowercase()
-                    .starts_with("a=fingerprint:sha-256 ")
+                && !t.to_ascii_lowercase().starts_with("a=fingerprint:sha-256 ")
         });
         let mut rtc = Rtc::builder()
             .set_fingerprint_verification(!has_unsupported_hash)
@@ -565,8 +568,12 @@ impl WebRtcPeer {
                             }
                             Event::EgressBitrateEstimate(bwe_kind) => {
                                 let est = match bwe_kind {
-                                    BweKind::Twcc { estimate, .. } => Some(("TWCC", estimate.as_u64())),
-                                    BweKind::Remb { estimate, .. } => Some(("REMB", estimate.as_u64())),
+                                    BweKind::Twcc { estimate, .. } => {
+                                        Some(("TWCC", estimate.as_u64()))
+                                    }
+                                    BweKind::Remb { estimate, .. } => {
+                                        Some(("REMB", estimate.as_u64()))
+                                    }
                                     _ => None,
                                 };
                                 if let Some((source, egress_bps)) = est {
@@ -602,7 +609,8 @@ impl WebRtcPeer {
                                         self.video_mid.get_or_insert(m.mid);
                                         video_mids.insert(m.mid);
                                         if let Some(mut writer) = self.rtc.writer(m.mid) {
-                                            let _ = writer.request_keyframe(None, KeyframeRequestKind::Pli);
+                                            let _ = writer
+                                                .request_keyframe(None, KeyframeRequestKind::Pli);
                                         }
                                     }
                                 }
@@ -1477,9 +1485,18 @@ mod tests {
             }
         }
         assert!(handle_a.is_connected() && handle_b.is_connected());
-        assert!(sender.sent_frame_count() >= 5, "GStreamer VP8 sender produced no frames");
-        assert!(handle_a.tx_video_count() >= 5, "str0m writer did not send VP8 frames");
-        assert!(received_frames.len() >= 5, "Answerer did not receive VP8 frames");
+        assert!(
+            sender.sent_frame_count() >= 5,
+            "GStreamer VP8 sender produced no frames"
+        );
+        assert!(
+            handle_a.tx_video_count() >= 5,
+            "str0m writer did not send VP8 frames"
+        );
+        assert!(
+            received_frames.len() >= 5,
+            "Answerer did not receive VP8 frames"
+        );
         assert!(
             received_frames
                 .iter()
@@ -1535,7 +1552,9 @@ mod tests {
         let (answerer, answer_sdp) = WebRtcPeer::accept_offer(&offer_sdp, loopback)
             .await
             .expect("accept initial offer");
-        offerer.apply_answer(&answer_sdp).expect("apply initial answer");
+        offerer
+            .apply_answer(&answer_sdp)
+            .expect("apply initial answer");
 
         let handle_a = offerer.start();
         let mut handle_b = answerer.start();
@@ -1554,7 +1573,10 @@ mod tests {
             .add_video_track("conflux-screen-stream", "conflux-screen-1")
             .await
             .expect("add second video track");
-        assert_ne!(cam_mid, screen_mid, "screenshare must allocate a distinct mid");
+        assert_ne!(
+            cam_mid, screen_mid,
+            "screenshare must allocate a distinct mid"
+        );
         let reanswer_sdp = handle_b
             .accept_reoffer(reoffer_sdp)
             .await
@@ -1671,9 +1693,7 @@ mod tests {
             while let Ok((n, _)) = pa_rx.recv_from(&mut buf).await {
                 let pct = drop_ab.load(Ordering::Relaxed);
                 // RFC 5761 RTP/RTCP demux: RTP has byte[0] in 128..192 and PT outside 200..207
-                let is_rtp = n >= 12
-                    && (buf[0] & 0xC0) == 0x80
-                    && !(200..=207).contains(&buf[1]);
+                let is_rtp = n >= 12 && (buf[0] & 0xC0) == 0x80 && !(200..=207).contains(&buf[1]);
                 if is_rtp && pct > 0 {
                     seq = seq.wrapping_add(1);
                     if (seq * 37) % 100 < pct {
@@ -1696,15 +1716,71 @@ mod tests {
         let mut handle_b = answerer.start();
         let quality = handle_a.quality();
 
-        // Drain inbound video on answerer so TWCC feedback keeps flowing cleanly
+        // Real headless GStreamer VP8 decoder on the remote receiving peer (`answerer`) so we
+        // verify that valid, non-black video frames are continuously received and decoded on
+        // the other end across all 3 phases: Baseline (Good) -> Degraded (Adapted) -> Recovered (Good).
+        let rx_pipeline = gst::parse::launch(
+            "appsrc name=rxsrc is-live=true do-timestamp=true format=time caps=video/x-vp8 ! \
+             vp8dec ! videoconvert ! video/x-raw,format=RGBA ! \
+             appsink name=rxsink sync=false max-buffers=4 drop=true",
+        )
+        .expect("build remote VP8 decoder pipeline")
+        .downcast::<gst::Pipeline>()
+        .expect("remote VP8 decoder is Pipeline");
+        let rx_appsrc = rx_pipeline
+            .by_name("rxsrc")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let rx_appsink = rx_pipeline
+            .by_name("rxsink")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        let rx_decoded_frames = Arc::new(AtomicU64::new(0));
+        let rx_non_black_frames = Arc::new(AtomicU64::new(0));
+        let rx_dec_cb = Arc::clone(&rx_decoded_frames);
+        let rx_nb_cb = Arc::clone(&rx_non_black_frames);
+        rx_appsink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |appsink| {
+                    let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                    let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
+                    // Verify actual rendered non-black pixel energy (RGB channels non-zero)
+                    let non_zero_rgb = map
+                        .as_slice()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .step_by(32)
+                        .any(|px| px[0] > 16 || px[1] > 16 || px[2] > 16);
+                    rx_dec_cb.fetch_add(1, Ordering::Relaxed);
+                    if non_zero_rgb {
+                        rx_nb_cb.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        rx_pipeline
+            .set_state(gst::State::Playing)
+            .expect("start remote VP8 decoder pipeline");
+
+        // Feed inbound VP8 frames from answerer into the real remote GStreamer VP8 decoder
         let rx_drain = tokio::spawn(async move {
-            let mut count = 0u64;
+            let mut pts_ms = 0u64;
             while let Some(s) = handle_b.inbound_rx.recv().await {
                 if s.kind == WebRtcMediaKind::Video {
-                    count += 1;
+                    let mut buf = gst::Buffer::from_slice(s.data);
+                    if let Some(b) = buf.get_mut() {
+                        b.set_pts(gst::ClockTime::from_mseconds(pts_ms));
+                        b.set_duration(gst::ClockTime::from_mseconds(50));
+                    }
+                    pts_ms = pts_ms.saturating_add(50);
+                    let _ = rx_appsrc.push_buffer(buf);
                 }
             }
-            count
         });
 
         let sender = crate::WebRtcVideoSender::start(
@@ -1720,59 +1796,112 @@ mod tests {
         sender.set_keyframe_flag(handle_a.keyframe_flag());
         sender.set_quality_controller(Arc::clone(&quality));
 
-        // Phase 1: Wait for DTLS-SRTP + clean TWCC flow
-        let conn_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        // Phase 1 (Good Baseline): Wait for DTLS-SRTP + remote VP8 decoder receiving valid frames
+        let conn_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < conn_deadline
-            && (!handle_a.is_connected() || sender.sent_frame_count() < 15)
+            && (!handle_a.is_connected()
+                || sender.sent_frame_count() < 15
+                || rx_non_black_frames.load(Ordering::Relaxed) < 5)
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(handle_a.is_connected(), "proxied WebRTC peer did not connect");
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            handle_a.is_connected(),
+            "proxied WebRTC peer did not connect"
+        );
+        let rx_p1 = rx_decoded_frames.load(Ordering::Relaxed);
+        let nb_p1 = rx_non_black_frames.load(Ordering::Relaxed);
+        assert!(
+            rx_p1 >= 5 && nb_p1 >= 5,
+            "Phase 1: Remote VP8 decoder should decode >= 5 non-black baseline frames (decoded={rx_p1}, non_black={nb_p1})"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
         let baseline_bps = sender.current_bitrate_bps();
 
-        // Phase 2: Inject severe 40% RTP packet loss -> str0m goog_cc TWCC/LossBasedBweV2 backs off!
-        drop_rtp_pct.store(40, Ordering::Relaxed);
+        // Phase 2 (Congestion / Degraded Quality): Inject 50% RTP packet loss -> str0m goog_cc backs off!
+        drop_rtp_pct.store(50, Ordering::Relaxed);
         let mut degraded_bps = baseline_bps;
-        let drop_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let drop_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while tokio::time::Instant::now() < drop_deadline {
             tokio::time::sleep(Duration::from_millis(150)).await;
             let cur = sender.current_bitrate_bps();
             if cur < degraded_bps {
                 degraded_bps = cur;
             }
-            if degraded_bps <= (baseline_bps * 75) / 100 {
+            if degraded_bps <= (baseline_bps * 85) / 100
+                && baseline_bps.saturating_sub(degraded_bps) >= 60_000
+            {
                 break;
             }
         }
         assert!(
-            degraded_bps < baseline_bps,
-            "Expected str0m BWE to reduce live vp8enc bitrate under 40% packet loss (baseline={baseline_bps}, min={degraded_bps}, target={})",
+            degraded_bps <= (baseline_bps * 85) / 100
+                && baseline_bps.saturating_sub(degraded_bps) >= 60_000,
+            "Expected str0m BWE to reduce live vp8enc bitrate by >=15% (>=60 kbps) under 50% packet loss (baseline={baseline_bps}, min={degraded_bps}, target={})",
             quality.target_bps()
         );
+        // Confirm the adapted low-bitrate video stream is ACTUALLY received & decoded on the other end!
+        // Lower loss slightly to 15% (realistic degraded link after backoff) and verify fresh decoded frames arrive.
+        drop_rtp_pct.store(15, Ordering::Relaxed);
+        let rx_before_adapted = rx_decoded_frames.load(Ordering::Relaxed);
+        let nb_before_adapted = rx_non_black_frames.load(Ordering::Relaxed);
+        let adapted_rx_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < adapted_rx_deadline
+            && rx_non_black_frames.load(Ordering::Relaxed) < nb_before_adapted + 3
+        {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        let rx_p2 = rx_decoded_frames.load(Ordering::Relaxed);
+        let nb_p2 = rx_non_black_frames.load(Ordering::Relaxed);
+        assert!(
+            rx_p2 >= rx_before_adapted + 3 && nb_p2 >= nb_before_adapted + 3,
+            "Phase 2: Remote VP8 decoder should continue decoding adapted-quality frames during congestion (before={rx_before_adapted}, after={rx_p2}, non_black_delta={})",
+            nb_p2.saturating_sub(nb_before_adapted)
+        );
 
-        // Phase 3: Clear packet loss -> str0m BWE probes and recovers bitrate upward!
+        // Phase 3 (Full-Round Recovery back to Good Quality): Clear packet loss -> BWE recovers!
         drop_rtp_pct.store(0, Ordering::Relaxed);
         let mut recovered_bps = degraded_bps;
-        let rec_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let rec_deadline = tokio::time::Instant::now() + Duration::from_secs(14);
         while tokio::time::Instant::now() < rec_deadline {
             tokio::time::sleep(Duration::from_millis(150)).await;
             let cur = sender.current_bitrate_bps();
             if cur > recovered_bps {
                 recovered_bps = cur;
             }
-            if recovered_bps > degraded_bps + 40_000 {
+            if recovered_bps >= degraded_bps + 60_000
+                && quality.tier() == crate::VideoQualityTier::High
+            {
                 break;
             }
         }
         assert!(
-            recovered_bps > degraded_bps,
-            "Expected str0m BWE to recover live vp8enc bitrate after loss cleared (degraded={degraded_bps}, recovered={recovered_bps})"
+            recovered_bps >= degraded_bps + 60_000
+                && quality.tier() == crate::VideoQualityTier::High,
+            "Phase 3: Expected full-round BWE recovery back to High quality (>= degraded+60k) after loss cleared (baseline={baseline_bps}, degraded={degraded_bps}, recovered={recovered_bps}, tier={:?})",
+            quality.tier()
+        );
+        // Verify remote VP8 decoder receives & decodes fresh recovered good-quality frames!
+        let rx_before_rec = rx_decoded_frames.load(Ordering::Relaxed);
+        let nb_before_rec = rx_non_black_frames.load(Ordering::Relaxed);
+        let rec_rx_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < rec_rx_deadline
+            && rx_non_black_frames.load(Ordering::Relaxed) < nb_before_rec + 5
+        {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let rx_p3 = rx_decoded_frames.load(Ordering::Relaxed);
+        let nb_p3 = rx_non_black_frames.load(Ordering::Relaxed);
+        assert!(
+            rx_p3 >= rx_before_rec + 5 && nb_p3 >= nb_before_rec + 5,
+            "Phase 3: Remote VP8 decoder should decode >= 5 fresh non-black frames after quality recovers (before={rx_before_rec}, after={rx_p3}, non_black_delta={})",
+            nb_p3.saturating_sub(nb_before_rec)
         );
 
         drop(sender);
         handle_a.stop();
         rx_drain.abort();
+        let _ = rx_pipeline.set_state(gst::State::Null);
         fwd_ab.abort();
         fwd_ba.abort();
     }

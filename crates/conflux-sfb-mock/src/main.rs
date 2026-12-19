@@ -1,8 +1,8 @@
 use clap::Parser;
 use conflux_sfb_mock::demo_bot::{
-    prepare_demo_appsharing, spawn_demo_media_bot, spawn_demo_screenshare_bot, DemoBotConfig,
+    DemoBotConfig, prepare_demo_appsharing, spawn_demo_media_bot, spawn_demo_screenshare_bot,
 };
-use conflux_sfb_mock::{start_mock_server, MockServerConfig};
+use conflux_sfb_mock::{MockServerConfig, start_mock_server};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,8 +43,7 @@ struct Args {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 

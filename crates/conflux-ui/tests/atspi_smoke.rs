@@ -300,7 +300,9 @@ fn headless_atspi_accessibility_smoke_test() {
         return;
     };
     let Some(headless) = common::HeadlessDisplay::start() else {
-        eprintln!("Skipping AT-SPI2 smoke test: neither xvfb-run nor gnome-shell --headless is available");
+        eprintln!(
+            "Skipping AT-SPI2 smoke test: neither xvfb-run nor gnome-shell --headless is available"
+        );
         return;
     };
 

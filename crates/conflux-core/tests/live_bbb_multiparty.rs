@@ -16,14 +16,14 @@
 use conflux_core::bbb_backend::BbbBackend;
 use conflux_core::{ConferenceEvent, MeetingBackend, WebRtcMediaCommand};
 use conflux_media::webrtc::{
-    decode_opus_packets_rms, decode_video_frames_to_png, SyntheticWebRtcProducer, WebRtcMediaKind,
-    WebRtcOutboundSample,
+    SyntheticWebRtcProducer, WebRtcMediaKind, WebRtcOutboundSample, decode_opus_packets_rms,
+    decode_video_frames_to_png,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 
 type VideoBuckets = HashMap<String, (String, Vec<Vec<u8>>)>;
 
@@ -73,7 +73,10 @@ impl TestPeer {
                 break;
             }
         }
-        assert!(media_ready, "[{name}] BBB media bridge did not become ready");
+        assert!(
+            media_ready,
+            "[{name}] BBB media bridge did not become ready"
+        );
 
         let bridge = backend
             .start_webrtc_media()
@@ -141,15 +144,9 @@ impl TestPeer {
 
     async fn set_mic(&mut self, unmuted: bool) {
         if unmuted && self.audio_producer.is_none() {
-            let prod = SyntheticWebRtcProducer::start(
-                self.outbound_tx.clone(),
-                true,
-                false,
-                640,
-                480,
-                20,
-            )
-            .expect("audio producer");
+            let prod =
+                SyntheticWebRtcProducer::start(self.outbound_tx.clone(), true, false, 640, 480, 20)
+                    .expect("audio producer");
             self.audio_producer = Some(prod);
         }
         let _ = self
@@ -234,7 +231,13 @@ impl TestPeer {
             }
             let safe: String = format!("{}_{}_{}_{}", tag, self.name, idx, key)
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .collect();
             let png = out_dir.join(format!("{safe}.png"));
             if let Ok((w, h, n_dec, luma)) = decode_video_frames_to_png(codec, frames, &png)
@@ -273,9 +276,9 @@ impl TestPeer {
 
 fn has_live_track_matching(tracks: &[DecodedTrack], needle: &str) -> bool {
     let n = needle.to_ascii_lowercase();
-    tracks
-        .iter()
-        .any(|t| t.key.to_ascii_lowercase().contains(&n) && t.decoded_frames > 0 && t.mean_luma > 3.0)
+    tracks.iter().any(|t| {
+        t.key.to_ascii_lowercase().contains(&n) && t.decoded_frames > 0 && t.mean_luma > 3.0
+    })
 }
 
 fn has_live_screenshare(tracks: &[DecodedTrack]) -> bool {
@@ -290,8 +293,9 @@ fn has_live_screenshare(tracks: &[DecodedTrack]) -> bool {
 async fn live_bbb_multiparty_toggle_matrix() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,conflux_bbb=info,conflux_core=info,conflux_media=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "info,conflux_bbb=info,conflux_core=info,conflux_media=info".into()
+            }),
         )
         .try_init();
 
@@ -302,8 +306,7 @@ async fn live_bbb_multiparty_toggle_matrix() {
     let url_carol = std::env::var("CONFLUX_MP_URL_CAROL").expect("set CONFLUX_MP_URL_CAROL");
     let url_dave = std::env::var("CONFLUX_MP_URL_DAVE").expect("set CONFLUX_MP_URL_DAVE");
     let out_dir = PathBuf::from(
-        std::env::var("CONFLUX_MP_OUT_DIR")
-            .unwrap_or_else(|_| "/tmp/conflux-multiparty".into()),
+        std::env::var("CONFLUX_MP_OUT_DIR").unwrap_or_else(|_| "/tmp/conflux-multiparty".into()),
     );
     let _ = std::fs::create_dir_all(&out_dir);
 
@@ -349,7 +352,9 @@ async fn live_bbb_multiparty_toggle_matrix() {
     }
     println!("[MP][S1] PASS: All 3 participants decoded audio + both remote webcams!");
 
-    println!("\n[MP] === SCENARIO 2: Audio Mute/Unmute Toggle Cycle (ON -> OFF -> ON) w/ Video Active ===");
+    println!(
+        "\n[MP] === SCENARIO 2: Audio Mute/Unmute Toggle Cycle (ON -> OFF -> ON) w/ Video Active ==="
+    );
     alice.set_mic(false).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     alice.set_mic(true).await;
@@ -377,7 +382,9 @@ async fn live_bbb_multiparty_toggle_matrix() {
     }
     println!("[MP][S2] PASS: Audio mute/unmute cycle preserved live audio & video!");
 
-    println!("\n[MP] === SCENARIO 3: Video Toggle Cycle (ON -> OFF -> ON -> OFF -> ON, NO screenshare) ===");
+    println!(
+        "\n[MP] === SCENARIO 3: Video Toggle Cycle (ON -> OFF -> ON -> OFF -> ON, NO screenshare) ==="
+    );
     for cycle in 1..=2 {
         alice.set_camera(false, "smpte").await;
         tokio::time::sleep(Duration::from_millis(2200)).await;
@@ -385,7 +392,9 @@ async fn live_bbb_multiparty_toggle_matrix() {
         carol.reset_rx().await;
         tokio::time::sleep(Duration::from_millis(1500)).await;
         for peer in [&bob, &carol] {
-            let v_off = peer.decode_video_tracks(&out_dir, &format!("s3_off_{cycle}")).await;
+            let v_off = peer
+                .decode_video_tracks(&out_dir, &format!("s3_off_{cycle}"))
+                .await;
             assert!(
                 !has_live_track_matching(&v_off, "Alice"),
                 "[S3 cycle {cycle}] {} still received frames from Alice while camera was OFF! got={v_off:?}",
@@ -398,7 +407,9 @@ async fn live_bbb_multiparty_toggle_matrix() {
         carol.reset_rx().await;
         tokio::time::sleep(Duration::from_secs(5)).await;
         for peer in [&bob, &carol] {
-            let v_on = peer.decode_video_tracks(&out_dir, &format!("s3_on_{cycle}")).await;
+            let v_on = peer
+                .decode_video_tracks(&out_dir, &format!("s3_on_{cycle}"))
+                .await;
             println!(
                 "[MP][S3 cycle {cycle}] {} RX after Alice cam re-enable: {:?}",
                 peer.name, v_on
@@ -412,7 +423,9 @@ async fn live_bbb_multiparty_toggle_matrix() {
     }
     println!("[MP][S3] PASS: 2x Camera OFF -> ON cycles recovered cleanly for all receivers!");
 
-    println!("\n[MP] === SCENARIO 4: Screen Share WITH Active Camera (Cam ON -> Start SS -> Stop SS -> Cam ON) ===");
+    println!(
+        "\n[MP] === SCENARIO 4: Screen Share WITH Active Camera (Cam ON -> Start SS -> Stop SS -> Cam ON) ==="
+    );
     alice.set_screenshare(true, "smpte").await;
     bob.reset_rx().await;
     carol.reset_rx().await;
@@ -452,7 +465,9 @@ async fn live_bbb_multiparty_toggle_matrix() {
     }
     println!("[MP][S4] PASS: Cam ON -> Screen Share -> Stop SS -> Cam ON worked cleanly!");
 
-    println!("\n[MP] === SCENARIO 5: Screen Share WITHOUT Camera (Cam OFF -> SS #1 -> Stop -> SS #2) ===");
+    println!(
+        "\n[MP] === SCENARIO 5: Screen Share WITHOUT Camera (Cam OFF -> SS #1 -> Stop -> SS #2) ==="
+    );
     bob.set_camera(false, "checkers-8").await;
     tokio::time::sleep(Duration::from_millis(1800)).await;
 
@@ -462,7 +477,9 @@ async fn live_bbb_multiparty_toggle_matrix() {
         carol.reset_rx().await;
         tokio::time::sleep(Duration::from_secs(6)).await;
         for peer in [&alice, &carol] {
-            let v_ss = peer.decode_video_tracks(&out_dir, &format!("s5_ss_{ss_round}")).await;
+            let v_ss = peer
+                .decode_video_tracks(&out_dir, &format!("s5_ss_{ss_round}"))
+                .await;
             println!(
                 "[MP][S5 round {ss_round}] {} RX during Bob SS (Cam OFF): {:?}",
                 peer.name, v_ss
@@ -480,7 +497,9 @@ async fn live_bbb_multiparty_toggle_matrix() {
     }
     println!("[MP][S5] PASS: Cam OFF -> SS #1 -> Stop -> SS #2 worked cleanly!");
 
-    println!("\n[MP] === SCENARIO 6: Mid-Call Leave (Carol) + Late Joiner (Dave) w/ Active Cam + SS + Audio ===");
+    println!(
+        "\n[MP] === SCENARIO 6: Mid-Call Leave (Carol) + Late Joiner (Dave) w/ Active Cam + SS + Audio ==="
+    );
     carol.leave().await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
@@ -507,7 +526,9 @@ async fn live_bbb_multiparty_toggle_matrix() {
         has_live_screenshare(&d_tracks),
         "[S6] Late-joiner Dave did NOT decode Bob's active Screen Share! got={d_tracks:?}"
     );
-    println!("[MP][S6] PASS: Late-joiner Dave discovered & decoded active Audio + Alice Cam + Bob Screen Share!");
+    println!(
+        "[MP][S6] PASS: Late-joiner Dave discovered & decoded active Audio + Alice Cam + Bob Screen Share!"
+    );
 
     // Clean teardown
     dave.leave().await;
@@ -523,8 +544,9 @@ async fn live_bbb_multiparty_toggle_matrix() {
 async fn live_bbb_mp_browser_peer() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,conflux_bbb=info,conflux_core=info,conflux_media=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "info,conflux_bbb=info,conflux_core=info,conflux_media=info".into()
+            }),
         )
         .try_init();
 

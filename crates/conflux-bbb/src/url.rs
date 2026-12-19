@@ -21,8 +21,8 @@ pub struct BbbMeetingUrl {
 impl BbbMeetingUrl {
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
-        let parsed = Url::parse(trimmed)
-            .map_err(|e| BbbError::InvalidUrl(format!("{trimmed}: {e}")))?;
+        let parsed =
+            Url::parse(trimmed).map_err(|e| BbbError::InvalidUrl(format!("{trimmed}: {e}")))?;
         let scheme = parsed.scheme();
         if scheme != "http" && scheme != "https" {
             return Err(BbbError::InvalidUrl(format!(
@@ -33,10 +33,7 @@ impl BbbMeetingUrl {
             .host_str()
             .ok_or_else(|| BbbError::InvalidUrl("missing host".into()))?
             .to_string();
-        let port_part = parsed
-            .port()
-            .map(|p| format!(":{p}"))
-            .unwrap_or_default();
+        let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
         let origin = format!("{scheme}://{host}{port_part}");
         let ws_scheme = if scheme == "https" { "wss" } else { "ws" };
         let ws_graphql_url = format!("{ws_scheme}://{host}{port_part}/graphql");
@@ -51,11 +48,20 @@ impl BbbMeetingUrl {
 
         let path = parsed.path();
         let room_slug = if let Some(rest) = path.strip_prefix("/b/") {
-            rest.split('/').next().filter(|s| !s.is_empty()).map(str::to_string)
+            rest.split('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
         } else if let Some(rest) = path.strip_prefix("/rooms/") {
-            rest.split('/').next().filter(|s| !s.is_empty()).map(str::to_string)
+            rest.split('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
         } else if let Some(rest) = path.strip_prefix("/demo/") {
-            rest.split('/').next().filter(|s| !s.is_empty()).map(str::to_string)
+            rest.split('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
         } else {
             None
         };
@@ -97,9 +103,7 @@ impl BbbMeetingUrl {
         if lower.contains("/b/") || lower.contains("/rooms/") || lower.contains("/demo/") {
             return 85;
         }
-        if (lower.contains("bbb.") || lower.contains("bigbluebutton"))
-            && Self::parse(raw).is_ok()
-        {
+        if (lower.contains("bbb.") || lower.contains("bigbluebutton")) && Self::parse(raw).is_ok() {
             return 75;
         }
         0
@@ -112,10 +116,9 @@ mod tests {
 
     #[test]
     fn parses_bbb_html5_session_token_and_greenlight_urls() {
-        let u1 = BbbMeetingUrl::parse(
-            "https://bbb.example.org/html5client/?sessionToken=abc123xyz",
-        )
-        .unwrap();
+        let u1 =
+            BbbMeetingUrl::parse("https://bbb.example.org/html5client/?sessionToken=abc123xyz")
+                .unwrap();
         assert_eq!(u1.host, "bbb.example.org");
         assert_eq!(u1.session_token.as_deref(), Some("abc123xyz"));
         assert_eq!(u1.ws_graphql_url, "wss://bbb.example.org/graphql");

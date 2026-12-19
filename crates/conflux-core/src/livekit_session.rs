@@ -16,9 +16,9 @@ use conflux_media::webrtc::{
 use conflux_media::{AdaptiveBitrateConfig, AdaptiveVideoQuality};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tracing::{debug, info, warn};
 
 /// Active LiveKit WebRTC media session backed by pure-Rust `conflux-livekit` + `str0m`.
@@ -49,8 +49,10 @@ impl LiveKitSession {
         let pending_pub_candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let pending_sub_candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let (inbound_media_tx, _) = broadcast::channel::<WebRtcInboundSample>(512);
-        let track_labels: Arc<RwLock<HashMap<String, String>>> = Arc::new(RwLock::new(HashMap::new()));
-        let mid_labels: Arc<RwLock<HashMap<String, String>>> = Arc::new(RwLock::new(HashMap::new()));
+        let track_labels: Arc<RwLock<HashMap<String, String>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let mid_labels: Arc<RwLock<HashMap<String, String>>> =
+            Arc::new(RwLock::new(HashMap::new()));
         let active_video_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         {
             let mut tl = track_labels.write().await;
@@ -113,7 +115,8 @@ impl LiveKitSession {
                             for ended_mid in inactive_mids {
                                 if active.remove(&ended_mid) {
                                     ml.remove(&ended_mid);
-                                    let _ = inbound_tx_bg.send(WebRtcInboundSample::video_ended(ended_mid));
+                                    let _ = inbound_tx_bg
+                                        .send(WebRtcInboundSample::video_ended(ended_mid));
                                 }
                             }
                         }
@@ -134,7 +137,8 @@ impl LiveKitSession {
                                     tokio::spawn(async move {
                                         while let Some(mut sample) = sub_rx.recv().await {
                                             if sample.label.is_none()
-                                                && let Some(lbl) = ml_fwd.read().await.get(&sample.mid)
+                                                && let Some(lbl) =
+                                                    ml_fwd.read().await.get(&sample.mid)
                                             {
                                                 sample.label = Some(lbl.clone());
                                             }
@@ -157,7 +161,10 @@ impl LiveKitSession {
                         drop(guard);
                         match answer_res {
                             Ok(answer_sdp) => {
-                                info!(offer_id = id, "Sending str0m SDP Answer to LiveKit Subscriber");
+                                info!(
+                                    offer_id = id,
+                                    "Sending str0m SDP Answer to LiveKit Subscriber"
+                                );
                                 if let Err(e) = client_bg.send_answer(&answer_sdp, id).await {
                                     warn!(error = %e, "Failed to send LiveKit Subscriber Answer");
                                 }
@@ -388,7 +395,9 @@ impl LiveKitSession {
             }
         })
         .await
-        .map_err(|_| CoreError::Media("Timed out waiting for LiveKit Publisher SDP Answer".into()))??;
+        .map_err(|_| {
+            CoreError::Media("Timed out waiting for LiveKit Publisher SDP Answer".into())
+        })??;
 
         peer.apply_answer(&answer_sdp)
             .map_err(|e| CoreError::Media(e.to_string()))?;
@@ -478,7 +487,9 @@ impl LiveKitSession {
             }
         })
         .await
-        .map_err(|_| CoreError::Media("Timed out waiting for LiveKit ScreenShare Answer".into()))??;
+        .map_err(|_| {
+            CoreError::Media("Timed out waiting for LiveKit ScreenShare Answer".into())
+        })??;
 
         let pub_guard = self.publisher.lock().await;
         if let Some(handle) = pub_guard.as_ref() {
@@ -555,7 +566,9 @@ impl LiveKitSession {
             }
         })
         .await
-        .map_err(|_| CoreError::Media("Timed out waiting for LiveKit Publisher SDP Answer".into()))??;
+        .map_err(|_| {
+            CoreError::Media("Timed out waiting for LiveKit Publisher SDP Answer".into())
+        })??;
 
         peer.apply_answer(&answer_sdp)
             .map_err(|e| CoreError::Media(e.to_string()))?;
@@ -596,9 +609,7 @@ fn parse_livekit_video_mids(sdp: &str) -> (Vec<(String, String)>, Vec<String>) {
                  cur_inactive: &mut bool,
                  active: &mut Vec<(String, String)>,
                  inactive: &mut Vec<String>| {
-        if in_video
-            && let Some(mid) = cur_mid.take()
-        {
+        if in_video && let Some(mid) = cur_mid.take() {
             if *cur_inactive {
                 inactive.push(mid);
             } else if let Some(tid) = cur_track.take() {

@@ -1,4 +1,4 @@
-use crate::theme::{avatar_color_class, initials_for, set_dock_btn_state, DockStyle};
+use crate::theme::{DockStyle, avatar_color_class, initials_for, set_dock_btn_state};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{Box as GtkBox, Button, Label, Orientation, Separator, Stack};
@@ -131,10 +131,7 @@ pub(crate) fn linkify_pango_markup(text: &str) -> String {
     out
 }
 
-pub(crate) fn update_typing_label(
-    lbl: &Label,
-    typing_users: &HashMap<String, std::time::Instant>,
-) {
+pub(crate) fn update_typing_label(lbl: &Label, typing_users: &HashMap<String, std::time::Instant>) {
     if typing_users.is_empty() {
         lbl.set_visible(false);
         lbl.set_text("");
@@ -250,7 +247,10 @@ mod tests {
     fn rejects_non_http_uri_schemes_in_chat_links() {
         let input = "Do not open file:///etc/passwd or ssh://attacker.example/box";
         let out = linkify_pango_markup(input);
-        assert!(!out.contains("<a href="), "dangerous scheme linkified: {out}");
+        assert!(
+            !out.contains("<a href="),
+            "dangerous scheme linkified: {out}"
+        );
         assert!(out.contains("file:///etc/passwd"));
     }
 }

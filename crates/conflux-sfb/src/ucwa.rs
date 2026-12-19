@@ -3,13 +3,13 @@ use crate::error::{Result, SfbError};
 use crate::media_negotiation::{
     MediaNegotiationRequest, MediaNegotiationResponse, MediaPolicies, MediaRelayAccessToken,
 };
-use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use chrono::Utc;
 use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::OnceLock;
 use tracing::{debug, info, warn};
 use url::Url;
@@ -101,9 +101,10 @@ impl UcwaClient {
 
         for val in resp.headers().get_all(reqwest::header::WWW_AUTHENTICATE) {
             if let Ok(s) = val.to_str()
-                && let Some(challenge) = parse_msrtcoauth_header(s) {
-                    return Ok(challenge);
-                }
+                && let Some(challenge) = parse_msrtcoauth_header(s)
+            {
+                return Ok(challenge);
+            }
         }
 
         Err(SfbError::Ucwa(format!(
@@ -198,43 +199,44 @@ impl UcwaClient {
                     .and_then(Value::as_str)
                     .and_then(|h| resolve_href(&origin, h)),
                 comm.get("etag").and_then(Value::as_str),
-            ) {
-                let mut put_body = serde_json::Map::new();
-                if let Some(obj) = comm.as_object() {
-                    for (k, v) in obj {
-                        if k != "_links" && k != "_embedded" {
-                            put_body.insert(k.clone(), v.clone());
-                        }
+            )
+        {
+            let mut put_body = serde_json::Map::new();
+            if let Some(obj) = comm.as_object() {
+                for (k, v) in obj {
+                    if k != "_links" && k != "_embedded" {
+                        put_body.insert(k.clone(), v.clone());
                     }
-                }
-                put_body.insert("supportedMessageFormats".into(), json!(["Plain"]));
-                put_body.insert(
-                    "supportedModalities".into(),
-                    json!(["Messaging", "Audio", "Video", "ApplicationSharing"]),
-                );
-                put_body.insert("videoBasedScreenSharing".into(), json!("Disabled"));
-                let put_resp = self
-                    .http
-                    .put(&comm_href)
-                    .bearer_auth(&token.access_token)
-                    .header(reqwest::header::ACCEPT, "application/json")
-                    .header("X-MS-Namespace", "internal")
-                    .header(reqwest::header::IF_MATCH, format!("\"{etag}\""))
-                    .json(&Value::Object(put_body))
-                    .send()
-                    .await;
-                match put_resp {
-                    Ok(r) if r.status().is_success() => {
-                        info!("Enabled UCWA supportedModalities (including ApplicationSharing)");
-                    }
-                    Ok(r) => {
-                        let st = r.status();
-                        let txt = r.text().await.unwrap_or_default();
-                        warn!(status = %st, body = %txt, "PUT communication supportedModalities returned non-2xx");
-                    }
-                    Err(e) => warn!(error = %e, "PUT communication supportedModalities failed"),
                 }
             }
+            put_body.insert("supportedMessageFormats".into(), json!(["Plain"]));
+            put_body.insert(
+                "supportedModalities".into(),
+                json!(["Messaging", "Audio", "Video", "ApplicationSharing"]),
+            );
+            put_body.insert("videoBasedScreenSharing".into(), json!("Disabled"));
+            let put_resp = self
+                .http
+                .put(&comm_href)
+                .bearer_auth(&token.access_token)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .header("X-MS-Namespace", "internal")
+                .header(reqwest::header::IF_MATCH, format!("\"{etag}\""))
+                .json(&Value::Object(put_body))
+                .send()
+                .await;
+            match put_resp {
+                Ok(r) if r.status().is_success() => {
+                    info!("Enabled UCWA supportedModalities (including ApplicationSharing)");
+                }
+                Ok(r) => {
+                    let st = r.status();
+                    let txt = r.text().await.unwrap_or_default();
+                    warn!(status = %st, body = %txt, "PUT communication supportedModalities returned non-2xx");
+                }
+                Err(e) => warn!(error = %e, "PUT communication supportedModalities failed"),
+            }
+        }
 
         let app_self_url = extract_link(&body, &["self"], &origin)
             .ok_or_else(|| SfbError::Ucwa("UCWA application missing _links.self.href".into()))?;
@@ -441,23 +443,20 @@ impl UcwaClient {
                                 {
                                     discovered_application_sharing_url = Some(as_href);
                                 }
-                                if let Some(mods) = res
-                                    .get("activeModalities")
-                                    .and_then(Value::as_array)
+                                if let Some(mods) =
+                                    res.get("activeModalities").and_then(Value::as_array)
                                     && mods
                                         .iter()
                                         .any(|m| m.as_str() == Some("ApplicationSharing"))
-                                    {
-                                        events.push(MeetingEvent::ScreenShareStarted {
-                                            presenter_id: "presenter".into(),
-                                            presenter_name: "Presenter".into(),
-                                        });
-                                    }
+                                {
+                                    events.push(MeetingEvent::ScreenShareStarted {
+                                        presenter_id: "presenter".into(),
+                                        presenter_name: "Presenter".into(),
+                                    });
+                                }
 
-                                let state = res
-                                    .get("state")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default();
+                                let state =
+                                    res.get("state").and_then(Value::as_str).unwrap_or_default();
                                 match state {
                                     "InLobby" | "Connecting" => {
                                         let msg = res
@@ -547,7 +546,9 @@ impl UcwaClient {
                                     let reason = av.get("reason");
                                     if state.eq_ignore_ascii_case("Failed") || reason.is_some() {
                                         warn!(rel, state, ?reason, "UCWA audioVideo status/error");
-                                    } else if rel == "audioVideo" && state.eq_ignore_ascii_case("Connected") {
+                                    } else if rel == "audioVideo"
+                                        && state.eq_ignore_ascii_case("Connected")
+                                    {
                                         info!(rel, state, "UCWA audioVideo Connected resource");
                                     } else {
                                         info!(rel, state, "UCWA audioVideo state update");
@@ -570,15 +571,17 @@ impl UcwaClient {
                                 if let Some(ans_href) = av
                                     .pointer("/_links/mediaAnswer/href")
                                     .and_then(Value::as_str)
-                                    && let Some(sdp) = decode_data_uri_sdp(ans_href) {
-                                        events.push(MeetingEvent::AudioVideoNegotiated {
-                                            sdp_answer: sdp,
-                                        });
-                                    }
+                                    && let Some(sdp) = decode_data_uri_sdp(ans_href)
+                                {
+                                    events.push(MeetingEvent::AudioVideoNegotiated {
+                                        sdp_answer: sdp,
+                                    });
+                                }
                             }
                         }
                         "participant" | "localParticipant" | "attendee" | "leader" => {
-                            let in_rel = ev.pointer("/in/rel").and_then(Value::as_str).unwrap_or("");
+                            let in_rel =
+                                ev.pointer("/in/rel").and_then(Value::as_str).unwrap_or("");
                             if in_rel == "typingParticipants" {
                                 continue;
                             }
@@ -599,8 +602,10 @@ impl UcwaClient {
                                 } else {
                                     events.push(MeetingEvent::ParticipantJoined(p));
                                 }
-                            } else if let Some(title) =
-                                ev.pointer("/link/title").and_then(Value::as_str).filter(|s| !s.is_empty())
+                            } else if let Some(title) = ev
+                                .pointer("/link/title")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
                             {
                                 // Real SfB 2019 often sends link-only participant events with `link.title` and `in.rel`
                                 let role = match in_rel {
@@ -629,23 +634,33 @@ impl UcwaClient {
                                 .unwrap_or("");
                             // Parent participant href is `.../participants/<id>` (strip `/video` suffix)
                             let participant_id = pv
-                                .and_then(|v| v.pointer("/_links/participant/href").and_then(Value::as_str))
+                                .and_then(|v| {
+                                    v.pointer("/_links/participant/href")
+                                        .and_then(Value::as_str)
+                                })
                                 .unwrap_or_else(|| href.trim_end_matches("/video"))
                                 .to_string();
                             let display_name = pv
-                                .and_then(|v| v.pointer("/_links/participant/title").and_then(Value::as_str))
+                                .and_then(|v| {
+                                    v.pointer("/_links/participant/title")
+                                        .and_then(Value::as_str)
+                                })
                                 .map(str::to_string);
                             let msi = pv.and_then(|v| {
                                 v.get("sourceId")
                                     .or_else(|| v.get("videoSourceId"))
                                     .and_then(|s| {
-                                        s.as_u64()
-                                            .and_then(|n| u32::try_from(n).ok())
-                                            .or_else(|| s.as_str().and_then(|t| t.parse::<u32>().ok()))
+                                        s.as_u64().and_then(|n| u32::try_from(n).ok()).or_else(
+                                            || s.as_str().and_then(|t| t.parse::<u32>().ok()),
+                                        )
                                     })
                             });
                             let dir = pv
-                                .and_then(|v| v.get("videoDirection").or_else(|| v.get("direction")).and_then(Value::as_str))
+                                .and_then(|v| {
+                                    v.get("videoDirection")
+                                        .or_else(|| v.get("direction"))
+                                        .and_then(Value::as_str)
+                                })
                                 .unwrap_or("");
                             let active = ev_type != "deleted"
                                 && (dir.eq_ignore_ascii_case("SendOnly")
@@ -662,9 +677,10 @@ impl UcwaClient {
                         }
                         "message" => {
                             if let Some(mv) = embedded.and_then(|e| e.get("message"))
-                                && let Some(chat) = parse_chat_message(mv, self_display_name) {
-                                    events.push(MeetingEvent::ChatReceived(chat));
-                                }
+                                && let Some(chat) = parse_chat_message(mv, self_display_name)
+                            {
+                                events.push(MeetingEvent::ChatReceived(chat));
+                            }
                         }
                         "applicationSharing"
                         | "applicationSharingInvitation"
@@ -686,7 +702,12 @@ impl UcwaClient {
                                 if let Some(state) = asv.get("state").and_then(Value::as_str) {
                                     let reason = asv.get("reason");
                                     if state.eq_ignore_ascii_case("Failed") || reason.is_some() {
-                                        warn!(rel, state, ?reason, "UCWA applicationSharing status/error");
+                                        warn!(
+                                            rel,
+                                            state,
+                                            ?reason,
+                                            "UCWA applicationSharing status/error"
+                                        );
                                     } else {
                                         info!(rel, state, "UCWA applicationSharing state update");
                                     }
@@ -735,11 +756,12 @@ impl UcwaClient {
                                 if let Some(ans_href) = asv
                                     .pointer("/_links/mediaAnswer/href")
                                     .and_then(Value::as_str)
-                                    && let Some(sdp) = decode_data_uri_sdp(ans_href) {
-                                        events.push(MeetingEvent::ApplicationSharingNegotiated {
-                                            sdp_answer: sdp,
-                                        });
-                                    }
+                                    && let Some(sdp) = decode_data_uri_sdp(ans_href)
+                                {
+                                    events.push(MeetingEvent::ApplicationSharingNegotiated {
+                                        sdp_answer: sdp,
+                                    });
+                                }
                             }
                         }
                         _ => {}
@@ -810,7 +832,11 @@ impl UcwaClient {
         token: &str,
         sdp_offer: &str,
     ) -> Result<()> {
-        let sep = if renegotiations_url.contains('?') { '&' } else { '?' };
+        let sep = if renegotiations_url.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
         let url = format!("{renegotiations_url}{sep}operationId={}", Uuid::new_v4());
         let resp = self
             .http
@@ -879,7 +905,11 @@ impl UcwaClient {
         token: &str,
         sdp_offer: &str,
     ) -> Result<()> {
-        let sep = if renegotiations_url.contains('?') { '&' } else { '?' };
+        let sep = if renegotiations_url.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
         let url = format!("{renegotiations_url}{sep}operationId={}", Uuid::new_v4());
         let resp = self
             .http
@@ -1118,11 +1148,17 @@ impl UcwaClient {
             allow_ip_audio: raw
                 .get("allowIPAudio")
                 .or_else(|| raw.get("audio"))
-                .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("Enabled")))),
+                .and_then(|v| {
+                    v.as_bool()
+                        .or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("Enabled")))
+                }),
             allow_ip_video: raw
                 .get("allowIPVideo")
                 .or_else(|| raw.get("video"))
-                .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("Enabled")))),
+                .and_then(|v| {
+                    v.as_bool()
+                        .or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("Enabled")))
+                }),
             max_video_rate_allowed: raw
                 .get("maxVideoRateAllowed")
                 .and_then(Value::as_str)
@@ -1297,13 +1333,19 @@ fn parse_chat_message(v: &Value, self_display_name: &str) -> Option<ChatMessage>
     let sender_name = v
         .get("senderName")
         .and_then(Value::as_str)
-        .or_else(|| v.pointer("/_links/participant/title").and_then(Value::as_str))
+        .or_else(|| {
+            v.pointer("/_links/participant/title")
+                .and_then(Value::as_str)
+        })
         .unwrap_or("Participant")
         .to_string();
     let sender_id = v
         .get("senderId")
         .and_then(Value::as_str)
-        .or_else(|| v.pointer("/_links/participant/href").and_then(Value::as_str))
+        .or_else(|| {
+            v.pointer("/_links/participant/href")
+                .and_then(Value::as_str)
+        })
         .unwrap_or("unknown")
         .to_string();
     let is_self = v
@@ -1344,7 +1386,10 @@ mod tests {
     fn parses_real_msrtcoauth_header() {
         let hdr = r#"MsRtcOAuth href="https://webext.example.com/WebTicket/oauthtoken",grant_type="urn:microsoft.rtc:anonmeeting""#;
         let parsed = parse_msrtcoauth_header(hdr).unwrap();
-        assert_eq!(parsed.token_url, "https://webext.example.com/WebTicket/oauthtoken");
+        assert_eq!(
+            parsed.token_url,
+            "https://webext.example.com/WebTicket/oauthtoken"
+        );
         assert_eq!(parsed.grant_type, "urn:microsoft.rtc:anonmeeting");
     }
 
@@ -1379,12 +1424,16 @@ mod tests {
         );
 
         // Empty payload and malformed non-data URI
-        assert_eq!(decode_data_uri_text("data:text/plain;charset=utf-8,").as_deref(), Some(""));
+        assert_eq!(
+            decode_data_uri_text("data:text/plain;charset=utf-8,").as_deref(),
+            Some("")
+        );
         assert_eq!(decode_data_uri_text("not-a-data-uri"), None);
     }
 
     #[tokio::test]
-    async fn polls_real_sfb_event_batch_for_video_msi_typing_participants_screenshare_and_lobby_denied() {
+    async fn polls_real_sfb_event_batch_for_video_msi_typing_participants_screenshare_and_lobby_denied()
+     {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -1540,7 +1589,11 @@ mod tests {
         )));
         assert!(batch.events.iter().any(|e| matches!(
             e,
-            MeetingEvent::ParticipantVideoChanged { video_msi: Some(4828), active: true, .. }
+            MeetingEvent::ParticipantVideoChanged {
+                video_msi: Some(4828),
+                active: true,
+                ..
+            }
         )));
         assert!(batch.events.iter().any(|e| matches!(
             e,
@@ -1554,10 +1607,12 @@ mod tests {
             e,
             MeetingEvent::ScreenShareStarted { presenter_name, .. } if presenter_name == "Anna Weber"
         )));
-        assert!(batch.events.iter().any(|e| matches!(
-            e,
-            MeetingEvent::ScreenShareStopped { .. }
-        )));
+        assert!(
+            batch
+                .events
+                .iter()
+                .any(|e| matches!(e, MeetingEvent::ScreenShareStopped { .. }))
+        );
         assert!(batch.events.iter().any(|e| matches!(
             e,
             MeetingEvent::ApplicationSharingNegotiated { sdp_answer } if sdp_answer.contains("m=applicationsharing")

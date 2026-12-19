@@ -1,16 +1,16 @@
 //! Reusable mock LiveKit RTC server speaking real `livekit-protocol` protobuf over `/rtc`.
 
+use axum::Router;
 use axum::extract::ws::{Message as WsMessage, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use axum::routing::get;
-use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use livekit_protocol as lk;
 use prost::Message as ProstMessage;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
 

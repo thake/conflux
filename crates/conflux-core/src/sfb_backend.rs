@@ -223,11 +223,7 @@ impl MeetingBackend for SfbBackend {
             .server_fqdn
             .clone()
             .unwrap_or_else(|| report.meeting_url.host.clone());
-        let build = report
-            .launcher
-            .server_build
-            .as_deref()
-            .unwrap_or("unknown");
+        let build = report.launcher.server_build.as_deref().unwrap_or("unknown");
         let summary = format!(
             "SfB 2019 {} ({}) | valid={} | LWA={} | organizer={}",
             host,

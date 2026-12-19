@@ -1,13 +1,13 @@
 use crate::error::{Result, SfbError};
 use crate::stun::{
-    build_stun_message, encode_xor_address, parse_stun_message, ATTR_ICE_CONTROLLING,
-    ATTR_PRIORITY, ATTR_USERNAME, ATTR_USE_CANDIDATE, ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST,
-    MSG_BINDING_SUCCESS,
+    ATTR_ICE_CONTROLLING, ATTR_PRIORITY, ATTR_USE_CANDIDATE, ATTR_USERNAME,
+    ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST, MSG_BINDING_SUCCESS, build_stun_message,
+    encode_xor_address, parse_stun_message,
 };
 use rand::RngCore;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -196,13 +196,14 @@ pub async fn spawn_ice_tcp_srtp_bridge(
 ) -> Result<IceSrtpBridge> {
     let stream = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(remote_tcp_peer))
         .await
-        .map_err(|_| SfbError::MediaNegotiation(format!("ICE-TCP connect timeout to {remote_tcp_peer}")))?
-        .map_err(|e| SfbError::MediaNegotiation(format!("ICE-TCP connect to {remote_tcp_peer} failed: {e}")))?;
+        .map_err(|_| {
+            SfbError::MediaNegotiation(format!("ICE-TCP connect timeout to {remote_tcp_peer}"))
+        })?
+        .map_err(|e| {
+            SfbError::MediaNegotiation(format!("ICE-TCP connect to {remote_tcp_peer} failed: {e}"))
+        })?;
 
-    let advertised_udp_port = stream
-        .local_addr()
-        .map(|a| a.port())
-        .unwrap_or(0);
+    let advertised_udp_port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
     let _ = stream.set_nodelay(true);
     info!(%remote_tcp_peer, "Connected TCP socket to SfB Edge tcp-pass candidate");
 
@@ -232,8 +233,7 @@ pub async fn spawn_ice_tcp_srtp_bridge(
                 continue;
             }
             let len_hdr = (frame.len() as u16).to_be_bytes();
-            if tcp_tx.write_all(&len_hdr).await.is_err()
-                || tcp_tx.write_all(&frame).await.is_err()
+            if tcp_tx.write_all(&len_hdr).await.is_err() || tcp_tx.write_all(&frame).await.is_err()
             {
                 break;
             }
@@ -436,7 +436,9 @@ mod tests {
                 &[(ATTR_XOR_MAPPED_ADDRESS, encode_xor_address(peer))],
                 Some((b"remotePwd12345678901234", false)),
             );
-            sock.write_all(&(resp.len() as u16).to_be_bytes()).await.unwrap();
+            sock.write_all(&(resp.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
             sock.write_all(&resp).await.unwrap();
 
             // 2. Echo framed SRTP packet back
@@ -446,7 +448,9 @@ mod tests {
                 let mut fbody = vec![0u8; flen];
                 sock.read_exact(&mut fbody).await.unwrap();
                 if fbody[0] >= 128 {
-                    sock.write_all(&(fbody.len() as u16).to_be_bytes()).await.unwrap();
+                    sock.write_all(&(fbody.len() as u16).to_be_bytes())
+                        .await
+                        .unwrap();
                     sock.write_all(&fbody).await.unwrap();
                     break;
                 }

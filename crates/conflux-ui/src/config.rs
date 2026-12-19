@@ -20,6 +20,7 @@ pub struct UserSettings {
     pub breakout_default_rooms: u32,
     pub breakout_default_minutes: u32,
     pub presenter_window_on_share: bool,
+    pub language: String,
     pub background_effect: String,
     pub recent_meetings: Vec<String>,
 }
@@ -39,6 +40,7 @@ impl Default for UserSettings {
             breakout_default_rooms: 15,
             breakout_default_minutes: 15,
             presenter_window_on_share: true,
+            language: "auto".to_string(),
             background_effect: "off".to_string(),
             recent_meetings: Vec::new(),
         }
@@ -105,7 +107,8 @@ impl UserSettings {
             std::fs::rename(&tmp_path, &path)
         })();
         #[cfg(not(unix))]
-        let write_res = std::fs::write(&tmp_path, json).and_then(|_| std::fs::rename(&tmp_path, &path));
+        let write_res =
+            std::fs::write(&tmp_path, json).and_then(|_| std::fs::rename(&tmp_path, &path));
         if let Err(e) = write_res {
             tracing::warn!(error = %e, path = %path.display(), "Failed to save settings.json");
         }
@@ -117,7 +120,8 @@ impl UserSettings {
             return;
         }
         let clean = redact_url_secrets(trimmed);
-        self.recent_meetings.retain(|u| !u.eq_ignore_ascii_case(&clean));
+        self.recent_meetings
+            .retain(|u| !u.eq_ignore_ascii_case(&clean));
         self.recent_meetings.insert(0, clean);
         self.recent_meetings.truncate(MAX_RECENT_MEETINGS);
     }
@@ -209,10 +213,9 @@ mod tests {
         assert_eq!(partial.breakout_default_minutes, 15);
 
         // Forward compatibility: unknown future fields do not break deserialization
-        let future: UserSettings = serde_json::from_str(
-            r#"{"display_name":"Jonas","future_flag":true,"nested":{"a":1}}"#,
-        )
-        .unwrap();
+        let future: UserSettings =
+            serde_json::from_str(r#"{"display_name":"Jonas","future_flag":true,"nested":{"a":1}}"#)
+                .unwrap();
         assert_eq!(future.display_name, "Jonas");
 
         // Case-insensitive deduplication & empty URL rejection
@@ -226,10 +229,8 @@ mod tests {
 
     #[test]
     fn saves_and_loads_settings_in_temp_xdg_dir() {
-        let tmp = std::env::temp_dir().join(format!(
-            "conflux-ui-config-test-{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("conflux-ui-config-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let path = tmp.join("conflux").join("settings.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -248,8 +249,8 @@ mod tests {
 
         // Corrupted JSON falls back cleanly
         std::fs::write(&path, "{not valid json").unwrap();
-        let fallback: UserSettings = serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
-            .unwrap_or_default();
+        let fallback: UserSettings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap_or_default();
         assert_eq!(fallback, UserSettings::default());
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -259,7 +260,10 @@ mod tests {
     fn redacts_secret_query_params_on_recent_meetings() {
         let raw = "https://bbb.example.com/html5client/join?sessionToken=abc123&room=main&access_token=jwt.secret.sig&checksum=deadbeef#top";
         let clean = redact_url_secrets(raw);
-        assert_eq!(clean, "https://bbb.example.com/html5client/join?room=main#top");
+        assert_eq!(
+            clean,
+            "https://bbb.example.com/html5client/join?room=main#top"
+        );
         assert!(!clean.contains("abc123"));
         assert!(!clean.contains("jwt.secret.sig"));
         assert!(!clean.contains("deadbeef"));

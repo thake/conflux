@@ -14,16 +14,14 @@
 //!  10. HTTP 500 / 401 server fault handling across SfB & BBB
 //!  11. Duplicate participant deduplication in BBB roster
 
-use conflux_bbb::{start_bbb_mock_server, BbbMockConfig, BbbMockServerMode};
+use conflux_bbb::{BbbMockConfig, BbbMockServerMode, start_bbb_mock_server};
 use conflux_core::bbb_backend::BbbBackend;
 use conflux_core::livekit_backend::LiveKitBackend;
 use conflux_core::sfb_backend::SfbBackend;
 use conflux_core::{
-    default_registry, ConferenceEvent, ConferenceState, MeetingBackend, WebRtcMediaCommand,
+    ConferenceEvent, ConferenceState, MeetingBackend, WebRtcMediaCommand, default_registry,
 };
-use conflux_livekit::{
-    start_livekit_mock_server, LiveKitClient, LiveKitEvent, LiveKitMockConfig,
-};
+use conflux_livekit::{LiveKitClient, LiveKitEvent, LiveKitMockConfig, start_livekit_mock_server};
 use conflux_media::webrtc::WebRtcPeer;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -36,8 +34,12 @@ fn closed_localhost_port() -> u16 {
 }
 
 /// Spawns a minimal TCP server that replies to every HTTP request with the given status line.
-async fn spawn_http_error_server(status_line: &'static str) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fault server");
+async fn spawn_http_error_server(
+    status_line: &'static str,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fault server");
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
@@ -57,7 +59,13 @@ async fn spawn_http_error_server(status_line: &'static str) -> (SocketAddr, toki
 async fn wait_media_ready(rx: &mut tokio::sync::broadcast::Receiver<ConferenceEvent>) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Ok(ev) = rx.recv().await {
-            if matches!(ev, ConferenceEvent::ServerInfo { media_ready: true, .. }) {
+            if matches!(
+                ev,
+                ConferenceEvent::ServerInfo {
+                    media_ready: true,
+                    ..
+                }
+            ) {
                 return;
             }
         }
@@ -70,7 +78,10 @@ async fn wait_media_ready(rx: &mut tokio::sync::broadcast::Receiver<ConferenceEv
 async fn wait_connected(rx: &mut tokio::sync::broadcast::Receiver<ConferenceEvent>) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Ok(ev) = rx.recv().await {
-            if matches!(ev, ConferenceEvent::StateChanged(ConferenceState::Connected)) {
+            if matches!(
+                ev,
+                ConferenceEvent::StateChanged(ConferenceState::Connected)
+            ) {
                 return;
             }
         }
@@ -90,7 +101,10 @@ async fn unreachable_server_fails_cleanly_across_all_protocols() {
     let bbb_join = tokio::time::timeout(Duration::from_secs(5), bbb.join(&bbb_url, "Tester"))
         .await
         .expect("BBB join against closed port must not hang");
-    assert!(bbb_join.is_err(), "BBB join against unreachable port must fail cleanly");
+    assert!(
+        bbb_join.is_err(),
+        "BBB join against unreachable port must fail cleanly"
+    );
 
     // 2. Standalone LiveKit
     let mut lk = LiveKitBackend::new();
@@ -98,7 +112,10 @@ async fn unreachable_server_fails_cleanly_across_all_protocols() {
     let lk_join = tokio::time::timeout(Duration::from_secs(5), lk.join(&lk_url, "Tester"))
         .await
         .expect("LiveKit join against closed port must not hang");
-    assert!(lk_join.is_err(), "LiveKit join against unreachable port must fail cleanly");
+    assert!(
+        lk_join.is_err(),
+        "LiveKit join against unreachable port must fail cleanly"
+    );
 
     // 3. Skype for Business
     let mut sfb = SfbBackend::new().expect("SfbBackend");
@@ -106,11 +123,17 @@ async fn unreachable_server_fails_cleanly_across_all_protocols() {
     let sfb_probe = tokio::time::timeout(Duration::from_secs(5), sfb.probe(&sfb_url))
         .await
         .expect("SfB probe against closed port must not hang");
-    assert!(sfb_probe.is_err(), "SfB probe against unreachable port must fail cleanly");
+    assert!(
+        sfb_probe.is_err(),
+        "SfB probe against unreachable port must fail cleanly"
+    );
     let sfb_join = tokio::time::timeout(Duration::from_secs(5), sfb.join(&sfb_url, "Tester"))
         .await
         .expect("SfB join against closed port must not hang");
-    assert!(sfb_join.is_err(), "SfB join against unreachable port must fail cleanly");
+    assert!(
+        sfb_join.is_err(),
+        "SfB join against unreachable port must fail cleanly"
+    );
 }
 
 #[tokio::test]
@@ -333,7 +356,10 @@ async fn livekit_server_initiated_kick_stops_without_infinite_reconnect() {
             }
         }
     }
-    assert!(saw_disconnected, "Server-initiated Leave must emit Disconnected");
+    assert!(
+        saw_disconnected,
+        "Server-initiated Leave must emit Disconnected"
+    );
     assert!(
         !saw_reconnecting,
         "Server-initiated kick (can_reconnect=false) must NOT enter reconnect loop"
@@ -348,10 +374,22 @@ async fn webrtc_accepts_non_sha256_dtls_fingerprints_and_rejects_malformed_sdp()
 
     // 1. All non-sha-256 fingerprint hashes mediasoup 3.14 can randomly select must succeed
     let hashes = [
-        ("sha-1", "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33"),
-        ("sha-224", "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB"),
-        ("sha-384", "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"),
-        ("sha-512", "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"),
+        (
+            "sha-1",
+            "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33",
+        ),
+        (
+            "sha-224",
+            "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB",
+        ),
+        (
+            "sha-384",
+            "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF",
+        ),
+        (
+            "sha-512",
+            "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF",
+        ),
     ];
     for (alg, fp) in hashes {
         let offer = format!(
@@ -381,7 +419,12 @@ async fn webrtc_accepts_non_sha256_dtls_fingerprints_and_rejects_malformed_sdp()
     }
 
     // 2. Malformed / truncated / empty SDP must return Err cleanly (never panic)
-    for bad in ["", "not sdp", "v=0\r\nm=video invalid\r\n", "v=0\r\ns=-\r\n"] {
+    for bad in [
+        "",
+        "not sdp",
+        "v=0\r\nm=video invalid\r\n",
+        "v=0\r\ns=-\r\n",
+    ] {
         assert!(
             WebRtcPeer::accept_offer(bad, bind).await.is_err(),
             "Malformed SDP '{bad}' must return Err"
@@ -405,7 +448,10 @@ async fn rapid_idempotent_media_toggles_and_double_leave_do_not_deadlock() {
 
         let mut backend = BbbBackend::new().expect("BbbBackend");
         let mut rx = backend.subscribe();
-        backend.join(&server.greenlight_url(), "Toggle Tester").await.expect("join");
+        backend
+            .join(&server.greenlight_url(), "Toggle Tester")
+            .await
+            .expect("join");
         wait_media_ready(&mut rx).await;
 
         let bridge = backend
@@ -416,19 +462,59 @@ async fn rapid_idempotent_media_toggles_and_double_leave_do_not_deadlock() {
 
         // Fire rapid duplicate / out-of-order toggle commands
         for cmd in [
-            WebRtcMediaCommand::SetCameraActive { active: false, width: 640, height: 480 },
-            WebRtcMediaCommand::SetScreenShareActive { active: false, width: 0, height: 0 },
+            WebRtcMediaCommand::SetCameraActive {
+                active: false,
+                width: 640,
+                height: 480,
+            },
+            WebRtcMediaCommand::SetScreenShareActive {
+                active: false,
+                width: 0,
+                height: 0,
+            },
             WebRtcMediaCommand::SetMicMuted(true),
             WebRtcMediaCommand::SetMicMuted(true),
             WebRtcMediaCommand::SetMicMuted(false),
-            WebRtcMediaCommand::SetCameraActive { active: true, width: 640, height: 480 },
-            WebRtcMediaCommand::SetCameraActive { active: true, width: 640, height: 480 },
-            WebRtcMediaCommand::SetScreenShareActive { active: true, width: 1280, height: 720 },
-            WebRtcMediaCommand::SetScreenShareActive { active: true, width: 1280, height: 720 },
-            WebRtcMediaCommand::SetScreenShareActive { active: false, width: 0, height: 0 },
-            WebRtcMediaCommand::SetScreenShareActive { active: false, width: 0, height: 0 },
-            WebRtcMediaCommand::SetCameraActive { active: true, width: 640, height: 480 },
-            WebRtcMediaCommand::SetCameraActive { active: false, width: 640, height: 480 },
+            WebRtcMediaCommand::SetCameraActive {
+                active: true,
+                width: 640,
+                height: 480,
+            },
+            WebRtcMediaCommand::SetCameraActive {
+                active: true,
+                width: 640,
+                height: 480,
+            },
+            WebRtcMediaCommand::SetScreenShareActive {
+                active: true,
+                width: 1280,
+                height: 720,
+            },
+            WebRtcMediaCommand::SetScreenShareActive {
+                active: true,
+                width: 1280,
+                height: 720,
+            },
+            WebRtcMediaCommand::SetScreenShareActive {
+                active: false,
+                width: 0,
+                height: 0,
+            },
+            WebRtcMediaCommand::SetScreenShareActive {
+                active: false,
+                width: 0,
+                height: 0,
+            },
+            WebRtcMediaCommand::SetCameraActive {
+                active: true,
+                width: 640,
+                height: 480,
+            },
+            WebRtcMediaCommand::SetCameraActive {
+                active: false,
+                width: 640,
+                height: 480,
+            },
             WebRtcMediaCommand::Close,
         ] {
             let _ = bridge.cmd_tx.send(cmd).await;
@@ -460,7 +546,10 @@ async fn standalone_livekit_screenshare_cam_toggle_and_multi_participant() {
 
     let mut backend = LiveKitBackend::new();
     let url = server.meeting_url("jwt-multi");
-    backend.join(&url, "Conflux Host").await.expect("join LiveKit");
+    backend
+        .join(&url, "Conflux Host")
+        .await
+        .expect("join LiveKit");
 
     let roster = backend.participants().await;
     assert_eq!(
@@ -479,12 +568,36 @@ async fn standalone_livekit_screenshare_cam_toggle_and_multi_participant() {
     // Exercise Camera ON -> OFF -> ON -> ScreenShare ON -> ScreenShare OFF -> Camera ON -> double leave
     for cmd in [
         WebRtcMediaCommand::SetMicMuted(false),
-        WebRtcMediaCommand::SetCameraActive { active: true, width: 640, height: 480 },
-        WebRtcMediaCommand::SetCameraActive { active: false, width: 640, height: 480 },
-        WebRtcMediaCommand::SetCameraActive { active: true, width: 640, height: 480 },
-        WebRtcMediaCommand::SetScreenShareActive { active: true, width: 1280, height: 720 },
-        WebRtcMediaCommand::SetScreenShareActive { active: false, width: 0, height: 0 },
-        WebRtcMediaCommand::SetCameraActive { active: true, width: 640, height: 480 },
+        WebRtcMediaCommand::SetCameraActive {
+            active: true,
+            width: 640,
+            height: 480,
+        },
+        WebRtcMediaCommand::SetCameraActive {
+            active: false,
+            width: 640,
+            height: 480,
+        },
+        WebRtcMediaCommand::SetCameraActive {
+            active: true,
+            width: 640,
+            height: 480,
+        },
+        WebRtcMediaCommand::SetScreenShareActive {
+            active: true,
+            width: 1280,
+            height: 720,
+        },
+        WebRtcMediaCommand::SetScreenShareActive {
+            active: false,
+            width: 0,
+            height: 0,
+        },
+        WebRtcMediaCommand::SetCameraActive {
+            active: true,
+            width: 640,
+            height: 480,
+        },
         WebRtcMediaCommand::Close,
     ] {
         bridge.cmd_tx.send(cmd).await.expect("send LiveKit cmd");
@@ -548,7 +661,10 @@ async fn bbb_duplicate_participant_updates_never_duplicate_roster() {
 
     let mut backend = BbbBackend::new().expect("BbbBackend");
     let mut rx = backend.subscribe();
-    backend.join(&server.greenlight_url(), "Alice Dedup").await.expect("join");
+    backend
+        .join(&server.greenlight_url(), "Alice Dedup")
+        .await
+        .expect("join");
     wait_connected(&mut rx).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -613,7 +729,10 @@ async fn bbb_40_livekit_media_failure_keeps_graphql_chat_and_controls_alive() {
     })
     .await
     .unwrap_or(false);
-    assert!(got_chat, "GraphQL chat must remain live during LiveKit outage");
+    assert!(
+        got_chat,
+        "GraphQL chat must remain live during LiveKit outage"
+    );
     backend.leave().await.expect("clean leave");
     server.shutdown();
 }
@@ -738,8 +857,14 @@ async fn bbb_40_livekit_mid_call_ws_drop_reconnects_automatically() {
             }
         }
     }
-    assert!(saw_reconnecting, "Expected BBB 4.0 LiveKit Reconnecting event after WS drop");
-    assert!(saw_reconnected, "Expected BBB 4.0 LiveKit automatic reconnect back to Connected");
+    assert!(
+        saw_reconnecting,
+        "Expected BBB 4.0 LiveKit Reconnecting event after WS drop"
+    );
+    assert!(
+        saw_reconnected,
+        "Expected BBB 4.0 LiveKit automatic reconnect back to Connected"
+    );
 
     bridge.cmd_tx.send(WebRtcMediaCommand::Close).await.ok();
     tokio::time::sleep(Duration::from_millis(150)).await;

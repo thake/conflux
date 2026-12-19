@@ -14,11 +14,11 @@ use ironrdp::connector::{
 };
 use ironrdp::core::WriteBuf;
 use ironrdp::graphics::image_processing::PixelFormat;
+use ironrdp::pdu::Action;
 use ironrdp::pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
 use ironrdp::pdu::rdp::capability_sets::{BitmapCodecs, MajorPlatformType, RailSupportLevel};
 use ironrdp::pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 use ironrdp::pdu::rdp::headers::ShareControlPdu;
-use ironrdp::pdu::Action;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput, DrawingOrdersConfig};
 use tokio::sync::mpsc;
@@ -123,15 +123,13 @@ pub fn spawn_rdp_viewer(
                 let pdu_size = loop {
                     match hint.find_size(&rx_buf) {
                         Ok(Some((_matched, size))) if rx_buf.len() >= size => break size,
-                        Ok(Some(_)) | Ok(None) => {
-                            match xdata_rx.recv().await {
-                                Some(chunk) => rx_buf.extend_from_slice(&chunk),
-                                None => {
-                                    warn!("x-data stream closed during RDP handshake");
-                                    return;
-                                }
+                        Ok(Some(_)) | Ok(None) => match xdata_rx.recv().await {
+                            Some(chunk) => rx_buf.extend_from_slice(&chunk),
+                            None => {
+                                warn!("x-data stream closed during RDP handshake");
+                                return;
                             }
-                        }
+                        },
                         Err(e) => {
                             warn!(error = %e, "IronRDP PDU hint framing error during handshake");
                             return;
@@ -222,7 +220,9 @@ pub fn spawn_rdp_viewer(
                         // (without a preceding Deactivate All PDU) to switch to the presenter's
                         // actual desktop resolution. Handle it via ConnectionActivationSequence!
                         if info.action == Action::X224 && is_server_demand_active(&pdu) {
-                            info!("Received unsolicited Server Demand Active PDU (SfB presenter switch) — reactivating!");
+                            info!(
+                                "Received unsolicited Server Demand Active PDU (SfB presenter switch) — reactivating!"
+                            );
                             let mut react = activation_factory.create();
                             let mut first_input = Some(pdu);
                             while !react.state().is_terminal() {
@@ -237,7 +237,9 @@ pub fn spawn_rdp_viewer(
                                 } else if let Some(hint) = react.next_pdu_hint() {
                                     let pdu_size = loop {
                                         match hint.find_size(&rx_buf) {
-                                            Ok(Some((_, size))) if rx_buf.len() >= size => break size,
+                                            Ok(Some((_, size))) if rx_buf.len() >= size => {
+                                                break size;
+                                            }
                                             Ok(_) => match xdata_rx.recv().await {
                                                 Some(chunk) => rx_buf.extend_from_slice(&chunk),
                                                 None => return,
@@ -279,8 +281,9 @@ pub fn spawn_rdp_viewer(
                                 static_channel_chunk_size,
                                 drawing_orders_color_depth,
                                 ..
-                            }) = ironrdp::connector::state_downcast::<ConnectionActivationState>(react.state())
-                            {
+                            }) = ironrdp::connector::state_downcast::<ConnectionActivationState>(
+                                react.state(),
+                            ) {
                                 let desktop_size = *desktop_size;
                                 let share_id = *share_id;
                                 let static_channel_chunk_size = *static_channel_chunk_size;
@@ -322,7 +325,11 @@ pub fn spawn_rdp_viewer(
                                             }
                                         }
                                         ActiveStageOutput::GraphicsUpdate(rect) => {
-                                            debug!(?rect, pdu_len = pdu.len(), "Viewer GraphicsUpdate");
+                                            debug!(
+                                                ?rect,
+                                                pdu_len = pdu.len(),
+                                                "Viewer GraphicsUpdate"
+                                            );
                                             got_graphics = true;
                                         }
                                         ActiveStageOutput::Terminate(reason) => {

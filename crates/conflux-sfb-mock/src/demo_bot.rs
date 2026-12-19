@@ -7,11 +7,11 @@
 use crate::RunningMockServer;
 use conflux_core::{activate_av_bridges, start_av_negotiation};
 use conflux_media::{
-    spawn_rdp_sharer, RdpFrame, SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoSender,
+    RdpFrame, SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoSender, spawn_rdp_sharer,
 };
 use conflux_sfb::{
-    accept_appsharing_xdata, parse_sdp_answer, MeetingClient, MeetingEvent, MeetingState,
-    SrtpKeyMaterial,
+    MeetingClient, MeetingEvent, MeetingState, SrtpKeyMaterial, accept_appsharing_xdata,
+    parse_sdp_answer,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -40,8 +40,8 @@ pub struct DemoBotConfig {
 
 /// Binds a local TCP-PASS listener and constructs a valid SfB 2019 `applicationSharing` SDP
 /// answer URI (`data:application/sdp;...`) for [`crate::MockServerConfig::appsharing_answer_href`].
-pub async fn prepare_demo_appsharing(
-) -> std::io::Result<(TcpListener, SrtpKeyMaterial, String, String)> {
+pub async fn prepare_demo_appsharing()
+-> std::io::Result<(TcpListener, SrtpKeyMaterial, String, String)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let server_key = SrtpKeyMaterial::generate();
@@ -134,13 +134,14 @@ pub fn spawn_demo_screenshare_bot(
             return;
         };
 
-        let mut tr = match accept_appsharing_xdata(listener, ice_pwd, server_key, client_key, 1).await {
-            Ok(t) => t,
-            Err(e) => {
-                warn!(error = %e, "Demo RDP bot failed to accept ICE-TCP x-data");
-                return;
-            }
-        };
+        let mut tr =
+            match accept_appsharing_xdata(listener, ice_pwd, server_key, client_key, 1).await {
+                Ok(t) => t,
+                Err(e) => {
+                    warn!(error = %e, "Demo RDP bot failed to accept ICE-TCP x-data");
+                    return;
+                }
+            };
 
         info!("Demo RDP screen-share bot connected — streaming animated 640×360 presentation");
         let (frame_tx, frame_rx) = tokio::sync::mpsc::channel::<RdpFrame>(4);
@@ -176,7 +177,12 @@ pub fn spawn_demo_media_bot(
             }
         };
         let mut events = client.lock().await.subscribe();
-        if let Err(e) = client.lock().await.join(&meeting_url, "Anna Weber (Demo Bot)").await {
+        if let Err(e) = client
+            .lock()
+            .await
+            .join(&meeting_url, "Anna Weber (Demo Bot)")
+            .await
+        {
             warn!(error = %e, "Demo media bot failed to join meeting");
             return;
         }

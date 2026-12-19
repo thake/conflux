@@ -62,9 +62,7 @@ impl VideoPipeline {
             .name("gtk4-video-sink")
             .build()
             .map_err(|_| {
-                MediaError::MissingElement(
-                    "gtk4paintablesink (install gstreamer1.0-gtk4)".into(),
-                )
+                MediaError::MissingElement("gtk4paintablesink (install gstreamer1.0-gtk4)".into())
             })?;
 
         let mirror = matches!(source, VideoSource::Webcam);
@@ -96,8 +94,16 @@ impl VideoPipeline {
                 pipeline
                     .add_many([&src, &convert, &scale, &rate, &rgba_filter, &flip, &sink])
                     .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-                gst::Element::link_many([&src, &convert, &scale, &rate, &rgba_filter, &flip, &sink])
-                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                gst::Element::link_many([
+                    &src,
+                    &convert,
+                    &scale,
+                    &rate,
+                    &rgba_filter,
+                    &flip,
+                    &sink,
+                ])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
                 return Ok(Self { pipeline, sink });
             }
 
@@ -113,14 +119,14 @@ impl VideoPipeline {
             && let Ok(flip) = gst::ElementFactory::make("videoflip")
                 .property_from_str("video-direction", "horiz")
                 .build()
-            {
-                pipeline
-                    .add_many([&src, &convert, &flip, &sink])
-                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-                gst::Element::link_many([&src, &convert, &flip, &sink])
-                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-                return Ok(Self { pipeline, sink });
-            }
+        {
+            pipeline
+                .add_many([&src, &convert, &flip, &sink])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            gst::Element::link_many([&src, &convert, &flip, &sink])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            return Ok(Self { pipeline, sink });
+        }
 
         pipeline
             .add_many([&src, &convert, &sink])

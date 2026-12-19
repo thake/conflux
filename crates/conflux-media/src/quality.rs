@@ -137,7 +137,8 @@ impl AdaptiveVideoQuality {
 
     pub fn tier(&self) -> VideoQualityTier {
         let bps = self.target_bps();
-        let mid_thresh = self.config.min_bps + (self.config.start_bps.saturating_sub(self.config.min_bps)) / 2;
+        let mid_thresh =
+            self.config.min_bps + (self.config.start_bps.saturating_sub(self.config.min_bps)) / 2;
         if bps < mid_thresh.max(180_000) {
             VideoQualityTier::Low
         } else if bps < self.config.start_bps.saturating_mul(85) / 100 {
@@ -203,7 +204,9 @@ impl AdaptiveVideoQuality {
     pub fn on_rtcp_feedback(&self, feedback: RtcpVideoFeedback) -> u32 {
         match feedback {
             RtcpVideoFeedback::Remb { bitrate_bps } => self.on_bwe_estimate(bitrate_bps),
-            RtcpVideoFeedback::MsRtpVsr { max_bitrate_bps, .. } => {
+            RtcpVideoFeedback::MsRtpVsr {
+                max_bitrate_bps, ..
+            } => {
                 if max_bitrate_bps > 0 {
                     self.vsr_cap_bps.store(max_bitrate_bps, Ordering::Relaxed);
                     let cur = self.target_bps();
@@ -214,7 +217,8 @@ impl AdaptiveVideoQuality {
             }
             RtcpVideoFeedback::ReceiverReport { fraction_lost, .. } => {
                 let loss_pct_x10 = ((u32::from(fraction_lost) * 1000) / 256).min(1000);
-                self.last_loss_pct_x10.store(loss_pct_x10, Ordering::Relaxed);
+                self.last_loss_pct_x10
+                    .store(loss_pct_x10, Ordering::Relaxed);
                 let cur = self.target_bps();
                 let next = if fraction_lost >= 26 {
                     // >= 10% packet loss: aggressive multiplicative decrease (0.65x)
@@ -285,7 +289,8 @@ pub fn parse_rtcp_video_feedback(compound_rtcp: &[u8]) -> Vec<RtcpVideoFeedback>
                     let entry = &sub[32..100];
                     let max_width = u16::from_be_bytes([entry[4], entry[5]]);
                     let max_height = u16::from_be_bytes([entry[6], entry[7]]);
-                    let min_bitrate = u32::from_be_bytes([entry[8], entry[9], entry[10], entry[11]]);
+                    let min_bitrate =
+                        u32::from_be_bytes([entry[8], entry[9], entry[10], entry[11]]);
                     let bpl = u32::from_be_bytes([entry[16], entry[17], entry[18], entry[19]]);
                     // Find highest occupied bin in the 10-bin bitrate histogram (bytes 20..40)
                     let mut highest_bin: Option<u32> = None;
@@ -297,7 +302,9 @@ pub fn parse_rtcp_video_feedback(compound_rtcp: &[u8]) -> Vec<RtcpVideoFeedback>
                         }
                     }
                     let max_bitrate_bps = match highest_bin {
-                        Some(bin) if bpl > 0 => min_bitrate.saturating_add(bpl.saturating_mul(bin + 1)),
+                        Some(bin) if bpl > 0 => {
+                            min_bitrate.saturating_add(bpl.saturating_mul(bin + 1))
+                        }
                         _ => bpl.max(min_bitrate),
                     };
                     if max_bitrate_bps > 0 {
@@ -388,7 +395,10 @@ mod tests {
 
         // Recovery to 2 Mbps: ramps up smoothly rather than jumping straight to 1.5 Mbps
         let step1 = q.on_bwe_estimate(2_000_000);
-        assert!(step1 > dropped && step1 < 400_000, "expected smooth ramp, got {step1}");
+        assert!(
+            step1 > dropped && step1 < 400_000,
+            "expected smooth ramp, got {step1}"
+        );
         for _ in 0..10 {
             q.on_bwe_estimate(2_000_000);
         }
@@ -416,7 +426,10 @@ mod tests {
             q.on_rtcp_feedback(*fb);
         }
         let after_loss = q.target_bps();
-        assert!(after_loss < start, "expected bitrate drop on 25% loss: {after_loss} < {start}");
+        assert!(
+            after_loss < start,
+            "expected bitrate drop on 25% loss: {after_loss} < {start}"
+        );
         assert!(q.last_loss_percent() > 20.0);
 
         // 2. Clean 0% loss reports recover upward
@@ -426,7 +439,11 @@ mod tests {
                 q.on_rtcp_feedback(fb);
             }
         }
-        assert!(q.target_bps() > start, "expected recovery above start: {}", q.target_bps());
+        assert!(
+            q.target_bps() > start,
+            "expected recovery above start: {}",
+            q.target_bps()
+        );
 
         // 3. REMB packet roundtrip caps bitrate immediately
         let remb = build_rtcp_remb(999, 1001, 180_000);
@@ -435,7 +452,11 @@ mod tests {
         for fb in parsed_remb {
             q.on_rtcp_feedback(fb);
         }
-        assert!(q.target_bps() <= 130_000, "expected REMB backoff, got {}", q.target_bps());
+        assert!(
+            q.target_bps() <= 130_000,
+            "expected REMB backoff, got {}",
+            q.target_bps()
+        );
 
         // 4. [MS-RTP] VSR parser extracts ceiling from real 124-byte compound VSR packet
         let vsr = build_ms_rtp_vsr_rtcp(1001, 2001, 10, 1, 122);

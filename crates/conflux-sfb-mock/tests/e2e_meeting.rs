@@ -1,5 +1,7 @@
-use conflux_sfb_mock::{start_mock_server, MockServerConfig};
-use conflux_sfb::{build_audio_sdp_offer, MediaModality, MeetingClient, MeetingEvent, MeetingState};
+use conflux_sfb::{
+    MediaModality, MeetingClient, MeetingEvent, MeetingState, build_audio_sdp_offer,
+};
+use conflux_sfb_mock::{MockServerConfig, start_mock_server};
 use std::time::Duration;
 
 #[tokio::test]
@@ -30,12 +32,14 @@ async fn full_anonymous_meeting_lifecycle_against_mock_server() {
     let good_report = client.probe(&meeting_url).await.unwrap();
     assert!(good_report.launcher.valid_meeting);
     assert!(good_report.launcher.is_lwa_enabled);
-    assert!(good_report
-        .launcher
-        .conference_uri
-        .as_deref()
-        .unwrap()
-        .contains("MOCK1234"));
+    assert!(
+        good_report
+            .launcher
+            .conference_uri
+            .as_deref()
+            .unwrap()
+            .contains("MOCK1234")
+    );
     assert_eq!(
         good_report.oauth_challenge.as_ref().unwrap().grant_type,
         "urn:microsoft.rtc:anonmeeting"
@@ -54,7 +58,7 @@ async fn full_anonymous_meeting_lifecycle_against_mock_server() {
             match ev {
                 MeetingEvent::StateChanged(MeetingState::Connected) => admitted = true,
                 MeetingEvent::ChatReceived(msg) if msg.text.contains("Welcome") => {
-                    got_welcome = true
+                    got_welcome = true;
                 }
                 _ => {}
             }
@@ -70,9 +74,11 @@ async fn full_anonymous_meeting_lifecycle_against_mock_server() {
     while tokio::time::Instant::now() < deadline && !got_reply {
         if let Ok(Ok(MeetingEvent::ChatReceived(msg))) =
             tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
-            && !msg.is_self && msg.text.contains("Hello from Linux!") {
-                got_reply = true;
-            }
+            && !msg.is_self
+            && msg.text.contains("Hello from Linux!")
+        {
+            got_reply = true;
+        }
     }
     assert!(got_reply, "should receive mock host reply");
 
@@ -274,9 +280,10 @@ async fn client_exercises_utf8_emoji_chat_typing_renegotiation_and_clean_leave()
     let echoed = tokio::time::timeout(Duration::from_secs(4), async {
         while let Ok(ev) = events.recv().await {
             if let MeetingEvent::ChatReceived(chat) = ev
-                && chat.text.contains("🚀👍") {
-                    return Some(chat.text);
-                }
+                && chat.text.contains("🚀👍")
+            {
+                return Some(chat.text);
+            }
         }
         None
     })
@@ -345,7 +352,10 @@ async fn two_clients_exchange_multi_party_chat_typing_and_roster_events() {
     })
     .await
     .unwrap_or(false);
-    assert!(saw_bob_join, "Alice should receive ParticipantJoined for Bob");
+    assert!(
+        saw_bob_join,
+        "Alice should receive ParticipantJoined for Bob"
+    );
 
     // Give UCWA event loops a moment to store setIsTyping / sendMessage links
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -386,7 +396,10 @@ async fn two_clients_exchange_multi_party_chat_typing_and_roster_events() {
     })
     .await
     .unwrap_or(false);
-    assert!(bob_saw_msg, "Bob should receive broadcasted chat from Alice");
+    assert!(
+        bob_saw_msg,
+        "Bob should receive broadcasted chat from Alice"
+    );
 
     // Bob leaves -> Alice receives ParticipantLeft
     bob.leave().await.unwrap();
@@ -400,7 +413,10 @@ async fn two_clients_exchange_multi_party_chat_typing_and_roster_events() {
     })
     .await
     .unwrap_or(false);
-    assert!(alice_saw_leave, "Alice should receive ParticipantLeft when Bob leaves");
+    assert!(
+        alice_saw_leave,
+        "Alice should receive ParticipantLeft when Bob leaves"
+    );
 
     alice.leave().await.unwrap();
     server.shutdown();
@@ -487,12 +503,8 @@ async fn sfb_camera_toggle_screenshare_recovery_and_double_leave() {
     // 1. Both peers add A/V -> Alice renegotiates video ON -> cam OFF -> cam back ON
     let km = conflux_sfb::SrtpKeyMaterial::generate();
     let km_b = conflux_sfb::SrtpKeyMaterial::generate();
-    let offer_audio = conflux_sfb::build_audio_sdp_offer(
-        "5001",
-        "127.0.0.1",
-        54100,
-        &km.to_sdp_inline_base64(),
-    );
+    let offer_audio =
+        conflux_sfb::build_audio_sdp_offer("5001", "127.0.0.1", 54100, &km.to_sdp_inline_base64());
     let offer_b = conflux_sfb::build_audio_sdp_offer(
         "6001",
         "127.0.0.1",
@@ -503,9 +515,7 @@ async fn sfb_camera_toggle_screenshare_recovery_and_double_leave() {
         .add_audio_video(&offer_audio)
         .await
         .expect("add A/V initial");
-    peer.add_audio_video(&offer_b)
-        .await
-        .expect("peer add A/V");
+    peer.add_audio_video(&offer_b).await.expect("peer add A/V");
     let av_ready = tokio::time::timeout(Duration::from_secs(4), async {
         while let Ok(ev) = events.recv().await {
             if matches!(ev, MeetingEvent::AudioVideoNegotiated { .. }) {
@@ -516,7 +526,10 @@ async fn sfb_camera_toggle_screenshare_recovery_and_double_leave() {
     })
     .await
     .unwrap_or(false);
-    assert!(av_ready, "initial add_audio_video should emit AudioVideoNegotiated");
+    assert!(
+        av_ready,
+        "initial add_audio_video should emit AudioVideoNegotiated"
+    );
     // Give UCWA event loop a moment to fetch audioVideoSession and store renegotiations_url
     tokio::time::sleep(Duration::from_millis(120)).await;
 
@@ -532,12 +545,8 @@ async fn sfb_camera_toggle_screenshare_recovery_and_double_leave() {
         .await
         .expect("renegotiate cam ON");
 
-    let offer_cam_off = conflux_sfb::build_audio_sdp_offer(
-        "5003",
-        "127.0.0.1",
-        54100,
-        &km.to_sdp_inline_base64(),
-    );
+    let offer_cam_off =
+        conflux_sfb::build_audio_sdp_offer("5003", "127.0.0.1", 54100, &km.to_sdp_inline_base64());
     client
         .renegotiate_audio_video(&offer_cam_off)
         .await
@@ -644,7 +653,10 @@ async fn sfb_mid_call_leave_late_joiner_and_abrupt_server_drop() {
     })
     .await
     .unwrap_or(false);
-    assert!(carol_got_chat, "Late joiner Carol should receive Alice's chat");
+    assert!(
+        carol_got_chat,
+        "Late joiner Carol should receive Alice's chat"
+    );
 
     // Abrupt server shutdown mid-call: subsequent chat must return Err cleanly (no panic/hang)
     server.shutdown();
@@ -652,7 +664,10 @@ async fn sfb_mid_call_leave_late_joiner_and_abrupt_server_drop() {
     let post_drop = tokio::time::timeout(Duration::from_secs(4), alice.send_chat("after drop"))
         .await
         .expect("send_chat after server drop must not hang");
-    assert!(post_drop.is_err(), "send_chat after abrupt server shutdown must fail cleanly");
+    assert!(
+        post_drop.is_err(),
+        "send_chat after abrupt server shutdown must fail cleanly"
+    );
     let _ = tokio::time::timeout(Duration::from_secs(3), alice.leave()).await;
     let _ = tokio::time::timeout(Duration::from_secs(3), carol.leave()).await;
 }

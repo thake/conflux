@@ -1,4 +1,5 @@
-use crate::theme::{make_dock_button, DockStyle};
+use crate::i18n::tr;
+use crate::theme::{DockStyle, make_dock_button};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
@@ -196,9 +197,7 @@ impl MeetingView {
             breakout_active_banner.connect_visible_notify(move |b| {
                 let active = b.property::<bool>("visible");
                 lbl_vis.set_visible(active);
-                if active
-                    && let Some(wrap) = b.parent().and_then(|p| p.parent())
-                {
+                if active && let Some(wrap) = b.parent().and_then(|p| p.parent()) {
                     wrap.set_visible(true);
                 }
             });
@@ -217,7 +216,7 @@ impl MeetingView {
         let fullscreen_overlay_btn = make_dock_button(
             "view-fullscreen-symbolic",
             "Fullscreen",
-            "Toggle fullscreen (F11)",
+            &tr("dock.fullscreen_tooltip"),
             DockStyle::Normal,
         );
         fullscreen_overlay_btn.set_widget_name("dock-icon-only");
@@ -227,7 +226,7 @@ impl MeetingView {
             "Fullscreen",
             DockStyle::Normal,
         );
-        fullscreen_overlay_btn.set_tooltip_text(Some("Toggle fullscreen (F11)"));
+        fullscreen_overlay_btn.set_tooltip_text(Some(&tr("dock.fullscreen_tooltip")));
         fullscreen_overlay_btn.set_halign(gtk4::Align::End);
         fullscreen_overlay_btn.set_valign(gtk4::Align::Start);
         fullscreen_overlay_btn.set_margin_end(14);
@@ -270,14 +269,14 @@ impl MeetingView {
             .margin_start(4)
             .build();
         let sidebar_title = Label::builder()
-            .label("Meeting Chat")
+            .label(tr("sidebar.chat_title"))
             .css_classes(["heading"])
             .xalign(0.0)
             .hexpand(true)
             .build();
         let sidebar_close_btn = Button::builder()
             .icon_name("window-close-symbolic")
-            .tooltip_text("Close panel")
+            .tooltip_text(tr("sidebar.close_tooltip"))
             .focus_on_click(false)
             .css_classes(["flat"])
             .build();
@@ -314,7 +313,7 @@ impl MeetingView {
             .build();
         let chat_buffer = chat_view.buffer();
         let chat_placeholder = Label::builder()
-            .label("Send a message… (Shift+Enter for newline)")
+            .label(tr("chat.placeholder"))
             .halign(gtk4::Align::Start)
             .valign(gtk4::Align::Center)
             .margin_start(10)
@@ -351,14 +350,14 @@ impl MeetingView {
         let emoji_btn = MenuButton::builder()
             .icon_name("face-smile-symbolic")
             .popover(&emoji_chooser)
-            .tooltip_text("Insert emoji")
+            .tooltip_text(tr("chat.emoji_tooltip"))
             .valign(gtk4::Align::End)
             .css_classes(["flat"])
             .build();
 
         let chat_send_btn = Button::builder()
             .icon_name("mail-send-symbolic")
-            .tooltip_text("Send message (Enter)")
+            .tooltip_text(tr("chat.send_tooltip"))
             .valign(gtk4::Align::End)
             .css_classes(["suggested-action"])
             .build();
@@ -404,14 +403,14 @@ impl MeetingView {
         let breakout_room_count_spin = gtk4::SpinButton::with_range(1.0, 24.0, 1.0);
         breakout_room_count_spin.set_value(15.0);
         breakout_room_count_spin.set_width_chars(2);
-        breakout_room_count_spin.set_tooltip_text(Some("Number of breakout rooms"));
+        breakout_room_count_spin.set_tooltip_text(Some(&tr("breakouts.room_count_tooltip")));
         let breakout_create_btn = Button::builder()
-            .label("Create Rooms")
+            .label(tr("breakouts.create_rooms"))
             .css_classes(["suggested-action"])
             .hexpand(true)
             .build();
         let breakout_close_all_btn = Button::builder()
-            .label("Close All")
+            .label(tr("breakouts.close_all"))
             .css_classes(["destructive-action"])
             .build();
         breakout_btn_row.append(&breakout_room_count_spin);
@@ -420,10 +419,10 @@ impl MeetingView {
 
         let breakout_broadcast_row = GtkBox::new(Orientation::Horizontal, 6);
         let breakout_broadcast_entry = Entry::builder()
-            .placeholder_text("Broadcast to all breakouts…")
+            .placeholder_text(tr("breakouts.broadcast_placeholder"))
             .hexpand(true)
             .build();
-        let breakout_broadcast_btn = Button::with_label("Send");
+        let breakout_broadcast_btn = Button::with_label(&tr("breakouts.send"));
         breakout_broadcast_row.append(&breakout_broadcast_entry);
         breakout_broadcast_row.append(&breakout_broadcast_btn);
 
@@ -455,18 +454,18 @@ impl MeetingView {
             .visible(false)
             .build();
         let poll_question_entry = Entry::builder()
-            .placeholder_text("Quick poll question…")
+            .placeholder_text(tr("polls.question_placeholder"))
             .hexpand(true)
             .build();
         let poll_btn_row = GtkBox::new(Orientation::Horizontal, 6);
         let poll_start_yn_btn = Button::builder()
-            .label("Start Yes/No")
+            .label(tr("polls.start_yn"))
             .css_classes(["suggested-action"])
             .hexpand(true)
             .build();
-        let poll_publish_btn = Button::with_label("Publish");
+        let poll_publish_btn = Button::with_label(&tr("polls.publish"));
         let poll_cancel_btn = Button::builder()
-            .label("End")
+            .label(tr("polls.end"))
             .css_classes(["destructive-action"])
             .build();
         poll_btn_row.append(&poll_start_yn_btn);
@@ -482,13 +481,13 @@ impl MeetingView {
             .css_classes(["poll-card"])
             .build();
         let poll_question_label = Label::builder()
-            .label("No active poll")
+            .label(tr("polls.no_active"))
             .wrap(true)
             .xalign(0.0)
             .css_classes(["heading"])
             .build();
         let poll_status_label = Label::builder()
-            .label("Start a poll or wait for the presenter.")
+            .label(tr("polls.waiting_hint"))
             .wrap(true)
             .xalign(0.0)
             .css_classes(["dim-label", "chat-time"])
@@ -532,91 +531,116 @@ impl MeetingView {
             .build();
         let mic_btn = make_dock_button(
             "microphone-disabled-symbolic",
-            "Muted",
-            "Toggle microphone",
+            &tr("dock.muted"),
+            &tr("dock.mic_tooltip"),
             DockStyle::Danger,
         );
         mic_btn.set_widget_name("dock-icon-only");
-        crate::theme::set_dock_btn_state(&mic_btn, "microphone-disabled-symbolic", "Muted", DockStyle::Danger);
+        crate::theme::set_dock_btn_state(
+            &mic_btn,
+            "microphone-disabled-symbolic",
+            &tr("dock.muted"),
+            DockStyle::Danger,
+        );
         let speaker_btn = make_dock_button(
             "audio-volume-high-symbolic",
-            "Audio",
-            "Mute or unmute meeting speaker",
+            &tr("dock.audio"),
+            &tr("dock.audio_tooltip"),
             DockStyle::Normal,
         );
         let cam_btn = make_dock_button(
             "camera-disabled-symbolic",
-            "Camera",
-            "Turn camera on or off",
+            &tr("dock.camera"),
+            &tr("dock.camera_tooltip"),
             DockStyle::Danger,
         );
         cam_btn.set_widget_name("dock-icon-only");
-        crate::theme::set_dock_btn_state(&cam_btn, "camera-disabled-symbolic", "Camera", DockStyle::Danger);
+        crate::theme::set_dock_btn_state(
+            &cam_btn,
+            "camera-disabled-symbolic",
+            &tr("dock.camera"),
+            DockStyle::Danger,
+        );
         let share_btn = make_dock_button(
             "screen-shared-symbolic",
-            "Share",
-            "Share your screen or window",
+            &tr("dock.share"),
+            &tr("dock.share_tooltip"),
             DockStyle::Normal,
         );
         share_btn.set_widget_name("dock-icon-only");
-        crate::theme::set_dock_btn_state(&share_btn, "screen-shared-symbolic", "Share", DockStyle::Normal);
+        crate::theme::set_dock_btn_state(
+            &share_btn,
+            "screen-shared-symbolic",
+            &tr("dock.share"),
+            DockStyle::Normal,
+        );
         let raise_hand_btn = make_dock_button(
             "conflux-hand-symbolic",
-            "Raise Hand",
-            "Raise or lower your hand",
+            &tr("dock.raise_hand"),
+            &tr("dock.raise_hand_tooltip"),
             DockStyle::Normal,
         );
         raise_hand_btn.set_widget_name("dock-icon-only");
         crate::theme::set_dock_btn_state(
             &raise_hand_btn,
             "conflux-hand-symbolic",
-            "Raise Hand",
+            &tr("dock.raise_hand"),
             DockStyle::Normal,
         );
         raise_hand_btn.set_visible(false);
         let people_dock_btn = make_dock_button(
             "system-users-symbolic",
-            "People",
-            "Toggle participant list",
+            &tr("dock.people"),
+            &tr("dock.people_tooltip"),
             DockStyle::Normal,
         );
         let breakouts_dock_btn = make_dock_button(
             "view-grid-symbolic",
-            "Rooms",
-            "Breakout rooms & controls",
+            &tr("dock.rooms"),
+            &tr("dock.rooms_tooltip"),
             DockStyle::Normal,
         );
         breakouts_dock_btn.set_visible(false);
         let polls_dock_btn = make_dock_button(
             "view-list-symbolic",
-            "Polls",
-            "Live polls & voting",
+            &tr("dock.polls"),
+            &tr("dock.polls_tooltip"),
             DockStyle::Normal,
         );
         polls_dock_btn.set_visible(false);
         let presenter_dock_btn = make_dock_button(
             "window-new-symbolic",
-            "Presenter View",
-            "Show or hide compact Presenter Companion window",
+            &tr("dock.presenter_view"),
+            &tr("dock.presenter_view_tooltip"),
             DockStyle::Normal,
         );
         presenter_dock_btn.set_visible(false);
         let sidebar_dock_btn = make_dock_button(
             "chat-message-new-symbolic",
-            "Chat",
-            "Toggle meeting chat",
+            &tr("dock.chat"),
+            &tr("dock.chat_tooltip"),
             DockStyle::Active,
         );
         sidebar_dock_btn.set_widget_name("dock-icon-only");
-        crate::theme::set_dock_btn_state(&sidebar_dock_btn, "chat-message-new-symbolic", "Chat", DockStyle::Active);
+        crate::theme::set_dock_btn_state(
+            &sidebar_dock_btn,
+            "chat-message-new-symbolic",
+            &tr("dock.chat"),
+            DockStyle::Active,
+        );
         let leave_btn = make_dock_button(
             "call-stop-symbolic",
-            "Leave",
-            "Leave meeting",
+            &tr("dock.leave"),
+            &tr("dock.leave_tooltip"),
             DockStyle::Leave,
         );
         leave_btn.set_widget_name("dock-icon-only");
-        crate::theme::set_dock_btn_state(&leave_btn, "call-stop-symbolic", "Leave", DockStyle::Leave);
+        crate::theme::set_dock_btn_state(
+            &leave_btn,
+            "call-stop-symbolic",
+            &tr("dock.leave"),
+            DockStyle::Leave,
+        );
 
         let more_popover = gtk4::Popover::builder()
             .position(gtk4::PositionType::Top)
@@ -649,7 +673,7 @@ impl MeetingView {
         let more_btn = gtk4::MenuButton::builder()
             .icon_name("view-more-symbolic")
             .popover(&more_popover)
-            .tooltip_text("More actions (Audio, People, Breakouts, Polls)")
+            .tooltip_text(tr("dock.more_tooltip"))
             .focus_on_click(false)
             .css_classes(["dock-more-btn"])
             .build();

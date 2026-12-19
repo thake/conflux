@@ -1,5 +1,5 @@
 use clap::Parser;
-use conflux_bbb::{start_bbb_mock_server, BbbMockConfig, BbbMockServerMode};
+use conflux_bbb::{BbbMockConfig, BbbMockServerMode, start_bbb_mock_server};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tracing::info;
@@ -35,8 +35,7 @@ struct Args {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -60,7 +59,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     let url = server.greenlight_url();
-    info!("Mock BigBlueButton server ({mode:?}) listening on {}", server.base_url);
+    info!(
+        "Mock BigBlueButton server ({mode:?}) listening on {}",
+        server.base_url
+    );
     info!("Greenlight URL: {}", url);
     info!("Connect with:   conflux {}", url);
     tokio::signal::ctrl_c().await?;

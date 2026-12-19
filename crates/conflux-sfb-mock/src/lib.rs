@@ -5,11 +5,11 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{delete, get, post};
 use axum::{Form, Json, Router};
-use serde::Deserialize;
-use serde_json::{json, Value};
 use conflux_sfb::media_negotiation::{
     MediaNegotiationRequest, MediaNegotiationResponse, TurnCredentials,
 };
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -253,9 +253,7 @@ async fn join_launcher_valid(
     State(state): State<Arc<AppState>>,
     Path((organizer, meeting_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let conf_uri = format!(
-        "sip:{organizer}@mock.local;gruu;opaque=app:conf:focus:id:{meeting_id}"
-    );
+    let conf_uri = format!("sip:{organizer}@mock.local;gruu;opaque=app:conf:focus:id:{meeting_id}");
     let ucwa_public_url = format!("{}/ucwa/oauth/v1/applications", state.base_url);
     let reach_url = format!(
         "{}/lwa/WebPages/LwaClient.aspx?legacy=RmFsc2U!",

@@ -1,6 +1,6 @@
-use crate::error::Result;
 #[cfg(target_os = "linux")]
 use crate::error::MediaError;
+use crate::error::Result;
 #[cfg(target_os = "linux")]
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 #[cfg(target_os = "linux")]
@@ -137,8 +137,7 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
     let (width, height) = compute_share_dimensions(None);
     info!(
         width,
-        height,
-        "Native desktop screen capture session initialized"
+        height, "Native desktop screen capture session initialized"
     );
     Ok(ScreenCastSession {
         node_id: 0,

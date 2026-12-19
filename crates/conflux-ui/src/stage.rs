@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::state::{LayoutMode, MediaState, RemoteTileData};
 use crate::theme::{avatar_color_class, initials_for};
 use gtk4::gdk;
@@ -58,7 +59,7 @@ pub(crate) fn sync_popout_window(
             // Reset any inline zoom minimum size so the pop-out window remains freely resizable
             screen_picture.set_size_request(-1, -1);
             let pop = Window::builder()
-                .title("Shared Screen — Conflux")
+                .title(tr("stage.shared_screen_title"))
                 .default_width(1024)
                 .default_height(640)
                 .child(screen_picture)
@@ -198,7 +199,7 @@ fn make_screen_card(
         .css_classes(["zoom-btn"])
         .build();
     let zoom_lbl_text = if (zoom - 1.0).abs() < 0.05 {
-        "Fit".to_string()
+        tr("stage.zoom_fit")
     } else {
         format!("{}%", (zoom * 100.0).round() as i32)
     };
@@ -389,8 +390,9 @@ pub(crate) fn rebuild_stage(
 ) {
     let (mode, pinned, rdp_inline, tiles, audio_only_names, active_speaker) = {
         let m = media.borrow();
-        let rdp_inline =
-            m.rdp_active && m.popout_window.is_none() && !(m.stage_is_whiteboard && m.hide_whiteboard);
+        let rdp_inline = m.rdp_active
+            && m.popout_window.is_none()
+            && !(m.stage_is_whiteboard && m.hide_whiteboard);
         let audio_only: Vec<String> = if m.hide_non_video {
             Vec::new()
         } else {
@@ -427,103 +429,104 @@ pub(crate) fn rebuild_stage(
         stage_container.remove(&child);
     }
 
-    layout_btn.set_label(mode.label());
+    layout_btn.set_label(&mode.label());
 
-    let make_tile = |t: &RemoteTileData, is_pinned: bool, strip_size: Option<(i32, i32)>| -> Overlay {
-        let is_speaking = is_speaking_name(&t.label);
-        let pic = Picture::builder()
-            .paintable(&t.paintable)
-            .hexpand(true)
-            .vexpand(true)
-            .can_shrink(true)
-            .content_fit(ContentFit::Contain)
-            .build();
-        let pill_margin = if strip_size.is_some() { 4 } else { 6 };
-        let pill = Label::builder()
-            .label(&t.label)
-            .halign(gtk4::Align::Start)
-            .valign(gtk4::Align::End)
-            .margin_start(pill_margin)
-            .margin_bottom(pill_margin)
-            .css_classes(["name-pill"])
-            .build();
-        let pin_badge = Label::builder()
-            .label(if is_pinned { "Pinned" } else { "Pin" })
-            .halign(gtk4::Align::End)
-            .valign(gtk4::Align::Start)
-            .margin_end(10)
-            .margin_top(10)
-            .visible(is_pinned)
-            .css_classes(if is_pinned {
-                &["pin-badge", "pin-badge-active"][..]
-            } else {
-                &["pin-badge"][..]
-            })
-            .build();
-
-        let mut tile_classes = vec!["video-tile"];
-        if is_speaking {
-            tile_classes.push("video-tile-speaking");
-        } else if is_pinned {
-            tile_classes.push("video-tile-pinned");
-        }
-        let card = Overlay::builder()
-            .hexpand(strip_size.is_none())
-            .vexpand(strip_size.is_none())
-            .overflow(Overflow::Hidden)
-            .tooltip_text(if is_pinned {
-                "Click to unpin"
-            } else {
-                "Click to pin to spotlight"
-            })
-            .css_classes(tile_classes)
-            .build();
-        if let Some((w, h)) = strip_size {
-            card.set_width_request(w);
-            card.set_height_request(h);
-        }
-        card.set_child(Some(&pic));
-        card.add_overlay(&pill);
-        card.add_overlay(&pin_badge);
-
-        // Reveal subtle "Pin" badge on pointer hover
-        if !is_pinned {
-            let motion = EventControllerMotion::new();
-            let badge_enter = pin_badge.clone();
-            motion.connect_enter(move |_, _, _| badge_enter.set_visible(true));
-            let badge_leave = pin_badge.clone();
-            motion.connect_leave(move |_| badge_leave.set_visible(false));
-            card.add_controller(motion);
-        }
-
-        // Click any participant tile to toggle multi-pin (up to 4 pinned spotlight tiles)
-        let click = GestureClick::new();
-        let ssrc = t.ssrc;
-        let media = Rc::clone(media);
-        let stage_c = stage_container.clone();
-        let screen_p = screen_picture.clone();
-        let pip_c = local_preview_frame.clone();
-        let layout_b = layout_btn.clone();
-        click.connect_released(move |_, _, _, _| {
-            {
-                let mut m = media.borrow_mut();
-                if let Some(pos) = m.pinned_ssrcs.iter().position(|&s| s == ssrc) {
-                    m.pinned_ssrcs.remove(pos);
+    let make_tile =
+        |t: &RemoteTileData, is_pinned: bool, strip_size: Option<(i32, i32)>| -> Overlay {
+            let is_speaking = is_speaking_name(&t.label);
+            let pic = Picture::builder()
+                .paintable(&t.paintable)
+                .hexpand(true)
+                .vexpand(true)
+                .can_shrink(true)
+                .content_fit(ContentFit::Contain)
+                .build();
+            let pill_margin = if strip_size.is_some() { 4 } else { 6 };
+            let pill = Label::builder()
+                .label(&t.label)
+                .halign(gtk4::Align::Start)
+                .valign(gtk4::Align::End)
+                .margin_start(pill_margin)
+                .margin_bottom(pill_margin)
+                .css_classes(["name-pill"])
+                .build();
+            let pin_badge = Label::builder()
+                .label(if is_pinned { "Pinned" } else { "Pin" })
+                .halign(gtk4::Align::End)
+                .valign(gtk4::Align::Start)
+                .margin_end(10)
+                .margin_top(10)
+                .visible(is_pinned)
+                .css_classes(if is_pinned {
+                    &["pin-badge", "pin-badge-active"][..]
                 } else {
-                    if m.pinned_ssrcs.len() >= 4 {
-                        m.pinned_ssrcs.remove(0);
-                    }
-                    m.pinned_ssrcs.push(ssrc);
-                    if m.layout_mode == LayoutMode::Gallery {
-                        m.layout_mode = LayoutMode::Speaker;
+                    &["pin-badge"][..]
+                })
+                .build();
+
+            let mut tile_classes = vec!["video-tile"];
+            if is_speaking {
+                tile_classes.push("video-tile-speaking");
+            } else if is_pinned {
+                tile_classes.push("video-tile-pinned");
+            }
+            let card = Overlay::builder()
+                .hexpand(strip_size.is_none())
+                .vexpand(strip_size.is_none())
+                .overflow(Overflow::Hidden)
+                .tooltip_text(if is_pinned {
+                    "Click to unpin"
+                } else {
+                    "Click to pin to spotlight"
+                })
+                .css_classes(tile_classes)
+                .build();
+            if let Some((w, h)) = strip_size {
+                card.set_width_request(w);
+                card.set_height_request(h);
+            }
+            card.set_child(Some(&pic));
+            card.add_overlay(&pill);
+            card.add_overlay(&pin_badge);
+
+            // Reveal subtle "Pin" badge on pointer hover
+            if !is_pinned {
+                let motion = EventControllerMotion::new();
+                let badge_enter = pin_badge.clone();
+                motion.connect_enter(move |_, _, _| badge_enter.set_visible(true));
+                let badge_leave = pin_badge.clone();
+                motion.connect_leave(move |_| badge_leave.set_visible(false));
+                card.add_controller(motion);
+            }
+
+            // Click any participant tile to toggle multi-pin (up to 4 pinned spotlight tiles)
+            let click = GestureClick::new();
+            let ssrc = t.ssrc;
+            let media = Rc::clone(media);
+            let stage_c = stage_container.clone();
+            let screen_p = screen_picture.clone();
+            let pip_c = local_preview_frame.clone();
+            let layout_b = layout_btn.clone();
+            click.connect_released(move |_, _, _, _| {
+                {
+                    let mut m = media.borrow_mut();
+                    if let Some(pos) = m.pinned_ssrcs.iter().position(|&s| s == ssrc) {
+                        m.pinned_ssrcs.remove(pos);
+                    } else {
+                        if m.pinned_ssrcs.len() >= 4 {
+                            m.pinned_ssrcs.remove(0);
+                        }
+                        m.pinned_ssrcs.push(ssrc);
+                        if m.layout_mode == LayoutMode::Gallery {
+                            m.layout_mode = LayoutMode::Speaker;
+                        }
                     }
                 }
-            }
-            rebuild_stage(&stage_c, &screen_p, &pip_c, &media, &layout_b);
-        });
-        card.add_controller(click);
-        card
-    };
+                rebuild_stage(&stage_c, &screen_p, &pip_c, &media, &layout_b);
+            });
+            card.add_controller(click);
+            card
+        };
 
     let empty_placeholder = || {
         Label::builder()
@@ -538,61 +541,62 @@ pub(crate) fn rebuild_stage(
 
     // Build main stage widget (either Shared Screen, 1-4 Multi-Pinned tiles, or first active tile)
     // and return the remaining tiles for the filmstrip.
-    let build_spotlight = |tiles: &[RemoteTileData]| -> Option<(gtk4::Widget, Vec<RemoteTileData>)> {
-        let pinned_tiles: Vec<RemoteTileData> = pinned
-            .iter()
-            .filter_map(|&ssrc| tiles.iter().find(|t| t.ssrc == ssrc).cloned())
-            .collect();
-
-        if rdp_inline && pinned_tiles.is_empty() {
-            let stage_label = if media.borrow().stage_is_whiteboard {
-                "Whiteboard"
-            } else {
-                "Shared Screen"
-            };
-            return Some((
-                make_screen_card(
-                    screen_picture,
-                    stage_label,
-                    stage_container,
-                    local_preview_frame,
-                    media,
-                    layout_btn,
-                )
-                .upcast(),
-                tiles.to_vec(),
-            ));
-        }
-
-        if !pinned_tiles.is_empty() {
-            let strip: Vec<RemoteTileData> = tiles
+    let build_spotlight =
+        |tiles: &[RemoteTileData]| -> Option<(gtk4::Widget, Vec<RemoteTileData>)> {
+            let pinned_tiles: Vec<RemoteTileData> = pinned
                 .iter()
-                .filter(|t| !pinned.contains(&t.ssrc))
-                .cloned()
+                .filter_map(|&ssrc| tiles.iter().find(|t| t.ssrc == ssrc).cloned())
                 .collect();
-            if pinned_tiles.len() == 1 {
-                let main = &pinned_tiles[0];
-                return Some((make_tile(main, true, None).upcast(), strip));
-            }
-            let multi_box = GtkBox::builder()
-                .orientation(Orientation::Horizontal)
-                .spacing(10)
-                .homogeneous(true)
-                .hexpand(true)
-                .vexpand(true)
-                .build();
-            for pt in &pinned_tiles {
-                multi_box.append(&make_tile(pt, true, None));
-            }
-            return Some((multi_box.upcast(), strip));
-        }
 
-        if let Some(first) = tiles.first() {
-            let strip: Vec<RemoteTileData> = tiles[1..].to_vec();
-            return Some((make_tile(first, false, None).upcast(), strip));
-        }
-        None
-    };
+            if rdp_inline && pinned_tiles.is_empty() {
+                let stage_label = if media.borrow().stage_is_whiteboard {
+                    "Whiteboard"
+                } else {
+                    "Shared Screen"
+                };
+                return Some((
+                    make_screen_card(
+                        screen_picture,
+                        stage_label,
+                        stage_container,
+                        local_preview_frame,
+                        media,
+                        layout_btn,
+                    )
+                    .upcast(),
+                    tiles.to_vec(),
+                ));
+            }
+
+            if !pinned_tiles.is_empty() {
+                let strip: Vec<RemoteTileData> = tiles
+                    .iter()
+                    .filter(|t| !pinned.contains(&t.ssrc))
+                    .cloned()
+                    .collect();
+                if pinned_tiles.len() == 1 {
+                    let main = &pinned_tiles[0];
+                    return Some((make_tile(main, true, None).upcast(), strip));
+                }
+                let multi_box = GtkBox::builder()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(10)
+                    .homogeneous(true)
+                    .hexpand(true)
+                    .vexpand(true)
+                    .build();
+                for pt in &pinned_tiles {
+                    multi_box.append(&make_tile(pt, true, None));
+                }
+                return Some((multi_box.upcast(), strip));
+            }
+
+            if let Some(first) = tiles.first() {
+                let strip: Vec<RemoteTileData> = tiles[1..].to_vec();
+                return Some((make_tile(first, false, None).upcast(), strip));
+            }
+            None
+        };
 
     let build_horizontal_strip =
         |strip_tiles: &[RemoteTileData], avatars: &[String]| -> Option<ScrolledWindow> {

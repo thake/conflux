@@ -2,15 +2,15 @@
 //! bidirectional `x-data` (`PT=127`) byte-stream transport for Skype for Business
 //! RDP `applicationSharing`.
 
-use aes::cipher::{KeyIvInit, StreamCipher};
 use aes::Aes128;
+use aes::cipher::{KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha1::Sha1;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -20,9 +20,9 @@ use tracing::{debug, info, warn};
 use crate::error::{Result, SfbError};
 use crate::media_negotiation::SrtpKeyMaterial;
 use crate::stun::{
-    build_stun_message, decode_xor_address, encode_xor_address, parse_stun_message,
-    ATTR_ICE_CONTROLLING, ATTR_PRIORITY, ATTR_USERNAME, ATTR_USE_CANDIDATE,
-    ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST, MSG_BINDING_SUCCESS,
+    ATTR_ICE_CONTROLLING, ATTR_PRIORITY, ATTR_USE_CANDIDATE, ATTR_USERNAME,
+    ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST, MSG_BINDING_SUCCESS, build_stun_message,
+    decode_xor_address, encode_xor_address, parse_stun_message,
 };
 
 type Aes128Ctr = Ctr128BE<Aes128>;
@@ -153,13 +153,17 @@ impl SrtpSession {
         }
         if has_ext {
             if pkt.len() < hdr_len + 4 + SRTP_AUTH_TAG_LEN {
-                return Err(SfbError::MediaNegotiation("SRTP ext header truncated".into()));
+                return Err(SfbError::MediaNegotiation(
+                    "SRTP ext header truncated".into(),
+                ));
             }
             let ext_words = u16::from_be_bytes([pkt[hdr_len + 2], pkt[hdr_len + 3]]) as usize;
             hdr_len += 4 + ext_words * 4;
         }
         if pkt.len() < hdr_len + SRTP_AUTH_TAG_LEN {
-            return Err(SfbError::MediaNegotiation("SRTP header exceeds packet".into()));
+            return Err(SfbError::MediaNegotiation(
+                "SRTP header exceeds packet".into(),
+            ));
         }
 
         // Estimate candidate ROC without mutating receiver state before HMAC authentication succeeds.
@@ -169,11 +173,7 @@ impl SrtpSession {
         } else if self.rx_max_seq > 0xC000 && seq < 0x4000 {
             self.rx_roc.wrapping_add(1)
         } else if self.rx_max_seq < 0x4000 && seq > 0xC000 {
-            if self.rx_roc > 0 {
-                self.rx_roc - 1
-            } else {
-                0
-            }
+            if self.rx_roc > 0 { self.rx_roc - 1 } else { 0 }
         } else {
             self.rx_roc
         };
@@ -229,7 +229,11 @@ impl SrtpSession {
         }
 
         if used_mki != self.mki_len {
-            debug!(old = self.mki_len, new = used_mki, "Auto-adjusted SRTP RX MKI length");
+            debug!(
+                old = self.mki_len,
+                new = used_mki,
+                "Auto-adjusted SRTP RX MKI length"
+            );
             self.mki_len = used_mki;
         }
 
@@ -362,8 +366,14 @@ pub async fn connect_appsharing_xdata(
 ) -> Result<AppSharingXDataTransport> {
     let stream = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(remote_tcp_peer))
         .await
-        .map_err(|_| SfbError::MediaNegotiation(format!("AppSharing ICE-TCP timeout to {remote_tcp_peer}")))?
-        .map_err(|e| SfbError::MediaNegotiation(format!("AppSharing ICE-TCP connect to {remote_tcp_peer} failed: {e}")))?;
+        .map_err(|_| {
+            SfbError::MediaNegotiation(format!("AppSharing ICE-TCP timeout to {remote_tcp_peer}"))
+        })?
+        .map_err(|e| {
+            SfbError::MediaNegotiation(format!(
+                "AppSharing ICE-TCP connect to {remote_tcp_peer} failed: {e}"
+            ))
+        })?;
 
     let local_addr = stream
         .local_addr()
@@ -388,8 +398,7 @@ pub async fn connect_appsharing_xdata(
                 continue;
             }
             let len_hdr = (frame.len() as u16).to_be_bytes();
-            if tcp_tx.write_all(&len_hdr).await.is_err()
-                || tcp_tx.write_all(&frame).await.is_err()
+            if tcp_tx.write_all(&len_hdr).await.is_err() || tcp_tx.write_all(&frame).await.is_err()
             {
                 break;
             }
@@ -662,7 +671,8 @@ mod tests {
         let mut sender = SrtpSession::new(&km, 1, 1);
         let mut receiver = SrtpSession::new(&km, 1, 1);
 
-        let rdp_x224 = b"\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x00\x00\x00\x00";
+        let rdp_x224 =
+            b"\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x00\x00\x00\x00";
         let srtp = sender.encrypt_xdata(rdp_x224);
         assert_eq!(srtp.len(), 12 + rdp_x224.len() + 1 + 10);
 
@@ -681,36 +691,33 @@ mod tests {
     fn rfc3711_appendix_b3_key_derivation_vector() {
         // RFC 3711 Appendix B.3 test vector
         let master_key: [u8; 16] = [
-            0xE1, 0xF9, 0x7A, 0x0D, 0x3E, 0x01, 0x8B, 0xE0,
-            0xD6, 0x4F, 0xA3, 0x2C, 0x06, 0xDE, 0x41, 0x39,
+            0xE1, 0xF9, 0x7A, 0x0D, 0x3E, 0x01, 0x8B, 0xE0, 0xD6, 0x4F, 0xA3, 0x2C, 0x06, 0xDE,
+            0x41, 0x39,
         ];
         let master_salt: [u8; 14] = [
-            0x0E, 0xC6, 0x75, 0xAD, 0x49, 0x8A, 0xFE, 0xEB,
-            0xB6, 0x96, 0x0B, 0x3A, 0xAB, 0xE6,
+            0x0E, 0xC6, 0x75, 0xAD, 0x49, 0x8A, 0xFE, 0xEB, 0xB6, 0x96, 0x0B, 0x3A, 0xAB, 0xE6,
         ];
         let enc = derive_key_16(&master_key, &master_salt, 0x00);
         assert_eq!(
             enc,
             [
-                0xC6, 0x1E, 0x7A, 0x93, 0x74, 0x4F, 0x39, 0xEE,
-                0x10, 0x73, 0x4A, 0xFE, 0x3F, 0xF7, 0xA0, 0x87,
+                0xC6, 0x1E, 0x7A, 0x93, 0x74, 0x4F, 0x39, 0xEE, 0x10, 0x73, 0x4A, 0xFE, 0x3F, 0xF7,
+                0xA0, 0x87,
             ]
         );
         let salt = derive_key_14(&master_key, &master_salt, 0x02);
         assert_eq!(
             salt,
             [
-                0x30, 0xCB, 0xBC, 0x08, 0x86, 0x3D, 0x8C, 0x85,
-                0xD4, 0x9D, 0xB3, 0x4A, 0x9A, 0xE1,
+                0x30, 0xCB, 0xBC, 0x08, 0x86, 0x3D, 0x8C, 0x85, 0xD4, 0x9D, 0xB3, 0x4A, 0x9A, 0xE1,
             ]
         );
         let auth = derive_key_20(&master_key, &master_salt, 0x01);
         assert_eq!(
             auth,
             [
-                0xCE, 0xBE, 0x32, 0x1F, 0x6F, 0xF7, 0x71, 0x6B,
-                0x6F, 0xD4, 0xAB, 0x49, 0xAF, 0x25, 0x6A, 0x15,
-                0x6D, 0x38, 0xBA, 0xA4,
+                0xCE, 0xBE, 0x32, 0x1F, 0x6F, 0xF7, 0x71, 0x6B, 0x6F, 0xD4, 0xAB, 0x49, 0xAF, 0x25,
+                0x6A, 0x15, 0x6D, 0x38, 0xBA, 0xA4,
             ]
         );
     }

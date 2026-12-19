@@ -2,14 +2,14 @@ mod common;
 
 use conflux_core::{activate_av_bridges, start_av_negotiation};
 use conflux_media::{
-    build_rtcp_receiver_report, spawn_rdp_sharer, RdpFrame, SrtpAudioTransport, SrtpEndpointConfig,
-    SrtpVideoReceiver, SrtpVideoSender,
+    RdpFrame, SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoReceiver, SrtpVideoSender,
+    build_rtcp_receiver_report, spawn_rdp_sharer,
 };
 use conflux_sfb::{
-    accept_appsharing_xdata, parse_sdp_answer, MeetingClient, MeetingEvent, MeetingState,
-    SrtpKeyMaterial,
+    MeetingClient, MeetingEvent, MeetingState, SrtpKeyMaterial, accept_appsharing_xdata,
+    parse_sdp_answer,
 };
-use conflux_sfb_mock::{start_mock_server, MockServerConfig};
+use conflux_sfb_mock::{MockServerConfig, start_mock_server};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -29,7 +29,9 @@ use tokio::sync::{Mutex, Notify};
 #[test]
 fn headless_gtk4_ui_e2e_test_drive_against_mock_server() {
     let Some(headless) = common::HeadlessDisplay::start() else {
-        eprintln!("Skipping headless UI E2E test: neither xvfb-run nor gnome-shell --headless is available");
+        eprintln!(
+            "Skipping headless UI E2E test: neither xvfb-run nor gnome-shell --headless is available"
+        );
         return;
     };
 
@@ -78,7 +80,9 @@ fn headless_gtk4_ui_e2e_test_drive_against_mock_server() {
 #[test]
 fn headless_gtk4_ui_multi_stream_audio_video_e2e() {
     let Some(headless) = common::HeadlessDisplay::start() else {
-        eprintln!("Skipping headless multi-stream media E2E test: neither xvfb-run nor gnome-shell --headless is available");
+        eprintln!(
+            "Skipping headless multi-stream media E2E test: neither xvfb-run nor gnome-shell --headless is available"
+        );
         return;
     };
 
@@ -102,7 +106,9 @@ fn headless_gtk4_ui_multi_stream_audio_video_e2e() {
     let peer_url = meeting_url.clone();
 
     let peer_handle = rt.spawn(async move {
-        let client = Arc::new(Mutex::new(MeetingClient::new().expect("peer MeetingClient")));
+        let client = Arc::new(Mutex::new(
+            MeetingClient::new().expect("peer MeetingClient"),
+        ));
         let mut events = client.lock().await.subscribe();
         client
             .lock()
@@ -287,7 +293,9 @@ fn make_synthetic_screen_frame(width: u16, height: u16) -> RdpFrame {
 #[test]
 fn headless_gtk4_ui_nine_streams_and_screenshare_e2e() {
     let Some(headless) = common::HeadlessDisplay::start() else {
-        eprintln!("Skipping 9-stream + screenshare E2E test: neither xvfb-run nor gnome-shell --headless is available");
+        eprintln!(
+            "Skipping 9-stream + screenshare E2E test: neither xvfb-run nor gnome-shell --headless is available"
+        );
         return;
     };
 
@@ -388,10 +396,22 @@ fn headless_gtk4_ui_nine_streams_and_screenshare_e2e() {
     });
 
     // 3. Spawn the 9-stream remote video + audio peer task
+    let rtcp_phase_file = std::env::temp_dir().join(format!(
+        "conflux-rtcp-phase-{}-{}.flag",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&rtcp_phase_file);
+    let rtcp_phase_file_ui = rtcp_phase_file.clone();
     let stop_peer = Arc::clone(&stop_all);
     let peer_url = meeting_url.clone();
     let peer_handle = rt.spawn(async move {
-        let client = Arc::new(Mutex::new(MeetingClient::new().expect("peer MeetingClient")));
+        let client = Arc::new(Mutex::new(
+            MeetingClient::new().expect("peer MeetingClient"),
+        ));
         let mut events = client.lock().await.subscribe();
         client
             .lock()
@@ -499,26 +519,45 @@ fn headless_gtk4_ui_nine_streams_and_screenshare_e2e() {
             senders.push(tx);
         }
 
-        // Periodically send real encrypted RTCP Receiver Reports with 25% packet loss over the
-        // live ICE-UDP SDES-SRTCP bridge so the GTK4 UI's SfB adaptive video controller triggers!
+        // Phase-synchronized encrypted SDES-SRTCP feeder for a full-round quality adaptation test:
+        //  Phase A (loss): sends 25% loss Receiver Reports so GTK4 UI drops x264enc bitrate.
+        //  Phase B (recovery): once GTK4 UI signals `rtcp_phase_file` after adapting down &
+        //  streaming degraded frames, snapshots `peer_video_rx` decoded frames and switches to
+        //  clean 0%-loss Receiver Reports so GTK4 UI recovers x264enc back to High quality!
+        let rx_after_degraded = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let rx_degraded_slot = Arc::clone(&rx_after_degraded);
+        let peer_video_rx = Arc::new(peer_video_rx);
+        let peer_video_rx_monitor = Arc::clone(&peer_video_rx);
+        let phase_file_peer = rtcp_phase_file.clone();
         let rtcp_feeder = bridges.rtcp_tx.clone().map(|rtx| {
             tokio::spawn(async move {
                 let rr_loss = build_rtcp_receiver_report(9001, 1001, 64, 50, 1400);
-                for _ in 0..20 {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    if rtx.send(rr_loss.clone()).await.is_err() {
+                let rr_clean = build_rtcp_receiver_report(9001, 1001, 0, 50, 100);
+                let mut recovering = false;
+                for _ in 0..160 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if !recovering && phase_file_peer.exists() {
+                        rx_degraded_slot.store(
+                            peer_video_rx_monitor.rx_decoded_frames(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        recovering = true;
+                    }
+                    let pkt = if recovering { &rr_clean } else { &rr_loss };
+                    if rtx.send(pkt.clone()).await.is_err() {
                         break;
                     }
                 }
             })
         });
 
-        let _ = tokio::time::timeout(Duration::from_secs(40), stop_peer.notified()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(45), stop_peer.notified()).await;
         if let Some(rf) = rtcp_feeder {
             rf.abort();
         }
 
         let rx_audio_frames = peer_audio.rx_decoded_frames();
+        let rx_degraded_frames = rx_after_degraded.load(std::sync::atomic::Ordering::Relaxed);
         let rx_video_frames = peer_video_rx.rx_decoded_frames();
 
         for tx in senders {
@@ -531,7 +570,7 @@ fn headless_gtk4_ui_nine_streams_and_screenshare_e2e() {
         }
         let _ = client.lock().await.leave().await;
 
-        (rx_audio_frames, rx_video_frames)
+        (rx_audio_frames, rx_degraded_frames, rx_video_frames)
     });
 
     // 4. Launch the real headless GTK4 UI expecting 9 remote gallery streams + live RDP screen share
@@ -541,9 +580,14 @@ fn headless_gtk4_ui_nine_streams_and_screenshare_e2e() {
         .env("CONFLUX_FAKE_MEDIA", "1")
         .env("CONFLUX_EXPECT_REMOTE_STREAMS", "9")
         .env("CONFLUX_EXPECT_SCREENSHARE", "1")
+        .env(
+            "CONFLUX_RTCP_PHASE_FILE",
+            rtcp_phase_file_ui.to_string_lossy().as_ref(),
+        )
         .output()
         .expect("failed to launch conflux --media-e2e-test (9 streams + screenshare)");
 
+    let _ = std::fs::remove_file(&rtcp_phase_file_ui);
     stop_all.notify_waiters();
     rdp_handle.abort();
     let peer_res = rt.block_on(peer_handle);
@@ -560,14 +604,19 @@ fn headless_gtk4_ui_nine_streams_and_screenshare_e2e() {
         );
     }
 
-    let (peer_rx_audio, peer_rx_video) = peer_res.expect("9-stream peer task panicked");
+    let (peer_rx_audio, peer_rx_degraded, peer_rx_video) =
+        peer_res.expect("9-stream peer task panicked");
     assert!(
         peer_rx_audio > 0,
         "Peer should receive & decrypt outbound G.722 SRTP audio from GTK4 UI (got {peer_rx_audio})"
     );
     assert!(
-        peer_rx_video >= 1,
-        "Peer should receive & decrypt outbound H.264/X-H264UC SRTP video from GTK4 UI (got {peer_rx_video})"
+        peer_rx_degraded >= 2,
+        "Peer should decode >= 2 H.264 frames from GTK4 UI during degraded quality phase (got {peer_rx_degraded})"
+    );
+    assert!(
+        peer_rx_video >= peer_rx_degraded + 2,
+        "Peer should decode >= 2 fresh H.264 frames from GTK4 UI after quality recovers to High (degraded={peer_rx_degraded}, final={peer_rx_video})"
     );
 }
 
@@ -583,7 +632,9 @@ fn headless_gtk4_ui_nine_streams_and_screenshare_e2e() {
 #[test]
 fn headless_gtk4_ui_bbb_30_whiteboard_and_breakouts_e2e() {
     let Some(headless) = common::HeadlessDisplay::start() else {
-        eprintln!("Skipping BBB 3.0 UI E2E test: neither xvfb-run nor gnome-shell --headless is available");
+        eprintln!(
+            "Skipping BBB 3.0 UI E2E test: neither xvfb-run nor gnome-shell --headless is available"
+        );
         return;
     };
 
@@ -723,8 +774,14 @@ fn headless_gtk4_ui_live_bbb_40_e2e() {
             String::from_utf8_lossy(&output.stderr),
         );
     }
-    println!("--- stdout ---\n{}", String::from_utf8_lossy(&output.stdout));
-    println!("--- stderr ---\n{}", String::from_utf8_lossy(&output.stderr));
+    println!(
+        "--- stdout ---\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    println!(
+        "--- stderr ---\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     assert!(
         snap_path.exists() && std::fs::metadata(&snap_path).unwrap().len() > 10_000,
@@ -869,5 +926,33 @@ fn headless_gtk4_ui_fault_recovery_e2e() {
             String::from_utf8_lossy(&out_dead.stdout),
             String::from_utf8_lossy(&out_dead.stderr),
         );
+    }
+}
+
+/// Real headless GTK4 UI internationalization E2E test:
+/// Launches the real `conflux` GTK4 desktop binary in German (`de`), French (`fr`), and
+/// Spanish (`es`) and verifies rendered GTK4 widget labels & window titles match each catalog.
+#[test]
+fn headless_gtk4_ui_i18n_localized_labels_e2e() {
+    let Some(headless) = common::HeadlessDisplay::start() else {
+        eprintln!("Skipping UI i18n E2E test: no headless display available");
+        return;
+    };
+    let bin = env!("CARGO_BIN_EXE_conflux");
+    for lang in ["de", "fr", "es"] {
+        let output = headless
+            .command(bin, &["--self-test", "http://127.0.0.1:1/dummy"])
+            .env("CONFLUX_LANG", lang)
+            .env("CONFLUX_ASSERT_LANG", lang)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to launch conflux i18n check ({lang}): {e}"));
+        if !output.status.success() {
+            panic!(
+                "GTK4 UI i18n check failed for '{lang}' with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
     }
 }
