@@ -21,6 +21,9 @@ pub struct LiveKitMockConfig {
     pub remote_participants: Vec<(String, String)>,
     /// If set, drops the very first WebSocket connection after this delay to test reconnects.
     pub drop_first_connection_after: Option<Duration>,
+    /// If set, sends a server-initiated `SignalResponse::Leave(ParticipantRemoved)` after this delay
+    /// to verify the client disconnects cleanly without spinning in an infinite reconnect loop.
+    pub server_kick_after: Option<Duration>,
 }
 
 impl Default for LiveKitMockConfig {
@@ -30,6 +33,7 @@ impl Default for LiveKitMockConfig {
             server_version: "1.13.10-mock".into(),
             remote_participants: vec![("PA_remote_1".into(), "Ada Lovelace".into())],
             drop_first_connection_after: None,
+            server_kick_after: None,
         }
     }
 }
@@ -158,6 +162,23 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
         && let Some(delay) = cfg.drop_first_connection_after
     {
         tokio::time::sleep(delay).await;
+        let _ = sink.close().await;
+        return;
+    }
+
+    if let Some(delay) = cfg.server_kick_after {
+        tokio::time::sleep(delay).await;
+        let leave = lk::SignalResponse {
+            message: Some(lk::signal_response::Message::Leave(lk::LeaveRequest {
+                can_reconnect: false,
+                reason: lk::DisconnectReason::ParticipantRemoved as i32,
+                action: lk::leave_request::Action::Disconnect as i32,
+                regions: None,
+            })),
+        };
+        let _ = sink
+            .send(WsMessage::Binary(leave.encode_to_vec().into()))
+            .await;
         let _ = sink.close().await;
         return;
     }

@@ -192,6 +192,14 @@ fn build_router(state: Arc<AppState>) -> Router {
             post(post_audio_video_invitation),
         )
         .route(
+            "/ucwa/oauth/v1/applications/{sid}/communication/audioVideoSession",
+            get(get_audio_video_session),
+        )
+        .route(
+            "/ucwa/oauth/v1/applications/{sid}/communication/audioVideoSession/renegotiations",
+            post(post_audio_video_renegotiation),
+        )
+        .route(
             "/ucwa/oauth/v1/applications/{sid}/communication/applicationSharingInvitations",
             post(post_application_sharing_invitation),
         )
@@ -840,10 +848,20 @@ async fn post_audio_video_invitation(
                     "audioVideoNegotiation": {
                         "state": "Connected",
                         "_links": {
-                            "mediaAnswer": { "href": peer_offer_href }
+                            "mediaAnswer": { "href": peer_offer_href },
+                            "audioVideoSession": {
+                                "href": format!("/ucwa/oauth/v1/applications/{sid}/communication/audioVideoSession")
+                            },
+                            "renegotiations": {
+                                "href": format!("/ucwa/oauth/v1/applications/{sid}/communication/audioVideoSession/renegotiations")
+                            }
                         }
                     }
                 }
+            }));
+            me.events.push(json!({
+                "link": { "rel": "audioVideoSession", "href": format!("/ucwa/oauth/v1/applications/{sid}/communication/audioVideoSession") },
+                "type": "added"
             }));
             me.notify.notify_waiters();
         }
@@ -856,10 +874,20 @@ async fn post_audio_video_invitation(
                     "audioVideoNegotiation": {
                         "state": "Connected",
                         "_links": {
-                            "mediaAnswer": { "href": offer_href }
+                            "mediaAnswer": { "href": offer_href },
+                            "audioVideoSession": {
+                                "href": format!("/ucwa/oauth/v1/applications/{peer_sid}/communication/audioVideoSession")
+                            },
+                            "renegotiations": {
+                                "href": format!("/ucwa/oauth/v1/applications/{peer_sid}/communication/audioVideoSession/renegotiations")
+                            }
                         }
                     }
                 }
+            }));
+            peer.events.push(json!({
+                "link": { "rel": "audioVideoSession", "href": format!("/ucwa/oauth/v1/applications/{peer_sid}/communication/audioVideoSession") },
+                "type": "added"
             }));
             peer.notify.notify_waiters();
         }
@@ -958,6 +986,24 @@ async fn post_application_sharing_invitation(
     rec.notify.notify_waiters();
     info!(%sid, "Answered mock addApplicationSharing invitation");
     StatusCode::CREATED.into_response()
+}
+
+async fn get_audio_video_session(Path(sid): Path<String>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "_links": {
+                "self": { "href": format!("/ucwa/oauth/v1/applications/{sid}/communication/audioVideoSession") },
+                "renegotiations": {
+                    "href": format!("/ucwa/oauth/v1/applications/{sid}/communication/audioVideoSession/renegotiations")
+                }
+            }
+        })),
+    )
+}
+
+async fn post_audio_video_renegotiation() -> impl IntoResponse {
+    StatusCode::CREATED
 }
 
 async fn post_application_sharing_renegotiation() -> impl IntoResponse {

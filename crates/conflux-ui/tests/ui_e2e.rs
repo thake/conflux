@@ -644,6 +644,7 @@ fn headless_gtk4_ui_bbb_40_livekit_media_e2e() {
                 moderator: true,
                 include_initial_slide: true,
                 mode: conflux_bbb::BbbMockServerMode::V4LiveKit,
+                ..Default::default()
             },
         ))
         .expect("start BBB 4.0 LiveKit mock server");
@@ -714,4 +715,142 @@ fn headless_gtk4_ui_live_bbb_40_e2e() {
         snap_path.display()
     );
     println!("Live BBB 4.0 UI snapshot saved to {}", snap_path.display());
+}
+
+/// Scriptable headless GTK4 UI peer driven via `CONFLUX_BBB_UI_INTEROP_DIR` by
+/// `docker/verify-conflux-ui-live.mjs` (`./docker/bbb-ctl.sh ui-live`).
+/// Uses `common::HeadlessDisplay` (isolated headless Wayland or Xvfb + isolated D-Bus & config)
+/// so zero visible windows or desktop notifications ever appear.
+#[test]
+#[ignore]
+fn headless_gtk4_ui_live_bbb_interop_peer() {
+    let url = std::env::var("CONFLUX_LIVE_BBB_URL").expect("set CONFLUX_LIVE_BBB_URL");
+    let interop_dir =
+        std::env::var("CONFLUX_BBB_UI_INTEROP_DIR").expect("set CONFLUX_BBB_UI_INTEROP_DIR");
+    let Some(headless) = common::HeadlessDisplay::start() else {
+        panic!("neither xvfb-run nor gnome-shell --headless is available");
+    };
+
+    let bin = env!("CARGO_BIN_EXE_conflux");
+    let output = headless
+        .command(bin, &["--bbb-e2e-test", &url])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_BBB_UI_INTEROP_DIR", &interop_dir)
+        .output()
+        .expect("failed to launch conflux --bbb-e2e-test in live UI interop mode");
+
+    if !output.status.success() {
+        panic!(
+            "live BBB GTK4 UI interop peer failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+/// Real headless GTK4 UI E2E test for Standalone LiveKit (`livekit://` / `/rooms/...?token=...`):
+/// - Verifies protocol auto-detection (`LiveKit`)
+/// - Verifies capability-driven UI hides Breakouts, Polls, and Raise Hand
+/// - Verifies live WebRTC Opus mic + VP8 webcam + PiP + synthetic Screen Share + speaker mute + clean Leave.
+#[test]
+fn headless_gtk4_ui_standalone_livekit_e2e() {
+    let Some(headless) = common::HeadlessDisplay::start() else {
+        eprintln!("Skipping Standalone LiveKit UI E2E test: no headless display available");
+        return;
+    };
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let server = rt
+        .block_on(conflux_livekit::start_livekit_mock_server(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            conflux_livekit::LiveKitMockConfig::default(),
+        ))
+        .expect("start LiveKit mock server");
+    let url = server.meeting_url("conflux-standalone-jwt");
+
+    let bin = env!("CARGO_BIN_EXE_conflux");
+    let output = headless
+        .command(bin, &["--bbb-e2e-test", &url])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_LIVEKIT_UI_E2E", "1")
+        .output()
+        .expect("failed to launch conflux for Standalone LiveKit UI E2E");
+
+    server.shutdown();
+
+    if !output.status.success() {
+        panic!(
+            "headless Standalone LiveKit UI E2E failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+/// Real headless GTK4 UI fault-recovery test:
+/// - Verifies Lobby Denial on BBB 4.0 surfaces denial cleanly without crashing or entering meeting
+/// - Verifies Unreachable Server (closed localhost port) surfaces connection error cleanly.
+#[test]
+fn headless_gtk4_ui_fault_recovery_e2e() {
+    let Some(headless) = common::HeadlessDisplay::start() else {
+        eprintln!("Skipping UI fault-recovery test: no headless display available");
+        return;
+    };
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let bin = env!("CARGO_BIN_EXE_conflux");
+
+    // 1. Lobby Denial on BBB 4.0
+    let denied_server = rt
+        .block_on(conflux_bbb::start_bbb_mock_server(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            conflux_bbb::BbbMockConfig {
+                lobby_delay: Duration::from_millis(40),
+                deny_lobby: true,
+                moderator: false,
+                include_initial_slide: false,
+                mode: conflux_bbb::BbbMockServerMode::V4LiveKit,
+                ..Default::default()
+            },
+        ))
+        .expect("start denied BBB 4.0 mock server");
+    let denied_url = denied_server.greenlight_url();
+    let out_denied = headless
+        .command(bin, &["--bbb-e2e-test", &denied_url])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_UI_EXPECT_FAIL", "lobby_denied")
+        .output()
+        .expect("failed to launch conflux for lobby-denied UI fault test");
+    denied_server.shutdown();
+    if !out_denied.status.success() {
+        panic!(
+            "UI lobby-denied fault recovery failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out_denied.status,
+            String::from_utf8_lossy(&out_denied.stdout),
+            String::from_utf8_lossy(&out_denied.stderr),
+        );
+    }
+
+    // 2. Unreachable server (bind ephemeral port and drop immediately)
+    let dead_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        l.local_addr().unwrap().port()
+    };
+    let dead_url = format!("http://127.0.0.1:{dead_port}/b/unreachable-room");
+    let out_dead = headless
+        .command(bin, &["--bbb-e2e-test", &dead_url])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_UI_EXPECT_FAIL", "unreachable")
+        .output()
+        .expect("failed to launch conflux for unreachable-server UI fault test");
+    if !out_dead.status.success() {
+        panic!(
+            "UI unreachable-server fault recovery failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out_dead.status,
+            String::from_utf8_lossy(&out_dead.stdout),
+            String::from_utf8_lossy(&out_dead.stderr),
+        );
+    }
 }

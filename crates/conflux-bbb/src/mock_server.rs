@@ -49,6 +49,15 @@ pub struct BbbMockConfig {
     pub moderator: bool,
     pub include_initial_slide: bool,
     pub mode: BbbMockServerMode,
+    /// When true, `/bbb-webrtc-sfu` returns an SFU error on `audio` `start` requests
+    /// (simulating FreeSWITCH / audio-bridge failure so video-only degradation can be verified).
+    pub fail_sfu_audio: bool,
+    /// When set, `/bbb-webrtc-sfu` sends `stopSharing` after this delay once a `screenshare`
+    /// sender starts (simulating presenter takeover / server-side screen-share interrupt).
+    pub interrupt_screenshare_after: Option<Duration>,
+    /// When true, the `user` GraphQL subscription emits duplicate rows for the same `userId`
+    /// to verify roster deduplication.
+    pub emit_duplicate_users: bool,
 }
 
 impl Default for BbbMockConfig {
@@ -59,6 +68,9 @@ impl Default for BbbMockConfig {
             moderator: true,
             include_initial_slide: true,
             mode: BbbMockServerMode::V3Sfu,
+            fail_sfu_audio: false,
+            interrupt_screenshare_after: None,
+            emit_duplicate_users: false,
         }
     }
 }
@@ -302,11 +314,15 @@ async fn serve_demo_slide_svg() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "image/svg+xml")], SVG)
 }
 
-async fn sfu_ws_handler(ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(handle_sfu_ws)
+async fn sfu_ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<RwLock<MockRoomState>>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_sfu_ws(socket, state))
 }
 
-async fn handle_sfu_ws(socket: WebSocket) {
+async fn handle_sfu_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
+    let cfg = state.read().await.config.clone();
     let (mut sink, mut stream) = socket.split();
     while let Some(Ok(msg)) = stream.next().await {
         if let Message::Text(txt) = msg
@@ -320,6 +336,21 @@ async fn handle_sfu_ws(socket: WebSocket) {
                 }
                 "start" => {
                     let media_type = v.get("type").and_then(Value::as_str).unwrap_or("audio");
+                    if media_type == "audio" && cfg.fail_sfu_audio {
+                        let _ = sink
+                            .send(Message::Text(
+                                json!({
+                                    "id": "error",
+                                    "type": "audio",
+                                    "code": 2200,
+                                    "reason": "MEDIA_SERVER_GENERIC_ERROR",
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        continue;
+                    }
                     let sdp_offer = v.get("sdpOffer").and_then(Value::as_str).unwrap_or("");
                     let sdp_answer = if sdp_offer.is_empty() {
                         // Server-offered BBB 3.0 fullaudio / video viewer SDP offer
@@ -382,6 +413,21 @@ async fn handle_sfu_ws(socket: WebSocket) {
                                 .into(),
                             ))
                             .await;
+                        if media_type == "screenshare"
+                            && let Some(delay) = cfg.interrupt_screenshare_after
+                        {
+                            tokio::time::sleep(delay).await;
+                            let _ = sink
+                                .send(Message::Text(
+                                    json!({
+                                        "id": "stopSharing",
+                                        "type": "screenshare",
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                        }
                     }
                 }
                 "subscriberAnswer" => {
@@ -537,32 +583,37 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                 }).to_string().into())).await;
 
                 if !cfg.deny_lobby {
-                    // Push initial roster
+                    // Push initial roster (optionally with duplicate userId entries to test deduplication)
+                    let mut users_payload = vec![
+                        json!({
+                            "userId": "mod-1",
+                            "name": "Prof. Ada Lovelace",
+                            "role": "MODERATOR",
+                            "presenter": true,
+                            "raiseHand": false,
+                            "voice": { "muted": false },
+                            "cameras": [{ "streamId": "cam-1" }]
+                        }),
+                        json!({
+                            "userId": user_id,
+                            "name": display_name,
+                            "role": role,
+                            "presenter": cfg.moderator,
+                            "raiseHand": false,
+                            "voice": { "muted": true },
+                            "cameras": []
+                        }),
+                    ];
+                    if cfg.emit_duplicate_users {
+                        users_payload.push(users_payload[0].clone());
+                        users_payload.push(users_payload[1].clone());
+                    }
                     let _ = sink.send(Message::Text(json!({
                         "id": "sub-users",
                         "type": "next",
                         "payload": {
                             "data": {
-                                "user": [
-                                    {
-                                        "userId": "mod-1",
-                                        "name": "Prof. Ada Lovelace",
-                                        "role": "MODERATOR",
-                                        "presenter": true,
-                                        "raiseHand": false,
-                                        "voice": { "muted": false },
-                                        "cameras": [{ "streamId": "cam-1" }]
-                                    },
-                                    {
-                                        "userId": user_id,
-                                        "name": display_name,
-                                        "role": role,
-                                        "presenter": cfg.moderator,
-                                        "raiseHand": false,
-                                        "voice": { "muted": true },
-                                        "cameras": []
-                                    }
-                                ]
+                                "user": users_payload
                             }
                         }
                     }).to_string().into())).await;

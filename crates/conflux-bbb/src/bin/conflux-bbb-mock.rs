@@ -54,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             moderator: !args.viewer_only,
             include_initial_slide: true,
             mode,
+            ..Default::default()
         },
     )
     .await?;

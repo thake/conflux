@@ -1765,6 +1765,7 @@ mod tests {
                 moderator: true,
                 include_initial_slide: false,
                 mode: BbbMockServerMode::V4LiveKit,
+                ..Default::default()
             },
         )
         .await
@@ -1816,6 +1817,7 @@ mod tests {
                 moderator: true,
                 include_initial_slide: false,
                 mode: BbbMockServerMode::V3Sfu,
+                ..Default::default()
             },
         )
         .await
@@ -1858,6 +1860,7 @@ mod tests {
                 moderator: true,
                 include_initial_slide: false,
                 mode: BbbMockServerMode::V3Sfu,
+                ..Default::default()
             },
         )
         .await

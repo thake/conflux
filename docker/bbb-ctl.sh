@@ -34,6 +34,8 @@ Commands:
   verify [v3|v4|all]                     Verify official BBB HTML5 webclients (audio, video, screenshare)
   interop [v3|v4|all] [out-dir]          Bidirectional pixel/audio Conflux <-> BBB HTML5 webclient interop test
   multiparty [v3|v4|all] [out-dir]       Multi-participant (3-4 peers) + media toggle state-machine test suite
+  ui-live [v3|v4|all] [out-dir]          Real headless GTK4 desktop UI interop test against BBB HTML5 browser
+  capabilities [v3|v4|all]               Run live BBB 3.0/4.0 capability tests (chat, typing, hand, polls, breakouts)
   test [v3|v4|all]                       Run Conflux live BBB integration tests against local Docker stacks
   create-join <v3|v4> <meeting-id> <name> [MODERATOR|VIEWER]
                                          Create meeting via BBB API and print signed join URL
@@ -284,6 +286,23 @@ case "$cmd" in
         ;;
     multiparty)
         node "$SCRIPT_DIR/verify-conflux-multiparty.mjs" "${1:-all}" "${2:-}"
+        ;;
+    ui-live)
+        node "$SCRIPT_DIR/verify-conflux-ui-live.mjs" "${1:-all}" "${2:-}"
+        ;;
+    capabilities)
+        target="${1:-all}"
+        export SSL_CERT_FILE="$CERTS_DIR/ca.crt"
+        for t in v3 v4; do
+            if [[ "$target" == "$t" || "$target" == "all" ]]; then
+                mid="conflux-cap-${t}-$(date +%s)"
+                url_a="$(cmd_create_join "$t" "$mid" "Alice Mod" MODERATOR)"
+                url_b="$(cmd_create_join "$t" "$mid" "Bob Viewer" VIEWER)"
+                echo "=== [CAPABILITIES ${t^^}] Running live protocol capabilities suite ==="
+                CONFLUX_CAP_URL_ALICE="$url_a" CONFLUX_CAP_URL_BOB="$url_b" \
+                    cargo test -p conflux-core --test live_bbb_capabilities live_bbb_capabilities_suite -- --ignored --nocapture
+            fi
+        done
         ;;
     test)
         target="${1:-all}"

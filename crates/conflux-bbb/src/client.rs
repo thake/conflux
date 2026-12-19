@@ -1336,7 +1336,7 @@ async fn handle_graphql_frame(
                     ),
                     (
                         "chatMessages",
-                        "subscription chatMessages($limit: Int!, $offset: Int!) { chat_message_public(limit: $limit, offset: $offset, order_by: [{createdAt: asc}]) { messageId message messageType senderId senderName createdAt user { userId name } } }",
+                        "subscription chatMessages($limit: Int!, $offset: Int!) { chat_message_public(limit: $limit, offset: $offset, order_by: [{createdAt: asc}]) { messageId message messageType messageMetadata senderId senderName createdAt user { userId name } } }",
                         json!({ "limit": 50, "offset": 0 }),
                     ),
                     (
@@ -1523,17 +1523,53 @@ async fn handle_graphql_frame(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let sender_name = m
+                let msg_type = m.get("messageType").and_then(Value::as_str).unwrap_or("default");
+                let mut text = m
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let mut sender_name = m
                     .get("senderName")
                     .or_else(|| m.pointer("/user/name"))
                     .and_then(Value::as_str)
                     .unwrap_or("Participant")
                     .to_string();
-                let text = m
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                if text.trim().is_empty() && msg_type == "poll" {
+                    let meta_val = m.get("messageMetadata").and_then(|v| {
+                        v.as_str()
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                            .or_else(|| v.is_object().then(|| v.clone()))
+                    });
+                    if let Some(meta) = meta_val {
+                        let q = meta
+                            .get("questionText")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Poll");
+                        let parts: Vec<String> = meta
+                            .get("answers")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|a| {
+                                        let key = a.get("key").and_then(Value::as_str)?;
+                                        let votes = a
+                                            .get("numVotes")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0);
+                                        Some(format!("{key}: {votes}"))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !parts.is_empty() {
+                            text = format!("Poll results ({q}): {}", parts.join(", "));
+                            if sender_name.trim().is_empty() || sender_name == "Participant" {
+                                sender_name = "Poll".to_string();
+                            }
+                        }
+                    }
+                }
                 if text.trim().is_empty() {
                     continue;
                 }

@@ -444,3 +444,215 @@ async fn mock_server_can_simulate_lobby_denial() {
     );
     server.shutdown();
 }
+
+#[tokio::test]
+async fn sfb_camera_toggle_screenshare_recovery_and_double_leave() {
+    let server = start_mock_server(
+        "127.0.0.1:0".parse().unwrap(),
+        MockServerConfig {
+            lobby_admit_delay: Duration::from_millis(30),
+            server_fqdn: "127.0.0.1".into(),
+            appsharing_answer_href: Some(
+                "data:application/sdp;charset=utf-8,v%3D0%0D%0Ao%3D-%201%201%20IN%20IP4%20127.0.0.1%0D%0As%3Ds%0D%0At%3D0%200%0D%0Am%3Dapplicationsharing%2055000%20TCP/RTP/SAVP%20127%0D%0Ac%3DIN%20IP4%20127.0.0.1%0D%0A"
+                    .into(),
+            ),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let meeting_url = format!("{}/alice.organizer/TOGGLE01", server.base_url);
+
+    let mut client = MeetingClient::new().unwrap();
+    let mut events = client.subscribe();
+    let mut peer = MeetingClient::new().unwrap();
+    let mut peer_events = peer.subscribe();
+    client.join(&meeting_url, "Alice Toggle").await.unwrap();
+    peer.join(&meeting_url, "Bob Peer").await.unwrap();
+    for rx in [&mut events, &mut peer_events] {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while let Ok(ev) = rx.recv().await {
+                if matches!(ev, MeetingEvent::StateChanged(MeetingState::Connected)) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("connected");
+    }
+
+    // Give event loop a moment to discover UCWA modality URLs
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // 1. Both peers add A/V -> Alice renegotiates video ON -> cam OFF -> cam back ON
+    let km = conflux_sfb::SrtpKeyMaterial::generate();
+    let km_b = conflux_sfb::SrtpKeyMaterial::generate();
+    let offer_audio = conflux_sfb::build_audio_sdp_offer(
+        "5001",
+        "127.0.0.1",
+        54100,
+        &km.to_sdp_inline_base64(),
+    );
+    let offer_b = conflux_sfb::build_audio_sdp_offer(
+        "6001",
+        "127.0.0.1",
+        54120,
+        &km_b.to_sdp_inline_base64(),
+    );
+    client
+        .add_audio_video(&offer_audio)
+        .await
+        .expect("add A/V initial");
+    peer.add_audio_video(&offer_b)
+        .await
+        .expect("peer add A/V");
+    let av_ready = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Ok(ev) = events.recv().await {
+            if matches!(ev, MeetingEvent::AudioVideoNegotiated { .. }) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(av_ready, "initial add_audio_video should emit AudioVideoNegotiated");
+    // Give UCWA event loop a moment to fetch audioVideoSession and store renegotiations_url
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let offer_cam_on = conflux_sfb::build_video_sdp_offer(
+        "5002",
+        "127.0.0.1",
+        54102,
+        &km.to_sdp_inline_base64(),
+        false,
+    );
+    client
+        .renegotiate_audio_video(&offer_cam_on)
+        .await
+        .expect("renegotiate cam ON");
+
+    let offer_cam_off = conflux_sfb::build_audio_sdp_offer(
+        "5003",
+        "127.0.0.1",
+        54100,
+        &km.to_sdp_inline_base64(),
+    );
+    client
+        .renegotiate_audio_video(&offer_cam_off)
+        .await
+        .expect("renegotiate cam OFF");
+
+    let offer_cam_back = conflux_sfb::build_video_sdp_offer(
+        "5004",
+        "127.0.0.1",
+        54104,
+        &km.to_sdp_inline_base64(),
+        false,
+    );
+    client
+        .renegotiate_audio_video(&offer_cam_back)
+        .await
+        .expect("renegotiate cam back ON");
+
+    // 2. Start application sharing -> stop -> renegotiate camera ON again
+    let as_offer = client
+        .start_application_sharing()
+        .await
+        .expect("start application sharing");
+    assert!(as_offer.local_port > 0);
+    let _ = client.stop_application_sharing().await;
+    client
+        .renegotiate_audio_video(&offer_cam_back)
+        .await
+        .expect("restore camera after application sharing");
+
+    // 3. Idempotent double leave
+    client.leave().await.expect("first leave");
+    let _ = client.leave().await;
+    peer.leave().await.expect("peer leave");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn sfb_mid_call_leave_late_joiner_and_abrupt_server_drop() {
+    let server = start_mock_server(
+        "127.0.0.1:0".parse().unwrap(),
+        MockServerConfig {
+            lobby_admit_delay: Duration::from_millis(30),
+            server_fqdn: "127.0.0.1".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let meeting_url = format!("{}/alice.organizer/LATE0001", server.base_url);
+
+    let mut alice = MeetingClient::new().unwrap();
+    let mut a_ev = alice.subscribe();
+    alice.join(&meeting_url, "Alice").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Ok(ev) = a_ev.recv().await {
+            if matches!(ev, MeetingEvent::StateChanged(MeetingState::Connected)) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("alice connected");
+
+    let mut bob = MeetingClient::new().unwrap();
+    let mut b_ev = bob.subscribe();
+    bob.join(&meeting_url, "Bob").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Ok(ev) = b_ev.recv().await {
+            if matches!(ev, MeetingEvent::StateChanged(MeetingState::Connected)) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("bob connected");
+
+    // Bob leaves mid-call
+    bob.leave().await.unwrap();
+
+    // Late joiner Carol joins and exchanges chat with Alice
+    let mut carol = MeetingClient::new().unwrap();
+    let mut c_ev = carol.subscribe();
+    carol.join(&meeting_url, "Carol Late").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Ok(ev) = c_ev.recv().await {
+            if matches!(ev, MeetingEvent::StateChanged(MeetingState::Connected)) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("carol connected");
+
+    alice.send_chat("Welcome Carol!").await.unwrap();
+    let carol_got_chat = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Ok(ev) = c_ev.recv().await {
+            if let MeetingEvent::ChatReceived(m) = ev
+                && m.text.contains("Welcome Carol!")
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(carol_got_chat, "Late joiner Carol should receive Alice's chat");
+
+    // Abrupt server shutdown mid-call: subsequent chat must return Err cleanly (no panic/hang)
+    server.shutdown();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let post_drop = tokio::time::timeout(Duration::from_secs(4), alice.send_chat("after drop"))
+        .await
+        .expect("send_chat after server drop must not hang");
+    assert!(post_drop.is_err(), "send_chat after abrupt server shutdown must fail cleanly");
+    let _ = tokio::time::timeout(Duration::from_secs(3), alice.leave()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), carol.leave()).await;
+}

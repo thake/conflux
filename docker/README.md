@@ -34,6 +34,12 @@ The following non-essential services are omitted from both stacks:
 # Run the multi-participant & media-toggle suite (6 Rust toggle/late-join scenarios + 4-way mixed Browser x2 + Rust x2)
 ./docker/bbb-ctl.sh multiparty all
 
+# Run the REAL headless GTK4 desktop UI live interop test against official BBB HTML5 Browser (v3 & v4)
+./docker/bbb-ctl.sh ui-live all
+
+# Run live BBB 3.0 & BBB 4.0 protocol capabilities tests (chat, typing, raise hand, polls, breakouts, roster dedup)
+./docker/bbb-ctl.sh capabilities all
+
 # Run Conflux's live Rust integration tests against both local Docker stacks
 ./docker/bbb-ctl.sh test all
 

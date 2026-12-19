@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use conflux_livekit::{
     LiveKitEvent, LiveKitMeetingUrl, LiveKitParticipant, LiveKitTrackKind, LiveKitTrackSource,
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, Mutex};
@@ -60,6 +60,7 @@ impl MeetingProvider for LiveKitProvider {
 
 pub struct LiveKitBackend {
     session: Arc<Mutex<Option<Arc<LiveKitSession>>>>,
+    participants: Arc<Mutex<HashMap<String, ConferenceParticipant>>>,
     events_tx: broadcast::Sender<ConferenceEvent>,
     event_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -75,6 +76,7 @@ impl LiveKitBackend {
         let (events_tx, _) = broadcast::channel(256);
         Self {
             session: Arc::new(Mutex::new(None)),
+            participants: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             event_task: None,
         }
@@ -182,12 +184,16 @@ impl MeetingBackend for LiveKitBackend {
             let _ = session.client.update_name(display_name.trim()).await;
         }
 
-        let mut known_sids: HashSet<String> = HashSet::new();
-        for p in &session.join_info.other_participants {
-            known_sids.insert(p.sid.clone());
-            let _ = self
-                .events_tx
-                .send(ConferenceEvent::ParticipantJoined(map_lk_participant(p)));
+        {
+            let mut roster = self.participants.lock().await;
+            roster.clear();
+            for p in &session.join_info.other_participants {
+                let mapped = map_lk_participant(p);
+                roster.insert(p.sid.clone(), mapped.clone());
+                let _ = self
+                    .events_tx
+                    .send(ConferenceEvent::ParticipantJoined(mapped));
+            }
         }
 
         let ver = if session.join_info.server_version.is_empty() {
@@ -203,6 +209,7 @@ impl MeetingBackend for LiveKitBackend {
 
         let mut lk_rx = session.client.subscribe();
         let tx = self.events_tx.clone();
+        let roster_bg = Arc::clone(&self.participants);
         if let Some(old) = self.event_task.take() {
             old.abort();
         }
@@ -211,14 +218,19 @@ impl MeetingBackend for LiveKitBackend {
                 match ev {
                     LiveKitEvent::ParticipantUpdated(p) => {
                         let mapped = map_lk_participant(&p);
-                        if known_sids.insert(p.sid) {
+                        let is_new = roster_bg
+                            .lock()
+                            .await
+                            .insert(p.sid.clone(), mapped.clone())
+                            .is_none();
+                        if is_new {
                             let _ = tx.send(ConferenceEvent::ParticipantJoined(mapped));
                         } else {
                             let _ = tx.send(ConferenceEvent::ParticipantUpdated(mapped));
                         }
                     }
                     LiveKitEvent::ParticipantLeft { sid } => {
-                        known_sids.remove(&sid);
+                        roster_bg.lock().await.remove(&sid);
                         let _ = tx.send(ConferenceEvent::ParticipantLeft { id: sid });
                     }
                     LiveKitEvent::Reconnecting { attempt } => {
@@ -264,10 +276,15 @@ impl MeetingBackend for LiveKitBackend {
         })
     }
 
+    async fn participants(&self) -> Vec<ConferenceParticipant> {
+        self.participants.lock().await.values().cloned().collect()
+    }
+
     async fn leave(&mut self) -> CoreResult<()> {
         if let Some(h) = self.event_task.take() {
             h.abort();
         }
+        self.participants.lock().await.clear();
         if let Some(sess) = self.session.lock().await.take() {
             sess.close().await;
         }
@@ -303,15 +320,35 @@ impl MeetingBackend for LiveKitBackend {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
         let audio_sid = audio_track.sid;
         let video_sid = video_track.sid;
+        let mut screen_sid: Option<String> = None;
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     WebRtcMediaCommand::SetMicMuted(muted) => {
                         let _ = session.client.mute_track(&audio_sid, muted).await;
                     }
-                    WebRtcMediaCommand::SetCameraActive { active, .. }
-                    | WebRtcMediaCommand::SetScreenShareActive { active, .. } => {
+                    WebRtcMediaCommand::SetCameraActive { active, .. } => {
                         let _ = session.client.mute_track(&video_sid, !active).await;
+                    }
+                    WebRtcMediaCommand::SetScreenShareActive { active, width, height } => {
+                        if active && screen_sid.is_none() {
+                            let _ = session.client.mute_track(&video_sid, true).await;
+                            if let Ok(new_screen) = session
+                                .publish_screenshare_on_existing_publisher(
+                                    "screenshare",
+                                    width.max(1280),
+                                    height.max(720),
+                                )
+                                .await
+                            {
+                                screen_sid = Some(new_screen.sid);
+                            }
+                        } else if !active
+                            && let Some(sid) = screen_sid.take()
+                        {
+                            let _ = session.client.mute_track(&sid, true).await;
+                            session.restore_camera_mid().await;
+                        }
                     }
                     WebRtcMediaCommand::Close => {
                         session.close().await;

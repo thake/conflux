@@ -644,6 +644,7 @@ pub fn build_ui(
         video: None,
         screencast: None,
         screen_capture: None,
+        fake_screen_sharing: false,
         selected_mic: loaded_settings.selected_mic.clone(),
         selected_speaker: loaded_settings.selected_speaker.clone(),
         selected_camera: loaded_settings.selected_camera.clone(),
@@ -669,6 +670,7 @@ pub fn build_ui(
         webrtc_keyframe_flag: None,
         webrtc_mic: None,
         webrtc_video_tx: None,
+        webrtc_audio_rx_packets: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         webrtc_speaker_muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         webrtc_speaker_dev_tx: None,
         webrtc_rx_task: None,
@@ -2541,6 +2543,8 @@ pub fn build_ui(
                         // VP8/H.264 -> Gallery tiles
                         let tx_gal = tx_for_media.clone();
                         let speaker_muted_flag = Arc::clone(&media.borrow().webrtc_speaker_muted);
+                        let audio_rx_counter = Arc::clone(&media.borrow().webrtc_audio_rx_packets);
+                        audio_rx_counter.store(0, std::sync::atomic::Ordering::Relaxed);
                         speaker_muted_flag.store(false, std::sync::atomic::Ordering::Relaxed);
                         let (spk_dev_tx, mut spk_dev_rx) =
                             tokio::sync::watch::channel::<Option<String>>(spk_dev.clone());
@@ -2570,6 +2574,7 @@ pub fn build_ui(
                                         };
                                         match sample.kind {
                                             conflux_media::webrtc::WebRtcMediaKind::Audio => {
+                                                audio_rx_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                                 if let Some(ref p) = audio_player {
                                                     p.push_opus(sample.data);
                                                 }
@@ -4020,7 +4025,7 @@ pub fn build_ui(
         let share_btn_cam = share_btn.clone();
         cam_btn.connect_clicked(move |_| {
             let mut m = media.borrow_mut();
-            if m.webrtc_video_tx.is_some() && m.screencast.is_none() {
+            if m.webrtc_video_tx.is_some() && m.screencast.is_none() && !m.fake_screen_sharing {
                 m.webrtc_video_tx = None;
                 local_preview_picture.set_paintable(None::<&gdk::Paintable>);
                 local_preview_frame.set_visible(false);
@@ -4040,9 +4045,10 @@ pub fn build_ui(
                 return;
             }
             // If WebRTC screen share was active, cleanly stop it before starting the webcam
-            if m.screencast.is_some() && m.webrtc_cmd_tx.is_some() {
+            if (m.screencast.is_some() || m.fake_screen_sharing) && m.webrtc_cmd_tx.is_some() {
                 m.webrtc_video_tx = None;
                 m.screencast = None;
+                m.fake_screen_sharing = false;
                 if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
                     let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
                         active: false,
@@ -4335,11 +4341,13 @@ pub fn build_ui(
         let client = Arc::clone(&client);
         let offer_slot = Arc::clone(&app_sharing_offer);
         let share_btn_clone = share_btn.clone();
+        let cam_btn_for_share = cam_btn.clone();
+        let local_pip_for_share = local_preview_frame.clone();
         let status_pill_share = status_pill.clone();
         share_btn.connect_clicked(move |_| {
             {
                 let mut m = media.borrow_mut();
-                if m.screencast.is_some() || m.screen_capture.is_some() {
+                if m.screencast.is_some() || m.screen_capture.is_some() || m.fake_screen_sharing {
                     if let Some(h) = m.rdp_task.take() {
                         h.abort();
                     }
@@ -4358,6 +4366,7 @@ pub fn build_ui(
                     }
                     m.screen_capture = None;
                     m.screencast = None;
+                    m.fake_screen_sharing = false;
                     m.rdp_active = false;
                     set_dock_btn_state(
                         &share_btn_clone,
@@ -4377,6 +4386,65 @@ pub fn build_ui(
                             error!(error = %e, "Stop RDP screen sharing failed");
                         }
                     });
+                    return;
+                }
+                // Headless/synthetic test mode (`CONFLUX_FAKE_MEDIA=1`): drive the exact same
+                // WebRTC screen-share pipeline with a 1280x720 SMPTE test pattern instead of
+                // opening an interactive Wayland xdg-desktop-portal picker.
+                if std::env::var("CONFLUX_FAKE_MEDIA").is_ok()
+                    && let Some(outbound_tx) = m.webrtc_outbound_tx.clone()
+                {
+                    if m.webrtc_video_tx.is_some() {
+                        m.webrtc_video_tx = None;
+                        if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                            let _ = cmd_tx.try_send(
+                                conflux_core::WebRtcMediaCommand::SetCameraActive {
+                                    active: false,
+                                    width: 640,
+                                    height: 480,
+                                },
+                            );
+                        }
+                        local_pip_for_share.set_visible(false);
+                        set_dock_btn_state(
+                            &cam_btn_for_share,
+                            "camera-disabled-symbolic",
+                            "Camera",
+                            DockStyle::Danger,
+                        );
+                    }
+                    if let Ok(vtx) = WebRtcVideoSender::start(
+                        VideoSource::TestPattern,
+                        outbound_tx,
+                        None,
+                        None,
+                        1280,
+                        720,
+                        15,
+                    ) {
+                        if let Some(ref kf) = m.webrtc_keyframe_flag {
+                            vtx.set_keyframe_flag(Arc::clone(kf));
+                        }
+                        m.webrtc_video_tx = Some(vtx);
+                        m.fake_screen_sharing = true;
+                        if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                            let _ = cmd_tx.try_send(
+                                conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+                                    active: true,
+                                    width: 1280,
+                                    height: 720,
+                                },
+                            );
+                        }
+                        set_dock_btn_state(
+                            &share_btn_clone,
+                            "screen-shared-symbolic",
+                            "Stop Share",
+                            DockStyle::Active,
+                        );
+                        status_pill_share
+                            .set_tooltip_text(Some("Sharing screen over WebRTC (1280x720)"));
+                    }
                     return;
                 }
             }
@@ -4463,6 +4531,7 @@ pub fn build_ui(
                 m.video = None;
                 m.screencast = None;
                 m.screen_capture = None;
+                m.fake_screen_sharing = false;
                 m.app_sharing_started = false;
                 m.av_started = false;
                 m.sdp_version = 1;
@@ -5067,6 +5136,10 @@ pub fn build_ui(
         let settings_br_dur_b = settings_br_duration_spin.clone();
         let fs_overlay_btn_b = fullscreen_overlay_btn.clone();
         let fs_check_b = fullscreen_check.clone();
+        let hide_wb_check_b = hide_whiteboard_check.clone();
+        let stage_container_b = stage_container.clone();
+        let layout_btn_b = layout_btn.clone();
+        let lobby_label_b = lobby_label.clone();
         let leave_btn_b = leave_btn.clone();
         let sidebar_dock_b = sidebar_dock_btn.clone();
         let raise_hand_b = raise_hand_btn.clone();
@@ -5081,6 +5154,7 @@ pub fn build_ui(
         let mic_btn_b = mic_btn.clone();
         let speaker_btn_b = speaker_btn.clone();
         let cam_btn_b = cam_btn.clone();
+        let share_btn_b = share_btn.clone();
         let local_pip_b = local_preview_picture.clone();
         let local_pip_frame_b = local_preview_frame.clone();
         let media_b = Rc::clone(&media);
@@ -5095,6 +5169,181 @@ pub fn build_ui(
 
             let viewer_only = std::env::var("CONFLUX_BBB_VIEWER_ONLY").is_ok();
             let test_lk_media = std::env::var("CONFLUX_BBB_TEST_LIVEKIT_MEDIA").is_ok();
+            let standalone_livekit = std::env::var("CONFLUX_LIVEKIT_UI_E2E").is_ok();
+            let expect_fail = std::env::var("CONFLUX_UI_EXPECT_FAIL").ok();
+
+            if let Some(expected_mode) = expect_fail {
+                info!(mode = %expected_mode, "[ui-fault-e2e] Verifying real GTK4 UI fault recovery...");
+                join_btn_b.emit_clicked();
+                let mut handled = false;
+                for _ in 0..80 {
+                    tick().await;
+                    let js = join_status_b.text().to_ascii_lowercase();
+                    let ll = lobby_label_b.text().to_ascii_lowercase();
+                    let cur = stack_b.visible_child_name().unwrap_or_default();
+                    if cur == "meeting" {
+                        fail(&format!(
+                            "UI unexpectedly entered 'meeting' during expected fault '{expected_mode}'"
+                        ));
+                    }
+                    let matched = match expected_mode.as_str() {
+                        "lobby_denied" => {
+                            js.contains("denied")
+                                || js.contains("reject")
+                                || js.contains("declined")
+                                || js.contains("not admitted")
+                                || ll.contains("denied")
+                                || ll.contains("reject")
+                        }
+                        "unreachable" => {
+                            js.contains("fail")
+                                || js.contains("error")
+                                || js.contains("connect")
+                                || js.contains("refused")
+                        }
+                        _ => !js.is_empty(),
+                    };
+                    if matched {
+                        info!(
+                            mode = %expected_mode,
+                            stack = %cur,
+                            join_status = %join_status_b.text(),
+                            lobby = %lobby_label_b.text(),
+                            "[ui-fault-e2e] Clean GTK4 UI fault recovery verified!"
+                        );
+                        handled = true;
+                        break;
+                    }
+                }
+                if !handled {
+                    fail(&format!(
+                        "GTK4 UI did not surface fault '{expected_mode}' (stack={:?}, join_status='{}', lobby='{}')",
+                        stack_b.visible_child_name(),
+                        join_status_b.text(),
+                        lobby_label_b.text()
+                    ));
+                }
+                app_handle.quit();
+                return;
+            }
+
+            if standalone_livekit {
+                info!("[livekit-ui-e2e] Step 1: Probing standalone LiveKit URL...");
+                probe_btn_b.emit_clicked();
+                for _ in 0..50 {
+                    tick().await;
+                    if join_status_b.text().contains("LiveKit") {
+                        break;
+                    }
+                }
+                if !join_status_b.text().contains("LiveKit") {
+                    fail(&format!(
+                        "Expected LiveKit probe summary, got '{}'",
+                        join_status_b.text()
+                    ));
+                }
+                info!("[livekit-ui-e2e] Step 2: Joining standalone LiveKit room...");
+                join_btn_b.emit_clicked();
+                for _ in 0..80 {
+                    tick().await;
+                    if stack_b.visible_child_name().as_deref() == Some("meeting") {
+                        break;
+                    }
+                }
+                if stack_b.visible_child_name().as_deref() != Some("meeting") {
+                    fail(&format!(
+                        "Did not enter 'meeting' view on LiveKit join (status='{}')",
+                        join_status_b.text()
+                    ));
+                }
+                // Wait for WebRTC media bridge
+                for _ in 0..60 {
+                    tick().await;
+                    if media_b.borrow().webrtc_mic.is_some()
+                        && media_b.borrow().webrtc_outbound_tx.is_some()
+                    {
+                        break;
+                    }
+                }
+                if media_b.borrow().webrtc_mic.is_none() {
+                    fail("Standalone LiveKit WebRTC mic did not initialize in GTK4 UI");
+                }
+                // Capability-driven UI assertions: LiveKit does NOT expose Breakouts, Polls, or Raise Hand
+                if breakouts_dock_b.property::<bool>("visible") {
+                    fail("Breakouts dock button must be hidden for Standalone LiveKit");
+                }
+                if polls_dock_b.property::<bool>("visible") {
+                    fail("Polls dock button must be hidden for Standalone LiveKit");
+                }
+                if raise_hand_b.is_visible() {
+                    fail("Raise Hand button must be hidden for Standalone LiveKit");
+                }
+                // Unmute mic + Camera ON -> OFF -> ON + Screen Share ON -> OFF + Speaker mute
+                if media_b
+                    .borrow()
+                    .webrtc_mic
+                    .as_ref()
+                    .is_some_and(|w| w.is_muted())
+                {
+                    mic_btn_b.emit_clicked();
+                }
+                cam_btn_b.emit_clicked();
+                let mut av_ok = false;
+                for _ in 0..45 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    if m.webrtc_mic.as_ref().is_some_and(|w| w.sent_packet_count() >= 5)
+                        && m.webrtc_video_tx.as_ref().is_some_and(|v| v.sent_frame_count() >= 3)
+                        && local_pip_b.paintable().is_some()
+                    {
+                        av_ok = true;
+                        break;
+                    }
+                }
+                if !av_ok {
+                    fail("Standalone LiveKit mic/webcam did not emit live Opus/VP8 frames in GTK4 UI");
+                }
+                // Camera OFF -> Screen Share ON -> Screen Share OFF -> Camera ON
+                cam_btn_b.emit_clicked();
+                tick().await;
+                share_btn_b.emit_clicked();
+                let mut ss_ok = false;
+                for _ in 0..35 {
+                    tick().await;
+                    let m = media_b.borrow();
+                    if m.fake_screen_sharing
+                        && m.webrtc_video_tx.as_ref().is_some_and(|v| v.sent_frame_count() >= 2)
+                    {
+                        ss_ok = true;
+                        break;
+                    }
+                }
+                if !ss_ok {
+                    fail("Standalone LiveKit Screen Share did not emit live VP8 frames in GTK4 UI");
+                }
+                share_btn_b.emit_clicked();
+                tick().await;
+                speaker_btn_b.emit_clicked();
+                tick().await;
+                if !media_b
+                    .borrow()
+                    .webrtc_speaker_muted
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    fail("Speaker mute did not toggle on Standalone LiveKit");
+                }
+                speaker_btn_b.emit_clicked();
+                tick().await;
+                leave_btn_b.emit_clicked();
+                tick().await;
+                if stack_b.visible_child_name().as_deref() != Some("join") {
+                    fail("Did not return to Pre-Join view after leaving Standalone LiveKit");
+                }
+                info!("[livekit-ui-e2e] ALL Standalone LiveKit GTK4 UI assertions PASSED!");
+                app_handle.quit();
+                return;
+            }
+
             info!("[bbb-e2e] Step 1: Probing BigBlueButton 3.0+/4.0 URL...");
             probe_btn_b.emit_clicked();
             for _ in 0..50 {
@@ -5126,6 +5375,185 @@ pub fn build_ui(
                 ));
             }
 
+            // Live interop mode (`CONFLUX_BBB_UI_INTEROP_DIR`): drive the REAL GTK4 UI via
+            // command files so external browser-interop harnesses (Playwright + BBB 3.0/4.0)
+            // can exercise every real button handler, inspect live GTK4 remote video paintables,
+            // and capture authentic GTK4 window PNG snapshots.
+            if let Ok(interop_dir) = std::env::var("CONFLUX_BBB_UI_INTEROP_DIR") {
+                let dir = std::path::PathBuf::from(interop_dir);
+                let _ = std::fs::create_dir_all(&dir);
+                for _ in 0..80 {
+                    tick().await;
+                    if media_b.borrow().webrtc_outbound_tx.is_some()
+                        && media_b.borrow().webrtc_mic.is_some()
+                    {
+                        break;
+                    }
+                }
+                if media_b.borrow().webrtc_outbound_tx.is_none() {
+                    fail("WebRTC media bridge did not initialize in live UI interop mode");
+                }
+                let write_metrics = |path: &std::path::Path| {
+                    let m = media_b.borrow();
+                    let mut chat_count = 0usize;
+                    let mut c = chat_list_b.first_child();
+                    while let Some(w) = c {
+                        chat_count += 1;
+                        c = w.next_sibling();
+                    }
+                    let tiles: Vec<serde_json::Value> = m
+                        .remote_tiles
+                        .iter()
+                        .map(|t| {
+                            serde_json::json!({
+                                "ssrc": t.ssrc,
+                                "label": t.label,
+                                "width": t.paintable.intrinsic_width(),
+                                "height": t.paintable.intrinsic_height(),
+                            })
+                        })
+                        .collect();
+                    let payload = serde_json::json!({
+                        "protocolBadge": protocol_badge_b.text().to_string(),
+                        "micMuted": m.webrtc_mic.as_ref().map(|w| w.is_muted()).unwrap_or(true),
+                        "micSentPackets": m.webrtc_mic.as_ref().map(|w| w.sent_packet_count()).unwrap_or(0),
+                        "audioRxPackets": m.webrtc_audio_rx_packets.load(std::sync::atomic::Ordering::Relaxed),
+                        "videoTxFrames": m.webrtc_video_tx.as_ref().map(|v| v.sent_frame_count()).unwrap_or(0),
+                        "camActive": m.webrtc_video_tx.is_some() && !m.fake_screen_sharing && m.screencast.is_none(),
+                        "screenSharing": m.fake_screen_sharing || m.screencast.is_some(),
+                        "localPipVisible": local_pip_frame_b.is_visible(),
+                        "localPipWidth": local_pip_b.paintable().map(|p| p.intrinsic_width()).unwrap_or(0),
+                        "localPipHeight": local_pip_b.paintable().map(|p| p.intrinsic_height()).unwrap_or(0),
+                        "chatCount": chat_count,
+                        "remoteTiles": tiles,
+                    });
+                    let _ = std::fs::write(
+                        path,
+                        serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                    );
+                };
+                let cmd_file = dir.join("cmd.txt");
+                let ack_file = dir.join("ack.txt");
+                let metrics_file = dir.join("metrics.json");
+                let status_file = dir.join("status.txt");
+                write_metrics(&metrics_file);
+                let _ = std::fs::write(&status_file, "joined");
+                let mut last_seq = String::new();
+                for _ in 0..1500 {
+                    tick().await;
+                    write_metrics(&metrics_file);
+                    let Ok(raw) = std::fs::read_to_string(&cmd_file) else {
+                        continue;
+                    };
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() || trimmed == last_seq {
+                        continue;
+                    }
+                    last_seq = trimmed.clone();
+                    let (seq, cmd) = trimmed.split_once(':').unwrap_or(("0", trimmed.as_str()));
+                    info!(seq, cmd, "[bbb-e2e][ui-interop] Executing UI command");
+                    match cmd {
+                        "mic_on" => {
+                            if media_b
+                                .borrow()
+                                .webrtc_mic
+                                .as_ref()
+                                .is_some_and(|w| w.is_muted())
+                            {
+                                mic_btn_b.emit_clicked();
+                            }
+                        }
+                        "mic_off" => {
+                            if media_b
+                                .borrow()
+                                .webrtc_mic
+                                .as_ref()
+                                .is_some_and(|w| !w.is_muted())
+                            {
+                                mic_btn_b.emit_clicked();
+                            }
+                        }
+                        "cam_on" => {
+                            let is_cam = {
+                                let m = media_b.borrow();
+                                m.webrtc_video_tx.is_some()
+                                    && !m.fake_screen_sharing
+                                    && m.screencast.is_none()
+                            };
+                            if !is_cam {
+                                cam_btn_b.emit_clicked();
+                            }
+                        }
+                        "cam_off" => {
+                            let is_cam = {
+                                let m = media_b.borrow();
+                                m.webrtc_video_tx.is_some()
+                                    && !m.fake_screen_sharing
+                                    && m.screencast.is_none()
+                            };
+                            if is_cam {
+                                cam_btn_b.emit_clicked();
+                            }
+                        }
+                        "ss_on" => {
+                            let is_ss = {
+                                let m = media_b.borrow();
+                                m.fake_screen_sharing || m.screencast.is_some()
+                            };
+                            if !is_ss {
+                                share_btn_b.emit_clicked();
+                            }
+                        }
+                        "ss_off" => {
+                            let is_ss = {
+                                let m = media_b.borrow();
+                                m.fake_screen_sharing || m.screencast.is_some()
+                            };
+                            if is_ss {
+                                share_btn_b.emit_clicked();
+                            }
+                        }
+                        "hand_toggle" => {
+                            if raise_hand_b.is_visible() {
+                                raise_hand_b.emit_clicked();
+                            }
+                        }
+                        "sidebar" => {
+                            sidebar_dock_b.emit_clicked();
+                        }
+                        "leave" => {
+                            write_metrics(&metrics_file);
+                            leave_btn_b.emit_clicked();
+                            for _ in 0..25 {
+                                tick().await;
+                                if stack_b.visible_child_name().as_deref() == Some("join") {
+                                    break;
+                                }
+                            }
+                            let _ = std::fs::write(&ack_file, format!("{seq}:ok"));
+                            let _ = std::fs::write(&status_file, "left");
+                            app_handle.quit();
+                            return;
+                        }
+                        other => {
+                            if let Some(msg) = other.strip_prefix("chat:") {
+                                chat_buf_b.set_text(msg);
+                                chat_send_b.emit_clicked();
+                            } else if let Some(fname) = other.strip_prefix("snap:") {
+                                let p = dir.join(fname);
+                                if let Err(e) = capture_window_snapshot(&window_b, &p) {
+                                    error!(error = %e, "UI interop snapshot failed");
+                                }
+                            }
+                        }
+                    }
+                    tick().await;
+                    write_metrics(&metrics_file);
+                    let _ = std::fs::write(&ack_file, format!("{seq}:ok"));
+                }
+                fail("Timed out waiting for 'leave' command in CONFLUX_BBB_UI_INTEROP_DIR mode");
+            }
+
             info!("[bbb-e2e] Step 3: Verifying Breakouts capability & Read-Only Whiteboard...");
             for _ in 0..60 {
                 tick().await;
@@ -5151,6 +5579,40 @@ pub fn build_ui(
             }
             if !media_b.borrow().rdp_active || video_picture_b.paintable().is_none() {
                 fail("Read-only BBB whiteboard slide did not render onto stage");
+            }
+            // Verify presentation zoom 150% -> 100% never blanks the stage AND hide_whiteboard toggles cleanly
+            {
+                media_b.borrow_mut().screen_zoom = 1.5;
+                rebuild_stage(
+                    &stage_container_b,
+                    &video_picture_b,
+                    &local_pip_frame_b,
+                    &media_b,
+                    &layout_btn_b,
+                );
+                tick().await;
+                media_b.borrow_mut().screen_zoom = 1.0;
+                rebuild_stage(
+                    &stage_container_b,
+                    &video_picture_b,
+                    &local_pip_frame_b,
+                    &media_b,
+                    &layout_btn_b,
+                );
+                tick().await;
+                if video_picture_b.paintable().is_none() {
+                    fail("Whiteboard/presentation paintable became None after zooming 150% -> 100%");
+                }
+                hide_wb_check_b.set_active(true);
+                tick().await;
+                if !media_b.borrow().hide_whiteboard {
+                    fail("Hide Whiteboard toggle did not set media.hide_whiteboard");
+                }
+                hide_wb_check_b.set_active(false);
+                tick().await;
+                if media_b.borrow().hide_whiteboard || video_picture_b.paintable().is_none() {
+                    fail("Unchecking Hide Whiteboard did not restore presentation paintable");
+                }
             }
 
             if test_lk_media {

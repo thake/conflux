@@ -15,6 +15,7 @@ async fn bbb_30_full_lifecycle_read_only_whiteboard_and_breakout_control() {
             moderator: true,
             include_initial_slide: true,
             mode: BbbMockServerMode::V3Sfu,
+            ..Default::default()
         },
     )
     .await
@@ -244,6 +245,7 @@ async fn bbb_30_waiting_room_denial() {
             moderator: false,
             include_initial_slide: false,
             mode: BbbMockServerMode::V3Sfu,
+            ..Default::default()
         },
     )
     .await
@@ -280,6 +282,7 @@ async fn bbb_30_sfu_webrtc_signaling_svg_slide_and_raise_hand() {
             moderator: true,
             include_initial_slide: true,
             mode: BbbMockServerMode::V3Sfu,
+            ..Default::default()
         },
     )
     .await
@@ -363,6 +366,7 @@ async fn bbb_40_version_detection_and_livekit_signaling() {
             moderator: true,
             include_initial_slide: false,
             mode: BbbMockServerMode::V4LiveKit,
+            ..Default::default()
         },
     )
     .await
@@ -453,6 +457,7 @@ async fn bbb_30_livekit_token_fallback_and_legacy_2x_rejection() {
             moderator: true,
             include_initial_slide: false,
             mode: BbbMockServerMode::V3LiveKit,
+            ..Default::default()
         },
     )
     .await
@@ -496,6 +501,7 @@ async fn bbb_30_livekit_token_fallback_and_legacy_2x_rejection() {
             moderator: false,
             include_initial_slide: false,
             mode: BbbMockServerMode::Legacy2x,
+            ..Default::default()
         },
     )
     .await
@@ -529,6 +535,7 @@ async fn bbb_graphql_interrupt_reconnects_and_v4_breakouts_use_seconds_schema() 
             moderator: true,
             include_initial_slide: false,
             mode: BbbMockServerMode::V4LiveKit,
+            ..Default::default()
         },
     )
     .await
