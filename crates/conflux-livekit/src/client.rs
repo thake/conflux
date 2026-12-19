@@ -179,8 +179,13 @@ pub enum LiveKitEvent {
 
 type PendingTracks = Arc<Mutex<HashMap<String, oneshot::Sender<LiveKitTrackInfo>>>>;
 
+enum WsOutgoing {
+    Frame(Vec<u8>),
+    LeaveAndClose(Vec<u8>, oneshot::Sender<()>),
+}
+
 pub struct LiveKitClient {
-    ws_tx: mpsc::Sender<Vec<u8>>,
+    ws_tx: mpsc::Sender<WsOutgoing>,
     pending_tracks: PendingTracks,
     events_tx: broadcast::Sender<LiveKitEvent>,
     intentional_leave: Arc<AtomicBool>,
@@ -308,7 +313,7 @@ impl LiveKitClient {
             "Connected to LiveKit RTC signaling server"
         );
 
-        let (ws_tx, mut ws_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (ws_tx, mut ws_rx) = mpsc::channel::<WsOutgoing>(128);
         let pending_tracks: PendingTracks = Arc::new(Mutex::new(HashMap::new()));
         let pending_bg = Arc::clone(&pending_tracks);
         let events_bg = events_tx.clone();
@@ -352,8 +357,19 @@ impl LiveKitClient {
                             }
                         }
                         Some(outgoing) = ws_rx.recv() => {
-                            if ws_sink.send(Message::Binary(outgoing.into())).await.is_err() {
-                                break "WebSocket send failed".into();
+                            match outgoing {
+                                WsOutgoing::Frame(bytes) => {
+                                    if ws_sink.send(Message::Binary(bytes.into())).await.is_err() {
+                                        break "WebSocket send failed".into();
+                                    }
+                                }
+                                WsOutgoing::LeaveAndClose(bytes, ack) => {
+                                    let _ = ws_sink.send(Message::Binary(bytes.into())).await;
+                                    let _ = ws_sink.send(Message::Close(None)).await;
+                                    let _ = ws_sink.flush().await;
+                                    let _ = ack.send(());
+                                    break 'session;
+                                }
                             }
                         }
                         incoming = ws_source.next() => {
@@ -461,7 +477,7 @@ impl LiveKitClient {
             message: Some(message),
         };
         self.ws_tx
-            .send(req.encode_to_vec())
+            .send(WsOutgoing::Frame(req.encode_to_vec()))
             .await
             .map_err(|_| LiveKitError::NotConnected)
     }
@@ -590,17 +606,26 @@ impl LiveKitClient {
         .await
     }
 
-    /// Sends a graceful `LeaveRequest` and closes the LiveKit signaling task.
+    /// Sends a graceful `LeaveRequest`, flushes the WebSocket close frame, and stops the signaling task.
     pub async fn leave(&self) -> Result<()> {
         self.intentional_leave.store(true, Ordering::Relaxed);
-        let _ = self
-            .send_signal(lk::signal_request::Message::Leave(lk::LeaveRequest {
+        let req = lk::SignalRequest {
+            message: Some(lk::signal_request::Message::Leave(lk::LeaveRequest {
                 can_reconnect: false,
                 reason: lk::DisconnectReason::ClientInitiated as i32,
                 action: lk::leave_request::Action::Disconnect as i32,
                 regions: None,
-            }))
-            .await;
+            })),
+        };
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .ws_tx
+            .send(WsOutgoing::LeaveAndClose(req.encode_to_vec(), ack_tx))
+            .await
+            .is_ok()
+        {
+            let _ = tokio::time::timeout(Duration::from_millis(500), ack_rx).await;
+        }
         self.task.abort();
         Ok(())
     }

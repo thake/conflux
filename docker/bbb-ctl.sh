@@ -33,6 +33,7 @@ Commands:
   logs <v3|v4> [service...]              Show container logs
   verify [v3|v4|all]                     Verify official BBB HTML5 webclients (audio, video, screenshare)
   interop [v3|v4|all] [out-dir]          Bidirectional pixel/audio Conflux <-> BBB HTML5 webclient interop test
+  multiparty [v3|v4|all] [out-dir]       Multi-participant (3-4 peers) + media toggle state-machine test suite
   test [v3|v4|all]                       Run Conflux live BBB integration tests against local Docker stacks
   create-join <v3|v4> <meeting-id> <name> [MODERATOR|VIEWER]
                                          Create meeting via BBB API and print signed join URL
@@ -280,6 +281,9 @@ case "$cmd" in
         ;;
     interop)
         node "$SCRIPT_DIR/verify-conflux-interop.mjs" "${1:-all}" "${2:-}"
+        ;;
+    multiparty)
+        node "$SCRIPT_DIR/verify-conflux-multiparty.mjs" "${1:-all}" "${2:-}"
         ;;
     test)
         target="${1:-all}"

@@ -515,6 +515,12 @@ impl LiveKitSession {
 
     pub async fn close(&self) {
         self.signal_task.abort();
+        if let Some(handle) = self.publisher.lock().await.take() {
+            handle.stop();
+        }
+        if let Some(handle) = self.subscriber.lock().await.take() {
+            handle.stop();
+        }
         let _ = self.client.leave().await;
     }
 }

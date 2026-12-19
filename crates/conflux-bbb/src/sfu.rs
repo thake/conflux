@@ -103,9 +103,14 @@ pub struct SfuScreenshareParams<'a> {
     pub height: u32,
 }
 
+enum SfuWsOutgoing {
+    Text(String),
+    TextAndFlush(String, oneshot::Sender<()>),
+}
+
 /// Live WebSocket signaling client to BigBlueButton's `/bbb-webrtc-sfu` endpoint.
 pub struct BbbSfuClient {
-    ws_tx: mpsc::Sender<String>,
+    ws_tx: mpsc::Sender<SfuWsOutgoing>,
     pending_start: PendingStart,
     events_tx: broadcast::Sender<SfuEvent>,
     closed_intentionally: Arc<AtomicBool>,
@@ -151,7 +156,7 @@ impl BbbSfuClient {
             .map_err(|e| BbbError::WebSocket(format!("bbb-webrtc-sfu connect failed: {e}")))?;
         let (mut ws_sink, mut ws_source) = ws_stream.split();
 
-        let (ws_tx, mut ws_rx) = mpsc::channel::<String>(64);
+        let (ws_tx, mut ws_rx) = mpsc::channel::<SfuWsOutgoing>(64);
         let pending_start: PendingStart = Arc::new(Mutex::new(None));
         let pending_bg = Arc::clone(&pending_start);
         let (events_tx, _) = broadcast::channel(128);
@@ -171,8 +176,20 @@ impl BbbSfuClient {
                         }
                     }
                     Some(out) = ws_rx.recv() => {
-                        if ws_sink.send(Message::Text(out.into())).await.is_err() {
-                            break "SFU WebSocket send failed".into();
+                        match out {
+                            SfuWsOutgoing::Text(text) => {
+                                if ws_sink.send(Message::Text(text.into())).await.is_err() {
+                                    break "SFU WebSocket send failed".into();
+                                }
+                            }
+                            SfuWsOutgoing::TextAndFlush(text, ack) => {
+                                let res = ws_sink.send(Message::Text(text.into())).await;
+                                let _ = ws_sink.flush().await;
+                                let _ = ack.send(());
+                                if res.is_err() {
+                                    break "SFU WebSocket send failed".into();
+                                }
+                            }
                         }
                     }
                     incoming = ws_source.next() => {
@@ -280,6 +297,23 @@ impl BbbSfuClient {
         })
     }
 
+    async fn send_text(&self, payload: String) -> Result<()> {
+        self.ws_tx
+            .send(SfuWsOutgoing::Text(payload))
+            .await
+            .map_err(|_| BbbError::NotConnected)
+    }
+
+    async fn send_text_flushed(&self, payload: String) -> Result<()> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.ws_tx
+            .send(SfuWsOutgoing::TextAndFlush(payload, ack_tx))
+            .await
+            .map_err(|_| BbbError::NotConnected)?;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), ack_rx).await;
+        Ok(())
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<SfuEvent> {
         self.events_tx.subscribe()
     }
@@ -309,10 +343,7 @@ impl BbbSfuClient {
             payload["cameraId"] = json!(cid);
         }
 
-        self.ws_tx
-            .send(payload.to_string())
-            .await
-            .map_err(|_| BbbError::NotConnected)?;
+        self.send_text(payload.to_string()).await?;
 
         tokio::time::timeout(std::time::Duration::from_secs(10), rx)
             .await
@@ -340,10 +371,7 @@ impl BbbSfuClient {
             "transparentListenOnly": transparent_listen_only,
         });
 
-        self.ws_tx
-            .send(payload.to_string())
-            .await
-            .map_err(|_| BbbError::NotConnected)?;
+        self.send_text(payload.to_string()).await?;
 
         tokio::time::timeout(std::time::Duration::from_secs(10), rx)
             .await
@@ -364,10 +392,10 @@ impl BbbSfuClient {
             "role": role.as_str(),
             "sdpOffer": sdp_answer,
         });
-        self.ws_tx
-            .send(payload.to_string())
-            .await
-            .map_err(|_| BbbError::NotConnected)?;
+        self.send_text_flushed(payload.to_string()).await?;
+        // Give bbb-webrtc-sfu a brief moment to invoke mediasoup transport.connect()
+        // before our WebRTC peer transmits DTLS ClientHello (prevents DtlsTransport::Reset).
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         Ok(())
     }
 
@@ -387,10 +415,7 @@ impl BbbSfuClient {
             "record": false,
         });
 
-        self.ws_tx
-            .send(payload.to_string())
-            .await
-            .map_err(|_| BbbError::NotConnected)?;
+        self.send_text(payload.to_string()).await?;
 
         tokio::time::timeout(std::time::Duration::from_secs(10), rx)
             .await
@@ -411,10 +436,8 @@ impl BbbSfuClient {
             "cameraId": camera_id,
             "answer": sdp_answer,
         });
-        self.ws_tx
-            .send(payload.to_string())
-            .await
-            .map_err(|_| BbbError::NotConnected)?;
+        self.send_text_flushed(payload.to_string()).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         Ok(())
     }
 
@@ -444,10 +467,7 @@ impl BbbSfuClient {
             "vh": params.height,
         });
 
-        self.ws_tx
-            .send(payload.to_string())
-            .await
-            .map_err(|_| BbbError::NotConnected)?;
+        self.send_text(payload.to_string()).await?;
 
         tokio::time::timeout(std::time::Duration::from_secs(10), rx)
             .await
@@ -477,10 +497,7 @@ impl BbbSfuClient {
             "bitrate": params.bitrate,
         });
 
-        self.ws_tx
-            .send(payload.to_string())
-            .await
-            .map_err(|_| BbbError::NotConnected)?;
+        self.send_text(payload.to_string()).await?;
 
         tokio::time::timeout(std::time::Duration::from_secs(10), rx)
             .await
@@ -504,10 +521,8 @@ impl BbbSfuClient {
             "callerName": caller_name,
             "answer": sdp_answer,
         });
-        self.ws_tx
-            .send(payload.to_string())
-            .await
-            .map_err(|_| BbbError::NotConnected)?;
+        self.send_text_flushed(payload.to_string()).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         Ok(())
     }
 
@@ -532,10 +547,7 @@ impl BbbSfuClient {
         if let Some(cid) = camera_id {
             payload["cameraId"] = json!(cid);
         }
-        self.ws_tx
-            .send(payload.to_string())
-            .await
-            .map_err(|_| BbbError::NotConnected)?;
+        self.send_text(payload.to_string()).await?;
         Ok(())
     }
 
@@ -554,7 +566,7 @@ impl BbbSfuClient {
         if let Some(cid) = camera_id {
             payload["cameraId"] = json!(cid);
         }
-        let _ = self.ws_tx.send(payload.to_string()).await;
+        let _ = self.send_text_flushed(payload.to_string()).await;
         Ok(())
     }
 

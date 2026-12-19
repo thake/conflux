@@ -28,6 +28,12 @@ The following non-essential services are omitted from both stacks:
 # Verify official BBB HTML5 webclients end-to-end (Publisher + Receiver: Opus audio, VP8 webcam, VP8 screen share)
 ./docker/bbb-ctl.sh verify all
 
+# Verify bidirectional Conflux Rust <-> Official BBB HTML5 Webclient pixel-accurate audio/video/screenshare interop
+./docker/bbb-ctl.sh interop all
+
+# Run the multi-participant & media-toggle suite (6 Rust toggle/late-join scenarios + 4-way mixed Browser x2 + Rust x2)
+./docker/bbb-ctl.sh multiparty all
+
 # Run Conflux's live Rust integration tests against both local Docker stacks
 ./docker/bbb-ctl.sh test all
 

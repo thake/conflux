@@ -1191,7 +1191,11 @@ impl BbbBackend {
                         let _ = bbb_client.set_audio_muted(muted).await;
                     }
                     WebRtcMediaCommand::SetCameraActive { active, .. } => {
-                        if active && active_cam_sfu.is_none() {
+                        if active {
+                            if let Some((_, _, ref handle)) = active_cam_sfu {
+                                *video_outbound.lock().await = Some(handle.outbound_tx.clone());
+                                continue;
+                            }
                             let cam_seq = CAM_STREAM_COUNTER
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let cam_stream_name = format!("{self_uid}_conflux_cam{cam_seq}");
@@ -1390,6 +1394,27 @@ impl BbbBackend {
                         height,
                     } => {
                         if active && active_screen_sfu.is_none() {
+                            // Conflux uses a single outbound video pipeline (`video_outbound`),
+                            // so stop any active webcam SFU producer before starting screen share
+                            // (matching BBB 4.0 LiveKit behavior). This avoids leaving a frozen
+                            // ghost webcam tile and ensures re-enabling the camera after stopping
+                            // screen share starts a fresh live stream cleanly.
+                            if let Some((active_cam_name, cam_sfu, handle)) = active_cam_sfu.take() {
+                                if let Some(h) = cam_announce_task.take() {
+                                    h.abort();
+                                }
+                                *video_outbound.lock().await = None;
+                                handle.stop();
+                                let _ = cam_sfu
+                                    .stop_media(
+                                        SfuMediaType::Video,
+                                        SfuRole::Share,
+                                        Some(&active_cam_name),
+                                    )
+                                    .await;
+                                cam_sfu.close();
+                                let _ = bbb_client.camera_broadcast_stop(&active_cam_name).await;
+                            }
                             if bbb_client.is_moderator().await && !bbb_client.is_presenter().await {
                                 let _ = bbb_client.set_presenter(&self_uid).await;
                                 // Give akka-bbb-apps a brief moment to apply presenter rights before SFU auth check
@@ -1586,10 +1611,16 @@ impl BbbBackend {
                         remote_cam_task.abort();
                         if let Some((sfu, peer)) = remote_screen_handle.lock().await.take() {
                             peer.stop();
+                            let _ = sfu
+                                .stop_media(SfuMediaType::Screenshare, SfuRole::Recv, None)
+                                .await;
                             sfu.close();
                         }
-                        for (_, (sfu, peer)) in remote_cam_handles.lock().await.drain() {
+                        for (stream, (sfu, peer)) in remote_cam_handles.lock().await.drain() {
                             peer.stop();
+                            let _ = sfu
+                                .stop_media(SfuMediaType::Video, SfuRole::Viewer, Some(&stream))
+                                .await;
                             sfu.close();
                         }
                         if let Some(h) = audio_rx_task {
