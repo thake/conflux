@@ -34,6 +34,9 @@ jobs:
             gstreamer1.0-gtk4 \
             desktop-file-utils \
             xvfb \
+            xauth \
+            adwaita-icon-theme \
+            fonts-dejavu-core \
             dbus-x11 \
             at-spi2-core \
             gir1.2-atspi-2.0 \
@@ -60,4 +63,7 @@ jobs:
           cargo check -p conflux-core --all-targets --no-default-features --features protocol-livekit
 
       - name: Run full workspace test suite (headless Xvfb + AT-SPI2 for GTK4)
+        env:
+          GSK_RENDERER: cairo
+          LIBGL_ALWAYS_SOFTWARE: "1"
         run: cargo test --workspace -- --test-threads=1
