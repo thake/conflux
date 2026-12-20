@@ -22,6 +22,10 @@ pub struct ScreenCastSession {
     /// (dropping the portal session causes compositors to tear down the PipeWire stream).
     #[cfg(target_os = "linux")]
     portal_session: Option<PortalSession<'static, Screencast<'static>>>,
+    /// Captured Tokio runtime handle so `Drop` on the GTK4 `glib` main thread (where
+    /// `Handle::try_current()` is absent) still closes the portal session cleanly.
+    #[cfg(target_os = "linux")]
+    rt_handle: Option<tokio::runtime::Handle>,
     pub node_id: u32,
     pub width: u16,
     pub height: u16,
@@ -30,12 +34,16 @@ pub struct ScreenCastSession {
 #[cfg(target_os = "linux")]
 impl Drop for ScreenCastSession {
     fn drop(&mut self) {
-        if let Some(session) = self.portal_session.take()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            handle.spawn(async move {
-                let _ = session.close().await;
-            });
+        if let Some(session) = self.portal_session.take() {
+            let handle = self
+                .rt_handle
+                .take()
+                .or_else(|| tokio::runtime::Handle::try_current().ok());
+            if let Some(h) = handle {
+                h.spawn(async move {
+                    let _ = session.close().await;
+                });
+            }
         }
     }
 }
@@ -125,6 +133,7 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
     Ok(ScreenCastSession {
         pipewire_fd,
         portal_session: Some(session),
+        rt_handle: tokio::runtime::Handle::try_current().ok(),
         node_id,
         width,
         height,

@@ -229,10 +229,12 @@ impl PresenterWindow {
             });
         }
         {
-            let main_win = main_window.clone();
+            let main_win_weak = main_window.downgrade();
             pw.chat_btn.connect_clicked(move |_| {
                 on_open_chat();
-                main_win.present();
+                if let Some(main_win) = main_win_weak.upgrade() {
+                    main_win.present();
+                }
             });
         }
         {
@@ -298,8 +300,13 @@ impl PresenterWindow {
         self.refresh(m);
     }
 
-    pub(crate) fn show(&self, m: &MediaState) {
-        self.refresh(m);
+    pub(crate) fn show(&self, media: &Rc<RefCell<MediaState>>) {
+        {
+            let m = media.borrow();
+            self.refresh(&m);
+        }
+        // Present AFTER releasing `MediaState` borrow so synchronous GDK focus-change signals
+        // (`window.connect_is_active_notify`) can borrow `media.borrow_mut()` safely (`C1`).
         self.window.present();
     }
 
@@ -596,8 +603,7 @@ pub(crate) fn show_presenter_window_deferred(media: &Rc<RefCell<MediaState>>, fo
             )
         };
         if allow && let Some(pw) = pw {
-            let m = media_c.borrow();
-            pw.show(&m);
+            pw.show(&media_c);
         }
     });
 }

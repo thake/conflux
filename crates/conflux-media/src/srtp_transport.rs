@@ -88,9 +88,12 @@ impl SrtpAudioTransport {
             .build()
             .map_err(|_| MediaError::MissingElement("volume".into()))?;
         let enc = make("avenc_g722")?;
+        static NEXT_AUDIO_SSRC_OFFSET: AtomicU64 = AtomicU64::new(0);
+        let audio_ssrc =
+            2000u32 + (NEXT_AUDIO_SSRC_OFFSET.fetch_add(1, Ordering::Relaxed) % 900) as u32;
         let pay = gst::ElementFactory::make("rtpg722pay")
             .property("pt", 9u32)
-            .property("ssrc", 1000u32)
+            .property("ssrc", audio_ssrc)
             .build()
             .map_err(|_| MediaError::MissingElement("rtpg722pay".into()))?;
 
@@ -226,6 +229,7 @@ impl SrtpAudioTransport {
             ])
             .map_err(|e| MediaError::Pipeline(e.to_string()))?;
 
+        let dsp_el_opt = aec_pair.as_ref().map(|(dsp, _)| dsp.clone());
         if let Some((dsp, probe)) = aec_pair {
             let conv_post_aec = make("audioconvert")?;
             let caps_rx_48k = gst::ElementFactory::make("capsfilter")
@@ -315,12 +319,14 @@ impl SrtpAudioTransport {
         // in live mode (skip on pure-sine synthetic loopback tests unless explicitly configured via DSP tests).
         let muted_flag = Arc::new(AtomicBool::new(!test_loopback));
         if !test_loopback {
-            crate::audio_dsp::attach_s16le_mono_48k_denoiser_probe(
+            crate::audio_dsp::attach_s16le_mono_48k_denoiser_probe_with_dsp(
                 &caps_48k_post,
                 audio_dsp,
                 Arc::clone(&dsp_stats),
                 Some(Arc::clone(&muted_flag)),
                 skip_external,
+                dsp_el_opt.as_ref(),
+                aec_enabled,
             );
         }
 
@@ -387,8 +393,15 @@ impl SrtpAudioTransport {
         {
             let speech_ts = Arc::clone(&last_local_speech_ms);
             let lvl_slot = Arc::clone(&local_level_bits);
-            if let Some(enc_sink) = enc.static_pad("sink") {
-                enc_sink.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let muted_vad = Arc::clone(&muted_flag);
+            // Measure local speech level BEFORE `volume`'s screen-audio mix so desktop audio
+            // never pollutes the user's mic meter or green active-speaker border!
+            if let Some(mic_pad) = caps_48k_post.static_pad("src") {
+                mic_pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                    if muted_vad.load(Ordering::Relaxed) {
+                        lvl_slot.store(0.0f32.to_bits(), Ordering::Relaxed);
+                        return gst::PadProbeReturn::Ok;
+                    }
                     if let Some(gst::PadProbeData::Buffer(buf)) = &info.data
                         && let Ok(map) = buf.map_readable()
                     {
@@ -414,6 +427,7 @@ impl SrtpAudioTransport {
                 });
             }
         }
+        crate::pipeline::install_bus_drain_handler(&pipeline, "sfb-srtp-audio");
 
         Ok(Self {
             pipeline,
@@ -573,7 +587,7 @@ impl SrtpVideoSender {
             .property_from_str("pattern", pattern)
             .build()
             .map_err(|_| MediaError::MissingElement("videotestsrc".into()))?;
-        Self::new_inner(src, cfg, payload_type, false, None, Some(ssrc))
+        Self::new_inner(src, cfg, payload_type, false, false, None, Some(ssrc))
     }
 
     pub fn new_webcam(cfg: &SrtpEndpointConfig, payload_type: u32) -> Result<Self> {
@@ -630,7 +644,8 @@ impl SrtpVideoSender {
             .property("do-timestamp", true)
             .build()
             .map_err(|_| MediaError::MissingElement("pipewiresrc".into()))?;
-        Self::new_with_preview(src, cfg, payload_type, with_preview)
+        // Never horizontally mirror desktop screen shares (`mirror_preview = false`)
+        Self::new_inner(src, cfg, payload_type, with_preview, false, None, None)
     }
 
     pub fn new(src: gst::Element, cfg: &SrtpEndpointConfig, payload_type: u32) -> Result<Self> {
@@ -653,7 +668,7 @@ impl SrtpVideoSender {
         with_preview: bool,
         effect: Option<crate::effects::SharedBackgroundEffect>,
     ) -> Result<Self> {
-        Self::new_inner(src, cfg, payload_type, with_preview, effect, None)
+        Self::new_inner(src, cfg, payload_type, with_preview, true, effect, None)
     }
 
     fn new_inner(
@@ -661,10 +676,12 @@ impl SrtpVideoSender {
         cfg: &SrtpEndpointConfig,
         payload_type: u32,
         with_preview: bool,
+        mirror_preview: bool,
         effect: Option<crate::effects::SharedBackgroundEffect>,
         ssrc_override: Option<u32>,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-srtp-video-tx");
+        crate::pipeline::install_bus_drain_handler(&pipeline, "sfb-srtp-video-tx");
 
         let conv = make("videoconvert")?;
         let scale = make("videoscale")?;
@@ -719,6 +736,9 @@ impl SrtpVideoSender {
                 if let Ok(guard) = quality_cb.try_lock()
                     && let Some(ref q) = *guard
                 {
+                    if q.take_keyframe_request() {
+                        let _ = enc_ctrl.force_keyframe();
+                    }
                     let desired = q.target_bps().clamp(80_000, 1_500_000);
                     let cur = applied_cb.load(Ordering::Relaxed);
                     if desired.abs_diff(cur) >= (cur / 20).max(15_000) {
@@ -896,40 +916,63 @@ impl SrtpVideoSender {
                 }
                 let marker = (raw[1] & 0x80) != 0;
                 let rtp_ts = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
-                let mut flush_packets: Option<Vec<Vec<u8>>> = None;
+                let mut flush_batches: Vec<Vec<Vec<u8>>> = Vec::new();
                 if let Ok(mut pending) = au_buf.lock() {
                     // If RTP timestamp changed unexpectedly without a marker bit, flush previous AU first
                     if let Some(first) = pending.first() {
                         let prev_ts = u32::from_be_bytes([first[4], first[5], first[6], first[7]]);
                         if prev_ts != rtp_ts {
-                            flush_packets = Some(std::mem::take(&mut *pending));
+                            flush_batches.push(std::mem::take(&mut *pending));
                         }
                     }
                     pending.push(raw.to_vec());
-                    if marker && flush_packets.is_none() {
-                        flush_packets = Some(std::mem::take(&mut *pending));
+                    // Always flush immediately when marker == true (even if an un-markered previous AU
+                    // was just flushed above!) so we never latch into a permanent 1-frame lag.
+                    if marker {
+                        flush_batches.push(std::mem::take(&mut *pending));
                     }
                 }
 
-                if let Some(mut au_pkts) = flush_packets {
+                let rtp_payload_offset = |p: &[u8]| -> Option<usize> {
+                    if p.len() < 12 {
+                        return None;
+                    }
+                    let cc = (p[0] & 0x0F) as usize;
+                    let has_ext = (p[0] & 0x10) != 0;
+                    let mut off = 12 + cc * 4;
+                    if has_ext {
+                        if p.len() < off + 4 {
+                            return None;
+                        }
+                        let ext_words = u16::from_be_bytes([p[off + 2], p[off + 3]]) as usize;
+                        off += 4 + ext_words * 4;
+                    }
+                    (off < p.len()).then_some(off)
+                };
+
+                for mut au_pkts in flush_batches {
                     // Strip standalone SEI NAL units (type 6, e.g. x264 version string) so IDR AUs
                     // contain strictly [SPS, PPS, IDR] matching native Windows & Android SfB.
-                    au_pkts.retain(|p| p.len() >= 13 && (p[12] & 0x1F) != 6);
+                    au_pkts
+                        .retain(|p| rtp_payload_offset(p).is_some_and(|off| (p[off] & 0x1F) != 6));
                     if let Some(first) = au_pkts.first() {
                         // Count exact H.264 NAL units in this Access Unit (single NALs + FU-A start fragments)
                         let mut actual_nalus: u16 = 0;
                         let mut is_idr_au = false;
                         for p in &au_pkts {
-                            let nt = p[12] & 0x1F;
+                            let Some(off) = rtp_payload_offset(p) else {
+                                continue;
+                            };
+                            let nt = p[off] & 0x1F;
                             if nt == 7
                                 || nt == 5
-                                || (nt == 28 && p.len() > 13 && (p[13] & 0x1F) == 5)
+                                || (nt == 28 && p.len() > off + 1 && (p[off + 1] & 0x1F) == 5)
                             {
                                 is_idr_au = true;
                             }
                             if nt == 28 {
                                 // FU-A: count only the start fragment (S bit = 0x80)
-                                if p.len() > 13 && (p[13] & 0x80) != 0 {
+                                if p.len() > off + 1 && (p[off + 1] & 0x80) != 0 {
                                     actual_nalus += 1;
                                 }
                             } else {
@@ -1053,11 +1096,12 @@ impl SrtpVideoSender {
                 .build()
                 .map_err(|_| MediaError::MissingElement("queue".into()))?;
             let prev_conv = make("videoconvert")?;
-            // Mirror only the local self-view preview horizontally (like Zoom/Teams/Meet)
+            // Mirror only webcam self-view previews horizontally (never desktop screen shares)
             // while keeping the outbound H.264 stream un-mirrored for remote participants.
-            if let Ok(flip) = gst::ElementFactory::make("videoflip")
-                .property_from_str("video-direction", "horiz")
-                .build()
+            if mirror_preview
+                && let Ok(flip) = gst::ElementFactory::make("videoflip")
+                    .property_from_str("video-direction", "horiz")
+                    .build()
             {
                 pipeline
                     .add_many([&prev_queue, &prev_conv, &flip, &gtk_sink])
@@ -1441,10 +1485,37 @@ impl MultiStreamVideoReceiver {
             .link_pads(Some("rtp_src"), &demux, Some("sink"))
             .map_err(|e| MediaError::Pipeline(format!("srtpdec->rtpssrcdemux failed: {e}")))?;
 
+        crate::pipeline::install_bus_drain_handler(&pipeline, "sfb-srtp-video-demux");
         let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel();
         let rx_decoded_frames = Arc::new(AtomicU64::new(0));
         let pipeline_weak = pipeline.downgrade();
+        let pipeline_weak_rem = pipeline.downgrade();
         let counter = Arc::clone(&rx_decoded_frames);
+        let active_branches: Arc<std::sync::Mutex<std::collections::HashMap<u32, gst::Bin>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let active_branches_rem = Arc::clone(&active_branches);
+
+        demux.connect_pad_removed(move |_demux, old_pad| {
+            let pad_name = old_pad.name();
+            let Some(ssrc) = pad_name
+                .strip_prefix("src_")
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                return;
+            };
+            if let Ok(mut map) = active_branches_rem.lock()
+                && let Some(branch_bin) = map.remove(&ssrc)
+            {
+                if let Some(pipe) = pipeline_weak_rem.upgrade() {
+                    let _ = pipe.remove(&branch_bin);
+                }
+                let _ = branch_bin.set_state(gst::State::Null);
+                info!(
+                    ssrc,
+                    "Gallery View: tore down departed remote H.264 SSRC decoder branch"
+                );
+            }
+        });
 
         demux.connect_pad_added(move |_demux, src_pad| {
             let pad_name = src_pad.name();
@@ -1458,6 +1529,7 @@ impl MultiStreamVideoReceiver {
                 return;
             };
 
+            let branch_bin = gst::Bin::with_name(&format!("gallery-ssrc-bin-{ssrc}"));
             let Ok(queue) = gst::ElementFactory::make("queue").build() else {
                 return;
             };
@@ -1489,23 +1561,46 @@ impl MultiStreamVideoReceiver {
                 return;
             };
 
-            if pipe.add_many([&queue, &depay, &dec, &conv, &sink]).is_err() {
+            if branch_bin
+                .add_many([&queue, &depay, &dec, &conv, &sink])
+                .is_err()
+            {
                 return;
             }
-            if let Some(ref p) = parse {
-                if pipe.add(p).is_err() {
-                    return;
-                }
-                if gst::Element::link_many([&queue, &depay, p, &dec, &conv, &sink]).is_err() {
-                    return;
-                }
-                let _ = p.sync_state_with_parent();
-            } else if gst::Element::link_many([&queue, &depay, &dec, &conv, &sink]).is_err() {
+            let linked = if let Some(ref p) = parse {
+                branch_bin.add(p).is_ok()
+                    && gst::Element::link_many([&queue, &depay, p, &dec, &conv, &sink]).is_ok()
+            } else {
+                gst::Element::link_many([&queue, &depay, &dec, &conv, &sink]).is_ok()
+            };
+            if !linked {
+                let _ = branch_bin.set_state(gst::State::Null);
                 return;
             }
-            for elem in [&queue, &depay, &dec, &conv, &sink] {
+            let Some(q_sink) = queue.static_pad("sink") else {
+                let _ = branch_bin.set_state(gst::State::Null);
+                return;
+            };
+            let Ok(ghost) = gst::GhostPad::with_target(&q_sink) else {
+                let _ = branch_bin.set_state(gst::State::Null);
+                return;
+            };
+            let _ = ghost.set_active(true);
+            if branch_bin.add_pad(&ghost).is_err() || pipe.add(&branch_bin).is_err() {
+                let _ = branch_bin.set_state(gst::State::Null);
+                return;
+            }
+
+            // Sync state downstream-to-upstream so downstream pads are ready before upstream flows
+            for elem in [&sink, &conv, &dec] {
                 let _ = elem.sync_state_with_parent();
             }
+            if let Some(ref p) = parse {
+                let _ = p.sync_state_with_parent();
+            }
+            let _ = depay.sync_state_with_parent();
+            let _ = queue.sync_state_with_parent();
+            let _ = branch_bin.sync_state_with_parent();
 
             let c = Arc::clone(&counter);
             if let Some(dec_src) = dec.static_pad("src") {
@@ -1515,15 +1610,19 @@ impl MultiStreamVideoReceiver {
                 });
             }
 
-            if let Some(q_sink) = queue.static_pad("sink")
-                && src_pad.link(&q_sink).is_ok()
-            {
+            if src_pad.link(&ghost).is_ok() {
+                if let Ok(mut map) = active_branches.lock() {
+                    map.insert(ssrc, branch_bin);
+                }
                 info!(
                     ssrc,
                     decoder = %dec_label,
                     "Gallery View: linked new remote H.264 video stream"
                 );
                 let _ = stream_tx.send(RemoteVideoStream { ssrc, sink });
+            } else {
+                let _ = pipe.remove(&branch_bin);
+                let _ = branch_bin.set_state(gst::State::Null);
             }
         });
 
@@ -1880,7 +1979,7 @@ impl SrtpRtcpBridge {
                                 bytes[off + 6],
                                 bytes[off + 7],
                             ]);
-                            if ssrc > 0 && ssrc < 1000 {
+                            if ssrc > 0 {
                                 msi_slot.store(ssrc, Ordering::Relaxed);
                             }
                         }

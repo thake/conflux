@@ -36,6 +36,7 @@ Commands:
   multiparty [v3|v4|all] [out-dir]       Multi-participant (3-4 peers) + media toggle state-machine test suite
   ui-live [v3|v4|all] [out-dir]          Real headless GTK4 desktop UI interop test against BBB HTML5 browser
   capabilities [v3|v4|all]               Run live BBB 3.0/4.0 capability tests (chat, typing, hand, polls, breakouts)
+  livekit                                Run live Standalone LiveKit (core multi-party + real GTK4 UI) Docker E2E suite
   test [v3|v4|all]                       Run Conflux live BBB integration tests against local Docker stacks
   create-join <v3|v4> <meeting-id> <name> [MODERATOR|VIEWER]
                                          Create meeting via BBB API and print signed join URL
@@ -220,10 +221,10 @@ cmd_create_join() {
         exit 1
     fi
 
-    python3 - "$domain" "$secret" "$meeting_id" "$full_name" "$role" "$CERTS_DIR/ca.crt" <<'PY'
-import hashlib, sys, urllib.parse, urllib.request, ssl
+    python3 - "$domain" "$secret" "$meeting_id" "$full_name" "$role" "$CERTS_DIR/ca.crt" "$SCRIPT_DIR/shared/default.pdf" <<'PY'
+import base64, hashlib, os, sys, urllib.parse, urllib.request, ssl
 
-domain, secret, meeting_id, full_name, role, ca_path = sys.argv[1:7]
+domain, secret, meeting_id, full_name, role, ca_path, pdf_path = sys.argv[1:8]
 
 def sign(call, params):
     qs = urllib.parse.urlencode(params)
@@ -243,7 +244,22 @@ create_url = sign("create", {
     "muteOnStart": "false",
     "breakoutRoomsEnabled": "true",
 })
-with urllib.request.urlopen(create_url, context=ctx, timeout=15) as resp:
+xml_body = None
+if os.path.exists(pdf_path):
+    b64_pdf = base64.b64encode(open(pdf_path, "rb").read()).decode()
+    xml_body = (
+        f'<?xml version="1.0" encoding="UTF-8"?>'
+        f'<modules><module name="presentation">'
+        f'<document name="default.pdf">{b64_pdf}</document>'
+        f'</module></modules>'
+    ).encode()
+req = urllib.request.Request(
+    create_url,
+    data=xml_body,
+    headers={"Content-Type": "application/xml"} if xml_body else {},
+    method="POST" if xml_body else "GET",
+)
+with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
     xml = resp.read().decode()
 if "<returncode>SUCCESS</returncode>" not in xml:
     sys.stderr.write(f"create failed:\n{xml}\n")
@@ -303,6 +319,36 @@ case "$cmd" in
                     cargo test -p conflux-core --test live_bbb_capabilities live_bbb_capabilities_suite -- --ignored --nocapture
             fi
         done
+        ;;
+    livekit)
+        export SSL_CERT_FILE="$CERTS_DIR/ca.crt"
+        lk_secret="${LIVEKIT_SECRET:-conflux-bbb4-livekit-secret-0123456789abcdef}"
+        lk_ws="wss://${BBB4_DOMAIN}/livekit"
+        echo "=== [STANDALONE LIVEKIT] Running live 3-peer core multi-party + Simulcast + ScreenAudio suite ==="
+        CONFLUX_LIVE_LIVEKIT_WS="$lk_ws" CONFLUX_LIVE_LIVEKIT_KEY="bbb" CONFLUX_LIVE_LIVEKIT_SECRET="$lk_secret" \
+            cargo test -p conflux-core --test live_livekit_av -- --ignored --nocapture
+        echo "=== [STANDALONE LIVEKIT GTK4 UI] Running real headless GTK4 desktop binary against live Docker LiveKit ==="
+        readarray -t lk_urls < <(python3 - "$BBB4_DOMAIN" "$lk_secret" <<'PY'
+import base64, hashlib, hmac, json, sys, time
+domain, secret = sys.argv[1], sys.argv[2]
+room = f"conflux-lk-gtk4-{int(time.time())}"
+def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+def mint(sub, name):
+    now = int(time.time())
+    hdr = b64u(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+    pl = b64u(json.dumps({
+        "iss": "bbb", "sub": sub, "name": name,
+        "nbf": now - 30, "iat": now, "exp": now + 3600,
+        "video": {"roomJoin": True, "room": room, "canPublish": True, "canSubscribe": True, "canPublishData": True},
+    }).encode())
+    sig = b64u(hmac.new(secret.encode(), f"{hdr}.{pl}".encode(), hashlib.sha256).digest())
+    return f"{hdr}.{pl}.{sig}"
+print(f"livekit://{domain}/livekit/rtc?token={mint('gtk4-user', 'Conflux GTK4')}")
+print(f"wss://{domain}/livekit/rtc?access_token={mint('remote-peer', 'Remote LiveKit Peer')}")
+PY
+        )
+        CONFLUX_LIVE_LK_URL_GTK="${lk_urls[0]}" CONFLUX_LIVE_LK_URL_PEER="${lk_urls[1]}" \
+            cargo test -p conflux-ui --test ui_e2e headless_gtk4_ui_live_standalone_livekit_e2e -- --ignored --nocapture
         ;;
     test)
         target="${1:-all}"

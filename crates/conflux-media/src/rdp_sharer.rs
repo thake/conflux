@@ -396,7 +396,7 @@ pub fn spawn_rdp_sharer(
     height: u16,
 ) -> tokio::task::JoinHandle<()> {
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name("sfb-rdp-sharer".into())
         .spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -487,7 +487,13 @@ pub fn spawn_rdp_sharer(
                 tx_bridge.abort();
             }));
         })
-        .expect("spawn sfb-rdp-sharer thread");
+    {
+        Ok(_) => {}
+        Err(e) => {
+            warn!(error = %e, "Failed to spawn sfb-rdp-sharer OS thread");
+            return tokio::spawn(async {});
+        }
+    }
 
     // Keep stop_tx alive inside a lightweight tokio task; aborting this JoinHandle
     // drops stop_tx, which immediately wakes stop_rx and terminates the RDP server thread.

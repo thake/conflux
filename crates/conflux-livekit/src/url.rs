@@ -5,7 +5,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveKitMeetingUrl {
     pub raw: String,
     pub host: String,
@@ -15,6 +15,17 @@ pub struct LiveKitMeetingUrl {
     pub room_name: Option<String>,
     /// LiveKit JWT access token extracted from `token=` or `access_token=` query param.
     pub token: Option<String>,
+}
+
+impl std::fmt::Debug for LiveKitMeetingUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveKitMeetingUrl")
+            .field("host", &self.host)
+            .field("ws_base_url", &self.ws_base_url)
+            .field("room_name", &self.room_name)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl LiveKitMeetingUrl {
@@ -100,7 +111,27 @@ impl LiveKitMeetingUrl {
         });
 
         let ws_base_url = if let Some(ov) = server_override {
-            ov.trim_end_matches('/').to_string()
+            let ov_parsed = Url::parse(ov.trim()).map_err(|e| {
+                LiveKitError::InvalidUrl(format!("invalid server override '{ov}': {e}"))
+            })?;
+            let ov_scheme = match ov_parsed.scheme() {
+                "ws" | "http" => "ws",
+                "wss" | "https" => "wss",
+                other => {
+                    return Err(LiveKitError::InvalidUrl(format!(
+                        "unsupported server override scheme '{other}'"
+                    )));
+                }
+            };
+            let ov_host = ov_parsed.host_str().ok_or_else(|| {
+                LiveKitError::InvalidUrl(format!("missing host in server override '{ov}'"))
+            })?;
+            let ov_port = ov_parsed
+                .port()
+                .map(|p| format!(":{p}"))
+                .unwrap_or_default();
+            let ov_path = ov_parsed.path().trim_end_matches('/');
+            format!("{ov_scheme}://{ov_host}{ov_port}{ov_path}")
         } else {
             let p = parsed.path().trim_end_matches('/');
             if p.ends_with("/rtc") {
@@ -110,16 +141,21 @@ impl LiveKitMeetingUrl {
             }
         };
 
-        let path_room = parsed.path_segments().and_then(|mut segs| {
-            let first = segs.next()?;
-            if first == "rooms" {
-                segs.next().filter(|s| !s.is_empty()).map(str::to_string)
-            } else if !first.is_empty() && first != "rtc" {
-                Some(first.to_string())
-            } else {
-                None
-            }
-        });
+        let path_trimmed = parsed.path().trim_end_matches('/');
+        let path_room = if path_trimmed.ends_with("/rtc") {
+            None
+        } else {
+            parsed.path_segments().and_then(|mut segs| {
+                let first = segs.next()?;
+                if first == "rooms" {
+                    segs.next().filter(|s| !s.is_empty()).map(str::to_string)
+                } else if !first.is_empty() && first != "rtc" {
+                    Some(first.to_string())
+                } else {
+                    None
+                }
+            })
+        };
 
         let jwt_room = token.as_deref().and_then(extract_room_from_jwt);
         let room_name = path_room.or(jwt_room);
@@ -172,6 +208,17 @@ mod tests {
             LiveKitMeetingUrl::match_score("ws://127.0.0.1:7880/rtc?access_token=tok123"),
             98
         );
+
+        // Reverse-proxied `/livekit/rtc` path must extract room from JWT rather than treating `livekit` as room name
+        let jwt_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"video":{"room":"docker-lk-room"}}"#);
+        let proxied_jwt = format!("eyJhbGciOiJIUzI1NiJ9.{jwt_payload}.sig");
+        let u_proxied = LiveKitMeetingUrl::parse(&format!(
+            "wss://localhost:9443/livekit/rtc?access_token={proxied_jwt}"
+        ))
+        .expect("parse proxied /livekit/rtc");
+        assert_eq!(u_proxied.ws_base_url, "wss://localhost:9443/livekit/rtc");
+        assert_eq!(u_proxied.room_name.as_deref(), Some("docker-lk-room"));
 
         let u3 = LiveKitMeetingUrl::parse("https://meet.livekit.io/rooms/team-sync?token=tok999")
             .expect("parse meet.livekit.io");

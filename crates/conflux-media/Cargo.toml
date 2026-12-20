@@ -12,6 +12,7 @@ thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
 serde.workspace = true
+uuid.workspace = true
 async-trait = "0.1"
 bytes = "1"
 ironrdp = { version = "0.18", features = ["connector", "session", "graphics", "pdu", "svc"] }

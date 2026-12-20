@@ -23,7 +23,7 @@ pub struct OAuthChallenge {
 }
 
 /// Anonymous OAuth token returned by `/WebTicket/oauthtoken`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AnonymousTokenResponse {
     pub access_token: String,
     #[serde(default = "default_expires")]
@@ -34,12 +34,23 @@ pub struct AnonymousTokenResponse {
     pub ms_rtc_identity: Option<String>,
 }
 
+impl std::fmt::Debug for AnonymousTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnonymousTokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field("expires_in", &self.expires_in)
+            .field("token_type", &self.token_type)
+            .field("ms_rtc_identity", &self.ms_rtc_identity)
+            .finish()
+    }
+}
+
 fn default_expires() -> u64 {
     3600
 }
 
 /// Active UCWA 2.0 anonymous application session.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AnonymousSession {
     pub origin: String,
     pub access_token: String,
@@ -59,6 +70,19 @@ pub struct AnonymousSession {
     pub media_url: Option<String>,
     pub self_identity: Option<String>,
     pub display_name: String,
+}
+
+impl std::fmt::Debug for AnonymousSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnonymousSession")
+            .field("origin", &self.origin)
+            .field("access_token", &"[REDACTED]")
+            .field("expires_in_secs", &self.expires_in_secs)
+            .field("app_self_url", &self.app_self_url)
+            .field("self_identity", &self.self_identity)
+            .field("display_name", &self.display_name)
+            .finish()
+    }
 }
 
 /// Parsed UCWA 2.0 event batch from `_links.events.href`.

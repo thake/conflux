@@ -299,8 +299,10 @@ fn make_screen_card(
                     rebuild_stage(&stage_s, &screen_s, &pip_s, &media_s, &layout_s);
                 } else {
                     if next_zoom > 1.05 {
-                        screen_s.set_width_request((res.0 as f64 * next_zoom).round() as i32);
-                        screen_s.set_height_request((res.1 as f64 * next_zoom).round() as i32);
+                        screen_s
+                            .set_width_request((res.0 as f64 * next_zoom * 0.85).round() as i32);
+                        screen_s
+                            .set_height_request((res.1 as f64 * next_zoom * 0.85).round() as i32);
                     }
                     reset_s.set_label(&format!("{}%", (next_zoom * 100.0).round() as i32));
                     bar_s.set_visible(next_zoom > 1.05);

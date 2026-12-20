@@ -17,8 +17,7 @@ use std::cell::RefCell;
 struct CachedSlidePixbuf {
     presentation_id: String,
     page_num: u32,
-    bytes_ptr: usize,
-    bytes_len: usize,
+    bytes: std::sync::Arc<[u8]>,
     pixbuf: gdk_pixbuf::Pixbuf,
 }
 
@@ -29,19 +28,16 @@ thread_local! {
 fn decode_slide_pixbuf_cached(
     presentation_id: &str,
     page_num: u32,
-    bytes: &[u8],
+    bytes: &std::sync::Arc<[u8]>,
     target_w: i32,
     target_h: i32,
 ) -> Option<gdk_pixbuf::Pixbuf> {
-    let ptr = bytes.as_ptr() as usize;
-    let len = bytes.len();
     if let Some(cached) = SLIDE_PIXBUF_CACHE.with(|c| {
         let g = c.borrow();
         g.as_ref().and_then(|entry| {
             if entry.presentation_id == presentation_id
                 && entry.page_num == page_num
-                && entry.bytes_ptr == ptr
-                && entry.bytes_len == len
+                && std::sync::Arc::ptr_eq(&entry.bytes, bytes)
             {
                 Some(entry.pixbuf.clone())
             } else {
@@ -57,8 +53,7 @@ fn decode_slide_pixbuf_cached(
         *c.borrow_mut() = Some(CachedSlidePixbuf {
             presentation_id: presentation_id.to_string(),
             page_num,
-            bytes_ptr: ptr,
-            bytes_len: len,
+            bytes: std::sync::Arc::clone(bytes),
             pixbuf: pixbuf.clone(),
         });
     });

@@ -372,12 +372,17 @@ pub struct ConferenceMediaBridge {
     pub inbound_rx: tokio::sync::broadcast::Receiver<conflux_media::webrtc::WebRtcInboundSample>,
     pub speakers_rx: tokio::sync::broadcast::Receiver<Vec<(String, f32)>>,
     pub cmd_tx: tokio::sync::mpsc::Sender<WebRtcMediaCommand>,
-    /// Shared flag set by WebRTC peers when the remote SFU requests a keyframe (RTCP PLI/FIR).
+    /// Shared flag set by WebRTC peers when the remote SFU requests a camera keyframe (RTCP PLI/FIR).
     pub keyframe_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Dedicated flag set when the remote SFU requests a screen-share keyframe (RTCP PLI/FIR) so
+    /// concurrent webcam and screen-share encoders never steal each other's PLI requests.
+    pub screen_keyframe_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Shared adaptive outbound video quality controller driven by `str0m` BWE (TWCC / REMB).
     pub quality: std::sync::Arc<conflux_media::AdaptiveVideoQuality>,
     /// Live SDP-negotiated outbound video codec (`H.264` when GPU HW encode + server agree, else `VP8`/`VP9`).
     pub negotiated_video_codec: tokio::sync::watch::Receiver<conflux_media::VideoCodec>,
+    /// Live SDP-negotiated outbound simulcast send RIDs (e.g. `["q", "h", "f"]` on LiveKit / BBB 4.0; empty on single-stream backends).
+    pub negotiated_simulcast_rids: tokio::sync::watch::Receiver<Vec<String>>,
     /// How this backend transports shared desktop audio (dedicated WebRTC track vs. post-DSP mix).
     pub screen_audio_mode: ScreenAudioMode,
 }
@@ -484,7 +489,46 @@ impl ProtocolRegistry {
     pub fn create_backend_for_url(&self, url: &str) -> CoreResult<Box<dyn MeetingBackend>> {
         let provider = self
             .detect(url)
-            .ok_or_else(|| CoreError::UnsupportedUrl(url.to_string()))?;
+            .ok_or_else(|| CoreError::UnsupportedUrl(redact_url_secrets(url)))?;
         provider.create_backend()
     }
+}
+
+/// Redacts sensitive query parameters (`token`, `access_token`, `sessionToken`, `secret`,
+/// `passcode`, `password`, `checksum`) from any meeting URL before storing inprobe reports,
+/// diagnostics, or errors.
+pub fn redact_url_secrets(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.split('?').next().unwrap_or(trimmed).to_string();
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            let low = k.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "token"
+                    | "access_token"
+                    | "sessiontoken"
+                    | "secret"
+                    | "passcode"
+                    | "password"
+                    | "checksum"
+                    | "key"
+            ) {
+                (k.into_owned(), "[REDACTED]".to_string())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    parsed.set_query(None);
+    if !pairs.is_empty() {
+        let mut qp = parsed.query_pairs_mut();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
 }

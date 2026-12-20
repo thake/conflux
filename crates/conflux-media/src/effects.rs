@@ -307,7 +307,10 @@ pub struct BackgroundProcessor {
     tmp_buf: Vec<u8>,
     blur_accum: Vec<f32>,
     blur_tmp: Vec<f32>,
+    x_lut: Vec<(usize, usize, f32)>,
+    box_col_sum: Vec<u32>,
     cached_bg: Option<CachedBackground>,
+    failed_bg_file: Option<(PathBuf, usize, usize)>,
 }
 
 #[derive(Default)]
@@ -342,7 +345,10 @@ impl BackgroundProcessor {
             tmp_buf: Vec::new(),
             blur_accum: Vec::new(),
             blur_tmp: Vec::new(),
+            x_lut: Vec::new(),
+            box_col_sum: Vec::new(),
             cached_bg: None,
+            failed_bg_file: None,
         }
     }
 
@@ -419,6 +425,7 @@ impl BackgroundProcessor {
             &curr,
             &mut self.full_mask,
             &mut self.guide_luma,
+            &mut self.x_lut,
             width,
             height,
         );
@@ -478,6 +485,7 @@ impl BackgroundProcessor {
                 box_blur_rgba(
                     &mut self.work_buf,
                     &mut self.tmp_buf,
+                    &mut self.box_col_sum,
                     width,
                     height,
                     (blur_r / 2).max(2),
@@ -534,6 +542,13 @@ impl BackgroundProcessor {
     }
 
     fn ensure_bg_image(&mut self, path: &Path, width: usize, height: usize) -> Option<&[u8]> {
+        if self
+            .failed_bg_file
+            .as_ref()
+            .is_some_and(|(fp, fw, fh)| fp.as_path() == path && *fw == width && *fh == height)
+        {
+            return None;
+        }
         let needs_reload = self.cached_bg.as_ref().is_none_or(|c| {
             !matches!(&c.key, BgCacheKey::File(p) if p.as_path() == path)
                 || c.width != width
@@ -543,6 +558,7 @@ impl BackgroundProcessor {
             let key = BgCacheKey::File(path.to_path_buf());
             match load_cover_rgba(path, width, height) {
                 Ok(rgba) => {
+                    self.failed_bg_file = None;
                     self.cached_bg = Some(CachedBackground {
                         key,
                         width,
@@ -552,6 +568,7 @@ impl BackgroundProcessor {
                 }
                 Err(e) => {
                     warn!(path = %path.display(), error = %e, "Failed to load virtual background image");
+                    self.failed_bg_file = Some((path.to_path_buf(), width, height));
                     self.cached_bg = None;
                 }
             }
@@ -610,6 +627,7 @@ fn upscale_mask_and_luma(
     mask: &[f32],
     full_mask: &mut [f32],
     guide_luma: &mut [f32],
+    x_lut: &mut Vec<(usize, usize, f32)>,
     width: usize,
     height: usize,
 ) {
@@ -620,8 +638,9 @@ fn upscale_mask_and_luma(
     const WG: f32 = 0.587 / 255.0;
     const WB: f32 = 0.114 / 255.0;
 
-    // Precompute horizontal bilinear weights once per frame instead of `height` times.
-    let mut x_lut: Vec<(usize, usize, f32)> = Vec::with_capacity(width);
+    // Precompute horizontal bilinear weights into reusable scratch buffer (zero per-frame alloc).
+    x_lut.clear();
+    x_lut.reserve(width);
     for x in 0..width {
         let fx = (x as f32 + 0.5) * sx_scale - 0.5;
         let x0 = (fx.floor().max(0.0) as usize).min(MODEL_W - 1);
@@ -942,7 +961,14 @@ fn blend_with_full_mask(rgba: &mut [u8], bg_rgba: &[u8], full_mask: &[f32]) {
 }
 
 /// O(W × H) separable horizontal + vertical box blur on an RGBA buffer (both passes row-major).
-fn box_blur_rgba(buf: &mut [u8], tmp: &mut [u8], width: usize, height: usize, radius: usize) {
+fn box_blur_rgba(
+    buf: &mut [u8],
+    tmp: &mut [u8],
+    col_sum: &mut Vec<u32>,
+    width: usize,
+    height: usize,
+    radius: usize,
+) {
     if radius == 0 || width == 0 || height == 0 {
         return;
     }
@@ -980,8 +1006,9 @@ fn box_blur_rgba(buf: &mut [u8], tmp: &mut [u8], width: usize, height: usize, ra
         }
     }
 
-    // Vertical pass: tmp -> buf (row-major via 3*width running column sums)
-    let mut col_sum = vec![0u32; width * 3];
+    // Vertical pass: tmp -> buf (row-major via 3*width running column sums in reusable scratch)
+    col_sum.clear();
+    col_sum.resize(width * 3, 0u32);
     for dy in -(radius as isize)..=(radius as isize) {
         let sy = dy.clamp(0, last_y as isize) as usize;
         let trow = &tmp[sy * stride..(sy + 1) * stride];
@@ -1183,7 +1210,8 @@ mod tests {
 
         let mut naive_out = src.clone();
         let mut utmp = vec![0u8; w * h * 4];
-        box_blur_rgba(&mut naive_out, &mut utmp, w, h, 8);
+        let mut col_scratch = Vec::new();
+        box_blur_rgba(&mut naive_out, &mut utmp, &mut col_scratch, w, h, 8);
 
         // Pixel (14, 32) is 2px outside the red foreground boundary in the blue background
         let probe = (32 * w + 14) * 4;
@@ -1310,7 +1338,7 @@ mod tests {
         let mut pts_ms = 0u64;
         let mut push_and_wait = |target_frames: u64| -> Vec<u8> {
             let start_cnt = latest_frame.lock().unwrap().0;
-            for _ in 0..30 {
+            for _ in 0..80 {
                 let mut buf = gst::Buffer::from_slice(portrait_rgba.clone());
                 if let Some(b) = buf.get_mut() {
                     b.set_pts(gst::ClockTime::from_mseconds(pts_ms));

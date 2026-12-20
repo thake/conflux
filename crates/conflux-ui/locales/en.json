@@ -175,5 +175,7 @@
   "notifications.test_sound": "Test Notification Sound",
   "settings.share_screen_audio": "Share system audio when sharing screen",
   "settings.share_screen_audio_tooltip": "Include desktop and application audio alongside your screen share (continues even when your microphone is muted)",
-  "presenter.screen_audio_tooltip": "Toggle shared screen audio"
+  "presenter.screen_audio_tooltip": "Toggle shared screen audio",
+  "settings.simulcast_enabled": "Multi-layer simulcast video (SFU meetings)",
+  "settings.simulcast_enabled_tooltip": "Encode q / h / f spatial quality layers simultaneously on LiveKit & BBB 4.0 meetings, suspending upper layers automatically on slow networks"
 }

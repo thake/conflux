@@ -111,6 +111,7 @@ enum SfuWsOutgoing {
 /// Live WebSocket signaling client to BigBlueButton's `/bbb-webrtc-sfu` endpoint.
 pub struct BbbSfuClient {
     ws_tx: mpsc::Sender<SfuWsOutgoing>,
+    start_lock: Arc<Mutex<()>>,
     pending_start: PendingStart,
     events_tx: broadcast::Sender<SfuEvent>,
     closed_intentionally: Arc<AtomicBool>,
@@ -164,7 +165,11 @@ impl BbbSfuClient {
         let closed_intentionally = Arc::new(AtomicBool::new(false));
         let closed_bg = Arc::clone(&closed_intentionally);
 
-        info!(url = ws_sfu_url, "Connected to bbb-webrtc-sfu WebSocket");
+        let redacted_sfu_url = ws_sfu_url.split('?').next().unwrap_or(ws_sfu_url);
+        info!(
+            url = redacted_sfu_url,
+            "Connected to bbb-webrtc-sfu WebSocket"
+        );
 
         let task = tokio::spawn(async move {
             let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(15));
@@ -290,6 +295,7 @@ impl BbbSfuClient {
 
         Ok(Self {
             ws_tx,
+            start_lock: Arc::new(Mutex::new(())),
             pending_start,
             events_tx,
             closed_intentionally,
@@ -326,6 +332,7 @@ impl BbbSfuClient {
         camera_id: Option<&str>,
         sdp_offer: &str,
     ) -> Result<String> {
+        let _guard = self.start_lock.lock().await;
         let (tx, rx) = oneshot::channel();
         *self.pending_start.lock().await = Some(tx);
 
@@ -358,6 +365,7 @@ impl BbbSfuClient {
         role: SfuRole,
         transparent_listen_only: bool,
     ) -> Result<String> {
+        let _guard = self.start_lock.lock().await;
         let (tx, rx) = oneshot::channel();
         *self.pending_start.lock().await = Some(tx);
 
@@ -404,6 +412,7 @@ impl BbbSfuClient {
     /// Starts a server-offered BBB 3.0 remote webcam subscription (`role: "viewer"`, `sdpOffer: null`)
     /// and returns mediasoup's SDP Offer.
     pub async fn start_video_viewer(&self, camera_id: &str) -> Result<String> {
+        let _guard = self.start_lock.lock().await;
         let (tx, rx) = oneshot::channel();
         *self.pending_start.lock().await = Some(tx);
 
@@ -452,6 +461,7 @@ impl BbbSfuClient {
         params: &SfuScreenshareParams<'_>,
         sdp_offer: &str,
     ) -> Result<String> {
+        let _guard = self.start_lock.lock().await;
         let (tx, rx) = oneshot::channel();
         *self.pending_start.lock().await = Some(tx);
 
@@ -489,6 +499,7 @@ impl BbbSfuClient {
         &self,
         params: &SfuScreenshareParams<'_>,
     ) -> Result<String> {
+        let _guard = self.start_lock.lock().await;
         let (tx, rx) = oneshot::channel();
         *self.pending_start.lock().await = Some(tx);
 

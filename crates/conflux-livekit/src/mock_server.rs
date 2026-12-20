@@ -24,6 +24,11 @@ pub struct LiveKitMockConfig {
     /// If set, sends a server-initiated `SignalResponse::Leave(ParticipantRemoved)` after this delay
     /// to verify the client disconnects cleanly without spinning in an infinite reconnect loop.
     pub server_kick_after: Option<Duration>,
+    /// Optional TURN relay servers `(url, username, password)` advertised in `JoinResponse::ice_servers`.
+    pub turn_servers: Vec<(String, String, String)>,
+    /// If set, force-mutes the published audio track and unpublishes the published ScreenShare track
+    /// after this delay once a `ScreenShare` track is published.
+    pub interrupt_screenshare_and_mute_after: Option<Duration>,
 }
 
 impl Default for LiveKitMockConfig {
@@ -34,6 +39,8 @@ impl Default for LiveKitMockConfig {
             remote_participants: vec![("PA_remote_1".into(), "Ada Lovelace".into())],
             drop_first_connection_after: None,
             server_kick_after: None,
+            turn_servers: Vec::new(),
+            interrupt_screenshare_and_mute_after: None,
         }
     }
 }
@@ -41,11 +48,13 @@ impl Default for LiveKitMockConfig {
 struct MockShared {
     cfg: LiveKitMockConfig,
     connections: AtomicUsize,
+    received_offers: tokio::sync::Mutex<Vec<String>>,
 }
 
 pub struct LiveKitMockServer {
     pub addr: SocketAddr,
     pub config: LiveKitMockConfig,
+    shared: Arc<MockShared>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -59,6 +68,10 @@ impl LiveKitMockServer {
             "http://{}/rooms/{}?token={token}",
             self.addr, self.config.room_name
         )
+    }
+
+    pub async fn received_offers(&self) -> Vec<String> {
+        self.shared.received_offers.lock().await.clone()
     }
 
     pub fn shutdown(mut self) {
@@ -83,11 +96,12 @@ pub async fn start_livekit_mock_server(
     let shared = Arc::new(MockShared {
         cfg: config.clone(),
         connections: AtomicUsize::new(0),
+        received_offers: tokio::sync::Mutex::new(Vec::new()),
     });
     let app = Router::new()
         .route("/rtc", get(livekit_rtc_ws))
         .route("/livekit/rtc", get(livekit_rtc_ws))
-        .with_state(shared);
+        .with_state(Arc::clone(&shared));
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
@@ -104,6 +118,7 @@ pub async fn start_livekit_mock_server(
     Ok(LiveKitMockServer {
         addr,
         config,
+        shared,
         shutdown_tx: Some(shutdown_tx),
     })
 }
@@ -132,6 +147,16 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
         })
         .collect();
 
+    let ice_servers: Vec<lk::IceServer> = cfg
+        .turn_servers
+        .iter()
+        .map(|(url, user, pass)| lk::IceServer {
+            urls: vec![url.clone()],
+            username: user.clone(),
+            credential: pass.clone(),
+        })
+        .collect();
+
     let join_resp = lk::SignalResponse {
         message: Some(lk::signal_response::Message::Join(lk::JoinResponse {
             room: Some(lk::Room {
@@ -147,6 +172,7 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
                 ..Default::default()
             }),
             other_participants,
+            ice_servers,
             server_version: cfg.server_version.clone(),
             ping_interval: 15,
             ping_timeout: 30,
@@ -184,6 +210,8 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
     }
 
     let mut track_seq = 0u32;
+    let mut audio_sid: Option<String> = None;
+    let mut pending_ss_sid: Option<String> = None;
     while let Some(Ok(msg)) = stream.next().await {
         let WsMessage::Binary(bin) = msg else {
             continue;
@@ -208,12 +236,18 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
             }
             lk::signal_request::Message::AddTrack(add) => {
                 track_seq += 1;
+                let sid = format!("TR_mock_{track_seq}");
+                if add.source == lk::TrackSource::Microphone as i32 {
+                    audio_sid = Some(sid.clone());
+                } else if add.source == lk::TrackSource::ScreenShare as i32 {
+                    pending_ss_sid = Some(sid.clone());
+                }
                 let resp = lk::SignalResponse {
                     message: Some(lk::signal_response::Message::TrackPublished(
                         lk::TrackPublishedResponse {
                             cid: add.cid,
                             track: Some(lk::TrackInfo {
-                                sid: format!("TR_mock_{track_seq}"),
+                                sid,
                                 name: add.name,
                                 r#type: add.r#type,
                                 source: add.source,
@@ -230,6 +264,7 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
                     .await;
             }
             lk::signal_request::Message::Offer(offer) => {
+                shared.received_offers.lock().await.push(offer.sdp.clone());
                 let answer_sdp = build_mock_sdp_answer(&offer.sdp);
                 let resp = lk::SignalResponse {
                     message: Some(lk::signal_response::Message::Answer(
@@ -244,6 +279,32 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
                 let _ = sink
                     .send(WsMessage::Binary(resp.encode_to_vec().into()))
                     .await;
+                if let Some(ss_sid) = pending_ss_sid.take()
+                    && let Some(delay) = cfg.interrupt_screenshare_and_mute_after
+                {
+                    tokio::time::sleep(delay).await;
+                    if let Some(ref asid) = audio_sid {
+                        let mute_resp = lk::SignalResponse {
+                            message: Some(lk::signal_response::Message::Mute(
+                                lk::MuteTrackRequest {
+                                    sid: asid.clone(),
+                                    muted: true,
+                                },
+                            )),
+                        };
+                        let _ = sink
+                            .send(WsMessage::Binary(mute_resp.encode_to_vec().into()))
+                            .await;
+                    }
+                    let unpub_resp = lk::SignalResponse {
+                        message: Some(lk::signal_response::Message::TrackUnpublished(
+                            lk::TrackUnpublishedResponse { track_sid: ss_sid },
+                        )),
+                    };
+                    let _ = sink
+                        .send(WsMessage::Binary(unpub_resp.encode_to_vec().into()))
+                        .await;
+                }
             }
             lk::signal_request::Message::Leave(_) => break,
             _ => {}
@@ -275,6 +336,14 @@ fn build_mock_sdp_answer(offer_sdp: &str) -> String {
             cur_codec_lines.clear();
         } else if let Some(mid) = l.strip_prefix("a=mid:") {
             cur_mid = Some(mid.to_string());
+        } else if l.starts_with("a=extmap:") {
+            cur_codec_lines.push(l.to_string());
+        } else if let Some(rid_rest) = l.strip_prefix("a=rid:") {
+            if let Some(id) = rid_rest.strip_suffix(" send") {
+                cur_codec_lines.push(format!("a=rid:{id} recv"));
+            }
+        } else if let Some(sim_rest) = l.strip_prefix("a=simulcast:send ") {
+            cur_codec_lines.push(format!("a=simulcast:recv {sim_rest}"));
         } else if let Some(ref pt) = cur_pt {
             let rtpmap_prefix = format!("a=rtpmap:{pt} ");
             let fmtp_prefix = format!("a=fmtp:{pt} ");

@@ -186,10 +186,24 @@ impl Drop for MicLevelMonitor {
 }
 
 /// Plays a short non-blocking sine chime on the chosen speaker (for speaker testing or notifications).
+/// Rate-limited to at most one concurrent/150 ms chime so rapid meeting events never spawn unbounded
+/// OS threads or PipeWire connections.
 pub fn play_chime(speaker_target: Option<&str>, freq_hz: f64, duration_ms: u64, volume: f64) {
+    static LAST_CHIME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_CHIME_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < 150 {
+        return;
+    }
+    LAST_CHIME_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+
     let target = speaker_target.map(ToOwned::to_owned);
     std::thread::spawn(move || {
         let pipeline = gst::Pipeline::new();
+        let guard = crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-chime");
         let Ok(src) = gst::ElementFactory::make("audiotestsrc")
             .property_from_str("wave", "sine")
             .property("freq", freq_hz)
@@ -215,8 +229,8 @@ pub fn play_chime(speaker_target: Option<&str>, freq_hz: f64, duration_ms: u64, 
         }
         if pipeline.set_state(gst::State::Playing).is_ok() {
             std::thread::sleep(std::time::Duration::from_millis(duration_ms));
-            let _ = pipeline.set_state(gst::State::Null);
         }
+        drop(guard);
     });
 }
 

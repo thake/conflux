@@ -146,7 +146,13 @@ impl ResilientOutboundPump {
         let _ = self.sink_tx.send(next);
     }
 
-    pub fn abort(self) {
+    pub fn abort(&self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for ResilientOutboundPump {
+    fn drop(&mut self) {
         self.task.abort();
     }
 }

@@ -2,7 +2,7 @@
 //! for BBB 3.0 SFU, BBB 4.0 LiveKit, Standalone LiveKit) and Skype for Business 2019
 //! (encrypted SDES-SRTCP Receiver Reports, REMB, and `[MS-RTP]` VSR bitrate ceilings).
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Discrete visual quality tier derived from the current adapted video target bitrate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +90,9 @@ pub enum RtcpVideoFeedback {
         max_width: u16,
         max_height: u16,
     },
+    /// Explicit keyframe request (RFC 4585 PLI `PT=206, FMT=1`, FIR `PT=206, FMT=4`, or
+    /// `[MS-RTP]` VSR `K=1` keyframe flag).
+    KeyframeRequest,
 }
 
 /// Lock-free adaptive outbound video bitrate controller.
@@ -105,6 +108,7 @@ pub struct AdaptiveVideoQuality {
     vsr_cap_bps: AtomicU32,
     last_loss_pct_x10: AtomicU32,
     adaptations: AtomicU64,
+    keyframe_pending: AtomicBool,
 }
 
 impl AdaptiveVideoQuality {
@@ -116,7 +120,18 @@ impl AdaptiveVideoQuality {
             vsr_cap_bps: AtomicU32::new(0),
             last_loss_pct_x10: AtomicU32::new(0),
             adaptations: AtomicU64::new(0),
+            keyframe_pending: AtomicBool::new(false),
         }
+    }
+
+    /// Signals that an upstream RTCP PLI/FIR or `[MS-RTP]` VSR `K=1` requested an IDR keyframe.
+    pub fn request_keyframe(&self) {
+        self.keyframe_pending.store(true, Ordering::Relaxed);
+    }
+
+    /// Atomically consumes any pending RTCP keyframe request.
+    pub fn take_keyframe_request(&self) -> bool {
+        self.keyframe_pending.swap(false, Ordering::Relaxed)
     }
 
     pub fn config(&self) -> AdaptiveBitrateConfig {
@@ -203,6 +218,10 @@ impl AdaptiveVideoQuality {
     /// using AIMD (Additive Increase / Multiplicative Decrease) for loss-based control.
     pub fn on_rtcp_feedback(&self, feedback: RtcpVideoFeedback) -> u32 {
         match feedback {
+            RtcpVideoFeedback::KeyframeRequest => {
+                self.request_keyframe();
+                self.target_bps()
+            }
             RtcpVideoFeedback::Remb { bitrate_bps } => self.on_bwe_estimate(bitrate_bps),
             RtcpVideoFeedback::MsRtpVsr {
                 max_bitrate_bps, ..
@@ -259,21 +278,39 @@ pub fn parse_rtcp_video_feedback(compound_rtcp: &[u8]) -> Vec<RtcpVideoFeedback>
         match pt {
             // RTCP Receiver Report (PT=201): 8B header + N * 24B report blocks
             201 if rc_or_fmt >= 1 && sub.len() >= 32 => {
-                let fraction_lost = sub[12];
-                let jitter = u32::from_be_bytes([sub[20], sub[21], sub[22], sub[23]]);
-                out.push(RtcpVideoFeedback::ReceiverReport {
-                    fraction_lost,
-                    jitter,
-                });
+                for blk in 0..(rc_or_fmt as usize) {
+                    let b = 8 + blk * 24;
+                    if b + 24 > sub.len() {
+                        break;
+                    }
+                    let fraction_lost = sub[b + 4];
+                    let jitter =
+                        u32::from_be_bytes([sub[b + 12], sub[b + 13], sub[b + 14], sub[b + 15]]);
+                    out.push(RtcpVideoFeedback::ReceiverReport {
+                        fraction_lost,
+                        jitter,
+                    });
+                }
             }
             // RTCP Sender Report (PT=200): 28B header + N * 24B report blocks
             200 if rc_or_fmt >= 1 && sub.len() >= 52 => {
-                let fraction_lost = sub[32];
-                let jitter = u32::from_be_bytes([sub[40], sub[41], sub[42], sub[43]]);
-                out.push(RtcpVideoFeedback::ReceiverReport {
-                    fraction_lost,
-                    jitter,
-                });
+                for blk in 0..(rc_or_fmt as usize) {
+                    let b = 28 + blk * 24;
+                    if b + 24 > sub.len() {
+                        break;
+                    }
+                    let fraction_lost = sub[b + 4];
+                    let jitter =
+                        u32::from_be_bytes([sub[b + 12], sub[b + 13], sub[b + 14], sub[b + 15]]);
+                    out.push(RtcpVideoFeedback::ReceiverReport {
+                        fraction_lost,
+                        jitter,
+                    });
+                }
+            }
+            // RFC 4585 PSFB PLI (FMT=1) or FIR (FMT=4)
+            206 if (rc_or_fmt == 1 || rc_or_fmt == 4) && sub.len() >= 12 => {
+                out.push(RtcpVideoFeedback::KeyframeRequest);
             }
             // RFC 4585 PSFB Application Layer Feedback (PT=206, FMT=15)
             206 if rc_or_fmt == 15 && sub.len() >= 20 => {
@@ -285,34 +322,44 @@ pub fn parse_rtcp_video_feedback(compound_rtcp: &[u8]) -> Vec<RtcpVideoFeedback>
                     let bitrate_bps = mantissa.checked_shl(u32::from(exp)).unwrap_or(u64::MAX);
                     out.push(RtcpVideoFeedback::Remb { bitrate_bps });
                 } else if sub[12..14] == [0x00, 0x01] && sub.len() >= 32 + 68 {
-                    // [MS-RTP] 2.2.12.2 VSR Header (20B at off 12..32) + Entry (68B at off 32..100)
-                    let entry = &sub[32..100];
-                    let max_width = u16::from_be_bytes([entry[4], entry[5]]);
-                    let max_height = u16::from_be_bytes([entry[6], entry[7]]);
-                    let min_bitrate =
-                        u32::from_be_bytes([entry[8], entry[9], entry[10], entry[11]]);
-                    let bpl = u32::from_be_bytes([entry[16], entry[17], entry[18], entry[19]]);
-                    // Find highest occupied bin in the 10-bin bitrate histogram (bytes 20..40)
-                    let mut highest_bin: Option<u32> = None;
-                    for bin in 0..10u32 {
-                        let b_off = 20 + (bin as usize) * 2;
-                        let count = u16::from_be_bytes([entry[b_off], entry[b_off + 1]]);
-                        if count > 0 {
-                            highest_bin = Some(bin);
-                        }
+                    // [MS-RTP] 2.2.12.2 VSR Header (20B at off 12..32):
+                    // Byte 25 MSB (`K`) requests an immediate IDR keyframe; Byte 26 is entry count.
+                    if (sub[25] & 0x80) != 0 {
+                        out.push(RtcpVideoFeedback::KeyframeRequest);
                     }
-                    let max_bitrate_bps = match highest_bin {
-                        Some(bin) if bpl > 0 => {
-                            min_bitrate.saturating_add(bpl.saturating_mul(bin + 1))
+                    let num_entries = (sub[26] as usize).max(1);
+                    for ei in 0..num_entries {
+                        let e_off = 32 + ei * 68;
+                        if e_off + 68 > sub.len() {
+                            break;
                         }
-                        _ => bpl.max(min_bitrate),
-                    };
-                    if max_bitrate_bps > 0 {
-                        out.push(RtcpVideoFeedback::MsRtpVsr {
-                            max_bitrate_bps,
-                            max_width,
-                            max_height,
-                        });
+                        let entry = &sub[e_off..e_off + 68];
+                        let max_width = u16::from_be_bytes([entry[4], entry[5]]);
+                        let max_height = u16::from_be_bytes([entry[6], entry[7]]);
+                        let min_bitrate =
+                            u32::from_be_bytes([entry[8], entry[9], entry[10], entry[11]]);
+                        let bpl = u32::from_be_bytes([entry[16], entry[17], entry[18], entry[19]]);
+                        let mut highest_bin: Option<u32> = None;
+                        for bin in 0..10u32 {
+                            let b_off = 20 + (bin as usize) * 2;
+                            let count = u16::from_be_bytes([entry[b_off], entry[b_off + 1]]);
+                            if count > 0 {
+                                highest_bin = Some(bin);
+                            }
+                        }
+                        let max_bitrate_bps = match highest_bin {
+                            Some(bin) if bpl > 0 => {
+                                min_bitrate.saturating_add(bpl.saturating_mul(bin + 1))
+                            }
+                            _ => bpl.max(min_bitrate),
+                        };
+                        if max_bitrate_bps > 0 {
+                            out.push(RtcpVideoFeedback::MsRtpVsr {
+                                max_bitrate_bps,
+                                max_width,
+                                max_height,
+                            });
+                        }
                     }
                 }
             }
@@ -458,7 +505,7 @@ mod tests {
             q.target_bps()
         );
 
-        // 4. [MS-RTP] VSR parser extracts ceiling from real 124-byte compound VSR packet
+        // 4. [MS-RTP] VSR parser extracts ceiling AND K=1 keyframe bit from 124-byte compound VSR packet
         let vsr = build_ms_rtp_vsr_rtcp(1001, 2001, 10, 1, 122);
         let parsed_vsr = parse_rtcp_video_feedback(&vsr);
         assert!(
@@ -471,6 +518,22 @@ mod tests {
                 }
             )),
             "expected parsed MS-RTP VSR ceiling, got {parsed_vsr:?}"
+        );
+        assert!(
+            parsed_vsr.contains(&RtcpVideoFeedback::KeyframeRequest),
+            "expected VSR K=1 bit to emit KeyframeRequest, got {parsed_vsr:?}"
+        );
+        for fb in parsed_vsr {
+            q.on_rtcp_feedback(fb);
+        }
+        assert!(q.take_keyframe_request());
+        assert!(!q.take_keyframe_request());
+
+        // 5. RFC 4585 PLI (PT=206, FMT=1) emits KeyframeRequest
+        let pli = [0x81u8, 206, 0x00, 0x02, 0, 0, 0, 1, 0, 0, 0, 2];
+        assert_eq!(
+            parse_rtcp_video_feedback(&pli),
+            vec![RtcpVideoFeedback::KeyframeRequest]
         );
     }
 }

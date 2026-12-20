@@ -72,7 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_next = true;
             continue;
         }
-        if !a.starts_with("--") {
+        if !a.starts_with('-') {
             initial_url = Some(a.clone());
             break;
         }

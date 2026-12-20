@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 pub const WINDOWS_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
 /// Parsed metadata from a Skype for Business Server Join Launcher HTML page.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct JoinLauncherInfo {
     pub requested_url: String,
     pub http_status: u16,
@@ -28,6 +28,29 @@ pub struct JoinLauncherInfo {
     pub ucwa_public_url: Option<String>,
     pub ucwa_ext_url: Option<String>,
     pub raw_launch_xml: Option<String>,
+}
+
+impl std::fmt::Debug for JoinLauncherInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinLauncherInfo")
+            .field("requested_url", &self.requested_url)
+            .field("http_status", &self.http_status)
+            .field("server_fqdn", &self.server_fqdn)
+            .field("server_build", &self.server_build)
+            .field("valid_meeting", &self.valid_meeting)
+            .field("is_lwa_enabled", &self.is_lwa_enabled)
+            .field("conference_uri", &self.conference_uri)
+            .field(
+                "conference_key",
+                &self.conference_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("ucwa_public_url", &self.ucwa_public_url)
+            .field(
+                "raw_launch_xml",
+                &self.raw_launch_xml.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Fetch and parse the SfB Server Join Launcher page for a meeting URL.
@@ -54,7 +77,18 @@ pub async fn fetch_join_launcher(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    let html = resp.text().await?;
+    let mut resp = resp;
+    const MAX_LAUNCHER_HTML_BYTES: usize = 1024 * 1024;
+    let mut body_bytes = Vec::with_capacity(16 * 1024);
+    while let Some(chunk) = resp.chunk().await? {
+        if body_bytes.len() + chunk.len() > MAX_LAUNCHER_HTML_BYTES {
+            return Err(SfbError::LauncherParse(
+                "Join Launcher HTML exceeded 1 MiB safety limit".into(),
+            ));
+        }
+        body_bytes.extend_from_slice(&chunk);
+    }
+    let html = String::from_utf8_lossy(&body_bytes).into_owned();
     parse_join_launcher_html(&url, status, server_fqdn, correlation_id, &html)
 }
 
@@ -164,9 +198,25 @@ fn extract_attr_or_js(html: &str, attr_name: &str, js_name: &str) -> Option<Stri
     extract_html_attr(html, attr_name).or_else(|| extract_js_var(html, js_name))
 }
 
+fn cached_regex(pattern: &str) -> Option<Regex> {
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, Regex>>> =
+        OnceLock::new();
+    let map_mutex = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = map_mutex.lock() {
+        if let Some(re) = guard.get(pattern) {
+            return Some(re.clone());
+        }
+        let re = Regex::new(pattern).ok()?;
+        guard.insert(pattern.to_string(), re.clone());
+        Some(re)
+    } else {
+        Regex::new(pattern).ok()
+    }
+}
+
 fn extract_html_attr(html: &str, name: &str) -> Option<String> {
     let pattern = format!(r#"{}\s*=\s*(?:"([^"]*)"|'([^']*)')"#, regex::escape(name));
-    let re = Regex::new(&pattern).ok()?;
+    let re = cached_regex(&pattern)?;
     re.captures(html)
         .and_then(|c| c.get(1).or_else(|| c.get(2)))
         .map(|m| m.as_str().to_string())
@@ -174,7 +224,7 @@ fn extract_html_attr(html: &str, name: &str) -> Option<String> {
 
 fn extract_js_var(html: &str, name: &str) -> Option<String> {
     let pattern = format!(r#"var\s+{}\s*=\s*"([^"]*)"\s*;"#, regex::escape(name));
-    let re = Regex::new(&pattern).ok()?;
+    let re = cached_regex(&pattern)?;
     re.captures(html).map(|c| c[1].to_string())
 }
 
@@ -187,7 +237,7 @@ fn extract_server_build(html: &str) -> Option<String> {
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let pattern = format!(r#"<{t}(?:\s+[^>]*)?>([^<]+)</{t}>"#, t = regex::escape(tag));
-    let re = Regex::new(&pattern).ok()?;
+    let re = cached_regex(&pattern)?;
     re.captures(xml).map(|c| c[1].trim().to_string())
 }
 

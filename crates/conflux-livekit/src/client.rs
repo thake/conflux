@@ -104,6 +104,14 @@ pub enum LiveKitParticipantState {
     Disconnected,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveKitSimulcastLayer {
+    pub rid: String,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct LiveKitTrackInfo {
     pub sid: String,
@@ -124,11 +132,28 @@ pub struct LiveKitParticipant {
     pub tracks: Vec<LiveKitTrackInfo>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LiveKitIceServer {
     pub urls: Vec<String>,
     pub username: String,
     pub credential: String,
+}
+
+impl std::fmt::Debug for LiveKitIceServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveKitIceServer")
+            .field("urls", &self.urls)
+            .field("username", &self.username)
+            .field(
+                "credential",
+                &if self.credential.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -186,7 +211,11 @@ pub enum LiveKitEvent {
     Reconnecting {
         attempt: u32,
     },
-    Reconnected,
+    /// WebSocket signaling reconnected (`full_rejoin = true` when the server created a brand-new
+    /// participant session via fallback full join, requiring unconditional publisher rebuild).
+    Reconnected {
+        full_rejoin: bool,
+    },
     Disconnected {
         reason: String,
     },
@@ -482,16 +511,45 @@ impl LiveKitClient {
                     );
                     let _ = events_bg.send(LiveKitEvent::Reconnecting { attempt });
                     tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
-                    let conn = match tokio_tungstenite::connect_async(&reconnect_url).await {
-                        Ok(ok) => Ok(ok),
-                        Err(_) => tokio_tungstenite::connect_async(&fresh_rtc_url).await,
-                    };
+                    let (conn, used_fresh_join) =
+                        match tokio_tungstenite::connect_async(&reconnect_url).await {
+                            Ok(ok) => (Ok(ok), false),
+                            Err(_) => {
+                                (tokio_tungstenite::connect_async(&fresh_rtc_url).await, true)
+                            }
+                        };
                     if let Ok((new_stream, _)) = conn {
-                        let (new_sink, new_source) = new_stream.split();
+                        let (new_sink, mut new_source) = new_stream.split();
+                        if used_fresh_join {
+                            // Consume the new session's initial `SignalResponse::Join` so subsequent
+                            // offers/trickle frames remain synchronized (`M3`).
+                            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                                while let Some(Ok(Message::Binary(bin))) = new_source.next().await {
+                                    if let Ok(sig) = lk::SignalResponse::decode(bin.as_ref())
+                                        && let Some(msg) = sig.message
+                                    {
+                                        match msg {
+                                            lk::signal_response::Message::Join(_) => break,
+                                            other => {
+                                                for ev in map_signal_events(other, None).await {
+                                                    let _ = events_bg.send(ev);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                            .await;
+                        }
                         ws_sink = new_sink;
                         ws_source = new_source;
-                        info!(attempt, "LiveKit WebSocket reconnected cleanly");
-                        let _ = events_bg.send(LiveKitEvent::Reconnected);
+                        info!(
+                            attempt,
+                            used_fresh_join, "LiveKit WebSocket reconnected cleanly"
+                        );
+                        let _ = events_bg.send(LiveKitEvent::Reconnected {
+                            full_rejoin: used_fresh_join,
+                        });
                         reconnected = true;
                         break;
                     }
@@ -589,7 +647,6 @@ impl LiveKitClient {
     }
 
     /// Registers a local audio/video/screenshare track with LiveKit and awaits `TrackPublished`.
-    #[allow(deprecated)]
     pub async fn add_track(
         &self,
         cid: &str,
@@ -599,10 +656,50 @@ impl LiveKitClient {
         width: u32,
         height: u32,
     ) -> Result<LiveKitTrackInfo> {
+        self.add_track_with_simulcast(cid, name, kind, source, width, height, &[])
+            .await
+    }
+
+    /// Registers a local track with optional RFC 8851/8853 simulcast spatial layers (`q`, `h`, `f`).
+    #[allow(deprecated, clippy::too_many_arguments)]
+    pub async fn add_track_with_simulcast(
+        &self,
+        cid: &str,
+        name: &str,
+        kind: LiveKitTrackKind,
+        source: LiveKitTrackSource,
+        width: u32,
+        height: u32,
+        simulcast_layers: &[LiveKitSimulcastLayer],
+    ) -> Result<LiveKitTrackInfo> {
         let (tx, rx) = oneshot::channel();
         self.pending_tracks.lock().await.insert(cid.to_string(), tx);
 
-        let layers = if kind == LiveKitTrackKind::Video && width > 0 && height > 0 {
+        let layers = if kind == LiveKitTrackKind::Video && simulcast_layers.len() >= 2 {
+            simulcast_layers
+                .iter()
+                .enumerate()
+                .map(|(idx, l)| {
+                    let quality = match l.rid.as_str() {
+                        "q" => lk::VideoQuality::Low as i32,
+                        "h" => lk::VideoQuality::Medium as i32,
+                        "f" => lk::VideoQuality::High as i32,
+                        _ if idx == 0 => lk::VideoQuality::Low as i32,
+                        _ if idx + 1 == simulcast_layers.len() => lk::VideoQuality::High as i32,
+                        _ => lk::VideoQuality::Medium as i32,
+                    };
+                    lk::VideoLayer {
+                        quality,
+                        width: l.width,
+                        height: l.height,
+                        bitrate: l.bitrate,
+                        ssrc: 0,
+                        rid: l.rid.clone(),
+                        ..Default::default()
+                    }
+                })
+                .collect()
+        } else if kind == LiveKitTrackKind::Video && width > 0 && height > 0 {
             vec![lk::VideoLayer {
                 quality: lk::VideoQuality::High as i32,
                 width,
@@ -914,7 +1011,7 @@ mod tests {
                     LiveKitEvent::Reconnecting { attempt } if attempt >= 1 => {
                         saw_reconnecting = true;
                     }
-                    LiveKitEvent::Reconnected => {
+                    LiveKitEvent::Reconnected { .. } => {
                         saw_reconnected = true;
                     }
                     _ => {}

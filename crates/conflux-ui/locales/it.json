@@ -175,5 +175,7 @@
   "notifications.test_sound": "Prova suono di notifica",
   "settings.share_screen_audio": "Condividi l’audio di sistema durante la condivisione schermo",
   "settings.share_screen_audio_tooltip": "Includi l’audio del desktop e delle applicazioni con la condivisione schermo (continua anche a microfono silenziato)",
-  "presenter.screen_audio_tooltip": "Attiva o disattiva l’audio dello schermo condiviso"
+  "presenter.screen_audio_tooltip": "Attiva o disattiva l’audio dello schermo condiviso",
+  "settings.simulcast_enabled": "Video simulcast multistrato (riunioni SFU)",
+  "settings.simulcast_enabled_tooltip": "Codifica simultaneamente i livelli q / h / f nelle riunioni LiveKit e BBB 4.0, sospendendo automaticamente i livelli superiori su reti lente"
 }

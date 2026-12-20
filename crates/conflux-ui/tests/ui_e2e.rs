@@ -872,6 +872,128 @@ fn headless_gtk4_ui_standalone_livekit_e2e() {
     }
 }
 
+/// Real Headless GTK4 UI Live E2E test against a REAL Docker Standalone LiveKit (`livekit:v1.13.11`)
+/// server: spawns a concurrent pure-Rust `LiveKitBackend` peer streaming live Opus + VP8 into the
+/// room while the actual headless GTK4 `conflux` binary joins, renders remote `gdk::Paintable`
+/// video + decodes Opus audio, streams 3-layer Simulcast (`q`/`h`/`f`), exercises BWE suspension &
+/// recovery, runs simultaneous Camera + 1280x720 Screen Share + ScreenShareAudio + Presenter
+/// Companion, verifies capability-hidden controls (Chat, Whiteboard, Breakouts, Polls, Hand),
+/// exercises DeepFilterNet3/RNNoise Audio DSP & Virtual Backgrounds, and leaves cleanly.
+/// Run via: `./docker/bbb-ctl.sh livekit`
+#[test]
+#[ignore]
+fn headless_gtk4_ui_live_standalone_livekit_e2e() {
+    use conflux_core::livekit_backend::LiveKitBackend;
+    use conflux_core::{MeetingBackend, WebRtcMediaCommand};
+    use conflux_media::webrtc::SyntheticWebRtcProducer;
+
+    let url_gtk = std::env::var("CONFLUX_LIVE_LK_URL_GTK").expect("set CONFLUX_LIVE_LK_URL_GTK");
+    let url_peer = std::env::var("CONFLUX_LIVE_LK_URL_PEER").expect("set CONFLUX_LIVE_LK_URL_PEER");
+    let Some(headless) = common::HeadlessDisplay::start() else {
+        panic!("neither xvfb-run nor gnome-shell --headless is available");
+    };
+
+    conflux_media::init().expect("GStreamer init");
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let stop_peer = Arc::new(tokio::sync::Notify::new());
+    let stop_peer_bg = Arc::clone(&stop_peer);
+    let ready_peer = Arc::new(tokio::sync::Notify::new());
+    let ready_peer_bg = Arc::clone(&ready_peer);
+
+    let peer_task = rt.spawn(async move {
+        let mut peer = LiveKitBackend::new();
+        peer.join(&url_peer, "Remote LiveKit Peer")
+            .await
+            .expect("Remote LiveKit peer join");
+        let bridge = peer
+            .start_webrtc_media()
+            .await
+            .expect("peer start_webrtc_media")
+            .expect("peer media bridge");
+        let _ = bridge
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetMicMuted(false))
+            .await;
+        let _ = bridge
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetCameraActive {
+                active: true,
+                width: 640,
+                height: 480,
+            })
+            .await;
+        let mut rx_audio_pkts = 0u64;
+        let mut rx_video_frames = 0u64;
+        let mut inbound = bridge.inbound_rx;
+        let mut producer =
+            SyntheticWebRtcProducer::start(bridge.outbound_tx, true, true, 640, 480, 20)
+                .expect("start remote SyntheticWebRtcProducer");
+        ready_peer_bg.notify_one();
+
+        let wait_stop = stop_peer_bg.notified();
+        tokio::pin!(wait_stop);
+        loop {
+            tokio::select! {
+                _ = &mut wait_stop => break,
+                Ok(sample) = inbound.recv() => {
+                    if !sample.ended {
+                        match sample.kind {
+                            conflux_media::webrtc::WebRtcMediaKind::Audio
+                            | conflux_media::webrtc::WebRtcMediaKind::ScreenAudio => {
+                                rx_audio_pkts += 1;
+                            }
+                            conflux_media::webrtc::WebRtcMediaKind::Video
+                            | conflux_media::webrtc::WebRtcMediaKind::ScreenVideo => {
+                                rx_video_frames += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        producer.stop();
+        let _ = peer.leave().await;
+        (rx_audio_pkts, rx_video_frames)
+    });
+
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), ready_peer.notified())
+            .await
+            .expect("remote LiveKit peer did not become ready");
+    });
+
+    let bin = env!("CARGO_BIN_EXE_conflux");
+    let mut cmd = headless.command(bin, &["--bbb-e2e-test", &url_gtk]);
+    cmd.env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_LIVEKIT_UI_E2E", "1")
+        .env("CONFLUX_EXPECT_REMOTE_LIVEKIT_AV", "1");
+    if let Ok(ca) = std::env::var("SSL_CERT_FILE") {
+        cmd.env("SSL_CERT_FILE", ca);
+    }
+    let output = cmd
+        .output()
+        .expect("failed to launch conflux for live Standalone LiveKit GTK4 UI E2E");
+
+    stop_peer.notify_one();
+    let (peer_rx_audio, peer_rx_video) = rt.block_on(peer_task).expect("peer task panicked");
+
+    if !output.status.success() {
+        panic!(
+            "live Standalone LiveKit GTK4 UI E2E failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+    assert!(
+        peer_rx_audio >= 20 && peer_rx_video >= 15,
+        "Expected remote LiveKit peer to receive real Opus + VP8/ScreenShare from GTK4 UI (audio={peer_rx_audio}, video={peer_rx_video})"
+    );
+    println!(
+        "[LIVEKIT-UI-LIVE] PASS: Headless GTK4 UI <-> Live Docker LiveKit bidirectional media verified (peer_rx_audio={peer_rx_audio}, peer_rx_video={peer_rx_video})!"
+    );
+}
+
 /// Real headless GTK4 UI E2E test for Cisco Meeting Server (Web Bridge 3):
 /// Exercises BOTH `/en-US/meeting/<id>?passcode=<passcode>` AND `/invited.sf?id=<id>&secret=<secret>`
 /// against a real local `MockCmsServer` backed by a real `str0m` DTLS-SRTP answering peer,
@@ -889,14 +1011,19 @@ fn headless_gtk4_ui_cms_e2e() {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let bin = env!("CARGO_BIN_EXE_conflux");
 
-    // 1. Test `/en-US/meeting/5543327?passcode=9850559056` format with real str0m peer!
-    let (mock_passcode, peer_holder_1) = rt.block_on(async {
+    // 1. Test `/en-US/meeting/5543327?passcode=9850559056` format with real BIDIRECTIONAL str0m peer + Lobby!
+    conflux_media::init().expect("GStreamer init");
+    let (mock_passcode, peer_holder_1, producer_holder_1) = rt.block_on(async {
         let holder: Arc<Mutex<Option<conflux_media::webrtc::WebRtcHandle>>> =
             Arc::new(Mutex::new(None));
+        let prod_holder: Arc<Mutex<Option<conflux_media::webrtc::SyntheticWebRtcProducer>>> =
+            Arc::new(Mutex::new(None));
         let holder_cb = Arc::clone(&holder);
+        let prod_cb = Arc::clone(&prod_holder);
         let offer_handler: conflux_cms::mock_server::OfferAnswerHandler =
             Arc::new(move |offer_sdp: String| {
                 let h = Arc::clone(&holder_cb);
+                let p_slot = Arc::clone(&prod_cb);
                 Box::pin(async move {
                     let mut guard = h.lock().await;
                     if let Some(existing) = guard.as_ref() {
@@ -907,27 +1034,44 @@ fn headless_gtk4_ui_cms_e2e() {
                         conflux_media::webrtc::WebRtcPeer::accept_offer(&offer_sdp, bind)
                             .await
                             .ok()?;
-                    *guard = Some(peer.start());
+                    let handle = peer.start();
+                    // Stream real synthetic Opus + 640x480 VP8 BACK into Conflux GTK4!
+                    if let Ok(prod) = conflux_media::webrtc::SyntheticWebRtcProducer::start(
+                        handle.outbound_tx.clone(),
+                        true,
+                        true,
+                        640,
+                        480,
+                        15,
+                    ) {
+                        *p_slot.lock().await = Some(prod);
+                    }
+                    *guard = Some(handle);
                     Some(answer_sdp)
                 })
             });
         let server = conflux_cms::MockCmsServer::start(conflux_cms::MockCmsConfig {
             expected_numeric_id: Some("5543327".into()),
             expected_passcode: Some("9850559056".into()),
+            lobby_delay_ms: Some(260),
             offer_handler: Some(offer_handler),
             ..Default::default()
         })
         .await;
-        (server, holder)
+        (server, holder, prod_holder)
     });
     let passcode_url = mock_passcode.locale_meeting_url("en-US", "5543327", "9850559056");
     let out1 = headless
         .command(bin, &["--bbb-e2e-test", &passcode_url])
         .env("CONFLUX_FAKE_MEDIA", "1")
         .env("CONFLUX_CMS_UI_E2E", "1")
+        .env("CONFLUX_EXPECT_CMS_BIDIR", "1")
         .output()
         .expect("failed to launch conflux for CMS locale+passcode UI E2E");
     let rx_counts_1 = rt.block_on(async {
+        if let Some(mut prod) = producer_holder_1.lock().await.take() {
+            prod.stop();
+        }
         let mut guard = peer_holder_1.lock().await;
         let counts = guard
             .as_ref()
@@ -1085,11 +1229,107 @@ fn headless_gtk4_ui_fault_recovery_e2e() {
             String::from_utf8_lossy(&out_cms_dead.stderr),
         );
     }
+
+    // 5. CMS Wrong Passcode (HTTP 401) in real headless GTK4 UI
+    let cms_auth = rt.block_on(conflux_cms::MockCmsServer::start(
+        conflux_cms::MockCmsConfig {
+            expected_numeric_id: Some("5543327".into()),
+            expected_passcode: Some("9850559056".into()),
+            ..Default::default()
+        },
+    ));
+    let cms_bad_pass = cms_auth.locale_meeting_url("de-DE", "5543327", "0000000000");
+    let out_cms_401 = headless
+        .command(bin, &["--bbb-e2e-test", &cms_bad_pass])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_UI_EXPECT_FAIL", "auth_error")
+        .output()
+        .expect("failed to launch conflux for CMS 401 passcode UI fault test");
+    drop(cms_auth);
+    if !out_cms_401.status.success() {
+        panic!(
+            "CMS UI 401-passcode fault recovery failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out_cms_401.status,
+            String::from_utf8_lossy(&out_cms_401.stdout),
+            String::from_utf8_lossy(&out_cms_401.stderr),
+        );
+    }
+
+    // 6. Legacy BBB 2.x rejection in real headless GTK4 UI
+    let legacy_bbb = rt
+        .block_on(conflux_bbb::start_bbb_mock_server(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            conflux_bbb::BbbMockConfig {
+                mode: conflux_bbb::BbbMockServerMode::Legacy2x,
+                ..Default::default()
+            },
+        ))
+        .expect("start legacy BBB 2.x mock");
+    let out_legacy = headless
+        .command(bin, &["--bbb-e2e-test", &legacy_bbb.greenlight_url()])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_UI_EXPECT_FAIL", "legacy_2x")
+        .output()
+        .expect("failed to launch conflux for legacy BBB 2.x UI fault test");
+    legacy_bbb.shutdown();
+    if !out_legacy.status.success() {
+        panic!(
+            "Legacy BBB 2.x UI fault recovery failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out_legacy.status,
+            String::from_utf8_lossy(&out_legacy.stdout),
+            String::from_utf8_lossy(&out_legacy.stderr),
+        );
+    }
+
+    // 7. Standalone LiveKit unreachable server in real headless GTK4 UI
+    let dead_lk_url = format!("ws://127.0.0.1:{dead_port}/rtc?access_token=dummy-jwt");
+    let out_lk_dead = headless
+        .command(bin, &["--bbb-e2e-test", &dead_lk_url])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_UI_EXPECT_FAIL", "unreachable")
+        .output()
+        .expect("failed to launch conflux for LiveKit unreachable UI fault test");
+    if !out_lk_dead.status.success() {
+        panic!(
+            "LiveKit UI unreachable fault recovery failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out_lk_dead.status,
+            String::from_utf8_lossy(&out_lk_dead.stdout),
+            String::from_utf8_lossy(&out_lk_dead.stderr),
+        );
+    }
+
+    // 8. Skype for Business 2019 Lobby Denial in real headless GTK4 UI
+    let sfb_denied = rt
+        .block_on(conflux_sfb_mock::start_mock_server(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            conflux_sfb_mock::MockServerConfig {
+                lobby_admit_delay: Duration::from_millis(60),
+                deny_lobby: true,
+                ..Default::default()
+            },
+        ))
+        .expect("start SfB denied mock");
+    let out_sfb_denied = headless
+        .command(bin, &["--bbb-e2e-test", &sfb_denied.sample_meeting_url()])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_UI_EXPECT_FAIL", "lobby_denied")
+        .output()
+        .expect("failed to launch conflux for SfB lobby-denied UI fault test");
+    sfb_denied.shutdown();
+    if !out_sfb_denied.status.success() {
+        panic!(
+            "SfB UI lobby-denied fault recovery failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out_sfb_denied.status,
+            String::from_utf8_lossy(&out_sfb_denied.stdout),
+            String::from_utf8_lossy(&out_sfb_denied.stderr),
+        );
+    }
 }
 
 /// Real headless GTK4 UI internationalization E2E test:
-/// Launches the real `conflux` GTK4 desktop binary in German (`de`), French (`fr`), and
-/// Spanish (`es`) and verifies rendered GTK4 widget labels & window titles match each catalog.
+/// Launches the real `conflux` GTK4 desktop binary across ALL 8 supported locales
+/// (`en`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`) and verifies rendered GTK4 widget labels
+/// and Settings window titles match each embedded locale catalog.
 #[test]
 fn headless_gtk4_ui_i18n_localized_labels_e2e() {
     let Some(headless) = common::HeadlessDisplay::start() else {
@@ -1097,7 +1337,7 @@ fn headless_gtk4_ui_i18n_localized_labels_e2e() {
         return;
     };
     let bin = env!("CARGO_BIN_EXE_conflux");
-    for lang in ["de", "fr", "es"] {
+    for lang in ["en", "de", "fr", "es", "it", "pt", "nl", "pl"] {
         let output = headless
             .command(bin, &["--self-test", "http://127.0.0.1:1/dummy"])
             .env("CONFLUX_LANG", lang)

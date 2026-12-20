@@ -175,5 +175,7 @@
   "notifications.test_sound": "Meldingsgeluid testen",
   "settings.share_screen_audio": "Systeemaudio delen bij schermdelen",
   "settings.share_screen_audio_tooltip": "Bureaublad- en app-audio meesturen bij schermdelen (blijft actief, ook als de microfoon gedempt is)",
-  "presenter.screen_audio_tooltip": "Gedeelde schermaudio in-/uitschakelen"
+  "presenter.screen_audio_tooltip": "Gedeelde schermaudio in-/uitschakelen",
+  "settings.simulcast_enabled": "Meerlaagse simulcast-video (SFU-vergaderingen)",
+  "settings.simulcast_enabled_tooltip": "Codeert gelijktijdig q / h / f kwaliteitslagen in LiveKit- en BBB 4.0-vergaderingen en pauzeert hogere lagen automatisch bij trage verbindingen"
 }

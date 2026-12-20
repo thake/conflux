@@ -17,7 +17,7 @@ pub struct MediaRelayEndpoint {
 }
 
 /// UCWA 2.0 `mediaRelayAccessToken` response (MRAS TURN credentials).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaRelayAccessToken {
     pub username: String,
@@ -26,6 +26,17 @@ pub struct MediaRelayAccessToken {
     pub duration: u64,
     #[serde(default)]
     pub relays: Vec<MediaRelayEndpoint>,
+}
+
+impl std::fmt::Debug for MediaRelayAccessToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaRelayAccessToken")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("duration", &self.duration)
+            .field("relays", &self.relays)
+            .finish()
+    }
 }
 
 fn default_duration() -> u64 {
@@ -47,7 +58,7 @@ pub struct MediaPolicies {
 }
 
 /// Legacy single-relay helper kept for backward compatibility.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TurnCredentials {
     pub server_fqdn: String,
     pub udp_port: u16,
@@ -57,10 +68,31 @@ pub struct TurnCredentials {
     pub duration_secs: u64,
 }
 
+impl std::fmt::Debug for TurnCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnCredentials")
+            .field("server_fqdn", &self.server_fqdn)
+            .field("udp_port", &self.udp_port)
+            .field("tcp_port", &self.tcp_port)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("duration_secs", &self.duration_secs)
+            .finish()
+    }
+}
+
 /// 30-byte SDES-SRTP master key (16 bytes) + master salt (14 bytes) for `AES_CM_128_HMAC_SHA1_80`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SrtpKeyMaterial {
     pub raw: [u8; 30],
+}
+
+impl std::fmt::Debug for SrtpKeyMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SrtpKeyMaterial")
+            .field("raw", &"[REDACTED 30B]")
+            .finish()
+    }
 }
 
 impl SrtpKeyMaterial {

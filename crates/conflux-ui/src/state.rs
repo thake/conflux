@@ -98,6 +98,7 @@ pub(crate) enum UiMsg {
     WebRtcMediaReady(conflux_core::ConferenceMediaBridge),
     WebRtcMediaFailed,
     WebRtcVideoCodecChanged(conflux_media::VideoCodec),
+    WebRtcSimulcastChanged(Vec<String>),
     WebRtcSpeakers(Vec<String>),
     RdpScreenFrameReady {
         slot: std::sync::Arc<std::sync::Mutex<Option<RdpFrame>>>,
@@ -182,7 +183,9 @@ pub(crate) struct MediaState {
         Option<tokio::sync::mpsc::Sender<conflux_media::webrtc::WebRtcOutboundSample>>,
     pub(crate) webrtc_cmd_tx: Option<tokio::sync::mpsc::Sender<conflux_core::WebRtcMediaCommand>>,
     pub(crate) webrtc_keyframe_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) webrtc_screen_keyframe_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) webrtc_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
+    pub(crate) notification_test_log: Vec<String>,
     pub(crate) webrtc_mic: Option<WebRtcMicSender>,
     pub(crate) webrtc_video_tx: Option<WebRtcVideoSender>,
     pub(crate) webrtc_screen_tx: Option<WebRtcVideoSender>,
@@ -191,6 +194,7 @@ pub(crate) struct MediaState {
     pub(crate) screen_audio_capture: Option<ScreenAudioCapture>,
     pub(crate) screen_audio_active: bool,
     pub(crate) webrtc_video_codec: conflux_media::VideoCodec,
+    pub(crate) webrtc_simulcast_rids: Vec<String>,
     pub(crate) webrtc_audio_rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) webrtc_speaker_muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) webrtc_speaker_dev_tx: Option<tokio::sync::watch::Sender<Option<String>>>,
@@ -330,10 +334,15 @@ impl MediaState {
             && self.webrtc_screen_audio_mode == conflux_core::ScreenAudioMode::DedicatedTrack
             && let Some(ref cmd_tx) = self.webrtc_cmd_tx
         {
+            let (sw, sh) = self
+                .screencast
+                .as_ref()
+                .map(|s| (u32::from(s.width), u32::from(s.height)))
+                .unwrap_or((1280, 720));
             let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
                 active: true,
-                width: 1280,
-                height: 720,
+                width: sw,
+                height: sh,
                 has_audio: true,
             });
         }
@@ -349,6 +358,28 @@ impl MediaState {
         } else {
             0
         }
+    }
+
+    /// Computes the active simulcast spatial layer ladder (`q`/`h`/`f`) for webcam capture when
+    /// both `settings.simulcast_enabled` is on and the negotiated SFU session accepted >= 2 RIDs.
+    pub(crate) fn desired_webcam_simulcast_specs(
+        &self,
+        width: i32,
+        height: i32,
+        fps: i32,
+    ) -> Vec<conflux_media::SimulcastLayerSpec> {
+        if !self.settings.simulcast_enabled
+            || conflux_media::is_simulcast_env_disabled()
+            || self.webrtc_simulcast_rids.len() < 2
+        {
+            return Vec::new();
+        }
+        let specs: Vec<_> =
+            conflux_media::SimulcastLayerSpec::default_webcam_layers(width, height, fps)
+                .into_iter()
+                .filter(|s| self.webrtc_simulcast_rids.iter().any(|r| r == &s.rid))
+                .collect();
+        if specs.len() >= 2 { specs } else { Vec::new() }
     }
 }
 
@@ -441,22 +472,24 @@ pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
 }
 
 /// Hot-switches the active live webcam sender (SRTP or WebRTC/LiveKit) to the newly chosen
-/// V4L2/PipeWire camera mid-call.
+/// V4L2/PipeWire camera mid-call. Returns `false` if a previously active camera failed to reopen.
 pub(crate) fn hot_switch_camera_device(
     m: &mut MediaState,
     local_preview_picture: &Picture,
     local_preview_frame: &Overlay,
-) {
+) -> bool {
     // 1. WebRTC / LiveKit webcam hot-switch (independent of active screen share!)
     if m.webrtc_video_tx.is_some()
         && let Some(outbound_tx) = m.webrtc_outbound_tx.clone()
     {
         m.webrtc_video_tx = None;
-        match WebRtcVideoSender::start_with_codec(
+        let sim_specs = m.desired_webcam_simulcast_specs(640, 480, 20);
+        match WebRtcVideoSender::start_with_simulcast(
             conflux_media::VideoSource::Webcam,
             outbound_tx,
             conflux_media::webrtc::WebRtcMediaKind::Video,
             m.webrtc_video_codec,
+            &sim_specs,
             m.selected_camera.as_deref(),
             Some(std::sync::Arc::clone(&m.background_effect)),
             640,
@@ -477,22 +510,30 @@ pub(crate) fn hot_switch_camera_device(
                 }
                 info!(camera = ?m.selected_camera, "Hot-switched live WebRTC webcam mid-call");
                 m.webrtc_video_tx = Some(vtx);
+                return true;
             }
             Err(e) => {
                 error!(error = %e, "Failed to restart WebRTC webcam on newly selected camera");
                 local_preview_picture.set_paintable(None::<&gdk::Paintable>);
                 local_preview_frame.set_visible(false);
+                if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                    let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetCameraActive {
+                        active: false,
+                        width: 0,
+                        height: 0,
+                    });
+                }
+                return false;
             }
         }
-        return;
     }
 
     // 2. SfB SRTP webcam hot-switch
     let Some(v_tx_port) = m.video_tx_port else {
-        return;
+        return true;
     };
     if m.srtp_video_tx.is_none() {
-        return;
+        return true;
     }
     m.srtp_video_tx = None;
 
@@ -523,15 +564,18 @@ pub(crate) fn hot_switch_camera_device(
                 error!(error = %e, "Failed to restart SRTP webcam on new camera");
                 local_preview_picture.set_paintable(None::<&gdk::Paintable>);
                 local_preview_frame.set_visible(false);
+                false
             } else {
                 info!(camera = ?m.selected_camera, "Hot-switched live webcam mid-call");
                 m.srtp_video_tx = Some(tx);
+                true
             }
         }
         Err(e) => {
             error!(error = %e, "Failed to open newly selected camera");
             local_preview_picture.set_paintable(None::<&gdk::Paintable>);
             local_preview_frame.set_visible(false);
+            false
         }
     }
 }

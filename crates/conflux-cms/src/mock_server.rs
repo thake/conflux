@@ -66,6 +66,8 @@ pub struct MockCmsConfig {
     pub force_mute_audio_after_ms: Option<u64>,
     /// If `true`, return a malformed SDP answer on `POST /api/call/description/offer` to test graceful degradation.
     pub reject_sdp_answer: bool,
+    /// Optional TURN relay server descriptors returned in `POST /api/join` `"turnServers"`.
+    pub turn_servers: Vec<Value>,
     /// Optional custom WebRTC SDP offer -> answer handler (for real `str0m` loopback).
     pub offer_handler: Option<OfferAnswerHandler>,
 }
@@ -249,7 +251,7 @@ async fn join_handler(
         StatusCode::OK,
         Json(json!({
             "jwt": jwt,
-            "turnServers": []
+            "turnServers": state.cfg.turn_servers,
         })),
     )
 }

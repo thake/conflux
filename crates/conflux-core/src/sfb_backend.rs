@@ -42,22 +42,43 @@ impl MeetingProvider for SfbProvider {
 
     fn matches_url(&self, url: &str) -> u8 {
         let lower = url.trim().to_ascii_lowercase();
-        if lower.starts_with("lync15://") || lower.starts_with("sfb://") {
+        if lower.starts_with("lync15:")
+            || lower.starts_with("lync15classic:")
+            || lower.starts_with("lync://")
+            || lower.starts_with("sfb://")
+            || lower.starts_with("sfb:")
+            || lower.starts_with("conf:")
+        {
             return 100;
         }
-        // Avoid claiming obvious BigBlueButton URLs
+        // Avoid claiming BigBlueButton, LiveKit, or Cisco Meeting Server URLs
         if lower.contains("/html5client")
             || lower.contains("/bigbluebutton/")
             || lower.contains("sessiontoken=")
             || lower.contains("/b/")
+            || lower.contains("/invited.sf")
+            || lower.contains("/meeting/")
+            || lower.contains("access_token=")
+            || lower.ends_with("/rtc")
         {
             return 0;
         }
-        if MeetingUrl::parse(url).is_ok() {
-            if lower.contains("meet.") || lower.contains("lync") {
+        if let Ok(parsed) = MeetingUrl::parse(url) {
+            if lower.contains("meet.")
+                || lower.contains("lync")
+                || lower.contains("sfb")
+                || lower.contains("?sl=")
+                || lower.contains("&sl=")
+                || lower.contains("/meet/")
+            {
                 return 80;
             }
-            return 40;
+            // Local loopback mock SfB URLs (`http://127.0.0.1:<port>/<organizer>/<meetingId>`)
+            if matches!(parsed.host.as_str(), "127.0.0.1" | "localhost" | "::1")
+                && parsed.meeting_id.is_some()
+            {
+                return 45;
+            }
         }
         0
     }
@@ -236,7 +257,7 @@ impl MeetingBackend for SfbBackend {
         Ok(BackendProbeReport {
             protocol_id: "sfb".into(),
             protocol_name: "Skype for Business 2019".into(),
-            normalized_url: report.meeting_url.raw,
+            normalized_url: crate::protocol::redact_url_secrets(&report.meeting_url.raw),
             server_host: host,
             summary,
             capabilities: sfb_capabilities(),
@@ -263,6 +284,29 @@ impl MeetingBackend for SfbBackend {
             .send_typing_indicator()
             .await
             .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn participants(&self) -> Vec<ConferenceParticipant> {
+        self.client
+            .participants()
+            .await
+            .into_iter()
+            .map(|p| ConferenceParticipant {
+                id: p.id,
+                display_name: p.display_name,
+                role: match p.role {
+                    ParticipantRole::Organizer => ConferenceRole::Organizer,
+                    ParticipantRole::Presenter => ConferenceRole::Presenter,
+                    ParticipantRole::Attendee => ConferenceRole::Attendee,
+                    ParticipantRole::Guest => ConferenceRole::Guest,
+                },
+                in_lobby: p.in_lobby,
+                audio_muted: p.audio_muted,
+                video_active: p.video_active,
+                screen_sharing: p.screen_sharing,
+                hand_raised: false,
+            })
+            .collect()
     }
 
     async fn leave(&mut self) -> CoreResult<()> {

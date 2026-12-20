@@ -2,6 +2,8 @@
 
 Native multi-protocol video conferencing client for Linux (with cross-platform macOS/Windows media backends) supporting **BigBlueButton 3.0+ (`bbb-webrtc-sfu`)**, **BigBlueButton 4.0+ (LiveKit)**, **Standalone LiveKit**, **Cisco Meeting Server (Web Bridge 3)**, and **Skype for Business Server 2019** (`https://meet.<domain>/...`) natively without a browser, VM, or Wine.
 
+> **Feature Support & End-to-End Test Matrix:** See [docs/TEST_MATRIX.md](docs/TEST_MATRIX.md) for the complete 5-protocol feature, live interop, and fault-resilience verification matrix (every supported feature backed by automated and/or live Docker E2E tests).
+
 ## UI Overview
 
 `conflux` (`crates/conflux-ui`) is a native GTK4 desktop application styled around a dark, distraction-free meeting stage with a pre-join "Green Room", 5 switchable layouts, multi-pin spotlight, dual-monitor screen share pop-out, AI background blur & virtual backgrounds, and an icon-first control dock.

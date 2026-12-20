@@ -28,6 +28,7 @@ struct EventLog {
     latest_poll: Option<ConferencePoll>,
     saw_published_poll: bool,
     breakout_counts: Vec<usize>,
+    slide_byte_sizes: Vec<usize>,
     left_ids: Vec<String>,
 }
 
@@ -78,6 +79,11 @@ async fn connect_client(url: &str, name: &str) -> (BbbBackend, Arc<Mutex<EventLo
                 }
                 ConferenceEvent::BreakoutRoomsUpdated(rooms) => {
                     log_bg.lock().await.breakout_counts.push(rooms.len());
+                }
+                ConferenceEvent::PresentationUpdated(slide) => {
+                    if let Some(bytes) = slide.image_bytes {
+                        log_bg.lock().await.slide_byte_sizes.push(bytes.len());
+                    }
                 }
                 ConferenceEvent::ParticipantLeft { id } => {
                     log_bg.lock().await.left_ids.push(id);
@@ -153,6 +159,36 @@ async fn live_bbb_capabilities_suite() {
         b_roster.len()
     );
     println!("[CAP][C1] PASS: Deduplicated roster == 2 on both clients!");
+
+    // -------------------------------------------------------------------------
+    // C1b. Live Read-Only Presentation / Whiteboard Slide Delivery (`default.pdf` SVG)
+    // -------------------------------------------------------------------------
+    let alice_pres = alice
+        .presentation()
+        .expect("BBB must expose PresentationViewer");
+    let bob_pres = bob
+        .presentation()
+        .expect("BBB must expose PresentationViewer");
+    let slide_ok = wait_for(20, || async {
+        let a_slide = alice_pres.current_slide().await.ok().flatten();
+        let b_slide = bob_pres.current_slide().await.ok().flatten();
+        a_slide.is_some_and(|s| s.image_bytes.as_ref().is_some_and(|b| b.len() > 200))
+            && b_slide.is_some_and(|s| s.image_bytes.as_ref().is_some_and(|b| b.len() > 200))
+    })
+    .await;
+    let cur_slide = alice_pres.current_slide().await.ok().flatten();
+    println!(
+        "[CAP][C1b] Current slide on Alice: bytes={:?}, event_log_sizes={:?}",
+        cur_slide
+            .as_ref()
+            .and_then(|s| s.image_bytes.as_ref().map(|b| b.len())),
+        alice_log.lock().await.slide_byte_sizes
+    );
+    assert!(
+        slide_ok,
+        "[C1b] Expected non-empty default.pdf presentation SVG slide on both Alice & Bob"
+    );
+    println!("[CAP][C1b] PASS: Live Read-Only Presentation slide SVG fetched on both clients!");
 
     // -------------------------------------------------------------------------
     // C2. Bidirectional UTF-8 & Emoji Public Chat
@@ -351,6 +387,55 @@ async fn live_bbb_capabilities_suite() {
         join_target.join_url.starts_with("http"),
         "[C6] Expected valid HTTP(S) breakout join URL, got '{}'",
         join_target.join_url
+    );
+
+    // Extend breakout rooms by +5 minutes and verify duration increases on live server
+    let prev_dur = rooms[0].duration_secs;
+    alice_br
+        .extend_rooms(5)
+        .await
+        .expect("[C6] extend_rooms(+5m) failed");
+    let extended_ok = wait_for(10, || async {
+        alice_br
+            .list_rooms()
+            .await
+            .unwrap_or_default()
+            .first()
+            .is_some_and(|r| r.duration_secs > prev_dur)
+    })
+    .await;
+    println!(
+        "[CAP][C6] After extend_rooms(+5m): prev_dur={prev_dur}s, rooms={:?}",
+        alice_br.list_rooms().await.unwrap_or_default()
+    );
+    assert!(
+        extended_ok,
+        "[C6] Expected breakout room duration_secs to increase after extend_rooms(5)"
+    );
+
+    // Actually connect a live Conflux client into the breakout sub-room URL, verify chat inside
+    // the sub-room, and leave the sub-room back to the parent room!
+    let (mut bob_sub, bob_sub_log) = connect_client(&join_target.join_url, "Bob SubRoom").await;
+    bob_sub
+        .send_chat("Hello from inside breakout Alpha Room!")
+        .await
+        .expect("[C6] sub-room send_chat failed");
+    let sub_chat_ok = wait_for(8, || async {
+        bob_sub_log
+            .lock()
+            .await
+            .chats
+            .iter()
+            .any(|(_, t)| t.contains("Hello from inside breakout Alpha Room!"))
+    })
+    .await;
+    assert!(sub_chat_ok, "[C6] Breakout sub-room chat did not echo");
+    bob_sub.leave().await.expect("[C6] bob_sub leave failed");
+    // Parent room must still see Alice & Bob connected!
+    assert_eq!(
+        alice.participants().await.len(),
+        2,
+        "[C6] Parent room roster should remain intact after sub-room leave"
     );
 
     alice_br

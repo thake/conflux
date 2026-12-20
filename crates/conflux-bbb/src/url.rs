@@ -6,7 +6,7 @@
 use crate::error::{BbbError, Result};
 use url::Url;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BbbMeetingUrl {
     pub raw: String,
     pub host: String,
@@ -18,7 +18,49 @@ pub struct BbbMeetingUrl {
     pub room_slug: Option<String>,
 }
 
+impl std::fmt::Debug for BbbMeetingUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BbbMeetingUrl")
+            .field("host", &self.host)
+            .field("origin", &self.origin)
+            .field("room_slug", &self.room_slug)
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
 impl BbbMeetingUrl {
+    /// Returns the meeting URL with any sensitive query parameters (`sessionToken`, `checksum`, `password`, `token`) redacted.
+    pub fn redacted_url(&self) -> String {
+        let Ok(mut parsed) = Url::parse(&self.raw) else {
+            return self.origin.clone();
+        };
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| {
+                let low = k.to_ascii_lowercase();
+                if matches!(
+                    low.as_str(),
+                    "sessiontoken" | "token" | "access_token" | "checksum" | "password" | "secret"
+                ) {
+                    (k.into_owned(), "[REDACTED]".to_string())
+                } else {
+                    (k.into_owned(), v.into_owned())
+                }
+            })
+            .collect();
+        parsed.set_query(None);
+        if !pairs.is_empty() {
+            let mut qp = parsed.query_pairs_mut();
+            for (k, v) in pairs {
+                qp.append_pair(&k, &v);
+            }
+        }
+        parsed.to_string()
+    }
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
         let parsed =

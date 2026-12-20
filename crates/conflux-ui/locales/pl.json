@@ -175,5 +175,7 @@
   "notifications.test_sound": "Testuj dźwięk powiadomienia",
   "settings.share_screen_audio": "Udostępniaj dźwięk systemu podczas udostępniania ekranu",
   "settings.share_screen_audio_tooltip": "Dołącz dźwięk pulpitu i aplikacji do udostępniania ekranu (działa również przy wyciszonym mikrofonie)",
-  "presenter.screen_audio_tooltip": "Przełącz udostępniany dźwięk ekranu"
+  "presenter.screen_audio_tooltip": "Przełącz udostępniany dźwięk ekranu",
+  "settings.simulcast_enabled": "Wielowarstwowe wideo simulcast (spotkania SFU)",
+  "settings.simulcast_enabled_tooltip": "Koduje jednocześnie warstwy jakości q / h / f na spotkaniach LiveKit i BBB 4.0, automatycznie wstrzymując wyższe warstwy przy wolnym łączu"
 }

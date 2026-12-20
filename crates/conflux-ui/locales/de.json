@@ -175,5 +175,7 @@
   "notifications.test_sound": "Benachrichtigungston testen",
   "settings.share_screen_audio": "Systemton beim Bildschirmteilen übertragen",
   "settings.share_screen_audio_tooltip": "Desktop- und Anwendungs-Audio beim Teilen des Bildschirms mitübertragen (läuft weiter, auch wenn das Mikrofon stummgeschaltet ist)",
-  "presenter.screen_audio_tooltip": "Geteilten Bildschirmton umschalten"
+  "presenter.screen_audio_tooltip": "Geteilten Bildschirmton umschalten",
+  "settings.simulcast_enabled": "Mehrstufiges Simulcast-Video (SFU-Konferenzen)",
+  "settings.simulcast_enabled_tooltip": "Kodiert gleichzeitig q / h / f Qualitätsstufen in LiveKit- & BBB-4.0-Konferenzen und pausiert höhere Stufen automatisch bei schwacher Verbindung"
 }

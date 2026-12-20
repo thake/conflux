@@ -48,6 +48,9 @@ enum Commands {
         /// Share a synthetic 1280x720 SMPTE screen via IronRDP server (sharer role) instead of viewing
         #[arg(long)]
         share: bool,
+        /// Optional output directory to save decoded RDP frames #1 and #5 as PPM files
+        #[arg(long)]
+        dump_dir: Option<std::path::PathBuf>,
     },
     /// Join a meeting anonymously as a guest (lobby + chat + live ICE/SRTP audio)
     Join {
@@ -198,6 +201,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let local_udp_slot = Arc::new(Mutex::new(Some(local_udp)));
             let turn_alloc_slot: Arc<Mutex<Option<TurnAllocation>>> = Arc::new(Mutex::new(None));
             let nice_slot: Arc<Mutex<Option<NiceIceSession>>> = Arc::new(Mutex::new(None));
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let local_ice_ufrag = format!("sfb{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+            let local_ice_pwd = uuid::Uuid::new_v4().simple().to_string();
 
             let mut rx = client.lock().await.subscribe();
             let client_ev = Arc::clone(&client);
@@ -209,6 +215,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let want_video = video || vbss;
             let gallery_msis: Arc<Mutex<Vec<(u32, String)>>> = Arc::new(Mutex::new(Vec::new()));
             let self_name_ev = name.clone();
+            let shutdown_rx_ev = shutdown_rx.clone();
 
             tokio::spawn(async move {
                 let mut av_sent = false;
@@ -450,10 +457,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             let rb_for_loop = rtcp_bridge;
                                                             let seen_for_stats =
                                                                 Arc::clone(&seen_ssrcs);
+                                                            let mut stop_rx =
+                                                                shutdown_rx_ev.clone();
                                                             tokio::spawn(async move {
                                                                 let mut req_id: u16 = 1;
-                                                                for _ in 0..20 {
-                                                                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                                                                loop {
+                                                                    tokio::select! {
+                                                                        _ = stop_rx.changed() => {
+                                                                            if *stop_rx.borrow() {
+                                                                                break;
+                                                                            }
+                                                                        }
+                                                                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                                                                    }
                                                                     let targets = msis_for_loop
                                                                         .lock()
                                                                         .await
@@ -577,10 +593,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             println!(
                                                                 "[av]    LIVE libnice OC2007R2 + PipeWire SDES-SRTP G.722 AUDIO ACTIVE!"
                                                             );
+                                                            let mut stop_rx =
+                                                                shutdown_rx_ev.clone();
                                                             tokio::spawn(async move {
                                                                 let mut vsr_req_id: u16 = 1;
-                                                                for tick in 0..30u32 {
-                                                                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                                                                let mut tick: u32 = 0;
+                                                                loop {
+                                                                    tokio::select! {
+                                                                        _ = stop_rx.changed() => {
+                                                                            if *stop_rx.borrow() {
+                                                                                break;
+                                                                            }
+                                                                        }
+                                                                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                                                                    }
+                                                                    tick = tick.wrapping_add(1);
                                                                     if let Some((
                                                                         _,
                                                                         ref vr,
@@ -592,7 +619,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                                         if nice
                                                                             .is_video_ice_connected(
                                                                             )
-                                                                            && tick % 2 == 0
+                                                                            && tick
+                                                                                .is_multiple_of(2)
                                                                             && let Some(rb) =
                                                                                 rtcp_bridge
                                                                         {
@@ -687,8 +715,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         match spawn_ms_turn_tcp_srtp_bridge(
                                             alloc,
                                             remote_peer,
-                                            "sfb4".into(),
-                                            "confluxIceToken123456789".into(),
+                                            local_ice_ufrag.clone(),
+                                            local_ice_pwd.clone(),
                                             r_ufrag.clone(),
                                             r_pwd.clone(),
                                             gst_rx_addr,
@@ -714,12 +742,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             println!(
                                                                 "[av]    LIVE [MS-TURN] TCP 443 + PipeWire SDES-SRTP G.722 AUDIO ACTIVE!"
                                                             );
+                                                            let mut stop_rx =
+                                                                shutdown_rx_ev.clone();
                                                             tokio::spawn(async move {
-                                                                for _ in 0..30 {
-                                                                    tokio::time::sleep(
-                                                                        std::time::Duration::from_secs(2),
-                                                                    )
-                                                                    .await;
+                                                                loop {
+                                                                    tokio::select! {
+                                                                        _ = stop_rx.changed() => {
+                                                                            if *stop_rx.borrow() {
+                                                                                break;
+                                                                            }
+                                                                        }
+                                                                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                                                                    }
                                                                     println!(
                                                                         "[av-stats] ice_ok={} | srtp_tx={} | srtp_rx={} | decoded_g722_frames={}",
                                                                         bridge.is_ice_connected(),
@@ -756,8 +790,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             );
                                             spawn_ice_tcp_srtp_bridge(
                                                 tcp_peer,
-                                                "sfb4".into(),
-                                                "confluxIceToken123456789".into(),
+                                                local_ice_ufrag.clone(),
+                                                local_ice_pwd.clone(),
                                                 r_ufrag.clone(),
                                                 r_pwd.clone(),
                                                 gst_rx_addr,
@@ -791,8 +825,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 spawn_ice_srtp_bridge(
                                                     udp_sock,
                                                     remote_peer,
-                                                    "sfb4".into(),
-                                                    "confluxIceToken123456789".into(),
+                                                    local_ice_ufrag.clone(),
+                                                    local_ice_pwd.clone(),
                                                     r_ufrag,
                                                     r_pwd,
                                                     gst_rx_addr,
@@ -822,14 +856,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         println!(
                                                             "[av]    Live ICE + PipeWire SDES-SRTP G.722 audio ACTIVE!"
                                                         );
+                                                        let mut stop_rx = shutdown_rx_ev.clone();
                                                         tokio::spawn(async move {
-                                                            for _ in 0..30 {
-                                                                tokio::time::sleep(
-                                                                    std::time::Duration::from_secs(
-                                                                        2,
-                                                                    ),
-                                                                )
-                                                                .await;
+                                                            loop {
+                                                                tokio::select! {
+                                                                    _ = stop_rx.changed() => {
+                                                                        if *stop_rx.borrow() {
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                                                                }
                                                                 println!(
                                                                     "[av-stats] ice_ok={} | srtp_tx={} | srtp_rx={} | decoded_g722_frames={}",
                                                                     bridge.is_ice_connected(),
@@ -935,9 +972,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     client.lock().await.send_chat(trimmed).await?;
                 }
             }
+            let _ = shutdown_tx.send(true);
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
             client.lock().await.leave().await?;
         }
-        Commands::AppshareProbe { url, name, share } => {
+        Commands::AppshareProbe {
+            url,
+            name,
+            share,
+            dump_dir,
+        } => {
             let role = if share {
                 AppSharingRole::Sharer
             } else {
@@ -1070,8 +1114,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             while let Ok(frame) = frx.try_recv() {
                                 frames_saved += 1;
                                 println!("[appshare] DECODED RDP FRAME #{frames_saved}: {}x{} ({} bytes RGBA)", frame.width, frame.height, frame.rgba.len());
-                                if frames_saved == 1 || frames_saved == 5 {
-                                    let path = format!("/tmp/sfb_rdp_frame_{frames_saved}.ppm");
+                                if (frames_saved == 1 || frames_saved == 5)
+                                    && let Some(ref dir) = dump_dir
+                                {
+                                    let _ = std::fs::create_dir_all(dir);
+                                    let path = dir.join(format!("sfb_rdp_frame_{frames_saved}.ppm"));
                                     let mut ppm = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
                                     for px in frame.rgba.as_chunks::<4>().0 {
                                         ppm.push(px[0]);
@@ -1079,7 +1126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         ppm.push(px[2]);
                                     }
                                     let _ = std::fs::write(&path, &ppm);
-                                    println!("[appshare] Saved {path}");
+                                    println!("[appshare] Saved {}", path.display());
                                 }
                                 if frames_saved >= 5 {
                                     println!("[appshare] SUCCESS: 5 RDP screen-share frames decoded!");

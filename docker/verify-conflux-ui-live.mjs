@@ -129,8 +129,8 @@ async function joinBrowserWithCam(cdp, url, label) {
   };
 
   await cdp.send("Page.navigate", { url }, sessionId);
-  const aState = await evalJs(`(async () => {
-    const d = Date.now() + 35000;
+  const waitAudioControls = () => evalJs(`(async () => {
+    const d = Date.now() + 60000;
     const sels = ['[data-test="microphoneBtn"]','[data-test="unmuteMicButton"]','[data-test="joinAudio"]','[data-test="muteMicButton"]','[data-test="audioDropdownMenu"]'];
     while (Date.now() < d) {
       for (const s of sels) {
@@ -144,6 +144,15 @@ async function joinBrowserWithCam(cdp, url, label) {
     }
     return null;
   })()`);
+  let aState = await waitAudioControls();
+  if (!aState) {
+    await cdp.send("Page.reload", {}, sessionId);
+    aState = await waitAudioControls();
+  }
+  if (!aState) {
+    const curUrl = await evalJs("location.href");
+    throw new Error(`[${label}] Timed out waiting for BBB HTML5 UI to finish loading (${curUrl})`);
+  }
   if (aState === 'clicked:[data-test="joinAudio"]') await tryClick(['[data-test="microphoneBtn"]'], 4000);
   await tryClick(['[data-test="echoYesBtn"]'], 2000);
   await evalJs(`(async () => { const d = Date.now()+20000; while(Date.now()<d){ if(!document.querySelector('[data-test="audioModal"]')) return; await new Promise(r=>setTimeout(r,250)); } })()`);
@@ -191,7 +200,9 @@ async function inspectVideos(tab) {
       }
       // Browser fake cam is all-green (greenPx > 1500); Conflux CONFLUX_FAKE_MEDIA=1 uses
       // GStreamer videotestsrc pattern=ball (bright moving white ball on dark background).
-      const isConfluxLive = v.videoWidth >= 320 && nonBlack >= 4 && changed >= 8 && greenPx < 100 && whitePx >= 2;
+      // With 3-layer simulcast (q=160x120, h=320x240, f=640x480), LiveKit adaptiveStream
+      // selects 160x120 ("q") when the webcam tile sits in BBB 4.0's top filmstrip strip.
+      const isConfluxLive = v.videoWidth >= 160 && nonBlack >= 4 && changed >= 8 && greenPx < 100 && whitePx >= 2;
       return { id: v.id || "", w: v.videoWidth, h: v.videoHeight, nonBlack, changed, greenPx, whitePx, isConfluxLive };
     });
   })()`);
@@ -292,6 +303,22 @@ for (const target of targets) {
       "U1. Real GTK4 UI renders Browser live webcam in gdk::Paintable + decodes inbound Opus audio",
       Boolean(mCam && (mCam.remoteTiles || []).some((t) => t.width > 0 && t.height > 0) && mCam.audioRxPackets >= 20)
     );
+    if (target === "v4") {
+      const lf = mCam?.simulcastLayerFrames || {};
+      check(
+        "U1b. BBB 4.0 LiveKit negotiates & encodes live 3-layer Simulcast (q / h / f)",
+        Boolean(
+          mCam?.simulcastEnabled
+          && JSON.stringify(mCam?.simulcastActiveRids) === JSON.stringify(["q", "h", "f"])
+          && (lf.q || 0) >= 10 && (lf.h || 0) >= 10 && (lf.f || 0) >= 10
+        )
+      );
+    } else {
+      check(
+        "U1b. BBB 3.0 bbb-webrtc-sfu auto-selects single-layer webcam encoding cleanly",
+        Boolean(mCam && mCam.simulcastEnabled === false && mCam.videoTxFrames >= 15)
+      );
+    }
 
     // Verify Browser renders Conflux GTK4's live moving webcam & received GTK4's chat
     let bVidsCam = [];
@@ -313,6 +340,29 @@ for (const target of targets) {
     check(
       "U3. Real GTK4 Chat send delivers message to BBB Browser Public Chat & displays in GTK4 chat list",
       Boolean(browserSeesChat && (mCam?.chatCount || 0) >= 1)
+    );
+
+    // U3b. Verify live BBB Read-Only Presentation slide (`default.pdf` SVG) rendered on GTK4 stage + Speaker Mute & HW-Accel CPU fallback toggles
+    let mSlide = mCam;
+    for (let i = 0; i < 16 && !(mSlide?.stageWidth > 0 && mSlide?.stageHeight > 0); i++) {
+      await sleep(500);
+      mSlide = readMetrics(runDir);
+    }
+    await sendUiCmd("speaker_toggle");
+    const mSpkMuted = readMetrics(runDir);
+    await sendUiCmd("speaker_toggle");
+    const mSpkUnmuted = readMetrics(runDir);
+    await sendUiCmd("hw_accel_off");
+    const mHwOff = readMetrics(runDir);
+    await sendUiCmd("hw_accel_on");
+    const mHwOn = readMetrics(runDir);
+    check(
+      "U3b. Live BBB default.pdf Presentation renders on GTK4 Stage + Speaker Mute & HW-Accel CPU fallback toggle cleanly",
+      Boolean(
+        (mSlide?.stageWidth || 0) > 0 && (mSlide?.stageHeight || 0) > 0
+        && mSpkMuted?.speakerMuted === true && mSpkUnmuted?.speakerMuted === false
+        && mHwOff?.hwAccelEnabled === false && mHwOn?.hwAccelEnabled === true
+      )
     );
 
     await sendUiCmd("snap:gtk4_meeting_cam.png");
@@ -343,17 +393,21 @@ for (const target of targets) {
     let bVidsSS = [];
     for (let i = 0; i < 20; i++) {
       bVidsSS = await inspectVideos(bTab);
-      if (bVidsSS.some((v) => v.id === "screenshareVideo" && v.w >= 1000 && v.isConfluxLive)) break;
+      const ssReady = bVidsSS.some((v) => v.id === "screenshareVideo" && v.w >= 1000 && v.isConfluxLive);
+      const camReady = bVidsSS.some((v) => v.id !== "screenshareVideo" && v.isConfluxLive);
+      if (ssReady && camReady) break;
       await sleep(1000);
     }
     console.log(`[${target}][Browser <video>s with GTK4 Screen Share]`, bVidsSS);
     const hasLiveSS = bVidsSS.some((v) => v.id === "screenshareVideo" && v.w >= 1000 && v.isConfluxLive);
+    const hasConcurrentCam = bVidsSS.some((v) => v.id !== "screenshareVideo" && v.isConfluxLive);
+    const mDuringSS = readMetrics(runDir);
     check(
-      "U5. Real GTK4 Share button starts live 1280x720 screen share in BBB Browser",
-      hasLiveSS
+      "U5. Real GTK4 Share button streams live 1280x720 screen share + concurrent webcam + opens Presenter Companion",
+      Boolean(hasLiveSS && hasConcurrentCam && mDuringSS?.presenterWindowVisible)
     );
 
-    // U5b. Verify Screen Share Audio reaches Official BBB Browser EVEN WITH CONFLUX MIC MUTED!
+    // U5b. Verify Screen Share Audio reaches Official BBB Browser EVEN WITH CONFLUX MIC MUTED + live toggle OFF -> ON!
     await sendUiCmd("mic_off");
     await sleep(600);
     const readBrowserAudio = async () => bTab.evalJs(`(async () => {
@@ -380,21 +434,31 @@ for (const target of targets) {
     const mSS = readMetrics(runDir);
     const audioPktDelta = audioAfter.totalPkts - audioBefore.totalPkts;
     const audioEnergyDelta = audioAfter.totalEnergy - audioBefore.totalEnergy;
+    await sendUiCmd("sa_toggle");
+    const mSaMuted = readMetrics(runDir);
+    await sendUiCmd("sa_toggle");
+    await sleep(400);
+    const mSaResumed = readMetrics(runDir);
     console.log(`[${target}][Screen Share Audio while Mic Muted]`, JSON.stringify({
       micMuted: mSS?.micMuted,
       screenAudioActive: mSS?.screenAudioActive,
       screenAudioTxPackets: mSS?.screenAudioTxPackets,
+      saToggleMuted: mSaMuted?.screenAudioActive === false,
+      saToggleResumed: mSaResumed?.screenAudioActive === true,
       audioPktDelta,
       audioEnergyDelta: Number(audioEnergyDelta.toFixed(4)),
       audioTracksAfter: audioAfter.tracks,
       ssAudioTracks: audioAfter.ssAudioTracks,
     }));
     check(
-      "U5b. Screen Share Audio streams to Official BBB Browser even while Conflux mic is muted",
+      "U5b. Screen Share Audio streams to Official BBB Browser while mic is muted & toggles OFF -> ON live",
       Boolean(
         mSS?.micMuted
         && mSS?.screenAudioActive
         && (mSS?.screenAudioTxPackets || 0) >= 10
+        && mSaMuted?.screenAudioActive === false
+        && mSaResumed?.screenAudioActive === true
+        && (mSaResumed?.screenAudioTxPackets || 0) > (mSaMuted?.screenAudioTxPackets || 0)
         && audioPktDelta >= 20
         && audioEnergyDelta > 0.0005
       )

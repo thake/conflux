@@ -124,7 +124,15 @@ pub fn spawn_rdp_viewer(
                     match hint.find_size(&rx_buf) {
                         Ok(Some((_matched, size))) if rx_buf.len() >= size => break size,
                         Ok(Some(_)) | Ok(None) => match xdata_rx.recv().await {
-                            Some(chunk) => rx_buf.extend_from_slice(&chunk),
+                            Some(chunk) => {
+                                if rx_buf.len() + chunk.len() > 16 * 1024 * 1024 {
+                                    warn!(
+                                        "Oversized x-data buffer (>16 MiB) during RDP handshake; aborting"
+                                    );
+                                    return;
+                                }
+                                rx_buf.extend_from_slice(&chunk);
+                            }
                             None => {
                                 warn!("x-data stream closed during RDP handshake");
                                 return;
@@ -212,6 +220,12 @@ pub fn spawn_rdp_viewer(
             // Coalesce any already-queued x-data chunks before decoding so a multi-PDU frame
             // triggers only one 8.3 MB RGBA snapshot instead of one per TCP chunk.
             while let Ok(chunk) = xdata_rx.try_recv() {
+                if rx_buf.len() + chunk.len() > 16 * 1024 * 1024 {
+                    warn!(
+                        "Oversized x-data buffer (>16 MiB) during active RDP session; terminating viewer"
+                    );
+                    return;
+                }
                 rx_buf.extend_from_slice(&chunk);
             }
 

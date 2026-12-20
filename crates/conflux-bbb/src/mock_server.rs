@@ -67,6 +67,9 @@ pub struct BbbMockConfig {
     /// When set, unpublishes the client's LiveKit ScreenShare track (and force-mutes audio)
     /// after this delay once a `TrackSource::ScreenShare` track is published.
     pub interrupt_livekit_screenshare_after: Option<Duration>,
+    /// Optional TURN relay servers `(url, username, password)` advertised via `/bigbluebutton/api/stuns`
+    /// (BBB 3.0 SFU) and `JoinResponse::ice_servers` (BBB 4.0 LiveKit).
+    pub turn_servers: Vec<(String, String, String)>,
 }
 
 impl Default for BbbMockConfig {
@@ -83,6 +86,7 @@ impl Default for BbbMockConfig {
             fail_livekit_ws: false,
             drop_first_livekit_after: None,
             interrupt_livekit_screenshare_after: None,
+            turn_servers: Vec::new(),
         }
     }
 }
@@ -93,6 +97,7 @@ struct MockRoomState {
     messages: Vec<Value>,
     breakout_rooms: Vec<Value>,
     broadcasts: Vec<String>,
+    received_offers: Vec<String>,
     active_poll: Option<Value>,
     change_tx: broadcast::Sender<()>,
     drop_ws_tx: broadcast::Sender<()>,
@@ -117,6 +122,10 @@ impl RunningBbbMockServer {
 
     pub async fn breakout_broadcasts(&self) -> Vec<String> {
         self.state.read().await.broadcasts.clone()
+    }
+
+    pub async fn received_offers(&self) -> Vec<String> {
+        self.state.read().await.received_offers.clone()
     }
 
     /// Simulates a sudden server/network interrupt by dropping active GraphQL WebSocket connections.
@@ -145,6 +154,7 @@ pub async fn start_bbb_mock_server(
         messages: Vec::new(),
         breakout_rooms: Vec::new(),
         broadcasts: Vec::new(),
+        received_offers: Vec::new(),
         active_poll: None,
         change_tx,
         drop_ws_tx,
@@ -153,6 +163,7 @@ pub async fn start_bbb_mock_server(
 
     let app = Router::new()
         .route("/bigbluebutton/api", get(serve_bbb_api_xml))
+        .route("/bigbluebutton/api/stuns", get(serve_bbb_stuns_json))
         .route("/b/{slug}", get(greenlight_redirect))
         .route("/rooms/{slug}/join", get(|| async { "Greenlight v3 Room" }))
         .route("/api/v1/rooms/{slug}/join.json", post(greenlight_v3_join))
@@ -193,6 +204,28 @@ async fn serve_bbb_api_xml(State(state): State<Arc<RwLock<MockRoomState>>>) -> i
         }
     };
     ([(header::CONTENT_TYPE, "application/xml")], xml)
+}
+
+async fn serve_bbb_stuns_json(
+    State(state): State<Arc<RwLock<MockRoomState>>>,
+) -> impl IntoResponse {
+    let s = state.read().await;
+    let turn_arr: Vec<Value> = s
+        .config
+        .turn_servers
+        .iter()
+        .map(|(url, user, pass)| {
+            json!({
+                "url": url,
+                "username": user,
+                "password": pass,
+            })
+        })
+        .collect();
+    Json(json!({
+        "stunServers": [],
+        "turnServers": turn_arr,
+    }))
 }
 
 fn make_mock_livekit_jwt(bridge: &str) -> String {
@@ -236,6 +269,15 @@ async fn livekit_ws_handler(
 async fn handle_livekit_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>, conn_num: usize) {
     let cfg = state.read().await.config.clone();
     let (mut sink, mut stream) = socket.split();
+    let ice_servers: Vec<lk::IceServer> = cfg
+        .turn_servers
+        .iter()
+        .map(|(url, user, pass)| lk::IceServer {
+            urls: vec![url.clone()],
+            username: user.clone(),
+            credential: pass.clone(),
+        })
+        .collect();
     let join_resp = lk::SignalResponse {
         message: Some(lk::signal_response::Message::Join(lk::JoinResponse {
             room: Some(lk::Room {
@@ -262,6 +304,7 @@ async fn handle_livekit_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>,
                 }],
                 ..Default::default()
             }],
+            ice_servers,
             server_version: "1.9.1".into(),
             subscriber_primary: true,
             ping_interval: 15,
@@ -345,11 +388,34 @@ async fn handle_livekit_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>,
                     .await;
             }
             lk::signal_request::Message::Offer(offer) => {
+                state.write().await.received_offers.push(offer.sdp.clone());
+                let answer_sdp: String = offer
+                    .sdp
+                    .lines()
+                    .map(|raw| {
+                        let l = raw.trim_end();
+                        if l == "a=setup:actpass" {
+                            "a=setup:active".to_string()
+                        } else if l == "a=sendonly" {
+                            "a=recvonly".to_string()
+                        } else if let Some(rest) = l.strip_prefix("a=rid:")
+                            && let Some(id) = rest.strip_suffix(" send")
+                        {
+                            format!("a=rid:{id} recv")
+                        } else if let Some(rest) = l.strip_prefix("a=simulcast:send ") {
+                            format!("a=simulcast:recv {rest}")
+                        } else {
+                            l.to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\r\n")
+                    + "\r\n";
                 let ans = lk::SignalResponse {
                     message: Some(lk::signal_response::Message::Answer(
                         lk::SessionDescription {
                             r#type: "answer".into(),
-                            sdp: offer.sdp.replace("a=setup:actpass", "a=setup:active"),
+                            sdp: answer_sdp,
                             id: offer.id,
                             mid_to_track_id: HashMap::new(),
                         },
@@ -447,6 +513,13 @@ async fn handle_sfu_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                         continue;
                     }
                     let sdp_offer = v.get("sdpOffer").and_then(Value::as_str).unwrap_or("");
+                    if !sdp_offer.is_empty() {
+                        state
+                            .write()
+                            .await
+                            .received_offers
+                            .push(sdp_offer.to_string());
+                    }
                     let sdp_answer = if sdp_offer.is_empty() {
                         // Server-offered BBB 3.0 fullaudio / video viewer SDP offer
                         let (m_line, rtpmap, dir) = if media_type == "audio" {

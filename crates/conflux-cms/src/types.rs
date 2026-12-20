@@ -15,7 +15,7 @@ pub struct CmsConfiguration {
 }
 
 /// TURN relay server entry returned inside `POST /api/join`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CmsTurnServer {
     pub address: String,
@@ -24,9 +24,32 @@ pub struct CmsTurnServer {
     #[serde(default)]
     pub tcp_port: Option<u16>,
     #[serde(default)]
+    pub tls_port: Option<u16>,
+    #[serde(default)]
+    pub tls: Option<bool>,
+    #[serde(default)]
     pub username: String,
     #[serde(default)]
     pub password: String,
+}
+
+impl std::fmt::Debug for CmsTurnServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CmsTurnServer")
+            .field("address", &self.address)
+            .field("udp_port", &self.udp_port)
+            .field("tcp_port", &self.tcp_port)
+            .field("username", &self.username)
+            .field(
+                "password",
+                &if self.password.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .finish()
+    }
 }
 
 /// Claims extracted from the CMS call JWT payload.
@@ -62,12 +85,21 @@ impl CmsJwtClaims {
 }
 
 /// Response from `POST /api/join`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CmsJoinResponse {
     pub jwt: String,
     #[serde(default)]
     pub turn_servers: Vec<CmsTurnServer>,
+}
+
+impl std::fmt::Debug for CmsJoinResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CmsJoinResponse")
+            .field("jwt", &"[REDACTED]")
+            .field("turn_servers", &self.turn_servers)
+            .finish()
+    }
 }
 
 /// CMS Web Bridge 3 media stream purpose (`Main` audio/camera vs `Extended` presentation).

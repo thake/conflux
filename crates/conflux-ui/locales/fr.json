@@ -175,5 +175,7 @@
   "notifications.test_sound": "Tester le son de notification",
   "settings.share_screen_audio": "Partager l’audio du système avec l’écran",
   "settings.share_screen_audio_tooltip": "Inclure le son du bureau et des applications lors du partage d’écran (continue même si le micro est coupé)",
-  "presenter.screen_audio_tooltip": "Activer/couper l’audio de l’écran partagé"
+  "presenter.screen_audio_tooltip": "Activer/couper l’audio de l’écran partagé",
+  "settings.simulcast_enabled": "Vidéo simulcast multi-couche (réunions SFU)",
+  "settings.simulcast_enabled_tooltip": "Encode simultanément les couches q / h / f sur LiveKit et BBB 4.0, en suspendant automatiquement les couches supérieures sur réseau lent"
 }

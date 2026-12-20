@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::theme::{DockStyle, avatar_color_class, initials_for, set_dock_btn_state};
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -18,23 +19,26 @@ pub(crate) fn sync_drawer_ui(
 ) {
     sidebar.set_visible(open);
     sidebar_stack.set_visible_child_name(tab);
+    let people_base = tr("dock.people");
+    let chat_base = tr("dock.chat");
     match tab {
         "people" => {
+            let p_title = tr("sidebar.people_title");
             if participant_count > 0 {
-                sidebar_title.set_text(&format!("People ({participant_count})"));
+                sidebar_title.set_text(&format!("{p_title} ({participant_count})"));
             } else {
-                sidebar_title.set_text("People");
+                sidebar_title.set_text(&p_title);
             }
         }
-        "breakouts" => sidebar_title.set_text("Breakout Rooms"),
-        "polls" => sidebar_title.set_text("Live Polls"),
-        _ => sidebar_title.set_text("Meeting Chat"),
+        "breakouts" => sidebar_title.set_text(&tr("sidebar.breakouts_title")),
+        "polls" => sidebar_title.set_text(&tr("sidebar.polls_title")),
+        _ => sidebar_title.set_text(&tr("sidebar.chat_title")),
     }
 
     let people_label = if participant_count > 0 {
-        format!("People ({participant_count})")
+        format!("{people_base} ({participant_count})")
     } else {
-        "People".to_string()
+        people_base
     };
     set_dock_btn_state(
         people_dock_btn,
@@ -51,14 +55,14 @@ pub(crate) fn sync_drawer_ui(
         set_dock_btn_state(
             chat_dock_btn,
             "chat-message-new-symbolic",
-            &format!("Chat ({unread})"),
+            &format!("{chat_base} ({unread})"),
             DockStyle::Unread,
         );
     } else {
         set_dock_btn_state(
             chat_dock_btn,
             "chat-message-new-symbolic",
-            "Chat",
+            &chat_base,
             if open && tab == "chat" {
                 DockStyle::Active
             } else {

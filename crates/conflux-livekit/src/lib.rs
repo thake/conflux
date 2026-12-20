@@ -10,7 +10,8 @@ pub mod url;
 
 pub use client::{
     LiveKitClient, LiveKitEvent, LiveKitIceServer, LiveKitJoinInfo, LiveKitParticipant,
-    LiveKitParticipantState, LiveKitTarget, LiveKitTrackInfo, LiveKitTrackKind, LiveKitTrackSource,
+    LiveKitParticipantState, LiveKitSimulcastLayer, LiveKitTarget, LiveKitTrackInfo,
+    LiveKitTrackKind, LiveKitTrackSource,
 };
 pub use error::{LiveKitError, Result};
 pub use mock_server::{LiveKitMockConfig, LiveKitMockServer, start_livekit_mock_server};

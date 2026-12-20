@@ -23,11 +23,21 @@ tracing.workspace = true
 serde.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
+url.workspace = true
 uuid.workspace = true
 async-trait = "0.1"
 
 [dev-dependencies]
+conflux-sfb-mock = { path = "../conflux-sfb-mock" }
 tracing-subscriber.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+
+[[test]]
+name = "live_livekit_av"
+required-features = ["protocol-livekit"]
 
 [[test]]
 name = "live_bbb_av"

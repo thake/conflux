@@ -27,13 +27,21 @@ impl MeetingUrl {
             return Err(SfbError::InvalidMeetingUrl("URL is empty".into()));
         }
 
-        // Unwrap desktop protocol handlers such as `lync15:confjoin?url=...`
+        // Unwrap desktop protocol handlers such as `lync15:confjoin?url=...` or `sfb://...`
         let unwrapped = if trimmed.starts_with("lync15:")
             || trimmed.starts_with("lync15classic:")
             || trimmed.starts_with("lync://")
             || trimmed.starts_with("conf:")
         {
             extract_embedded_url(trimmed)?
+        } else if trimmed.starts_with("sfb://") || trimmed.starts_with("sfb:") {
+            if trimmed.contains("url=") {
+                extract_embedded_url(trimmed)?
+            } else if let Some(rest) = trimmed.strip_prefix("sfb://") {
+                format!("https://{rest}")
+            } else {
+                extract_embedded_url(trimmed)?
+            }
         } else {
             trimmed.to_string()
         };

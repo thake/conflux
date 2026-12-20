@@ -7,8 +7,8 @@
 use crate::protocol::{CoreError, CoreResult};
 use crate::resilience::{MediaHealthDecision, ResilientOutboundPump, evaluate_webrtc_health};
 use conflux_livekit::{
-    LiveKitClient, LiveKitEvent, LiveKitJoinInfo, LiveKitTarget, LiveKitTrackInfo,
-    LiveKitTrackKind, LiveKitTrackSource,
+    LiveKitClient, LiveKitEvent, LiveKitJoinInfo, LiveKitSimulcastLayer, LiveKitTarget,
+    LiveKitTrackInfo, LiveKitTrackKind, LiveKitTrackSource,
 };
 use conflux_media::webrtc::{
     WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcOutboundSample, WebRtcPeer,
@@ -36,16 +36,24 @@ pub struct LiveKitSession {
     pub client: Arc<LiveKitClient>,
     pub join_info: LiveKitJoinInfo,
     subscriber: Arc<Mutex<Option<WebRtcHandle>>>,
+    sub_fwd_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     publisher: Arc<Mutex<Option<WebRtcHandle>>>,
+    rebuild_lock: Mutex<()>,
     pub_offer_id: AtomicU32,
+    audio_track_sid: Arc<Mutex<Option<String>>>,
+    cam_track_sid: Arc<Mutex<Option<String>>>,
+    desired_mic_muted: AtomicBool,
+    desired_camera_muted: AtomicBool,
     cam_video_mid: Arc<Mutex<Option<String>>>,
     screen_video_track: Arc<Mutex<Option<(LiveKitTrackInfo, String)>>>,
     screen_audio_track: Arc<Mutex<Option<(LiveKitTrackInfo, String)>>>,
     pending_pub_candidates: Arc<Mutex<Vec<String>>>,
     inbound_media_tx: broadcast::Sender<WebRtcInboundSample>,
     keyframe_requested: Arc<AtomicBool>,
+    screen_keyframe_requested: Arc<AtomicBool>,
     quality: Arc<AdaptiveVideoQuality>,
     negotiated_codec_tx: tokio::sync::watch::Sender<VideoCodec>,
+    negotiated_simulcast_tx: tokio::sync::watch::Sender<Vec<String>>,
     outbound_pump: ResilientOutboundPump,
     last_publish_params: Arc<Mutex<Option<PublishVideoParams>>>,
     last_screen_params: Arc<Mutex<Option<(String, u32, u32)>>>,
@@ -62,6 +70,8 @@ impl LiveKitSession {
             .map_err(|e| CoreError::Media(e.to_string()))?;
         let client = Arc::new(lk_client);
         let subscriber: Arc<Mutex<Option<WebRtcHandle>>> = Arc::new(Mutex::new(None));
+        let sub_fwd_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let publisher: Arc<Mutex<Option<WebRtcHandle>>> = Arc::new(Mutex::new(None));
         let pending_pub_candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let pending_sub_candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -70,10 +80,17 @@ impl LiveKitSession {
             Arc::new(RwLock::new(HashMap::new()));
         let mid_labels: Arc<RwLock<HashMap<String, String>>> =
             Arc::new(RwLock::new(HashMap::new()));
+        let track_to_mid: Arc<Mutex<HashMap<String, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let participant_video_tracks: Arc<Mutex<HashMap<String, HashSet<String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let muted_video_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let active_video_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         {
             let mut tl = track_labels.write().await;
+            let mut pvt = participant_video_tracks.lock().await;
             for p in &join_info.other_participants {
+                let entry = pvt.entry(p.sid.clone()).or_default();
                 for t in &p.tracks {
                     let lbl = if t.source == LiveKitTrackSource::ScreenShare {
                         format!("{} (Screen Share)", p.name)
@@ -81,18 +98,25 @@ impl LiveKitSession {
                         p.name.clone()
                     };
                     tl.insert(t.sid.clone(), lbl);
+                    if t.kind == LiveKitTrackKind::Video {
+                        entry.insert(t.sid.clone());
+                    }
                 }
             }
         }
 
         let client_bg = Arc::clone(&client);
         let sub_bg = Arc::clone(&subscriber);
+        let sub_fwd_bg = Arc::clone(&sub_fwd_task);
         let pub_bg = Arc::clone(&publisher);
         let pending_pub_bg = Arc::clone(&pending_pub_candidates);
         let pending_sub_bg = Arc::clone(&pending_sub_candidates);
         let inbound_tx_bg = inbound_media_tx.clone();
         let track_labels_bg = Arc::clone(&track_labels);
         let mid_labels_bg = Arc::clone(&mid_labels);
+        let track_to_mid_bg = Arc::clone(&track_to_mid);
+        let pvt_bg = Arc::clone(&participant_video_tracks);
+        let muted_mids_bg = Arc::clone(&muted_video_mids);
         let active_mids_bg = Arc::clone(&active_video_mids);
         let signal_task = tokio::spawn(async move {
             loop {
@@ -106,14 +130,74 @@ impl LiveKitSession {
                 };
                 match ev {
                     LiveKitEvent::ParticipantUpdated(p) => {
-                        let mut tl = track_labels_bg.write().await;
-                        for t in &p.tracks {
-                            let lbl = if t.source == LiveKitTrackSource::ScreenShare {
-                                format!("{} (Screen Share)", p.name)
-                            } else {
-                                p.name.clone()
-                            };
-                            tl.insert(t.sid.clone(), lbl);
+                        let mut ended_to_emit: Vec<String> = Vec::new();
+                        {
+                            let mut tl = track_labels_bg.write().await;
+                            let mut ml = mid_labels_bg.write().await;
+                            let mut t2m = track_to_mid_bg.lock().await;
+                            let mut pvt = pvt_bg.lock().await;
+                            let mut muted_mids = muted_mids_bg.lock().await;
+                            let mut current_video_sids = HashSet::new();
+                            for t in &p.tracks {
+                                let lbl = if t.source == LiveKitTrackSource::ScreenShare {
+                                    format!("{} (Screen Share)", p.name)
+                                } else {
+                                    p.name.clone()
+                                };
+                                tl.insert(t.sid.clone(), lbl.clone());
+                                if let Some(mid) = t2m.get(&t.sid) {
+                                    ml.insert(mid.clone(), lbl);
+                                }
+                                if t.kind == LiveKitTrackKind::Video {
+                                    current_video_sids.insert(t.sid.clone());
+                                    if let Some(mid) = t2m.get(&t.sid) {
+                                        if t.muted {
+                                            if muted_mids.insert(mid.clone()) {
+                                                ended_to_emit.push(mid.clone());
+                                            }
+                                        } else {
+                                            muted_mids.remove(mid);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(prev_sids) =
+                                pvt.insert(p.sid.clone(), current_video_sids.clone())
+                            {
+                                for removed_sid in prev_sids.difference(&current_video_sids) {
+                                    if let Some(mid) = t2m.remove(removed_sid) {
+                                        ml.remove(&mid);
+                                        muted_mids.remove(&mid);
+                                        ended_to_emit.push(mid);
+                                    }
+                                }
+                            }
+                        }
+                        for mid in ended_to_emit {
+                            let _ = inbound_tx_bg.send(WebRtcInboundSample::video_ended(mid));
+                        }
+                    }
+                    LiveKitEvent::ParticipantLeft { sid } => {
+                        let mut ended_to_emit: Vec<String> = Vec::new();
+                        {
+                            let mut ml = mid_labels_bg.write().await;
+                            let mut t2m = track_to_mid_bg.lock().await;
+                            let mut pvt = pvt_bg.lock().await;
+                            let mut muted_mids = muted_mids_bg.lock().await;
+                            let mut active = active_mids_bg.lock().await;
+                            if let Some(sids) = pvt.remove(&sid) {
+                                for track_sid in sids {
+                                    if let Some(mid) = t2m.remove(&track_sid) {
+                                        active.remove(&mid);
+                                        ml.remove(&mid);
+                                        muted_mids.remove(&mid);
+                                        ended_to_emit.push(mid);
+                                    }
+                                }
+                            }
+                        }
+                        for mid in ended_to_emit {
+                            let _ = inbound_tx_bg.send(WebRtcInboundSample::video_ended(mid));
                         }
                     }
                     LiveKitEvent::OfferReceived { sdp, id } => {
@@ -122,9 +206,12 @@ impl LiveKitSession {
                         {
                             let tl = track_labels_bg.read().await;
                             let mut ml = mid_labels_bg.write().await;
+                            let mut t2m = track_to_mid_bg.lock().await;
+                            let mut muted_mids = muted_mids_bg.lock().await;
                             let mut active = active_mids_bg.lock().await;
                             for (mid, track_id) in parsed_mids {
                                 active.insert(mid.clone());
+                                t2m.insert(track_id.clone(), mid.clone());
                                 if let Some(lbl) = tl.get(&track_id) {
                                     ml.insert(mid, lbl.clone());
                                 }
@@ -132,6 +219,8 @@ impl LiveKitSession {
                             for ended_mid in inactive_mids {
                                 if active.remove(&ended_mid) {
                                     ml.remove(&ended_mid);
+                                    muted_mids.remove(&ended_mid);
+                                    t2m.retain(|_, m| m != &ended_mid);
                                     let _ = inbound_tx_bg
                                         .send(WebRtcInboundSample::video_ended(ended_mid));
                                 }
@@ -151,7 +240,7 @@ impl LiveKitSession {
                                     );
                                     let fwd_tx = inbound_tx_bg.clone();
                                     let ml_fwd = Arc::clone(&mid_labels_bg);
-                                    tokio::spawn(async move {
+                                    let fwd_handle = tokio::spawn(async move {
                                         while let Some(mut sample) = sub_rx.recv().await {
                                             if sample.kind
                                                 != conflux_media::webrtc::WebRtcMediaKind::Audio
@@ -164,6 +253,11 @@ impl LiveKitSession {
                                             let _ = fwd_tx.send(sample);
                                         }
                                     });
+                                    if let Ok(mut slot) = sub_fwd_bg.lock()
+                                        && let Some(prev) = slot.replace(fwd_handle)
+                                    {
+                                        prev.abort();
+                                    }
                                     let queued = {
                                         let mut q = pending_sub_bg.lock().await;
                                         std::mem::take(&mut *q)
@@ -223,23 +317,32 @@ impl LiveKitSession {
         });
 
         let (negotiated_codec_tx, _) = tokio::sync::watch::channel(VideoCodec::Vp8);
+        let (negotiated_simulcast_tx, _) = tokio::sync::watch::channel(Vec::new());
         let outbound_pump = ResilientOutboundPump::spawn(None);
         Ok(Self {
             client,
             join_info,
             subscriber,
+            sub_fwd_task,
             publisher,
+            rebuild_lock: Mutex::new(()),
             pub_offer_id: AtomicU32::new(1),
+            audio_track_sid: Arc::new(Mutex::new(None)),
+            cam_track_sid: Arc::new(Mutex::new(None)),
+            desired_mic_muted: AtomicBool::new(false),
+            desired_camera_muted: AtomicBool::new(false),
             cam_video_mid: Arc::new(Mutex::new(None)),
             screen_video_track: Arc::new(Mutex::new(None)),
             screen_audio_track: Arc::new(Mutex::new(None)),
             pending_pub_candidates,
             inbound_media_tx,
             keyframe_requested: Arc::new(AtomicBool::new(false)),
+            screen_keyframe_requested: Arc::new(AtomicBool::new(false)),
             quality: Arc::new(AdaptiveVideoQuality::new(
                 AdaptiveBitrateConfig::webrtc_camera(),
             )),
             negotiated_codec_tx,
+            negotiated_simulcast_tx,
             outbound_pump,
             last_publish_params: Arc::new(Mutex::new(None)),
             last_screen_params: Arc::new(Mutex::new(None)),
@@ -274,17 +377,53 @@ impl LiveKitSession {
         }
     }
 
-    /// Requests fresh keyframes from remote LiveKit subscribers and triggers a local encoder IDR.
+    /// Requests fresh keyframes from remote LiveKit subscribers and triggers local encoder IDRs.
     pub async fn request_keyframes(&self) {
         if let Some(sub) = self.subscriber.lock().await.as_ref() {
             sub.request_remote_keyframes().await;
         }
         self.keyframe_requested.store(true, Ordering::Relaxed);
+        self.screen_keyframe_requested
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Updates the desired microphone mute state and forwards `mute_track` to the current dynamic
+    /// LiveKit `audio_track.sid` (automatically re-applied across in-place publisher rebuilds).
+    pub async fn set_mic_muted(&self, muted: bool) {
+        self.desired_mic_muted.store(muted, Ordering::Relaxed);
+        if let Some(sid) = self.audio_track_sid.lock().await.clone() {
+            let _ = self.client.mute_track(&sid, muted).await;
+        }
+    }
+
+    /// Updates the desired camera active state and forwards `mute_track` to the current dynamic
+    /// LiveKit `video_track.sid` (automatically re-applied across in-place publisher rebuilds).
+    pub async fn set_camera_active(&self, active: bool) {
+        self.desired_camera_muted.store(!active, Ordering::Relaxed);
+        if let Some(sid) = self.cam_track_sid.lock().await.clone() {
+            let _ = self.client.mute_track(&sid, !active).await;
+        }
+    }
+
+    /// Returns `true` if `sid` matches our currently active local microphone track SID.
+    pub async fn is_local_audio_sid(&self, sid: &str) -> bool {
+        self.audio_track_sid.lock().await.as_deref() == Some(sid)
+    }
+
+    /// Returns `true` if `sid` matches our currently active local screen-share video track SID.
+    pub async fn is_local_screen_sid(&self, sid: &str) -> bool {
+        self.screen_video_track
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|(info, _)| info.sid == sid)
     }
 
     /// Transparently rebuilds the LiveKit Publisher PeerConnection in-place without disrupting
-    /// the UI's outbound channel, automatically restoring active camera + screen share tracks.
+    /// the UI's outbound channel, automatically restoring active camera + screen share tracks
+    /// and re-applying current mic/camera mute states (`C3`).
     pub async fn rebuild_publisher_media(&self, reason: &str) -> CoreResult<bool> {
+        let _rebuild_guard = self.rebuild_lock.lock().await;
         let Some(params) = self.last_publish_params.lock().await.clone() else {
             return Ok(false);
         };
@@ -336,9 +475,19 @@ impl LiveKitSession {
         self.negotiated_codec_tx.subscribe()
     }
 
-    /// Returns the shared RTCP PLI/FIR keyframe request flag wired to the Publisher PeerConnection.
+    /// Subscribes to live updates of SDP-negotiated outbound simulcast RIDs (`["q", "h", "f"]`).
+    pub fn negotiated_simulcast_rids_rx(&self) -> tokio::sync::watch::Receiver<Vec<String>> {
+        self.negotiated_simulcast_tx.subscribe()
+    }
+
+    /// Returns the shared RTCP PLI/FIR keyframe request flag wired to the Publisher camera transceiver.
     pub fn keyframe_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.keyframe_requested)
+    }
+
+    /// Returns the dedicated RTCP PLI/FIR keyframe request flag wired to the Publisher screen-share transceiver.
+    pub fn screen_keyframe_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.screen_keyframe_requested)
     }
 
     /// Returns the shared adaptive outbound video bitrate controller driven by `str0m` BWE.
@@ -446,15 +595,37 @@ impl LiveKitSession {
             .await
             .map_err(|e| CoreError::Media(e.to_string()))?;
 
+        let want_simulcast = video_source == LiveKitTrackSource::Camera
+            && !conflux_media::is_simulcast_env_disabled();
+        let lk_sim_layers: Vec<LiveKitSimulcastLayer> = if want_simulcast {
+            conflux_media::SimulcastLayerSpec::default_webcam_layers(
+                width.max(320) as i32,
+                height.max(240) as i32,
+                20,
+            )
+            .into_iter()
+            .map(|s| LiveKitSimulcastLayer {
+                rid: s.rid,
+                width: s.width as u32,
+                height: s.height as u32,
+                bitrate: s.max_bitrate_bps,
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let simulcast_rids: Vec<String> = lk_sim_layers.iter().map(|l| l.rid.clone()).collect();
+
         let video_track = self
             .client
-            .add_track(
+            .add_track_with_simulcast(
                 &video_cid,
                 video_stream_name,
                 LiveKitTrackKind::Video,
                 video_source,
                 width,
                 height,
+                &lk_sim_layers,
             )
             .await
             .map_err(|e| CoreError::Media(e.to_string()))?;
@@ -472,6 +643,7 @@ impl LiveKitSession {
 
         let (mut peer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
             audio: true,
+            screen_audio: false,
             video: true,
             screen_video: false,
             screen_video_direction: None,
@@ -483,9 +655,10 @@ impl LiveKitSession {
             video_track_id: Some(video_cid.clone()),
             opus_vp8_only: false,
             video_codec_policy: WebRtcVideoCodecPolicy::Auto,
-            simulcast_rids: Vec::new(),
+            simulcast_rids,
             verify_fingerprint: true,
             keyframe_flag: Some(Arc::clone(&self.keyframe_requested)),
+            screen_keyframe_flag: Some(Arc::clone(&self.screen_keyframe_requested)),
             enable_bwe: true,
             extended_vp8_descriptor: true,
             quality: Some(Arc::clone(&self.quality)),
@@ -535,7 +708,17 @@ impl LiveKitSession {
 
         peer.apply_answer(&answer_sdp)
             .map_err(|e| CoreError::Media(e.to_string()))?;
-        let _ = self.negotiated_codec_tx.send(peer.negotiated_video_codec());
+        self.negotiated_codec_tx
+            .send_replace(peer.negotiated_video_codec());
+        let negotiated_rids = peer.negotiated_simulcast_rids();
+        if !negotiated_rids.is_empty() {
+            info!(
+                rids = ?negotiated_rids,
+                codec = peer.negotiated_video_codec().as_str(),
+                "LiveKit negotiated multi-layer simulcast video"
+            );
+        }
+        self.negotiated_simulcast_tx.send_replace(negotiated_rids);
         let handle = peer.start();
         let next_sink = handle.outbound_tx.clone();
         let mut pub_guard = self.publisher.lock().await;
@@ -557,8 +740,19 @@ impl LiveKitSession {
             height,
             bind_addr,
         });
+        *self.audio_track_sid.lock().await = Some(audio_track.sid.clone());
         if video_source == LiveKitTrackSource::Camera {
             *self.cam_video_mid.lock().await = cam_mid;
+            *self.cam_track_sid.lock().await = Some(video_track.sid.clone());
+        }
+        // Re-apply user's desired mic/camera mute states onto the newly minted track SIDs (`C3`)!
+        if self.desired_mic_muted.load(Ordering::Relaxed) {
+            let _ = self.client.mute_track(&audio_track.sid, true).await;
+        }
+        if video_source == LiveKitTrackSource::Camera
+            && self.desired_camera_muted.load(Ordering::Relaxed)
+        {
+            let _ = self.client.mute_track(&video_track.sid, true).await;
         }
         Ok((audio_track, video_track))
     }
@@ -730,6 +924,14 @@ impl LiveKitSession {
         Ok(audio_track)
     }
 
+    /// Mutes any active dedicated LiveKit `ScreenShare` video track and clears restore state.
+    pub async fn stop_screenshare_video(&self) {
+        *self.last_screen_params.lock().await = None;
+        if let Some((existing_info, _)) = self.screen_video_track.lock().await.clone() {
+            let _ = self.client.mute_track(&existing_info.sid, true).await;
+        }
+    }
+
     /// Mutes any active dedicated LiveKit `ScreenShareAudio` track and clears restore state.
     pub async fn stop_screenshare_audio(&self) {
         *self.last_screen_audio_name.lock().await = None;
@@ -824,6 +1026,11 @@ impl LiveKitSession {
 
     pub async fn close(&self) {
         self.signal_task.abort();
+        if let Ok(mut slot) = self.sub_fwd_task.lock()
+            && let Some(h) = slot.take()
+        {
+            h.abort();
+        }
         self.outbound_pump.swap_sink(None);
         if let Some(handle) = self.publisher.lock().await.take() {
             handle.stop();
@@ -838,6 +1045,11 @@ impl LiveKitSession {
 impl Drop for LiveKitSession {
     fn drop(&mut self) {
         self.signal_task.abort();
+        if let Ok(mut slot) = self.sub_fwd_task.lock()
+            && let Some(h) = slot.take()
+        {
+            h.abort();
+        }
     }
 }
 

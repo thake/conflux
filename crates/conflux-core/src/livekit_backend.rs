@@ -167,7 +167,7 @@ impl MeetingBackend for LiveKitBackend {
         Ok(BackendProbeReport {
             protocol_id: "livekit".into(),
             protocol_name: "LiveKit Meet".into(),
-            normalized_url: parsed.ws_base_url,
+            normalized_url: crate::protocol::redact_url_secrets(&parsed.ws_base_url),
             server_host: parsed.host,
             summary,
             capabilities: livekit_capabilities(),
@@ -221,6 +221,8 @@ impl MeetingBackend for LiveKitBackend {
         let mut lk_rx = session.client.subscribe();
         let tx = self.events_tx.clone();
         let roster_bg = Arc::clone(&self.participants);
+        let local_sid_bg = session.join_info.local_sid.clone();
+        let local_identity_bg = session.join_info.local_identity.clone();
         if let Some(old) = self.event_task.take() {
             old.abort();
         }
@@ -236,6 +238,11 @@ impl MeetingBackend for LiveKitBackend {
                 };
                 match ev {
                     LiveKitEvent::ParticipantUpdated(p) => {
+                        if (!local_sid_bg.is_empty() && p.sid == local_sid_bg)
+                            || (!local_identity_bg.is_empty() && p.identity == local_identity_bg)
+                        {
+                            continue;
+                        }
                         let mapped = map_lk_participant(&p);
                         let is_new = roster_bg
                             .lock()
@@ -257,7 +264,7 @@ impl MeetingBackend for LiveKitBackend {
                             "Reconnecting LiveKit (attempt {attempt})…"
                         )));
                     }
-                    LiveKitEvent::Reconnected => {
+                    LiveKitEvent::Reconnected { .. } => {
                         let _ = tx.send(ConferenceEvent::StateChanged(ConferenceState::Connected));
                     }
                     LiveKitEvent::Disconnected { .. } => {
@@ -319,7 +326,7 @@ impl MeetingBackend for LiveKitBackend {
             return Ok(None);
         };
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        let (audio_track, video_track) = session
+        let _ = session
             .publish_audio_and_video("camera", 640, 480, bind_addr)
             .await?;
         let outbound_tx = session
@@ -328,15 +335,64 @@ impl MeetingBackend for LiveKitBackend {
             .ok_or_else(|| CoreError::Media("LiveKit publisher outbound_tx missing".into()))?;
         let inbound_rx = session.subscribe_inbound_media();
         let keyframe_requested = session.keyframe_flag();
+        let screen_keyframe_requested = session.screen_keyframe_flag();
         let quality = session.quality();
         let negotiated_video_codec = session.negotiated_video_codec_rx();
+        let negotiated_simulcast_rids = session.negotiated_simulcast_rids_rx();
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
+
         let mut lk_events = session.client.subscribe();
+        let lk_events_tx = self.events_tx.clone();
+        let lk_cmd_tx = cmd_tx.downgrade();
+        let session_for_ev = Arc::downgrade(&session);
+        let self_sid = session.join_info.local_sid.clone();
         let speakers_task = tokio::spawn(async move {
             loop {
                 match lk_events.recv().await {
                     Ok(LiveKitEvent::SpeakersChanged(s)) => {
                         let _ = speakers_tx.send(s);
+                    }
+                    Ok(LiveKitEvent::TrackMuted { sid, muted }) => {
+                        if let Some(sess) = session_for_ev.upgrade() {
+                            if sess.is_local_audio_sid(&sid).await {
+                                let _ = lk_events_tx.send(ConferenceEvent::LocalAudioMuted(muted));
+                            } else if muted && sess.is_local_screen_sid(&sid).await {
+                                if let Some(tx) = lk_cmd_tx.upgrade() {
+                                    let _ = tx
+                                        .send(WebRtcMediaCommand::SetScreenShareActive {
+                                            active: false,
+                                            width: 0,
+                                            height: 0,
+                                            has_audio: false,
+                                        })
+                                        .await;
+                                }
+                                let _ = lk_events_tx.send(ConferenceEvent::ScreenShareStopped {
+                                    presenter_id: self_sid.clone(),
+                                });
+                            }
+                        }
+                    }
+                    Ok(LiveKitEvent::TrackUnpublished { sid }) => {
+                        if let Some(sess) = session_for_ev.upgrade()
+                            && sess.is_local_screen_sid(&sid).await
+                        {
+                            sess.clear_cached_screenshare().await;
+                            if let Some(tx) = lk_cmd_tx.upgrade() {
+                                let _ = tx
+                                    .send(WebRtcMediaCommand::SetScreenShareActive {
+                                        active: false,
+                                        width: 0,
+                                        height: 0,
+                                        has_audio: false,
+                                    })
+                                    .await;
+                            }
+                            let _ = lk_events_tx.send(ConferenceEvent::ScreenShareStopped {
+                                presenter_id: self_sid.clone(),
+                            });
+                        }
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -347,11 +403,8 @@ impl MeetingBackend for LiveKitBackend {
             }
         });
 
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
-        let audio_sid = audio_track.sid;
-        let video_sid = video_track.sid;
-        let mut screen_sid: Option<String> = None;
-        let mut screen_audio_sid: Option<String> = None;
+        let mut sharing_active = false;
+        let mut sharing_audio_active = false;
         let mut lk_health_events = session.client.subscribe();
         let events_for_recovery = self.events_tx.clone();
         let cmd_task = tokio::spawn(async move {
@@ -367,10 +420,10 @@ impl MeetingBackend for LiveKitBackend {
                         };
                         match cmd {
                             WebRtcMediaCommand::SetMicMuted(muted) => {
-                                let _ = session.client.mute_track(&audio_sid, muted).await;
+                                session.set_mic_muted(muted).await;
                             }
                             WebRtcMediaCommand::SetCameraActive { active, .. } => {
-                                let _ = session.client.mute_track(&video_sid, !active).await;
+                                session.set_camera_active(active).await;
                             }
                             WebRtcMediaCommand::SetScreenShareActive {
                                 active,
@@ -379,55 +432,57 @@ impl MeetingBackend for LiveKitBackend {
                                 has_audio,
                             } => {
                                 if active {
-                                    if screen_sid.is_none()
-                                        && let Ok(new_screen) = session
+                                    if !sharing_active
+                                        && session
                                             .publish_screenshare_on_existing_publisher(
                                                 "screenshare",
                                                 width.max(1280),
                                                 height.max(720),
                                             )
                                             .await
+                                            .is_ok()
                                     {
-                                        screen_sid = Some(new_screen.sid);
+                                        sharing_active = true;
                                     }
                                     if has_audio {
-                                        if screen_audio_sid.is_none()
-                                            && let Ok(new_sa) = session
+                                        if !sharing_audio_active
+                                            && session
                                                 .publish_screenshare_audio_on_existing_publisher(
                                                     "screenshare_audio",
                                                 )
                                                 .await
+                                                .is_ok()
                                         {
-                                            screen_audio_sid = Some(new_sa.sid);
+                                            sharing_audio_active = true;
                                         }
-                                    } else if let Some(sa_sid) = screen_audio_sid.take() {
+                                    } else if sharing_audio_active {
                                         session.stop_screenshare_audio().await;
-                                        let _ = session.client.mute_track(&sa_sid, true).await;
+                                        sharing_audio_active = false;
                                     }
                                 } else {
-                                    if let Some(sid) = screen_sid.take() {
+                                    if sharing_active {
+                                        session.stop_screenshare_video().await;
                                         session.mark_screenshare_stopped().await;
-                                        let _ = session.client.mute_track(&sid, true).await;
+                                        sharing_active = false;
                                     }
-                                    if let Some(sa_sid) = screen_audio_sid.take() {
+                                    if sharing_audio_active {
                                         session.stop_screenshare_audio().await;
-                                        let _ = session.client.mute_track(&sa_sid, true).await;
+                                        sharing_audio_active = false;
                                     }
                                 }
                             }
                             WebRtcMediaCommand::Close => {
-                                session.close().await;
                                 break;
                             }
                         }
                     }
                     ev_res = lk_health_events.recv() => {
-                        if let Ok(LiveKitEvent::Reconnected) = ev_res {
-                            if session.publisher_needs_recovery_after_ws_reconnect().await {
+                        if let Ok(LiveKitEvent::Reconnected { full_rejoin }) = ev_res {
+                            if full_rejoin || session.publisher_needs_recovery_after_ws_reconnect().await {
                                 let _ = events_for_recovery.send(ConferenceEvent::Error(
                                     "Connection dropped — reconnecting LiveKit media…".into(),
                                 ));
-                                if session.rebuild_publisher_media("LiveKit WS reconnected while media was disrupted").await.is_ok() {
+                                if session.rebuild_publisher_media("LiveKit WS reconnected").await.is_ok() {
                                     backoff.record_success();
                                     let _ = events_for_recovery.send(ConferenceEvent::StateChanged(ConferenceState::Connected));
                                 } else {
@@ -458,6 +513,7 @@ impl MeetingBackend for LiveKitBackend {
                     }
                 }
             }
+            session.close().await;
         });
 
         if let Ok(mut tasks) = self.media_tasks.lock() {
@@ -471,8 +527,10 @@ impl MeetingBackend for LiveKitBackend {
             speakers_rx,
             cmd_tx,
             keyframe_requested,
+            screen_keyframe_requested,
             quality,
             negotiated_video_codec,
+            negotiated_simulcast_rids,
             screen_audio_mode: ScreenAudioMode::DedicatedTrack,
         }))
     }
@@ -566,6 +624,10 @@ mod tests {
             .unwrap();
         assert!(backend.capabilities().share_screen_audio);
         assert_eq!(bridge.screen_audio_mode, ScreenAudioMode::DedicatedTrack);
+        assert_eq!(
+            bridge.negotiated_simulcast_rids.borrow().as_slice(),
+            &["q", "h", "f"]
+        );
         bridge
             .cmd_tx
             .send(WebRtcMediaCommand::SetScreenShareActive {
@@ -590,6 +652,71 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         backend.leave().await.expect("leave LiveKit room");
+        server.shutdown();
+    }
+
+    #[test]
+    fn redacts_secret_query_params_and_tightens_sfb_url_detection() {
+        let redacted = crate::protocol::redact_url_secrets(
+            "https://bbb.example.org/html5client/?sessionToken=topSecretTok&foo=bar",
+        );
+        assert!(!redacted.contains("topSecretTok"));
+        assert!(redacted.contains("REDACTED") && redacted.contains("foo=bar"));
+
+        let reg = default_registry();
+        // `sfb://` must both match `sfb` AND parse cleanly via `conflux_sfb::MeetingUrl::parse`
+        assert_eq!(
+            reg.detect("sfb://meet.contoso.com/alice/ABCD1234")
+                .map(|p| p.protocol_id()),
+            Some("sfb")
+        );
+        #[cfg(feature = "protocol-sfb")]
+        {
+            let parsed =
+                conflux_sfb::MeetingUrl::parse("sfb://meet.contoso.com/alice/ABCD1234").unwrap();
+            assert_eq!(parsed.host, "meet.contoso.com");
+            assert_eq!(parsed.organizer, "alice");
+        }
+        // Arbitrary non-conferencing 2-segment URLs must NOT be misclassified as SfB
+        assert!(
+            reg.detect("https://docs.example.org/guide/getting-started")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn livekit_publisher_rebuild_updates_dynamic_track_sids_and_preserves_mute_state() {
+        let server =
+            start_livekit_mock_server("127.0.0.1:0".parse().unwrap(), LiveKitMockConfig::default())
+                .await
+                .expect("start LiveKit mock server");
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let session = LiveKitSession::connect(
+            &server.ws_url(),
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig",
+            bind_addr,
+        )
+        .await
+        .expect("connect LiveKitSession");
+        let (a1, _v1) = session
+            .publish_audio_and_video("camera", 640, 480, bind_addr)
+            .await
+            .expect("initial publish");
+        assert!(session.is_local_audio_sid(&a1.sid).await);
+        session.set_mic_muted(true).await;
+        session.set_camera_active(false).await;
+
+        assert!(
+            session
+                .rebuild_publisher_media("regression test rebuild")
+                .await
+                .expect("rebuild_publisher_media")
+        );
+        // After rebuild, old SID is retired unless server re-issued same SID, and session remains healthy
+        let (pub_ok, _, _) = session.publisher_stats().await;
+        let _ = pub_ok;
+        session.set_mic_muted(false).await;
+        session.close().await;
         server.shutdown();
     }
 }

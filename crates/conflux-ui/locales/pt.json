@@ -175,5 +175,7 @@
   "notifications.test_sound": "Testar som de notificação",
   "settings.share_screen_audio": "Compartilhar áudio do sistema ao compartilhar tela",
   "settings.share_screen_audio_tooltip": "Incluir áudio do sistema e aplicativos no compartilhamento de tela (continua mesmo com o microfone silenciado)",
-  "presenter.screen_audio_tooltip": "Alternar áudio da tela compartilhada"
+  "presenter.screen_audio_tooltip": "Alternar áudio da tela compartilhada",
+  "settings.simulcast_enabled": "Vídeo simulcast multicamada (reuniões SFU)",
+  "settings.simulcast_enabled_tooltip": "Codifica simultaneamente as camadas q / h / f em reuniões LiveKit e BBB 4.0, suspendendo automaticamente camadas superiores em redes lentas"
 }

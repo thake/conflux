@@ -28,13 +28,16 @@ const MSG_ALLOCATE_REQ: u16 = 0x0003;
 const MSG_ALLOCATE_SUCCESS: u16 = 0x0103;
 const MSG_ALLOCATE_ERROR: u16 = 0x0113;
 const MSG_REFRESH_REQ: u16 = 0x0004;
+const MSG_REFRESH_ERROR: u16 = 0x0114;
 const MSG_CREATE_PERMISSION_REQ: u16 = 0x0008;
+const MSG_CREATE_PERMISSION_ERROR: u16 = 0x0118;
 const MSG_SEND_INDICATION: u16 = 0x0016;
 const MSG_DATA_INDICATION: u16 = 0x0017;
 
 // STUN / TURN Attribute Types
 const ATTR_USERNAME: u16 = 0x0006;
 const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
+const ATTR_ERROR_CODE: u16 = 0x0009;
 const ATTR_LIFETIME: u16 = 0x000D;
 const ATTR_XOR_PEER_ADDRESS: u16 = 0x0012;
 const ATTR_DATA: u16 = 0x0013;
@@ -63,13 +66,32 @@ impl TurnTransport {
 }
 
 /// Configuration for a single TURN relay server endpoint with long-term credentials.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TurnServerConfig {
     pub transport: TurnTransport,
     pub host: String,
     pub port: u16,
     pub username: String,
     pub credential: String,
+}
+
+impl std::fmt::Debug for TurnServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnServerConfig")
+            .field("transport", &self.transport)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field(
+                "credential",
+                &if self.credential.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .finish()
+    }
 }
 
 impl TurnServerConfig {
@@ -113,14 +135,16 @@ impl TurnServerConfig {
             }
         }
         let default_port = if is_tls { 5349 } else { 3478 };
-        let (host, port) = if let Some(bracket_end) = host_port.find(']') {
-            let h = host_port.trim_start_matches('[').get(..bracket_end - 1)?;
-            let p = host_port
-                .get(bracket_end + 1..)
-                .and_then(|s| s.strip_prefix(':'))
-                .and_then(|s| s.parse::<u16>().ok())
-                .unwrap_or(default_port);
+        let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+            let (h, after_close) = after_open.split_once(']')?;
+            let p = if after_close.is_empty() {
+                default_port
+            } else {
+                after_close.strip_prefix(':')?.parse::<u16>().ok()?
+            };
             (h.to_string(), p)
+        } else if host_port.contains(']') || host_port.contains('[') {
+            return None;
         } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
             let p = p_str.parse::<u16>().ok().unwrap_or(default_port);
             (h.to_string(), p)
@@ -140,6 +164,14 @@ impl TurnServerConfig {
     }
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Active TURN allocation bridging `str0m` UDP packets through a TURN-UDP, TURN-TCP, or TURN-TLS relay.
 pub struct TurnAllocation {
     relayed_addr: SocketAddr,
@@ -147,6 +179,7 @@ pub struct TurnAllocation {
     transport: TurnTransport,
     tx_to_relay: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     pub rx_from_relay: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -220,12 +253,27 @@ impl TurnAllocation {
 
     /// Allocates a TURN relay against a single [`TurnServerConfig`] (UDP, TCP, or TLS).
     pub async fn allocate(cfg: &TurnServerConfig) -> Result<Self> {
-        let target = format!("{}:{}", cfg.host, cfg.port);
-        let server_addr = tokio::net::lookup_host(&target)
+        let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((cfg.host.as_str(), cfg.port))
             .await
-            .map_err(|e| MediaError::Pipeline(format!("TURN DNS lookup '{target}' failed: {e}")))?
+            .map_err(|e| {
+                MediaError::Pipeline(format!(
+                    "TURN DNS lookup '{}:{}' failed: {e}",
+                    cfg.host, cfg.port
+                ))
+            })?
+            .collect();
+        // Prefer IPv4 when dual-stacked, but seamlessly support IPv6-only / NAT64 TURN servers.
+        let server_addr = addrs
+            .iter()
+            .copied()
             .find(SocketAddr::is_ipv4)
-            .ok_or_else(|| MediaError::Pipeline(format!("TURN host '{target}' had no IPv4")))?;
+            .or_else(|| addrs.drain(..).next())
+            .ok_or_else(|| {
+                MediaError::Pipeline(format!(
+                    "TURN host '{}:{}' resolved to no socket addresses",
+                    cfg.host, cfg.port
+                ))
+            })?;
 
         match cfg.transport {
             TurnTransport::Udp => Self::allocate_udp(cfg, server_addr).await,
@@ -256,10 +304,11 @@ impl TurnAllocation {
     }
 
     async fn allocate_udp(cfg: &TurnServerConfig, server_addr: SocketAddr) -> Result<Self> {
-        let bind = if server_addr.ip().is_loopback() {
-            "127.0.0.1:0"
-        } else {
-            "0.0.0.0:0"
+        let bind = match server_addr {
+            SocketAddr::V4(v4) if v4.ip().is_loopback() => "127.0.0.1:0",
+            SocketAddr::V4(_) => "0.0.0.0:0",
+            SocketAddr::V6(v6) if v6.ip().is_loopback() => "[::1]:0",
+            SocketAddr::V6(_) => "[::]:0",
         };
         let sock = UdpSocket::bind(bind)
             .await
@@ -279,7 +328,7 @@ impl TurnAllocation {
         let n1 = recv_udp_matching_txn(&sock, &mut buf, &txn1).await?;
         let parsed1 = parse_stun_message(&buf[..n1])?;
 
-        let (auth, alloc_res) = if parsed1.msg_type == MSG_ALLOCATE_SUCCESS {
+        let (mut auth, alloc_res) = if parsed1.msg_type == MSG_ALLOCATE_SUCCESS {
             (None, parsed1)
         } else if parsed1.msg_type == MSG_ALLOCATE_ERROR {
             let realm = parsed1
@@ -318,10 +367,12 @@ impl TurnAllocation {
 
         let (tx_to_relay, mut out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
         let (in_tx, rx_from_relay) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let password_owned = cfg.credential.clone();
 
         let task = tokio::spawn(async move {
             let mut rx_buf = vec![0u8; 2048];
-            let mut permitted_ips: HashMap<IpAddr, Instant> = HashMap::new();
+            let mut permitted_ips: HashMap<IpAddr, (SocketAddr, Instant)> = HashMap::new();
             let mut txn_seq = 10u64;
             let refresh_every = Duration::from_secs((lifetime / 2).clamp(30, 300) as u64);
             let mut refresh_tick = tokio::time::interval(refresh_every);
@@ -330,6 +381,16 @@ impl TurnAllocation {
 
             loop {
                 tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            txn_seq += 1;
+                            let txn = gen_txn_id(txn_seq);
+                            let bye = build_refresh_request(&txn, 0, auth.as_ref());
+                            let _ = sock.send(&bye).await;
+                            break;
+                        }
+                    }
                     _ = refresh_tick.tick() => {
                         txn_seq += 1;
                         let txn = gen_txn_id(txn_seq);
@@ -338,17 +399,51 @@ impl TurnAllocation {
                     }
                     maybe_out = out_rx.recv() => {
                         let Some((peer, payload)) = maybe_out else {
+                            txn_seq += 1;
+                            let txn = gen_txn_id(txn_seq);
+                            let bye = build_refresh_request(&txn, 0, auth.as_ref());
+                            let _ = sock.send(&bye).await;
                             break;
                         };
                         let needs_perm = permitted_ips
                             .get(&peer.ip())
-                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(240));
+                            .is_none_or(|(_, t)| t.elapsed() >= Duration::from_secs(240));
                         if needs_perm {
                             txn_seq += 1;
                             let txn = gen_txn_id(txn_seq);
                             let perm = build_create_permission_request(&txn, peer, auth.as_ref());
                             let _ = sock.send(&perm).await;
-                            permitted_ips.insert(peer.ip(), Instant::now());
+                            // Briefly await CreatePermission response (up to 40 ms) so UDP reordering
+                            // cannot deliver the first DTLS ClientHello before permission is installed.
+                            if let Ok(Ok(n)) = tokio::time::timeout(
+                                Duration::from_millis(40),
+                                sock.recv(&mut rx_buf),
+                            )
+                            .await
+                                && n >= 20
+                                && let Ok(parsed) = parse_stun_message(&rx_buf[..n])
+                            {
+                                if parsed.msg_type == MSG_DATA_INDICATION
+                                    && let (Some(p), Some(data)) =
+                                        (parsed.xor_peer_addr, parsed.data)
+                                {
+                                    let _ = in_tx.try_send((p, data));
+                                } else if parsed.error_code == Some(438)
+                                    && let (Some(new_nonce), Some(a)) =
+                                        (parsed.nonce, auth.as_mut())
+                                {
+                                    a.rotate_nonce(parsed.realm, new_nonce, &password_owned);
+                                    txn_seq += 1;
+                                    let retry_txn = gen_txn_id(txn_seq);
+                                    let retry_perm = build_create_permission_request(
+                                        &retry_txn,
+                                        peer,
+                                        Some(a),
+                                    );
+                                    let _ = sock.send(&retry_perm).await;
+                                }
+                            }
+                            permitted_ips.insert(peer.ip(), (peer, Instant::now()));
                         }
                         txn_seq += 1;
                         let txn = gen_txn_id(txn_seq);
@@ -358,12 +453,31 @@ impl TurnAllocation {
                     recv_res = sock.recv(&mut rx_buf) => {
                         match recv_res {
                             Ok(n) if n >= 20 => {
-                                if let Ok(parsed) = parse_stun_message(&rx_buf[..n])
-                                    && parsed.msg_type == MSG_DATA_INDICATION
-                                    && let (Some(peer), Some(data)) =
-                                        (parsed.xor_peer_addr, parsed.data)
-                                {
-                                    let _ = in_tx.try_send((peer, data));
+                                if let Ok(parsed) = parse_stun_message(&rx_buf[..n]) {
+                                    if parsed.msg_type == MSG_DATA_INDICATION
+                                        && let (Some(peer), Some(data)) =
+                                            (parsed.xor_peer_addr, parsed.data)
+                                    {
+                                        let _ = in_tx.try_send((peer, data));
+                                    } else if (parsed.msg_type == MSG_REFRESH_ERROR
+                                        || parsed.msg_type == MSG_CREATE_PERMISSION_ERROR
+                                        || parsed.error_code == Some(438))
+                                        && let (Some(new_nonce), Some(a)) =
+                                            (parsed.nonce, auth.as_mut())
+                                    {
+                                        debug!("TURN-UDP received 438 Stale Nonce; rotating nonce and refreshing");
+                                        a.rotate_nonce(parsed.realm, new_nonce, &password_owned);
+                                        txn_seq += 1;
+                                        let r_txn = gen_txn_id(txn_seq);
+                                        let r_msg = build_refresh_request(&r_txn, lifetime, Some(a));
+                                        let _ = sock.send(&r_msg).await;
+                                        for &(p_addr, _) in permitted_ips.values() {
+                                            txn_seq += 1;
+                                            let p_txn = gen_txn_id(txn_seq);
+                                            let p_msg = build_create_permission_request(&p_txn, p_addr, Some(a));
+                                            let _ = sock.send(&p_msg).await;
+                                        }
+                                    }
                                 }
                             }
                             Ok(_) => {}
@@ -383,6 +497,7 @@ impl TurnAllocation {
             transport: TurnTransport::Udp,
             tx_to_relay,
             rx_from_relay,
+            shutdown_tx,
             task,
         })
     }
@@ -406,7 +521,7 @@ impl TurnAllocation {
         let frame1 = read_turn_stream_frame(&mut stream).await?;
         let parsed1 = parse_stun_message(&frame1)?;
 
-        let (auth, alloc_res) = if parsed1.msg_type == MSG_ALLOCATE_SUCCESS {
+        let (mut auth, alloc_res) = if parsed1.msg_type == MSG_ALLOCATE_SUCCESS {
             (None, parsed1)
         } else if parsed1.msg_type == MSG_ALLOCATE_ERROR {
             let realm = parsed1
@@ -448,30 +563,74 @@ impl TurnAllocation {
 
         let (tx_to_relay, mut out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
         let (in_tx, rx_from_relay) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let (stale_nonce_tx, mut stale_nonce_rx) = mpsc::channel::<(Option<String>, String)>(8);
+        let password_owned = cfg.credential.clone();
 
         let (mut reader, mut writer) = tokio::io::split(stream);
         let task = tokio::spawn(async move {
-            let mut permitted_ips: HashMap<IpAddr, Instant> = HashMap::new();
+            let mut permitted_ips: HashMap<IpAddr, (SocketAddr, Instant)> = HashMap::new();
             let mut txn_seq = 10u64;
             let refresh_every = Duration::from_secs((lifetime / 2).clamp(30, 300) as u64);
             let mut refresh_tick = tokio::time::interval(refresh_every);
             refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             refresh_tick.tick().await;
 
-            let read_task = tokio::spawn(async move {
+            // Wrap `read_task` in `AbortOnDrop` so even if `self.task` is aborted externally,
+            // `read_task` and its `ReadHalf<S>` socket are immediately aborted and closed (`C4`).
+            let _read_guard = AbortOnDrop(tokio::spawn(async move {
                 while let Ok(frame) = read_turn_stream_frame(&mut reader).await {
                     if frame.len() >= 20
                         && let Ok(parsed) = parse_stun_message(&frame)
-                        && parsed.msg_type == MSG_DATA_INDICATION
-                        && let (Some(peer), Some(data)) = (parsed.xor_peer_addr, parsed.data)
                     {
-                        let _ = in_tx.try_send((peer, data));
+                        if parsed.msg_type == MSG_DATA_INDICATION
+                            && let (Some(peer), Some(data)) = (parsed.xor_peer_addr, parsed.data)
+                        {
+                            let _ = in_tx.try_send((peer, data));
+                        } else if (parsed.msg_type == MSG_REFRESH_ERROR
+                            || parsed.msg_type == MSG_CREATE_PERMISSION_ERROR
+                            || parsed.error_code == Some(438))
+                            && let Some(new_nonce) = parsed.nonce
+                        {
+                            let _ = stale_nonce_tx.try_send((parsed.realm, new_nonce));
+                        }
                     }
                 }
-            });
+            }));
 
             loop {
                 tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            txn_seq += 1;
+                            let txn = gen_txn_id(txn_seq);
+                            let bye = build_refresh_request(&txn, 0, auth.as_ref());
+                            let _ = writer.write_all(&bye).await;
+                            let _ = writer.shutdown().await;
+                            break;
+                        }
+                    }
+                    Some((new_realm, new_nonce)) = stale_nonce_rx.recv() => {
+                        if let Some(a) = auth.as_mut() {
+                            debug!("TURN stream received 438 Stale Nonce; rotating nonce and refreshing");
+                            a.rotate_nonce(new_realm, new_nonce, &password_owned);
+                            txn_seq += 1;
+                            let r_txn = gen_txn_id(txn_seq);
+                            let r_msg = build_refresh_request(&r_txn, lifetime, Some(a));
+                            if writer.write_all(&r_msg).await.is_err() {
+                                break;
+                            }
+                            for &(p_addr, _) in permitted_ips.values() {
+                                txn_seq += 1;
+                                let p_txn = gen_txn_id(txn_seq);
+                                let p_msg = build_create_permission_request(&p_txn, p_addr, Some(a));
+                                if writer.write_all(&p_msg).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     _ = refresh_tick.tick() => {
                         txn_seq += 1;
                         let txn = gen_txn_id(txn_seq);
@@ -482,11 +641,16 @@ impl TurnAllocation {
                     }
                     maybe_out = out_rx.recv() => {
                         let Some((peer, payload)) = maybe_out else {
+                            txn_seq += 1;
+                            let txn = gen_txn_id(txn_seq);
+                            let bye = build_refresh_request(&txn, 0, auth.as_ref());
+                            let _ = writer.write_all(&bye).await;
+                            let _ = writer.shutdown().await;
                             break;
                         };
                         let needs_perm = permitted_ips
                             .get(&peer.ip())
-                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(240));
+                            .is_none_or(|(_, t)| t.elapsed() >= Duration::from_secs(240));
                         if needs_perm {
                             txn_seq += 1;
                             let txn = gen_txn_id(txn_seq);
@@ -494,7 +658,7 @@ impl TurnAllocation {
                             if writer.write_all(&perm).await.is_err() {
                                 break;
                             }
-                            permitted_ips.insert(peer.ip(), Instant::now());
+                            permitted_ips.insert(peer.ip(), (peer, Instant::now()));
                         }
                         txn_seq += 1;
                         let txn = gen_txn_id(txn_seq);
@@ -505,7 +669,6 @@ impl TurnAllocation {
                     }
                 }
             }
-            read_task.abort();
         });
 
         Ok(Self {
@@ -514,24 +677,39 @@ impl TurnAllocation {
             transport,
             tx_to_relay,
             rx_from_relay,
+            shutdown_tx,
             task,
         })
     }
 
     pub fn stop(&self) {
-        self.task.abort();
+        let _ = self.shutdown_tx.send(true);
     }
 }
 
 impl Drop for TurnAllocation {
     fn drop(&mut self) {
-        self.task.abort();
+        // Trigger graceful RFC 5766 Refresh(LIFETIME=0) + stream shutdown; if no runtime is active,
+        // abort immediately so no tasks or sockets outlive the allocation.
+        if self.shutdown_tx.send(true).is_err() || tokio::runtime::Handle::try_current().is_err() {
+            self.task.abort();
+        }
     }
 }
 
 fn build_tls_client_config() -> rustls::ClientConfig {
+    use rustls::pki_types::pem::PemObject;
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // Honor `SSL_CERT_FILE` so enterprise corporate-firewall root CAs and local test CAs verify cleanly.
+    if let Ok(ca_path) = std::env::var("SSL_CERT_FILE")
+        && !ca_path.trim().is_empty()
+        && let Ok(certs) = rustls::pki_types::CertificateDer::pem_file_iter(&ca_path)
+    {
+        for cert in certs.flatten() {
+            let _ = root_store.add(cert);
+        }
+    }
     #[allow(deprecated)]
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
@@ -563,16 +741,25 @@ impl TurnAuth {
             key,
         }
     }
+
+    fn rotate_nonce(&mut self, new_realm: Option<String>, new_nonce: String, password: &str) {
+        if let Some(r) = new_realm
+            && r != self.realm
+        {
+            self.realm = r;
+            let mut md5 = Md5::new();
+            md5.update(format!("{}:{}:{password}", self.username, self.realm).as_bytes());
+            self.key = md5.finalize().into();
+        }
+        self.nonce = new_nonce;
+    }
 }
 
-fn gen_txn_id(seq: u64) -> [u8; 12] {
+/// Generates a 96-bit cryptographically random RFC 5389 §6 STUN transaction ID.
+pub(crate) fn gen_txn_id(_seq: u64) -> [u8; 12] {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
     let mut txn = [0u8; 12];
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    txn[0..8].copy_from_slice(&(nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_be_bytes());
-    txn[8..12].copy_from_slice(&(seq as u32).to_be_bytes());
+    txn.copy_from_slice(&bytes[..12]);
     txn
 }
 
@@ -700,8 +887,9 @@ fn build_send_indication(txn_id: &[u8; 12], peer: SocketAddr, data: &[u8]) -> Ve
 #[derive(Debug, Default)]
 struct ParsedStun {
     msg_type: u16,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     txn_id: [u8; 12],
+    error_code: Option<u16>,
     realm: Option<String>,
     nonce: Option<String>,
     xor_relayed_addr: Option<SocketAddr>,
@@ -739,6 +927,9 @@ fn parse_stun_message(buf: &[u8]) -> Result<ParsedStun> {
         }
         let val = &buf[pos..pos + attr_len];
         match attr_type {
+            ATTR_ERROR_CODE if val.len() >= 4 => {
+                out.error_code = Some(u16::from(val[2] & 0x07) * 100 + u16::from(val[3]));
+            }
             ATTR_REALM => {
                 if let Ok(s) = std::str::from_utf8(val) {
                     out.realm = Some(s.to_string());
@@ -826,12 +1017,11 @@ async fn read_turn_stream_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<
     }
 }
 
-#[cfg(test)]
-pub(crate) mod mock_turn {
+#[doc(hidden)]
+pub mod mock_turn {
     use super::*;
     use tokio::net::TcpListener;
 
-    const ATTR_ERROR_CODE: u16 = 0x0009;
     const MSG_CREATE_PERMISSION_SUCCESS: u16 = 0x0108;
     const MSG_REFRESH_SUCCESS: u16 = 0x0104;
 
@@ -968,6 +1158,68 @@ pub(crate) mod mock_turn {
         (addr, task)
     }
 
+    async fn run_turn_stream_session<S: AsyncRead + AsyncWrite + Unpin>(
+        mut stream: S,
+        peer_src: SocketAddr,
+        expected_auth: TurnAuth,
+        realm: String,
+        nonce: String,
+    ) {
+        let relay_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relayed_addr = relay_sock.local_addr().unwrap();
+        let mut relay_buf = vec![0u8; 2048];
+        let (mut reader, mut writer) = tokio::io::split(&mut stream);
+        loop {
+            tokio::select! {
+                frame_res = read_turn_stream_frame(&mut reader) => {
+                    let Ok(frame) = frame_res else {
+                        break;
+                    };
+                    let Ok(parsed) = parse_stun_message(&frame) else {
+                        continue;
+                    };
+                    match parsed.msg_type {
+                        MSG_ALLOCATE_REQ => {
+                            if !verify_message_integrity(&frame, &expected_auth) {
+                                let err = build_401_error(&parsed.txn_id, &realm, &nonce);
+                                let _ = writer.write_all(&err).await;
+                            } else {
+                                let ok = build_allocate_success(&parsed.txn_id, relayed_addr, peer_src, &expected_auth);
+                                let _ = writer.write_all(&ok).await;
+                            }
+                        }
+                        MSG_CREATE_PERMISSION_REQ => {
+                            let ok = finalize_stun_message(MSG_CREATE_PERMISSION_SUCCESS, &parsed.txn_id, Vec::new(), Some(&expected_auth));
+                            let _ = writer.write_all(&ok).await;
+                        }
+                        MSG_REFRESH_REQ => {
+                            let lt = parsed.lifetime.unwrap_or(600);
+                            let mut attrs = Vec::new();
+                            push_stun_attr(&mut attrs, ATTR_LIFETIME, &lt.to_be_bytes());
+                            let ok = finalize_stun_message(MSG_REFRESH_SUCCESS, &parsed.txn_id, attrs, Some(&expected_auth));
+                            let _ = writer.write_all(&ok).await;
+                            if lt == 0 {
+                                break;
+                            }
+                        }
+                        MSG_SEND_INDICATION => {
+                            if let (Some(peer), Some(data)) = (parsed.xor_peer_addr, parsed.data) {
+                                let _ = relay_sock.send_to(&data, peer).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok((n, peer)) = relay_sock.recv_from(&mut relay_buf) => {
+                    let ind = build_data_indication(peer, &relay_buf[..n]);
+                    if writer.write_all(&ind).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     /// Starts a real RFC 5766 local TCP TURN relay server (simulating corporate firewall TCP traversal).
     pub async fn start_mock_turn_tcp(
         username: &str,
@@ -980,57 +1232,63 @@ pub(crate) mod mock_turn {
         let expected_auth = TurnAuth::new(username, password, realm.clone(), nonce.clone());
 
         let task = tokio::spawn(async move {
-            let Ok((mut stream, peer_src)) = listener.accept().await else {
-                return;
-            };
-            let relay_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let relayed_addr = relay_sock.local_addr().unwrap();
-            let mut relay_buf = vec![0u8; 2048];
-            let (mut reader, mut writer) = tokio::io::split(&mut stream);
-            loop {
-                tokio::select! {
-                    frame_res = read_turn_stream_frame(&mut reader) => {
-                        let Ok(frame) = frame_res else {
-                            break;
-                        };
-                        let Ok(parsed) = parse_stun_message(&frame) else {
-                            continue;
-                        };
-                        match parsed.msg_type {
-                            MSG_ALLOCATE_REQ => {
-                                if !verify_message_integrity(&frame, &expected_auth) {
-                                    let err = build_401_error(&parsed.txn_id, &realm, &nonce);
-                                    let _ = writer.write_all(&err).await;
-                                } else {
-                                    let ok = build_allocate_success(&parsed.txn_id, relayed_addr, peer_src, &expected_auth);
-                                    let _ = writer.write_all(&ok).await;
-                                }
-                            }
-                            MSG_CREATE_PERMISSION_REQ => {
-                                let ok = finalize_stun_message(MSG_CREATE_PERMISSION_SUCCESS, &parsed.txn_id, Vec::new(), Some(&expected_auth));
-                                let _ = writer.write_all(&ok).await;
-                            }
-                            MSG_REFRESH_REQ => {
-                                let mut attrs = Vec::new();
-                                push_stun_attr(&mut attrs, ATTR_LIFETIME, &600u32.to_be_bytes());
-                                let ok = finalize_stun_message(MSG_REFRESH_SUCCESS, &parsed.txn_id, attrs, Some(&expected_auth));
-                                let _ = writer.write_all(&ok).await;
-                            }
-                            MSG_SEND_INDICATION => {
-                                if let (Some(peer), Some(data)) = (parsed.xor_peer_addr, parsed.data) {
-                                    let _ = relay_sock.send_to(&data, peer).await;
-                                }
-                            }
-                            _ => {}
-                        }
+            while let Ok((stream, peer_src)) = listener.accept().await {
+                let auth_c = expected_auth.clone();
+                let realm_c = realm.clone();
+                let nonce_c = nonce.clone();
+                tokio::spawn(async move {
+                    run_turn_stream_session(stream, peer_src, auth_c, realm_c, nonce_c).await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    /// Starts a real RFC 5766 / RFC 7065 `turns:` TLS-over-TCP TURN relay server using the given
+    /// server certificate PEM and private key PEM (for corporate firewall TLS-443 traversal tests).
+    pub async fn start_mock_turn_tls(
+        username: &str,
+        password: &str,
+        cert_pem_path: &std::path::Path,
+        key_pem_path: &std::path::Path,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        use rustls::pki_types::pem::PemObject;
+        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls::pki_types::CertificateDer::pem_file_iter(cert_pem_path)
+                .expect("read TURN TLS cert PEM")
+                .map(|c| c.expect("valid cert DER"))
+                .collect();
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_file(key_pem_path)
+            .expect("read TURN TLS private key PEM");
+        #[allow(deprecated)]
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("rustls default versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("valid TURN TLS cert+key");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let realm = "conflux.test".to_string();
+        let nonce = "tls-nonce-44300".to_string();
+        let expected_auth = TurnAuth::new(username, password, realm.clone(), nonce.clone());
+
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, peer_src)) = listener.accept().await {
+                let acc = acceptor.clone();
+                let auth_c = expected_auth.clone();
+                let realm_c = realm.clone();
+                let nonce_c = nonce.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls) = acc.accept(tcp).await {
+                        run_turn_stream_session(tls, peer_src, auth_c, realm_c, nonce_c).await;
                     }
-                    Ok((n, peer)) = relay_sock.recv_from(&mut relay_buf) => {
-                        let ind = build_data_indication(peer, &relay_buf[..n]);
-                        if writer.write_all(&ind).await.is_err() {
-                            break;
-                        }
-                    }
-                }
+                });
             }
         });
         (addr, task)
@@ -1061,20 +1319,57 @@ mod tests {
         assert_eq!(u3.transport, TurnTransport::Tls);
         assert_eq!(u3.port, 443);
 
+        let u4 = TurnServerConfig::parse_ice_url(
+            "turns:[2001:db8::1]:5349?transport=tcp",
+            "u",
+            "superSecretTurnPass",
+        )
+        .unwrap();
+        assert_eq!(u4.transport, TurnTransport::Tls);
+        assert_eq!(u4.host, "2001:db8::1");
+        assert_eq!(u4.port, 5349);
+        let dbg = format!("{u4:?}");
+        assert!(!dbg.contains("superSecretTurnPass") && dbg.contains("[REDACTED]"));
+        assert!(TurnServerConfig::parse_ice_url("turn:]bad:3478", "u", "p").is_none());
+
         assert!(TurnServerConfig::parse_ice_url("stun:stun.example.com:3478", "", "").is_none());
     }
 
     #[tokio::test]
-    async fn turn_udp_and_tcp_relays_authenticate_and_forward_bidirectional_packets() {
-        for transport in [TurnTransport::Udp, TurnTransport::Tcp] {
+    async fn turn_udp_tcp_and_tls_relays_authenticate_and_forward_bidirectional_packets() {
+        let repo_certs =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docker/certs");
+        let ca_crt = repo_certs.join("ca.crt");
+        let srv_crt = repo_certs.join("server.crt");
+        let srv_key = repo_certs.join("server.key");
+        let has_tls_certs = ca_crt.exists() && srv_crt.exists() && srv_key.exists();
+        if has_tls_certs {
+            // SAFETY: test runs single-threaded or reads identical workspace CA path
+            unsafe {
+                std::env::set_var("SSL_CERT_FILE", &ca_crt);
+            }
+        }
+
+        let mut transports = vec![TurnTransport::Udp, TurnTransport::Tcp];
+        if has_tls_certs {
+            transports.push(TurnTransport::Tls);
+        }
+        for transport in transports {
             let (turn_addr, srv_task) = match transport {
                 TurnTransport::Udp => mock_turn::start_mock_turn_udp("alice", "s3cr3t").await,
                 TurnTransport::Tcp => mock_turn::start_mock_turn_tcp("alice", "s3cr3t").await,
-                TurnTransport::Tls => unreachable!(),
+                TurnTransport::Tls => {
+                    mock_turn::start_mock_turn_tls("alice", "s3cr3t", &srv_crt, &srv_key).await
+                }
+            };
+            let host = if transport == TurnTransport::Tls {
+                "localhost"
+            } else {
+                "127.0.0.1"
             };
             let cfg = TurnServerConfig {
                 transport,
-                host: "127.0.0.1".into(),
+                host: host.into(),
                 port: turn_addr.port(),
                 username: "alice".into(),
                 credential: "s3cr3t".into(),

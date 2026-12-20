@@ -193,6 +193,7 @@ impl Drop for ActiveConnection {
 
 #[derive(Default)]
 struct SharedBbbState {
+    origin: String,
     self_user_id: Option<String>,
     self_display_name: Option<String>,
     is_moderator: bool,
@@ -501,6 +502,7 @@ impl BbbClient {
         {
             let mut s = self.shared.write().await;
             *s = SharedBbbState {
+                origin: parsed.origin.clone(),
                 session_token: Some(session_token.clone()),
                 ws_cookie: ws_cookie.clone(),
                 ws_sfu_url: Some(parsed.ws_sfu_url.clone()),
@@ -1063,6 +1065,14 @@ impl BbbClient {
         let url = join_url.ok_or_else(|| {
             BbbError::Breakout(format!("No join URL returned for room {room_id}"))
         })?;
+        let url = {
+            let origin = self.shared.read().await.origin.clone();
+            if origin.is_empty() {
+                url
+            } else {
+                normalize_bbb_resource_url(&url, &origin)
+            }
+        };
 
         self.shared.write().await.active_breakout_id = Some(room_id.to_string());
         let _ = self.events_tx.send(BbbEvent::BreakoutRoomJoined {
@@ -1212,6 +1222,37 @@ impl BbbClient {
     }
 }
 
+/// Normalizes BBB GraphQL resource/join URLs against the active meeting's public `origin`.
+///
+/// In containerized or Kubernetes BigBlueButton 3.0/4.0 deployments, `apps-akka` and `bbb-web`
+/// sometimes emit relative paths (`/bigbluebutton/...`) or internal single-label container
+/// hostnames (`http://bbb-web:8090/bigbluebutton/api/join?...`). Because BBB API checksums sign
+/// only `call + query_string + secret` (never scheme/host/port), rewriting internal container
+/// origins to `origin` makes breakout room joins and presentation downloads work seamlessly.
+fn normalize_bbb_resource_url(raw: &str, origin: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('/') {
+        return format!("{origin}{trimmed}");
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return format!("{origin}/{trimmed}");
+    }
+    if let (Ok(parsed), Ok(base)) = (url::Url::parse(trimmed), url::Url::parse(origin))
+        && let (Some(h), Some(bh)) = (parsed.host_str(), base.host_str())
+        && h != bh
+        && !h.contains('.')
+        && h != "localhost"
+        && h.parse::<std::net::IpAddr>().is_err()
+    {
+        let pq = match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_string(),
+        };
+        return format!("{origin}{pq}");
+    }
+    trimmed.to_string()
+}
+
 async fn handle_graphql_frame(
     frame: &Value,
     events_tx: &broadcast::Sender<BbbEvent>,
@@ -1239,7 +1280,11 @@ async fn handle_graphql_frame(
     }
 
     if msg_type == "error" {
-        warn!(sub_id = id, frame = %frame, "BBB GraphQL error frame");
+        let err_preview = frame
+            .get("payload")
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "error".into());
+        warn!(sub_id = id, error = %err_preview, "BBB GraphQL error frame");
         if let Some(tx) = pending_mutations.lock().await.remove(id) {
             let _ = tx.send(Err(BbbError::GraphQl(frame.to_string())));
             return;
@@ -1810,13 +1855,7 @@ async fn handle_graphql_frame(
                 .get("svgUrl")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|u| {
-                    if u.starts_with("http://") || u.starts_with("https://") {
-                        u.to_string()
-                    } else {
-                        format!("{origin}{u}")
-                    }
-                });
+                .map(|u| normalize_bbb_resource_url(u, origin));
             let session_tok = shared.read().await.session_token.clone();
             let (slide, need_fetch) = {
                 let mut s = shared.write().await;
@@ -1872,8 +1911,19 @@ async fn handle_graphql_frame(
                 let pres_id_bg = pres_id;
                 tokio::spawn(async move {
                     let fetched = match http_bg.get(&fetch_url).send().await {
-                        Ok(resp) if resp.status().is_success() => {
-                            resp.bytes().await.ok().map(|b| b.to_vec())
+                        Ok(mut resp) if resp.status().is_success() => {
+                            const MAX_SLIDE_BYTES: usize = 16 * 1024 * 1024;
+                            let mut buf = Vec::with_capacity(32 * 1024);
+                            let mut ok = true;
+                            while let Ok(Some(chunk)) = resp.chunk().await {
+                                if buf.len() + chunk.len() > MAX_SLIDE_BYTES {
+                                    warn!(url = %log_url, "BBB slide image exceeded 16 MiB cap; dropping");
+                                    ok = false;
+                                    break;
+                                }
+                                buf.extend_from_slice(&chunk);
+                            }
+                            ok.then_some(buf)
                         }
                         Ok(resp) => {
                             warn!(status = %resp.status(), url = %log_url, "Failed to fetch BBB slide image");
@@ -1987,7 +2037,7 @@ async fn handle_graphql_frame(
                 .get("joinURL")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string);
+                .map(|u| normalize_bbb_resource_url(u, origin));
             let participants = r
                 .get("participants")
                 .and_then(Value::as_array)

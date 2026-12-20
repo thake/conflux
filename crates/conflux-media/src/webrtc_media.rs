@@ -3,9 +3,8 @@
 //! and standalone LiveKit Meet).
 
 use crate::audio_dsp::{
-    AudioDspStats, AudioProcessingConfig, DSP_SAMPLE_RATE, SharedAudioProcessing,
-    attach_s16le_mono_48k_denoiser_probe, build_webrtc_dsp, build_webrtc_echo_probe,
-    is_external_processed_audio_source, new_shared_audio_processing,
+    AudioDspStats, AudioProcessingConfig, DSP_SAMPLE_RATE, SharedAudioProcessing, build_webrtc_dsp,
+    build_webrtc_echo_probe, is_external_processed_audio_source, new_shared_audio_processing,
 };
 use crate::effects::SharedBackgroundEffect;
 use crate::error::{MediaError, Result};
@@ -18,9 +17,18 @@ use crate::webrtc::{WebRtcMediaKind, WebRtcOutboundSample};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
+
+/// Process-monotonic 90 kHz video RTP timestamp clock so restarting a `WebRtcVideoSender`
+/// (e.g. toggling camera OFF -> ON or screen share OFF -> ON on a persistent LiveKit/CMS
+/// transceiver) never resets RTP timestamps back to zero or induces SFU clock skew.
+fn monotonic_video_pts_90k() -> u64 {
+    static VIDEO_PTS_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    let epoch = VIDEO_PTS_EPOCH.get_or_init(std::time::Instant::now);
+    (epoch.elapsed().as_nanos() as u64 * 90_000) / 1_000_000_000
+}
 
 /// Live microphone capture -> unified Audio DSP (`webrtcdsp` AEC/AGC/HPF + DeepFilterNet3/RNNoise)
 /// -> Opus 48 kHz encoder -> `str0m` WebRTC outbound channel.
@@ -97,6 +105,7 @@ impl WebRtcMicSender {
         let skip_external = is_external_processed_audio_source(mic_device);
         let dsp_snapshot = audio_dsp.read().map(|g| g.clone()).unwrap_or_default();
         let webrtc_dsp = build_webrtc_dsp(&dsp_snapshot, echo_probe_name, skip_external);
+        let dsp_el_opt = webrtc_dsp.clone();
         if webrtc_dsp.is_some() {
             dsp_stats.webrtcdsp_active.store(true, Ordering::Relaxed);
         }
@@ -170,12 +179,15 @@ impl WebRtcMicSender {
         let mixer_cb = screen_audio_mixer.clone();
 
         // Attach protocol-independent AI speech denoiser (DeepFilterNet3 / RNNoise) on 48 kHz mono PCM
-        attach_s16le_mono_48k_denoiser_probe(
+        // + live dynamic synchronization of upstream `webrtcdsp` properties (`M2`).
+        crate::audio_dsp::attach_s16le_mono_48k_denoiser_probe_with_dsp(
             &caps_post_dsp,
             audio_dsp,
             Arc::clone(&dsp_stats),
             Some(Arc::clone(&muted)),
             skip_external,
+            dsp_el_opt.as_ref(),
+            echo_probe_name.is_some(),
         );
 
         // Measure microphone level right before opusenc (on the cleaned, post-DSP speech stream),
@@ -187,6 +199,16 @@ impl WebRtcMicSender {
                 let screen_audio_on = mixer_probe.is_active();
                 if mic_muted {
                     level_probe.store(0, Ordering::Relaxed);
+                    // Zero raw speech PCM & stamp GAP before `opusenc` whenever muted without
+                    // active screen-audio mixing so muted voice never enters `opusenc` (`M3`).
+                    if !screen_audio_on && let Some(gst::PadProbeData::Buffer(buf)) = &mut info.data
+                    {
+                        let writable = buf.make_mut();
+                        if let Ok(mut map) = writable.map_writable() {
+                            map.as_mut_slice().fill(0);
+                        }
+                        writable.set_flags(gst::BufferFlags::GAP);
+                    }
                 } else if let Some(gst::PadProbeData::Buffer(ref buf)) = info.data
                     && let Ok(map) = buf.map_readable()
                 {
@@ -233,9 +255,12 @@ impl WebRtcMicSender {
                 .build(),
         );
 
+        let start_guard =
+            crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-webrtc-mic-tx");
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| MediaError::Pipeline(format!("WebRTC mic start failed: {e}")))?;
+        start_guard.disarm();
 
         Ok(Self {
             pipeline,
@@ -397,7 +422,6 @@ impl Drop for WebRtcScreenAudioSender {
 pub struct WebRtcAudioPlayer {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
-    pts_ms: AtomicU64,
     muted: Arc<AtomicBool>,
 }
 
@@ -416,6 +440,8 @@ impl WebRtcAudioPlayer {
         echo_probe_name: Option<&str>,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("conflux-webrtc-audio-rx");
+        let start_guard =
+            crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-webrtc-audio-rx");
         let caps = gst::Caps::builder("audio/x-opus")
             .field("channel-mapping-family", 0i32)
             .build();
@@ -493,11 +519,11 @@ impl WebRtcAudioPlayer {
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| MediaError::Pipeline(format!("WebRTC audio rx start failed: {e}")))?;
+        start_guard.disarm();
 
         Ok(Self {
             pipeline,
             appsrc: src,
-            pts_ms: AtomicU64::new(0),
             muted,
         })
     }
@@ -514,10 +540,10 @@ impl WebRtcAudioPlayer {
         if self.muted.load(Ordering::Relaxed) {
             return;
         }
-        let pts = self.pts_ms.fetch_add(20, Ordering::Relaxed);
+        // Leave PTS unset so `appsrc` (`is-live=true, do-timestamp=true`) stamps true pipeline
+        // running-time on arrival (`C1`), preserving exact AEC alignment across DTX/mute gaps.
         let mut buf = gst::Buffer::from_slice(packet);
         if let Some(b) = buf.get_mut() {
-            b.set_pts(gst::ClockTime::from_mseconds(pts));
             b.set_duration(gst::ClockTime::from_mseconds(20));
         }
         let _ = self.appsrc.push_buffer(buf);
@@ -530,12 +556,83 @@ impl Drop for WebRtcAudioPlayer {
     }
 }
 
-/// Live webcam / screen-capture -> optional MediaPipe background effect -> dual branch:
+/// Spatial and bitrate specification for one outbound RFC 8851/8853 simulcast video layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulcastLayerSpec {
+    pub rid: String,
+    pub width: i32,
+    pub height: i32,
+    pub max_bitrate_bps: u32,
+    pub max_fps: i32,
+}
+
+impl SimulcastLayerSpec {
+    /// Standard 3-layer SFU webcam simulcast ladder (`q` = 1/4, `h` = 1/2, `f` = full).
+    pub fn default_webcam_layers(width: i32, height: i32, fps: i32) -> Vec<Self> {
+        let even = |v: i32| ((v.max(64)) / 2) * 2;
+        let fw = even(width);
+        let fh = even(height);
+        let hw = even((fw / 2).max(240));
+        let hh = even((fh / 2).max(180));
+        // Keep quarter-layer >= 176x132 (exact 4:3, multiples of 4) so hardware encoders
+        // (e.g. AMD/Intel VA-API `vah264enc` min 128x128, NVENC min 145x49) link cleanly.
+        let qw = even((fw / 4).max(176));
+        let qh = even((fh / 4).max(132));
+        let top_fps = fps.max(15);
+        vec![
+            Self {
+                rid: "q".to_string(),
+                width: qw,
+                height: qh,
+                max_bitrate_bps: 120_000,
+                max_fps: top_fps.min(15),
+            },
+            Self {
+                rid: "h".to_string(),
+                width: hw,
+                height: hh,
+                max_bitrate_bps: 300_000,
+                max_fps: top_fps,
+            },
+            Self {
+                rid: "f".to_string(),
+                width: fw,
+                height: fh,
+                max_bitrate_bps: 650_000,
+                max_fps: top_fps,
+            },
+        ]
+    }
+}
+
+/// Returns `true` when `CONFLUX_SIMULCAST=0` explicitly disables multi-layer simulcast encoding.
+pub fn is_simulcast_env_disabled() -> bool {
+    matches!(
+        std::env::var("CONFLUX_SIMULCAST").ok().as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+struct SimulcastLayerState {
+    spec: SimulcastLayerSpec,
+    valve: gst::Element,
+    encoder: BuiltVideoEncoder,
+    active: Arc<AtomicBool>,
+    force_kf: Arc<AtomicBool>,
+    awaiting_keyframe: Arc<AtomicBool>,
+    applied_bps: Arc<AtomicU32>,
+    sent_frames: Arc<AtomicU64>,
+}
+
+/// Live webcam / screen-capture -> optional MediaPipe background effect -> multi-branch `tee`:
 /// 1) `gtk4paintablesink` for local PiP preview, and
-/// 2) Hardware or software H.264 / VP8 / VP9 encoder -> `str0m` WebRTC outbound video channel.
+/// 2) Single adaptive encoder OR 2–3 parallel RFC 8851/8853 simulcast encoders (`q` / `h` / `f`)
+///    with automatic BWE congestion layer suspension & keyframe recovery -> `str0m` WebRTC.
 pub struct WebRtcVideoSender {
     pipeline: gst::Pipeline,
     encoder: BuiltVideoEncoder,
+    simulcast_layers: Vec<SimulcastLayerSpec>,
+    layer_states: Vec<Arc<SimulcastLayerState>>,
     preview_sink: Option<gst::Element>,
     sent_frames: Arc<AtomicU64>,
     keyframe_flag: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
@@ -622,12 +719,44 @@ impl WebRtcVideoSender {
         height: i32,
         fps: i32,
     ) -> Result<Self> {
+        Self::start_with_simulcast(
+            source,
+            outbound_tx,
+            media_kind,
+            codec,
+            &[],
+            camera_device,
+            effect,
+            width,
+            height,
+            fps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_simulcast(
+        source: VideoSource,
+        outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
+        media_kind: WebRtcMediaKind,
+        codec: VideoCodec,
+        simulcast_specs: &[SimulcastLayerSpec],
+        camera_device: Option<&str>,
+        effect: Option<SharedBackgroundEffect>,
+        width: i32,
+        height: i32,
+        fps: i32,
+    ) -> Result<Self> {
         let is_screenshare = media_kind == WebRtcMediaKind::ScreenVideo;
+        let use_simulcast =
+            !is_screenshare && simulcast_specs.len() >= 2 && !is_simulcast_env_disabled();
         let pipeline = gst::Pipeline::with_name(if is_screenshare {
             "conflux-webrtc-screen-tx"
         } else {
             "conflux-webrtc-video-tx"
         });
+        let start_guard =
+            crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-webrtc-video-tx");
+        let is_webcam_source = matches!(source, VideoSource::Webcam);
         let is_pipewire_screen = matches!(source, VideoSource::PipeWireNode { .. });
         let src = match source {
             VideoSource::Webcam => platform::make_camera_source(camera_device)?,
@@ -700,80 +829,8 @@ impl WebRtcVideoSender {
             .build()
             .map_err(|_| MediaError::MissingElement("tee".into()))?;
 
-        // Branch 1: HW/SW video encoder -> optional H.264 parser -> appsink -> WebRTC outbound_tx
-        let q_enc = gst::ElementFactory::make("queue")
-            .property_from_str("leaky", "downstream")
-            .property("max-size-buffers", 2u32)
-            .build()
-            .map_err(|_| MediaError::MissingElement("queue".into()))?;
-        let conv_enc = gst::ElementFactory::make("videoconvert")
-            .build()
-            .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
-        let initial_bitrate_bps: u32 = if is_screenshare { 1_200_000 } else { 550_000 };
-        let built_enc = hwaccel::build_video_encoder(
-            codec,
-            initial_bitrate_bps,
-            fps.max(15),
-            hwaccel::is_hw_accel_enabled(),
-        )?;
-        let enc_label = built_enc.display_label();
-        let enc_fmt_caps = gst::Caps::builder("video/x-raw")
-            .field("format", built_enc.input_format)
-            .build();
-        let enc_fmt_filter = gst::ElementFactory::make("capsfilter")
-            .property("caps", &enc_fmt_caps)
-            .build()
-            .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
-        let h264_out_stage = if codec == VideoCodec::H264 {
-            let h264_caps = gst::Caps::builder("video/x-h264")
-                .field("profile", "constrained-baseline")
-                .field("stream-format", "byte-stream")
-                .field("alignment", "au")
-                .build();
-            let cf = gst::ElementFactory::make("capsfilter")
-                .property("caps", &h264_caps)
-                .build()
-                .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
-            // Ensure SPS/PPS are prepended to every IDR frame (critical for HW VA-API/NVENC WebRTC).
-            let parse = gst::ElementFactory::make("h264parse")
-                .property("config-interval", -1i32)
-                .build()
-                .map_err(|_| MediaError::MissingElement("h264parse".into()))?;
-            let out_au_caps = gst::Caps::builder("video/x-h264")
-                .field("stream-format", "byte-stream")
-                .field("alignment", "au")
-                .build();
-            let out_cf = gst::ElementFactory::make("capsfilter")
-                .property("caps", &out_au_caps)
-                .build()
-                .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
-            Some((cf, parse, out_cf))
-        } else {
-            None
-        };
-        let appsink = gst::ElementFactory::make("appsink")
-            .property("sync", false)
-            .property("max-buffers", 4u32)
-            .property("drop", true)
-            .build()
-            .map_err(|_| MediaError::MissingElement("appsink".into()))?
-            .downcast::<gst_app::AppSink>()
-            .map_err(|_| MediaError::Pipeline("video tx sink is not AppSink".into()))?;
-
         pipeline
-            .add_many([
-                &src,
-                &conv_in,
-                &scale,
-                &rate,
-                &rgba_filter,
-                &tee,
-                &q_enc,
-                &conv_enc,
-                &enc_fmt_filter,
-                &built_enc.element,
-                appsink.upcast_ref(),
-            ])
+            .add_many([&src, &conv_in, &scale, &rate, &rgba_filter, &tee])
             .map_err(|e| MediaError::Pipeline(e.to_string()))?;
         // Webcam (`drop-only=true`): drop excess frames BEFORE scaling/CSC, and scale BEFORE CSC.
         // PipeWire screenshare (variable 0/1 fps): scale BEFORE CSC, keep `videorate` after so
@@ -785,35 +842,16 @@ impl WebRtcVideoSender {
         }
         .map_err(|e| MediaError::Pipeline(format!("WebRTC video input link failed: {e}")))?;
 
-        if let Some((ref h264_cf, ref h264_parse, ref out_cf)) = h264_out_stage {
-            pipeline
-                .add_many([h264_cf, h264_parse, out_cf])
-                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-            gst::Element::link_many([
-                &tee,
-                &q_enc,
-                &conv_enc,
-                &enc_fmt_filter,
-                &built_enc.element,
-                h264_cf,
-                h264_parse,
-                out_cf,
-                appsink.upcast_ref(),
-            ])
-            .map_err(|e| MediaError::Pipeline(format!("WebRTC H.264 branch link failed: {e}")))?;
-        } else {
-            gst::Element::link_many([
-                &tee,
-                &q_enc,
-                &conv_enc,
-                &enc_fmt_filter,
-                &built_enc.element,
-                appsink.upcast_ref(),
-            ])
-            .map_err(|e| MediaError::Pipeline(format!("WebRTC video branch link failed: {e}")))?;
-        }
+        let sent_frames = Arc::new(AtomicU64::new(0));
+        let keyframe_flag: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let initial_bitrate_bps: u32 = if is_screenshare { 1_200_000 } else { 550_000 };
+        let applied_bitrate_bps = Arc::new(AtomicU32::new(initial_bitrate_bps));
 
-        // Branch 2 (optional): GTK4 paintable sink for live local PiP preview (webcam only)
+        // Optional GTK4 paintable sink branch for live local PiP preview (webcam only, mirrored
+        // horizontally for physical webcam sources while keeping outbound video un-mirrored).
         let preview_sink = if !is_pipewire_screen
             && !is_screenshare
             && let Ok(gtk_sink) = gst::ElementFactory::make("gtk4paintablesink")
@@ -825,115 +863,540 @@ impl WebRtcVideoSender {
                 .build()
             && let Ok(conv_prev) = gst::ElementFactory::make("videoconvert").build()
         {
-            let _ = pipeline.add_many([&q_prev, &conv_prev, &gtk_sink]);
-            if gst::Element::link_many([&tee, &q_prev, &conv_prev, &gtk_sink]).is_ok() {
-                Some(gtk_sink)
+            if is_webcam_source
+                && let Ok(flip) = gst::ElementFactory::make("videoflip")
+                    .property_from_str("video-direction", "horiz")
+                    .build()
+            {
+                let _ = pipeline.add_many([&q_prev, &conv_prev, &flip, &gtk_sink]);
+                if gst::Element::link_many([&tee, &q_prev, &conv_prev, &flip, &gtk_sink]).is_ok() {
+                    Some(gtk_sink)
+                } else {
+                    None
+                }
             } else {
-                None
+                let _ = pipeline.add_many([&q_prev, &conv_prev, &gtk_sink]);
+                if gst::Element::link_many([&tee, &q_prev, &conv_prev, &gtk_sink]).is_ok() {
+                    Some(gtk_sink)
+                } else {
+                    None
+                }
             }
         } else {
             None
         };
 
-        let sent_frames = Arc::new(AtomicU64::new(0));
-        let sent_cb = Arc::clone(&sent_frames);
-        let keyframe_flag: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let keyframe_cb = Arc::clone(&keyframe_flag);
-        let quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let quality_cb = Arc::clone(&quality);
-        let applied_bitrate_bps = Arc::new(AtomicU32::new(initial_bitrate_bps));
-        let applied_br_cb = Arc::clone(&applied_bitrate_bps);
-        let enc_cb = built_enc.clone();
-        let rate_cb = rate.clone();
-        let bus_cb = pipeline.bus();
-        let frame_ms = (1000 / fps.max(1)) as u32;
-        appsink.set_callbacks(
-            gst_app::AppSinkCallbacks::builder()
-                .new_sample(move |sink| {
-                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
-                    let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
-                    let bytes = map.as_slice();
-                    let n = sent_cb.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 {
-                        tracing::info!(
-                            encoder = %enc_cb.display_label(),
-                            bytes = bytes.len(),
-                            "WebRtcVideoSender encoded first frame"
-                        );
-                    }
-                    // Apply live adaptive bitrate & framerate updates from str0m BWE (TWCC / REMB)
-                    if let Ok(guard) = quality_cb.try_lock()
-                        && let Some(ref q) = *guard
-                    {
-                        let raw_target = q.target_bps();
-                        let desired = if is_screenshare {
-                            raw_target.clamp(150_000, 2_500_000)
-                        } else {
-                            raw_target.clamp(100_000, 1_500_000)
-                        };
-                        let cur = applied_br_cb.load(Ordering::Relaxed);
-                        if desired.abs_diff(cur) >= (cur / 20).max(15_000) {
-                            enc_cb.set_bitrate_bps(desired);
-                            if !is_pipewire_screen && !is_screenshare {
-                                let target_fps = q.tier().recommended_cam_fps().min(fps.max(5));
-                                rate_cb.set_property("max-rate", target_fps);
+        let mut layer_states: Vec<Arc<SimulcastLayerState>> = Vec::new();
+        let mut active_simulcast_specs: Vec<SimulcastLayerSpec> = Vec::new();
+        let primary_encoder: BuiltVideoEncoder;
+
+        if use_simulcast {
+            // Multi-layer RFC 8851/8853 Simulcast (`q` / `h` / `f`):
+            // Camera capture + background blur/virtual-bg run ONCE upstream of `tee`,
+            // then fan out into parallel spatial/bitrate encoder branches.
+            let mut appsinks_and_layers: Vec<(gst_app::AppSink, usize)> = Vec::new();
+            let mut top_enc: Option<BuiltVideoEncoder> = None;
+
+            for (idx, spec) in simulcast_specs.iter().cloned().enumerate() {
+                let q_enc = gst::ElementFactory::make("queue")
+                    .property_from_str("leaky", "downstream")
+                    .property("max-size-buffers", 2u32)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("queue".into()))?;
+                // Upstream valve (`M5`) stops scaling/CSC/encoding completely whenever BWE
+                // suspends a higher spatial layer (`h` or `f`)!
+                let valve = gst::ElementFactory::make("valve")
+                    .property("drop", false)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("valve".into()))?;
+                let layer_rate = gst::ElementFactory::make("videorate")
+                    .property("drop-only", true)
+                    .property("max-rate", spec.max_fps.max(5))
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("videorate".into()))?;
+                let layer_scale = gst::ElementFactory::make("videoscale")
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("videoscale".into()))?;
+                let conv_enc = gst::ElementFactory::make("videoconvert")
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
+                let init_layer_bps = match idx {
+                    0 => 85_000.min(spec.max_bitrate_bps),
+                    1 => 165_000.min(spec.max_bitrate_bps),
+                    _ => 300_000.min(spec.max_bitrate_bps),
+                };
+                // Hardware encoders (e.g. VA-API min 128x128, NVENC min 145x49) reject tiny
+                // sub-128px dimensions; fall back to CPU for any custom sub-128px layer.
+                let allow_hw_for_layer =
+                    hwaccel::is_hw_accel_enabled() && spec.width >= 128 && spec.height >= 128;
+                let built_enc = hwaccel::build_video_encoder(
+                    codec,
+                    init_layer_bps,
+                    spec.max_fps.max(10),
+                    allow_hw_for_layer,
+                )?;
+                let enc_fmt_caps = gst::Caps::builder("video/x-raw")
+                    .field("format", built_enc.input_format)
+                    .field("width", spec.width)
+                    .field("height", spec.height)
+                    .build();
+                let enc_fmt_filter = gst::ElementFactory::make("capsfilter")
+                    .property("caps", &enc_fmt_caps)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+                let appsink = gst::ElementFactory::make("appsink")
+                    .property("sync", false)
+                    .property("max-buffers", 4u32)
+                    .property("drop", true)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("appsink".into()))?
+                    .downcast::<gst_app::AppSink>()
+                    .map_err(|_| MediaError::Pipeline("simulcast sink is not AppSink".into()))?;
+
+                pipeline
+                    .add_many([
+                        &q_enc,
+                        &valve,
+                        &layer_rate,
+                        &layer_scale,
+                        &conv_enc,
+                        &enc_fmt_filter,
+                        &built_enc.element,
+                        appsink.upcast_ref(),
+                    ])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+
+                if codec == VideoCodec::H264 {
+                    let h264_caps = gst::Caps::builder("video/x-h264")
+                        .field("profile", "constrained-baseline")
+                        .field("stream-format", "byte-stream")
+                        .field("alignment", "au")
+                        .build();
+                    let h264_cf = gst::ElementFactory::make("capsfilter")
+                        .property("caps", &h264_caps)
+                        .build()
+                        .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+                    let h264_parse = gst::ElementFactory::make("h264parse")
+                        .property("config-interval", -1i32)
+                        .build()
+                        .map_err(|_| MediaError::MissingElement("h264parse".into()))?;
+                    let out_au_caps = gst::Caps::builder("video/x-h264")
+                        .field("stream-format", "byte-stream")
+                        .field("alignment", "au")
+                        .build();
+                    let out_cf = gst::ElementFactory::make("capsfilter")
+                        .property("caps", &out_au_caps)
+                        .build()
+                        .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+                    pipeline
+                        .add_many([&h264_cf, &h264_parse, &out_cf])
+                        .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                    gst::Element::link_many([
+                        &tee,
+                        &q_enc,
+                        &valve,
+                        &layer_rate,
+                        &layer_scale,
+                        &conv_enc,
+                        &enc_fmt_filter,
+                        &built_enc.element,
+                        &h264_cf,
+                        &h264_parse,
+                        &out_cf,
+                        appsink.upcast_ref(),
+                    ])
+                    .map_err(|e| {
+                        MediaError::Pipeline(format!(
+                            "WebRTC H.264 simulcast layer '{}' link failed: {e}",
+                            spec.rid
+                        ))
+                    })?;
+                } else {
+                    gst::Element::link_many([
+                        &tee,
+                        &q_enc,
+                        &valve,
+                        &layer_rate,
+                        &layer_scale,
+                        &conv_enc,
+                        &enc_fmt_filter,
+                        &built_enc.element,
+                        appsink.upcast_ref(),
+                    ])
+                    .map_err(|e| {
+                        MediaError::Pipeline(format!(
+                            "WebRTC simulcast layer '{}' link failed: {e}",
+                            spec.rid
+                        ))
+                    })?;
+                }
+
+                top_enc = Some(built_enc.clone());
+                active_simulcast_specs.push(spec.clone());
+                layer_states.push(Arc::new(SimulcastLayerState {
+                    applied_bps: Arc::new(AtomicU32::new(init_layer_bps)),
+                    spec,
+                    valve,
+                    encoder: built_enc,
+                    active: Arc::new(AtomicBool::new(true)),
+                    force_kf: Arc::new(AtomicBool::new(false)),
+                    awaiting_keyframe: Arc::new(AtomicBool::new(false)),
+                    sent_frames: Arc::new(AtomicU64::new(0)),
+                }));
+                appsinks_and_layers.push((appsink, idx));
+            }
+
+            primary_encoder = top_enc.expect("simulcast has >= 2 layers");
+            let all_layers = Arc::new(layer_states.clone());
+
+            for (appsink, idx) in appsinks_and_layers {
+                let layer = Arc::clone(&all_layers[idx]);
+                let all_layers_cb = Arc::clone(&all_layers);
+                let out_tx_cb = outbound_tx.clone();
+                let sent_base_cb = Arc::clone(&sent_frames);
+                let keyframe_cb = Arc::clone(&keyframe_flag);
+                let quality_cb = Arc::clone(&quality);
+                let applied_top_cb = Arc::clone(&applied_bitrate_bps);
+                let bus_cb = pipeline.bus();
+                let frame_ms = (1000 / layer.spec.max_fps.max(1)) as u32;
+                let is_base_layer = idx == 0;
+
+                appsink.set_callbacks(
+                    gst_app::AppSinkCallbacks::builder()
+                        .new_sample(move |sink| {
+                            let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+
+                            // Fan out remote PLI/FIR keyframe requests to EVERY simulcast layer!
+                            if let Ok(guard) = keyframe_cb.try_lock()
+                                && let Some(ref flag) = *guard
+                                && flag.swap(false, Ordering::Relaxed)
+                            {
+                                for l in all_layers_cb.iter() {
+                                    l.force_kf.store(true, Ordering::Relaxed);
+                                }
                             }
-                            applied_br_cb.store(desired, Ordering::Relaxed);
+
+                            // Base layer (`q`, idx 0) drives BWE layer suspension + budget partitioning (`C2.1`)
+                            if is_base_layer
+                                && let Ok(guard) = quality_cb.try_lock()
+                                && let Some(ref q) = *guard
+                            {
+                                let raw_target = q.target_bps().clamp(80_000, 1_500_000);
+                                let mut should_enable: Vec<bool> =
+                                    Vec::with_capacity(all_layers_cb.len());
+                                for (li, l) in all_layers_cb.iter().enumerate() {
+                                    let was_active = l.active.load(Ordering::Relaxed);
+                                    let en = match li {
+                                        0 => true,
+                                        1 => {
+                                            if was_active {
+                                                raw_target >= 210_000
+                                            } else {
+                                                raw_target >= 250_000
+                                            }
+                                        }
+                                        _ => {
+                                            if was_active {
+                                                raw_target >= 460_000
+                                            } else {
+                                                raw_target >= 520_000
+                                            }
+                                        }
+                                    };
+                                    should_enable.push(en);
+                                }
+                                let active_cnt = should_enable.iter().filter(|&&b| b).count();
+                                let mut total_active_bps: u32 = 0;
+
+                                for (li, l) in all_layers_cb.iter().enumerate() {
+                                    let was_active = l.active.load(Ordering::Relaxed);
+                                    let should_be_active = should_enable[li];
+                                    if should_be_active != was_active {
+                                        l.active.store(should_be_active, Ordering::Relaxed);
+                                        l.valve.set_property("drop", !should_be_active);
+                                        if should_be_active {
+                                            l.awaiting_keyframe.store(true, Ordering::Relaxed);
+                                            l.force_kf.store(true, Ordering::Relaxed);
+                                            let _ = l.encoder.force_keyframe();
+                                        }
+                                        tracing::info!(
+                                            rid = %l.spec.rid,
+                                            active = should_be_active,
+                                            bwe_target_kbps = raw_target / 1000,
+                                            "Simulcast BWE updated layer active state"
+                                        );
+                                    }
+                                    if should_be_active {
+                                        // Partition `raw_target` across active layers so
+                                        // `sum(layer_bps) <= raw_target` (eliminating 2x link overshoot).
+                                        let share = match (active_cnt, li) {
+                                            (1, _) => raw_target,
+                                            (2, 0) => raw_target * 30 / 100,
+                                            (2, _) => raw_target.saturating_sub(total_active_bps),
+                                            (_, 0) => raw_target * 15 / 100,
+                                            (_, 1) => raw_target * 30 / 100,
+                                            _ => raw_target.saturating_sub(total_active_bps),
+                                        };
+                                        let min_bps = match li {
+                                            0 => 60_000,
+                                            1 => 120_000,
+                                            _ => 220_000,
+                                        };
+                                        let desired = share.clamp(min_bps, l.spec.max_bitrate_bps);
+                                        let cur = l.applied_bps.load(Ordering::Relaxed);
+                                        if desired.abs_diff(cur) >= (cur / 20).max(12_000) {
+                                            l.encoder.set_bitrate_bps(desired);
+                                            l.applied_bps.store(desired, Ordering::Relaxed);
+                                        }
+                                        total_active_bps = total_active_bps
+                                            .saturating_add(l.applied_bps.load(Ordering::Relaxed));
+                                    }
+                                }
+                                applied_top_cb.store(total_active_bps, Ordering::Relaxed);
+                            }
+
+                            if !layer.active.load(Ordering::Relaxed) {
+                                return Ok(gst::FlowSuccess::Ok);
+                            }
+
+                            if layer.force_kf.swap(false, Ordering::Relaxed) {
+                                let _ = layer.encoder.force_keyframe();
+                            }
+
+                            let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                            // After resuming a suspended layer (`C3.2`), drop any stale buffered
+                            // delta P-frames until the encoder emits a clean IDR keyframe!
+                            if layer.awaiting_keyframe.load(Ordering::Relaxed) {
+                                let is_delta = buf.flags().contains(gst::BufferFlags::DELTA_UNIT);
+                                if is_delta {
+                                    let _ = layer.encoder.force_keyframe();
+                                    return Ok(gst::FlowSuccess::Ok);
+                                }
+                                layer.awaiting_keyframe.store(false, Ordering::Relaxed);
+                            }
+                            let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
+                            let bytes = map.as_slice();
+                            let ln = layer.sent_frames.fetch_add(1, Ordering::Relaxed) + 1;
+                            if is_base_layer {
+                                sent_base_cb.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let _ = &bus_cb;
+                            if ln == 1 {
+                                tracing::info!(
+                                    rid = %layer.spec.rid,
+                                    width = layer.spec.width,
+                                    height = layer.spec.height,
+                                    kbps = layer.applied_bps.load(Ordering::Relaxed) / 1000,
+                                    encoder = %layer.encoder.display_label(),
+                                    bytes = bytes.len(),
+                                    "WebRtcVideoSender encoded first simulcast layer frame"
+                                );
+                            }
+                            let rtp_pts_90k = monotonic_video_pts_90k();
+                            if out_tx_cb
+                                .try_send(WebRtcOutboundSample::video_with_rid_and_pts(
+                                    media_kind,
+                                    codec,
+                                    layer.spec.rid.clone(),
+                                    bytes.to_vec(),
+                                    frame_ms,
+                                    rtp_pts_90k,
+                                ))
+                                .is_err()
+                            {
+                                layer.force_kf.store(true, Ordering::Relaxed);
+                            }
+                            Ok(gst::FlowSuccess::Ok)
+                        })
+                        .build(),
+                );
+            }
+        } else {
+            // Single-layer adaptive encoder branch (screen share, MCU/non-simulcast SFU, or disabled)
+            let q_enc = gst::ElementFactory::make("queue")
+                .property_from_str("leaky", "downstream")
+                .property("max-size-buffers", 2u32)
+                .build()
+                .map_err(|_| MediaError::MissingElement("queue".into()))?;
+            let conv_enc = gst::ElementFactory::make("videoconvert")
+                .build()
+                .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
+            let built_enc = hwaccel::build_video_encoder(
+                codec,
+                initial_bitrate_bps,
+                fps.max(15),
+                hwaccel::is_hw_accel_enabled(),
+            )?;
+            let enc_fmt_caps = gst::Caps::builder("video/x-raw")
+                .field("format", built_enc.input_format)
+                .build();
+            let enc_fmt_filter = gst::ElementFactory::make("capsfilter")
+                .property("caps", &enc_fmt_caps)
+                .build()
+                .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+            let h264_out_stage = if codec == VideoCodec::H264 {
+                let h264_caps = gst::Caps::builder("video/x-h264")
+                    .field("profile", "constrained-baseline")
+                    .field("stream-format", "byte-stream")
+                    .field("alignment", "au")
+                    .build();
+                let cf = gst::ElementFactory::make("capsfilter")
+                    .property("caps", &h264_caps)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+                let parse = gst::ElementFactory::make("h264parse")
+                    .property("config-interval", -1i32)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("h264parse".into()))?;
+                let out_au_caps = gst::Caps::builder("video/x-h264")
+                    .field("stream-format", "byte-stream")
+                    .field("alignment", "au")
+                    .build();
+                let out_cf = gst::ElementFactory::make("capsfilter")
+                    .property("caps", &out_au_caps)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+                Some((cf, parse, out_cf))
+            } else {
+                None
+            };
+            let appsink = gst::ElementFactory::make("appsink")
+                .property("sync", false)
+                .property("max-buffers", 4u32)
+                .property("drop", true)
+                .build()
+                .map_err(|_| MediaError::MissingElement("appsink".into()))?
+                .downcast::<gst_app::AppSink>()
+                .map_err(|_| MediaError::Pipeline("video tx sink is not AppSink".into()))?;
+
+            pipeline
+                .add_many([
+                    &q_enc,
+                    &conv_enc,
+                    &enc_fmt_filter,
+                    &built_enc.element,
+                    appsink.upcast_ref(),
+                ])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+
+            if let Some((ref h264_cf, ref h264_parse, ref out_cf)) = h264_out_stage {
+                pipeline
+                    .add_many([h264_cf, h264_parse, out_cf])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                gst::Element::link_many([
+                    &tee,
+                    &q_enc,
+                    &conv_enc,
+                    &enc_fmt_filter,
+                    &built_enc.element,
+                    h264_cf,
+                    h264_parse,
+                    out_cf,
+                    appsink.upcast_ref(),
+                ])
+                .map_err(|e| {
+                    MediaError::Pipeline(format!("WebRTC H.264 branch link failed: {e}"))
+                })?;
+            } else {
+                gst::Element::link_many([
+                    &tee,
+                    &q_enc,
+                    &conv_enc,
+                    &enc_fmt_filter,
+                    &built_enc.element,
+                    appsink.upcast_ref(),
+                ])
+                .map_err(|e| {
+                    MediaError::Pipeline(format!("WebRTC video branch link failed: {e}"))
+                })?;
+            }
+
+            let sent_cb = Arc::clone(&sent_frames);
+            let keyframe_cb = Arc::clone(&keyframe_flag);
+            let quality_cb = Arc::clone(&quality);
+            let applied_br_cb = Arc::clone(&applied_bitrate_bps);
+            let enc_cb = built_enc.clone();
+            let rate_cb = rate.clone();
+            let bus_cb = pipeline.bus();
+            let frame_ms = (1000 / fps.max(1)) as u32;
+            primary_encoder = built_enc;
+
+            appsink.set_callbacks(
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |sink| {
+                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                        let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                        let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
+                        let bytes = map.as_slice();
+                        let n = sent_cb.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n == 1 {
                             tracing::info!(
-                                encoder = %enc_cb.element_name,
-                                hw = enc_cb.is_hardware,
-                                prev_kbps = cur / 1000,
-                                new_kbps = desired / 1000,
-                                tier = q.tier().label(),
-                                is_screenshare,
-                                "WebRtcVideoSender adapted live encoder target bitrate"
+                                encoder = %enc_cb.display_label(),
+                                bytes = bytes.len(),
+                                "WebRtcVideoSender encoded first frame"
                             );
                         }
-                    }
-                    // Honor remote PLI/FIR keyframe requests immediately via GstForceKeyUnit
-                    if let Ok(guard) = keyframe_cb.try_lock()
-                        && let Some(ref flag) = *guard
-                        && flag.swap(false, Ordering::Relaxed)
-                    {
-                        let sent = enc_cb.force_keyframe();
-                        tracing::info!(
-                            sent,
-                            encoder = %enc_cb.element_name,
-                            frame_num = n,
-                            "WebRtcVideoSender forced keyframe (PLI/FIR)"
-                        );
-                    }
-                    let _ = outbound_tx.try_send(WebRtcOutboundSample::video(
-                        media_kind,
-                        codec,
-                        bytes.to_vec(),
-                        frame_ms,
-                    ));
-                    if n.is_multiple_of(100)
-                        && let Some(ref bus) = bus_cb
-                    {
-                        while let Some(msg) = bus.pop_filtered(&[
-                            gst::MessageType::Error,
-                            gst::MessageType::Warning,
-                        ]) {
-                            match msg.view() {
-                                gst::MessageView::Error(e) => {
-                                    tracing::error!(error = %e.error(), debug = ?e.debug(), "WebRtcVideoSender GStreamer bus error");
+                        if let Ok(guard) = quality_cb.try_lock()
+                            && let Some(ref q) = *guard
+                        {
+                            let raw_target = q.target_bps();
+                            let desired = if is_screenshare {
+                                raw_target.clamp(150_000, 2_500_000)
+                            } else {
+                                raw_target.clamp(100_000, 1_500_000)
+                            };
+                            let cur = applied_br_cb.load(Ordering::Relaxed);
+                            if desired.abs_diff(cur) >= (cur / 20).max(15_000) {
+                                enc_cb.set_bitrate_bps(desired);
+                                if !is_pipewire_screen && !is_screenshare {
+                                    let target_fps = q.tier().recommended_cam_fps().min(fps.max(5));
+                                    rate_cb.set_property("max-rate", target_fps);
                                 }
-                                gst::MessageView::Warning(w) => {
-                                    tracing::warn!(warning = %w.error(), debug = ?w.debug(), "WebRtcVideoSender GStreamer bus warning");
-                                }
-                                _ => {}
+                                applied_br_cb.store(desired, Ordering::Relaxed);
+                                tracing::info!(
+                                    encoder = %enc_cb.element_name,
+                                    hw = enc_cb.is_hardware,
+                                    prev_kbps = cur / 1000,
+                                    new_kbps = desired / 1000,
+                                    tier = q.tier().label(),
+                                    is_screenshare,
+                                    "WebRtcVideoSender adapted live encoder target bitrate"
+                                );
                             }
                         }
-                    }
-                    Ok(gst::FlowSuccess::Ok)
-                })
-                .build(),
-        );
+                        if let Ok(guard) = keyframe_cb.try_lock()
+                            && let Some(ref flag) = *guard
+                            && flag.swap(false, Ordering::Relaxed)
+                        {
+                            let sent = enc_cb.force_keyframe();
+                            tracing::info!(
+                                sent,
+                                encoder = %enc_cb.element_name,
+                                frame_num = n,
+                                "WebRtcVideoSender forced keyframe (PLI/FIR)"
+                            );
+                        }
+                        let rtp_pts_90k = monotonic_video_pts_90k();
+                        if outbound_tx
+                            .try_send(WebRtcOutboundSample::video_with_pts(
+                                media_kind,
+                                codec,
+                                bytes.to_vec(),
+                                frame_ms,
+                                rtp_pts_90k,
+                            ))
+                            .is_err()
+                        {
+                            let _ = enc_cb.force_keyframe();
+                        }
+                        let _ = &bus_cb;
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build(),
+            );
+        }
+
+        let enc_label = primary_encoder.display_label();
 
         pipeline
             .set_state(gst::State::Playing)
@@ -953,17 +1416,50 @@ impl WebRtcVideoSender {
             }
         }
 
-        tracing::info!(encoder = %enc_label, is_screenshare, "Started WebRtcVideoSender");
+        start_guard.disarm();
+        tracing::info!(
+            encoder = %enc_label,
+            is_screenshare,
+            simulcast_layers = active_simulcast_specs.len(),
+            "Started WebRtcVideoSender"
+        );
 
         Ok(Self {
             pipeline,
-            encoder: built_enc,
+            encoder: primary_encoder,
+            simulcast_layers: active_simulcast_specs,
+            layer_states,
             preview_sink,
             sent_frames,
             keyframe_flag,
             quality,
             applied_bitrate_bps,
         })
+    }
+
+    pub fn is_simulcast(&self) -> bool {
+        self.layer_states.len() >= 2
+    }
+
+    pub fn simulcast_layer_specs(&self) -> &[SimulcastLayerSpec] {
+        &self.simulcast_layers
+    }
+
+    /// Returns the RIDs of currently active (unsuspended by BWE) simulcast layers.
+    pub fn active_simulcast_rids(&self) -> Vec<String> {
+        self.layer_states
+            .iter()
+            .filter(|l| l.active.load(Ordering::Relaxed))
+            .map(|l| l.spec.rid.clone())
+            .collect()
+    }
+
+    /// Returns `(rid, sent_frames)` for each configured simulcast layer (`q`, `h`, `f`).
+    pub fn layer_sent_frames(&self) -> Vec<(String, u64)> {
+        self.layer_states
+            .iter()
+            .map(|l| (l.spec.rid.clone(), l.sent_frames.load(Ordering::Relaxed)))
+            .collect()
     }
 
     pub fn codec(&self) -> VideoCodec {
@@ -999,7 +1495,14 @@ impl WebRtcVideoSender {
     }
 
     pub fn force_keyframe(&self) {
-        let _ = self.encoder.force_keyframe();
+        if self.layer_states.is_empty() {
+            let _ = self.encoder.force_keyframe();
+        } else {
+            for l in &self.layer_states {
+                l.force_kf.store(true, Ordering::Relaxed);
+                let _ = l.encoder.force_keyframe();
+            }
+        }
     }
 
     pub fn preview_sink_element(&self) -> Option<&gst::Element> {
@@ -1023,7 +1526,6 @@ pub struct WebRtcVideoDecoderTile {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
     sink: gst::Element,
-    pts_ms: AtomicU64,
     decoder_name: String,
     is_hardware_decoder: bool,
 }
@@ -1031,6 +1533,8 @@ pub struct WebRtcVideoDecoderTile {
 impl WebRtcVideoDecoderTile {
     pub fn start(codec: &str) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("conflux-webrtc-video-rx");
+        let start_guard =
+            crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-webrtc-video-rx");
         let parsed_codec = VideoCodec::from_sdp_name(codec);
         let caps_str = match parsed_codec {
             VideoCodec::H264 => "video/x-h264,stream-format=byte-stream,alignment=au",
@@ -1062,6 +1566,7 @@ impl WebRtcVideoDecoderTile {
             .build()
             .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
         let sink = gst::ElementFactory::make("gtk4paintablesink")
+            .property("sync", false)
             .build()
             .map_err(|_| MediaError::MissingElement("gtk4paintablesink".into()))?;
 
@@ -1084,6 +1589,7 @@ impl WebRtcVideoDecoderTile {
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| MediaError::Pipeline(format!("WebRTC video rx start failed: {e}")))?;
+        start_guard.disarm();
 
         tracing::info!(decoder = %dec_label, "Started WebRtcVideoDecoderTile");
 
@@ -1091,7 +1597,6 @@ impl WebRtcVideoDecoderTile {
             pipeline,
             appsrc: src,
             sink,
-            pts_ms: AtomicU64::new(0),
             decoder_name,
             is_hardware_decoder,
         })
@@ -1106,12 +1611,9 @@ impl WebRtcVideoDecoderTile {
     }
 
     pub fn push_frame<T: AsRef<[u8]> + Send + 'static>(&self, frame: T) {
-        let pts = self.pts_ms.fetch_add(40, Ordering::Relaxed);
-        let mut buf = gst::Buffer::from_slice(frame);
-        if let Some(b) = buf.get_mut() {
-            b.set_pts(gst::ClockTime::from_mseconds(pts));
-            b.set_duration(gst::ClockTime::from_mseconds(40));
-        }
+        // Leave PTS unset so `appsrc` (`is-live=true, do-timestamp=true`) stamps real arrival
+        // running-time and `gtk4paintablesink` (`sync=false`) renders immediately (`C1`).
+        let buf = gst::Buffer::from_slice(frame);
         let _ = self.appsrc.push_buffer(buf);
     }
 

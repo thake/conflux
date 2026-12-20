@@ -4,6 +4,7 @@ pub mod devices;
 pub mod effects;
 pub mod error;
 pub mod hwaccel;
+pub(crate) mod pipeline;
 pub mod platform;
 pub mod quality;
 pub mod rdp_sharer;
@@ -53,8 +54,8 @@ pub use srtp_transport::{
 pub use turn::{TurnAllocation, TurnServerConfig, TurnTransport};
 pub use video::{VideoPipeline, VideoSource};
 pub use webrtc_media::{
-    WebRtcAudioPlayer, WebRtcMicSender, WebRtcScreenAudioSender, WebRtcVideoDecoderTile,
-    WebRtcVideoSender,
+    SimulcastLayerSpec, WebRtcAudioPlayer, WebRtcMicSender, WebRtcScreenAudioSender,
+    WebRtcVideoDecoderTile, WebRtcVideoSender, is_simulcast_env_disabled,
 };
 
 /// Summary of required and optional GStreamer runtime plugins for Skype for Business media.

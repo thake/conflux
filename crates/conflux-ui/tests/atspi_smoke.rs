@@ -225,7 +225,42 @@ def main():
                     )
         print("[atspi] Verified all 7 Background radio buttons & default CHECKED state")
 
-        # 6. Switch back to Audio & Video tab via AT-SPI
+        # 6. Switch to Shortcuts & Notifications tabs via AT-SPI and verify accessible controls
+        shortcuts_tab = wait_for(
+            "Shortcuts page tab",
+            lambda: find_node(
+                settings_win, name="Shortcuts", role="page tab", clickable=True
+            ),
+            timeout=5.0,
+            debug_root=settings_win,
+        )
+        click_accessible(shortcuts_tab, "Shortcuts")
+        wait_for(
+            "Reset to Defaults button in Shortcuts tab",
+            lambda: find_node(settings_win, name="Reset to Defaults", role="button"),
+            timeout=5.0,
+            debug_root=settings_win,
+        )
+        print("[atspi] Verified 'Shortcuts' tab & 'Reset to Defaults' button via AT-SPI")
+
+        notif_tab = wait_for(
+            "Notifications page tab",
+            lambda: find_node(
+                settings_win, name="Notifications", role="page tab", clickable=True
+            ),
+            timeout=5.0,
+            debug_root=settings_win,
+        )
+        click_accessible(notif_tab, "Notifications")
+        wait_for(
+            "Test Sound button in Notifications tab",
+            lambda: find_node(settings_win, name_contains="Test", role="button"),
+            timeout=5.0,
+            debug_root=settings_win,
+        )
+        print("[atspi] Verified 'Notifications' tab controls via AT-SPI")
+
+        # 7. Switch back to Audio & Video tab via AT-SPI
         av_tab = wait_for(
             "Audio & Video page tab",
             lambda: find_node(
