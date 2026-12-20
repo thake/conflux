@@ -58,8 +58,9 @@ pub use srtp_transport::{
 pub use turn::{TurnAllocation, TurnServerConfig, TurnTransport};
 pub use video::{VideoPipeline, VideoSource};
 pub use webrtc_media::{
-    SimulcastLayerSpec, WebRtcAudioPlayer, WebRtcMicSender, WebRtcScreenAudioSender,
-    WebRtcVideoDecoderTile, WebRtcVideoSender, is_simulcast_env_disabled,
+    SIMULCAST_MASK_ALL, SIMULCAST_MASK_F, SIMULCAST_MASK_H, SIMULCAST_MASK_Q, SimulcastLayerSpec,
+    WebRtcAudioPlayer, WebRtcMicSender, WebRtcScreenAudioSender, WebRtcVideoDecoderTile,
+    WebRtcVideoSender, is_simulcast_env_disabled, sfu_mask_allows_layer,
 };
 
 /// Summary of required and optional GStreamer runtime plugins for Skype for Business media.

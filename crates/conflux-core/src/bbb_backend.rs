@@ -700,6 +700,7 @@ impl BbbBackend {
         let quality = session.quality();
         let negotiated_video_codec = session.negotiated_video_codec_rx();
         let negotiated_simulcast_rids = session.negotiated_simulcast_rids_rx();
+        let sfu_subscribed_simulcast_mask = session.sfu_subscribed_mask();
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
         let mut lk_events = session.client.subscribe();
         let lk_events_tx = self.events_tx.clone();
@@ -975,6 +976,7 @@ impl BbbBackend {
             quality,
             negotiated_video_codec,
             negotiated_simulcast_rids,
+            sfu_subscribed_simulcast_mask,
             screen_audio_mode: ScreenAudioMode::DedicatedTrack,
         })
     }
@@ -2204,6 +2206,9 @@ impl BbbBackend {
         }
 
         let (_, negotiated_simulcast_rids) = tokio::sync::watch::channel(Vec::new());
+        let sfu_subscribed_simulcast_mask = Arc::new(std::sync::atomic::AtomicU8::new(
+            conflux_media::SIMULCAST_MASK_ALL,
+        ));
         Ok(ConferenceMediaBridge {
             outbound_tx,
             inbound_rx,
@@ -2214,6 +2219,7 @@ impl BbbBackend {
             quality,
             negotiated_video_codec,
             negotiated_simulcast_rids,
+            sfu_subscribed_simulcast_mask,
             screen_audio_mode: ScreenAudioMode::DedicatedTrack,
         })
     }

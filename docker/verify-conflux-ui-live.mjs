@@ -336,10 +336,17 @@ for (const target of targets) {
       )
     );
 
-    const browserSeesChat = await bTab.evalJs(`document.body.innerText.includes("Hello from REAL Conflux GTK4 (${target})!")`);
+    let browserSeesChat = false;
+    let mChat = mCam;
+    for (let i = 0; i < 8; i++) {
+      browserSeesChat = await bTab.evalJs(`document.body.innerText.includes("Hello from REAL Conflux GTK4 (${target})!")`);
+      mChat = readMetrics(runDir) || mCam;
+      if (browserSeesChat && (mChat?.chatCount || 0) >= 1) break;
+      await sleep(400);
+    }
     check(
       "U3. Real GTK4 Chat send delivers message to BBB Browser Public Chat & displays in GTK4 chat list",
-      Boolean(browserSeesChat && (mCam?.chatCount || 0) >= 1)
+      Boolean(browserSeesChat && (mChat?.chatCount || 0) >= 1)
     );
 
     // U3b. Verify live BBB Read-Only Presentation slide (`default.pdf` SVG) rendered on GTK4 stage + Speaker Mute & HW-Accel CPU fallback toggles

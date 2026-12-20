@@ -345,6 +345,7 @@ impl MeetingBackend for LiveKitBackend {
         let quality = session.quality();
         let negotiated_video_codec = session.negotiated_video_codec_rx();
         let negotiated_simulcast_rids = session.negotiated_simulcast_rids_rx();
+        let sfu_subscribed_simulcast_mask = session.sfu_subscribed_mask();
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
 
@@ -550,6 +551,7 @@ impl MeetingBackend for LiveKitBackend {
             quality,
             negotiated_video_codec,
             negotiated_simulcast_rids,
+            sfu_subscribed_simulcast_mask,
             screen_audio_mode: ScreenAudioMode::DedicatedTrack,
         }))
     }
@@ -736,6 +738,94 @@ mod tests {
         let _ = pub_ok;
         session.set_mic_muted(false).await;
         session.close().await;
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn livekit_subscribed_quality_update_drives_sfu_simulcast_mask() {
+        use conflux_livekit::LiveKitVideoQuality;
+        use std::sync::atomic::Ordering;
+
+        let config = LiveKitMockConfig {
+            subscribed_quality_script: vec![
+                (
+                    Duration::from_millis(120),
+                    vec![
+                        (LiveKitVideoQuality::Low, true),
+                        (LiveKitVideoQuality::Medium, false),
+                        (LiveKitVideoQuality::High, false),
+                    ],
+                ),
+                (
+                    Duration::from_millis(250),
+                    vec![
+                        (LiveKitVideoQuality::Low, false),
+                        (LiveKitVideoQuality::Medium, false),
+                        (LiveKitVideoQuality::High, false),
+                    ],
+                ),
+                (
+                    Duration::from_millis(250),
+                    vec![
+                        (LiveKitVideoQuality::Low, true),
+                        (LiveKitVideoQuality::Medium, true),
+                        (LiveKitVideoQuality::High, true),
+                    ],
+                ),
+            ],
+            ..LiveKitMockConfig::default()
+        };
+        let server = start_livekit_mock_server("127.0.0.1:0".parse().unwrap(), config)
+            .await
+            .expect("start LiveKit mock server");
+
+        let mut backend = LiveKitBackend::new();
+        let url = format!("{}?token=mock.jwt.token", server.ws_url());
+        backend
+            .join(&url, "Simulcast Publisher")
+            .await
+            .expect("join mock LiveKit room");
+        let bridge = backend
+            .start_webrtc_media()
+            .await
+            .expect("start WebRTC media")
+            .expect("media bridge");
+        assert_eq!(
+            bridge.sfu_subscribed_simulcast_mask.load(Ordering::Relaxed),
+            conflux_media::SIMULCAST_MASK_ALL
+        );
+
+        let wait_mask = |expected: u8| {
+            let mask = std::sync::Arc::clone(&bridge.sfu_subscribed_simulcast_mask);
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                while tokio::time::Instant::now() < deadline {
+                    if mask.load(Ordering::Relaxed) == expected {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                false
+            }
+        };
+
+        assert!(
+            wait_mask(conflux_media::SIMULCAST_MASK_Q).await,
+            "Expected Low-only SubscribedQualityUpdate to set mask=0b001, got {:#05b}",
+            bridge.sfu_subscribed_simulcast_mask.load(Ordering::Relaxed)
+        );
+        assert!(
+            wait_mask(0).await,
+            "Expected all-disabled SubscribedQualityUpdate to set mask=0b000, got {:#05b}",
+            bridge.sfu_subscribed_simulcast_mask.load(Ordering::Relaxed)
+        );
+        assert!(
+            wait_mask(conflux_media::SIMULCAST_MASK_ALL).await,
+            "Expected full SubscribedQualityUpdate to restore mask=0b111, got {:#05b}",
+            bridge.sfu_subscribed_simulcast_mask.load(Ordering::Relaxed)
+        );
+
+        backend.leave().await.expect("leave mock LiveKit room");
         server.shutdown();
     }
 }

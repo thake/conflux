@@ -29,6 +29,9 @@ pub struct LiveKitMockConfig {
     /// If set, force-mutes the published audio track and unpublishes the published ScreenShare track
     /// after this delay once a `ScreenShare` track is published.
     pub interrupt_screenshare_and_mute_after: Option<Duration>,
+    /// Optional timed sequence of `SubscribedQualityUpdate` frames emitted for the published
+    /// camera track once its Publisher SDP Offer is received.
+    pub subscribed_quality_script: Vec<(Duration, Vec<(crate::LiveKitVideoQuality, bool)>)>,
 }
 
 impl Default for LiveKitMockConfig {
@@ -41,6 +44,7 @@ impl Default for LiveKitMockConfig {
             server_kick_after: None,
             turn_servers: Vec::new(),
             interrupt_screenshare_and_mute_after: None,
+            subscribed_quality_script: Vec::new(),
         }
     }
 }
@@ -217,6 +221,7 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
 
     let mut track_seq = 0u32;
     let mut audio_sid: Option<String> = None;
+    let mut cam_sid: Option<String> = None;
     let mut pending_ss_sid: Option<String> = None;
     while let Some(Ok(msg)) = stream.next().await {
         let WsMessage::Binary(bin) = msg else {
@@ -245,6 +250,8 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
                 let sid = format!("TR_mock_{track_seq}");
                 if add.source == lk::TrackSource::Microphone as i32 {
                     audio_sid = Some(sid.clone());
+                } else if add.source == lk::TrackSource::Camera as i32 {
+                    cam_sid = Some(sid.clone());
                 } else if add.source == lk::TrackSource::ScreenShare as i32 {
                     pending_ss_sid = Some(sid.clone());
                 }
@@ -285,6 +292,34 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
                 let _ = sink
                     .send(WsMessage::Binary(resp.encode_to_vec().into()))
                     .await;
+                if let Some(ref csid) = cam_sid
+                    && !cfg.subscribed_quality_script.is_empty()
+                {
+                    for (delay, qualities) in &cfg.subscribed_quality_script {
+                        tokio::time::sleep(*delay).await;
+                        let upd = lk::SignalResponse {
+                            message: Some(lk::signal_response::Message::SubscribedQualityUpdate(
+                                lk::SubscribedQualityUpdate {
+                                    track_sid: csid.clone(),
+                                    subscribed_codecs: vec![lk::SubscribedCodec {
+                                        codec: "video/vp8".into(),
+                                        qualities: qualities
+                                            .iter()
+                                            .map(|(q, en)| lk::SubscribedQuality {
+                                                quality: q.to_proto(),
+                                                enabled: *en,
+                                            })
+                                            .collect(),
+                                    }],
+                                    ..Default::default()
+                                },
+                            )),
+                        };
+                        let _ = sink
+                            .send(WsMessage::Binary(upd.encode_to_vec().into()))
+                            .await;
+                    }
+                }
                 if let Some(ss_sid) = pending_ss_sid.take()
                     && let Some(delay) = cfg.interrupt_screenshare_and_mute_after
                 {

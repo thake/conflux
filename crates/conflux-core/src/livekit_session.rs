@@ -15,11 +15,14 @@ use conflux_media::webrtc::{
     WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcOutboundSample, WebRtcPeer,
     WebRtcSessionConfig, WebRtcVideoCodecPolicy,
 };
-use conflux_media::{AdaptiveBitrateConfig, AdaptiveVideoQuality, VideoCodec};
+use conflux_media::{
+    AdaptiveBitrateConfig, AdaptiveVideoQuality, SIMULCAST_MASK_ALL, SIMULCAST_MASK_F,
+    SIMULCAST_MASK_H, SIMULCAST_MASK_Q, VideoCodec,
+};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tracing::{debug, info, warn};
 
@@ -69,6 +72,7 @@ pub struct LiveKitSession {
     quality: Arc<AdaptiveVideoQuality>,
     negotiated_codec_tx: tokio::sync::watch::Sender<VideoCodec>,
     negotiated_simulcast_tx: tokio::sync::watch::Sender<Vec<String>>,
+    sfu_subscribed_mask: Arc<AtomicU8>,
     outbound_pump: ResilientOutboundPump,
     last_publish_params: Arc<Mutex<Option<PublishVideoParams>>>,
     last_screen_params: Arc<Mutex<Option<(String, u32, u32)>>>,
@@ -105,6 +109,8 @@ impl LiveKitSession {
             Arc::new(Mutex::new(HashMap::new()));
         let participant_audio_tracks: Arc<Mutex<HashMap<String, HashSet<String>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let cam_track_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let sfu_subscribed_mask = Arc::new(AtomicU8::new(SIMULCAST_MASK_ALL));
         let muted_video_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let active_video_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let active_audio_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -149,6 +155,8 @@ impl LiveKitSession {
         let desired_vp_bg = Arc::clone(&desired_viewports);
         let pvt_bg = Arc::clone(&participant_video_tracks);
         let pat_bg = Arc::clone(&participant_audio_tracks);
+        let cam_sid_bg = Arc::clone(&cam_track_sid);
+        let sfu_mask_bg = Arc::clone(&sfu_subscribed_mask);
         let muted_mids_bg = Arc::clone(&muted_video_mids);
         let active_mids_bg = Arc::clone(&active_video_mids);
         let active_audio_bg = Arc::clone(&active_audio_mids);
@@ -452,6 +460,38 @@ impl LiveKitSession {
                             q.push(candidate);
                         }
                     }
+                    LiveKitEvent::SubscribedQualityUpdated {
+                        track_sid,
+                        subscribed_qualities,
+                    } => {
+                        let is_our_cam =
+                            cam_sid_bg.lock().await.as_deref() == Some(track_sid.as_str());
+                        if is_our_cam && !subscribed_qualities.is_empty() {
+                            let mut next_mask = 0u8;
+                            for (q, enabled) in &subscribed_qualities {
+                                if *enabled {
+                                    match q {
+                                        LiveKitVideoQuality::Low => next_mask |= SIMULCAST_MASK_Q,
+                                        LiveKitVideoQuality::Medium => {
+                                            next_mask |= SIMULCAST_MASK_H;
+                                        }
+                                        LiveKitVideoQuality::High => next_mask |= SIMULCAST_MASK_F,
+                                        LiveKitVideoQuality::Off => {}
+                                    }
+                                }
+                            }
+                            let prev_mask = sfu_mask_bg.swap(next_mask, Ordering::Relaxed);
+                            if prev_mask != next_mask {
+                                info!(
+                                    %track_sid,
+                                    prev_mask,
+                                    next_mask,
+                                    ?subscribed_qualities,
+                                    "LiveKit SubscribedQualityUpdate updated outbound simulcast layer mask"
+                                );
+                            }
+                        }
+                    }
                     LiveKitEvent::Disconnected { reason } => {
                         debug!(%reason, "LiveKit session disconnected");
                         pending_pub_bg.lock().await.clear();
@@ -475,7 +515,7 @@ impl LiveKitSession {
             rebuild_lock: Mutex::new(()),
             pub_offer_id: AtomicU32::new(1),
             audio_track_sid: Arc::new(Mutex::new(None)),
-            cam_track_sid: Arc::new(Mutex::new(None)),
+            cam_track_sid,
             desired_mic_muted: AtomicBool::new(false),
             desired_camera_muted: AtomicBool::new(false),
             cam_video_mid: Arc::new(Mutex::new(None)),
@@ -498,6 +538,7 @@ impl LiveKitSession {
             )),
             negotiated_codec_tx,
             negotiated_simulcast_tx,
+            sfu_subscribed_mask,
             outbound_pump,
             last_publish_params: Arc::new(Mutex::new(None)),
             last_screen_params: Arc::new(Mutex::new(None)),
@@ -555,6 +596,14 @@ impl LiveKitSession {
     /// LiveKit `video_track.sid` (automatically re-applied across in-place publisher rebuilds).
     pub async fn set_camera_active(&self, active: bool) {
         self.desired_camera_muted.store(!active, Ordering::Relaxed);
+        if active {
+            // Reset any SFU all-paused mask left over from the muted period so freshly unmuted
+            // camera frames + IDR keyframes reach LiveKit immediately and trigger fresh
+            // `SubscribedQualityUpdate` layer selection.
+            self.sfu_subscribed_mask
+                .store(SIMULCAST_MASK_ALL, Ordering::Relaxed);
+            self.keyframe_requested.store(true, Ordering::Relaxed);
+        }
         if let Some(sid) = self.cam_track_sid.lock().await.clone() {
             let _ = self.client.mute_track(&sid, !active).await;
         }
@@ -689,6 +738,12 @@ impl LiveKitSession {
     /// Returns the shared adaptive outbound video bitrate controller driven by `str0m` BWE.
     pub fn quality(&self) -> Arc<AdaptiveVideoQuality> {
         Arc::clone(&self.quality)
+    }
+
+    /// Lock-free bitmask of outbound simulcast spatial layers currently requested by LiveKit
+    /// (`SubscribedQualityUpdate`), shared directly with `WebRtcVideoSender`.
+    pub fn sfu_subscribed_mask(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.sfu_subscribed_mask)
     }
 
     /// Subscribes to decrypted inbound audio/video frames arriving on the LiveKit Subscriber PC.
@@ -858,6 +913,7 @@ impl LiveKitSession {
             enable_bwe: true,
             extended_vp8_descriptor: true,
             quality: Some(Arc::clone(&self.quality)),
+            sfu_subscribed_mask: Some(Arc::clone(&self.sfu_subscribed_mask)),
             stun_servers: Vec::new(),
             turn_servers,
         })
@@ -940,6 +996,10 @@ impl LiveKitSession {
         if video_source == LiveKitTrackSource::Camera {
             *self.cam_video_mid.lock().await = cam_mid;
             *self.cam_track_sid.lock().await = Some(video_track.sid.clone());
+            // Start each fresh camera track with all spatial layers enabled until LiveKit sends
+            // a `SubscribedQualityUpdate` for the new `track_sid`.
+            self.sfu_subscribed_mask
+                .store(SIMULCAST_MASK_ALL, Ordering::Relaxed);
         }
         // Re-apply user's desired mic/camera mute states onto the newly minted track SIDs (`C3`)!
         if self.desired_mic_muted.load(Ordering::Relaxed) {

@@ -262,6 +262,13 @@ pub enum LiveKitEvent {
     TrackUnpublished {
         sid: String,
     },
+    /// Server-driven Adaptive Stream quality update telling the publisher which simulcast spatial
+    /// layers (`Low` / `Medium` / `High`) currently have active remote subscribers so unused
+    /// high layers can be paused at 0% encode CPU.
+    SubscribedQualityUpdated {
+        track_sid: String,
+        subscribed_qualities: Vec<(LiveKitVideoQuality, bool)>,
+    },
     SpeakersChanged(Vec<(String, f32)>),
     Reconnecting {
         attempt: u32,
@@ -1021,6 +1028,35 @@ async fn map_signal_events(
         lk::signal_response::Message::TrackUnpublished(tu) => {
             vec![LiveKitEvent::TrackUnpublished { sid: tu.track_sid }]
         }
+        lk::signal_response::Message::SubscribedQualityUpdate(upd) => {
+            // LiveKit v1.13+ populates `subscribed_codecs`; older servers populate deprecated
+            // `subscribed_qualities`. Merge enabled flags across codecs (OR semantics) so a layer
+            // stays enabled if ANY active codec subscriber needs it.
+            let mut merged: Vec<(LiveKitVideoQuality, bool)> = Vec::new();
+            let mut record = |q: LiveKitVideoQuality, enabled: bool| {
+                if let Some(entry) = merged.iter_mut().find(|(eq, _)| *eq == q) {
+                    entry.1 |= enabled;
+                } else {
+                    merged.push((q, enabled));
+                }
+            };
+            if !upd.subscribed_codecs.is_empty() {
+                for sc in upd.subscribed_codecs {
+                    for sq in sc.qualities {
+                        record(LiveKitVideoQuality::from_proto(sq.quality), sq.enabled);
+                    }
+                }
+            } else {
+                #[allow(deprecated)]
+                for sq in upd.subscribed_qualities {
+                    record(LiveKitVideoQuality::from_proto(sq.quality), sq.enabled);
+                }
+            }
+            vec![LiveKitEvent::SubscribedQualityUpdated {
+                track_sid: upd.track_sid,
+                subscribed_qualities: merged,
+            }]
+        }
         lk::signal_response::Message::SpeakersChanged(sc) => vec![LiveKitEvent::SpeakersChanged(
             sc.speakers.into_iter().map(|s| (s.sid, s.level)).collect(),
         )],
@@ -1149,5 +1185,91 @@ mod tests {
 
         client.leave().await.unwrap();
         server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn decodes_subscribed_quality_update_from_codecs_and_legacy_fields() {
+        // 1. Modern LiveKit v1.13+ `subscribed_codecs` payload
+        let evs = map_signal_events(
+            lk::signal_response::Message::SubscribedQualityUpdate(lk::SubscribedQualityUpdate {
+                track_sid: "TR_cam_1".into(),
+                subscribed_codecs: vec![lk::SubscribedCodec {
+                    codec: "video/vp8".into(),
+                    qualities: vec![
+                        lk::SubscribedQuality {
+                            quality: lk::VideoQuality::Low as i32,
+                            enabled: true,
+                        },
+                        lk::SubscribedQuality {
+                            quality: lk::VideoQuality::Medium as i32,
+                            enabled: false,
+                        },
+                        lk::SubscribedQuality {
+                            quality: lk::VideoQuality::High as i32,
+                            enabled: false,
+                        },
+                    ],
+                }],
+                ..Default::default()
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            LiveKitEvent::SubscribedQualityUpdated {
+                track_sid,
+                subscribed_qualities,
+            } => {
+                assert_eq!(track_sid, "TR_cam_1");
+                assert_eq!(
+                    subscribed_qualities,
+                    &vec![
+                        (LiveKitVideoQuality::Low, true),
+                        (LiveKitVideoQuality::Medium, false),
+                        (LiveKitVideoQuality::High, false),
+                    ]
+                );
+            }
+            other => panic!("expected SubscribedQualityUpdated, got {other:?}"),
+        }
+
+        // 2. Legacy `subscribed_qualities` fallback
+        #[allow(deprecated)]
+        let legacy = lk::SubscribedQualityUpdate {
+            track_sid: "TR_cam_2".into(),
+            subscribed_qualities: vec![
+                lk::SubscribedQuality {
+                    quality: lk::VideoQuality::Low as i32,
+                    enabled: true,
+                },
+                lk::SubscribedQuality {
+                    quality: lk::VideoQuality::High as i32,
+                    enabled: true,
+                },
+            ],
+            subscribed_codecs: Vec::new(),
+        };
+        let evs2 = map_signal_events(
+            lk::signal_response::Message::SubscribedQualityUpdate(legacy),
+            None,
+        )
+        .await;
+        match &evs2[0] {
+            LiveKitEvent::SubscribedQualityUpdated {
+                track_sid,
+                subscribed_qualities,
+            } => {
+                assert_eq!(track_sid, "TR_cam_2");
+                assert_eq!(
+                    subscribed_qualities,
+                    &vec![
+                        (LiveKitVideoQuality::Low, true),
+                        (LiveKitVideoQuality::High, true),
+                    ]
+                );
+            }
+            other => panic!("expected SubscribedQualityUpdated, got {other:?}"),
+        }
     }
 }

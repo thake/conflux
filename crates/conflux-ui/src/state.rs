@@ -189,6 +189,7 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_keyframe_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) webrtc_screen_keyframe_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) webrtc_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
+    pub(crate) webrtc_sfu_subscribed_mask: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     pub(crate) notification_test_log: Vec<String>,
     pub(crate) webrtc_mic: Option<WebRtcMicSender>,
     pub(crate) webrtc_video_tx: Option<WebRtcVideoSender>,
@@ -276,6 +277,7 @@ impl MediaState {
             webrtc_keyframe_flag: None,
             webrtc_screen_keyframe_flag: None,
             webrtc_quality: None,
+            webrtc_sfu_subscribed_mask: None,
             notification_test_log: Vec::new(),
             webrtc_mic: None,
             webrtc_video_tx: None,
@@ -597,6 +599,9 @@ pub(crate) fn hot_switch_camera_device(
                 }
                 if let Some(ref q) = m.webrtc_quality {
                     vtx.set_quality_controller(std::sync::Arc::clone(q));
+                }
+                if let Some(ref mask) = m.webrtc_sfu_subscribed_mask {
+                    vtx.set_sfu_subscribed_mask(std::sync::Arc::clone(mask));
                 }
                 if let Some(sink) = vtx.preview_sink_element() {
                     let paintable = sink.property::<gdk::Paintable>("paintable");

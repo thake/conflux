@@ -107,6 +107,10 @@ pub struct WebRtcSessionConfig {
     pub extended_vp8_descriptor: bool,
     /// Optional shared adaptive video quality controller updated by `Event::EgressBitrateEstimate`.
     pub quality: Option<Arc<AdaptiveVideoQuality>>,
+    /// Optional shared LiveKit `SubscribedQualityUpdate` spatial layer bitmask so `str0m` TWCC
+    /// sustains probing only for layers the SFU currently subscribes to (zero wasted padding when
+    /// upper layers are SFU-paused, and instant recovery when an upper layer resumes).
+    pub sfu_subscribed_mask: Option<Arc<AtomicU8>>,
     /// Optional STUN/TURN server UDP addresses queried via RFC 5389 Binding Request on the peer's
     /// bound UDP socket to gather a `typ srflx` (public NAT) ICE candidate before offering.
     pub stun_servers: Vec<SocketAddr>,
@@ -138,6 +142,7 @@ impl Default for WebRtcSessionConfig {
             enable_bwe: true,
             extended_vp8_descriptor: true,
             quality: None,
+            sfu_subscribed_mask: None,
             stun_servers: Vec::new(),
             turn_servers: Vec::new(),
         }
@@ -315,6 +320,7 @@ pub struct WebRtcPeer {
     bwe_enabled: bool,
     extended_vp8_descriptor: bool,
     quality: Arc<AdaptiveVideoQuality>,
+    sfu_subscribed_mask: Option<Arc<AtomicU8>>,
     negotiated_video_codec: Arc<AtomicU8>,
     negotiated_codec_tx: tokio::sync::watch::Sender<VideoCodec>,
     negotiated_simulcast_tx: tokio::sync::watch::Sender<Vec<String>>,
@@ -887,6 +893,7 @@ impl WebRtcPeer {
                 bwe_enabled,
                 extended_vp8_descriptor: cfg.extended_vp8_descriptor,
                 quality,
+                sfu_subscribed_mask: cfg.sfu_subscribed_mask,
                 negotiated_video_codec: Arc::new(AtomicU8::new(initial_codec as u8)),
                 negotiated_codec_tx,
                 negotiated_simulcast_tx,
@@ -948,6 +955,7 @@ impl WebRtcPeer {
             quality: Arc::new(AdaptiveVideoQuality::new(
                 AdaptiveBitrateConfig::webrtc_camera(),
             )),
+            sfu_subscribed_mask: None,
             negotiated_video_codec: Arc::new(AtomicU8::new(VideoCodec::Vp8 as u8)),
             negotiated_codec_tx,
             negotiated_simulcast_tx,
@@ -1106,11 +1114,27 @@ impl WebRtcPeer {
         let screen_keyframe_bg = Arc::clone(&screen_keyframe_requested);
         let quality = Arc::clone(&self.quality);
         let quality_bg = Arc::clone(&quality);
+        let sfu_subscribed_mask_bg = self.sfu_subscribed_mask.clone();
         let negotiated_video_codec = Arc::clone(&self.negotiated_video_codec);
         let negotiated_codec_rx = self.negotiated_codec_tx.subscribe();
         let negotiated_simulcast_rx = self.negotiated_simulcast_tx.subscribe();
+        let negotiated_simulcast_bg = self.negotiated_simulcast_tx.subscribe();
         let bwe_enabled = self.bwe_enabled;
         let extended_vp8_descriptor = self.extended_vp8_descriptor;
+        let simulcast_bwe_floor_bps = |layer_count: usize, sfu_mask: u8, min_bps: u32| -> u64 {
+            if layer_count < 2 {
+                u64::from(min_bps)
+            } else if crate::sfu_mask_allows_layer(sfu_mask, "f", layer_count) {
+                // Keep TWCC minimum above the `f`-layer resume threshold (520 kbps) so str0m
+                // can probe out of a transient congestion dip instead of stalling at `q` (~150 kbps).
+                // str0m suppresses padding during active overuse and sends 0 padding once media >= floor.
+                600_000u64.max(u64::from(min_bps))
+            } else if layer_count >= 3 && crate::sfu_mask_allows_layer(sfu_mask, "h", layer_count) {
+                300_000u64.max(u64::from(min_bps))
+            } else {
+                u64::from(min_bps)
+            }
+        };
 
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
@@ -1152,8 +1176,37 @@ impl WebRtcPeer {
             let mut pli_watchdog = tokio::time::interval(Duration::from_millis(2500));
             pli_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             pli_watchdog.tick().await;
+            let mut last_bwe_sfu_mask: u8 = crate::SIMULCAST_MASK_ALL;
 
             loop {
+                if bwe_enabled
+                    && connected_bg.load(Ordering::Relaxed)
+                    && let Some(ref mask_atomic) = sfu_subscribed_mask_bg
+                {
+                    let cur_mask = mask_atomic.load(Ordering::Relaxed);
+                    if cur_mask != last_bwe_sfu_mask {
+                        let prev_mask = last_bwe_sfu_mask;
+                        last_bwe_sfu_mask = cur_mask;
+                        let layer_count = negotiated_simulcast_bg.borrow().len();
+                        let qcfg = quality_bg.config();
+                        let min_bwe = simulcast_bwe_floor_bps(layer_count, cur_mask, qcfg.min_bps);
+                        let desired_max =
+                            u64::from(qcfg.max_bps.saturating_add(qcfg.audio_reserve_bps));
+                        self.rtc
+                            .bwe()
+                            .set_bitrate(Bitrate::bps(min_bwe), Bitrate::bps(desired_max));
+                        // If the SFU just re-subscribed to `h`/`f` after an idle Low-only period,
+                        // restore BWE so upper layers don't wait on slow-start probing.
+                        let newly_enabled_upper = (cur_mask & !prev_mask)
+                            & (crate::SIMULCAST_MASK_H | crate::SIMULCAST_MASK_F)
+                            != 0;
+                        if newly_enabled_upper && u64::from(quality_bg.target_bps()) < min_bwe {
+                            let init = u64::from(qcfg.start_bps).max(min_bwe);
+                            self.rtc.bwe().reset(Bitrate::bps(init));
+                            quality_bg.on_bwe_estimate(init);
+                        }
+                    }
+                }
                 // Drain all str0m outputs until next timeout
                 let timeout = loop {
                     match self.rtc.poll_output() {
@@ -1182,8 +1235,19 @@ impl WebRtcPeer {
                                 write_err_logged = false;
                                 if bwe_enabled {
                                     let qcfg = quality_bg.config();
+                                    let cur_mask = sfu_subscribed_mask_bg
+                                        .as_ref()
+                                        .map(|m| m.load(Ordering::Relaxed))
+                                        .unwrap_or(crate::SIMULCAST_MASK_ALL);
+                                    last_bwe_sfu_mask = cur_mask;
+                                    let layer_count = negotiated_simulcast_bg.borrow().len();
+                                    let min_bwe = simulcast_bwe_floor_bps(
+                                        layer_count,
+                                        cur_mask,
+                                        qcfg.min_bps,
+                                    );
                                     self.rtc.bwe().set_bitrate(
-                                        Bitrate::bps(u64::from(qcfg.min_bps)),
+                                        Bitrate::bps(min_bwe),
                                         Bitrate::bps(u64::from(
                                             qcfg.max_bps.saturating_add(qcfg.audio_reserve_bps),
                                         )),
@@ -3395,7 +3459,8 @@ mod tests {
         }
         assert!(handle_a.is_connected() && handle_b.is_connected());
 
-        let specs = crate::SimulcastLayerSpec::default_webcam_layers(640, 480, 15);
+        let specs = crate::SimulcastLayerSpec::default_webcam_layers(1280, 720, 15);
+        assert_eq!(specs.len(), 3, "720p HD must produce 3 simulcast layers");
         let sender = crate::WebRtcVideoSender::start_with_simulcast(
             crate::VideoSource::TestPattern,
             handle_a.outbound_tx.clone(),
@@ -3404,13 +3469,15 @@ mod tests {
             &specs,
             None,
             None,
-            640,
-            480,
+            1280,
+            720,
             15,
         )
         .expect("start 3-layer simulcast WebRtcVideoSender");
+        let sfu_mask = Arc::new(std::sync::atomic::AtomicU8::new(crate::SIMULCAST_MASK_ALL));
         sender.set_keyframe_flag(handle_a.keyframe_flag());
         sender.set_quality_controller(Arc::clone(&quality));
+        sender.set_sfu_subscribed_mask(Arc::clone(&sfu_mask));
         assert!(sender.is_simulcast());
         assert_eq!(sender.active_simulcast_rids(), vec!["q", "h", "f"]);
 
@@ -3480,8 +3547,196 @@ mod tests {
             "After BWE recovery, all 3 simulcast layers (q/h/f) must resume"
         );
 
+        // 4. Server-driven SFU SubscribedQualityUpdate -> pause `h` and `f`, keep `q` active!
+        sfu_mask.store(crate::SIMULCAST_MASK_Q, Ordering::Relaxed);
+        let sfu_q_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < sfu_q_deadline {
+            if sender.active_simulcast_rids() == vec!["q".to_string()] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert_eq!(
+            sender.active_simulcast_rids(),
+            vec!["q".to_string()],
+            "SFU SubscribedQualityUpdate(Low-only) must pause h & f at 0% encode CPU"
+        );
+        let counts_after_pause: std::collections::HashMap<String, u64> =
+            sender.layer_sent_frames().into_iter().collect();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let counts_while_paused: std::collections::HashMap<String, u64> =
+            sender.layer_sent_frames().into_iter().collect();
+        assert!(
+            counts_while_paused.get("q").copied().unwrap_or(0)
+                > counts_after_pause.get("q").copied().unwrap_or(0),
+            "Active layer q must keep encoding while h/f are SFU-paused"
+        );
+        assert!(
+            counts_while_paused
+                .get("f")
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(counts_after_pause.get("f").copied().unwrap_or(0))
+                <= 1,
+            "Paused layer f must stop encoding frames while unsubscribed"
+        );
+
+        // 5. SFU requests Medium (`q` + `h`, no `f`) -> `h` resumes while `f` stays paused!
+        sfu_mask.store(
+            crate::SIMULCAST_MASK_Q | crate::SIMULCAST_MASK_H,
+            Ordering::Relaxed,
+        );
+        let sfu_qh_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < sfu_qh_deadline {
+            if sender.active_simulcast_rids() == vec!["q", "h"] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert_eq!(
+            sender.active_simulcast_rids(),
+            vec!["q".to_string(), "h".to_string()],
+            "SFU mask=Q|H must activate q & h while keeping f paused"
+        );
+
+        // 5b. SFU mask=0 -> upper layers `h` & `f` pause while tiny base fallback `q` stays live
+        // so browser AdaptiveStream loading tiles never deadlock at 0x0 on camera unmute.
+        sfu_mask.store(0, Ordering::Relaxed);
+        let sfu_none_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < sfu_none_deadline {
+            if sender.active_simulcast_rids() == vec!["q"] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert_eq!(
+            sender.active_simulcast_rids(),
+            vec!["q".to_string()],
+            "SFU mask=0 must pause h & f while keeping base fallback q alive"
+        );
+
+        // 6. SFU re-enables all 3 layers -> upstream tee probe wakes all valves cleanly!
+        sfu_mask.store(crate::SIMULCAST_MASK_ALL, Ordering::Relaxed);
+        let sfu_resume_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < sfu_resume_deadline {
+            if sender.active_simulcast_rids() == vec!["q", "h", "f"] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert_eq!(
+            sender.active_simulcast_rids(),
+            vec!["q".to_string(), "h".to_string(), "f".to_string()],
+            "SFU mask=ALL must cleanly resume all 3 simulcast layers even after full pause"
+        );
+
         drop(sender);
+
+        // 7. Regression: starting a fresh simulcast pipeline when SFU mask ALREADY pauses h & f
+        // (e.g. camera OFF -> ON while Browser only subscribes to Low) must NOT preroll-deadlock!
+        let pre_paused_mask = Arc::new(std::sync::atomic::AtomicU8::new(crate::SIMULCAST_MASK_Q));
+        let sender2 = crate::WebRtcVideoSender::start_with_simulcast(
+            crate::VideoSource::TestPattern,
+            handle_a.outbound_tx.clone(),
+            WebRtcMediaKind::Video,
+            VideoCodec::Vp8,
+            &specs,
+            None,
+            None,
+            1280,
+            720,
+            15,
+        )
+        .expect("start second 3-layer simulcast WebRtcVideoSender with pre-paused SFU mask");
+        sender2.set_sfu_subscribed_mask(Arc::clone(&pre_paused_mask));
+        let preroll_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < preroll_deadline {
+            let counts: std::collections::HashMap<String, u64> =
+                sender2.layer_sent_frames().into_iter().collect();
+            if counts.get("q").copied().unwrap_or(0) >= 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let counts2: std::collections::HashMap<String, u64> =
+            sender2.layer_sent_frames().into_iter().collect();
+        assert!(
+            counts2.get("q").copied().unwrap_or(0) >= 5,
+            "Fresh simulcast sender with pre-paused h/f must not preroll-deadlock; got {counts2:?}"
+        );
+        drop(sender2);
         handle_a.stop();
         handle_b.stop();
+    }
+
+    #[test]
+    fn simulcast_ladder_uses_2_layers_for_sd_and_3_layers_for_hd() {
+        let l360 = crate::SimulcastLayerSpec::default_webcam_layers(640, 360, 24);
+        assert_eq!(
+            l360.iter().map(|s| s.rid.as_str()).collect::<Vec<_>>(),
+            vec!["q", "f"]
+        );
+        assert_eq!((l360[0].width, l360[0].height), (320, 180));
+        assert_eq!((l360[1].width, l360[1].height), (640, 360));
+
+        let l480 = crate::SimulcastLayerSpec::default_webcam_layers(640, 480, 24);
+        assert_eq!(
+            l480.iter().map(|s| s.rid.as_str()).collect::<Vec<_>>(),
+            vec!["q", "f"]
+        );
+        assert_eq!((l480[0].width, l480[0].height), (320, 240));
+        assert_eq!((l480[1].width, l480[1].height), (640, 480));
+
+        let l720 = crate::SimulcastLayerSpec::default_webcam_layers(1280, 720, 30);
+        assert_eq!(
+            l720.iter().map(|s| s.rid.as_str()).collect::<Vec<_>>(),
+            vec!["q", "h", "f"]
+        );
+        assert_eq!((l720[0].width, l720[0].height), (320, 180));
+        assert_eq!((l720[1].width, l720[1].height), (640, 360));
+        assert_eq!((l720[2].width, l720[2].height), (1280, 720));
+
+        let l1080 = crate::SimulcastLayerSpec::default_webcam_layers(1920, 1080, 30);
+        assert_eq!(
+            l1080.iter().map(|s| s.rid.as_str()).collect::<Vec<_>>(),
+            vec!["q", "h", "f"]
+        );
+        assert_eq!((l1080[2].width, l1080[2].height), (1920, 1080));
+
+        // On 2-layer SD ladders, either Medium or High SFU subscription keeps `f` active.
+        assert!(crate::sfu_mask_allows_layer(
+            crate::SIMULCAST_MASK_Q,
+            "q",
+            2
+        ));
+        assert!(!crate::sfu_mask_allows_layer(
+            crate::SIMULCAST_MASK_Q,
+            "f",
+            2
+        ));
+        assert!(crate::sfu_mask_allows_layer(
+            crate::SIMULCAST_MASK_H,
+            "f",
+            2
+        ));
+        assert!(crate::sfu_mask_allows_layer(
+            crate::SIMULCAST_MASK_F,
+            "f",
+            2
+        ));
+        assert!(crate::sfu_mask_allows_layer(0, "q", 2));
+        assert!(!crate::sfu_mask_allows_layer(0, "f", 2));
+
+        // On 3-layer HD ladders, each tier maps strictly to its own bit.
+        assert!(crate::sfu_mask_allows_layer(
+            crate::SIMULCAST_MASK_H,
+            "h",
+            3
+        ));
+        assert!(!crate::sfu_mask_allows_layer(
+            crate::SIMULCAST_MASK_H,
+            "f",
+            3
+        ));
     }
 }

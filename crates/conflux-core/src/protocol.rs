@@ -397,6 +397,10 @@ pub struct ConferenceMediaBridge {
     pub negotiated_video_codec: tokio::sync::watch::Receiver<conflux_media::VideoCodec>,
     /// Live SDP-negotiated outbound simulcast send RIDs (e.g. `["q", "h", "f"]` on LiveKit / BBB 4.0; empty on single-stream backends).
     pub negotiated_simulcast_rids: tokio::sync::watch::Receiver<Vec<String>>,
+    /// Lock-free bitmask of outbound simulcast layers currently requested by the SFU
+    /// (`SIMULCAST_MASK_Q | SIMULCAST_MASK_H | SIMULCAST_MASK_F`, updated via LiveKit
+    /// `SubscribedQualityUpdate` so unused high layers pause at 0% encode CPU).
+    pub sfu_subscribed_simulcast_mask: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// How this backend transports shared desktop audio (dedicated WebRTC track vs. post-DSP mix).
     pub screen_audio_mode: ScreenAudioMode,
 }

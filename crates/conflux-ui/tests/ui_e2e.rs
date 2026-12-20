@@ -817,6 +817,11 @@ fn headless_gtk4_ui_live_bbb_interop_peer() {
         std::path::Path::new(&interop_dir).join("conflux_stderr.log"),
         &output.stderr,
     );
+
+    let _ = std::fs::write(
+        std::path::Path::new(&interop_dir).join("conflux_stderr.log"),
+        &output.stderr,
+    );
     let _ = std::fs::write(
         std::path::Path::new(&interop_dir).join("conflux_stdout.log"),
         &output.stdout,

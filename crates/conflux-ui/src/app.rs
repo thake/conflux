@@ -1010,6 +1010,7 @@ pub fn build_ui(
         webrtc_keyframe_flag: None,
         webrtc_screen_keyframe_flag: None,
         webrtc_quality: None,
+        webrtc_sfu_subscribed_mask: None,
         notification_test_log: Vec::new(),
         webrtc_mic: None,
         webrtc_video_tx: None,
@@ -2651,6 +2652,7 @@ pub fn build_ui(
                     m.webrtc_keyframe_flag = None;
                     m.webrtc_screen_keyframe_flag = None;
                     m.webrtc_quality = None;
+                    m.webrtc_sfu_subscribed_mask = None;
                     m.srtp_video_quality = None;
                     m.webrtc_mic = None;
                     m.webrtc_video_tx = None;
@@ -4326,6 +4328,8 @@ pub fn build_ui(
                             m.webrtc_keyframe_flag = Some(bridge.keyframe_requested);
                             m.webrtc_screen_keyframe_flag = Some(bridge.screen_keyframe_requested);
                             m.webrtc_quality = Some(bridge.quality);
+                            m.webrtc_sfu_subscribed_mask =
+                                Some(bridge.sfu_subscribed_simulcast_mask);
                             m.webrtc_screen_audio_mode = bridge.screen_audio_mode;
                             m.webrtc_video_codec = initial_codec;
                             m.webrtc_simulcast_rids = initial_sim_rids;
@@ -6147,6 +6151,13 @@ pub fn build_ui(
                         if let Some(ref q) = m.webrtc_quality {
                             vtx.set_quality_controller(Arc::clone(q));
                         }
+                        if let Some(ref mask) = m.webrtc_sfu_subscribed_mask {
+                            mask.store(
+                                conflux_media::SIMULCAST_MASK_ALL,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            vtx.set_sfu_subscribed_mask(Arc::clone(mask));
+                        }
                         if let Some(sink) = vtx.preview_sink_element() {
                             let paintable = sink.property::<gdk::Paintable>("paintable");
                             local_preview_picture.set_paintable(Some(&paintable));
@@ -6729,6 +6740,7 @@ pub fn build_ui(
                 m.webrtc_keyframe_flag = None;
                 m.webrtc_screen_keyframe_flag = None;
                 m.webrtc_quality = None;
+                m.webrtc_sfu_subscribed_mask = None;
                 m.srtp_video_quality = None;
                 m.webrtc_mic = None;
                 m.webrtc_video_tx = None;

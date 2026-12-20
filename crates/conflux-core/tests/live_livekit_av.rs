@@ -433,6 +433,7 @@ async fn live_standalone_livekit_multiparty_simulcast_and_screenshare_suite() {
     .expect("start Alice 720p HD 3-layer simulcast WebRtcVideoSender");
     alice_cam.set_keyframe_flag(Arc::clone(&bridge_alice.keyframe_requested));
     alice_cam.set_quality_controller(Arc::clone(&bridge_alice.quality));
+    alice_cam.set_sfu_subscribed_mask(Arc::clone(&bridge_alice.sfu_subscribed_simulcast_mask));
     assert!(alice_cam.is_simulcast());
     bridge_alice
         .cmd_tx
@@ -826,6 +827,105 @@ async fn live_standalone_livekit_multiparty_simulcast_and_screenshare_suite() {
     println!(
         "[LK-LIVE][L4b] PASS: Receive-side Adaptive Stream switched live {low_w}x{low_h} -> {med_w}x{med_h} -> {hi_w}x{hi_h} -> paused (delta={}) -> resumed {res_w}x{res_h} ({res_cnt} frames)!",
         paused_end.saturating_sub(paused_start)
+    );
+
+    // -------------------------------------------------------------------------
+    // L4c. Server-Driven Publisher Simulcast Pausing (LiveKit SubscribedQualityUpdate)
+    // -------------------------------------------------------------------------
+    // When EVERY subscriber (both Bob AND Carol) only needs LOW (`196x114`), real Docker
+    // LiveKit v1.13+ sends `SubscribedQualityUpdate` disabling `h`/`f` on Alice so her
+    // publisher pauses unsubscribed HD encoders at 0% CPU — and cleanly resumes `f` when
+    // Bob switches back to spotlight (`1280x720`)!
+    let alice_cam_mid_on_carol = {
+        let g = col_carol.video_by_mid.lock().await;
+        g.keys()
+            .next()
+            .cloned()
+            .expect("[L4c] Carol must have an active inbound video mid for Alice")
+    };
+    bridge_bob
+        .cmd_tx
+        .send(WebRtcMediaCommand::SetRemoteVideoViewport {
+            mid: alice_cam_mid_on_bob.clone(),
+            width: 196,
+            height: 114,
+            visible: true,
+            priority: 2,
+        })
+        .await
+        .unwrap();
+    bridge_carol
+        .cmd_tx
+        .send(WebRtcMediaCommand::SetRemoteVideoViewport {
+            mid: alice_cam_mid_on_carol.clone(),
+            width: 196,
+            height: 114,
+            visible: true,
+            priority: 2,
+        })
+        .await
+        .unwrap();
+    let sfu_paused_hd = wait_for(12, || async {
+        let mask = bridge_alice
+            .sfu_subscribed_simulcast_mask
+            .load(Ordering::Relaxed);
+        (mask & conflux_media::SIMULCAST_MASK_F) == 0
+            && !alice_cam.active_simulcast_rids().iter().any(|r| r == "f")
+    })
+    .await;
+    println!(
+        "[LK-LIVE][L4c] After both Bob & Carol requested 196x114 LOW: alice_sfu_mask={:#05b}, active_rids={:?}",
+        bridge_alice
+            .sfu_subscribed_simulcast_mask
+            .load(Ordering::Relaxed),
+        alice_cam.active_simulcast_rids(),
+    );
+    assert!(
+        sfu_paused_hd,
+        "[L4c] Expected live LiveKit SubscribedQualityUpdate to pause Alice's unsubscribed `f` layer (mask={:#05b}, active={:?})",
+        bridge_alice
+            .sfu_subscribed_simulcast_mask
+            .load(Ordering::Relaxed),
+        alice_cam.active_simulcast_rids()
+    );
+
+    // Now Bob requests Spotlight 1280x720 again -> LiveKit re-enables `f` on Alice and Bob decodes 1280x720!
+    bridge_bob
+        .cmd_tx
+        .send(WebRtcMediaCommand::SetRemoteVideoViewport {
+            mid: alice_cam_mid_on_bob.clone(),
+            width: 1280,
+            height: 720,
+            visible: true,
+            priority: 1,
+        })
+        .await
+        .unwrap();
+    let sfu_resumed_hd = wait_for(10, || async {
+        let mask = bridge_alice
+            .sfu_subscribed_simulcast_mask
+            .load(Ordering::Relaxed);
+        (mask & conflux_media::SIMULCAST_MASK_F) != 0
+            && alice_cam.active_simulcast_rids().iter().any(|r| r == "f")
+    })
+    .await;
+    assert!(
+        sfu_resumed_hd,
+        "[L4c] Expected live LiveKit SubscribedQualityUpdate to resume Alice's `f` layer when Bob expanded to 1280x720"
+    );
+    let (res2_w, res2_h, res2_cnt) = wait_for_bob_dims(
+        alice_cam_mid_on_bob.clone(),
+        "bob_sim_sfu_resumed",
+        out_dir.clone(),
+        Arc::clone(&col_bob),
+        |w, h| w >= 1200 && h >= 680,
+    )
+    .await
+    .unwrap_or_else(|last| {
+        panic!("[L4c] Bob did not decode resumed 1280x720 HIGH layer after SFU unpaused Alice `f`, last={last:?}")
+    });
+    println!(
+        "[LK-LIVE][L4c] PASS: LiveKit SubscribedQualityUpdate paused unsubscribed `f` layer on Alice and resumed to {res2_w}x{res2_h} ({res2_cnt} frames) on Bob!"
     );
 
     // -------------------------------------------------------------------------

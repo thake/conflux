@@ -540,6 +540,7 @@ async fn establish_cms_webrtc_peer(
         enable_bwe: true,
         extended_vp8_descriptor: false,
         quality: Some(Arc::clone(quality)),
+        sfu_subscribed_mask: None,
         stun_servers,
         turn_servers,
     })
@@ -1458,6 +1459,9 @@ impl MeetingBackend for CmsBackend {
         }
 
         let (_, negotiated_simulcast_rids) = tokio::sync::watch::channel(Vec::new());
+        let sfu_subscribed_simulcast_mask = Arc::new(std::sync::atomic::AtomicU8::new(
+            conflux_media::SIMULCAST_MASK_ALL,
+        ));
         Ok(Some(ConferenceMediaBridge {
             outbound_tx: bridge_outbound_tx,
             inbound_rx,
@@ -1468,6 +1472,7 @@ impl MeetingBackend for CmsBackend {
             quality,
             negotiated_video_codec,
             negotiated_simulcast_rids,
+            sfu_subscribed_simulcast_mask,
             screen_audio_mode: ScreenAudioMode::MixIntoMainAudio,
         }))
     }
