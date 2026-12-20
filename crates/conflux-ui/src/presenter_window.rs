@@ -20,6 +20,7 @@ pub(crate) struct PresenterWindow {
     tiles_box: GtkBox,
     mic_btn: Button,
     cam_btn: Button,
+    screen_audio_btn: Button,
     chat_btn: Button,
     chat_badge: Label,
     rendered_tile_count: Cell<usize>,
@@ -139,6 +140,12 @@ impl PresenterWindow {
             .focus_on_click(false)
             .css_classes(["presenter-ctrl-btn", "dock-btn-danger"])
             .build();
+        let screen_audio_btn = Button::builder()
+            .icon_name("audio-volume-high-symbolic")
+            .tooltip_text(tr("presenter.screen_audio_tooltip"))
+            .focus_on_click(false)
+            .css_classes(["presenter-ctrl-btn"])
+            .build();
 
         let chat_inner = GtkBox::new(Orientation::Horizontal, 4);
         let chat_icon = gtk4::Image::from_icon_name("chat-message-new-symbolic");
@@ -168,6 +175,7 @@ impl PresenterWindow {
 
         controls.append(&mic_btn);
         controls.append(&cam_btn);
+        controls.append(&screen_audio_btn);
         controls.append(&chat_btn);
         controls.append(&stop_share_btn);
         footer.append(&controls);
@@ -184,6 +192,7 @@ impl PresenterWindow {
             tiles_box,
             mic_btn,
             cam_btn,
+            screen_audio_btn,
             chat_btn,
             chat_badge,
             rendered_tile_count: Cell::new(0),
@@ -207,6 +216,15 @@ impl PresenterWindow {
             pw.cam_btn.connect_clicked(move |_| {
                 cam_main.emit_clicked();
                 let m = media_c.borrow();
+                pw_c.sync_control_states(&m);
+            });
+        }
+        {
+            let pw_c = Rc::clone(&pw);
+            let media_c = Rc::clone(&media);
+            pw.screen_audio_btn.connect_clicked(move |_| {
+                let mut m = media_c.borrow_mut();
+                m.toggle_screen_audio();
                 pw_c.sync_control_states(&m);
             });
         }
@@ -331,6 +349,18 @@ impl PresenterWindow {
             self.cam_btn.remove_css_class("dock-btn-danger");
         } else {
             self.cam_btn.add_css_class("dock-btn-danger");
+        }
+
+        let sa_on = m.screen_audio_active;
+        self.screen_audio_btn.set_icon_name(if sa_on {
+            "audio-volume-high-symbolic"
+        } else {
+            "audio-volume-muted-symbolic"
+        });
+        if sa_on {
+            self.screen_audio_btn.remove_css_class("dock-btn-danger");
+        } else {
+            self.screen_audio_btn.add_css_class("dock-btn-danger");
         }
 
         if m.unread_chat_count > 0 {

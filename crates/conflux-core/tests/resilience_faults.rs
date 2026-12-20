@@ -242,6 +242,7 @@ async fn bbb_30_sfu_audio_failure_degrades_gracefully_to_video_and_screenshare()
             active: true,
             width: 1280,
             height: 720,
+            has_audio: true,
         })
         .await
         .expect("send SetScreenShareActive");
@@ -290,6 +291,7 @@ async fn bbb_30_server_initiated_screenshare_interrupt_recovers_cleanly() {
             active: true,
             width: 1280,
             height: 720,
+            has_audio: true,
         })
         .await
         .expect("start SS");
@@ -474,6 +476,7 @@ async fn rapid_idempotent_media_toggles_and_double_leave_do_not_deadlock() {
                 active: false,
                 width: 0,
                 height: 0,
+                has_audio: false,
             },
             WebRtcMediaCommand::SetMicMuted(true),
             WebRtcMediaCommand::SetMicMuted(true),
@@ -492,21 +495,25 @@ async fn rapid_idempotent_media_toggles_and_double_leave_do_not_deadlock() {
                 active: true,
                 width: 1280,
                 height: 720,
+                has_audio: true,
             },
             WebRtcMediaCommand::SetScreenShareActive {
                 active: true,
                 width: 1280,
                 height: 720,
+                has_audio: true,
             },
             WebRtcMediaCommand::SetScreenShareActive {
                 active: false,
                 width: 0,
                 height: 0,
+                has_audio: false,
             },
             WebRtcMediaCommand::SetScreenShareActive {
                 active: false,
                 width: 0,
                 height: 0,
+                has_audio: false,
             },
             WebRtcMediaCommand::SetCameraActive {
                 active: true,
@@ -590,11 +597,13 @@ async fn standalone_livekit_screenshare_cam_toggle_and_multi_participant() {
             active: true,
             width: 1280,
             height: 720,
+            has_audio: true,
         },
         WebRtcMediaCommand::SetScreenShareActive {
             active: false,
             width: 0,
             height: 0,
+            has_audio: false,
         },
         WebRtcMediaCommand::SetCameraActive {
             active: true,
@@ -774,6 +783,7 @@ async fn bbb_40_livekit_server_screenshare_interrupt_and_force_mute_recover_clea
             active: true,
             width: 1280,
             height: 720,
+            has_audio: true,
         })
         .await
         .expect("start SS");
@@ -1195,6 +1205,7 @@ async fn cms_blackout_expired_jwt_rejoins_and_rebuilds_media_preserving_screensh
             active: true,
             width: 1280,
             height: 720,
+            has_audio: true,
         })
         .await
         .expect("enable screen share");

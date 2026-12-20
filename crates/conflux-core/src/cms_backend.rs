@@ -15,7 +15,7 @@
 use crate::protocol::{
     BackendProbeReport, Capabilities, ConferenceChatMessage, ConferenceEvent,
     ConferenceMediaBridge, ConferenceParticipant, ConferenceRole, ConferenceState, CoreError,
-    CoreResult, MeetingBackend, MeetingProvider, WebRtcMediaCommand,
+    CoreResult, MeetingBackend, MeetingProvider, ScreenAudioMode, WebRtcMediaCommand,
 };
 use async_trait::async_trait;
 use conflux_cms::client::build_default_stream_selection;
@@ -41,6 +41,7 @@ pub fn cms_capabilities() -> Capabilities {
         audio: true,
         video: true,
         screenshare: true,
+        share_screen_audio: true,
         chat: true,
         typing_indicator: false,
         breakout_rooms: false,
@@ -1379,6 +1380,7 @@ impl MeetingBackend for CmsBackend {
             keyframe_requested,
             quality,
             negotiated_video_codec,
+            screen_audio_mode: ScreenAudioMode::MixIntoMainAudio,
         }))
     }
 }
@@ -1554,6 +1556,7 @@ a=mid:s2\r\n";
                 active: true,
                 width: 1280,
                 height: 720,
+                has_audio: true,
             })
             .await
             .unwrap();

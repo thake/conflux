@@ -104,7 +104,7 @@ impl TestPeer {
                     continue;
                 }
                 match sample.kind {
-                    WebRtcMediaKind::Audio => {
+                    WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => {
                         let mut g = rx_a.lock().await;
                         if g.len() < 400 {
                             g.push(sample.data.to_vec());
@@ -203,6 +203,7 @@ impl TestPeer {
                 active,
                 width: if active { 1280 } else { 0 },
                 height: if active { 720 } else { 0 },
+                has_audio: false,
             })
             .await;
     }

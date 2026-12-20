@@ -106,7 +106,7 @@ async fn live_bbb_40_audio_and_video_rust_and_browser() {
     let inbound_collector = tokio::spawn(async move {
         while let Ok(sample) = inbound_rx.recv().await {
             match sample.kind {
-                WebRtcMediaKind::Audio => {
+                WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => {
                     let mut guard = rx_audio_bg.lock().await;
                     if guard.len() < 400 {
                         guard.push(sample.data.to_vec());
@@ -411,6 +411,7 @@ async fn live_bbb_30_sfu_audio_video_and_screenshare() {
             active: true,
             width: 1280,
             height: 720,
+            has_audio: false,
         })
         .await
         .unwrap();
@@ -440,6 +441,7 @@ async fn live_bbb_30_sfu_audio_video_and_screenshare() {
             active: false,
             width: 0,
             height: 0,
+            has_audio: false,
         })
         .await;
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -560,7 +562,7 @@ async fn live_bbb_interop_av_and_screenshare() {
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
             match sample.kind {
-                WebRtcMediaKind::Audio => {
+                WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => {
                     let mut g = rx_audio_bg.lock().await;
                     if g.len() < 800 {
                         g.push(sample.data.to_vec());
@@ -652,6 +654,7 @@ async fn live_bbb_interop_av_and_screenshare() {
             active: true,
             width: 1280,
             height: 720,
+            has_audio: false,
         })
         .await
         .unwrap();
@@ -671,6 +674,7 @@ async fn live_bbb_interop_av_and_screenshare() {
             active: false,
             width: 0,
             height: 0,
+            has_audio: false,
         })
         .await
         .unwrap();

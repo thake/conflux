@@ -14,6 +14,7 @@ pub fn sfb_capabilities() -> Capabilities {
         audio: true,
         video: true,
         screenshare: true,
+        share_screen_audio: true,
         chat: true,
         typing_indicator: true,
         breakout_rooms: false,

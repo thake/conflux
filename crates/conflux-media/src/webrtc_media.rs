@@ -12,6 +12,7 @@ use crate::error::{MediaError, Result};
 use crate::hwaccel::{self, BuiltVideoEncoder, VideoCodec};
 use crate::platform;
 use crate::quality::AdaptiveVideoQuality;
+use crate::screen_audio::ScreenAudioMixer;
 use crate::video::VideoSource;
 use crate::webrtc::{WebRtcMediaKind, WebRtcOutboundSample};
 use gstreamer as gst;
@@ -29,6 +30,7 @@ pub struct WebRtcMicSender {
     sent_packets: Arc<AtomicU64>,
     mic_level_milli: Arc<AtomicU32>,
     dsp_stats: Arc<AudioDspStats>,
+    screen_audio_mixer: ScreenAudioMixer,
 }
 
 impl WebRtcMicSender {
@@ -163,6 +165,9 @@ impl WebRtcMicSender {
         let sent_cb = Arc::clone(&sent_packets);
         let mic_level_milli = Arc::new(AtomicU32::new(0));
         let level_probe = Arc::clone(&mic_level_milli);
+        let screen_audio_mixer = ScreenAudioMixer::new();
+        let mixer_probe = screen_audio_mixer.clone();
+        let mixer_cb = screen_audio_mixer.clone();
 
         // Attach protocol-independent AI speech denoiser (DeepFilterNet3 / RNNoise) on 48 kHz mono PCM
         attach_s16le_mono_48k_denoiser_probe(
@@ -173,14 +178,16 @@ impl WebRtcMicSender {
             skip_external,
         );
 
-        // Measure microphone level right before opusenc (on the cleaned, post-DSP speech stream)
+        // Measure microphone level right before opusenc (on the cleaned, post-DSP speech stream),
+        // then inject optional post-DSP / post-mic-mute screen-share desktop audio (used by protocols
+        // with a single bidirectional main audio track, such as CMS Web Bridge 3).
         if let Some(pad) = conv_enc.static_pad("src") {
             pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                if muted_probe.load(Ordering::Relaxed) {
+                let mic_muted = muted_probe.load(Ordering::Relaxed);
+                let screen_audio_on = mixer_probe.is_active();
+                if mic_muted {
                     level_probe.store(0, Ordering::Relaxed);
-                    return gst::PadProbeReturn::Ok;
-                }
-                if let Some(gst::PadProbeData::Buffer(ref buf)) = info.data
+                } else if let Some(gst::PadProbeData::Buffer(ref buf)) = info.data
                     && let Ok(map) = buf.map_readable()
                 {
                     let (chunks, _) = map.as_slice().as_chunks::<2>();
@@ -198,6 +205,13 @@ impl WebRtcMicSender {
                         level_probe.store((norm * 1000.0) as u32, Ordering::Relaxed);
                     }
                 }
+                if screen_audio_on && let Some(gst::PadProbeData::Buffer(buf)) = &mut info.data {
+                    let writable = buf.make_mut();
+                    writable.unset_flags(gst::BufferFlags::GAP);
+                    if let Ok(mut map) = writable.map_writable() {
+                        mixer_probe.mix_into_s16le_48k(map.as_mut_slice(), mic_muted);
+                    }
+                }
                 gst::PadProbeReturn::Ok
             });
         }
@@ -206,7 +220,7 @@ impl WebRtcMicSender {
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |appsink| {
                     let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    if muted_cb.load(Ordering::Relaxed) {
+                    if muted_cb.load(Ordering::Relaxed) && !mixer_cb.is_active() {
                         return Ok(gst::FlowSuccess::Ok);
                     }
                     let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
@@ -229,7 +243,13 @@ impl WebRtcMicSender {
             sent_packets,
             mic_level_milli,
             dsp_stats,
+            screen_audio_mixer,
         })
+    }
+
+    /// Returns the shared post-DSP, post-mic-mute screen-audio mixer attached before `opusenc`.
+    pub fn screen_audio_mixer(&self) -> ScreenAudioMixer {
+        self.screen_audio_mixer.clone()
     }
 
     pub fn dsp_stats(&self) -> Arc<AudioDspStats> {
@@ -264,6 +284,110 @@ impl WebRtcMicSender {
 }
 
 impl Drop for WebRtcMicSender {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+/// Live desktop / system audio capture -> stereo 48 kHz Opus (96 kbps) -> `str0m` WebRTC
+/// `WebRtcMediaKind::ScreenAudio` track (used by BBB 4.0 LiveKit, Standalone LiveKit, and
+/// BBB 3.0 SFU `hasAudio: true`). Bypasses speech denoiser / AEC so music and video demos
+/// stream with full fidelity even while the presenter's microphone is muted.
+pub struct WebRtcScreenAudioSender {
+    pipeline: gst::Pipeline,
+    muted: Arc<AtomicBool>,
+    sent_packets: Arc<AtomicU64>,
+}
+
+impl WebRtcScreenAudioSender {
+    pub fn start(outbound_tx: mpsc::Sender<WebRtcOutboundSample>) -> Result<Self> {
+        let pipeline = gst::Pipeline::with_name("conflux-webrtc-screen-audio-tx");
+        let src = platform::make_screen_audio_source()?;
+        let conv = gst::ElementFactory::make("audioconvert")
+            .build()
+            .map_err(|_| MediaError::MissingElement("audioconvert".into()))?;
+        let resample = gst::ElementFactory::make("audioresample")
+            .build()
+            .map_err(|_| MediaError::MissingElement("audioresample".into()))?;
+        let caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "S16LE")
+            .field("rate", DSP_SAMPLE_RATE)
+            .field("channels", 2i32)
+            .build();
+        let capsfilter = gst::ElementFactory::make("capsfilter")
+            .property("caps", &caps)
+            .build()
+            .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+        let enc = gst::ElementFactory::make("opusenc")
+            .property("bitrate", 96_000i32)
+            .property_from_str("frame-size", "20")
+            .property_from_str("audio-type", "generic")
+            .build()
+            .map_err(|_| MediaError::MissingElement("opusenc".into()))?;
+        let sink = gst::ElementFactory::make("appsink")
+            .property("sync", false)
+            .property("max-buffers", 8u32)
+            .property("drop", true)
+            .build()
+            .map_err(|_| MediaError::MissingElement("appsink".into()))?
+            .downcast::<gst_app::AppSink>()
+            .map_err(|_| MediaError::Pipeline("screen audio sink is not AppSink".into()))?;
+
+        pipeline
+            .add_many([&src, &conv, &resample, &capsfilter, &enc, sink.upcast_ref()])
+            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+        gst::Element::link_many([&src, &conv, &resample, &capsfilter, &enc, sink.upcast_ref()])
+            .map_err(|e| MediaError::Pipeline(format!("WebRTC screen audio link failed: {e}")))?;
+
+        let muted = Arc::new(AtomicBool::new(false));
+        let muted_cb = Arc::clone(&muted);
+        let sent_packets = Arc::new(AtomicU64::new(0));
+        let sent_cb = Arc::clone(&sent_packets);
+
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |appsink| {
+                    let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    if muted_cb.load(Ordering::Relaxed) {
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
+                    let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                    let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
+                    sent_cb.fetch_add(1, Ordering::Relaxed);
+                    let _ = outbound_tx.try_send(WebRtcOutboundSample::screen_audio(
+                        map.as_slice().to_vec(),
+                        20,
+                    ));
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| MediaError::Pipeline(format!("WebRTC screen audio start failed: {e}")))?;
+
+        Ok(Self {
+            pipeline,
+            muted,
+            sent_packets,
+        })
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::SeqCst);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
+    pub fn sent_packet_count(&self) -> u64 {
+        self.sent_packets.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for WebRtcScreenAudioSender {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
     }

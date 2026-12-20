@@ -8,6 +8,7 @@ pub mod platform;
 pub mod quality;
 pub mod rdp_sharer;
 pub mod rdp_viewer;
+pub mod screen_audio;
 pub mod screenshare;
 pub mod srtp_transport;
 pub mod turn;
@@ -43,6 +44,7 @@ pub use quality::{
 };
 pub use rdp_sharer::{ScreenCaptureSource, spawn_rdp_sharer};
 pub use rdp_viewer::{RdpFrame, build_sfb_rdp_config, spawn_rdp_viewer};
+pub use screen_audio::{ScreenAudioCapture, ScreenAudioMixer};
 pub use screenshare::{ScreenCastSession, compute_share_dimensions, request_wayland_screencast};
 pub use srtp_transport::{
     MS_RTP_VSR_SOURCE_ANY, MultiStreamVideoReceiver, RemoteVideoStream, SrtpAudioTransport,
@@ -51,7 +53,8 @@ pub use srtp_transport::{
 pub use turn::{TurnAllocation, TurnServerConfig, TurnTransport};
 pub use video::{VideoPipeline, VideoSource};
 pub use webrtc_media::{
-    WebRtcAudioPlayer, WebRtcMicSender, WebRtcVideoDecoderTile, WebRtcVideoSender,
+    WebRtcAudioPlayer, WebRtcMicSender, WebRtcScreenAudioSender, WebRtcVideoDecoderTile,
+    WebRtcVideoSender,
 };
 
 /// Summary of required and optional GStreamer runtime plugins for Skype for Business media.

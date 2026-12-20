@@ -74,7 +74,7 @@ async fn live_cms_web_bridge_3_join_and_bidirectional_av() {
                 Ok(Ok(sample)) => {
                     rx_bytes += sample.data.len();
                     match sample.kind {
-                        WebRtcMediaKind::Audio => rx_audio += 1,
+                        WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => rx_audio += 1,
                         WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => rx_video += 1,
                     }
                     if rx_audio >= 15 && rx_video >= 5 {

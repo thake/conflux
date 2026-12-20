@@ -172,5 +172,8 @@
   "notifications.on_hand_raised": "Participante levanta a mão",
   "notifications.on_lobby": "Admitido da sala de espera",
   "notifications.on_connection": "Conexão perdida ou reconectada",
-  "notifications.test_sound": "Testar som de notificação"
+  "notifications.test_sound": "Testar som de notificação",
+  "settings.share_screen_audio": "Compartilhar áudio do sistema ao compartilhar tela",
+  "settings.share_screen_audio_tooltip": "Incluir áudio do sistema e aplicativos no compartilhamento de tela (continua mesmo com o microfone silenciado)",
+  "presenter.screen_audio_tooltip": "Alternar áudio da tela compartilhada"
 }

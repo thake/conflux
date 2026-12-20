@@ -172,5 +172,8 @@
   "notifications.on_hand_raised": "Main levée par un participant",
   "notifications.on_lobby": "Admission depuis la salle d’attente",
   "notifications.on_connection": "Connexion perdue ou rétablie",
-  "notifications.test_sound": "Tester le son de notification"
+  "notifications.test_sound": "Tester le son de notification",
+  "settings.share_screen_audio": "Partager l’audio du système avec l’écran",
+  "settings.share_screen_audio_tooltip": "Inclure le son du bureau et des applications lors du partage d’écran (continue même si le micro est coupé)",
+  "presenter.screen_audio_tooltip": "Activer/couper l’audio de l’écran partagé"
 }

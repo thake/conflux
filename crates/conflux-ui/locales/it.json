@@ -172,5 +172,8 @@
   "notifications.on_hand_raised": "Un partecipante alza la mano",
   "notifications.on_lobby": "Ammesso dalla sala d’attesa",
   "notifications.on_connection": "Connessione persa o ripristinata",
-  "notifications.test_sound": "Prova suono di notifica"
+  "notifications.test_sound": "Prova suono di notifica",
+  "settings.share_screen_audio": "Condividi l’audio di sistema durante la condivisione schermo",
+  "settings.share_screen_audio_tooltip": "Includi l’audio del desktop e delle applicazioni con la condivisione schermo (continua anche a microfono silenziato)",
+  "presenter.screen_audio_tooltip": "Attiva o disattiva l’audio dello schermo condiviso"
 }

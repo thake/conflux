@@ -225,6 +225,7 @@ struct SharedBbbState {
     seen_chat_ids: std::collections::HashSet<String>,
     active_typers: HashMap<String, String>,
     seen_screenshare: bool,
+    screenshare_has_audio: bool,
 }
 
 #[derive(Clone)]
@@ -276,6 +277,11 @@ impl BbbClient {
     /// Returns whether a remote screen share is already active in this meeting.
     pub async fn has_active_screenshare(&self) -> bool {
         self.shared.read().await.seen_screenshare
+    }
+
+    /// Whether the currently active remote BBB screenshare advertises `hasAudio: true`.
+    pub async fn active_screenshare_has_audio(&self) -> bool {
+        self.shared.read().await.screenshare_has_audio
     }
 
     /// Returns `(meeting_id, voice_conf, user_id, display_name)` required by BBB 3.0
@@ -2286,6 +2292,10 @@ async fn handle_graphql_frame(
         });
         let mut s = shared.write().await;
         if let Some(item) = active {
+            s.screenshare_has_audio = item
+                .get("hasAudio")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if !s.seen_screenshare {
                 s.seen_screenshare = true;
                 let presenter_id = item
@@ -2307,6 +2317,7 @@ async fn handle_graphql_frame(
             }
         } else if s.seen_screenshare {
             s.seen_screenshare = false;
+            s.screenshare_has_audio = false;
             let _ = events_tx.send(BbbEvent::ScreenShareStopped {
                 presenter_id: "presenter".into(),
             });

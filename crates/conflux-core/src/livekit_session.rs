@@ -40,6 +40,7 @@ pub struct LiveKitSession {
     pub_offer_id: AtomicU32,
     cam_video_mid: Arc<Mutex<Option<String>>>,
     screen_video_track: Arc<Mutex<Option<(LiveKitTrackInfo, String)>>>,
+    screen_audio_track: Arc<Mutex<Option<(LiveKitTrackInfo, String)>>>,
     pending_pub_candidates: Arc<Mutex<Vec<String>>>,
     inbound_media_tx: broadcast::Sender<WebRtcInboundSample>,
     keyframe_requested: Arc<AtomicBool>,
@@ -48,6 +49,7 @@ pub struct LiveKitSession {
     outbound_pump: ResilientOutboundPump,
     last_publish_params: Arc<Mutex<Option<PublishVideoParams>>>,
     last_screen_params: Arc<Mutex<Option<(String, u32, u32)>>>,
+    last_screen_audio_name: Arc<Mutex<Option<String>>>,
     pub_ice_disc_since: Arc<Mutex<Option<std::time::Instant>>>,
     signal_task: tokio::task::JoinHandle<()>,
 }
@@ -230,6 +232,7 @@ impl LiveKitSession {
             pub_offer_id: AtomicU32::new(1),
             cam_video_mid: Arc::new(Mutex::new(None)),
             screen_video_track: Arc::new(Mutex::new(None)),
+            screen_audio_track: Arc::new(Mutex::new(None)),
             pending_pub_candidates,
             inbound_media_tx,
             keyframe_requested: Arc::new(AtomicBool::new(false)),
@@ -240,6 +243,7 @@ impl LiveKitSession {
             outbound_pump,
             last_publish_params: Arc::new(Mutex::new(None)),
             last_screen_params: Arc::new(Mutex::new(None)),
+            last_screen_audio_name: Arc::new(Mutex::new(None)),
             pub_ice_disc_since: Arc::new(Mutex::new(None)),
             signal_task,
         })
@@ -285,9 +289,11 @@ impl LiveKitSession {
             return Ok(false);
         };
         let screen_restore = self.last_screen_params.lock().await.clone();
+        let screen_audio_restore = self.last_screen_audio_name.lock().await.clone();
         warn!(
             reason,
             restore_screenshare = screen_restore.is_some(),
+            restore_screen_audio = screen_audio_restore.is_some(),
             "Rebuilding LiveKit Publisher WebRTC media session in-place"
         );
         self.outbound_pump.swap_sink(None);
@@ -295,6 +301,7 @@ impl LiveKitSession {
             old.stop();
         }
         *self.screen_video_track.lock().await = None;
+        *self.screen_audio_track.lock().await = None;
         *self.pub_ice_disc_since.lock().await = None;
 
         self.publish_audio_and_video_with_source(
@@ -311,6 +318,13 @@ impl LiveKitSession {
                 .await
         {
             warn!(error = %e, "LiveKit screen share restore after media rebuild failed");
+        }
+        if let Some(sa_name) = screen_audio_restore
+            && let Err(e) = self
+                .publish_screenshare_audio_on_existing_publisher(&sa_name)
+                .await
+        {
+            warn!(error = %e, "LiveKit screen-share audio restore after media rebuild failed");
         }
         self.request_keyframes().await;
         info!(reason, "LiveKit Publisher WebRTC media rebuilt in-place");
@@ -633,9 +647,101 @@ impl LiveKitSession {
         Ok(video_track)
     }
 
+    /// Renegotiates a dedicated LiveKit `TrackSource::ScreenShareAudio` Opus track on the
+    /// **existing** connected Publisher PeerConnection (or unmutes the cached track when
+    /// screen sharing resumes) so mic audio, camera, and screen video stay uninterrupted.
+    pub async fn publish_screenshare_audio_on_existing_publisher(
+        &self,
+        stream_name: &str,
+    ) -> CoreResult<LiveKitTrackInfo> {
+        *self.last_screen_audio_name.lock().await = Some(stream_name.to_string());
+        if let Some((existing_info, _existing_mid)) = self.screen_audio_track.lock().await.clone() {
+            let _ = self.client.mute_track(&existing_info.sid, false).await;
+            return Ok(existing_info);
+        }
+
+        let audio_cid = format!("conflux-screen-audio-{}", uuid::Uuid::new_v4());
+        let mut events = self.client.subscribe();
+
+        let audio_track = self
+            .client
+            .add_track(
+                &audio_cid,
+                stream_name,
+                LiveKitTrackKind::Audio,
+                LiveKitTrackSource::ScreenShareAudio,
+                0,
+                0,
+            )
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        let (new_mid, offer_sdp) = {
+            let pub_guard = self.publisher.lock().await;
+            let handle = pub_guard
+                .as_ref()
+                .ok_or_else(|| CoreError::Media("No active LiveKit Publisher PC".into()))?;
+            handle
+                .add_audio_track("conflux-screen-stream", &audio_cid)
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?
+        };
+
+        let mut mid_to_track = HashMap::new();
+        mid_to_track.insert(new_mid.clone(), audio_cid);
+        let offer_id = self.pub_offer_id.fetch_add(1, Ordering::Relaxed);
+        self.client
+            .send_offer_with_mids(&offer_sdp, offer_id, mid_to_track)
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+
+        let answer_sdp = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(LiveKitEvent::AnswerReceived { sdp, id }) if id == 0 || id == offer_id => {
+                        return Ok(sdp);
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(skipped, "LiveKit ScreenShareAudio Answer receiver lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(CoreError::Media(
+                            "LiveKit closed before answering ScreenShareAudio re-offer".into(),
+                        ));
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            CoreError::Media("Timed out waiting for LiveKit ScreenShareAudio Answer".into())
+        })??;
+
+        let pub_guard = self.publisher.lock().await;
+        if let Some(handle) = pub_guard.as_ref() {
+            handle
+                .apply_reoffer_answer(&answer_sdp)
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?;
+        }
+        *self.screen_audio_track.lock().await = Some((audio_track.clone(), new_mid));
+        info!(sid = %audio_track.sid, %stream_name, "Published dedicated LiveKit ScreenShareAudio track");
+        Ok(audio_track)
+    }
+
+    /// Mutes any active dedicated LiveKit `ScreenShareAudio` track and clears restore state.
+    pub async fn stop_screenshare_audio(&self) {
+        *self.last_screen_audio_name.lock().await = None;
+        if let Some((existing_info, _)) = self.screen_audio_track.lock().await.clone() {
+            let _ = self.client.mute_track(&existing_info.sid, true).await;
+        }
+    }
+
     /// Clears cached screenshare track metadata (e.g. if the server unpublished the track).
     pub async fn clear_cached_screenshare(&self) {
         *self.screen_video_track.lock().await = None;
+        *self.screen_audio_track.lock().await = None;
     }
 
     /// Restores outbound video routing on the Publisher PeerConnection back to the initial camera `mid`.
@@ -713,6 +819,7 @@ impl LiveKitSession {
     /// Clears saved screen-share state when the user explicitly stops sharing.
     pub async fn mark_screenshare_stopped(&self) {
         *self.last_screen_params.lock().await = None;
+        *self.last_screen_audio_name.lock().await = None;
     }
 
     pub async fn close(&self) {

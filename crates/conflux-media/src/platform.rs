@@ -133,6 +133,65 @@ pub fn make_audio_source(device: Option<&str>) -> Result<gst::Element> {
     }
 }
 
+/// Creates the platform-appropriate desktop / system audio capture element for screen sharing.
+///
+/// - `CONFLUX_FAKE_MEDIA=1`: live 523.25 Hz (C5) sine wave (`audiotestsrc`), spectrally distinct
+///   from the 155–180 Hz synthetic microphone speech source so E2E tests can prove desktop audio
+///   arrives even while the microphone is muted.
+/// - **Linux:** PipeWire default output sink monitor (`pipewiresrc` with `stream.capture.sink=true`),
+///   falling back to `pulsesrc` if PipeWire is unavailable.
+/// - **Windows:** WASAPI2 desktop loopback (`wasapi2src loopback=true`).
+/// - **macOS:** CoreAudio capture (`osxaudiosrc`).
+pub fn make_screen_audio_source() -> Result<gst::Element> {
+    if fake_media_enabled() {
+        return gst::ElementFactory::make("audiotestsrc")
+            .property("is-live", true)
+            .property_from_str("wave", "sine")
+            .property("freq", 523.25f64)
+            .property("volume", 0.28f64)
+            .property("samplesperbuffer", 960i32)
+            .build()
+            .map_err(|_| MediaError::MissingElement("audiotestsrc".into()));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let props = gst::Structure::builder("props")
+            .field("stream.capture.sink", true)
+            .field("node.name", "conflux-screen-audio")
+            .field("media.category", "Capture")
+            .field("media.role", "Screen")
+            .build();
+        gst::ElementFactory::make("pipewiresrc")
+            .property("stream-properties", &props)
+            .property("do-timestamp", true)
+            .build()
+            .or_else(|_| gst::ElementFactory::make("pulsesrc").build())
+            .or_else(|_| gst::ElementFactory::make("autoaudiosrc").build())
+            .map_err(|_| MediaError::MissingElement("pipewiresrc / pulsesrc / autoaudiosrc".into()))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        gst::ElementFactory::make("wasapi2src")
+            .property("loopback", true)
+            .build()
+            .or_else(|_| gst::ElementFactory::make("autoaudiosrc").build())
+            .map_err(|_| MediaError::MissingElement("wasapi2src / autoaudiosrc".into()))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        gst::ElementFactory::make("osxaudiosrc")
+            .build()
+            .or_else(|_| gst::ElementFactory::make("autoaudiosrc").build())
+            .map_err(|_| MediaError::MissingElement("osxaudiosrc / autoaudiosrc".into()))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        gst::ElementFactory::make("autoaudiosrc")
+            .build()
+            .map_err(|_| MediaError::MissingElement("autoaudiosrc".into()))
+    }
+}
+
 /// Creates the platform-appropriate speaker audio playback element.
 pub fn make_audio_sink(device: Option<&str>, sync: bool) -> Result<gst::Element> {
     if fake_media_enabled() {

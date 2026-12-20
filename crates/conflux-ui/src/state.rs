@@ -2,9 +2,9 @@ use crate::config::UserSettings;
 use crate::presenter_window::PresenterWindow;
 use conflux_media::{
     AdaptiveVideoQuality, AudioPipeline, MicLevelMonitor, MultiStreamVideoReceiver, RdpFrame,
-    RemoteVideoStream, ScreenCaptureSource, ScreenCastSession, SharedAudioProcessing,
-    SharedBackgroundEffect, SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoSender, VideoPipeline,
-    WebRtcMicSender, WebRtcVideoSender,
+    RemoteVideoStream, ScreenAudioCapture, ScreenCaptureSource, ScreenCastSession,
+    SharedAudioProcessing, SharedBackgroundEffect, SrtpAudioTransport, SrtpEndpointConfig,
+    SrtpVideoSender, VideoPipeline, WebRtcMicSender, WebRtcScreenAudioSender, WebRtcVideoSender,
 };
 use conflux_sfb::{MeetingEvent, SrtpKeyMaterial};
 use gtk4::gdk;
@@ -186,6 +186,10 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_mic: Option<WebRtcMicSender>,
     pub(crate) webrtc_video_tx: Option<WebRtcVideoSender>,
     pub(crate) webrtc_screen_tx: Option<WebRtcVideoSender>,
+    pub(crate) webrtc_screen_audio_mode: conflux_core::ScreenAudioMode,
+    pub(crate) webrtc_screen_audio_tx: Option<WebRtcScreenAudioSender>,
+    pub(crate) screen_audio_capture: Option<ScreenAudioCapture>,
+    pub(crate) screen_audio_active: bool,
     pub(crate) webrtc_video_codec: conflux_media::VideoCodec,
     pub(crate) webrtc_audio_rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) webrtc_speaker_muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -197,6 +201,155 @@ pub(crate) struct MediaState {
     pub(crate) breakout_timers: Vec<BreakoutTimerEntry>,
     pub(crate) breakout_active_name: Option<String>,
     pub(crate) breakout_active_deadline: Option<std::time::Instant>,
+}
+
+impl MediaState {
+    /// Starts desktop / system audio capture for the active screen share if enabled in settings.
+    ///
+    /// - Dedicated-track protocols (BBB 4.0 LiveKit, Standalone LiveKit, BBB 3.0 SFU): starts a
+    ///   stereo 96 kbps Opus [`WebRtcScreenAudioSender`] pushing `WebRtcMediaKind::ScreenAudio`.
+    /// - Single-audio-track protocols (CMS Web Bridge 3, SfB 2019 SRTP): attaches a live
+    ///   [`ScreenAudioCapture`] to the post-DSP, post-mic-mute [`conflux_media::ScreenAudioMixer`].
+    pub(crate) fn start_screen_audio(&mut self) -> bool {
+        if !self.settings.share_screen_audio {
+            self.stop_screen_audio();
+            return false;
+        }
+        self.start_screen_audio_forced()
+    }
+
+    pub(crate) fn start_screen_audio_forced(&mut self) -> bool {
+        self.stop_screen_audio();
+        if let Some(outbound_tx) = self.webrtc_outbound_tx.clone() {
+            match self.webrtc_screen_audio_mode {
+                conflux_core::ScreenAudioMode::DedicatedTrack => {
+                    match WebRtcScreenAudioSender::start(outbound_tx) {
+                        Ok(sa) => {
+                            self.webrtc_screen_audio_tx = Some(sa);
+                            self.screen_audio_active = true;
+                            info!("Started dedicated WebRTC screen-share audio sender");
+                            return true;
+                        }
+                        Err(e) => {
+                            error!(error = %e, "Failed to start WebRTC screen-share audio sender");
+                        }
+                    }
+                }
+                conflux_core::ScreenAudioMode::MixIntoMainAudio => {
+                    if let Some(mixer) = self
+                        .webrtc_mic
+                        .as_ref()
+                        .map(WebRtcMicSender::screen_audio_mixer)
+                    {
+                        match ScreenAudioCapture::start(mixer) {
+                            Ok(cap) => {
+                                self.screen_audio_capture = Some(cap);
+                                self.screen_audio_active = true;
+                                self.sync_webrtc_server_mic_mute();
+                                info!("Started post-DSP WebRTC mixed screen-share audio capture");
+                                return true;
+                            }
+                            Err(e) => {
+                                error!(error = %e, "Failed to start mixed WebRTC screen-share audio");
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(ref srtp) = self.srtp_audio {
+            match ScreenAudioCapture::start(srtp.screen_audio_mixer()) {
+                Ok(cap) => {
+                    self.screen_audio_capture = Some(cap);
+                    self.screen_audio_active = true;
+                    info!("Started post-DSP SRTP mixed screen-share audio capture");
+                    return true;
+                }
+                Err(e) => {
+                    error!(error = %e, "Failed to start SRTP screen-share audio capture");
+                }
+            }
+        }
+        false
+    }
+
+    /// Stops any active desktop / system audio capture pipeline and flushes the mixer.
+    pub(crate) fn stop_screen_audio(&mut self) {
+        let was_active = self.screen_audio_active;
+        self.webrtc_screen_audio_tx = None;
+        self.screen_audio_capture = None;
+        self.screen_audio_active = false;
+        if was_active {
+            self.sync_webrtc_server_mic_mute();
+        }
+    }
+
+    /// Syncs the effective server-side audio-mute state to the active WebRTC backend.
+    ///
+    /// For `MixIntoMainAudio` backends (such as CMS Web Bridge 3 MCU), desktop audio shares the
+    /// `Main` audio channel with the microphone; keeping the server-side channel unmuted while
+    /// `screen_audio_active` is `true` ensures the MCU forwards shared desktop audio even when the
+    /// presenter's local microphone is silenced (`WebRtcMicSender::is_muted() == true`).
+    pub(crate) fn sync_webrtc_server_mic_mute(&self) {
+        let mic_muted = self
+            .webrtc_mic
+            .as_ref()
+            .is_none_or(WebRtcMicSender::is_muted);
+        let effective_server_muted = if self.screen_audio_active
+            && self.webrtc_screen_audio_mode == conflux_core::ScreenAudioMode::MixIntoMainAudio
+        {
+            false
+        } else {
+            mic_muted
+        };
+        if let Some(ref cmd_tx) = self.webrtc_cmd_tx {
+            let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetMicMuted(
+                effective_server_muted,
+            ));
+        }
+    }
+
+    /// Toggles shared screen audio live mid-share (e.g. from the Presenter companion bar).
+    /// Returns the new `active` (`!muted`) state.
+    pub(crate) fn toggle_screen_audio(&mut self) -> bool {
+        if let Some(ref sa) = self.webrtc_screen_audio_tx {
+            let next_muted = !sa.is_muted();
+            sa.set_muted(next_muted);
+            self.screen_audio_active = !next_muted;
+            return self.screen_audio_active;
+        }
+        if let Some(ref cap) = self.screen_audio_capture {
+            let next_muted = !cap.is_muted();
+            cap.set_muted(next_muted);
+            self.screen_audio_active = !next_muted;
+            self.sync_webrtc_server_mic_mute();
+            return self.screen_audio_active;
+        }
+        // User started sharing without system audio and enabled it live from the Presenter bar
+        let started = self.start_screen_audio_forced();
+        if started
+            && self.webrtc_screen_audio_mode == conflux_core::ScreenAudioMode::DedicatedTrack
+            && let Some(ref cmd_tx) = self.webrtc_cmd_tx
+        {
+            let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+                active: true,
+                width: 1280,
+                height: 720,
+                has_audio: true,
+            });
+        }
+        started
+    }
+
+    /// Number of encoded screen-audio packets (dedicated track) or captured 48 kHz chunks (mixed mode).
+    pub(crate) fn screen_audio_tx_packets(&self) -> u64 {
+        if let Some(ref sa) = self.webrtc_screen_audio_tx {
+            sa.sent_packet_count()
+        } else if let Some(ref cap) = self.screen_audio_capture {
+            cap.captured_chunk_count()
+        } else {
+            0
+        }
+    }
 }
 
 /// Hot-switches the active SRTP or WebRTC/LiveKit audio pipeline to the newly chosen
@@ -220,6 +373,15 @@ pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
             ) {
                 Ok(new_mic) => {
                     info!(mic = ?m.selected_mic, "Hot-switched WebRTC mic device mid-call");
+                    if let Some(old_cap) = m.screen_audio_capture.take() {
+                        let was_sa_muted = old_cap.is_muted();
+                        drop(old_cap);
+                        if let Ok(new_cap) = ScreenAudioCapture::start(new_mic.screen_audio_mixer())
+                        {
+                            new_cap.set_muted(was_sa_muted);
+                            m.screen_audio_capture = Some(new_cap);
+                        }
+                    }
                     m.webrtc_mic = Some(new_mic);
                 }
                 Err(e) => error!(error = %e, "Failed to restart WebRTC mic on new device"),
@@ -263,6 +425,14 @@ pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
                     speaker = ?m.selected_speaker,
                     "Hot-switched SRTP audio device mid-call"
                 );
+                if let Some(old_cap) = m.screen_audio_capture.take() {
+                    let was_sa_muted = old_cap.is_muted();
+                    drop(old_cap);
+                    if let Ok(new_cap) = ScreenAudioCapture::start(transport.screen_audio_mixer()) {
+                        new_cap.set_muted(was_sa_muted);
+                        m.screen_audio_capture = Some(new_cap);
+                    }
+                }
                 m.srtp_audio = Some(transport);
             }
         }

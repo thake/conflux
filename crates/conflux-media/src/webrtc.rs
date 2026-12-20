@@ -158,6 +158,16 @@ impl WebRtcOutboundSample {
         }
     }
 
+    pub fn screen_audio(data: Vec<u8>, duration_ms: u32) -> Self {
+        Self {
+            kind: WebRtcMediaKind::ScreenAudio,
+            data,
+            duration_ms,
+            codec: None,
+            rid: None,
+        }
+    }
+
     pub fn video(
         kind: WebRtcMediaKind,
         codec: VideoCodec,
@@ -219,6 +229,7 @@ impl WebRtcInboundSample {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebRtcMediaKind {
     Audio,
+    ScreenAudio,
     Video,
     ScreenVideo,
 }
@@ -230,6 +241,7 @@ pub struct WebRtcPeer {
     turn_relay: Option<TurnAllocation>,
     pending_offer: Option<SdpPendingOffer>,
     audio_mid: Option<Mid>,
+    screen_audio_mid: Option<Mid>,
     video_mid: Option<Mid>,
     screen_video_mid: Option<Mid>,
     keyframe_flag: Arc<AtomicBool>,
@@ -245,6 +257,11 @@ enum WebRtcControl {
     AcceptReoffer {
         offer_sdp: String,
         reply: oneshot::Sender<Result<String>>,
+    },
+    AddAudioTrack {
+        stream_id: String,
+        track_id: String,
+        reply: oneshot::Sender<Result<(String, String)>>,
     },
     AddVideoTrack {
         stream_id: String,
@@ -277,6 +294,7 @@ pub struct WebRtcHandle {
     rx_audio_samples: Arc<AtomicU64>,
     rx_video_samples: Arc<AtomicU64>,
     tx_audio_samples: Arc<AtomicU64>,
+    tx_screen_audio_samples: Arc<AtomicU64>,
     tx_video_samples: Arc<AtomicU64>,
     tx_screen_video_samples: Arc<AtomicU64>,
     keyframe_requested: Arc<AtomicBool>,
@@ -334,6 +352,10 @@ impl WebRtcHandle {
         self.tx_audio_samples.load(Ordering::Relaxed)
     }
 
+    pub fn tx_screen_audio_count(&self) -> u64 {
+        self.tx_screen_audio_samples.load(Ordering::Relaxed)
+    }
+
     pub fn tx_video_count(&self) -> u64 {
         self.tx_video_samples.load(Ordering::Relaxed)
     }
@@ -388,6 +410,28 @@ impl WebRtcHandle {
             .map_err(|_| MediaError::Pipeline("WebRTC peer task is not running".into()))?;
         rx.await.map_err(|_| {
             MediaError::Pipeline("WebRTC peer closed before answering re-offer".into())
+        })?
+    }
+
+    /// Adds a new outbound `SendOnly` audio track on the existing connected PeerConnection
+    /// (e.g. LiveKit `ScreenShareAudio` renegotiation without dropping ICE/DTLS or mic audio)
+    /// and returns `(mid, offer_sdp)`. Follow up with [`Self::apply_reoffer_answer`].
+    pub async fn add_audio_track(
+        &self,
+        stream_id: impl Into<String>,
+        track_id: impl Into<String>,
+    ) -> Result<(String, String)> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(WebRtcControl::AddAudioTrack {
+                stream_id: stream_id.into(),
+                track_id: track_id.into(),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| MediaError::Pipeline("WebRTC peer task is not running".into()))?;
+        rx.await.map_err(|_| {
+            MediaError::Pipeline("WebRTC peer closed before creating audio re-offer".into())
         })?
     }
 
@@ -732,6 +776,7 @@ impl WebRtcPeer {
                 turn_relay,
                 pending_offer: Some(pending),
                 audio_mid,
+                screen_audio_mid: None,
                 video_mid,
                 screen_video_mid,
                 keyframe_flag: cfg
@@ -789,6 +834,7 @@ impl WebRtcPeer {
             turn_relay: None,
             pending_offer: None,
             audio_mid: None,
+            screen_audio_mid: None,
             video_mid: None,
             screen_video_mid: None,
             keyframe_flag: Arc::new(AtomicBool::new(false)),
@@ -919,6 +965,8 @@ impl WebRtcPeer {
         let rx_video_bg = Arc::clone(&rx_video_samples);
         let tx_audio_samples = Arc::new(AtomicU64::new(0));
         let tx_audio_bg = Arc::clone(&tx_audio_samples);
+        let tx_screen_audio_samples = Arc::new(AtomicU64::new(0));
+        let tx_screen_audio_bg = Arc::clone(&tx_screen_audio_samples);
         let tx_video_samples = Arc::new(AtomicU64::new(0));
         let tx_video_bg = Arc::clone(&tx_video_samples);
         let tx_screen_video_samples = Arc::new(AtomicU64::new(0));
@@ -935,6 +983,7 @@ impl WebRtcPeer {
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
             let mut audio_ts: u64 = 0;
+            let mut screen_audio_ts: u64 = 0;
             let mut video_ts: u64 = 0;
             let mut screen_video_ts: u64 = 0;
             let mut vp8_picture_id: u16 = 0;
@@ -947,6 +996,7 @@ impl WebRtcPeer {
             let mut write_err_logged = false;
             let mut first_video_tx_logged = false;
             let mut first_screen_tx_logged = false;
+            let mut first_screen_audio_tx_logged = false;
             let mut audio_mids: HashSet<Mid> = self.audio_mid.into_iter().collect();
             let mut video_mids: HashSet<Mid> = self.video_mid.into_iter().collect();
             let mut last_video_rx_by_mid: std::collections::HashMap<Mid, Instant> =
@@ -1203,6 +1253,32 @@ impl WebRtcPeer {
                                 }
                                 let _ = reply.send(res);
                             }
+                            WebRtcControl::AddAudioTrack {
+                                stream_id,
+                                track_id,
+                                reply,
+                            } => {
+                                let mut change = self.rtc.sdp_api();
+                                let new_mid = change.add_media(
+                                    MediaKind::Audio,
+                                    Direction::SendOnly,
+                                    Some(stream_id),
+                                    Some(track_id),
+                                    None,
+                                );
+                                let res = match change.apply() {
+                                    Some((offer, pending)) => {
+                                        self.pending_offer = Some(pending);
+                                        self.screen_audio_mid = Some(new_mid);
+                                        audio_mids.insert(new_mid);
+                                        Ok((new_mid.to_string(), offer.to_sdp_string()))
+                                    }
+                                    None => Err(MediaError::Pipeline(
+                                        "str0m add_media(Audio) produced no SDP offer".into(),
+                                    )),
+                                };
+                                let _ = reply.send(res);
+                            }
                             WebRtcControl::AddVideoTrack {
                                 stream_id,
                                 track_id,
@@ -1275,6 +1351,15 @@ impl WebRtcPeer {
                                 let t = audio_ts;
                                 audio_ts = audio_ts.wrapping_add((sample.duration_ms as u64) * 48);
                                 (self.audio_mid, 48_000u32, t)
+                            }
+                            WebRtcMediaKind::ScreenAudio => {
+                                let t = screen_audio_ts;
+                                screen_audio_ts = screen_audio_ts
+                                    .wrapping_add((sample.duration_ms as u64) * 48);
+                                // On dual-audio PCs (LiveKit/BBB 4.0) route to dedicated
+                                // `screen_audio_mid`; on dedicated screen PCs (BBB 3.0 SFU
+                                // `hasAudio: true`) fall back to `audio_mid`.
+                                (self.screen_audio_mid.or(self.audio_mid), 48_000u32, t)
                             }
                             WebRtcMediaKind::Video => {
                                 let t = video_ts;
@@ -1426,6 +1511,24 @@ impl WebRtcPeer {
                                             WebRtcMediaKind::Audio => {
                                                 tx_audio_bg.fetch_add(1, Ordering::Relaxed);
                                             }
+                                            WebRtcMediaKind::ScreenAudio => {
+                                                tx_audio_bg.fetch_add(1, Ordering::Relaxed);
+                                                let n = tx_screen_audio_bg
+                                                    .fetch_add(1, Ordering::Relaxed)
+                                                    + 1;
+                                                if !first_screen_audio_tx_logged
+                                                    && connected_bg.load(Ordering::Relaxed)
+                                                {
+                                                    first_screen_audio_tx_logged = true;
+                                                    info!(
+                                                        %local_addr,
+                                                        ?pt,
+                                                        bytes = sample_len,
+                                                        pkt_num = n,
+                                                        "WebRTC sending outbound screen-share audio over DTLS-SRTP"
+                                                    );
+                                                }
+                                            }
                                             WebRtcMediaKind::Video => {
                                                 let n = tx_video_bg.fetch_add(1, Ordering::Relaxed) + 1;
                                                 if !first_video_tx_logged
@@ -1491,6 +1594,7 @@ impl WebRtcPeer {
             rx_audio_samples,
             rx_video_samples,
             tx_audio_samples,
+            tx_screen_audio_samples,
             tx_video_samples,
             tx_screen_video_samples,
             keyframe_requested,
@@ -2800,5 +2904,90 @@ mod tests {
         handle_a.stop();
         handle_b.stop();
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn webrtc_dedicated_screen_audio_track_transports_over_dtls_srtp() {
+        crate::init().expect("GStreamer init");
+        // SAFETY: unit tests run with --test-threads=1 in this workspace
+        unsafe {
+            std::env::set_var("CONFLUX_FAKE_MEDIA", "1");
+        }
+        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let (mut peer_a, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio: true,
+            video: false,
+            direction: WebRtcDirection::SendOnly,
+            bind_addr: bind,
+            ..Default::default()
+        })
+        .await
+        .expect("offerer");
+
+        let (peer_b, answer_sdp) = WebRtcPeer::accept_offer(&offer_sdp, bind)
+            .await
+            .expect("answerer");
+        peer_a.apply_answer(&answer_sdp).expect("apply answer");
+
+        let handle_a = peer_a.start();
+        let mut handle_b = peer_b.start();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if handle_a.is_connected() && handle_b.is_connected() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            handle_a.is_connected() && handle_b.is_connected(),
+            "DTLS-SRTP connection must establish before ScreenAudio renegotiation"
+        );
+
+        // Renegotiate a second SendOnly audio track (`ScreenAudio`) on the live PC
+        let (sa_mid, reoffer_sdp) = handle_a
+            .add_audio_track("conflux-screen-stream", "conflux-screen-audio-track")
+            .await
+            .expect("add_audio_track re-offer");
+        let reanswer_sdp = handle_b
+            .accept_reoffer(&reoffer_sdp)
+            .await
+            .expect("answerer accept_reoffer for ScreenAudio");
+        handle_a
+            .apply_reoffer_answer(&reanswer_sdp)
+            .await
+            .expect("offerer apply_reoffer_answer for ScreenAudio");
+
+        // Start real GStreamer stereo Opus WebRtcScreenAudioSender feeding WebRtcMediaKind::ScreenAudio
+        let sender =
+            crate::webrtc_media::WebRtcScreenAudioSender::start(handle_a.outbound_tx.clone())
+                .expect("WebRtcScreenAudioSender start");
+
+        let mut received_on_sa_mid = 0usize;
+        let rx_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < rx_deadline && received_on_sa_mid < 8 {
+            if let Ok(Some(sample)) =
+                tokio::time::timeout(Duration::from_millis(200), handle_b.inbound_rx.recv()).await
+                && sample.kind == WebRtcMediaKind::Audio
+                && sample.mid == sa_mid
+            {
+                assert_eq!(sample.codec, "Opus");
+                assert!(!sample.data.is_empty());
+                received_on_sa_mid += 1;
+            }
+        }
+        assert!(
+            handle_a.tx_screen_audio_count() >= 8,
+            "Offerer must transmit >=8 dedicated ScreenAudio Opus packets, got {}",
+            handle_a.tx_screen_audio_count()
+        );
+        assert!(
+            received_on_sa_mid >= 8,
+            "Answerer must receive >=8 Opus packets on dedicated ScreenAudio mid '{sa_mid}', got {received_on_sa_mid}"
+        );
+
+        drop(sender);
+        handle_a.stop();
+        handle_b.stop();
     }
 }

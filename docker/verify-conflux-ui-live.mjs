@@ -94,6 +94,18 @@ async function joinBrowserWithCam(cdp, url, label) {
   await cdp.send("Page.enable", {}, sessionId);
   await cdp.send("Runtime.enable", {}, sessionId);
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false }, sessionId);
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `
+      window.__bbbPcs = [];
+      const OrigPC = window.RTCPeerConnection;
+      window.RTCPeerConnection = function(...args) {
+        const pc = new OrigPC(...args);
+        window.__bbbPcs.push(pc);
+        return pc;
+      };
+      window.RTCPeerConnection.prototype = OrigPC.prototype;
+    `,
+  }, sessionId);
 
   const evalJs = async (expression) => {
     const r = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId);
@@ -326,7 +338,7 @@ for (const target of targets) {
       camOffOk && camOnOk
     );
 
-    // Start Screen Share via REAL GTK4 share_btn (while camera was ON!)
+    // Start Screen Share via REAL GTK4 share_btn (keeping webcam concurrently active!)
     await sendUiCmd("ss_on");
     let bVidsSS = [];
     for (let i = 0; i < 20; i++) {
@@ -336,11 +348,58 @@ for (const target of targets) {
     }
     console.log(`[${target}][Browser <video>s with GTK4 Screen Share]`, bVidsSS);
     const hasLiveSS = bVidsSS.some((v) => v.id === "screenshareVideo" && v.w >= 1000 && v.isConfluxLive);
-    const noGhostCam = bVidsSS.filter((v) => v.id !== "screenshareVideo" && v.isConfluxLive).length === 0;
     check(
-      "U5. Real GTK4 Share button starts live 1280x720 screen share in BBB Browser with no ghost cam",
-      hasLiveSS && noGhostCam
+      "U5. Real GTK4 Share button starts live 1280x720 screen share in BBB Browser",
+      hasLiveSS
     );
+
+    // U5b. Verify Screen Share Audio reaches Official BBB Browser EVEN WITH CONFLUX MIC MUTED!
+    await sendUiCmd("mic_off");
+    await sleep(600);
+    const readBrowserAudio = async () => bTab.evalJs(`(async () => {
+      const tracks = [];
+      let totalPkts = 0, totalEnergy = 0;
+      for (const pc of (window.__bbbPcs || [])) {
+        const rep = await pc.getStats();
+        rep.forEach((v) => {
+          if (v.type === "inbound-rtp" && v.kind === "audio") {
+            const pkts = v.packetsReceived || 0;
+            const energy = v.totalAudioEnergy || 0;
+            totalPkts += pkts;
+            totalEnergy += energy;
+            tracks.push({ mid: v.mid, pkts, energy: Number(energy.toFixed(4)) });
+          }
+        });
+      }
+      const ssAudioTracks = document.getElementById("screenshareVideo")?.srcObject?.getAudioTracks()?.length || 0;
+      return { totalPkts, totalEnergy, trackCount: tracks.length, ssAudioTracks, tracks };
+    })()`);
+    const audioBefore = await readBrowserAudio();
+    await sleep(2200);
+    const audioAfter = await readBrowserAudio();
+    const mSS = readMetrics(runDir);
+    const audioPktDelta = audioAfter.totalPkts - audioBefore.totalPkts;
+    const audioEnergyDelta = audioAfter.totalEnergy - audioBefore.totalEnergy;
+    console.log(`[${target}][Screen Share Audio while Mic Muted]`, JSON.stringify({
+      micMuted: mSS?.micMuted,
+      screenAudioActive: mSS?.screenAudioActive,
+      screenAudioTxPackets: mSS?.screenAudioTxPackets,
+      audioPktDelta,
+      audioEnergyDelta: Number(audioEnergyDelta.toFixed(4)),
+      audioTracksAfter: audioAfter.tracks,
+      ssAudioTracks: audioAfter.ssAudioTracks,
+    }));
+    check(
+      "U5b. Screen Share Audio streams to Official BBB Browser even while Conflux mic is muted",
+      Boolean(
+        mSS?.micMuted
+        && mSS?.screenAudioActive
+        && (mSS?.screenAudioTxPackets || 0) >= 10
+        && audioPktDelta >= 20
+        && audioEnergyDelta > 0.0005
+      )
+    );
+    await sendUiCmd("mic_on");
 
     await sendUiCmd("snap:gtk4_meeting_ss.png");
     await bTab.screenshot(path.join(runDir, "browser_with_gtk4_ss.png"));

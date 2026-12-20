@@ -172,5 +172,8 @@
   "notifications.on_hand_raised": "Teilnehmer hebt die Hand",
   "notifications.on_lobby": "Aus Warteraum / Lobby zugelassen",
   "notifications.on_connection": "Verbindung unterbrochen oder wiederhergestellt",
-  "notifications.test_sound": "Benachrichtigungston testen"
+  "notifications.test_sound": "Benachrichtigungston testen",
+  "settings.share_screen_audio": "Systemton beim Bildschirmteilen übertragen",
+  "settings.share_screen_audio_tooltip": "Desktop- und Anwendungs-Audio beim Teilen des Bildschirms mitübertragen (läuft weiter, auch wenn das Mikrofon stummgeschaltet ist)",
+  "presenter.screen_audio_tooltip": "Geteilten Bildschirmton umschalten"
 }

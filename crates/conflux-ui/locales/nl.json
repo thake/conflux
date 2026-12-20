@@ -172,5 +172,8 @@
   "notifications.on_hand_raised": "Deelnemer steekt hand op",
   "notifications.on_lobby": "Toegelaten vanuit wachtruimte",
   "notifications.on_connection": "Verbinding verbroken of hersteld",
-  "notifications.test_sound": "Meldingsgeluid testen"
+  "notifications.test_sound": "Meldingsgeluid testen",
+  "settings.share_screen_audio": "Systeemaudio delen bij schermdelen",
+  "settings.share_screen_audio_tooltip": "Bureaublad- en app-audio meesturen bij schermdelen (blijft actief, ook als de microfoon gedempt is)",
+  "presenter.screen_audio_tooltip": "Gedeelde schermaudio in-/uitschakelen"
 }

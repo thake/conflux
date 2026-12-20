@@ -30,11 +30,13 @@ pub struct SrtpAudioTransport {
     muted_flag: Arc<AtomicBool>,
     speaker_muted: bool,
     rx_decoded_frames: Arc<AtomicU64>,
+    rx_last_peak_abs: Arc<AtomicU32>,
     start_instant: std::time::Instant,
     last_local_speech_ms: Arc<AtomicU64>,
     local_level_bits: Arc<std::sync::atomic::AtomicU32>,
     aec_enabled: bool,
     dsp_stats: Arc<crate::audio_dsp::AudioDspStats>,
+    screen_audio_mixer: crate::screen_audio::ScreenAudioMixer,
 }
 
 impl SrtpAudioTransport {
@@ -242,9 +244,9 @@ impl SrtpAudioTransport {
                 &dsp,
                 &conv_post_aec,
                 &caps_48k_post,
+                &volume,
                 &resamp_g722,
                 &conv_g722,
-                &volume,
                 &enc,
                 &pay,
             ])
@@ -280,9 +282,9 @@ impl SrtpAudioTransport {
                 &resamp_tx,
                 &caps_48k_pre,
                 &caps_48k_post,
+                &volume,
                 &resamp_g722,
                 &conv_g722,
-                &volume,
                 &enc,
                 &pay,
             ])
@@ -322,11 +324,49 @@ impl SrtpAudioTransport {
             );
         }
 
+        // Attach post-DSP, post-mic-mute desktop screen-share audio mixer at 48 kHz mono S16LE
+        // right after `volume` (so muting the microphone silences only voice while shared desktop
+        // audio still gets resampled and encoded into the G.722 SRTP stream).
+        let screen_audio_mixer = crate::screen_audio::ScreenAudioMixer::new();
+        {
+            let mixer_probe = screen_audio_mixer.clone();
+            if let Some(vol_src) = volume.static_pad("src") {
+                vol_src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                    if mixer_probe.is_active()
+                        && let Some(gst::PadProbeData::Buffer(buf)) = &mut info.data
+                    {
+                        let writable = buf.make_mut();
+                        // Clear GAP flag set by `volume mute=true` so downstream `audioresample`
+                        // and `avenc_g722` encode our mixed screen audio instead of skipping it!
+                        writable.unset_flags(gst::BufferFlags::GAP);
+                        if let Ok(mut map) = writable.map_writable() {
+                            mixer_probe.mix_into_s16le_48k(map.as_mut_slice(), false);
+                        }
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+            }
+        }
+
         let rx_decoded_frames = Arc::new(AtomicU64::new(0));
+        let rx_last_peak_abs = Arc::new(AtomicU32::new(0));
         let counter = Arc::clone(&rx_decoded_frames);
+        let peak_slot = Arc::clone(&rx_last_peak_abs);
         if let Some(src_pad) = dec.static_pad("src") {
-            src_pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            src_pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 counter.fetch_add(1, Ordering::Relaxed);
+                if let Some(gst::PadProbeData::Buffer(buf)) = &info.data
+                    && let Ok(map) = buf.map_readable()
+                {
+                    let mut peak: u32 = 0;
+                    for chunk in map.as_slice().as_chunks::<2>().0 {
+                        let v = i32::from(i16::from_le_bytes(*chunk)).unsigned_abs();
+                        if v > peak {
+                            peak = v;
+                        }
+                    }
+                    peak_slot.store(peak, Ordering::Relaxed);
+                }
                 gst::PadProbeReturn::Ok
             });
         }
@@ -383,12 +423,19 @@ impl SrtpAudioTransport {
             muted_flag,
             speaker_muted: false,
             rx_decoded_frames,
+            rx_last_peak_abs,
             start_instant,
             last_local_speech_ms,
             local_level_bits,
             aec_enabled,
             dsp_stats,
+            screen_audio_mixer,
         })
+    }
+
+    /// Returns the shared post-DSP, post-mic-mute screen-audio mixer attached before `avenc_g722`.
+    pub fn screen_audio_mixer(&self) -> crate::screen_audio::ScreenAudioMixer {
+        self.screen_audio_mixer.clone()
     }
 
     /// Live telemetry handle for the unified Audio DSP chain (`webrtcdsp` + DeepFilterNet3/RNNoise).
@@ -428,6 +475,11 @@ impl SrtpAudioTransport {
     /// Number of decrypted & G.722-decoded audio frames received from the remote peer.
     pub fn rx_decoded_frames(&self) -> u64 {
         self.rx_decoded_frames.load(Ordering::Relaxed)
+    }
+
+    /// Peak absolute S16LE sample amplitude observed on the most recent decrypted G.722 frame.
+    pub fn rx_last_peak_abs(&self) -> u32 {
+        self.rx_last_peak_abs.load(Ordering::Relaxed)
     }
 
     pub fn start(&self) -> Result<()> {

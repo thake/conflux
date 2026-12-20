@@ -8,7 +8,7 @@ use crate::livekit_session::LiveKitSession;
 use crate::protocol::{
     BackendProbeReport, Capabilities, ConferenceEvent, ConferenceMediaBridge,
     ConferenceParticipant, ConferenceRole, ConferenceState, CoreError, CoreResult, MeetingBackend,
-    MeetingProvider, WebRtcMediaCommand,
+    MeetingProvider, ScreenAudioMode, WebRtcMediaCommand,
 };
 use async_trait::async_trait;
 use conflux_livekit::{
@@ -24,6 +24,7 @@ pub fn livekit_capabilities() -> Capabilities {
         audio: true,
         video: true,
         screenshare: true,
+        share_screen_audio: true,
         chat: false,
         typing_indicator: false,
         breakout_rooms: false,
@@ -350,6 +351,7 @@ impl MeetingBackend for LiveKitBackend {
         let audio_sid = audio_track.sid;
         let video_sid = video_track.sid;
         let mut screen_sid: Option<String> = None;
+        let mut screen_audio_sid: Option<String> = None;
         let mut lk_health_events = session.client.subscribe();
         let events_for_recovery = self.events_tx.clone();
         let cmd_task = tokio::spawn(async move {
@@ -374,21 +376,43 @@ impl MeetingBackend for LiveKitBackend {
                                 active,
                                 width,
                                 height,
+                                has_audio,
                             } => {
-                                if active && screen_sid.is_none() {
-                                    if let Ok(new_screen) = session
-                                        .publish_screenshare_on_existing_publisher(
-                                            "screenshare",
-                                            width.max(1280),
-                                            height.max(720),
-                                        )
-                                        .await
+                                if active {
+                                    if screen_sid.is_none()
+                                        && let Ok(new_screen) = session
+                                            .publish_screenshare_on_existing_publisher(
+                                                "screenshare",
+                                                width.max(1280),
+                                                height.max(720),
+                                            )
+                                            .await
                                     {
                                         screen_sid = Some(new_screen.sid);
                                     }
-                                } else if !active && let Some(sid) = screen_sid.take() {
-                                    session.mark_screenshare_stopped().await;
-                                    let _ = session.client.mute_track(&sid, true).await;
+                                    if has_audio {
+                                        if screen_audio_sid.is_none()
+                                            && let Ok(new_sa) = session
+                                                .publish_screenshare_audio_on_existing_publisher(
+                                                    "screenshare_audio",
+                                                )
+                                                .await
+                                        {
+                                            screen_audio_sid = Some(new_sa.sid);
+                                        }
+                                    } else if let Some(sa_sid) = screen_audio_sid.take() {
+                                        session.stop_screenshare_audio().await;
+                                        let _ = session.client.mute_track(&sa_sid, true).await;
+                                    }
+                                } else {
+                                    if let Some(sid) = screen_sid.take() {
+                                        session.mark_screenshare_stopped().await;
+                                        let _ = session.client.mute_track(&sid, true).await;
+                                    }
+                                    if let Some(sa_sid) = screen_audio_sid.take() {
+                                        session.stop_screenshare_audio().await;
+                                        let _ = session.client.mute_track(&sa_sid, true).await;
+                                    }
                                 }
                             }
                             WebRtcMediaCommand::Close => {
@@ -449,6 +473,7 @@ impl MeetingBackend for LiveKitBackend {
             keyframe_requested,
             quality,
             negotiated_video_codec,
+            screen_audio_mode: ScreenAudioMode::DedicatedTrack,
         }))
     }
 }
@@ -539,6 +564,30 @@ mod tests {
             })
             .await
             .unwrap();
+        assert!(backend.capabilities().share_screen_audio);
+        assert_eq!(bridge.screen_audio_mode, ScreenAudioMode::DedicatedTrack);
+        bridge
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetScreenShareActive {
+                active: true,
+                width: 1280,
+                height: 720,
+                has_audio: true,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        bridge
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetScreenShareActive {
+                active: false,
+                width: 0,
+                height: 0,
+                has_audio: false,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
 
         backend.leave().await.expect("leave LiveKit room");
         server.shutdown();

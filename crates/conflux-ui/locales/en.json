@@ -172,5 +172,8 @@
   "notifications.on_hand_raised": "Participant raises hand",
   "notifications.on_lobby": "Admitted from waiting room / lobby",
   "notifications.on_connection": "Connection dropped or reconnected",
-  "notifications.test_sound": "Test Notification Sound"
+  "notifications.test_sound": "Test Notification Sound",
+  "settings.share_screen_audio": "Share system audio when sharing screen",
+  "settings.share_screen_audio_tooltip": "Include desktop and application audio alongside your screen share (continues even when your microphone is muted)",
+  "presenter.screen_audio_tooltip": "Toggle shared screen audio"
 }

@@ -356,6 +356,10 @@ pub fn build_ui(
     presenter_companion_check.set_active(loaded_settings.presenter_window_on_share);
     presenter_companion_check.set_tooltip_text(Some(&tr("settings.presenter_on_share_tooltip")));
 
+    let share_screen_audio_check = CheckButton::with_label(&tr("settings.share_screen_audio"));
+    share_screen_audio_check.set_active(loaded_settings.share_screen_audio);
+    share_screen_audio_check.set_tooltip_text(Some(&tr("settings.share_screen_audio_tooltip")));
+
     // Protocol-independent Audio Processing controls (AI Studio DeepFilterNet3 default!)
     let ns_lbl = Label::builder()
         .label(tr("settings.noise_suppression"))
@@ -410,6 +414,7 @@ pub fn build_ui(
     devices_box.append(&hw_accel_check);
     devices_box.append(&hw_accel_hint);
     devices_box.append(&presenter_companion_check);
+    devices_box.append(&share_screen_audio_check);
     devices_box.append(&Separator::new(Orientation::Horizontal));
     devices_box.append(&mic_level_lbl);
     devices_box.append(&mic_level_bar);
@@ -939,6 +944,10 @@ pub fn build_ui(
         webrtc_mic: None,
         webrtc_video_tx: None,
         webrtc_screen_tx: None,
+        webrtc_screen_audio_mode: conflux_core::ScreenAudioMode::DedicatedTrack,
+        webrtc_screen_audio_tx: None,
+        screen_audio_capture: None,
+        screen_audio_active: false,
         webrtc_video_codec: conflux_media::VideoCodec::Vp8,
         webrtc_audio_rx_packets: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         webrtc_speaker_muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -983,6 +992,16 @@ pub fn build_ui(
         presenter_companion_check.connect_toggled(move |b| {
             let mut m = media_pc.borrow_mut();
             m.settings.presenter_window_on_share = b.is_active();
+            if m.persist_settings {
+                m.settings.save();
+            }
+        });
+    }
+    {
+        let media_sa = Rc::clone(&media);
+        share_screen_audio_check.connect_toggled(move |b| {
+            let mut m = media_sa.borrow_mut();
+            m.settings.share_screen_audio = b.is_active();
             if m.persist_settings {
                 m.settings.save();
             }
@@ -2081,10 +2100,7 @@ pub fn build_ui(
                     m.ptt_active = false;
                     if let Some(wmic) = m.webrtc_mic.as_ref() {
                         wmic.set_muted(true);
-                        if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
-                            let _ = cmd_tx
-                                .try_send(conflux_core::WebRtcMediaCommand::SetMicMuted(true));
-                        }
+                        m.sync_webrtc_server_mic_mute();
                     }
                     if let Some(srtp) = m.srtp_audio.as_mut() {
                         srtp.set_muted(true);
@@ -2110,10 +2126,7 @@ pub fn build_ui(
                     m.ptt_active = false;
                     if let Some(wmic) = m.webrtc_mic.as_ref() {
                         wmic.set_muted(true);
-                        if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
-                            let _ = cmd_tx
-                                .try_send(conflux_core::WebRtcMediaCommand::SetMicMuted(true));
-                        }
+                        m.sync_webrtc_server_mic_mute();
                     }
                     if let Some(srtp) = m.srtp_audio.as_mut() {
                         srtp.set_muted(true);
@@ -2452,6 +2465,7 @@ pub fn build_ui(
                     m.webrtc_mic = None;
                     m.webrtc_video_tx = None;
                     m.webrtc_screen_tx = None;
+                    m.stop_screen_audio();
                     m.webrtc_speaker_dev_tx = None;
                     m.webrtc_speaker_muted
                         .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2947,6 +2961,7 @@ pub fn build_ui(
                                         || m.webrtc_screen_tx.take().is_some()
                                         || m.fake_screen_sharing;
                                     m.fake_screen_sharing = false;
+                                    m.stop_screen_audio();
                                     if (was_rdp_sharing || was_webrtc_sharing)
                                         && let Some(ref pw) = m.presenter_window
                                     {
@@ -3786,8 +3801,11 @@ pub fn build_ui(
 
                         let initial_codec = *bridge.negotiated_video_codec.borrow();
                         let mut codec_rx = bridge.negotiated_video_codec.clone();
+                        let mut cur_spk_dev = spk_dev;
                         let rx_task = rt_for_media.spawn(async move {
-                            let mut audio_player = initial_audio_player;
+                            let mut primary_audio_player = initial_audio_player;
+                            let mut audio_players: HashMap<String, WebRtcAudioPlayer> =
+                                HashMap::new();
                             let mut video_tiles: HashMap<String, (u32, WebRtcVideoDecoderTile)> =
                                 HashMap::new();
                             let mut next_ssrc: u32 = 9000;
@@ -3798,10 +3816,11 @@ pub fn build_ui(
                                         let _ = tx_gal.send(UiMsg::WebRtcVideoCodecChanged(next_codec)).await;
                                     }
                                     Ok(()) = spk_dev_rx.changed() => {
-                                        let next_dev = spk_dev_rx.borrow().clone();
-                                        drop(audio_player.take());
-                                        audio_player = WebRtcAudioPlayer::start_with_mute_and_probe(
-                                            next_dev.as_deref(),
+                                        cur_spk_dev = spk_dev_rx.borrow().clone();
+                                        audio_players.clear();
+                                        drop(primary_audio_player.take());
+                                        primary_audio_player = WebRtcAudioPlayer::start_with_mute_and_probe(
+                                            cur_spk_dev.as_deref(),
                                             Arc::clone(&speaker_muted_flag),
                                             Some(&echo_probe_rx),
                                         )
@@ -3817,10 +3836,20 @@ pub fn build_ui(
                                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                                         };
                                         match sample.kind {
-                                            conflux_media::webrtc::WebRtcMediaKind::Audio => {
+                                            conflux_media::webrtc::WebRtcMediaKind::Audio
+                                            | conflux_media::webrtc::WebRtcMediaKind::ScreenAudio => {
                                                 audio_rx_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                if let Some(ref p) = audio_player {
+                                                if let Some(p) = audio_players.get(&sample.mid) {
                                                     p.push_opus(sample.data);
+                                                } else if let Some(p) = primary_audio_player.take() {
+                                                    p.push_opus(sample.data);
+                                                    audio_players.insert(sample.mid, p);
+                                                } else if let Ok(p) = WebRtcAudioPlayer::start_with_mute(
+                                                    cur_spk_dev.as_deref(),
+                                                    Arc::clone(&speaker_muted_flag),
+                                                ) {
+                                                    p.push_opus(sample.data);
+                                                    audio_players.insert(sample.mid, p);
                                                 }
                                             }
                                             conflux_media::webrtc::WebRtcMediaKind::Video
@@ -3909,6 +3938,7 @@ pub fn build_ui(
                             m.webrtc_cmd_tx = Some(bridge.cmd_tx);
                             m.webrtc_keyframe_flag = Some(bridge.keyframe_requested);
                             m.webrtc_quality = Some(bridge.quality);
+                            m.webrtc_screen_audio_mode = bridge.screen_audio_mode;
                             m.webrtc_video_codec = initial_codec;
                             m.webrtc_speaker_dev_tx = Some(spk_dev_tx);
                             if let Some(old) = m.webrtc_rx_task.replace(rx_task) {
@@ -4254,12 +4284,14 @@ pub fn build_ui(
                                     }
                                     m.webrtc_screen_tx = Some(vtx);
                                     m.screencast = Some(sc);
+                                    let has_audio = m.start_screen_audio();
                                     if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
                                         let _ = cmd_tx.try_send(
                                             conflux_core::WebRtcMediaCommand::SetScreenShareActive {
                                                 active: true,
                                                 width: share_w as u32,
                                                 height: share_h as u32,
+                                                has_audio,
                                             },
                                         );
                                     }
@@ -4295,6 +4327,7 @@ pub fn build_ui(
                                     m.rdp_active = false;
                                     m.screen_capture = Some(cap);
                                     m.screencast = Some(sc);
+                                    m.start_screen_audio();
                                 }
                                 presenter_dock_for_loop.set_visible(true);
                                 set_dock_btn_state(
@@ -5518,9 +5551,7 @@ pub fn build_ui(
             if let Some(wmic) = m.webrtc_mic.as_ref() {
                 let next = !wmic.is_muted();
                 wmic.set_muted(next);
-                if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
-                    let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetMicMuted(next));
-                }
+                m.sync_webrtc_server_mic_mute();
                 set_dock_btn_state(
                     &mic_btn_clone,
                     if next {
@@ -5957,6 +5988,7 @@ pub fn build_ui(
                         h.abort();
                     }
                     let was_webrtc = m.webrtc_cmd_tx.is_some();
+                    m.stop_screen_audio();
                     if was_webrtc {
                         m.webrtc_screen_tx = None;
                         if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
@@ -5965,6 +5997,7 @@ pub fn build_ui(
                                     active: false,
                                     width: 0,
                                     height: 0,
+                                    has_audio: false,
                                 },
                             );
                         }
@@ -6021,12 +6054,14 @@ pub fn build_ui(
                             }
                             m.webrtc_screen_tx = Some(vtx);
                             m.fake_screen_sharing = true;
+                            let has_audio = m.start_screen_audio();
                             if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
                                 let _ = cmd_tx.try_send(
                                     conflux_core::WebRtcMediaCommand::SetScreenShareActive {
                                         active: true,
                                         width: 1280,
                                         height: 720,
+                                        has_audio,
                                     },
                                 );
                             }
@@ -6050,6 +6085,7 @@ pub fn build_ui(
                     {
                         m.screen_capture = Some(cap);
                         m.fake_screen_sharing = true;
+                        m.start_screen_audio();
                         presenter_dock_share.set_visible(true);
                         set_dock_btn_state(
                             &share_btn_clone,
@@ -6219,6 +6255,7 @@ pub fn build_ui(
                 m.webrtc_mic = None;
                 m.webrtc_video_tx = None;
                 m.webrtc_screen_tx = None;
+                m.stop_screen_audio();
                 m.webrtc_speaker_dev_tx = None;
                 m.webrtc_speaker_muted
                     .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -6373,6 +6410,7 @@ pub fn build_ui(
                 m.webrtc_mic = None;
                 m.webrtc_video_tx = None;
                 m.webrtc_screen_tx = None;
+                m.stop_screen_audio();
                 if let Some(h) = m.webrtc_rx_task.take() {
                     h.abort();
                 }
@@ -6837,6 +6875,8 @@ pub fn build_ui(
                     let m = media_m.borrow();
                     if m.fake_screen_sharing
                         && m.screen_capture.is_some()
+                        && m.screen_audio_active
+                        && m.screen_audio_tx_packets() >= 3
                         && m.srtp_video_tx.is_some()
                         && local_preview_pic_m.paintable().is_some()
                         && m.presenter_window
@@ -6849,8 +6889,19 @@ pub fn build_ui(
                 }
                 if !presenter_ok {
                     fail(
-                        "SfB simultaneous webcam + screen share + Presenter Companion (with >=4 live tiles) did not activate",
+                        "SfB simultaneous webcam + screen share + screen audio + Presenter Companion (with >=4 live tiles) did not activate",
                     );
+                }
+                // Verify live Presenter Companion screen-audio toggle (OFF -> ON) on SfB
+                {
+                    let off = media_m.borrow_mut().toggle_screen_audio();
+                    if off {
+                        fail("SfB toggle_screen_audio() did not mute screen audio");
+                    }
+                    let on = media_m.borrow_mut().toggle_screen_audio();
+                    if !on {
+                        fail("SfB toggle_screen_audio() did not unmute screen audio");
+                    }
                 }
                 // Verify Strip <-> Speaker-only mode toggle on Presenter Companion
                 {
@@ -6881,8 +6932,11 @@ pub fn build_ui(
                 glib::timeout_future(std::time::Duration::from_millis(150)).await;
                 {
                     let m = media_m.borrow();
-                    if m.fake_screen_sharing || m.screen_capture.is_some() {
-                        fail("Stopping SfB screen share did not clear screen capture");
+                    if m.fake_screen_sharing || m.screen_capture.is_some() || m.screen_audio_active
+                    {
+                        fail(
+                            "Stopping SfB screen share did not clear screen capture & screen audio",
+                        );
                     }
                     if m.presenter_window
                         .as_ref()
@@ -7333,6 +7387,8 @@ pub fn build_ui(
                         .is_some_and(|pw| pw.is_visible());
                     if m.fake_screen_sharing
                         && ss_flowing
+                        && m.screen_audio_active
+                        && m.screen_audio_tx_packets() >= 3
                         && cam_still_flowing
                         && local_pip_b.paintable().is_some()
                         && pw_open
@@ -7343,8 +7399,16 @@ pub fn build_ui(
                 }
                 if !ss_ok {
                     fail(
-                        "Standalone LiveKit simultaneous webcam + screen share + Presenter Companion failed in GTK4 UI",
+                        "Standalone LiveKit simultaneous webcam + screen share + screen audio + Presenter Companion failed in GTK4 UI",
                     );
+                }
+                {
+                    if media_b.borrow_mut().toggle_screen_audio() {
+                        fail("Standalone LiveKit toggle_screen_audio() did not mute");
+                    }
+                    if !media_b.borrow_mut().toggle_screen_audio() {
+                        fail("Standalone LiveKit toggle_screen_audio() did not unmute");
+                    }
                 }
                 // Verify live adaptive VP8 bitrate downscale & full-round recovery to High on Standalone LiveKit
                 {
@@ -7442,12 +7506,13 @@ pub fn build_ui(
                 {
                     let m = media_b.borrow();
                     if m.webrtc_screen_tx.is_some()
+                        || m.screen_audio_active
                         || m.presenter_window
                             .as_ref()
                             .is_some_and(|pw| pw.is_visible())
                     {
                         fail(
-                            "Standalone LiveKit screen share stop did not clean up screen sender & Presenter Companion",
+                            "Standalone LiveKit screen share stop did not clean up screen sender, screen audio & Presenter Companion",
                         );
                     }
                     if m.webrtc_video_tx.is_none() || local_pip_b.paintable().is_none() {
@@ -7664,6 +7729,8 @@ pub fn build_ui(
                         .is_some_and(|pw| pw.is_visible());
                     if m.fake_screen_sharing
                         && ss_flowing
+                        && m.screen_audio_active
+                        && m.screen_audio_tx_packets() >= 3
                         && cam_still_flowing
                         && local_pip_b.paintable().is_some()
                         && pw_open
@@ -7674,8 +7741,16 @@ pub fn build_ui(
                 }
                 if !ss_ok {
                     fail(
-                        "CMS simultaneous webcam + screen share + Presenter Companion failed in GTK4 UI",
+                        "CMS simultaneous webcam + screen share + screen audio + Presenter Companion failed in GTK4 UI",
                     );
+                }
+                {
+                    if media_b.borrow_mut().toggle_screen_audio() {
+                        fail("CMS toggle_screen_audio() did not mute");
+                    }
+                    if !media_b.borrow_mut().toggle_screen_audio() {
+                        fail("CMS toggle_screen_audio() did not unmute");
+                    }
                 }
 
                 // Adaptive VP8 bitrate full round (Degraded -> Recovered to High) on CMS!
@@ -7733,12 +7808,13 @@ pub fn build_ui(
                 {
                     let m = media_b.borrow();
                     if m.webrtc_screen_tx.is_some()
+                        || m.screen_audio_active
                         || m.presenter_window
                             .as_ref()
                             .is_some_and(|pw| pw.is_visible())
                     {
                         fail(
-                            "CMS screen share stop did not clean up screen sender & Presenter Companion",
+                            "CMS screen share stop did not clean up screen sender, screen audio & Presenter Companion",
                         );
                     }
                     if m.webrtc_video_tx.is_none() || local_pip_b.paintable().is_none() {
@@ -7839,6 +7915,8 @@ pub fn build_ui(
                         "audioRxPackets": m.webrtc_audio_rx_packets.load(std::sync::atomic::Ordering::Relaxed),
                         "videoTxFrames": m.webrtc_video_tx.as_ref().map(|v| v.sent_frame_count()).unwrap_or(0),
                         "screenTxFrames": m.webrtc_screen_tx.as_ref().map(|v| v.sent_frame_count()).unwrap_or(0),
+                        "screenAudioActive": m.screen_audio_active,
+                        "screenAudioTxPackets": m.screen_audio_tx_packets(),
                         "camActive": m.webrtc_video_tx.is_some(),
                         "screenSharing": m.webrtc_screen_tx.is_some() || m.fake_screen_sharing || m.screencast.is_some(),
                         "localPipVisible": local_pip_frame_b.is_visible(),
@@ -7926,6 +8004,9 @@ pub fn build_ui(
                             if is_ss {
                                 share_btn_b.emit_clicked();
                             }
+                        }
+                        "sa_toggle" => {
+                            media_b.borrow_mut().toggle_screen_audio();
                         }
                         "hand_toggle" => {
                             if raise_hand_b.is_visible() {
@@ -8172,15 +8253,29 @@ pub fn build_ui(
                         .presenter_window
                         .as_ref()
                         .is_some_and(|pw| pw.is_visible());
-                    if cam_ok && ss_ok && pw_open && local_pip_b.paintable().is_some() {
+                    if cam_ok
+                        && ss_ok
+                        && m.screen_audio_active
+                        && m.screen_audio_tx_packets() >= 3
+                        && pw_open
+                        && local_pip_b.paintable().is_some()
+                    {
                         lk_dual_ok = true;
                         break;
                     }
                 }
                 if !lk_dual_ok {
                     fail(
-                        "BBB 4.0 LiveKit simultaneous webcam + screen share + Presenter Companion failed in GTK4 UI",
+                        "BBB 4.0 LiveKit simultaneous webcam + screen share + screen audio + Presenter Companion failed in GTK4 UI",
                     );
+                }
+                {
+                    if media_b.borrow_mut().toggle_screen_audio() {
+                        fail("BBB 4.0 LiveKit toggle_screen_audio() did not mute");
+                    }
+                    if !media_b.borrow_mut().toggle_screen_audio() {
+                        fail("BBB 4.0 LiveKit toggle_screen_audio() did not unmute");
+                    }
                 }
                 // Verify live adaptive VP8 bitrate downscale & full-round recovery to High on BBB 4.0 LiveKit
                 {
@@ -8275,11 +8370,14 @@ pub fn build_ui(
                 {
                     let m = media_b.borrow();
                     if m.webrtc_screen_tx.is_some()
+                        || m.screen_audio_active
                         || m.presenter_window
                             .as_ref()
                             .is_some_and(|pw| pw.is_visible())
                     {
-                        fail("BBB 4.0 LiveKit screen share stop did not close Presenter Companion");
+                        fail(
+                            "BBB 4.0 LiveKit screen share stop did not close Presenter Companion & screen audio",
+                        );
                     }
                     if m.webrtc_video_tx.is_none() {
                         fail(
@@ -8563,15 +8661,28 @@ pub fn build_ui(
                         .presenter_window
                         .as_ref()
                         .is_some_and(|pw| pw.is_visible());
-                    if cam_ok && ss_ok && pw_open {
+                    if cam_ok
+                        && ss_ok
+                        && m.screen_audio_active
+                        && m.screen_audio_tx_packets() >= 3
+                        && pw_open
+                    {
                         bbb3_dual_ok = true;
                         break;
                     }
                 }
                 if !bbb3_dual_ok {
                     fail(
-                        "BBB 3.0 SFU simultaneous webcam + screen share + Presenter Companion failed in GTK4 UI",
+                        "BBB 3.0 SFU simultaneous webcam + screen share + screen audio + Presenter Companion failed in GTK4 UI",
                     );
+                }
+                {
+                    if media_b.borrow_mut().toggle_screen_audio() {
+                        fail("BBB 3.0 SFU toggle_screen_audio() did not mute");
+                    }
+                    if !media_b.borrow_mut().toggle_screen_audio() {
+                        fail("BBB 3.0 SFU toggle_screen_audio() did not unmute");
+                    }
                 }
                 // Verify live adaptive VP8 bitrate downscale & full-round recovery to High on BBB 3.0 SFU
                 {
@@ -8666,11 +8777,14 @@ pub fn build_ui(
                 {
                     let m = media_b.borrow();
                     if m.webrtc_screen_tx.is_some()
+                        || m.screen_audio_active
                         || m.presenter_window
                             .as_ref()
                             .is_some_and(|pw| pw.is_visible())
                     {
-                        fail("BBB 3.0 SFU screen share stop did not close Presenter Companion");
+                        fail(
+                            "BBB 3.0 SFU screen share stop did not close Presenter Companion & screen audio",
+                        );
                     }
                     if m.webrtc_video_tx.is_none() {
                         fail(

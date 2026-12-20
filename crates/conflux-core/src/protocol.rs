@@ -46,6 +46,7 @@ pub struct Capabilities {
     pub audio: bool,
     pub video: bool,
     pub screenshare: bool,
+    pub share_screen_audio: bool,
     pub chat: bool,
     pub typing_indicator: bool,
     pub breakout_rooms: bool,
@@ -53,6 +54,18 @@ pub struct Capabilities {
     pub presentation_view: bool,
     pub raise_hand: bool,
     pub polls: bool,
+}
+
+/// How a WebRTC backend transports desktop / system audio during screen sharing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScreenAudioMode {
+    /// Protocol supports a dedicated outbound `WebRtcMediaKind::ScreenAudio` track
+    /// (BBB 4.0 LiveKit, Standalone LiveKit, BBB 3.0 SFU `hasAudio: true`).
+    #[default]
+    DedicatedTrack,
+    /// Protocol carries a single bidirectional main audio track (e.g. Cisco Meeting Server
+    /// Web Bridge 3); desktop audio is injected via the post-DSP, post-mic-mute PCM mixer.
+    MixIntoMainAudio,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +360,7 @@ pub enum WebRtcMediaCommand {
         active: bool,
         width: u32,
         height: u32,
+        has_audio: bool,
     },
     Close,
 }
@@ -364,6 +378,8 @@ pub struct ConferenceMediaBridge {
     pub quality: std::sync::Arc<conflux_media::AdaptiveVideoQuality>,
     /// Live SDP-negotiated outbound video codec (`H.264` when GPU HW encode + server agree, else `VP8`/`VP9`).
     pub negotiated_video_codec: tokio::sync::watch::Receiver<conflux_media::VideoCodec>,
+    /// How this backend transports shared desktop audio (dedicated WebRTC track vs. post-DSP mix).
+    pub screen_audio_mode: ScreenAudioMode,
 }
 
 impl std::fmt::Debug for ConferenceMediaBridge {
