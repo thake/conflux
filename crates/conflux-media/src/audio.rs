@@ -220,6 +220,17 @@ pub fn play_chime(speaker_target: Option<&str>, freq_hz: f64, duration_ms: u64, 
     });
 }
 
+/// Distinct pleasant audio cues for configurable meeting notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationSound {
+    Chat,
+    ParticipantJoined,
+    ParticipantLeft,
+    HandRaised,
+    LobbyAdmitted,
+    ConnectionAlert,
+}
+
 /// Plays a short pleasant test chime on the selected speaker.
 pub fn play_test_chime(speaker_target: Option<&str>) {
     play_chime(speaker_target, 587.33, 260, 0.20);
@@ -228,4 +239,17 @@ pub fn play_test_chime(speaker_target: Option<&str>) {
 /// Plays a subtle notification chime (e.g. lobby admission or unfocused chat message).
 pub fn play_notification_chime(speaker_target: Option<&str>) {
     play_chime(speaker_target, 783.99, 160, 0.12);
+}
+
+/// Plays a distinct non-intrusive audio cue for a specific meeting notification event.
+pub fn play_sound_cue(speaker_target: Option<&str>, cue: NotificationSound) {
+    let (freq, ms, vol) = match cue {
+        NotificationSound::Chat => (783.99, 130, 0.12), // G5 crisp pop
+        NotificationSound::ParticipantJoined => (659.25, 150, 0.11), // E5 gentle rise
+        NotificationSound::ParticipantLeft => (440.00, 140, 0.10), // A4 soft fall
+        NotificationSound::HandRaised => (880.00, 170, 0.13), // A5 clear bell
+        NotificationSound::LobbyAdmitted => (740.00, 210, 0.15), // F#5 welcome chime
+        NotificationSound::ConnectionAlert => (392.00, 220, 0.14), // G4 low alert
+    };
+    play_chime(speaker_target, freq, ms, vol);
 }

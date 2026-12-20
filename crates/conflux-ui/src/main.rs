@@ -6,6 +6,7 @@ mod meeting_view;
 mod prejoin_view;
 mod presentation;
 mod presenter_window;
+mod shortcuts;
 mod snapshot_demo;
 mod stage;
 mod state;
@@ -29,6 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              Options:\n  \
                -h, --help                 Show this help message and exit\n  \
                -V, --version              Show version and exit\n  \
+               --no-hw-accel              Disable GPU hardware video acceleration (CPU only)\n  \
                --snapshot-dir <DIR>       Capture headless UI snapshots into <DIR>",
             env!("CARGO_PKG_VERSION")
         );
@@ -44,6 +46,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+
+    if args.iter().any(|a| a == "--no-hw-accel") {
+        conflux_media::force_disable_hw_accel();
+    }
 
     conflux_media::init()?;
 

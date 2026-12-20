@@ -3,6 +3,66 @@ use std::path::PathBuf;
 
 const MAX_RECENT_MEETINGS: usize = 8;
 
+/// Configurable industry-standard keyboard shortcuts (Zoom / Teams / Meet / BBB conventions).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ShortcutSettings {
+    pub toggle_mic: String,
+    pub push_to_talk: String,
+    pub toggle_camera: String,
+    pub toggle_screen_share: String,
+    pub toggle_raise_hand: String,
+    pub toggle_chat: String,
+    pub toggle_people: String,
+    pub toggle_fullscreen: String,
+    pub leave_meeting: String,
+}
+
+impl Default for ShortcutSettings {
+    fn default() -> Self {
+        Self {
+            toggle_mic: "Ctrl+D".to_string(),
+            push_to_talk: "Space".to_string(),
+            toggle_camera: "Ctrl+E".to_string(),
+            toggle_screen_share: "Ctrl+Shift+S".to_string(),
+            toggle_raise_hand: "Ctrl+Shift+H".to_string(),
+            toggle_chat: "Ctrl+Shift+C".to_string(),
+            toggle_people: "Ctrl+Shift+P".to_string(),
+            toggle_fullscreen: "F11".to_string(),
+            leave_meeting: "Ctrl+Shift+Q".to_string(),
+        }
+    }
+}
+
+/// Configurable sound chime & Freedesktop desktop notification preferences.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NotificationSettings {
+    pub sound_enabled: bool,
+    pub desktop_enabled: bool,
+    pub only_when_unfocused: bool,
+    pub on_chat: bool,
+    pub on_participant_join_leave: bool,
+    pub on_hand_raised: bool,
+    pub on_lobby_event: bool,
+    pub on_connection_change: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            sound_enabled: true,
+            desktop_enabled: true,
+            only_when_unfocused: true,
+            on_chat: true,
+            on_participant_join_leave: true,
+            on_hand_raised: true,
+            on_lobby_event: true,
+            on_connection_change: true,
+        }
+    }
+}
+
 /// Persisted user preferences & recent meetings stored in
 /// `$XDG_CONFIG_HOME/conflux/settings.json` (or `~/.config/conflux/settings.json`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -24,7 +84,10 @@ pub struct UserSettings {
     pub noise_suppression: String,
     pub echo_cancellation: bool,
     pub auto_gain_control: bool,
+    pub hardware_acceleration: bool,
     pub background_effect: String,
+    pub shortcuts: ShortcutSettings,
+    pub notifications: NotificationSettings,
     pub recent_meetings: Vec<String>,
 }
 
@@ -47,7 +110,10 @@ impl Default for UserSettings {
             noise_suppression: "ai_studio".to_string(),
             echo_cancellation: true,
             auto_gain_control: true,
+            hardware_acceleration: true,
             background_effect: "off".to_string(),
+            shortcuts: ShortcutSettings::default(),
+            notifications: NotificationSettings::default(),
             recent_meetings: Vec::new(),
         }
     }

@@ -252,32 +252,55 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
 }
 
 fn build_mock_sdp_answer(offer_sdp: &str) -> String {
-    let mut mids: Vec<(String, String, String)> = Vec::new();
+    let mut mids: Vec<(String, String, String, Vec<String>)> = Vec::new();
     let mut cur_kind: Option<String> = None;
     let mut cur_mid: Option<String> = None;
     let mut cur_pt: Option<String> = None;
+    let mut cur_codec_lines: Vec<String> = Vec::new();
 
     for line in offer_sdp.lines() {
         let l = line.trim();
         if let Some(rest) = l.strip_prefix("m=") {
             if let (Some(k), Some(m)) = (cur_kind.take(), cur_mid.take()) {
-                mids.push((k, m, cur_pt.take().unwrap_or_else(|| "111".into())));
+                mids.push((
+                    k,
+                    m,
+                    cur_pt.take().unwrap_or_else(|| "111".into()),
+                    std::mem::take(&mut cur_codec_lines),
+                ));
             }
             let parts: Vec<&str> = rest.split_whitespace().collect();
             cur_kind = parts.first().map(|s| (*s).to_string());
             cur_pt = parts.get(3).map(|s| (*s).to_string());
+            cur_codec_lines.clear();
         } else if let Some(mid) = l.strip_prefix("a=mid:") {
             cur_mid = Some(mid.to_string());
+        } else if let Some(ref pt) = cur_pt {
+            let rtpmap_prefix = format!("a=rtpmap:{pt} ");
+            let fmtp_prefix = format!("a=fmtp:{pt} ");
+            if l.starts_with(&rtpmap_prefix) || l.starts_with(&fmtp_prefix) {
+                cur_codec_lines.push(l.to_string());
+            }
         }
     }
     if let (Some(k), Some(m)) = (cur_kind, cur_mid) {
-        mids.push((k, m, cur_pt.unwrap_or_else(|| "111".into())));
+        mids.push((
+            k,
+            m,
+            cur_pt.unwrap_or_else(|| "111".into()),
+            cur_codec_lines,
+        ));
     }
     if mids.is_empty() {
-        mids.push(("audio".into(), "0".into(), "111".into()));
+        mids.push((
+            "audio".into(),
+            "0".into(),
+            "111".into(),
+            vec!["a=rtpmap:111 opus/48000/2".into()],
+        ));
     }
 
-    let bundle_ids: Vec<&str> = mids.iter().map(|(_, m, _)| m.as_str()).collect();
+    let bundle_ids: Vec<&str> = mids.iter().map(|(_, m, _, _)| m.as_str()).collect();
     let mut sdp = format!(
         "v=0\r\n\
          o=livekit-mock 1 2 IN IP4 127.0.0.1\r\n\
@@ -287,8 +310,12 @@ fn build_mock_sdp_answer(offer_sdp: &str) -> String {
          a=msid-semantic: WMS\r\n",
         bundle_ids.join(" ")
     );
-    for (kind, mid, pt) in mids {
-        let rtpmap = if kind == "audio" {
+    for (kind, mid, pt, codec_lines) in mids {
+        let rtpmap = if !codec_lines.is_empty() {
+            let mut joined = codec_lines.join("\r\n");
+            joined.push_str("\r\n");
+            joined
+        } else if kind == "audio" {
             format!("a=rtpmap:{pt} opus/48000/2\r\n")
         } else {
             format!("a=rtpmap:{pt} VP8/90000\r\n")

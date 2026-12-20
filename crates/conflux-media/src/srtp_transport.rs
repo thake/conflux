@@ -477,6 +477,8 @@ pub struct SrtpVideoSender {
     preview_sink: Option<gst::Element>,
     quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>>,
     applied_bitrate_bps: Arc<AtomicU32>,
+    encoder_name: String,
+    is_hardware_encoder: bool,
 }
 
 impl SrtpVideoSender {
@@ -635,8 +637,18 @@ impl SrtpVideoSender {
         } else {
             None
         };
+        let built_enc = crate::hwaccel::build_video_encoder(
+            crate::hwaccel::VideoCodec::H264,
+            250_000,
+            15,
+            crate::hwaccel::is_hw_accel_enabled(),
+        )?;
+        let encoder_name = built_enc.element_name.clone();
+        let is_hardware_encoder = built_enc.is_hardware;
+        let enc = built_enc.element.clone();
+        let enc_label = built_enc.display_label();
         let raw_caps = gst::Caps::builder("video/x-raw")
-            .field("format", "I420")
+            .field("format", built_enc.input_format)
             .field("width", 320i32)
             .field("height", 180i32)
             .build();
@@ -644,47 +656,25 @@ impl SrtpVideoSender {
             .property("caps", &raw_caps)
             .build()
             .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
-        let (enc, enc_is_x264) = match gst::ElementFactory::make("x264enc")
-            .property_from_str("tune", "zerolatency")
-            .property_from_str("speed-preset", "ultrafast")
-            .property("bitrate", 250u32)
-            .property("key-int-max", 15u32)
-            .property("threads", 1u32)
-            .property("sliced-threads", false)
-            .property("aud", false)
-            .build()
-        {
-            Ok(el) => (el, true),
-            Err(_) => (
-                gst::ElementFactory::make("openh264enc")
-                    .build()
-                    .map_err(|_| MediaError::MissingElement("x264enc / openh264enc".into()))?,
-                false,
-            ),
-        };
         let quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>> =
             Arc::new(std::sync::Mutex::new(None));
         let applied_bitrate_bps = Arc::new(AtomicU32::new(250_000));
         if let Some(enc_src) = enc.static_pad("src") {
             let quality_cb = Arc::clone(&quality);
             let applied_cb = Arc::clone(&applied_bitrate_bps);
-            let enc_weak = enc.downgrade();
+            let enc_ctrl = built_enc.clone();
             enc_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
                 if let Ok(guard) = quality_cb.try_lock()
                     && let Some(ref q) = *guard
                 {
                     let desired = q.target_bps().clamp(80_000, 1_500_000);
                     let cur = applied_cb.load(Ordering::Relaxed);
-                    if desired.abs_diff(cur) >= (cur / 20).max(15_000)
-                        && let Some(enc_el) = enc_weak.upgrade()
-                    {
-                        if enc_is_x264 {
-                            enc_el.set_property("bitrate", (desired / 1000).clamp(64, 4000));
-                        } else {
-                            enc_el.set_property("bitrate", desired);
-                        }
+                    if desired.abs_diff(cur) >= (cur / 20).max(15_000) {
+                        enc_ctrl.set_bitrate_bps(desired);
                         applied_cb.store(desired, Ordering::Relaxed);
                         info!(
+                            encoder = %enc_ctrl.element_name,
+                            hw = enc_ctrl.is_hardware,
                             prev_kbps = cur / 1000,
                             new_kbps = desired / 1000,
                             tier = q.tier().label(),
@@ -704,6 +694,10 @@ impl SrtpVideoSender {
             .property("caps", &h264_caps)
             .build()
             .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+        let h264_parse = gst::ElementFactory::make("h264parse")
+            .property("config-interval", -1i32)
+            .build()
+            .ok();
 
         // Allocate a fresh SSRC within our SDP `a=x-ssrc-range:1001-1100` on every sender start
         // so toggling Camera/ScreenShare off and back on never collides with RFC 3711 SRTP replay
@@ -804,8 +798,24 @@ impl SrtpVideoSender {
                 gst::Element::link_many([&src, &rate, &scale, &conv, &raw_capsfilter, &tee])
                     .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             }
-            gst::Element::link_many([&tee, &enc_queue, &enc, &capsfilter, &pay, &handoff_sink])
+            if let Some(ref parse) = h264_parse {
+                pipeline
+                    .add(parse)
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                gst::Element::link_many([
+                    &tee,
+                    &enc_queue,
+                    &enc,
+                    &capsfilter,
+                    parse,
+                    &pay,
+                    &handoff_sink,
+                ])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            } else {
+                gst::Element::link_many([&tee, &enc_queue, &enc, &capsfilter, &pay, &handoff_sink])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            }
             rtp_appsrc
                 .link_pads(Some("src"), &srtpenc, Some("rtp_sink_0"))
                 .map_err(|e| MediaError::Pipeline(format!("appsrc->srtpenc failed: {e}")))?;
@@ -963,8 +973,16 @@ impl SrtpVideoSender {
                 gst::Element::link_many([&src, &rate, &scale, &conv, &raw_capsfilter, &tee])
                     .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             }
-            gst::Element::link_many([&tee, &enc_queue, &enc, &capsfilter, &pay])
-                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            if let Some(ref parse) = h264_parse {
+                pipeline
+                    .add(parse)
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                gst::Element::link_many([&tee, &enc_queue, &enc, &capsfilter, parse, &pay])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            } else {
+                gst::Element::link_many([&tee, &enc_queue, &enc, &capsfilter, &pay])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            }
             pay.link_pads(Some("src"), &srtpenc, Some("rtp_sink_0"))
                 .map_err(|e| MediaError::Pipeline(format!("h264pay->srtpenc failed: {e}")))?;
             srtpenc
@@ -1004,12 +1022,24 @@ impl SrtpVideoSender {
             preview_sink = Some(gtk_sink);
         }
 
+        info!(encoder = %enc_label, "Configured SDES-SRTP H.264 video sender");
+
         Ok(Self {
             pipeline,
             preview_sink,
             quality,
             applied_bitrate_bps,
+            encoder_name,
+            is_hardware_encoder,
         })
+    }
+
+    pub fn encoder_name(&self) -> &str {
+        &self.encoder_name
+    }
+
+    pub fn is_hardware_encoder(&self) -> bool {
+        self.is_hardware_encoder
     }
 
     pub fn set_quality_controller(&self, q: Arc<AdaptiveVideoQuality>) {
@@ -1051,6 +1081,8 @@ pub struct SrtpVideoReceiver {
     pipeline: gst::Pipeline,
     sink: gst::Element,
     rx_decoded_frames: Arc<AtomicU64>,
+    decoder_name: String,
+    is_hardware_decoder: bool,
 }
 
 impl SrtpVideoReceiver {
@@ -1092,10 +1124,15 @@ impl SrtpVideoReceiver {
             Some(caps_for_key.to_value())
         });
         let depay = make("rtph264depay")?;
-        let dec = gst::ElementFactory::make("avdec_h264")
-            .build()
-            .or_else(|_| gst::ElementFactory::make("openh264dec").build())
-            .map_err(|_| MediaError::MissingElement("avdec_h264 / openh264dec".into()))?;
+        let built_dec = crate::hwaccel::build_video_decoder(
+            crate::hwaccel::VideoCodec::H264,
+            crate::hwaccel::is_hw_accel_enabled(),
+        )?;
+        let decoder_name = built_dec.element_name.clone();
+        let is_hardware_decoder = built_dec.is_hardware;
+        let dec_label = built_dec.display_label();
+        let parse = gst::ElementFactory::make("h264parse").build().ok();
+        let dec = built_dec.element;
         let conv = make("videoconvert")?;
 
         let sink = if headless_test {
@@ -1127,6 +1164,11 @@ impl SrtpVideoReceiver {
         pipeline
             .add_many([&udpsrc, &srtpdec, &depay, &dec, &conv, &sink])
             .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+        if let Some(ref p) = parse {
+            pipeline
+                .add(p)
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+        }
         if let Some(ref rf) = rgb_filter {
             pipeline
                 .add(rf)
@@ -1140,8 +1182,13 @@ impl SrtpVideoReceiver {
             .link_pads(Some("rtp_src"), &depay, Some("sink"))
             .map_err(|e| MediaError::Pipeline(format!("srtpdec->h264depay failed: {e}")))?;
         if let Some(ref rf) = rgb_filter {
-            gst::Element::link_many([&depay, &dec, &conv, rf, &sink])
-                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            if let Some(ref p) = parse {
+                gst::Element::link_many([&depay, p, &dec, &conv, rf, &sink])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            } else {
+                gst::Element::link_many([&depay, &dec, &conv, rf, &sink])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            }
             if let Some(path) = dump_ppm_path {
                 let dump_count = Arc::new(AtomicU64::new(0));
                 if let Some(pad) = rf.static_pad("src") {
@@ -1187,6 +1234,9 @@ impl SrtpVideoReceiver {
                     });
                 }
             }
+        } else if let Some(ref p) = parse {
+            gst::Element::link_many([&depay, p, &dec, &conv, &sink])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
         } else {
             gst::Element::link_many([&depay, &dec, &conv, &sink])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
@@ -1225,11 +1275,23 @@ impl SrtpVideoReceiver {
             });
         }
 
+        info!(decoder = %dec_label, "Configured SDES-SRTP H.264 video receiver");
+
         Ok(Self {
             pipeline,
             sink,
             rx_decoded_frames,
+            decoder_name,
+            is_hardware_decoder,
         })
+    }
+
+    pub fn decoder_name(&self) -> &str {
+        &self.decoder_name
+    }
+
+    pub fn is_hardware_decoder(&self) -> bool {
+        self.is_hardware_decoder
     }
 
     /// Number of decrypted & H.264-decoded video/VbSS frames received from the remote peer.
@@ -1350,12 +1412,15 @@ impl MultiStreamVideoReceiver {
             let Ok(depay) = gst::ElementFactory::make("rtph264depay").build() else {
                 return;
             };
-            let Ok(dec) = gst::ElementFactory::make("avdec_h264")
-                .build()
-                .or_else(|_| gst::ElementFactory::make("openh264dec").build())
-            else {
+            let Ok(built_dec) = crate::hwaccel::build_video_decoder(
+                crate::hwaccel::VideoCodec::H264,
+                crate::hwaccel::is_hw_accel_enabled(),
+            ) else {
                 return;
             };
+            let dec_label = built_dec.display_label();
+            let parse = gst::ElementFactory::make("h264parse").build().ok();
+            let dec = built_dec.element;
             let Ok(conv) = gst::ElementFactory::make("videoconvert").build() else {
                 return;
             };
@@ -1375,7 +1440,15 @@ impl MultiStreamVideoReceiver {
             if pipe.add_many([&queue, &depay, &dec, &conv, &sink]).is_err() {
                 return;
             }
-            if gst::Element::link_many([&queue, &depay, &dec, &conv, &sink]).is_err() {
+            if let Some(ref p) = parse {
+                if pipe.add(p).is_err() {
+                    return;
+                }
+                if gst::Element::link_many([&queue, &depay, p, &dec, &conv, &sink]).is_err() {
+                    return;
+                }
+                let _ = p.sync_state_with_parent();
+            } else if gst::Element::link_many([&queue, &depay, &dec, &conv, &sink]).is_err() {
                 return;
             }
             for elem in [&queue, &depay, &dec, &conv, &sink] {
@@ -1393,7 +1466,11 @@ impl MultiStreamVideoReceiver {
             if let Some(q_sink) = queue.static_pad("sink")
                 && src_pad.link(&q_sink).is_ok()
             {
-                info!(ssrc, "Gallery View: linked new remote H.264 video stream");
+                info!(
+                    ssrc,
+                    decoder = %dec_label,
+                    "Gallery View: linked new remote H.264 video stream"
+                );
                 let _ = stream_tx.send(RemoteVideoStream { ssrc, sink });
             }
         });

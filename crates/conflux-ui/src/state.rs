@@ -97,6 +97,7 @@ pub(crate) enum UiMsg {
     ReturnToMainRoom,
     WebRtcMediaReady(conflux_core::ConferenceMediaBridge),
     WebRtcMediaFailed,
+    WebRtcVideoCodecChanged(conflux_media::VideoCodec),
     WebRtcSpeakers(Vec<String>),
     RdpScreenFrameReady {
         slot: std::sync::Arc<std::sync::Mutex<Option<RdpFrame>>>,
@@ -169,6 +170,7 @@ pub(crate) struct MediaState {
     pub(crate) rdp_resolution: Option<(u32, u32)>,
     pub(crate) ptt_active: bool,
     pub(crate) typing_users: HashMap<String, std::time::Instant>,
+    pub(crate) raised_hands: std::collections::HashSet<String>,
     pub(crate) last_typing_sent: Option<std::time::Instant>,
     pub(crate) last_media_detail: String,
     pub(crate) settings: UserSettings,
@@ -184,6 +186,7 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_mic: Option<WebRtcMicSender>,
     pub(crate) webrtc_video_tx: Option<WebRtcVideoSender>,
     pub(crate) webrtc_screen_tx: Option<WebRtcVideoSender>,
+    pub(crate) webrtc_video_codec: conflux_media::VideoCodec,
     pub(crate) webrtc_audio_rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) webrtc_speaker_muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) webrtc_speaker_dev_tx: Option<tokio::sync::watch::Sender<Option<String>>>,
@@ -279,9 +282,11 @@ pub(crate) fn hot_switch_camera_device(
         && let Some(outbound_tx) = m.webrtc_outbound_tx.clone()
     {
         m.webrtc_video_tx = None;
-        match WebRtcVideoSender::start(
+        match WebRtcVideoSender::start_with_codec(
             conflux_media::VideoSource::Webcam,
             outbound_tx,
+            conflux_media::webrtc::WebRtcMediaKind::Video,
+            m.webrtc_video_codec,
             m.selected_camera.as_deref(),
             Some(std::sync::Arc::clone(&m.background_effect)),
             640,

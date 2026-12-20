@@ -1234,30 +1234,34 @@ async fn cms_blackout_expired_jwt_rejoins_and_rebuilds_media_preserving_screensh
     );
 
     // Push Audio + Camera Video + Screen Video on the SAME unchanged bridge channels -> must arrive on the NEW peer!
+    let neg_codec = *bridge.negotiated_video_codec.borrow();
+    let sample_video = if neg_codec == conflux_media::VideoCodec::H264 {
+        vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xa0, 0x00]
+    } else {
+        vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00]
+    };
     for _ in 0..8 {
         let _ = bridge
             .outbound_tx
-            .send(WebRtcOutboundSample {
-                kind: WebRtcMediaKind::Audio,
-                data: vec![0xF8, 0xFF, 0xFE],
-                duration_ms: 20,
-            })
+            .send(WebRtcOutboundSample::audio(vec![0xF8, 0xFF, 0xFE], 20))
             .await;
         let _ = bridge
             .outbound_tx
-            .send(WebRtcOutboundSample {
-                kind: WebRtcMediaKind::Video,
-                data: vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00],
-                duration_ms: 33,
-            })
+            .send(WebRtcOutboundSample::video(
+                WebRtcMediaKind::Video,
+                neg_codec,
+                sample_video.clone(),
+                33,
+            ))
             .await;
         let _ = bridge
             .outbound_tx
-            .send(WebRtcOutboundSample {
-                kind: WebRtcMediaKind::ScreenVideo,
-                data: vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x00, 0x05, 0xd0, 0x02],
-                duration_ms: 33,
-            })
+            .send(WebRtcOutboundSample::video(
+                WebRtcMediaKind::ScreenVideo,
+                neg_codec,
+                sample_video.clone(),
+                33,
+            ))
             .await;
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

@@ -759,7 +759,8 @@ impl MeetingClient {
                             fatal_session,
                             "UCWA event poll error"
                         );
-                        if fatal_session || consecutive_errors >= 5 {
+                        const MAX_UCWA_POLL_RETRIES: u32 = 15;
+                        if fatal_session || consecutive_errors >= MAX_UCWA_POLL_RETRIES {
                             *state.write().await = MeetingState::Disconnected;
                             let _ = events_tx
                                 .send(MeetingEvent::Error(format!("Connection lost: {msg}")));
@@ -768,9 +769,15 @@ impl MeetingClient {
                             break;
                         }
                         let _ = events_tx.send(MeetingEvent::Error(format!(
-                            "Reconnecting ({consecutive_errors}/5): {msg}"
+                            "Reconnecting ({consecutive_errors}/{MAX_UCWA_POLL_RETRIES}): {msg}"
                         )));
-                        let backoff_secs = (1u64 << consecutive_errors.min(4)).clamp(2, 15);
+                        let backoff_secs = match consecutive_errors {
+                            1 => 1,
+                            2 => 2,
+                            3 => 3,
+                            4 => 4,
+                            _ => 5,
+                        };
                         tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
                     }
                 }

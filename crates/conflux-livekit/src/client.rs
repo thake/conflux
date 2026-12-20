@@ -350,12 +350,24 @@ impl LiveKitClient {
         let task = tokio::spawn(async move {
             let mut ping_interval = tokio::time::interval(Duration::from_secs(ping_secs));
             ping_interval.tick().await;
-            let backoffs_ms = [300u64, 1_000, 2_000, 4_000, 5_000];
+            let dead_timeout = Duration::from_secs((ping_secs * 2 + 10).max(35));
+            let backoffs_ms = [
+                250u64, 500, 1_000, 1_500, 2_000, 3_000, 4_000, 5_000, 5_000, 5_000, 5_000, 5_000,
+                5_000, 5_000, 5_000,
+            ];
             'session: loop {
                 let mut server_requested_leave = false;
+                let mut last_rx_at = tokio::time::Instant::now();
                 let drop_reason: String = loop {
                     tokio::select! {
                         _ = ping_interval.tick() => {
+                            if last_rx_at.elapsed() >= dead_timeout {
+                                warn!(
+                                    silent_secs = last_rx_at.elapsed().as_secs(),
+                                    "LiveKit WebSocket silent past dead-socket timeout; forcing reconnect"
+                                );
+                                break "WebSocket half-open silence timeout".into();
+                            }
                             let ts = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .map(|d| d.as_millis() as i64)
@@ -366,7 +378,9 @@ impl LiveKitClient {
                                     rtt: 0,
                                 })),
                             };
-                            if ws_sink.send(Message::Binary(req.encode_to_vec().into())).await.is_err() {
+                            if ws_sink.send(Message::Binary(req.encode_to_vec().into())).await.is_err()
+                                || ws_sink.send(Message::Ping(Vec::new().into())).await.is_err()
+                            {
                                 break "WebSocket send failed during ping".into();
                             }
                         }
@@ -389,6 +403,7 @@ impl LiveKitClient {
                         incoming = ws_source.next() => {
                             match incoming {
                                 Some(Ok(Message::Binary(bin))) => {
+                                    last_rx_at = tokio::time::Instant::now();
                                     match lk::SignalResponse::decode(bin.as_ref()) {
                                         Ok(sig) => {
                                             if let Some(msg) = sig.message {
@@ -427,7 +442,11 @@ impl LiveKitClient {
                                     }
                                 }
                                 Some(Ok(Message::Ping(p))) => {
+                                    last_rx_at = tokio::time::Instant::now();
                                     let _ = ws_sink.send(Message::Pong(p)).await;
+                                }
+                                Some(Ok(Message::Pong(_))) => {
+                                    last_rx_at = tokio::time::Instant::now();
                                 }
                                 Some(Ok(Message::Close(cf))) => {
                                     break format!("WebSocket closed: {cf:?}");

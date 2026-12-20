@@ -82,7 +82,7 @@ struct CmsActivePeer {
     screen_mid: Option<String>,
     offer_version: u32,
     inbound_task: tokio::task::JoinHandle<()>,
-    ice_disconnected_since: Option<tokio::time::Instant>,
+    ice_disconnected_since: Option<std::time::Instant>,
 }
 
 impl CmsActivePeer {
@@ -433,10 +433,11 @@ async fn establish_cms_webrtc_peer(
 ) -> CoreResult<CmsActivePeer> {
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
-    // Resolve CMS-provided TURN/STUN server UDP endpoints so we gather a fresh public `srflx`
-    // ICE candidate before sending our SDP offer (required for CMS Expressway-E TURN
-    // `CreatePermission` behind NAT, and refreshes the NAT pinhole after drops).
+    // Resolve CMS-provided TURN/STUN server endpoints so we gather both a public `srflx`
+    // candidate AND a `typ relay` candidate (TURN-UDP with TURN-TLS/TCP fallback for corporate
+    // firewalls and symmetric NATs).
     let mut stun_servers: Vec<SocketAddr> = Vec::new();
+    let mut turn_servers: Vec<conflux_media::TurnServerConfig> = Vec::new();
     for ts in client.turn_servers().await {
         info!(
             turn_addr = %ts.address,
@@ -453,6 +454,32 @@ async fn establish_cms_webrtc_peer(
                     }
                 }
             }
+            if !ts.username.is_empty() && !ts.password.is_empty() {
+                turn_servers.push(conflux_media::TurnServerConfig {
+                    transport: conflux_media::TurnTransport::Udp,
+                    host: ts.address.clone(),
+                    port,
+                    username: ts.username.clone(),
+                    credential: ts.password.clone(),
+                });
+            }
+        }
+        if let Some(tcp_port) = ts.tcp_port
+            && !ts.username.is_empty()
+            && !ts.password.is_empty()
+        {
+            let transport = if tcp_port == 443 || tcp_port == 5349 {
+                conflux_media::TurnTransport::Tls
+            } else {
+                conflux_media::TurnTransport::Tcp
+            };
+            turn_servers.push(conflux_media::TurnServerConfig {
+                transport,
+                host: ts.address.clone(),
+                port: tcp_port,
+                username: ts.username.clone(),
+                credential: ts.password.clone(),
+            });
         }
     }
     if !stun_servers.is_empty()
@@ -481,13 +508,16 @@ async fn establish_cms_webrtc_peer(
         audio_track_id: Some("conflux-main-audio".into()),
         video_stream_id: Some("conflux-main-stream".into()),
         video_track_id: Some("conflux-main-video".into()),
-        opus_vp8_only: true,
+        opus_vp8_only: false,
+        video_codec_policy: conflux_media::webrtc::WebRtcVideoCodecPolicy::Auto,
+        simulcast_rids: Vec::new(),
         verify_fingerprint: true,
         keyframe_flag: Some(Arc::clone(keyframe_requested)),
         enable_bwe: true,
         extended_vp8_descriptor: false,
         quality: Some(Arc::clone(quality)),
         stun_servers,
+        turn_servers,
     })
     .await
     .map_err(|e| CoreError::Media(format!("CMS WebRTC offerer failed: {e}")))?;
@@ -924,6 +954,8 @@ impl MeetingBackend for CmsBackend {
 
         let (sink_tx, mut sink_rx) =
             tokio::sync::watch::channel(Some(initial_peer.handle.outbound_tx.clone()));
+        let (codec_tx, negotiated_video_codec) =
+            tokio::sync::watch::channel(initial_peer.handle.negotiated_video_codec());
         *self.peer.lock().await = Some(initial_peer);
 
         // Lock-free non-blocking outbound pump so local mic/camera/screen-share GStreamer pipelines
@@ -955,6 +987,7 @@ impl MeetingBackend for CmsBackend {
         let client_for_ctrl = Arc::clone(&client);
         let peer_for_ctrl = Arc::clone(&self.peer);
         let sink_for_ctrl = sink_tx;
+        let codec_tx_for_ctrl = codec_tx;
         let inbound_tx_for_ctrl = inbound_tx.clone();
         let kf_for_ctrl = Arc::clone(&keyframe_requested);
         let quality_for_ctrl = Arc::clone(&quality);
@@ -967,8 +1000,7 @@ impl MeetingBackend for CmsBackend {
             let mut sharing_active = false;
             let mut remote_extended_active = false;
             let mut last_advertised_streams = None;
-            let mut reconnect_backoff_secs: u64 = 1;
-            let mut next_reconnect_allowed_at = tokio::time::Instant::now();
+            let mut reconnect_backoff = crate::resilience::ReconnectBackoff::new(1, 6);
             let mut watchdog = tokio::time::interval(Duration::from_millis(1500));
             watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             watchdog.tick().await;
@@ -980,6 +1012,7 @@ impl MeetingBackend for CmsBackend {
                 client: &Arc<CmsClient>,
                 peer_slot: &Arc<Mutex<Option<CmsActivePeer>>>,
                 sink: &tokio::sync::watch::Sender<Option<mpsc::Sender<WebRtcOutboundSample>>>,
+                codec_tx: &tokio::sync::watch::Sender<conflux_media::VideoCodec>,
                 inbound_tx: &broadcast::Sender<WebRtcInboundSample>,
                 kf: &Arc<AtomicBool>,
                 quality: &Arc<AdaptiveVideoQuality>,
@@ -1021,6 +1054,7 @@ impl MeetingBackend for CmsBackend {
                 .await
                 {
                     Ok(fresh) => {
+                        let _ = codec_tx.send(fresh.handle.negotiated_video_codec());
                         let _ = sink.send(Some(fresh.handle.outbound_tx.clone()));
                         fresh.handle.request_remote_keyframes().await;
                         *peer_slot.lock().await = Some(fresh);
@@ -1241,6 +1275,7 @@ impl MeetingBackend for CmsBackend {
                                         &client_for_ctrl,
                                         &peer_for_ctrl,
                                         &sink_for_ctrl,
+                                        &codec_tx_for_ctrl,
                                         &inbound_tx_for_ctrl,
                                         &kf_for_ctrl,
                                         &quality_for_ctrl,
@@ -1251,12 +1286,9 @@ impl MeetingBackend for CmsBackend {
                                     )
                                     .await
                                     {
-                                        reconnect_backoff_secs = 1;
-                                        next_reconnect_allowed_at = tokio::time::Instant::now();
+                                        reconnect_backoff.record_success();
                                     } else {
-                                        next_reconnect_allowed_at = tokio::time::Instant::now()
-                                            + Duration::from_secs(reconnect_backoff_secs);
-                                        reconnect_backoff_secs = (reconnect_backoff_secs * 2).min(6);
+                                        reconnect_backoff.record_failure();
                                     }
                                 } else {
                                     // WebSocket briefly blipped while UDP stayed healthy: re-sync
@@ -1287,34 +1319,24 @@ impl MeetingBackend for CmsBackend {
                         }
                     }
                     _ = watchdog.tick() => {
-                        if tokio::time::Instant::now() < next_reconnect_allowed_at {
+                        if !reconnect_backoff.is_ready() {
                             continue;
                         }
                         let rebuild_reason: Option<&'static str> = {
                             let mut guard = peer_for_ctrl.lock().await;
                             match guard.as_mut() {
                                 None => Some("previous CMS media reconnect pending"),
-                                Some(p) => {
-                                    if p.handle.is_ice_disconnected() {
-                                        let since = p
-                                            .ice_disconnected_since
-                                            .get_or_insert_with(tokio::time::Instant::now);
-                                        if since.elapsed() >= Duration::from_secs(4) {
-                                            Some("WebRTC ICE disconnected for >4s")
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        p.ice_disconnected_since = None;
-                                        if p.handle.is_connected()
-                                            && p.handle.idle_rx_ms() >= 10_000
-                                        {
-                                            Some("no inbound CMS media packets for >10s")
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                }
+                                Some(p) => match crate::resilience::evaluate_webrtc_health(
+                                    &p.handle,
+                                    &mut p.ice_disconnected_since,
+                                    Duration::from_secs(4),
+                                    Duration::from_secs(10),
+                                ) {
+                                    crate::resilience::MediaHealthDecision::NeedRebuild {
+                                        reason,
+                                    } => Some(reason),
+                                    crate::resilience::MediaHealthDecision::Healthy => None,
+                                },
                             }
                         };
                         if let Some(reason) = rebuild_reason {
@@ -1323,6 +1345,7 @@ impl MeetingBackend for CmsBackend {
                                 &client_for_ctrl,
                                 &peer_for_ctrl,
                                 &sink_for_ctrl,
+                                &codec_tx_for_ctrl,
                                 &inbound_tx_for_ctrl,
                                 &kf_for_ctrl,
                                 &quality_for_ctrl,
@@ -1333,12 +1356,9 @@ impl MeetingBackend for CmsBackend {
                             )
                             .await
                             {
-                                reconnect_backoff_secs = 1;
-                                next_reconnect_allowed_at = tokio::time::Instant::now();
+                                reconnect_backoff.record_success();
                             } else {
-                                next_reconnect_allowed_at = tokio::time::Instant::now()
-                                    + Duration::from_secs(reconnect_backoff_secs);
-                                reconnect_backoff_secs = (reconnect_backoff_secs * 2).min(6);
+                                reconnect_backoff.record_failure();
                             }
                         }
                     }
@@ -1358,6 +1378,7 @@ impl MeetingBackend for CmsBackend {
             cmd_tx,
             keyframe_requested,
             quality,
+            negotiated_video_codec,
         }))
     }
 }
@@ -1538,31 +1559,35 @@ a=mid:s2\r\n";
             .unwrap();
         tokio::time::sleep(Duration::from_millis(250)).await;
 
-        // Push Opus audio + VP8 camera + VP8 screen share frames to verify all 3 transceivers!
+        // Push Opus audio + camera + screen share frames matching the negotiated codec to verify all 3 transceivers!
+        let neg_codec = *bridge.negotiated_video_codec.borrow();
+        let sample_video = if neg_codec == conflux_media::VideoCodec::H264 {
+            vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xa0, 0x00]
+        } else {
+            vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00]
+        };
         for _ in 0..8 {
             let _ = bridge
                 .outbound_tx
-                .send(WebRtcOutboundSample {
-                    kind: WebRtcMediaKind::Audio,
-                    data: vec![0xF8, 0xFF, 0xFE],
-                    duration_ms: 20,
-                })
+                .send(WebRtcOutboundSample::audio(vec![0xF8, 0xFF, 0xFE], 20))
                 .await;
             let _ = bridge
                 .outbound_tx
-                .send(WebRtcOutboundSample {
-                    kind: WebRtcMediaKind::Video,
-                    data: vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00],
-                    duration_ms: 33,
-                })
+                .send(WebRtcOutboundSample::video(
+                    WebRtcMediaKind::Video,
+                    neg_codec,
+                    sample_video.clone(),
+                    33,
+                ))
                 .await;
             let _ = bridge
                 .outbound_tx
-                .send(WebRtcOutboundSample {
-                    kind: WebRtcMediaKind::ScreenVideo,
-                    data: vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x00, 0x05, 0xd0, 0x02],
-                    duration_ms: 33,
-                })
+                .send(WebRtcOutboundSample::video(
+                    WebRtcMediaKind::ScreenVideo,
+                    neg_codec,
+                    sample_video.clone(),
+                    33,
+                ))
                 .await;
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

@@ -9,6 +9,7 @@ use crate::audio_dsp::{
 };
 use crate::effects::SharedBackgroundEffect;
 use crate::error::{MediaError, Result};
+use crate::hwaccel::{self, BuiltVideoEncoder, VideoCodec};
 use crate::platform;
 use crate::quality::AdaptiveVideoQuality;
 use crate::video::VideoSource;
@@ -211,11 +212,8 @@ impl WebRtcMicSender {
                     let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
                     sent_cb.fetch_add(1, Ordering::Relaxed);
-                    let _ = outbound_tx.try_send(WebRtcOutboundSample {
-                        kind: WebRtcMediaKind::Audio,
-                        data: map.as_slice().to_vec(),
-                        duration_ms: 20,
-                    });
+                    let _ = outbound_tx
+                        .try_send(WebRtcOutboundSample::audio(map.as_slice().to_vec(), 20));
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
@@ -410,10 +408,10 @@ impl Drop for WebRtcAudioPlayer {
 
 /// Live webcam / screen-capture -> optional MediaPipe background effect -> dual branch:
 /// 1) `gtk4paintablesink` for local PiP preview, and
-/// 2) `vp8enc` -> `str0m` WebRTC outbound video channel.
+/// 2) Hardware or software H.264 / VP8 / VP9 encoder -> `str0m` WebRTC outbound video channel.
 pub struct WebRtcVideoSender {
     pipeline: gst::Pipeline,
-    vp8_enc: gst::Element,
+    encoder: BuiltVideoEncoder,
     preview_sink: Option<gst::Element>,
     sent_frames: Arc<AtomicU64>,
     keyframe_flag: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>,
@@ -431,10 +429,11 @@ impl WebRtcVideoSender {
         height: i32,
         fps: i32,
     ) -> Result<Self> {
-        Self::start_with_kind(
+        Self::start_with_codec(
             source,
             outbound_tx,
             WebRtcMediaKind::Video,
+            VideoCodec::Vp8,
             camera_device,
             effect,
             width,
@@ -450,10 +449,11 @@ impl WebRtcVideoSender {
         height: i32,
         fps: i32,
     ) -> Result<Self> {
-        Self::start_with_kind(
+        Self::start_with_codec(
             source,
             outbound_tx,
             WebRtcMediaKind::ScreenVideo,
+            VideoCodec::Vp8,
             None,
             None,
             width,
@@ -467,6 +467,31 @@ impl WebRtcVideoSender {
         source: VideoSource,
         outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
         media_kind: WebRtcMediaKind,
+        camera_device: Option<&str>,
+        effect: Option<SharedBackgroundEffect>,
+        width: i32,
+        height: i32,
+        fps: i32,
+    ) -> Result<Self> {
+        Self::start_with_codec(
+            source,
+            outbound_tx,
+            media_kind,
+            VideoCodec::Vp8,
+            camera_device,
+            effect,
+            width,
+            height,
+            fps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_codec(
+        source: VideoSource,
+        outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
+        media_kind: WebRtcMediaKind,
+        codec: VideoCodec,
         camera_device: Option<&str>,
         effect: Option<SharedBackgroundEffect>,
         width: i32,
@@ -489,6 +514,7 @@ impl WebRtcVideoSender {
                     width,
                     height,
                     fps,
+                    codec = codec.as_str(),
                     "WebRtcVideoSender starting PipeWire screen share"
                 );
                 gst::ElementFactory::make("pipewiresrc")
@@ -513,7 +539,7 @@ impl WebRtcVideoSender {
             .build()
             .map_err(|_| MediaError::MissingElement("videoscale".into()))?;
         // For PipeWire screen shares (variable 0/1 fps on static Wayland desktops), let videorate
-        // duplicate frames to a steady constant framerate so vp8enc continuously produces frames & keyframes.
+        // duplicate frames to a steady constant framerate so the encoder continuously produces frames & keyframes.
         let rate = if is_pipewire_screen {
             gst::ElementFactory::make("videorate")
                 .build()
@@ -529,7 +555,7 @@ impl WebRtcVideoSender {
             .field("width", width)
             .field("height", height);
         // Only force RGBA when the background-effects pad probe is attached; otherwise let
-        // GStreamer negotiate native YUV (I420) directly to vp8enc and skip a full RGBA->I420 pass.
+        // GStreamer negotiate native YUV (NV12/I420) directly to the encoder.
         if effect.is_some() {
             rgba_caps_builder = rgba_caps_builder.field("format", "RGBA");
         }
@@ -550,7 +576,7 @@ impl WebRtcVideoSender {
             .build()
             .map_err(|_| MediaError::MissingElement("tee".into()))?;
 
-        // Branch 1: VP8 encoder -> appsink -> WebRTC outbound_tx
+        // Branch 1: HW/SW video encoder -> optional H.264 parser -> appsink -> WebRTC outbound_tx
         let q_enc = gst::ElementFactory::make("queue")
             .property_from_str("leaky", "downstream")
             .property("max-size-buffers", 2u32)
@@ -559,22 +585,48 @@ impl WebRtcVideoSender {
         let conv_enc = gst::ElementFactory::make("videoconvert")
             .build()
             .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
-        let i420_caps = gst::Caps::builder("video/x-raw")
-            .field("format", "I420")
+        let initial_bitrate_bps: u32 = if is_screenshare { 1_200_000 } else { 550_000 };
+        let built_enc = hwaccel::build_video_encoder(
+            codec,
+            initial_bitrate_bps,
+            fps.max(15),
+            hwaccel::is_hw_accel_enabled(),
+        )?;
+        let enc_label = built_enc.display_label();
+        let enc_fmt_caps = gst::Caps::builder("video/x-raw")
+            .field("format", built_enc.input_format)
             .build();
-        let i420_filter = gst::ElementFactory::make("capsfilter")
-            .property("caps", &i420_caps)
+        let enc_fmt_filter = gst::ElementFactory::make("capsfilter")
+            .property("caps", &enc_fmt_caps)
             .build()
             .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
-        let initial_bitrate_bps: u32 = if is_screenshare { 1_200_000 } else { 550_000 };
-        let vp8 = gst::ElementFactory::make("vp8enc")
-            .property("deadline", 1i64)
-            .property("cpu-used", 4i32)
-            .property("keyframe-max-dist", fps.max(15))
-            .property("target-bitrate", initial_bitrate_bps as i32)
-            .property_from_str("error-resilient", "default")
-            .build()
-            .map_err(|_| MediaError::MissingElement("vp8enc".into()))?;
+        let h264_out_stage = if codec == VideoCodec::H264 {
+            let h264_caps = gst::Caps::builder("video/x-h264")
+                .field("profile", "constrained-baseline")
+                .field("stream-format", "byte-stream")
+                .field("alignment", "au")
+                .build();
+            let cf = gst::ElementFactory::make("capsfilter")
+                .property("caps", &h264_caps)
+                .build()
+                .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+            // Ensure SPS/PPS are prepended to every IDR frame (critical for HW VA-API/NVENC WebRTC).
+            let parse = gst::ElementFactory::make("h264parse")
+                .property("config-interval", -1i32)
+                .build()
+                .map_err(|_| MediaError::MissingElement("h264parse".into()))?;
+            let out_au_caps = gst::Caps::builder("video/x-h264")
+                .field("stream-format", "byte-stream")
+                .field("alignment", "au")
+                .build();
+            let out_cf = gst::ElementFactory::make("capsfilter")
+                .property("caps", &out_au_caps)
+                .build()
+                .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+            Some((cf, parse, out_cf))
+        } else {
+            None
+        };
         let appsink = gst::ElementFactory::make("appsink")
             .property("sync", false)
             .property("max-buffers", 4u32)
@@ -594,8 +646,8 @@ impl WebRtcVideoSender {
                 &tee,
                 &q_enc,
                 &conv_enc,
-                &i420_filter,
-                &vp8,
+                &enc_fmt_filter,
+                &built_enc.element,
                 appsink.upcast_ref(),
             ])
             .map_err(|e| MediaError::Pipeline(e.to_string()))?;
@@ -608,15 +660,34 @@ impl WebRtcVideoSender {
             gst::Element::link_many([&src, &rate, &scale, &conv_in, &rgba_filter, &tee])
         }
         .map_err(|e| MediaError::Pipeline(format!("WebRTC video input link failed: {e}")))?;
-        gst::Element::link_many([
-            &tee,
-            &q_enc,
-            &conv_enc,
-            &i420_filter,
-            &vp8,
-            appsink.upcast_ref(),
-        ])
-        .map_err(|e| MediaError::Pipeline(format!("WebRTC VP8 branch link failed: {e}")))?;
+
+        if let Some((ref h264_cf, ref h264_parse, ref out_cf)) = h264_out_stage {
+            pipeline
+                .add_many([h264_cf, h264_parse, out_cf])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            gst::Element::link_many([
+                &tee,
+                &q_enc,
+                &conv_enc,
+                &enc_fmt_filter,
+                &built_enc.element,
+                h264_cf,
+                h264_parse,
+                out_cf,
+                appsink.upcast_ref(),
+            ])
+            .map_err(|e| MediaError::Pipeline(format!("WebRTC H.264 branch link failed: {e}")))?;
+        } else {
+            gst::Element::link_many([
+                &tee,
+                &q_enc,
+                &conv_enc,
+                &enc_fmt_filter,
+                &built_enc.element,
+                appsink.upcast_ref(),
+            ])
+            .map_err(|e| MediaError::Pipeline(format!("WebRTC video branch link failed: {e}")))?;
+        }
 
         // Branch 2 (optional): GTK4 paintable sink for live local PiP preview (webcam only)
         let preview_sink = if !is_pipewire_screen
@@ -650,7 +721,7 @@ impl WebRtcVideoSender {
         let quality_cb = Arc::clone(&quality);
         let applied_bitrate_bps = Arc::new(AtomicU32::new(initial_bitrate_bps));
         let applied_br_cb = Arc::clone(&applied_bitrate_bps);
-        let vp8_cb = vp8.clone();
+        let enc_cb = built_enc.clone();
         let rate_cb = rate.clone();
         let bus_cb = pipeline.bus();
         let frame_ms = (1000 / fps.max(1)) as u32;
@@ -663,11 +734,10 @@ impl WebRtcVideoSender {
                     let bytes = map.as_slice();
                     let n = sent_cb.fetch_add(1, Ordering::Relaxed) + 1;
                     if n == 1 {
-                        let is_kf = bytes.first().is_some_and(|b| (b & 0x01) == 0);
                         tracing::info!(
+                            encoder = %enc_cb.display_label(),
                             bytes = bytes.len(),
-                            is_vp8_kf = is_kf,
-                            "WebRtcVideoSender encoded first VP8 frame"
+                            "WebRtcVideoSender encoded first frame"
                         );
                     }
                     // Apply live adaptive bitrate & framerate updates from str0m BWE (TWCC / REMB)
@@ -682,18 +752,20 @@ impl WebRtcVideoSender {
                         };
                         let cur = applied_br_cb.load(Ordering::Relaxed);
                         if desired.abs_diff(cur) >= (cur / 20).max(15_000) {
-                            vp8_cb.set_property("target-bitrate", desired as i32);
+                            enc_cb.set_bitrate_bps(desired);
                             if !is_pipewire_screen && !is_screenshare {
                                 let target_fps = q.tier().recommended_cam_fps().min(fps.max(5));
                                 rate_cb.set_property("max-rate", target_fps);
                             }
                             applied_br_cb.store(desired, Ordering::Relaxed);
                             tracing::info!(
+                                encoder = %enc_cb.element_name,
+                                hw = enc_cb.is_hardware,
                                 prev_kbps = cur / 1000,
                                 new_kbps = desired / 1000,
                                 tier = q.tier().label(),
                                 is_screenshare,
-                                "WebRtcVideoSender adapted live vp8enc target-bitrate"
+                                "WebRtcVideoSender adapted live encoder target bitrate"
                             );
                         }
                     }
@@ -701,21 +773,21 @@ impl WebRtcVideoSender {
                     if let Ok(guard) = keyframe_cb.try_lock()
                         && let Some(ref flag) = *guard
                         && flag.swap(false, Ordering::Relaxed)
-                        && let Some(src_pad) = vp8_cb.static_pad("src")
                     {
-                        let ev = gst::event::CustomUpstream::new(
-                            gst::Structure::builder("GstForceKeyUnit")
-                                .field("all-headers", true)
-                                .build(),
+                        let sent = enc_cb.force_keyframe();
+                        tracing::info!(
+                            sent,
+                            encoder = %enc_cb.element_name,
+                            frame_num = n,
+                            "WebRtcVideoSender forced keyframe (PLI/FIR)"
                         );
-                        let sent = src_pad.send_event(ev);
-                        tracing::info!(sent, frame_num = n, "WebRtcVideoSender forced VP8 keyframe (PLI/FIR)");
                     }
-                    let _ = outbound_tx.try_send(WebRtcOutboundSample {
-                        kind: media_kind,
-                        data: bytes.to_vec(),
-                        duration_ms: frame_ms,
-                    });
+                    let _ = outbound_tx.try_send(WebRtcOutboundSample::video(
+                        media_kind,
+                        codec,
+                        bytes.to_vec(),
+                        frame_ms,
+                    ));
                     if n.is_multiple_of(100)
                         && let Some(ref bus) = bus_cb
                     {
@@ -757,15 +829,33 @@ impl WebRtcVideoSender {
             }
         }
 
+        tracing::info!(encoder = %enc_label, is_screenshare, "Started WebRtcVideoSender");
+
         Ok(Self {
             pipeline,
-            vp8_enc: vp8,
+            encoder: built_enc,
             preview_sink,
             sent_frames,
             keyframe_flag,
             quality,
             applied_bitrate_bps,
         })
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.encoder.codec
+    }
+
+    pub fn encoder_name(&self) -> &str {
+        &self.encoder.element_name
+    }
+
+    pub fn is_hardware_encoder(&self) -> bool {
+        self.encoder.is_hardware
+    }
+
+    pub fn encoder_label(&self) -> String {
+        self.encoder.display_label()
     }
 
     pub fn set_keyframe_flag(&self, flag: Arc<AtomicBool>) {
@@ -785,14 +875,7 @@ impl WebRtcVideoSender {
     }
 
     pub fn force_keyframe(&self) {
-        if let Some(src_pad) = self.vp8_enc.static_pad("src") {
-            let ev = gst::event::CustomUpstream::new(
-                gst::Structure::builder("GstForceKeyUnit")
-                    .field("all-headers", true)
-                    .build(),
-            );
-            let _ = src_pad.send_event(ev);
-        }
+        let _ = self.encoder.force_keyframe();
     }
 
     pub fn preview_sink_element(&self) -> Option<&gst::Element> {
@@ -810,25 +893,26 @@ impl Drop for WebRtcVideoSender {
     }
 }
 
-/// Live VP8/VP9/H.264 decoder -> `gtk4paintablesink` for a single incoming WebRTC video track (`mid`).
+/// Live hardware/software VP8/VP9/H.264/AV1 decoder -> `gtk4paintablesink` for a single
+/// incoming WebRTC video track (`mid`).
 pub struct WebRtcVideoDecoderTile {
     pipeline: gst::Pipeline,
     appsrc: gst_app::AppSrc,
     sink: gst::Element,
     pts_ms: AtomicU64,
+    decoder_name: String,
+    is_hardware_decoder: bool,
 }
 
 impl WebRtcVideoDecoderTile {
     pub fn start(codec: &str) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("conflux-webrtc-video-rx");
-        let (caps_str, is_h264, is_vp9) = match codec.to_ascii_lowercase().as_str() {
-            s if s.contains("h264") => (
-                "video/x-h264,stream-format=byte-stream,alignment=au",
-                true,
-                false,
-            ),
-            s if s.contains("vp9") => ("video/x-vp9", false, true),
-            _ => ("video/x-vp8", false, false),
+        let parsed_codec = VideoCodec::from_sdp_name(codec);
+        let caps_str = match parsed_codec {
+            VideoCodec::H264 => "video/x-h264,stream-format=byte-stream,alignment=au",
+            VideoCodec::Vp9 => "video/x-vp9",
+            VideoCodec::Av1 => "video/x-av1",
+            VideoCodec::Vp8 => "video/x-vp8",
         };
         let caps = caps_str
             .parse::<gst::Caps>()
@@ -842,6 +926,14 @@ impl WebRtcVideoDecoderTile {
             .map_err(|_| MediaError::MissingElement("appsrc".into()))?
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| MediaError::Pipeline("video rx src is not AppSrc".into()))?;
+        let built_dec = hwaccel::build_video_decoder(parsed_codec, hwaccel::is_hw_accel_enabled())?;
+        let decoder_name = built_dec.element_name.clone();
+        let is_hardware_decoder = built_dec.is_hardware;
+        let dec_label = built_dec.display_label();
+        let parser = built_dec
+            .parser_name
+            .and_then(|p| gst::ElementFactory::make(p).build().ok());
+        let dec = built_dec.element;
         let conv = gst::ElementFactory::make("videoconvert")
             .build()
             .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
@@ -849,28 +941,19 @@ impl WebRtcVideoDecoderTile {
             .build()
             .map_err(|_| MediaError::MissingElement("gtk4paintablesink".into()))?;
 
-        if is_h264 {
-            let parse = gst::ElementFactory::make("h264parse")
-                .build()
-                .map_err(|_| MediaError::MissingElement("h264parse".into()))?;
-            let dec = gst::ElementFactory::make("avdec_h264")
-                .build()
-                .map_err(|_| MediaError::MissingElement("avdec_h264".into()))?;
+        if let Some(ref parse) = parser {
             pipeline
-                .add_many([src.upcast_ref(), &parse, &dec, &conv, &sink])
+                .add_many([src.upcast_ref(), parse, &dec, &conv, &sink])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-            gst::Element::link_many([src.upcast_ref(), &parse, &dec, &conv, &sink])
-                .map_err(|e| MediaError::Pipeline(format!("WebRTC H264 rx link failed: {e}")))?;
+            gst::Element::link_many([src.upcast_ref(), parse, &dec, &conv, &sink]).map_err(
+                |e| MediaError::Pipeline(format!("WebRTC {dec_label} rx link failed: {e}")),
+            )?;
         } else {
-            let dec_name = if is_vp9 { "vp9dec" } else { "vp8dec" };
-            let dec = gst::ElementFactory::make(dec_name)
-                .build()
-                .map_err(|_| MediaError::MissingElement(dec_name.into()))?;
             pipeline
                 .add_many([src.upcast_ref(), &dec, &conv, &sink])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             gst::Element::link_many([src.upcast_ref(), &dec, &conv, &sink]).map_err(|e| {
-                MediaError::Pipeline(format!("WebRTC {dec_name} rx link failed: {e}"))
+                MediaError::Pipeline(format!("WebRTC {dec_label} rx link failed: {e}"))
             })?;
         }
 
@@ -878,12 +961,24 @@ impl WebRtcVideoDecoderTile {
             .set_state(gst::State::Playing)
             .map_err(|e| MediaError::Pipeline(format!("WebRTC video rx start failed: {e}")))?;
 
+        tracing::info!(decoder = %dec_label, "Started WebRtcVideoDecoderTile");
+
         Ok(Self {
             pipeline,
             appsrc: src,
             sink,
             pts_ms: AtomicU64::new(0),
+            decoder_name,
+            is_hardware_decoder,
         })
+    }
+
+    pub fn decoder_name(&self) -> &str {
+        &self.decoder_name
+    }
+
+    pub fn is_hardware_decoder(&self) -> bool {
+        self.is_hardware_decoder
     }
 
     pub fn push_frame<T: AsRef<[u8]> + Send + 'static>(&self, frame: T) {

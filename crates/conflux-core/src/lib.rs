@@ -15,6 +15,7 @@ pub mod livekit_backend;
 #[cfg(any(feature = "protocol-bbb", feature = "protocol-livekit"))]
 pub mod livekit_session;
 pub mod protocol;
+pub mod resilience;
 #[cfg(feature = "protocol-sfb")]
 pub mod sfb_backend;
 

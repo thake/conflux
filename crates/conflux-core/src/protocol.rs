@@ -362,6 +362,8 @@ pub struct ConferenceMediaBridge {
     pub keyframe_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Shared adaptive outbound video quality controller driven by `str0m` BWE (TWCC / REMB).
     pub quality: std::sync::Arc<conflux_media::AdaptiveVideoQuality>,
+    /// Live SDP-negotiated outbound video codec (`H.264` when GPU HW encode + server agree, else `VP8`/`VP9`).
+    pub negotiated_video_codec: tokio::sync::watch::Receiver<conflux_media::VideoCodec>,
 }
 
 impl std::fmt::Debug for ConferenceMediaBridge {

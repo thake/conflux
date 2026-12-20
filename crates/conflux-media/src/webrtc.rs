@@ -5,7 +5,9 @@
 //! LiveKit, and future Jitsi / Matrix / WebRTC protocols) with zero extra C `-dev` dependencies.
 
 use crate::error::{MediaError, Result};
+use crate::hwaccel::{self, VideoCodec};
 use crate::quality::{AdaptiveBitrateConfig, AdaptiveVideoQuality};
+use crate::turn::{TurnAllocation, TurnServerConfig};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -13,11 +15,13 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
-use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
+use str0m::media::{
+    Direction, KeyframeRequestKind, MediaKind, Mid, Rid, Simulcast, SimulcastLayer,
+};
 use str0m::net::Receive;
 use str0m::rtp::{RtpWrite, SeqNo};
 use str0m::{Candidate, Event, Input, Output, Rtc};
@@ -42,6 +46,22 @@ impl WebRtcDirection {
     }
 }
 
+/// Video codec preference policy for WebRTC SDP offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WebRtcVideoCodecPolicy {
+    /// Automatically prefer H.264 Constrained Baseline (with VP8 + VP9 fallback) when GPU H.264
+    /// hardware encoding is available and enabled; otherwise prefer VP8 first (while still
+    /// advertising H.264 + VP9 for hardware-accelerated remote decode).
+    #[default]
+    Auto,
+    /// Offer H.264 Constrained Baseline (`packetization-mode=1`) first, then VP8 and VP9.
+    PreferH264,
+    /// Offer VP8 first, then H.264 Constrained Baseline and VP9.
+    PreferVp8,
+    /// Offer strictly Opus + VP8 only (legacy compatibility mode).
+    Vp8Only,
+}
+
 #[derive(Debug, Clone)]
 pub struct WebRtcSessionConfig {
     pub audio: bool,
@@ -61,8 +81,12 @@ pub struct WebRtcSessionConfig {
     /// Optional explicit SDP `a=msid:<stream_id> <track_id>` for video (used by LiveKit `AddTrack.cid`).
     pub video_stream_id: Option<String>,
     pub video_track_id: Option<String>,
-    /// Restrict offered codecs to Opus (audio) + VP8 (video) so GStreamer encoders match 1:1.
+    /// Restrict offered codecs to Opus (audio) + VP8 (video) when `video_codec_policy == Auto`.
     pub opus_vp8_only: bool,
+    /// Video codec preference policy (H.264 / VP8 / VP9) for hardware-accelerated negotiation.
+    pub video_codec_policy: WebRtcVideoCodecPolicy,
+    /// Optional simulcast send RIDs (e.g. `["q", "h"]`) advertised via RFC 8851/8853 `a=simulcast:send`.
+    pub simulcast_rids: Vec<String>,
     /// Verify remote DTLS certificate fingerprint against SDP `a=fingerprint:` (defaults to `true`).
     /// Set to `false` only when interoperating with SFUs (e.g. mediasoup `bbb-webrtc-sfu`) that
     /// advertise `sha-384` / `sha-512` fingerprints unsupported by `str0m` 0.26.
@@ -80,6 +104,9 @@ pub struct WebRtcSessionConfig {
     /// Optional STUN/TURN server UDP addresses queried via RFC 5389 Binding Request on the peer's
     /// bound UDP socket to gather a `typ srflx` (public NAT) ICE candidate before offering.
     pub stun_servers: Vec<SocketAddr>,
+    /// Optional RFC 5766/8656 TURN relay servers (UDP, TCP, or `turns:` TLS on port 443) used to
+    /// gather a `typ relay` candidate for corporate firewalls and symmetric NATs.
+    pub turn_servers: Vec<TurnServerConfig>,
 }
 
 impl Default for WebRtcSessionConfig {
@@ -96,12 +123,15 @@ impl Default for WebRtcSessionConfig {
             video_stream_id: None,
             video_track_id: None,
             opus_vp8_only: false,
+            video_codec_policy: WebRtcVideoCodecPolicy::Auto,
+            simulcast_rids: Vec::new(),
             verify_fingerprint: true,
             keyframe_flag: None,
             enable_bwe: true,
             extended_vp8_descriptor: true,
             quality: None,
             stun_servers: Vec::new(),
+            turn_servers: Vec::new(),
         }
     }
 }
@@ -111,6 +141,53 @@ pub struct WebRtcOutboundSample {
     pub kind: WebRtcMediaKind,
     pub data: Vec<u8>,
     pub duration_ms: u32,
+    /// Encoded video codec (`None` for audio or legacy tests that use the peer's first video PT).
+    pub codec: Option<VideoCodec>,
+    /// Optional simulcast layer RID (e.g. `"q"`, `"h"`, `"f"`).
+    pub rid: Option<String>,
+}
+
+impl WebRtcOutboundSample {
+    pub fn audio(data: Vec<u8>, duration_ms: u32) -> Self {
+        Self {
+            kind: WebRtcMediaKind::Audio,
+            data,
+            duration_ms,
+            codec: None,
+            rid: None,
+        }
+    }
+
+    pub fn video(
+        kind: WebRtcMediaKind,
+        codec: VideoCodec,
+        data: Vec<u8>,
+        duration_ms: u32,
+    ) -> Self {
+        Self {
+            kind,
+            data,
+            duration_ms,
+            codec: Some(codec),
+            rid: None,
+        }
+    }
+
+    pub fn video_with_rid(
+        kind: WebRtcMediaKind,
+        codec: VideoCodec,
+        rid: impl Into<String>,
+        data: Vec<u8>,
+        duration_ms: u32,
+    ) -> Self {
+        Self {
+            kind,
+            data,
+            duration_ms,
+            codec: Some(codec),
+            rid: Some(rid.into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +227,7 @@ pub struct WebRtcPeer {
     rtc: Rtc,
     socket: UdpSocket,
     local_addr: SocketAddr,
+    turn_relay: Option<TurnAllocation>,
     pending_offer: Option<SdpPendingOffer>,
     audio_mid: Option<Mid>,
     video_mid: Option<Mid>,
@@ -158,6 +236,8 @@ pub struct WebRtcPeer {
     bwe_enabled: bool,
     extended_vp8_descriptor: bool,
     quality: Arc<AdaptiveVideoQuality>,
+    negotiated_video_codec: Arc<AtomicU8>,
+    negotiated_codec_tx: tokio::sync::watch::Sender<VideoCodec>,
 }
 
 enum WebRtcControl {
@@ -201,6 +281,8 @@ pub struct WebRtcHandle {
     tx_screen_video_samples: Arc<AtomicU64>,
     keyframe_requested: Arc<AtomicBool>,
     quality: Arc<AdaptiveVideoQuality>,
+    negotiated_video_codec: Arc<AtomicU8>,
+    negotiated_codec_rx: tokio::sync::watch::Receiver<VideoCodec>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -274,6 +356,16 @@ impl WebRtcHandle {
 
     pub fn quality(&self) -> Arc<AdaptiveVideoQuality> {
         Arc::clone(&self.quality)
+    }
+
+    /// Returns the video codec negotiated via SDP with the remote peer/SFU (`H264`, `VP8`, `VP9`).
+    pub fn negotiated_video_codec(&self) -> VideoCodec {
+        VideoCodec::from_u8(self.negotiated_video_codec.load(Ordering::Relaxed))
+    }
+
+    /// Subscribes to live changes in the SDP-negotiated outbound video codec.
+    pub fn subscribe_video_codec(&self) -> tokio::sync::watch::Receiver<VideoCodec> {
+        self.negotiated_codec_rx.clone()
     }
 
     /// Feeds a Trickle ICE candidate (`candidate:...` or `a=candidate:...`) to the running peer.
@@ -492,16 +584,56 @@ impl WebRtcPeer {
                     .saturating_add(quality.config().audio_reserve_bps),
             ))));
         }
-        if cfg.opus_vp8_only {
-            builder = builder
-                .clear_codecs()
-                .enable_opus(true, false)
-                .enable_vp8(true);
+        let effective_policy = if cfg.video_codec_policy != WebRtcVideoCodecPolicy::Auto {
+            cfg.video_codec_policy
+        } else if cfg.opus_vp8_only {
+            WebRtcVideoCodecPolicy::Vp8Only
+        } else if hwaccel::should_prefer_h264_encode() {
+            WebRtcVideoCodecPolicy::PreferH264
+        } else {
+            WebRtcVideoCodecPolicy::PreferVp8
+        };
+        let initial_codec = match effective_policy {
+            WebRtcVideoCodecPolicy::PreferH264 => VideoCodec::H264,
+            _ => VideoCodec::Vp8,
+        };
+        match effective_policy {
+            WebRtcVideoCodecPolicy::Vp8Only => {
+                builder = builder
+                    .clear_codecs()
+                    .enable_opus(true, false)
+                    .enable_vp8(true);
+            }
+            WebRtcVideoCodecPolicy::PreferH264 => {
+                builder = builder.clear_codecs().enable_opus(true, false);
+                // Constrained Baseline H.264 (packetization-mode=1) first for GPU encode + CMS/LiveKit interop
+                builder
+                    .codec_config()
+                    .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
+                builder
+                    .codec_config()
+                    .add_h264(127.into(), Some(121.into()), true, 0x42001f);
+                builder = builder.enable_vp8(true).enable_vp9(true);
+            }
+            WebRtcVideoCodecPolicy::PreferVp8 | WebRtcVideoCodecPolicy::Auto => {
+                builder = builder
+                    .clear_codecs()
+                    .enable_opus(true, false)
+                    .enable_vp8(true);
+                builder
+                    .codec_config()
+                    .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
+                builder
+                    .codec_config()
+                    .add_h264(127.into(), Some(121.into()), true, 0x42001f);
+                builder = builder.enable_vp9(true);
+            }
         }
         let mut rtc = builder.build(Instant::now());
         let cand = Candidate::host(local_addr, "udp")
             .map_err(|e| MediaError::Pipeline(format!("WebRTC host candidate failed: {e}")))?;
         rtc.add_local_candidate(cand);
+        let mut gathered_srflx = false;
         if let Some(srflx_addr) = gather_srflx_candidate(&socket, &cfg.stun_servers).await
             && srflx_addr != local_addr
             && let Ok(srflx) = Candidate::server_reflexive(srflx_addr, local_addr, "udp")
@@ -512,7 +644,31 @@ impl WebRtcPeer {
                 "Gathered STUN server-reflexive (srflx) ICE candidate"
             );
             rtc.add_local_candidate(srflx);
+            gathered_srflx = true;
         }
+        let turn_relay = if !cfg.turn_servers.is_empty() {
+            let alloc = TurnAllocation::allocate_first(&cfg.turn_servers).await;
+            if let Some(ref a) = alloc {
+                if !gathered_srflx
+                    && let Some(mapped) = a.mapped_addr()
+                    && mapped != local_addr
+                    && let Ok(srflx) = Candidate::server_reflexive(mapped, local_addr, "udp")
+                {
+                    rtc.add_local_candidate(srflx);
+                }
+                if let Ok(relayed) = Candidate::relayed(a.relayed_addr(), local_addr, "udp") {
+                    info!(
+                        relayed = %a.relayed_addr(),
+                        transport = a.transport().as_str(),
+                        "Added TURN relayed ICE candidate"
+                    );
+                    rtc.add_local_candidate(relayed);
+                }
+            }
+            alloc
+        } else {
+            None
+        };
 
         let mut change = rtc.sdp_api();
         let dir = cfg.direction.to_str0m();
@@ -527,13 +683,22 @@ impl WebRtcPeer {
         } else {
             None
         };
+        let video_simulcast = if !cfg.simulcast_rids.is_empty() {
+            let mut sim = Simulcast::new();
+            for rid in &cfg.simulcast_rids {
+                sim.add_send_layer(SimulcastLayer::new(rid));
+            }
+            Some(sim)
+        } else {
+            None
+        };
         let video_mid = if cfg.video {
             Some(change.add_media(
                 MediaKind::Video,
                 dir,
                 cfg.video_stream_id.clone(),
                 cfg.video_track_id.clone(),
-                None,
+                video_simulcast,
             ))
         } else {
             None
@@ -557,12 +722,14 @@ impl WebRtcPeer {
             .apply()
             .ok_or_else(|| MediaError::Pipeline("WebRTC SDP offer had no media lines".into()))?;
         let offer_sdp = offer.to_sdp_string();
+        let (negotiated_codec_tx, _) = tokio::sync::watch::channel(initial_codec);
 
         Ok((
             Self {
                 rtc,
                 socket,
                 local_addr,
+                turn_relay,
                 pending_offer: Some(pending),
                 audio_mid,
                 video_mid,
@@ -573,6 +740,8 @@ impl WebRtcPeer {
                 bwe_enabled,
                 extended_vp8_descriptor: cfg.extended_vp8_descriptor,
                 quality,
+                negotiated_video_codec: Arc::new(AtomicU8::new(initial_codec as u8)),
+                negotiated_codec_tx,
             },
             offer_sdp,
         ))
@@ -612,24 +781,73 @@ impl WebRtcPeer {
             .map_err(|e| MediaError::Pipeline(format!("WebRTC accept_offer failed: {e}")))?;
         let answer_sdp = answer.to_sdp_string();
 
-        Ok((
-            Self {
-                rtc,
-                socket,
-                local_addr,
-                pending_offer: None,
-                audio_mid: None,
-                video_mid: None,
-                screen_video_mid: None,
-                keyframe_flag: Arc::new(AtomicBool::new(false)),
-                bwe_enabled: false,
-                extended_vp8_descriptor: true,
-                quality: Arc::new(AdaptiveVideoQuality::new(
-                    AdaptiveBitrateConfig::webrtc_camera(),
-                )),
-            },
-            answer_sdp,
-        ))
+        let (negotiated_codec_tx, _) = tokio::sync::watch::channel(VideoCodec::Vp8);
+        let mut peer = Self {
+            rtc,
+            socket,
+            local_addr,
+            turn_relay: None,
+            pending_offer: None,
+            audio_mid: None,
+            video_mid: None,
+            screen_video_mid: None,
+            keyframe_flag: Arc::new(AtomicBool::new(false)),
+            bwe_enabled: false,
+            extended_vp8_descriptor: true,
+            quality: Arc::new(AdaptiveVideoQuality::new(
+                AdaptiveBitrateConfig::webrtc_camera(),
+            )),
+            negotiated_video_codec: Arc::new(AtomicU8::new(VideoCodec::Vp8 as u8)),
+            negotiated_codec_tx,
+        };
+        peer.refresh_negotiated_video_codec();
+        Ok((peer, answer_sdp))
+    }
+
+    fn detect_video_codec_for_mid(&mut self, mid: Mid) -> Option<VideoCodec> {
+        let writer = self.rtc.writer(mid)?;
+        for params in writer.payload_params() {
+            match params.spec().codec {
+                str0m::format::Codec::H264 => return Some(VideoCodec::H264),
+                str0m::format::Codec::Vp8 => return Some(VideoCodec::Vp8),
+                str0m::format::Codec::Vp9 => return Some(VideoCodec::Vp9),
+                str0m::format::Codec::Av1 => return Some(VideoCodec::Av1),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn refresh_negotiated_video_codec(&mut self) -> VideoCodec {
+        let detected = self
+            .video_mid
+            .and_then(|m| self.detect_video_codec_for_mid(m))
+            .or_else(|| {
+                self.screen_video_mid
+                    .and_then(|m| self.detect_video_codec_for_mid(m))
+            });
+        if let Some(codec) = detected {
+            let prev = VideoCodec::from_u8(
+                self.negotiated_video_codec
+                    .swap(codec as u8, Ordering::Relaxed),
+            );
+            if prev != codec {
+                info!(
+                    prev = prev.as_str(),
+                    negotiated = codec.as_str(),
+                    "WebRTC negotiated outbound video codec"
+                );
+            }
+            let _ = self.negotiated_codec_tx.send(codec);
+            codec
+        } else {
+            VideoCodec::from_u8(self.negotiated_video_codec.load(Ordering::Relaxed))
+        }
+    }
+
+    /// Returns the currently negotiated outbound video codec for this peer.
+    pub fn negotiated_video_codec(&self) -> VideoCodec {
+        VideoCodec::from_u8(self.negotiated_video_codec.load(Ordering::Relaxed))
     }
 
     /// Applies the remote SDP answer to an offering peer.
@@ -644,6 +862,11 @@ impl WebRtcPeer {
             .sdp_api()
             .accept_answer(pending, answer)
             .map_err(|e| MediaError::Pipeline(format!("WebRTC accept_answer failed: {e}")))?;
+        let negotiated = self.refresh_negotiated_video_codec();
+        info!(
+            codec = negotiated.as_str(),
+            "Applied remote SDP answer and resolved negotiated video codec"
+        );
         Ok(())
     }
 
@@ -704,6 +927,8 @@ impl WebRtcPeer {
         let keyframe_bg = Arc::clone(&keyframe_requested);
         let quality = Arc::clone(&self.quality);
         let quality_bg = Arc::clone(&quality);
+        let negotiated_video_codec = Arc::clone(&self.negotiated_video_codec);
+        let negotiated_codec_rx = self.negotiated_codec_tx.subscribe();
         let bwe_enabled = self.bwe_enabled;
         let extended_vp8_descriptor = self.extended_vp8_descriptor;
 
@@ -740,9 +965,14 @@ impl WebRtcPeer {
                         Ok(Output::Transmit(t)) => {
                             tx_pkts += 1;
                             if tx_pkts <= 20 {
-                                debug!(%local_addr, dest = %t.destination, bytes = t.contents.len(), first_byte = t.contents.first().copied().unwrap_or(0), "WebRTC UDP TX");
+                                debug!(%local_addr, src = %t.source, dest = %t.destination, bytes = t.contents.len(), first_byte = t.contents.first().copied().unwrap_or(0), "WebRTC UDP TX");
                             }
-                            if let Err(e) = self.socket.send_to(&t.contents, t.destination).await
+                            if let Some(ref turn) = self.turn_relay
+                                && t.source == turn.relayed_addr()
+                            {
+                                turn.send_to_peer(t.destination, t.contents.to_vec());
+                            } else if let Err(e) =
+                                self.socket.send_to(&t.contents, t.destination).await
                                 && !send_err_logged
                             {
                                 send_err_logged = true;
@@ -901,6 +1131,28 @@ impl WebRtcPeer {
                             break;
                         }
                     }
+                    Some((peer_src, data)) = async {
+                        match self.turn_relay.as_mut() {
+                            Some(t) => t.rx_from_relay.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if let Some(ref turn) = self.turn_relay {
+                            rx_pkts += 1;
+                            let elapsed = (started_at.elapsed().as_millis() as u64).max(1);
+                            last_rx_elapsed_ms_bg.store(elapsed, Ordering::Relaxed);
+                            if let Ok(recv) = Receive::new(
+                                str0m::net::Protocol::Udp,
+                                peer_src,
+                                turn.relayed_addr(),
+                                &data,
+                            ) && let Err(e) =
+                                self.rtc.handle_input(Input::Receive(Instant::now(), recv))
+                            {
+                                warn!(%peer_src, error = %e, "WebRTC TURN handle_input(Receive) error");
+                            }
+                        }
+                    }
                     res = self.socket.recv_from(&mut buf) => {
                         match res {
                             Ok((n, source)) => {
@@ -946,6 +1198,9 @@ impl WebRtcPeer {
                                             .map(|ans| ans.to_sdp_string())
                                             .map_err(|e| MediaError::Pipeline(format!("WebRTC accept_reoffer failed: {e}")))
                                     });
+                                if res.is_ok() {
+                                    self.refresh_negotiated_video_codec();
+                                }
                                 let _ = reply.send(res);
                             }
                             WebRtcControl::AddVideoTrack {
@@ -1042,26 +1297,53 @@ impl WebRtcPeer {
                                 .media(mid)
                                 .and_then(|m| m.remote_pts().first().copied());
                             if let Some(writer) = self.rtc.writer(mid) {
-                                let chosen_pt = writer
-                                    .payload_params()
-                                    .find(|p| p.spec().codec != str0m::format::Codec::Rtx)
-                                    .map(|p| p.pt())
-                                    .or(fallback_pt);
-                                if let Some(pt) = chosen_pt {
-                                    let is_video_kind = matches!(
-                                        sample.kind,
-                                        WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo
-                                    );
-                                    let is_vp8 = is_video_kind
-                                        && writer
+                                let is_video_kind = matches!(
+                                    sample.kind,
+                                    WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo
+                                );
+                                let chosen = if is_video_kind {
+                                    if let Some(wanted) = sample.codec {
+                                        let str0m_wanted = match wanted {
+                                            VideoCodec::H264 => str0m::format::Codec::H264,
+                                            VideoCodec::Vp8 => str0m::format::Codec::Vp8,
+                                            VideoCodec::Vp9 => str0m::format::Codec::Vp9,
+                                            VideoCodec::Av1 => str0m::format::Codec::Av1,
+                                        };
+                                        writer
                                             .payload_params()
-                                            .find(|p| p.pt() == pt)
-                                            .is_some_and(|p| p.spec().codec == str0m::format::Codec::Vp8);
+                                            .find(|p| p.spec().codec == str0m_wanted)
+                                            .map(|p| (p.pt(), p.spec().codec))
+                                    } else {
+                                        writer
+                                            .payload_params()
+                                            .find(|p| p.spec().codec != str0m::format::Codec::Rtx)
+                                            .map(|p| (p.pt(), p.spec().codec))
+                                            .or_else(|| {
+                                                fallback_pt.map(|pt| (pt, str0m::format::Codec::Vp8))
+                                            })
+                                    }
+                                } else {
+                                    writer
+                                        .payload_params()
+                                        .find(|p| p.spec().codec != str0m::format::Codec::Rtx)
+                                        .map(|p| (p.pt(), p.spec().codec))
+                                        .or_else(|| {
+                                            fallback_pt.map(|pt| (pt, str0m::format::Codec::Opus))
+                                        })
+                                };
+                                if let Some((pt, negotiated_codec)) = chosen {
+                                    let is_vp8 = is_video_kind
+                                        && negotiated_codec == str0m::format::Codec::Vp8;
                                     let sample_len = sample.data.len();
-                                    let is_vp8_kf = is_video_kind
-                                        && sample.data.first().is_some_and(|b| (b & 0x01) == 0);
+                                    let is_keyframe = is_video_kind
+                                        && if is_vp8 {
+                                            sample.data.first().is_some_and(|b| (b & 0x01) == 0)
+                                        } else {
+                                            true
+                                        };
                                     let res: std::result::Result<(), String> = if is_vp8
                                         && extended_vp8_descriptor
+                                        && sample.rid.is_none()
                                     {
                                         // mediasoup 3.14.x (used by BigBlueButton 3.0) REQUIRES the
                                         // RFC 7741 extended VP8 payload descriptor (X=1, I=1, M=1
@@ -1122,6 +1404,11 @@ impl WebRtcPeer {
                                             Err("no StreamTx for video mid".into())
                                         }
                                     } else {
+                                        let writer = if let Some(ref rid) = sample.rid {
+                                            writer.rid(Rid::from(rid.as_str()))
+                                        } else {
+                                            writer
+                                        };
                                         writer
                                             .write(
                                                 pt,
@@ -1148,10 +1435,11 @@ impl WebRtcPeer {
                                                     info!(
                                                         %local_addr,
                                                         ?pt,
+                                                        ?negotiated_codec,
                                                         bytes = sample_len,
-                                                        is_vp8_kf,
+                                                        is_keyframe,
                                                         frame_num = n,
-                                                        "WebRTC sending outbound VP8 video over DTLS-SRTP"
+                                                        "WebRTC sending outbound video over DTLS-SRTP"
                                                     );
                                                 }
                                             }
@@ -1167,10 +1455,11 @@ impl WebRtcPeer {
                                                     info!(
                                                         %local_addr,
                                                         ?pt,
+                                                        ?negotiated_codec,
                                                         bytes = sample_len,
-                                                        is_vp8_kf,
+                                                        is_keyframe,
                                                         frame_num = n,
-                                                        "WebRTC sending outbound VP8 screen share over DTLS-SRTP"
+                                                        "WebRTC sending outbound screen share over DTLS-SRTP"
                                                     );
                                                 }
                                             }
@@ -1206,6 +1495,8 @@ impl WebRtcPeer {
             tx_screen_video_samples,
             keyframe_requested,
             quality,
+            negotiated_video_codec,
+            negotiated_codec_rx,
             task,
         }
     }
@@ -1341,11 +1632,8 @@ impl SyntheticWebRtcProducer {
                         let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                         let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
                         let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
-                        let _ = tx.try_send(WebRtcOutboundSample {
-                            kind: WebRtcMediaKind::Audio,
-                            data: map.as_slice().to_vec(),
-                            duration_ms: 20,
-                        });
+                        let _ =
+                            tx.try_send(WebRtcOutboundSample::audio(map.as_slice().to_vec(), 20));
                         Ok(gst::FlowSuccess::Ok)
                     })
                     .build(),
@@ -1387,11 +1675,12 @@ impl SyntheticWebRtcProducer {
                         let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                         let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
                         let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
-                        let _ = tx.try_send(WebRtcOutboundSample {
-                            kind: video_kind,
-                            data: map.as_slice().to_vec(),
-                            duration_ms: frame_ms,
-                        });
+                        let _ = tx.try_send(WebRtcOutboundSample::video(
+                            video_kind,
+                            VideoCodec::Vp8,
+                            map.as_slice().to_vec(),
+                            frame_ms,
+                        ));
                         Ok(gst::FlowSuccess::Ok)
                     })
                     .build(),
@@ -1653,11 +1942,10 @@ mod tests {
         for _ in 0..5 {
             handle_a
                 .outbound_tx
-                .send(WebRtcOutboundSample {
-                    kind: WebRtcMediaKind::Audio,
-                    data: vec![0xFC, 0xFF, 0xFE, 0x01, 0x02, 0x03],
-                    duration_ms: 20,
-                })
+                .send(WebRtcOutboundSample::audio(
+                    vec![0xFC, 0xFF, 0xFE, 0x01, 0x02, 0x03],
+                    20,
+                ))
                 .await
                 .unwrap();
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -2211,5 +2499,306 @@ mod tests {
         let _ = rx_pipeline.set_state(gst::State::Null);
         fwd_ab.abort();
         fwd_ba.abort();
+    }
+
+    #[tokio::test]
+    async fn webrtc_h264_hw_or_sw_loopback_decodes_non_black_frames() {
+        let _ = gst::init();
+        let (mut peer_a, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio: false,
+            video: true,
+            direction: WebRtcDirection::SendOnly,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            video_codec_policy: WebRtcVideoCodecPolicy::PreferH264,
+            ..Default::default()
+        })
+        .await
+        .expect("H.264 offerer");
+        assert!(
+            offer_sdp.contains("H264/90000"),
+            "Offer must advertise H.264"
+        );
+        assert!(
+            offer_sdp.contains("VP8/90000"),
+            "Offer must keep VP8 fallback"
+        );
+
+        let (peer_b, answer_sdp) =
+            WebRtcPeer::accept_offer(&offer_sdp, "127.0.0.1:0".parse().unwrap())
+                .await
+                .expect("H.264 answerer");
+        peer_a
+            .apply_answer(&answer_sdp)
+            .expect("apply H.264 answer");
+        assert_eq!(peer_a.negotiated_video_codec(), VideoCodec::H264);
+
+        let handle_a = peer_a.start();
+        let mut handle_b = peer_b.start();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if handle_a.is_connected() && handle_b.is_connected() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(handle_a.is_connected() && handle_b.is_connected());
+
+        let sender = crate::WebRtcVideoSender::start_with_codec(
+            crate::VideoSource::TestPattern,
+            handle_a.outbound_tx.clone(),
+            WebRtcMediaKind::Video,
+            VideoCodec::H264,
+            None,
+            None,
+            640,
+            480,
+            15,
+        )
+        .expect("start H.264 WebRtcVideoSender");
+        assert_eq!(sender.codec(), VideoCodec::H264);
+        sender.set_keyframe_flag(handle_a.keyframe_flag());
+
+        // Decode received H.264 frames using hwaccel::build_video_decoder (GPU VA-API when available!)
+        let rx_pipe = gst::Pipeline::new();
+        let caps = "video/x-h264,stream-format=byte-stream,alignment=au"
+            .parse::<gst::Caps>()
+            .unwrap();
+        let appsrc = gst::ElementFactory::make("appsrc")
+            .property("is-live", true)
+            .property("do-timestamp", true)
+            .property_from_str("format", "time")
+            .property("caps", &caps)
+            .build()
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let parse = gst::ElementFactory::make("h264parse").build().unwrap();
+        let built_dec =
+            hwaccel::build_video_decoder(VideoCodec::H264, hwaccel::is_hw_accel_enabled())
+                .expect("build H.264 decoder");
+        let conv = gst::ElementFactory::make("videoconvert").build().unwrap();
+        let rgba_caps = gst::Caps::builder("video/x-raw")
+            .field("format", "RGBA")
+            .build();
+        let cf = gst::ElementFactory::make("capsfilter")
+            .property("caps", &rgba_caps)
+            .build()
+            .unwrap();
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .unwrap();
+        rx_pipe
+            .add_many([
+                appsrc.upcast_ref(),
+                &parse,
+                &built_dec.element,
+                &conv,
+                &cf,
+                &sink,
+            ])
+            .unwrap();
+        gst::Element::link_many([
+            appsrc.upcast_ref(),
+            &parse,
+            &built_dec.element,
+            &conv,
+            &cf,
+            &sink,
+        ])
+        .unwrap();
+
+        let non_black = Arc::new(AtomicU64::new(0));
+        let nb_cb = Arc::clone(&non_black);
+        cf.static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(gst::PadProbeData::Buffer(buf)) = &info.data
+                    && let Ok(map) = buf.map_readable()
+                    && map.as_slice().iter().step_by(4).any(|&r| r > 20)
+                {
+                    nb_cb.fetch_add(1, Ordering::Relaxed);
+                }
+                gst::PadProbeReturn::Ok
+            });
+        rx_pipe.set_state(gst::State::Playing).unwrap();
+
+        let rx_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut h264_samples = 0u32;
+        let mut pts = 0u64;
+        while tokio::time::Instant::now() < rx_deadline && non_black.load(Ordering::Relaxed) < 5 {
+            if let Ok(Some(sample)) =
+                tokio::time::timeout(Duration::from_millis(150), handle_b.inbound_rx.recv()).await
+                && sample.kind == WebRtcMediaKind::Video
+            {
+                assert_eq!(sample.codec, "H264");
+                h264_samples += 1;
+                let mut buf = gst::Buffer::from_slice(sample.data);
+                if let Some(b) = buf.get_mut() {
+                    b.set_pts(gst::ClockTime::from_mseconds(pts));
+                    pts += 66;
+                }
+                let _ = appsrc.push_buffer(buf);
+            }
+        }
+        assert!(
+            h264_samples >= 3,
+            "Expected >=3 H.264 samples over DTLS-SRTP"
+        );
+        assert!(
+            non_black.load(Ordering::Relaxed) >= 5,
+            "Expected >=5 non-black decoded H.264 RGBA frames (enc={}, dec={})",
+            sender.encoder_label(),
+            built_dec.display_label()
+        );
+
+        drop(sender);
+        handle_a.stop();
+        handle_b.stop();
+        let _ = rx_pipe.set_state(gst::State::Null);
+    }
+
+    #[tokio::test]
+    async fn webrtc_h264_offer_falls_back_to_vp8_when_remote_only_supports_vp8() {
+        let (mut peer_a, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio: false,
+            video: true,
+            direction: WebRtcDirection::SendOnly,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            video_codec_policy: WebRtcVideoCodecPolicy::PreferH264,
+            ..Default::default()
+        })
+        .await
+        .expect("offerer");
+
+        // Build a VP8-only answerer (simulating BBB 3.0 / VP8-only LiveKit deployment)
+        let mut rtc_b = Rtc::builder()
+            .clear_codecs()
+            .enable_opus(true, false)
+            .enable_vp8(true)
+            .build(Instant::now());
+        rtc_b.add_local_candidate(
+            Candidate::host("127.0.0.1:19999".parse().unwrap(), "udp").unwrap(),
+        );
+        let offer = SdpOffer::from_sdp_string(&offer_sdp).unwrap();
+        let ans = rtc_b.sdp_api().accept_offer(offer).unwrap();
+        let ans_sdp = ans.to_sdp_string();
+        assert!(ans_sdp.contains("VP8/90000"));
+        assert!(!ans_sdp.contains("H264/90000"));
+
+        peer_a
+            .apply_answer(&ans_sdp)
+            .expect("apply VP8-only answer");
+        assert_eq!(peer_a.negotiated_video_codec(), VideoCodec::Vp8);
+    }
+
+    #[tokio::test]
+    async fn webrtc_simulcast_offer_advertises_rid_and_simulcast_lines() {
+        let (_peer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio: false,
+            video: true,
+            direction: WebRtcDirection::SendOnly,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            simulcast_rids: vec!["q".into(), "h".into(), "f".into()],
+            ..Default::default()
+        })
+        .await
+        .expect("simulcast offerer");
+        assert!(
+            offer_sdp.contains("a=rid:q send"),
+            "Missing rid q:\n{offer_sdp}"
+        );
+        assert!(
+            offer_sdp.contains("a=rid:h send"),
+            "Missing rid h:\n{offer_sdp}"
+        );
+        assert!(
+            offer_sdp.contains("a=rid:f send"),
+            "Missing rid f:\n{offer_sdp}"
+        );
+        assert!(
+            offer_sdp.contains("a=simulcast:send q;h;f"),
+            "Missing a=simulcast:send line:\n{offer_sdp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn webrtc_dtls_srtp_connects_and_exchanges_media_strictly_over_turn_tcp_relay() {
+        let (turn_addr, srv_task) =
+            crate::turn::mock_turn::start_mock_turn_tcp("corpuser", "corppass").await;
+        let (mut peer_a, raw_offer) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio: true,
+            video: false,
+            direction: WebRtcDirection::SendRecv,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            turn_servers: vec![TurnServerConfig {
+                transport: crate::turn::TurnTransport::Tcp,
+                host: "127.0.0.1".into(),
+                port: turn_addr.port(),
+                username: "corpuser".into(),
+                credential: "corppass".into(),
+            }],
+            ..Default::default()
+        })
+        .await
+        .expect("TURN-TCP offerer");
+
+        assert!(
+            raw_offer.contains("typ relay"),
+            "Offer must contain a TURN typ relay candidate:\n{raw_offer}"
+        );
+        // Strip every `typ host` and `typ srflx` candidate so direct UDP is impossible!
+        let relay_only_offer: String = raw_offer
+            .lines()
+            .filter(|l| !(l.starts_with("a=candidate:") && !l.contains("typ relay")))
+            .map(|l| format!("{l}\r\n"))
+            .collect();
+
+        let (peer_b, answer_sdp) =
+            WebRtcPeer::accept_offer(&relay_only_offer, "127.0.0.1:0".parse().unwrap())
+                .await
+                .expect("answerer");
+        peer_a.apply_answer(&answer_sdp).expect("apply answer");
+
+        let handle_a = peer_a.start();
+        let mut handle_b = peer_b.start();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if handle_a.is_connected() && handle_b.is_connected() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            handle_a.is_connected() && handle_b.is_connected(),
+            "DTLS-SRTP handshake must succeed strictly through TURN-TCP relay"
+        );
+
+        for _ in 0..5 {
+            handle_a
+                .outbound_tx
+                .send(WebRtcOutboundSample::audio(
+                    vec![0xFC, 0xFF, 0xFE, 0x01, 0x02],
+                    20,
+                ))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let got = tokio::time::timeout(Duration::from_secs(2), handle_b.inbound_rx.recv())
+            .await
+            .ok()
+            .flatten();
+        assert!(
+            got.is_some(),
+            "Answerer must receive DTLS-SRTP media relayed strictly via TURN-TCP"
+        );
+
+        handle_a.stop();
+        handle_b.stop();
+        srv_task.abort();
     }
 }

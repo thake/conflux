@@ -328,6 +328,7 @@ impl MeetingBackend for LiveKitBackend {
         let inbound_rx = session.subscribe_inbound_media();
         let keyframe_requested = session.keyframe_flag();
         let quality = session.quality();
+        let negotiated_video_codec = session.negotiated_video_codec_rx();
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
         let mut lk_events = session.client.subscribe();
         let speakers_task = tokio::spawn(async move {
@@ -349,38 +350,87 @@ impl MeetingBackend for LiveKitBackend {
         let audio_sid = audio_track.sid;
         let video_sid = video_track.sid;
         let mut screen_sid: Option<String> = None;
+        let mut lk_health_events = session.client.subscribe();
+        let events_for_recovery = self.events_tx.clone();
         let cmd_task = tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    WebRtcMediaCommand::SetMicMuted(muted) => {
-                        let _ = session.client.mute_track(&audio_sid, muted).await;
-                    }
-                    WebRtcMediaCommand::SetCameraActive { active, .. } => {
-                        let _ = session.client.mute_track(&video_sid, !active).await;
-                    }
-                    WebRtcMediaCommand::SetScreenShareActive {
-                        active,
-                        width,
-                        height,
-                    } => {
-                        if active && screen_sid.is_none() {
-                            if let Ok(new_screen) = session
-                                .publish_screenshare_on_existing_publisher(
-                                    "screenshare",
-                                    width.max(1280),
-                                    height.max(720),
-                                )
-                                .await
-                            {
-                                screen_sid = Some(new_screen.sid);
+            let mut backoff = crate::resilience::ReconnectBackoff::new(1, 6);
+            let mut watchdog = tokio::time::interval(std::time::Duration::from_secs(2));
+            watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            watchdog.tick().await;
+            loop {
+                tokio::select! {
+                    maybe_cmd = cmd_rx.recv() => {
+                        let Some(cmd) = maybe_cmd else {
+                            break;
+                        };
+                        match cmd {
+                            WebRtcMediaCommand::SetMicMuted(muted) => {
+                                let _ = session.client.mute_track(&audio_sid, muted).await;
                             }
-                        } else if !active && let Some(sid) = screen_sid.take() {
-                            let _ = session.client.mute_track(&sid, true).await;
+                            WebRtcMediaCommand::SetCameraActive { active, .. } => {
+                                let _ = session.client.mute_track(&video_sid, !active).await;
+                            }
+                            WebRtcMediaCommand::SetScreenShareActive {
+                                active,
+                                width,
+                                height,
+                            } => {
+                                if active && screen_sid.is_none() {
+                                    if let Ok(new_screen) = session
+                                        .publish_screenshare_on_existing_publisher(
+                                            "screenshare",
+                                            width.max(1280),
+                                            height.max(720),
+                                        )
+                                        .await
+                                    {
+                                        screen_sid = Some(new_screen.sid);
+                                    }
+                                } else if !active && let Some(sid) = screen_sid.take() {
+                                    session.mark_screenshare_stopped().await;
+                                    let _ = session.client.mute_track(&sid, true).await;
+                                }
+                            }
+                            WebRtcMediaCommand::Close => {
+                                session.close().await;
+                                break;
+                            }
                         }
                     }
-                    WebRtcMediaCommand::Close => {
-                        session.close().await;
-                        break;
+                    ev_res = lk_health_events.recv() => {
+                        if let Ok(LiveKitEvent::Reconnected) = ev_res {
+                            if session.publisher_needs_recovery_after_ws_reconnect().await {
+                                let _ = events_for_recovery.send(ConferenceEvent::Error(
+                                    "Connection dropped — reconnecting LiveKit media…".into(),
+                                ));
+                                if session.rebuild_publisher_media("LiveKit WS reconnected while media was disrupted").await.is_ok() {
+                                    backoff.record_success();
+                                    let _ = events_for_recovery.send(ConferenceEvent::StateChanged(ConferenceState::Connected));
+                                } else {
+                                    backoff.record_failure();
+                                }
+                            } else {
+                                session.request_keyframes().await;
+                            }
+                        }
+                    }
+                    _ = watchdog.tick() => {
+                        if !backoff.is_ready() {
+                            continue;
+                        }
+                        if let crate::resilience::MediaHealthDecision::NeedRebuild { reason } =
+                            session.publisher_health_decision().await
+                        {
+                            let _ = events_for_recovery.send(ConferenceEvent::Error(
+                                "Connection dropped — reconnecting LiveKit media…".into(),
+                            ));
+                            if session.rebuild_publisher_media(reason).await.is_ok() {
+                                backoff.record_success();
+                                let _ = events_for_recovery.send(ConferenceEvent::StateChanged(ConferenceState::Connected));
+                            } else {
+                                backoff.record_failure();
+                            }
+                        }
                     }
                 }
             }
@@ -398,6 +448,7 @@ impl MeetingBackend for LiveKitBackend {
             cmd_tx,
             keyframe_requested,
             quality,
+            negotiated_video_codec,
         }))
     }
 }

@@ -540,10 +540,27 @@ impl BbbClient {
         let ws_cookie_bg = ws_cookie.clone();
 
         let task = tokio::spawn(async move {
+            let mut ping_tick = tokio::time::interval(std::time::Duration::from_secs(15));
+            ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ping_tick.tick().await;
+            const DEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
             'outer: loop {
                 let mut channel_closed = false;
+                let mut last_rx_at = tokio::time::Instant::now();
                 loop {
                     tokio::select! {
+                        _ = ping_tick.tick() => {
+                            if last_rx_at.elapsed() >= DEAD_TIMEOUT {
+                                warn!(
+                                    silent_secs = last_rx_at.elapsed().as_secs(),
+                                    "BBB GraphQL WebSocket silent past dead-socket timeout; forcing reconnect"
+                                );
+                                break;
+                            }
+                            if ws_sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                break;
+                            }
+                        }
                         outgoing = ws_rx.recv() => {
                             let Some(outgoing) = outgoing else {
                                 channel_closed = true;
@@ -557,6 +574,7 @@ impl BbbClient {
                         incoming = ws_source.next() => {
                             match incoming {
                                 Some(Ok(Message::Text(txt))) => {
+                                    last_rx_at = tokio::time::Instant::now();
                                     debug!(frame = %txt, "BBB GraphQL rx frame");
                                     if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                                         if v.get("type").and_then(Value::as_str) == Some("ping") {
@@ -592,7 +610,11 @@ impl BbbClient {
                                     }
                                 }
                                 Some(Ok(Message::Ping(p))) => {
+                                    last_rx_at = tokio::time::Instant::now();
                                     let _ = ws_sink.send(Message::Pong(p)).await;
+                                }
+                                Some(Ok(Message::Pong(_))) => {
+                                    last_rx_at = tokio::time::Instant::now();
                                 }
                                 Some(Ok(Message::Close(_))) | None => break,
                                 Some(Err(e)) => {
@@ -621,8 +643,11 @@ impl BbbClient {
                     break 'outer;
                 }
 
-                // Unexpected disconnect: attempt automatic reconnect with exponential backoff
-                let backoffs_ms = [1000u64, 2000, 4000, 8000, 10000];
+                // Unexpected disconnect: attempt automatic reconnect with capped exponential backoff (~60s window)
+                let backoffs_ms = [
+                    500u64, 1000, 1500, 2000, 3000, 4000, 5000, 5000, 5000, 5000, 5000, 5000, 5000,
+                    5000, 5000,
+                ];
                 let mut reconnected = false;
                 for (idx, delay_ms) in backoffs_ms.iter().enumerate() {
                     let attempt = idx + 1;
@@ -837,6 +862,63 @@ impl BbbClient {
 
     pub async fn sfu_cookie(&self) -> Option<String> {
         self.shared.read().await.ws_cookie.clone()
+    }
+
+    /// Queries BigBlueButton's `/bigbluebutton/api/stuns?sessionToken=...` endpoint to obtain
+    /// server-configured STUN and TURN (UDP/TCP/TLS) relay credentials for corporate firewall traversal.
+    pub async fn fetch_turn_servers(&self) -> Vec<(String, String, String)> {
+        let (ws_sfu_url, token) = {
+            let s = self.shared.read().await;
+            match (&s.ws_sfu_url, &s.session_token) {
+                (Some(u), Some(t)) => (u.clone(), t.clone()),
+                _ => return Vec::new(),
+            }
+        };
+        let Ok(parsed) = url::Url::parse(&ws_sfu_url) else {
+            return Vec::new();
+        };
+        let http_scheme = if parsed.scheme() == "wss" {
+            "https"
+        } else {
+            "http"
+        };
+        let Some(host) = parsed.host_str() else {
+            return Vec::new();
+        };
+        let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let stuns_url = format!(
+            "{http_scheme}://{host}{port_part}/bigbluebutton/api/stuns?sessionToken={token}"
+        );
+        let Ok(Ok(resp)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.http.get(&stuns_url).send(),
+        )
+        .await
+        else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(arr) = val.get("turnServers").and_then(Value::as_array) {
+            for item in arr {
+                let url = item.get("url").and_then(Value::as_str).unwrap_or("");
+                let user = item.get("username").and_then(Value::as_str).unwrap_or("");
+                let pass = item
+                    .get("password")
+                    .or_else(|| item.get("credential"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !url.is_empty() && !user.is_empty() && !pass.is_empty() {
+                    out.push((url.to_string(), user.to_string(), pass.to_string()));
+                }
+            }
+        }
+        out
     }
 
     /// Returns the detected BigBlueButton server version (3.0, 4.0+, etc.).

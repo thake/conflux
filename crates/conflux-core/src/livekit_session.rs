@@ -5,21 +5,31 @@
 //! Trickle ICE buffering, and Opus/VP8 media transport.
 
 use crate::protocol::{CoreError, CoreResult};
+use crate::resilience::{MediaHealthDecision, ResilientOutboundPump, evaluate_webrtc_health};
 use conflux_livekit::{
     LiveKitClient, LiveKitEvent, LiveKitJoinInfo, LiveKitTarget, LiveKitTrackInfo,
     LiveKitTrackKind, LiveKitTrackSource,
 };
 use conflux_media::webrtc::{
     WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcOutboundSample, WebRtcPeer,
-    WebRtcSessionConfig,
+    WebRtcSessionConfig, WebRtcVideoCodecPolicy,
 };
-use conflux_media::{AdaptiveBitrateConfig, AdaptiveVideoQuality};
+use conflux_media::{AdaptiveBitrateConfig, AdaptiveVideoQuality, VideoCodec};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tracing::{debug, info, warn};
+
+#[derive(Debug, Clone)]
+struct PublishVideoParams {
+    stream_name: String,
+    source: LiveKitTrackSource,
+    width: u32,
+    height: u32,
+    bind_addr: SocketAddr,
+}
 
 /// Active LiveKit WebRTC media session backed by pure-Rust `conflux-livekit` + `str0m`.
 pub struct LiveKitSession {
@@ -34,6 +44,11 @@ pub struct LiveKitSession {
     inbound_media_tx: broadcast::Sender<WebRtcInboundSample>,
     keyframe_requested: Arc<AtomicBool>,
     quality: Arc<AdaptiveVideoQuality>,
+    negotiated_codec_tx: tokio::sync::watch::Sender<VideoCodec>,
+    outbound_pump: ResilientOutboundPump,
+    last_publish_params: Arc<Mutex<Option<PublishVideoParams>>>,
+    last_screen_params: Arc<Mutex<Option<(String, u32, u32)>>>,
+    pub_ice_disc_since: Arc<Mutex<Option<std::time::Instant>>>,
     signal_task: tokio::task::JoinHandle<()>,
 }
 
@@ -205,6 +220,8 @@ impl LiveKitSession {
             }
         });
 
+        let (negotiated_codec_tx, _) = tokio::sync::watch::channel(VideoCodec::Vp8);
+        let outbound_pump = ResilientOutboundPump::spawn(None);
         Ok(Self {
             client,
             join_info,
@@ -219,8 +236,90 @@ impl LiveKitSession {
             quality: Arc::new(AdaptiveVideoQuality::new(
                 AdaptiveBitrateConfig::webrtc_camera(),
             )),
+            negotiated_codec_tx,
+            outbound_pump,
+            last_publish_params: Arc::new(Mutex::new(None)),
+            last_screen_params: Arc::new(Mutex::new(None)),
+            pub_ice_disc_since: Arc::new(Mutex::new(None)),
             signal_task,
         })
+    }
+
+    /// Evaluates the Publisher PeerConnection's ICE/UDP health using the shared protocol-independent
+    /// watchdog so LiveKit & BBB 4.0 recover from ICE drops / UDP blackouts automatically.
+    pub async fn publisher_health_decision(&self) -> MediaHealthDecision {
+        let pub_guard = self.publisher.lock().await;
+        let Some(handle) = pub_guard.as_ref() else {
+            return MediaHealthDecision::Healthy;
+        };
+        let mut since = self.pub_ice_disc_since.lock().await;
+        evaluate_webrtc_health(
+            handle,
+            &mut since,
+            std::time::Duration::from_secs(4),
+            std::time::Duration::from_secs(10),
+        )
+    }
+
+    /// Returns `true` when the Publisher PC is currently disconnected or silent (>4 s) after WS reconnect.
+    pub async fn publisher_needs_recovery_after_ws_reconnect(&self) -> bool {
+        let guard = self.publisher.lock().await;
+        match guard.as_ref() {
+            None => self.last_publish_params.lock().await.is_some(),
+            Some(h) => h.is_ice_disconnected() || (h.is_connected() && h.idle_rx_ms() >= 4_000),
+        }
+    }
+
+    /// Requests fresh keyframes from remote LiveKit subscribers and triggers a local encoder IDR.
+    pub async fn request_keyframes(&self) {
+        if let Some(sub) = self.subscriber.lock().await.as_ref() {
+            sub.request_remote_keyframes().await;
+        }
+        self.keyframe_requested.store(true, Ordering::Relaxed);
+    }
+
+    /// Transparently rebuilds the LiveKit Publisher PeerConnection in-place without disrupting
+    /// the UI's outbound channel, automatically restoring active camera + screen share tracks.
+    pub async fn rebuild_publisher_media(&self, reason: &str) -> CoreResult<bool> {
+        let Some(params) = self.last_publish_params.lock().await.clone() else {
+            return Ok(false);
+        };
+        let screen_restore = self.last_screen_params.lock().await.clone();
+        warn!(
+            reason,
+            restore_screenshare = screen_restore.is_some(),
+            "Rebuilding LiveKit Publisher WebRTC media session in-place"
+        );
+        self.outbound_pump.swap_sink(None);
+        if let Some(old) = self.publisher.lock().await.take() {
+            old.stop();
+        }
+        *self.screen_video_track.lock().await = None;
+        *self.pub_ice_disc_since.lock().await = None;
+
+        self.publish_audio_and_video_with_source(
+            &params.stream_name,
+            params.source,
+            params.width,
+            params.height,
+            params.bind_addr,
+        )
+        .await?;
+        if let Some((ss_name, sw, sh)) = screen_restore
+            && let Err(e) = self
+                .publish_screenshare_on_existing_publisher(&ss_name, sw, sh)
+                .await
+        {
+            warn!(error = %e, "LiveKit screen share restore after media rebuild failed");
+        }
+        self.request_keyframes().await;
+        info!(reason, "LiveKit Publisher WebRTC media rebuilt in-place");
+        Ok(true)
+    }
+
+    /// Subscribes to live updates of the SDP-negotiated outbound video codec on the Publisher PC.
+    pub fn negotiated_video_codec_rx(&self) -> tokio::sync::watch::Receiver<VideoCodec> {
+        self.negotiated_codec_tx.subscribe()
     }
 
     /// Returns the shared RTCP PLI/FIR keyframe request flag wired to the Publisher PeerConnection.
@@ -272,13 +371,14 @@ impl LiveKitSession {
             .unwrap_or((false, 0, 0))
     }
 
-    /// Returns a clone of the Publisher `outbound_tx` channel for feeding Opus/VP8 frames.
+    /// Returns a permanent lock-free outbound channel bridged via [`ResilientOutboundPump`]
+    /// so Publisher PeerConnection rebuilds never disrupt local GStreamer pipelines.
     pub async fn publisher_outbound_tx(&self) -> Option<mpsc::Sender<WebRtcOutboundSample>> {
-        self.publisher
-            .lock()
-            .await
-            .as_ref()
-            .map(|h| h.outbound_tx.clone())
+        if self.publisher.lock().await.is_some() {
+            Some(self.outbound_pump.bridge_tx())
+        } else {
+            None
+        }
     }
 
     /// Publishes BOTH a Microphone Opus audio track AND a Camera VP8 video track on one
@@ -345,6 +445,17 @@ impl LiveKitSession {
             .await
             .map_err(|e| CoreError::Media(e.to_string()))?;
 
+        let turn_servers: Vec<conflux_media::TurnServerConfig> = self
+            .join_info
+            .ice_servers
+            .iter()
+            .flat_map(|s| {
+                s.urls.iter().filter_map(|u| {
+                    conflux_media::TurnServerConfig::parse_ice_url(u, &s.username, &s.credential)
+                })
+            })
+            .collect();
+
         let (mut peer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
             audio: true,
             video: true,
@@ -356,13 +467,16 @@ impl LiveKitSession {
             audio_track_id: Some(audio_cid.clone()),
             video_stream_id: Some("conflux-av-stream".into()),
             video_track_id: Some(video_cid.clone()),
-            opus_vp8_only: true,
+            opus_vp8_only: false,
+            video_codec_policy: WebRtcVideoCodecPolicy::Auto,
+            simulcast_rids: Vec::new(),
             verify_fingerprint: true,
             keyframe_flag: Some(Arc::clone(&self.keyframe_requested)),
             enable_bwe: true,
             extended_vp8_descriptor: true,
             quality: Some(Arc::clone(&self.quality)),
             stun_servers: Vec::new(),
+            turn_servers,
         })
         .await
         .map_err(|e| CoreError::Media(e.to_string()))?;
@@ -407,7 +521,9 @@ impl LiveKitSession {
 
         peer.apply_answer(&answer_sdp)
             .map_err(|e| CoreError::Media(e.to_string()))?;
+        let _ = self.negotiated_codec_tx.send(peer.negotiated_video_codec());
         let handle = peer.start();
+        let next_sink = handle.outbound_tx.clone();
         let mut pub_guard = self.publisher.lock().await;
         let queued: Vec<String> = {
             let mut q = self.pending_pub_candidates.lock().await;
@@ -419,6 +535,14 @@ impl LiveKitSession {
         }
         *pub_guard = Some(handle);
         drop(pub_guard);
+        self.outbound_pump.swap_sink(Some(next_sink));
+        *self.last_publish_params.lock().await = Some(PublishVideoParams {
+            stream_name: video_stream_name.to_string(),
+            source: video_source,
+            width,
+            height,
+            bind_addr,
+        });
         if video_source == LiveKitTrackSource::Camera {
             *self.cam_video_mid.lock().await = cam_mid;
         }
@@ -434,6 +558,7 @@ impl LiveKitSession {
         width: u32,
         height: u32,
     ) -> CoreResult<LiveKitTrackInfo> {
+        *self.last_screen_params.lock().await = Some((stream_name.to_string(), width, height));
         if let Some((existing_info, _existing_mid)) = self.screen_video_track.lock().await.clone() {
             let _ = self.client.mute_track(&existing_info.sid, false).await;
             return Ok(existing_info);
@@ -578,12 +703,21 @@ impl LiveKitSession {
 
         peer.apply_answer(&answer_sdp)
             .map_err(|e| CoreError::Media(e.to_string()))?;
-        *self.publisher.lock().await = Some(peer.start());
+        let handle = peer.start();
+        self.outbound_pump
+            .swap_sink(Some(handle.outbound_tx.clone()));
+        *self.publisher.lock().await = Some(handle);
         Ok(track_info)
+    }
+
+    /// Clears saved screen-share state when the user explicitly stops sharing.
+    pub async fn mark_screenshare_stopped(&self) {
+        *self.last_screen_params.lock().await = None;
     }
 
     pub async fn close(&self) {
         self.signal_task.abort();
+        self.outbound_pump.swap_sink(None);
         if let Some(handle) = self.publisher.lock().await.take() {
             handle.stop();
         }

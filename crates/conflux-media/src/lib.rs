@@ -3,17 +3,22 @@ pub mod audio_dsp;
 pub mod devices;
 pub mod effects;
 pub mod error;
+pub mod hwaccel;
 pub mod platform;
 pub mod quality;
 pub mod rdp_sharer;
 pub mod rdp_viewer;
 pub mod screenshare;
 pub mod srtp_transport;
+pub mod turn;
 pub mod video;
 pub mod webrtc;
 pub mod webrtc_media;
 
-pub use audio::{AudioPipeline, MicLevelMonitor, play_notification_chime, play_test_chime};
+pub use audio::{
+    AudioPipeline, MicLevelMonitor, NotificationSound, play_notification_chime, play_sound_cue,
+    play_test_chime,
+};
 pub use audio_dsp::{
     AudioDspStats, AudioProcessingConfig, NoiseSuppressionMode, SharedAudioProcessing,
     SpeechDenoiser, is_external_processed_audio_source, new_shared_audio_processing,
@@ -26,6 +31,12 @@ pub use effects::{
     new_shared_background_effect,
 };
 pub use error::{MediaError, Result};
+pub use hwaccel::{
+    BuiltVideoDecoder, BuiltVideoEncoder, HwAccelCapabilities, VideoCodec, active_summary_label,
+    build_video_decoder, build_video_encoder, force_disable_hw_accel, is_hw_accel_enabled,
+    is_hw_accel_force_disabled, probe_capabilities, set_hw_accel_enabled,
+    should_prefer_h264_encode,
+};
 pub use quality::{
     AdaptiveBitrateConfig, AdaptiveVideoQuality, RtcpVideoFeedback, VideoQualityTier,
     build_rtcp_receiver_report, build_rtcp_remb, parse_rtcp_video_feedback,
@@ -37,6 +48,7 @@ pub use srtp_transport::{
     MS_RTP_VSR_SOURCE_ANY, MultiStreamVideoReceiver, RemoteVideoStream, SrtpAudioTransport,
     SrtpEndpointConfig, SrtpRtcpBridge, SrtpVideoReceiver, SrtpVideoSender, build_ms_rtp_vsr_rtcp,
 };
+pub use turn::{TurnAllocation, TurnServerConfig, TurnTransport};
 pub use video::{VideoPipeline, VideoSource};
 pub use webrtc_media::{
     WebRtcAudioPlayer, WebRtcMicSender, WebRtcVideoDecoderTile, WebRtcVideoSender,
