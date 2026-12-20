@@ -302,12 +302,11 @@ async fn live_standalone_livekit_multiparty_simulcast_and_screenshare_suite() {
         );
         let caps = probe.capabilities;
         assert!(
-            caps.audio && caps.video && caps.screenshare && caps.share_screen_audio,
-            "[L1] Expected AV + screenshare + screen_audio capabilities"
+            caps.audio && caps.video && caps.screenshare && caps.share_screen_audio && caps.chat,
+            "[L1] Expected AV + screenshare + screen_audio + data-channel chat capabilities"
         );
         assert!(
-            !caps.chat
-                && !caps.typing_indicator
+            !caps.typing_indicator
                 && !caps.breakout_rooms
                 && !caps.polls
                 && !caps.raise_hand
@@ -1088,6 +1087,47 @@ async fn live_standalone_livekit_multiparty_simulcast_and_screenshare_suite() {
     println!(
         "[LK-LIVE][L5] PASS: Simultaneous Camera + 1280x720 Screen Share + muted-mic ScreenShareAudio verified live!"
     );
+
+    // -------------------------------------------------------------------------
+    // L5b. Live Standalone LiveKit WebRTC DataChannel Chat (`_reliable` -> `DataPacket::ChatMessage`)
+    // -------------------------------------------------------------------------
+    let bob_chat_ev = bob.subscribe();
+    let carol_chat_ev = carol.subscribe();
+    let chat_text = "Hello LiveKit DataChannel! 🚀";
+    alice
+        .send_chat(chat_text)
+        .await
+        .expect("[L5b] Alice send_chat over LiveKit _reliable DataChannel");
+    let wait_chat =
+        |mut rx: tokio::sync::broadcast::Receiver<conflux_core::protocol::ConferenceEvent>,
+         expected: &'static str| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Ok(conflux_core::protocol::ConferenceEvent::ChatReceived(msg))) =
+                    tokio::time::timeout(Duration::from_millis(250), rx.recv()).await
+                    && msg.text == expected
+                    && !msg.is_self
+                {
+                    return Some(msg.sender_name);
+                }
+            }
+            None
+        };
+    let (bob_sender, carol_sender) = tokio::join!(
+        wait_chat(bob_chat_ev, chat_text),
+        wait_chat(carol_chat_ev, chat_text),
+    );
+    assert_eq!(
+        bob_sender.as_deref(),
+        Some("Alice LK"),
+        "[L5b] Bob did not receive Alice's LiveKit DataChannel chat message"
+    );
+    assert_eq!(
+        carol_sender.as_deref(),
+        Some("Alice LK"),
+        "[L5b] Carol did not receive Alice's LiveKit DataChannel chat message"
+    );
+    println!("[LK-LIVE][L5b] PASS: LiveKit WebRTC DataChannel chat delivered to both Bob & Carol!");
 
     // -------------------------------------------------------------------------
     // L6. Clean Multi-Peer Leave & Roster Removal

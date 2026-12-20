@@ -9,9 +9,11 @@ pub mod mock_server;
 pub mod url;
 
 pub use client::{
-    LiveKitClient, LiveKitEvent, LiveKitIceServer, LiveKitJoinInfo, LiveKitParticipant,
-    LiveKitParticipantState, LiveKitSimulcastLayer, LiveKitTarget, LiveKitTrackInfo,
-    LiveKitTrackKind, LiveKitTrackSettings, LiveKitTrackSource, LiveKitVideoQuality,
+    LiveKitClient, LiveKitDataMessage, LiveKitEvent, LiveKitIceServer, LiveKitJoinInfo,
+    LiveKitParticipant, LiveKitParticipantState, LiveKitSimulcastLayer, LiveKitTarget,
+    LiveKitTrackInfo, LiveKitTrackKind, LiveKitTrackSettings, LiveKitTrackSource,
+    LiveKitVideoQuality, decode_livekit_data_packet, encode_livekit_chat_packet,
+    encode_livekit_user_packet,
 };
 pub use error::{LiveKitError, Result};
 pub use mock_server::{LiveKitMockConfig, LiveKitMockServer, start_livekit_mock_server};

@@ -297,6 +297,26 @@ impl AdaptiveVideoQuality {
         }
     }
 
+    /// Sets or clears an external upper bitrate cap (e.g. `[MS-RTP]` VSR or BBB 3.0
+    /// `cameraQualityThresholds` room-size step-down). Pass `0` to lift the cap and restore
+    /// normal BWE-governed quality.
+    pub fn set_external_cap_bps(&self, cap_bps: u32) -> u32 {
+        let prev_cap = self.vsr_cap_bps.swap(cap_bps, Ordering::Relaxed);
+        let cur = self.target_bps();
+        if cap_bps > 0 {
+            self.apply_target(cur.min(cap_bps))
+        } else if prev_cap > 0 && cur <= prev_cap {
+            self.apply_target(self.config.start_bps.max(cur))
+        } else {
+            cur
+        }
+    }
+
+    /// Returns the currently active external bitrate cap (`0` if uncapped).
+    pub fn external_cap_bps(&self) -> u32 {
+        self.vsr_cap_bps.load(Ordering::Relaxed)
+    }
+
     fn apply_target(&self, next: u32) -> u32 {
         let clamped = next.clamp(self.config.min_bps, self.effective_max_bps());
         let prev = self.target_bps.swap(clamped, Ordering::Relaxed);

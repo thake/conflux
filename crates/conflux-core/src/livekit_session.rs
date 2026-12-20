@@ -7,9 +7,10 @@
 use crate::protocol::{CoreError, CoreResult};
 use crate::resilience::{MediaHealthDecision, ResilientOutboundPump, evaluate_webrtc_health};
 use conflux_livekit::{
-    LiveKitClient, LiveKitEvent, LiveKitJoinInfo, LiveKitSimulcastLayer, LiveKitTarget,
-    LiveKitTrackInfo, LiveKitTrackKind, LiveKitTrackSettings, LiveKitTrackSource,
-    LiveKitVideoQuality,
+    LiveKitClient, LiveKitDataMessage, LiveKitEvent, LiveKitJoinInfo, LiveKitSimulcastLayer,
+    LiveKitTarget, LiveKitTrackInfo, LiveKitTrackKind, LiveKitTrackSettings, LiveKitTrackSource,
+    LiveKitVideoQuality, decode_livekit_data_packet, encode_livekit_chat_packet,
+    encode_livekit_user_packet,
 };
 use conflux_media::webrtc::{
     WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcOutboundSample, WebRtcPeer,
@@ -67,6 +68,7 @@ pub struct LiveKitSession {
     participant_video_tracks: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     participant_audio_tracks: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     inbound_media_tx: broadcast::Sender<WebRtcInboundSample>,
+    inbound_data_tx: broadcast::Sender<LiveKitDataMessage>,
     keyframe_requested: Arc<AtomicBool>,
     screen_keyframe_requested: Arc<AtomicBool>,
     quality: Arc<AdaptiveVideoQuality>,
@@ -95,6 +97,7 @@ impl LiveKitSession {
         let pending_pub_candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let pending_sub_candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let (inbound_media_tx, _) = broadcast::channel::<WebRtcInboundSample>(512);
+        let (inbound_data_tx, _) = broadcast::channel::<LiveKitDataMessage>(128);
         let track_labels: Arc<RwLock<HashMap<String, String>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let mid_labels: Arc<RwLock<HashMap<String, String>>> =
@@ -148,6 +151,7 @@ impl LiveKitSession {
         let pending_pub_bg = Arc::clone(&pending_pub_candidates);
         let pending_sub_bg = Arc::clone(&pending_sub_candidates);
         let inbound_tx_bg = inbound_media_tx.clone();
+        let inbound_data_bg = inbound_data_tx.clone();
         let track_labels_bg = Arc::clone(&track_labels);
         let mid_labels_bg = Arc::clone(&mid_labels);
         let track_to_mid_bg = Arc::clone(&track_to_mid);
@@ -364,19 +368,39 @@ impl LiveKitSession {
                                         &mut handle.inbound_rx,
                                         mpsc::channel(1).1,
                                     );
+                                    let mut sub_data_rx = std::mem::replace(
+                                        &mut handle.inbound_data_rx,
+                                        mpsc::channel(1).1,
+                                    );
                                     let fwd_tx = inbound_tx_bg.clone();
+                                    let fwd_data_tx = inbound_data_bg.clone();
                                     let ml_fwd = Arc::clone(&mid_labels_bg);
                                     let fwd_handle = tokio::spawn(async move {
-                                        while let Some(mut sample) = sub_rx.recv().await {
-                                            if sample.kind
-                                                != conflux_media::webrtc::WebRtcMediaKind::Audio
-                                                && sample.label.is_none()
-                                                && let Some(lbl) =
-                                                    ml_fwd.read().await.get(&sample.mid)
-                                            {
-                                                sample.label = Some(lbl.clone());
+                                        loop {
+                                            tokio::select! {
+                                                maybe_sample = sub_rx.recv() => {
+                                                    let Some(mut sample) = maybe_sample else {
+                                                        break;
+                                                    };
+                                                    if sample.kind
+                                                        != conflux_media::webrtc::WebRtcMediaKind::Audio
+                                                        && sample.label.is_none()
+                                                        && let Some(lbl) =
+                                                            ml_fwd.read().await.get(&sample.mid)
+                                                    {
+                                                        sample.label = Some(lbl.clone());
+                                                    }
+                                                    let _ = fwd_tx.send(sample);
+                                                }
+                                                maybe_dc = sub_data_rx.recv() => {
+                                                    if let Some(dc) = maybe_dc
+                                                        && let Some(parsed) =
+                                                            decode_livekit_data_packet(&dc.data)
+                                                    {
+                                                        let _ = fwd_data_tx.send(parsed);
+                                                    }
+                                                }
                                             }
-                                            let _ = fwd_tx.send(sample);
                                         }
                                     });
                                     if let Ok(mut slot) = sub_fwd_bg.lock()
@@ -531,6 +555,7 @@ impl LiveKitSession {
             participant_video_tracks,
             participant_audio_tracks,
             inbound_media_tx,
+            inbound_data_tx,
             keyframe_requested: Arc::new(AtomicBool::new(false)),
             screen_keyframe_requested: Arc::new(AtomicBool::new(false)),
             quality: Arc::new(AdaptiveVideoQuality::new(
@@ -571,6 +596,53 @@ impl LiveKitSession {
             None => self.last_publish_params.lock().await.is_some(),
             Some(h) => h.is_ice_disconnected() || (h.is_connected() && h.idle_rx_ms() >= 4_000),
         }
+    }
+
+    /// Subscribes to decoded LiveKit WebRTC DataChannel messages (chat & user packets).
+    pub fn subscribe_data(&self) -> broadcast::Receiver<LiveKitDataMessage> {
+        self.inbound_data_tx.subscribe()
+    }
+
+    /// Publishes a standard LiveKit room chat message over the Publisher `_reliable` DataChannel.
+    pub async fn send_chat_message(&self, text: &str) -> CoreResult<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let payload = encode_livekit_chat_packet(&id, now_ms, text, &self.join_info.local_identity);
+        let pub_guard = self.publisher.lock().await;
+        let Some(handle) = pub_guard.as_ref() else {
+            return Err(CoreError::Media(
+                "LiveKit publisher not active — join media before sending data-channel chat".into(),
+            ));
+        };
+        handle
+            .send_data("_reliable", true, payload)
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+        Ok(id)
+    }
+
+    /// Publishes an application `UserPacket` over the Publisher `_reliable` DataChannel
+    /// (used for LiveKit reactions and custom structured messages).
+    pub async fn send_user_data(
+        &self,
+        topic: &str,
+        payload: Vec<u8>,
+        destination_identities: Vec<String>,
+    ) -> CoreResult<()> {
+        let encoded = encode_livekit_user_packet(
+            topic,
+            payload,
+            &self.join_info.local_identity,
+            destination_identities,
+        );
+        let pub_guard = self.publisher.lock().await;
+        let Some(handle) = pub_guard.as_ref() else {
+            return Err(CoreError::Media("LiveKit publisher not active".into()));
+        };
+        handle
+            .send_data("_reliable", true, encoded)
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))
     }
 
     /// Requests fresh keyframes from remote LiveKit subscribers and triggers local encoder IDRs.
@@ -916,6 +988,7 @@ impl LiveKitSession {
             sfu_subscribed_mask: Some(Arc::clone(&self.sfu_subscribed_mask)),
             stun_servers: Vec::new(),
             turn_servers,
+            data_channels: vec!["_reliable".to_string()],
         })
         .await
         .map_err(|e| CoreError::Media(e.to_string()))?;

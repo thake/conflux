@@ -395,7 +395,9 @@ fn map_bbb_event(ev: BbbEvent) -> Option<ConferenceEvent> {
         BbbEvent::PresentationUpdated(sl) => ConferenceEvent::PresentationUpdated(map_slide(sl)),
         BbbEvent::PresentationCleared => ConferenceEvent::PresentationCleared,
         BbbEvent::PollUpdated(poll) => ConferenceEvent::PollUpdated(poll.map(map_poll)),
-        BbbEvent::CameraStreamsUpdated(_) => return None,
+        BbbEvent::CameraStreamsUpdated(_) | BbbEvent::CameraQualityPolicyUpdated(_) => {
+            return None;
+        }
         BbbEvent::SelfRoleUpdated { is_moderator, .. } => {
             ConferenceEvent::CapabilitiesChanged(bbb_capabilities(is_moderator))
         }
@@ -1207,6 +1209,11 @@ impl BbbBackend {
         let local_sharing_screen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let local_sharing_view = Arc::clone(&local_sharing_screen);
         let sfu_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let quality = Arc::new(conflux_media::AdaptiveVideoQuality::new(
+            conflux_media::AdaptiveBitrateConfig::webrtc_camera(),
+        ));
+        let quality_for_cam_policy = Arc::clone(&quality);
+        let (viewport_vis_tx, mut viewport_vis_rx) = mpsc::channel::<(String, bool)>(64);
         let sfu_closed_view = Arc::clone(&sfu_closed);
         let remote_cam_handles: Arc<
             std::sync::Mutex<HashMap<String, (BbbSfuClient, WebRtcHandle)>>,
@@ -1230,235 +1237,315 @@ impl BbbBackend {
                 });
             }
             let connecting_cams: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+            let mut latest_streams: Vec<(String, String, String)> = Vec::new();
+            let mut hidden_mids: HashSet<String> = HashSet::new();
+            let mut cam_policy = bbb_client_view.camera_quality_policy().await;
+            let mut is_privileged = bbb_client_view.is_presenter().await;
             let mut initial_iter = initial_events.into_iter();
             loop {
-                let ev = if let Some(seed_ev) = initial_iter.next() {
-                    seed_ev
+                let mut reconcile_cameras = false;
+                let ev_opt: Option<BbbEvent> = if let Some(seed_ev) = initial_iter.next() {
+                    Some(seed_ev)
                 } else {
-                    match bbb_events.recv().await {
-                        Ok(ev) => ev,
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            warn!(skipped, "BBB 3.0 SFU remote-viewer event receiver lagged");
-                            continue;
+                    tokio::select! {
+                        res = bbb_events.recv() => match res {
+                            Ok(ev) => Some(ev),
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                warn!(skipped, "BBB 3.0 SFU remote-viewer event receiver lagged");
+                                continue;
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        },
+                        maybe_vis = viewport_vis_rx.recv() => {
+                            if let Some((mid, visible)) = maybe_vis {
+                                let changed = if visible {
+                                    hidden_mids.remove(&mid)
+                                } else {
+                                    hidden_mids.insert(mid)
+                                };
+                                if changed {
+                                    reconcile_cameras = true;
+                                }
+                            }
+                            None
                         }
-                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 };
-                match ev {
-                    BbbEvent::ScreenShareStarted { .. } => {
-                        if local_sharing_view.load(std::sync::atomic::Ordering::Relaxed)
-                            || remote_screen_bg.lock().is_ok_and(|g| g.is_some())
-                        {
-                            continue;
-                        }
-                        let Some((meeting_id, voice_conf, user_id, user_name)) =
-                            bbb_client_view.screenshare_context().await
-                        else {
-                            warn!(
-                                "Skipping BBB 3.0 SFU screenshare viewer: missing meeting/voiceBridge context"
-                            );
-                            continue;
-                        };
-                        let Ok(sfu) = BbbSfuClient::connect_with_cookie(
-                            &ws_sfu_view,
-                            &tok_view,
-                            cookie_view.as_deref(),
-                        )
-                        .await
-                        else {
-                            continue;
-                        };
-                        let remote_has_audio = bbb_client_view.active_screenshare_has_audio().await;
-                        let params = SfuScreenshareParams {
-                            internal_meeting_id: &meeting_id,
-                            voice_bridge: &voice_conf,
-                            user_name: &user_name,
-                            caller_name: &user_id,
-                            has_audio: remote_has_audio,
-                            content_type: "screenshare",
-                            bitrate: 1500,
-                            width: 0,
-                            height: 0,
-                        };
-                        match sfu.start_screenshare_viewer(&params).await {
-                            Ok(offer_sdp) => {
-                                let clean_offer = sanitize_sfu_sdp(&offer_sdp, "0");
-                                match WebRtcPeer::accept_offer(&clean_offer, bind_addr).await {
-                                    Ok((peer, ans_sdp)) => {
-                                        if sfu
-                                            .send_screenshare_subscriber_answer(
-                                                &voice_conf,
-                                                &user_id,
-                                                &ans_sdp,
-                                            )
-                                            .await
-                                            .is_ok()
-                                        {
-                                            let mut handle = peer.start();
-                                            let mut ss_rx = std::mem::replace(
-                                                &mut handle.inbound_rx,
-                                                mpsc::channel(1).1,
-                                            );
-                                            let fwd = inbound_tx_cam.clone();
-                                            tokio::spawn(async move {
-                                                while let Some(mut sample) = ss_rx.recv().await {
-                                                    if sample.kind == WebRtcMediaKind::Audio {
-                                                        sample.mid =
-                                                            "screenshare-audio".to_string();
-                                                    } else {
-                                                        sample.mid = "screenshare".to_string();
-                                                        sample.label =
-                                                            Some("Screen Share".to_string());
-                                                    }
-                                                    let _ = fwd.send(sample);
-                                                }
-                                            });
-                                            info!(
-                                                has_audio = remote_has_audio,
-                                                "Subscribed to remote BBB 3.0 SFU screen share"
-                                            );
-                                            if sfu_closed_view
-                                                .load(std::sync::atomic::Ordering::Relaxed)
+                if let Some(ev) = ev_opt {
+                    match ev {
+                        BbbEvent::ScreenShareStarted { .. } => {
+                            if local_sharing_view.load(std::sync::atomic::Ordering::Relaxed)
+                                || remote_screen_bg.lock().is_ok_and(|g| g.is_some())
+                            {
+                                continue;
+                            }
+                            let Some((meeting_id, voice_conf, user_id, user_name)) =
+                                bbb_client_view.screenshare_context().await
+                            else {
+                                warn!(
+                                    "Skipping BBB 3.0 SFU screenshare viewer: missing meeting/voiceBridge context"
+                                );
+                                continue;
+                            };
+                            let Ok(sfu) = BbbSfuClient::connect_with_cookie(
+                                &ws_sfu_view,
+                                &tok_view,
+                                cookie_view.as_deref(),
+                            )
+                            .await
+                            else {
+                                continue;
+                            };
+                            let remote_has_audio =
+                                bbb_client_view.active_screenshare_has_audio().await;
+                            let params = SfuScreenshareParams {
+                                internal_meeting_id: &meeting_id,
+                                voice_bridge: &voice_conf,
+                                user_name: &user_name,
+                                caller_name: &user_id,
+                                has_audio: remote_has_audio,
+                                content_type: "screenshare",
+                                bitrate: 1500,
+                                width: 0,
+                                height: 0,
+                            };
+                            match sfu.start_screenshare_viewer(&params).await {
+                                Ok(offer_sdp) => {
+                                    let clean_offer = sanitize_sfu_sdp(&offer_sdp, "0");
+                                    match WebRtcPeer::accept_offer(&clean_offer, bind_addr).await {
+                                        Ok((peer, ans_sdp)) => {
+                                            if sfu
+                                                .send_screenshare_subscriber_answer(
+                                                    &voice_conf,
+                                                    &user_id,
+                                                    &ans_sdp,
+                                                )
+                                                .await
+                                                .is_ok()
                                             {
-                                                handle.stop();
+                                                let mut handle = peer.start();
+                                                let mut ss_rx = std::mem::replace(
+                                                    &mut handle.inbound_rx,
+                                                    mpsc::channel(1).1,
+                                                );
+                                                let fwd = inbound_tx_cam.clone();
+                                                tokio::spawn(async move {
+                                                    while let Some(mut sample) = ss_rx.recv().await
+                                                    {
+                                                        if sample.kind == WebRtcMediaKind::Audio {
+                                                            sample.mid =
+                                                                "screenshare-audio".to_string();
+                                                        } else {
+                                                            sample.mid = "screenshare".to_string();
+                                                            sample.label =
+                                                                Some("Screen Share".to_string());
+                                                        }
+                                                        let _ = fwd.send(sample);
+                                                    }
+                                                });
+                                                info!(
+                                                    has_audio = remote_has_audio,
+                                                    "Subscribed to remote BBB 3.0 SFU screen share"
+                                                );
+                                                if sfu_closed_view
+                                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                                {
+                                                    handle.stop();
+                                                    sfu.close();
+                                                } else if let Ok(mut g) = remote_screen_bg.lock() {
+                                                    *g = Some((sfu, handle));
+                                                }
+                                            } else {
                                                 sfu.close();
-                                            } else if let Ok(mut g) = remote_screen_bg.lock() {
-                                                *g = Some((sfu, handle));
                                             }
-                                        } else {
+                                        }
+                                        Err(e) => {
+                                            warn!(error = %e, "BBB 3.0 SFU screenshare accept_offer failed");
                                             sfu.close();
                                         }
                                     }
-                                    Err(e) => {
-                                        warn!(error = %e, "BBB 3.0 SFU screenshare accept_offer failed");
-                                        sfu.close();
-                                    }
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "BBB 3.0 SFU screenshare viewer start failed");
+                                    sfu.close();
                                 }
                             }
-                            Err(e) => {
-                                warn!(error = %e, "BBB 3.0 SFU screenshare viewer start failed");
+                        }
+                        BbbEvent::ScreenShareStopped { .. } => {
+                            let taken = remote_screen_bg.lock().ok().and_then(|mut g| g.take());
+                            if let Some((sfu, peer)) = taken {
+                                peer.stop();
                                 sfu.close();
+                                let _ = inbound_tx_cam
+                                    .send(WebRtcInboundSample::video_ended("screenshare"));
+                                let _ = inbound_tx_cam
+                                    .send(WebRtcInboundSample::audio_ended("screenshare-audio"));
+                                info!("Stopped remote BBB 3.0 SFU screen share viewer");
                             }
                         }
-                    }
-                    BbbEvent::ScreenShareStopped { .. } => {
-                        let taken = remote_screen_bg.lock().ok().and_then(|mut g| g.take());
-                        if let Some((sfu, peer)) = taken {
-                            peer.stop();
-                            sfu.close();
-                            let _ = inbound_tx_cam
-                                .send(WebRtcInboundSample::video_ended("screenshare"));
-                            let _ = inbound_tx_cam
-                                .send(WebRtcInboundSample::audio_ended("screenshare-audio"));
-                            info!("Stopped remote BBB 3.0 SFU screen share viewer");
+                        BbbEvent::CameraQualityPolicyUpdated(pol) => {
+                            cam_policy = pol;
+                            reconcile_cameras = true;
                         }
+                        BbbEvent::SelfRoleUpdated { is_presenter, .. } => {
+                            if is_privileged != is_presenter {
+                                is_privileged = is_presenter;
+                                reconcile_cameras = true;
+                            }
+                        }
+                        BbbEvent::CameraStreamsUpdated(streams) => {
+                            latest_streams = streams;
+                            reconcile_cameras = true;
+                        }
+                        _ => {}
                     }
-                    BbbEvent::CameraStreamsUpdated(streams) => {
-                        let active_ids: HashSet<String> =
-                            streams.iter().map(|(s, _, _)| s.clone()).collect();
-                        if let Ok(mut map) = remote_cams_bg.lock() {
-                            let stale: Vec<String> = map
-                                .keys()
-                                .filter(|k| !active_ids.contains(*k))
-                                .cloned()
-                                .collect();
-                            for sid in stale {
-                                if let Some((sfu, peer)) = map.remove(&sid) {
-                                    peer.stop();
-                                    sfu.close();
+                }
+                if reconcile_cameras {
+                    // 1. Outbound BBB 3.0 `cameraQualityThresholds` step-down / restore
+                    let cap_bps = cam_policy
+                        .resolve_bitrate_cap_bps(latest_streams.len(), is_privileged)
+                        .unwrap_or(0);
+                    if cap_bps != quality_for_cam_policy.external_cap_bps() {
+                        let applied = quality_for_cam_policy.set_external_cap_bps(cap_bps);
+                        info!(
+                            active_cameras = latest_streams.len(),
+                            cap_kbps = cap_bps / 1000,
+                            applied_kbps = applied / 1000,
+                            is_privileged,
+                            "BBB 3.0 cameraQualityThresholds updated outbound bitrate cap"
+                        );
+                    }
+
+                    // 2. Inbound BBB 3.0 webcam pagination & Focus-mode visibility subscription
+                    let all_active_ids: HashSet<String> =
+                        latest_streams.iter().map(|(s, _, _)| s.clone()).collect();
+                    let max_subs = if cam_policy.pagination_enabled {
+                        cam_policy.max_visible_webcams.max(1)
+                    } else {
+                        usize::MAX
+                    };
+                    let mut wanted_streams: Vec<(String, String, String)> = Vec::new();
+                    for (stream_id, user_id, user_name) in &latest_streams {
+                        if *user_id == self_uid_view
+                            || *stream_id == self_uid_view
+                            || stream_id.starts_with(&format!("{self_uid_view}_"))
+                        {
+                            continue;
+                        }
+                        if hidden_mids.contains(stream_id) {
+                            continue;
+                        }
+                        if wanted_streams.len() >= max_subs {
+                            break;
+                        }
+                        wanted_streams.push((
+                            stream_id.clone(),
+                            user_id.clone(),
+                            user_name.clone(),
+                        ));
+                    }
+                    let wanted_ids: HashSet<String> =
+                        wanted_streams.iter().map(|(s, _, _)| s.clone()).collect();
+
+                    if let Ok(mut map) = remote_cams_bg.lock() {
+                        let drop_ids: Vec<String> = map
+                            .keys()
+                            .filter(|k| !wanted_ids.contains(*k))
+                            .cloned()
+                            .collect();
+                        for sid in drop_ids {
+                            if let Some((sfu, peer)) = map.remove(&sid) {
+                                peer.stop();
+                                sfu.close();
+                                // Only emit `video_ended` if the remote user actually stopped
+                                // their camera; when merely paused by pagination/Focus-mode,
+                                // preserve the tile slot so returning restores smoothly.
+                                if !all_active_ids.contains(&sid) {
                                     let _ =
                                         inbound_tx_cam.send(WebRtcInboundSample::video_ended(sid));
+                                } else {
+                                    info!(%sid, "Paused off-screen BBB 3.0 SFU webcam viewer");
                                 }
                             }
-                        }
-                        for (stream_id, user_id, user_name) in streams {
-                            if user_id == self_uid_view
-                                || stream_id == self_uid_view
-                                || stream_id.starts_with(&format!("{self_uid_view}_"))
-                            {
-                                continue;
-                            }
-                            if remote_cams_bg
-                                .lock()
-                                .is_ok_and(|m| m.contains_key(&stream_id))
-                                || !connecting_cams.lock().await.insert(stream_id.clone())
-                            {
-                                continue;
-                            }
-                            // Spawn per-camera SFU subscription so slow WS/SDP handshakes never stall bbb_events
-                            let ws_sfu_c = ws_sfu_view.clone();
-                            let tok_c = tok_view.clone();
-                            let cookie_c = cookie_view.clone();
-                            let inbound_c = inbound_tx_cam.clone();
-                            let cams_c = Arc::clone(&remote_cams_bg);
-                            let conn_c = Arc::clone(&connecting_cams);
-                            let closed_c = Arc::clone(&sfu_closed_view);
-                            tokio::spawn(async move {
-                                let res: Option<(BbbSfuClient, WebRtcHandle)> = async {
-                                    let sfu = BbbSfuClient::connect_with_cookie(
-                                        &ws_sfu_c,
-                                        &tok_c,
-                                        cookie_c.as_deref(),
-                                    )
-                                    .await
-                                    .ok()?;
-                                    let Ok(offer_sdp) = sfu.start_video_viewer(&stream_id).await
-                                    else {
-                                        sfu.close();
-                                        return None;
-                                    };
-                                    let clean_offer = sanitize_sfu_sdp(&offer_sdp, "0");
-                                    let Ok((peer, ans_sdp)) =
-                                        WebRtcPeer::accept_offer(&clean_offer, bind_addr).await
-                                    else {
-                                        sfu.close();
-                                        return None;
-                                    };
-                                    if sfu
-                                        .send_video_subscriber_answer(&stream_id, &ans_sdp)
-                                        .await
-                                        .is_err()
-                                    {
-                                        sfu.close();
-                                        return None;
-                                    }
-                                    let mut handle = peer.start();
-                                    let mut cam_rx = std::mem::replace(
-                                        &mut handle.inbound_rx,
-                                        mpsc::channel(1).1,
-                                    );
-                                    let sid_tag = stream_id.clone();
-                                    let label_tag = if user_name.trim().is_empty() {
-                                        "Participant".to_string()
-                                    } else {
-                                        user_name
-                                    };
-                                    tokio::spawn(async move {
-                                        while let Some(mut sample) = cam_rx.recv().await {
-                                            sample.mid = sid_tag.clone();
-                                            sample.label = Some(label_tag.clone());
-                                            let _ = inbound_c.send(sample);
-                                        }
-                                    });
-                                    Some((sfu, handle))
-                                }
-                                .await;
-                                conn_c.lock().await.remove(&stream_id);
-                                if let Some((sfu, handle)) = res {
-                                    if closed_c.load(std::sync::atomic::Ordering::Relaxed) {
-                                        handle.stop();
-                                        sfu.close();
-                                    } else {
-                                        info!(%stream_id, "Subscribed to remote BBB 3.0 SFU webcam");
-                                        if let Ok(mut m) = cams_c.lock() {
-                                            m.insert(stream_id, (sfu, handle));
-                                        }
-                                    }
-                                }
-                            });
                         }
                     }
-                    _ => {}
+                    for (stream_id, _user_id, user_name) in wanted_streams {
+                        if remote_cams_bg
+                            .lock()
+                            .is_ok_and(|m| m.contains_key(&stream_id))
+                            || !connecting_cams.lock().await.insert(stream_id.clone())
+                        {
+                            continue;
+                        }
+                        // Spawn per-camera SFU subscription so slow WS/SDP handshakes never stall bbb_events
+                        let ws_sfu_c = ws_sfu_view.clone();
+                        let tok_c = tok_view.clone();
+                        let cookie_c = cookie_view.clone();
+                        let inbound_c = inbound_tx_cam.clone();
+                        let cams_c = Arc::clone(&remote_cams_bg);
+                        let conn_c = Arc::clone(&connecting_cams);
+                        let closed_c = Arc::clone(&sfu_closed_view);
+                        tokio::spawn(async move {
+                            let res: Option<(BbbSfuClient, WebRtcHandle)> = async {
+                                let sfu = BbbSfuClient::connect_with_cookie(
+                                    &ws_sfu_c,
+                                    &tok_c,
+                                    cookie_c.as_deref(),
+                                )
+                                .await
+                                .ok()?;
+                                let Ok(offer_sdp) = sfu.start_video_viewer(&stream_id).await else {
+                                    sfu.close();
+                                    return None;
+                                };
+                                let clean_offer = sanitize_sfu_sdp(&offer_sdp, "0");
+                                let Ok((peer, ans_sdp)) =
+                                    WebRtcPeer::accept_offer(&clean_offer, bind_addr).await
+                                else {
+                                    sfu.close();
+                                    return None;
+                                };
+                                if sfu
+                                    .send_video_subscriber_answer(&stream_id, &ans_sdp)
+                                    .await
+                                    .is_err()
+                                {
+                                    sfu.close();
+                                    return None;
+                                }
+                                let mut handle = peer.start();
+                                let mut cam_rx =
+                                    std::mem::replace(&mut handle.inbound_rx, mpsc::channel(1).1);
+                                let sid_tag = stream_id.clone();
+                                let label_tag = if user_name.trim().is_empty() {
+                                    "Participant".to_string()
+                                } else {
+                                    user_name
+                                };
+                                tokio::spawn(async move {
+                                    while let Some(mut sample) = cam_rx.recv().await {
+                                        sample.mid = sid_tag.clone();
+                                        sample.label = Some(label_tag.clone());
+                                        let _ = inbound_c.send(sample);
+                                    }
+                                });
+                                Some((sfu, handle))
+                            }
+                            .await;
+                            conn_c.lock().await.remove(&stream_id);
+                            if let Some((sfu, handle)) = res {
+                                if closed_c.load(std::sync::atomic::Ordering::Relaxed) {
+                                    handle.stop();
+                                    sfu.close();
+                                } else {
+                                    info!(%stream_id, "Subscribed to remote BBB 3.0 SFU webcam");
+                                    if let Ok(mut m) = cams_c.lock() {
+                                        m.insert(stream_id, (sfu, handle));
+                                    }
+                                }
+                            }
+                        });
+                    }
                 }
             }
         });
@@ -1506,9 +1593,6 @@ impl BbbBackend {
         let keyframe_for_sfu = Arc::clone(&keyframe_requested);
         let screen_keyframe_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let screen_keyframe_for_sfu = Arc::clone(&screen_keyframe_requested);
-        let quality = Arc::new(conflux_media::AdaptiveVideoQuality::new(
-            conflux_media::AdaptiveBitrateConfig::webrtc_camera(),
-        ));
         let quality_for_sfu = Arc::clone(&quality);
         let sfu_self_cmd_tx = cmd_tx.downgrade();
         let sfu_watchdog_events_tx = self.events_tx.clone();
@@ -2127,7 +2211,9 @@ impl BbbBackend {
                             info!("Stopped BBB 3.0 SFU outbound screen share");
                         }
                     }
-                    WebRtcMediaCommand::SetRemoteVideoViewport { .. } => {}
+                    WebRtcMediaCommand::SetRemoteVideoViewport { mid, visible, .. } => {
+                        let _ = viewport_vis_tx.try_send((mid, visible));
+                    }
                     WebRtcMediaCommand::Close => {
                         break;
                     }

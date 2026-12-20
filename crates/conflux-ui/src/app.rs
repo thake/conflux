@@ -8003,9 +8003,12 @@ pub fn build_ui(
                 if media_b.borrow().webrtc_mic.is_none() {
                     fail("Standalone LiveKit WebRTC mic did not initialize in GTK4 UI");
                 }
-                // Capability-driven UI assertions: LiveKit does NOT expose Chat, Whiteboard, Breakouts, Polls, or Raise Hand
-                if sidebar_dock_b.get_visible() {
-                    fail("Chat dock button must be hidden for Standalone LiveKit");
+                // Capability-driven UI assertions: Standalone LiveKit supports DataChannel Chat,
+                // while Whiteboard, Breakouts, Polls, and Raise Hand stay hidden.
+                if !sidebar_dock_b.get_visible() {
+                    fail(
+                        "Chat dock button must be visible for Standalone LiveKit DataChannel chat",
+                    );
                 }
                 if hide_wb_check_b.get_visible() {
                     fail("Hide Whiteboard option must be hidden for Standalone LiveKit");

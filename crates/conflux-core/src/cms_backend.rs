@@ -543,6 +543,7 @@ async fn establish_cms_webrtc_peer(
         sfu_subscribed_mask: None,
         stun_servers,
         turn_servers,
+        data_channels: Vec::new(),
     })
     .await
     .map_err(|e| CoreError::Media(format!("CMS WebRTC offerer failed: {e}")))?;

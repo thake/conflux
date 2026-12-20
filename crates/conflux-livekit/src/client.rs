@@ -1071,6 +1071,146 @@ async fn map_signal_events(
     }
 }
 
+/// Decoded LiveKit WebRTC DataChannel (`_reliable` / `_lossy`) payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveKitDataMessage {
+    /// Standard LiveKit room chat message (`DataPacket::ChatMessage` or `"lk.chat"` `UserPacket`).
+    Chat {
+        id: String,
+        sender_identity: String,
+        timestamp_ms: i64,
+        text: String,
+    },
+    /// Generic application `UserPacket` (e.g. `"lk.reaction"` emoji reactions or custom topics).
+    User {
+        sender_identity: String,
+        topic: Option<String>,
+        payload: Vec<u8>,
+    },
+}
+
+/// Encodes a LiveKit reliable `DataPacket::ChatMessage` protobuf payload for transmission on the
+/// Publisher `_reliable` WebRTC DataChannel.
+pub fn encode_livekit_chat_packet(
+    id: &str,
+    timestamp_ms: i64,
+    text: &str,
+    sender_identity: &str,
+) -> Vec<u8> {
+    #[allow(deprecated)]
+    let pkt = lk::DataPacket {
+        kind: lk::data_packet::Kind::Reliable as i32,
+        participant_identity: sender_identity.to_string(),
+        value: Some(lk::data_packet::Value::ChatMessage(lk::ChatMessage {
+            id: id.to_string(),
+            timestamp: timestamp_ms,
+            edit_timestamp: None,
+            message: text.to_string(),
+            deleted: false,
+            generated: false,
+        })),
+        ..Default::default()
+    };
+    pkt.encode_to_vec()
+}
+
+/// Encodes a LiveKit reliable `DataPacket::User` protobuf payload under `topic` (e.g. `"lk.chat"`
+/// or `"lk.reaction"`).
+pub fn encode_livekit_user_packet(
+    topic: &str,
+    payload: Vec<u8>,
+    sender_identity: &str,
+    destination_identities: Vec<String>,
+) -> Vec<u8> {
+    static USER_PKT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = USER_PKT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[allow(deprecated)]
+    let pkt = lk::DataPacket {
+        kind: lk::data_packet::Kind::Reliable as i32,
+        participant_identity: sender_identity.to_string(),
+        destination_identities: destination_identities.clone(),
+        value: Some(lk::data_packet::Value::User(lk::UserPacket {
+            participant_sid: String::new(),
+            participant_identity: sender_identity.to_string(),
+            payload,
+            destination_sids: Vec::new(),
+            destination_identities,
+            topic: Some(topic.to_string()),
+            id: Some(format!("lk-u-{seq}")),
+            start_time: None,
+            end_time: None,
+            nonce: Vec::new(),
+        })),
+        ..Default::default()
+    };
+    pkt.encode_to_vec()
+}
+
+/// Decodes an inbound LiveKit protobuf `DataPacket` received on `_reliable` or `_lossy`
+/// DataChannels (supporting both native `ChatMessage` and legacy/JS-SDK `"lk.chat"` `UserPacket`).
+pub fn decode_livekit_data_packet(bytes: &[u8]) -> Option<LiveKitDataMessage> {
+    let pkt = lk::DataPacket::decode(bytes).ok()?;
+    let top_identity = pkt.participant_identity;
+    match pkt.value? {
+        lk::data_packet::Value::ChatMessage(cm) => {
+            if cm.deleted || cm.message.trim().is_empty() {
+                return None;
+            }
+            Some(LiveKitDataMessage::Chat {
+                id: cm.id,
+                sender_identity: top_identity,
+                timestamp_ms: cm.timestamp,
+                text: cm.message,
+            })
+        }
+        lk::data_packet::Value::User(up) => {
+            #[allow(deprecated)]
+            let sender_identity = if !top_identity.is_empty() {
+                top_identity
+            } else {
+                up.participant_identity
+            };
+            if up.topic.as_deref() == Some("lk.chat") {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&up.payload)
+                    && let Some(msg) = v.get("message").and_then(serde_json::Value::as_str)
+                {
+                    let id = v
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let ts = v
+                        .get("timestamp")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0);
+                    return Some(LiveKitDataMessage::Chat {
+                        id,
+                        sender_identity,
+                        timestamp_ms: ts,
+                        text: msg.to_string(),
+                    });
+                }
+                if let Ok(text) = String::from_utf8(up.payload.clone())
+                    && !text.trim().is_empty()
+                {
+                    return Some(LiveKitDataMessage::Chat {
+                        id: up.id.unwrap_or_default(),
+                        sender_identity,
+                        timestamp_ms: 0,
+                        text,
+                    });
+                }
+            }
+            Some(LiveKitDataMessage::User {
+                sender_identity,
+                topic: up.topic,
+                payload: up.payload,
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1271,5 +1411,56 @@ mod tests {
             }
             other => panic!("expected SubscribedQualityUpdated, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn encodes_and_decodes_livekit_chat_and_user_data_packets() {
+        let raw_chat =
+            encode_livekit_chat_packet("msg-1", 1_735_000_000_000, "Hello LiveKit! 🚀", "alice-id");
+        assert_eq!(
+            decode_livekit_data_packet(&raw_chat),
+            Some(LiveKitDataMessage::Chat {
+                id: "msg-1".into(),
+                sender_identity: "alice-id".into(),
+                timestamp_ms: 1_735_000_000_000,
+                text: "Hello LiveKit! 🚀".into(),
+            })
+        );
+
+        let js_payload = serde_json::json!({
+            "id": "lk-js-1",
+            "timestamp": 1_735_000_000_123i64,
+            "message": "From LiveKit JS SDK"
+        });
+        let raw_js = encode_livekit_user_packet(
+            "lk.chat",
+            serde_json::to_vec(&js_payload).unwrap(),
+            "bob-id",
+            Vec::new(),
+        );
+        assert_eq!(
+            decode_livekit_data_packet(&raw_js),
+            Some(LiveKitDataMessage::Chat {
+                id: "lk-js-1".into(),
+                sender_identity: "bob-id".into(),
+                timestamp_ms: 1_735_000_000_123,
+                text: "From LiveKit JS SDK".into(),
+            })
+        );
+
+        let raw_react = encode_livekit_user_packet(
+            "lk.reaction",
+            r#"{"emoji":"👍"}"#.as_bytes().to_vec(),
+            "carol-id",
+            Vec::new(),
+        );
+        assert_eq!(
+            decode_livekit_data_packet(&raw_react),
+            Some(LiveKitDataMessage::User {
+                sender_identity: "carol-id".into(),
+                topic: Some("lk.reaction".into()),
+                payload: r#"{"emoji":"👍"}"#.as_bytes().to_vec(),
+            })
+        );
     }
 }

@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+use str0m::channel::ChannelId;
 use str0m::media::{
     Direction, KeyframeRequestKind, MediaKind, Mid, Rid, Rids, Simulcast, SimulcastLayer,
 };
@@ -117,6 +118,9 @@ pub struct WebRtcSessionConfig {
     /// Optional RFC 5766/8656 TURN relay servers (UDP, TCP, or `turns:` TLS on port 443) used to
     /// gather a `typ relay` candidate for corporate firewalls and symmetric NATs.
     pub turn_servers: Vec<TurnServerConfig>,
+    /// Optional SCTP WebRTC DataChannel labels to negotiate in the SDP offer (e.g. `["_reliable"]`
+    /// for LiveKit data-channel chat/reactions or `["bridge-channel"]` for Jitsi Colibri).
+    pub data_channels: Vec<String>,
 }
 
 impl Default for WebRtcSessionConfig {
@@ -145,8 +149,16 @@ impl Default for WebRtcSessionConfig {
             sfu_subscribed_mask: None,
             stun_servers: Vec::new(),
             turn_servers: Vec::new(),
+            data_channels: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct WebRtcDataMessage {
+    pub label: String,
+    pub binary: bool,
+    pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -353,12 +365,18 @@ enum WebRtcControl {
     },
     SetActiveVideoMid(String),
     RequestRemoteKeyframes,
+    SendData {
+        label: String,
+        binary: bool,
+        data: Vec<u8>,
+    },
 }
 
 pub struct WebRtcHandle {
     pub local_addr: SocketAddr,
     pub outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
     pub inbound_rx: mpsc::Receiver<WebRtcInboundSample>,
+    pub inbound_data_rx: mpsc::Receiver<WebRtcDataMessage>,
     control_tx: mpsc::Sender<WebRtcControl>,
     connected: Arc<AtomicBool>,
     ice_disconnected: Arc<AtomicBool>,
@@ -574,6 +592,24 @@ impl WebRtcHandle {
     pub async fn set_active_video_mid(&self, mid: impl Into<String>) -> Result<()> {
         self.control_tx
             .send(WebRtcControl::SetActiveVideoMid(mid.into()))
+            .await
+            .map_err(|_| MediaError::Pipeline("WebRTC peer task is not running".into()))
+    }
+
+    /// Sends a WebRTC SCTP DataChannel message on `label` (queues until `ChannelOpen` if SCTP
+    /// is still completing its handshake).
+    pub async fn send_data(
+        &self,
+        label: impl Into<String>,
+        binary: bool,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        self.control_tx
+            .send(WebRtcControl::SendData {
+                label: label.into(),
+                binary,
+                data,
+            })
             .await
             .map_err(|_| MediaError::Pipeline("WebRTC peer task is not running".into()))
     }
@@ -866,6 +902,9 @@ impl WebRtcPeer {
         } else {
             None
         };
+        for dc_label in &cfg.data_channels {
+            change.add_channel(dc_label.clone());
+        }
         let (offer, pending) = change
             .apply()
             .ok_or_else(|| MediaError::Pipeline("WebRTC SDP offer had no media lines".into()))?;
@@ -1083,6 +1122,7 @@ impl WebRtcPeer {
         let local_addr = self.local_addr;
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<WebRtcOutboundSample>(128);
         let (inbound_tx, inbound_rx) = mpsc::channel::<WebRtcInboundSample>(128);
+        let (inbound_data_tx, inbound_data_rx) = mpsc::channel::<WebRtcDataMessage>(128);
         let (control_tx, mut control_rx) = mpsc::channel::<WebRtcControl>(64);
         let connected = Arc::new(AtomicBool::new(false));
         let connected_bg = Arc::clone(&connected);
@@ -1177,6 +1217,12 @@ impl WebRtcPeer {
             pli_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             pli_watchdog.tick().await;
             let mut last_bwe_sfu_mask: u8 = crate::SIMULCAST_MASK_ALL;
+            let mut dc_id_to_label: std::collections::HashMap<ChannelId, String> =
+                std::collections::HashMap::new();
+            let mut dc_label_to_id: std::collections::HashMap<String, ChannelId> =
+                std::collections::HashMap::new();
+            let mut pending_dc_sends: std::collections::HashMap<String, Vec<(bool, Vec<u8>)>> =
+                std::collections::HashMap::new();
 
             loop {
                 if bwe_enabled
@@ -1349,6 +1395,34 @@ impl WebRtcPeer {
                                         );
                                     }
                                     debug!(mid = %c.mid, was_audio, was_video, "Pruned inactive WebRTC media mid");
+                                }
+                            }
+                            Event::ChannelOpen(cid, label) => {
+                                info!(%local_addr, %label, "WebRTC DataChannel opened");
+                                dc_id_to_label.insert(cid, label.clone());
+                                dc_label_to_id.insert(label.clone(), cid);
+                                if let Some(queued) = pending_dc_sends.remove(&label)
+                                    && let Some(mut ch) = self.rtc.channel(cid)
+                                {
+                                    for (binary, payload) in queued {
+                                        let _ = ch.write(binary, &payload);
+                                    }
+                                }
+                            }
+                            Event::ChannelData(cd) => {
+                                let label = dc_id_to_label
+                                    .get(&cd.id)
+                                    .cloned()
+                                    .unwrap_or_else(|| "_reliable".to_string());
+                                let _ = inbound_data_tx.try_send(WebRtcDataMessage {
+                                    label,
+                                    binary: cd.binary,
+                                    data: cd.data,
+                                });
+                            }
+                            Event::ChannelClose(cid) => {
+                                if let Some(label) = dc_id_to_label.remove(&cid) {
+                                    dc_label_to_id.remove(&label);
                                 }
                             }
                             Event::MediaData(data) => {
@@ -1634,6 +1708,24 @@ impl WebRtcPeer {
                                     if let Some(mut writer) = self.rtc.writer(mid) {
                                         let _ = writer.request_keyframe(None, KeyframeRequestKind::Pli);
                                         last_pli_by_mid.insert(mid, now_w);
+                                    }
+                                }
+                            }
+                            WebRtcControl::SendData {
+                                label,
+                                binary,
+                                data,
+                            } => {
+                                if let Some(&cid) = dc_label_to_id.get(&label) {
+                                    if let Some(mut ch) = self.rtc.channel(cid)
+                                        && let Err(e) = ch.write(binary, &data)
+                                    {
+                                        warn!(%local_addr, %label, error = %e, "WebRTC DataChannel write failed");
+                                    }
+                                } else {
+                                    let q = pending_dc_sends.entry(label).or_default();
+                                    if q.len() < 32 {
+                                        q.push((binary, data));
                                     }
                                 }
                             }
@@ -1976,6 +2068,7 @@ impl WebRtcPeer {
             local_addr,
             outbound_tx,
             inbound_rx,
+            inbound_data_rx,
             control_tx,
             connected,
             ice_disconnected,

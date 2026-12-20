@@ -25,7 +25,7 @@ pub fn livekit_capabilities() -> Capabilities {
         video: true,
         screenshare: true,
         share_screen_audio: true,
-        chat: false,
+        chat: true,
         typing_indicator: false,
         breakout_rooms: false,
         breakout_control: false,
@@ -219,8 +219,21 @@ impl MeetingBackend for LiveKitBackend {
         };
 
         let mut lk_rx = session.client.subscribe();
+        let mut lk_data_rx = session.subscribe_data();
         let tx = self.events_tx.clone();
         let roster_bg = Arc::clone(&self.participants);
+        let identity_names: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new({
+            let mut m = HashMap::new();
+            for p in &session.join_info.other_participants {
+                let name = if p.name.trim().is_empty() {
+                    p.identity.clone()
+                } else {
+                    p.name.clone()
+                };
+                m.insert(p.identity.clone(), name);
+            }
+            m
+        }));
         let local_sid_bg = session.join_info.local_sid.clone();
         let local_identity_bg = session.join_info.local_identity.clone();
         if let Some(old) = self.event_task.take() {
@@ -228,50 +241,104 @@ impl MeetingBackend for LiveKitBackend {
         }
         self.event_task = Some(tokio::spawn(async move {
             loop {
-                let ev = match lk_rx.recv().await {
-                    Ok(ev) => ev,
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped, "LiveKit backend event receiver lagged");
-                        continue;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                };
-                match ev {
-                    LiveKitEvent::ParticipantUpdated(p) => {
-                        if (!local_sid_bg.is_empty() && p.sid == local_sid_bg)
-                            || (!local_identity_bg.is_empty() && p.identity == local_identity_bg)
-                        {
-                            continue;
+                tokio::select! {
+                    res = lk_rx.recv() => {
+                        let ev = match res {
+                            Ok(ev) => ev,
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(skipped, "LiveKit backend event receiver lagged");
+                                continue;
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        };
+                        match ev {
+                            LiveKitEvent::ParticipantUpdated(p) => {
+                                if (!local_sid_bg.is_empty() && p.sid == local_sid_bg)
+                                    || (!local_identity_bg.is_empty() && p.identity == local_identity_bg)
+                                {
+                                    continue;
+                                }
+                                let mapped = map_lk_participant(&p);
+                                identity_names
+                                    .lock()
+                                    .await
+                                    .insert(p.identity.clone(), mapped.display_name.clone());
+                                let is_new = roster_bg
+                                    .lock()
+                                    .await
+                                    .insert(p.sid.clone(), mapped.clone())
+                                    .is_none();
+                                if is_new {
+                                    let _ = tx.send(ConferenceEvent::ParticipantJoined(mapped));
+                                } else {
+                                    let _ = tx.send(ConferenceEvent::ParticipantUpdated(mapped));
+                                }
+                            }
+                            LiveKitEvent::ParticipantLeft { sid } => {
+                                roster_bg.lock().await.remove(&sid);
+                                let _ = tx.send(ConferenceEvent::ParticipantLeft { id: sid });
+                            }
+                            LiveKitEvent::Reconnecting { attempt } => {
+                                let _ = tx.send(ConferenceEvent::Error(format!(
+                                    "Reconnecting LiveKit (attempt {attempt})…"
+                                )));
+                            }
+                            LiveKitEvent::Reconnected { .. } => {
+                                let _ = tx.send(ConferenceEvent::StateChanged(ConferenceState::Connected));
+                            }
+                            LiveKitEvent::Disconnected { .. } => {
+                                let _ = tx.send(ConferenceEvent::StateChanged(ConferenceState::Left));
+                                break;
+                            }
+                            _ => {}
                         }
-                        let mapped = map_lk_participant(&p);
-                        let is_new = roster_bg
-                            .lock()
-                            .await
-                            .insert(p.sid.clone(), mapped.clone())
-                            .is_none();
-                        if is_new {
-                            let _ = tx.send(ConferenceEvent::ParticipantJoined(mapped));
-                        } else {
-                            let _ = tx.send(ConferenceEvent::ParticipantUpdated(mapped));
+                    }
+                    data_res = lk_data_rx.recv() => {
+                        match data_res {
+                            Ok(conflux_livekit::LiveKitDataMessage::Chat {
+                                id,
+                                sender_identity,
+                                timestamp_ms,
+                                text,
+                            }) => {
+                                if !local_identity_bg.is_empty()
+                                    && sender_identity == local_identity_bg
+                                {
+                                    continue;
+                                }
+                                let sender_name = identity_names
+                                    .lock()
+                                    .await
+                                    .get(&sender_identity)
+                                    .cloned()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| {
+                                        if sender_identity.is_empty() {
+                                            "Participant".to_string()
+                                        } else {
+                                            sender_identity.clone()
+                                        }
+                                    });
+                                let ts = chrono::DateTime::from_timestamp_millis(timestamp_ms)
+                                    .unwrap_or_else(chrono::Utc::now);
+                                let _ = tx.send(ConferenceEvent::ChatReceived(
+                                    crate::protocol::ConferenceChatMessage {
+                                        id,
+                                        sender_id: sender_identity,
+                                        sender_name,
+                                        text,
+                                        timestamp: ts,
+                                        is_self: false,
+                                    },
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(skipped, "LiveKit data-channel receiver lagged");
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
                         }
                     }
-                    LiveKitEvent::ParticipantLeft { sid } => {
-                        roster_bg.lock().await.remove(&sid);
-                        let _ = tx.send(ConferenceEvent::ParticipantLeft { id: sid });
-                    }
-                    LiveKitEvent::Reconnecting { attempt } => {
-                        let _ = tx.send(ConferenceEvent::Error(format!(
-                            "Reconnecting LiveKit (attempt {attempt})…"
-                        )));
-                    }
-                    LiveKitEvent::Reconnected { .. } => {
-                        let _ = tx.send(ConferenceEvent::StateChanged(ConferenceState::Connected));
-                    }
-                    LiveKitEvent::Disconnected { .. } => {
-                        let _ = tx.send(ConferenceEvent::StateChanged(ConferenceState::Left));
-                        break;
-                    }
-                    _ => {}
                 }
             }
         }));
@@ -288,11 +355,36 @@ impl MeetingBackend for LiveKitBackend {
         Ok(())
     }
 
-    async fn send_chat(&self, _text: &str) -> CoreResult<()> {
-        Err(CoreError::UnsupportedCapability {
-            backend: "livekit",
-            capability: "chat",
-        })
+    async fn send_chat(&self, text: &str) -> CoreResult<()> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let session = self
+            .session
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| CoreError::Media("Not connected to a LiveKit room".into()))?;
+        let id = session.send_chat_message(trimmed).await?;
+        let self_name = if !session.join_info.local_name.trim().is_empty() {
+            session.join_info.local_name.clone()
+        } else if !session.join_info.local_identity.trim().is_empty() {
+            session.join_info.local_identity.clone()
+        } else {
+            "You".to_string()
+        };
+        let _ = self.events_tx.send(ConferenceEvent::ChatReceived(
+            crate::protocol::ConferenceChatMessage {
+                id,
+                sender_id: session.join_info.local_identity.clone(),
+                sender_name: self_name,
+                text: trimmed.to_string(),
+                timestamp: chrono::Utc::now(),
+                is_self: true,
+            },
+        ));
+        Ok(())
     }
 
     async fn send_typing(&self) -> CoreResult<()> {

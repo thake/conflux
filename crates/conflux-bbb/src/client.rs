@@ -177,6 +177,206 @@ pub struct BbbPoll {
     pub options: Vec<BbbPollOption>,
 }
 
+/// Camera encoding profile advertised by BBB 3.0 `public.kurento.cameraProfiles`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BbbCameraProfile {
+    pub id: String,
+    pub bitrate_kbps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: u32,
+}
+
+/// Room-size step-down threshold from BBB 3.0 `public.kurento.cameraQualityThresholds.thresholds`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BbbCameraQualityThreshold {
+    pub threshold: usize,
+    pub profile: String,
+}
+
+/// Parsed BBB 3.0 `public.kurento.cameraQualityThresholds` + `cameraProfiles` + pagination policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BbbCameraQualityPolicy {
+    pub enabled: bool,
+    pub debounce_ms: u64,
+    pub privileged_streams: bool,
+    pub pagination_enabled: bool,
+    pub max_visible_webcams: usize,
+    pub profiles: Vec<BbbCameraProfile>,
+    pub thresholds: Vec<BbbCameraQualityThreshold>,
+}
+
+impl Default for BbbCameraQualityPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            debounce_ms: 2500,
+            privileged_streams: true,
+            pagination_enabled: true,
+            max_visible_webcams: 12,
+            profiles: vec![
+                BbbCameraProfile {
+                    id: "low-u8".into(),
+                    bitrate_kbps: 150,
+                    width: 320,
+                    height: 240,
+                    frame_rate: 15,
+                },
+                BbbCameraProfile {
+                    id: "low-u12".into(),
+                    bitrate_kbps: 100,
+                    width: 160,
+                    height: 120,
+                    frame_rate: 10,
+                },
+                BbbCameraProfile {
+                    id: "low".into(),
+                    bitrate_kbps: 100,
+                    width: 320,
+                    height: 240,
+                    frame_rate: 15,
+                },
+                BbbCameraProfile {
+                    id: "medium".into(),
+                    bitrate_kbps: 200,
+                    width: 640,
+                    height: 480,
+                    frame_rate: 15,
+                },
+            ],
+            thresholds: vec![
+                BbbCameraQualityThreshold {
+                    threshold: 8,
+                    profile: "low-u8".into(),
+                },
+                BbbCameraQualityThreshold {
+                    threshold: 12,
+                    profile: "low-u12".into(),
+                },
+            ],
+        }
+    }
+}
+
+impl BbbCameraQualityPolicy {
+    /// Parses BBB 3.0 `meeting_clientSettings.clientSettingsJson` (`public.kurento.*`), falling
+    /// back cleanly to stock BBB 3.0 defaults for any omitted fields.
+    pub fn parse_from_client_settings(cs: &Value) -> Self {
+        let mut policy = Self::default();
+        let Some(kurento) = cs.pointer("/public/kurento") else {
+            return policy;
+        };
+        if let Some(pag) = kurento.get("paginationEnabled").and_then(Value::as_bool) {
+            policy.pagination_enabled = pag;
+        }
+        if let Some(max_cams) = kurento
+            .pointer("/paginationThresholds/desktopPageSizes/0")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                kurento
+                    .pointer("/paginationThresholds/thresholds/0/desktopPageSize")
+                    .and_then(Value::as_u64)
+            })
+            .filter(|&v| (2..=64).contains(&v))
+        {
+            policy.max_visible_webcams = max_cams as usize;
+        }
+        if let Some(profs) = kurento.get("cameraProfiles").and_then(Value::as_array) {
+            let mut parsed_profiles = Vec::new();
+            for p in profs {
+                let Some(id) = p.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let bitrate_kbps = p.get("bitrate").and_then(Value::as_u64).unwrap_or(150) as u32;
+                let width = p
+                    .pointer("/constraints/width")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(320) as u32;
+                let height = p
+                    .pointer("/constraints/height")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(240) as u32;
+                let frame_rate = p
+                    .pointer("/constraints/frameRate")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(15) as u32;
+                parsed_profiles.push(BbbCameraProfile {
+                    id: id.to_string(),
+                    bitrate_kbps,
+                    width,
+                    height,
+                    frame_rate,
+                });
+            }
+            if !parsed_profiles.is_empty() {
+                policy.profiles = parsed_profiles;
+            }
+        }
+        if let Some(cqt) = kurento.get("cameraQualityThresholds") {
+            if let Some(en) = cqt.get("enabled").and_then(Value::as_bool) {
+                policy.enabled = en;
+            }
+            if let Some(db) = cqt.get("debounceTime").and_then(Value::as_u64) {
+                policy.debounce_ms = db.clamp(100, 15_000);
+            }
+            if let Some(priv_s) = cqt.get("privilegedStreams").and_then(Value::as_bool) {
+                policy.privileged_streams = priv_s;
+            }
+            if let Some(arr) = cqt.get("thresholds").and_then(Value::as_array) {
+                let mut parsed_t: Vec<BbbCameraQualityThreshold> = arr
+                    .iter()
+                    .filter_map(|t| {
+                        let threshold = t.get("threshold").and_then(Value::as_u64)? as usize;
+                        let profile = t.get("profile").and_then(Value::as_str)?.to_string();
+                        Some(BbbCameraQualityThreshold { threshold, profile })
+                    })
+                    .collect();
+                parsed_t.sort_by_key(|t| t.threshold);
+                if !parsed_t.is_empty() {
+                    policy.thresholds = parsed_t;
+                }
+            }
+        }
+        policy
+    }
+
+    /// Resolves the outbound camera bitrate cap in bits/sec for `active_camera_count` streams,
+    /// matching stock BBB 3.0 `cameraQualityThresholds`. Returns `None` when uncapped (below all
+    /// thresholds, disabled, or exempted as a privileged/presenter stream).
+    pub fn resolve_bitrate_cap_bps(
+        &self,
+        active_camera_count: usize,
+        is_privileged: bool,
+    ) -> Option<u32> {
+        if !self.enabled || (is_privileged && self.privileged_streams) {
+            return None;
+        }
+        let matched = self
+            .thresholds
+            .iter()
+            .filter(|t| active_camera_count >= t.threshold)
+            .max_by_key(|t| t.threshold)?;
+        if matched.profile.eq_ignore_ascii_case("original") {
+            return None;
+        }
+        let kbps = self
+            .profiles
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(&matched.profile))
+            .map(|p| p.bitrate_kbps)
+            .unwrap_or_else(|| {
+                if matched.profile.contains("12") || matched.profile.contains("16") {
+                    100
+                } else if matched.profile.contains("low") {
+                    150
+                } else {
+                    250
+                }
+            });
+        Some(kbps.clamp(64, 2_000) * 1_000)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum BbbEvent {
     StateChanged(BbbState),
@@ -207,6 +407,7 @@ pub enum BbbEvent {
     PresentationCleared,
     PollUpdated(Option<BbbPoll>),
     CameraStreamsUpdated(Vec<(String, String, String)>),
+    CameraQualityPolicyUpdated(BbbCameraQualityPolicy),
     SelfRoleUpdated {
         is_moderator: bool,
         is_presenter: bool,
@@ -274,6 +475,7 @@ struct SharedBbbState {
     slide_fetch_task: Option<tokio::task::JoinHandle<()>>,
     participants: HashMap<String, BbbParticipant>,
     active_cameras: Vec<(String, String, String)>,
+    camera_quality_policy: BbbCameraQualityPolicy,
     last_self_role: Option<(bool, bool)>,
     last_self_muted: Option<bool>,
     seen_chat_ids: std::collections::HashSet<String>,
@@ -340,6 +542,11 @@ impl BbbClient {
     /// late-starting SFU media bridges never miss cameras that were active before join.
     pub async fn active_camera_streams(&self) -> Vec<(String, String, String)> {
         self.shared.read().await.active_cameras.clone()
+    }
+
+    /// Returns the parsed BBB 3.0 `cameraQualityThresholds` + webcam pagination policy.
+    pub async fn camera_quality_policy(&self) -> BbbCameraQualityPolicy {
+        self.shared.read().await.camera_quality_policy.clone()
     }
 
     /// Returns whether a remote screen share is already active in this meeting.
@@ -2306,11 +2513,20 @@ async fn handle_graphql_frame(
         }
     }
 
-    // 9. `meeting_clientSettings` -> exact `bbbServerVersion` & custom `public.media.livekit.url`
+    // 9. `meeting_clientSettings` -> exact `bbbServerVersion`, custom `public.media.livekit.url`,
+    //    and BBB 3.0 `public.kurento.cameraQualityThresholds` + pagination policy.
     if let Some(cs) = data.pointer("/meeting_clientSettings/0/clientSettingsJson") {
         let mut updated = false;
+        let parsed_policy = if cs.pointer("/public/kurento").is_some() {
+            Some(BbbCameraQualityPolicy::parse_from_client_settings(cs))
+        } else {
+            None
+        };
         let snapshot = {
             let mut s = shared.write().await;
+            if let Some(ref pol) = parsed_policy {
+                s.camera_quality_policy = pol.clone();
+            }
             if let Some(ver) = cs
                 .pointer("/public/app/bbbServerVersion")
                 .and_then(Value::as_str)
@@ -2338,6 +2554,9 @@ async fn handle_graphql_frame(
                 None
             }
         };
+        if let Some(pol) = parsed_policy {
+            let _ = events_tx.send(BbbEvent::CameraQualityPolicyUpdated(pol));
+        }
         if let Some((version, bridges, livekit_url, livekit_ready)) = snapshot {
             let _ = events_tx.send(BbbEvent::ServerInfo {
                 version,
@@ -2677,5 +2896,40 @@ mod tests {
         let started = Utc::now() - chrono::Duration::seconds(90);
         let rem = compute_breakout_remaining_secs(Some(900), Some(started)).unwrap();
         assert!((808..=812).contains(&rem), "expected ~810s left, got {rem}");
+    }
+
+    #[test]
+    fn parses_and_evaluates_bbb3_camera_quality_thresholds_and_pagination() {
+        let cs = serde_json::json!({
+            "public": {
+                "kurento": {
+                    "paginationEnabled": true,
+                    "paginationThresholds": {
+                        "desktopPageSizes": [6, 12]
+                    },
+                    "cameraProfiles": [
+                        { "id": "low-u8", "bitrate": 140, "constraints": { "width": 320, "height": 240, "frameRate": 15 } },
+                        { "id": "low-u12", "bitrate": 90, "constraints": { "width": 160, "height": 120, "frameRate": 10 } }
+                    ],
+                    "cameraQualityThresholds": {
+                        "enabled": true,
+                        "debounceTime": 2500,
+                        "privilegedStreams": true,
+                        "thresholds": [
+                            { "threshold": 8, "profile": "low-u8" },
+                            { "threshold": 12, "profile": "low-u12" }
+                        ]
+                    }
+                }
+            }
+        });
+        let pol = BbbCameraQualityPolicy::parse_from_client_settings(&cs);
+        assert!(pol.enabled);
+        assert!(pol.pagination_enabled);
+        assert_eq!(pol.max_visible_webcams, 6);
+        assert_eq!(pol.resolve_bitrate_cap_bps(7, false), None);
+        assert_eq!(pol.resolve_bitrate_cap_bps(8, false), Some(140_000));
+        assert_eq!(pol.resolve_bitrate_cap_bps(12, false), Some(90_000));
+        assert_eq!(pol.resolve_bitrate_cap_bps(15, true), None);
     }
 }
