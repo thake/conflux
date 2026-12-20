@@ -305,7 +305,7 @@ async fn bbb_30_sfu_webrtc_signaling_svg_slide_and_raise_hand() {
     while tokio::time::Instant::now() < deadline && !got_svg_bytes {
         if let Ok(Ok(BbbEvent::PresentationUpdated(sl))) =
             tokio::time::timeout(Duration::from_millis(250), events.recv()).await
-            && let Some(bytes) = sl.image_bytes
+            && let Some(bytes) = sl.image_bytes.and_then(|b| b.as_arc())
             && String::from_utf8_lossy(&bytes).contains("<svg")
         {
             got_svg_bytes = true;

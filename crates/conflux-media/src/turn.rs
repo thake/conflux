@@ -387,11 +387,16 @@ impl TurnAllocation {
                             txn_seq += 1;
                             let txn = gen_txn_id(txn_seq);
                             let bye = build_refresh_request(&txn, 0, auth.as_ref());
-                            let _ = sock.send(&bye).await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(500),
+                                sock.send(&bye),
+                            )
+                            .await;
                             break;
                         }
                     }
                     _ = refresh_tick.tick() => {
+                        permitted_ips.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(300));
                         txn_seq += 1;
                         let txn = gen_txn_id(txn_seq);
                         let msg = build_refresh_request(&txn, lifetime, auth.as_ref());
@@ -402,9 +407,17 @@ impl TurnAllocation {
                             txn_seq += 1;
                             let txn = gen_txn_id(txn_seq);
                             let bye = build_refresh_request(&txn, 0, auth.as_ref());
-                            let _ = sock.send(&bye).await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(500),
+                                sock.send(&bye),
+                            )
+                            .await;
                             break;
                         };
+                        if permitted_ips.len() > 64 {
+                            permitted_ips
+                                .retain(|_, (_, t)| t.elapsed() < Duration::from_secs(300));
+                        }
                         let needs_perm = permitted_ips
                             .get(&peer.ip())
                             .is_none_or(|(_, t)| t.elapsed() >= Duration::from_secs(240));
@@ -606,8 +619,11 @@ impl TurnAllocation {
                             txn_seq += 1;
                             let txn = gen_txn_id(txn_seq);
                             let bye = build_refresh_request(&txn, 0, auth.as_ref());
-                            let _ = writer.write_all(&bye).await;
-                            let _ = writer.shutdown().await;
+                            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                                let _ = writer.write_all(&bye).await;
+                                let _ = writer.shutdown().await;
+                            })
+                            .await;
                             break;
                         }
                     }
@@ -632,6 +648,7 @@ impl TurnAllocation {
                         }
                     }
                     _ = refresh_tick.tick() => {
+                        permitted_ips.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(300));
                         txn_seq += 1;
                         let txn = gen_txn_id(txn_seq);
                         let msg = build_refresh_request(&txn, lifetime, auth.as_ref());
@@ -644,10 +661,17 @@ impl TurnAllocation {
                             txn_seq += 1;
                             let txn = gen_txn_id(txn_seq);
                             let bye = build_refresh_request(&txn, 0, auth.as_ref());
-                            let _ = writer.write_all(&bye).await;
-                            let _ = writer.shutdown().await;
+                            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                                let _ = writer.write_all(&bye).await;
+                                let _ = writer.shutdown().await;
+                            })
+                            .await;
                             break;
                         };
+                        if permitted_ips.len() > 64 {
+                            permitted_ips
+                                .retain(|_, (_, t)| t.elapsed() < Duration::from_secs(300));
+                        }
                         let needs_perm = permitted_ips
                             .get(&peer.ip())
                             .is_none_or(|(_, t)| t.elapsed() >= Duration::from_secs(240));
@@ -689,9 +713,19 @@ impl TurnAllocation {
 
 impl Drop for TurnAllocation {
     fn drop(&mut self) {
-        // Trigger graceful RFC 5766 Refresh(LIFETIME=0) + stream shutdown; if no runtime is active,
-        // abort immediately so no tasks or sockets outlive the allocation.
-        if self.shutdown_tx.send(true).is_err() || tokio::runtime::Handle::try_current().is_err() {
+        // Trigger graceful RFC 5766 Refresh(LIFETIME=0) + stream shutdown; enforce a hard
+        // 650 ms ceiling so a half-open TCP/TLS socket can never keep the task alive.
+        if self.shutdown_tx.send(true).is_err() {
+            self.task.abort();
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let abort_handle = self.task.abort_handle();
+            handle.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                abort_handle.abort();
+            });
+        } else {
             self.task.abort();
         }
     }

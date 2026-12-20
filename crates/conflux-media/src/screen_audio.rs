@@ -160,6 +160,8 @@ impl ScreenAudioCapture {
     /// Windows, or 523.25 Hz test tone under `CONFLUX_FAKE_MEDIA=1`) and feeds `mixer`.
     pub fn start(mixer: ScreenAudioMixer) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("conflux-screen-audio-capture");
+        let start_guard =
+            crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-screen-audio-capture");
         let src = platform::make_screen_audio_source()?;
         let conv = gst::ElementFactory::make("audioconvert")
             .build()
@@ -221,6 +223,7 @@ impl ScreenAudioCapture {
                 "screen audio capture start failed: {err}"
             )));
         }
+        start_guard.disarm();
 
         info!("Desktop screen-share audio capture started (48 kHz S16LE -> post-DSP mixer)");
         Ok(Self {

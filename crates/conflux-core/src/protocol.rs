@@ -236,22 +236,25 @@ pub struct WhiteboardShape {
     pub kind: WhiteboardShapeKind,
 }
 
-mod opt_arc_bytes {
+pub use conflux_bbb::SlideImageBytes;
+
+mod opt_slide_bytes {
+    use super::SlideImageBytes;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::sync::Arc;
 
     pub fn serialize<S: Serializer>(
-        val: &Option<Arc<[u8]>>,
+        val: &Option<SlideImageBytes>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        val.as_deref().serialize(serializer)
+        let arc = val.as_ref().and_then(SlideImageBytes::as_arc);
+        arc.as_deref().serialize(serializer)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Option<Arc<[u8]>>, D::Error> {
+    ) -> Result<Option<SlideImageBytes>, D::Error> {
         let opt = Option::<Vec<u8>>::deserialize(deserializer)?;
-        Ok(opt.map(Arc::from))
+        Ok(opt.map(SlideImageBytes::new))
     }
 }
 
@@ -262,8 +265,8 @@ pub struct PresentationSlide {
     pub page_num: u32,
     pub total_pages: u32,
     pub image_url: Option<String>,
-    #[serde(with = "opt_arc_bytes")]
-    pub image_bytes: Option<Arc<[u8]>>,
+    #[serde(with = "opt_slide_bytes")]
+    pub image_bytes: Option<SlideImageBytes>,
     pub width: f64,
     pub height: f64,
     pub annotations: Vec<WhiteboardShape>,
@@ -361,6 +364,17 @@ pub enum WebRtcMediaCommand {
         width: u32,
         height: u32,
         has_audio: bool,
+    },
+    /// Reports a remote video tile's rendered viewport dimensions and visibility so
+    /// SFU backends with receive-side simulcast (LiveKit / BBB 4.0 Adaptive Stream)
+    /// request the optimal spatial layer (`q`/`h`/`f`) or pause hidden tiles (`disabled=true`).
+    SetRemoteVideoViewport {
+        mid: String,
+        width: u32,
+        height: u32,
+        visible: bool,
+        /// Subscription priority (`1` = spotlight/pinned, `2` = gallery/filmstrip, `0` = default).
+        priority: u32,
     },
     Close,
 }

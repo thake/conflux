@@ -325,9 +325,15 @@ impl MeetingBackend for LiveKitBackend {
         let Some(session) = self.session.lock().await.clone() else {
             return Ok(None);
         };
+        if let Ok(mut tasks) = self.media_tasks.lock() {
+            for t in tasks.drain(..) {
+                t.abort();
+            }
+        }
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
         let _ = session
-            .publish_audio_and_video("camera", 640, 480, bind_addr)
+            .publish_audio_and_video("camera", cam_w as u32, cam_h as u32, bind_addr)
             .await?;
         let outbound_tx = session
             .publisher_outbound_tx()
@@ -470,6 +476,19 @@ impl MeetingBackend for LiveKitBackend {
                                         sharing_audio_active = false;
                                     }
                                 }
+                            }
+                            WebRtcMediaCommand::SetRemoteVideoViewport {
+                                mid,
+                                width,
+                                height,
+                                visible,
+                                priority,
+                            } => {
+                                let _ = session
+                                    .set_remote_video_viewport(
+                                        &mid, width, height, visible, priority,
+                                    )
+                                    .await;
                             }
                             WebRtcMediaCommand::Close => {
                                 break;

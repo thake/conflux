@@ -11,7 +11,7 @@ pub mod url;
 pub use client::{
     LiveKitClient, LiveKitEvent, LiveKitIceServer, LiveKitJoinInfo, LiveKitParticipant,
     LiveKitParticipantState, LiveKitSimulcastLayer, LiveKitTarget, LiveKitTrackInfo,
-    LiveKitTrackKind, LiveKitTrackSource,
+    LiveKitTrackKind, LiveKitTrackSettings, LiveKitTrackSource, LiveKitVideoQuality,
 };
 pub use error::{LiveKitError, Result};
 pub use mock_server::{LiveKitMockConfig, LiveKitMockServer, start_livekit_mock_server};

@@ -277,6 +277,19 @@ impl WebRtcInboundSample {
             ended: true,
         }
     }
+
+    /// Creates a stream-ended tombstone sample so UI layers close departed remote audio players cleanly.
+    pub fn audio_ended(mid: impl Into<String>) -> Self {
+        Self {
+            kind: WebRtcMediaKind::Audio,
+            mid: mid.into(),
+            rid: None,
+            codec: String::new(),
+            data: Arc::from([]),
+            label: None,
+            ended: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1060,8 +1073,8 @@ impl WebRtcPeer {
     /// Starts the async ICE + DTLS-SRTP + media I/O pump loop.
     pub fn start(mut self) -> WebRtcHandle {
         let local_addr = self.local_addr;
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<WebRtcOutboundSample>(512);
-        let (inbound_tx, inbound_rx) = mpsc::channel::<WebRtcInboundSample>(512);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<WebRtcOutboundSample>(128);
+        let (inbound_tx, inbound_rx) = mpsc::channel::<WebRtcInboundSample>(128);
         let (control_tx, mut control_rx) = mpsc::channel::<WebRtcControl>(64);
         let connected = Arc::new(AtomicBool::new(false));
         let connected_bg = Arc::clone(&connected);
@@ -1254,6 +1267,25 @@ impl WebRtcPeer {
                                     }
                                 }
                                 info!(mid = %m.mid, kind = ?m.kind, can_send, "WebRTC remote media added");
+                            }
+                            Event::MediaChanged(c) => {
+                                if c.direction == Direction::Inactive {
+                                    let was_audio = audio_mids.remove(&c.mid);
+                                    let was_video = video_mids.remove(&c.mid);
+                                    last_video_rx_by_mid.remove(&c.mid);
+                                    last_pli_by_mid.remove(&c.mid);
+                                    if was_audio {
+                                        let _ = inbound_tx.try_send(
+                                            WebRtcInboundSample::audio_ended(c.mid.to_string()),
+                                        );
+                                    }
+                                    if was_video {
+                                        let _ = inbound_tx.try_send(
+                                            WebRtcInboundSample::video_ended(c.mid.to_string()),
+                                        );
+                                    }
+                                    debug!(mid = %c.mid, was_audio, was_video, "Pruned inactive WebRTC media mid");
+                                }
                             }
                             Event::MediaData(data) => {
                                 let now_rx = Instant::now();
@@ -2022,6 +2054,7 @@ impl SyntheticWebRtcProducer {
                 .map_err(|e| MediaError::Pipeline(format!("Opus producer pipeline error: {e}")))?
                 .downcast::<gst::Pipeline>()
                 .map_err(|_| MediaError::Pipeline("Opus producer is not a Pipeline".into()))?;
+            crate::pipeline::install_bus_drain_handler(&pipeline, "synthetic-webrtc-audio");
             let sink = pipeline
                 .by_name("sink")
                 .ok_or_else(|| MediaError::Pipeline("Missing Opus appsink".into()))?
@@ -2076,6 +2109,7 @@ impl SyntheticWebRtcProducer {
                     return Err(e);
                 }
             };
+            crate::pipeline::install_bus_drain_handler(&pipeline, "synthetic-webrtc-video");
             let sink = match pipeline
                 .by_name("sink")
                 .ok_or_else(|| MediaError::Pipeline("Missing VP8 appsink".into()))

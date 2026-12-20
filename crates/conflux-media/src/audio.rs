@@ -16,6 +16,7 @@ pub struct AudioPipeline {
 impl AudioPipeline {
     pub fn new() -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-audio-capture");
+        crate::pipeline::install_bus_drain_handler(&pipeline, "sfb-audio-capture");
 
         let src = crate::platform::make_audio_source(None)?;
 
@@ -99,6 +100,8 @@ impl MicLevelMonitor {
         audio_dsp: crate::audio_dsp::SharedAudioProcessing,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-mic-level-monitor");
+        let start_guard =
+            crate::pipeline::PipelineStartGuard::new(&pipeline, "sfb-mic-level-monitor");
         let src = crate::platform::make_audio_source(mic_target)?;
         let convert = gst::ElementFactory::make("audioconvert")
             .build()
@@ -165,6 +168,7 @@ impl MicLevelMonitor {
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| MediaError::StateChange(e.to_string()))?;
+        start_guard.disarm();
         Ok(Self {
             pipeline,
             level_bits,

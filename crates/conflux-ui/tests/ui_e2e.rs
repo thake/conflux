@@ -1354,3 +1354,28 @@ fn headless_gtk4_ui_i18n_localized_labels_e2e() {
         }
     }
 }
+
+/// Real headless GTK4 UI memory-safety & GObject reference-cycle regression test:
+/// Verifies PresenterWindow + MediaState finalization after destroy, chat_list 500-row cap,
+/// Gallery & SideBySide widget caps under 200 attendees, and slide Pixbuf cache reclamation.
+#[test]
+fn headless_gtk4_ui_memory_safety_and_cycle_leak_regression() {
+    let Some(headless) = common::HeadlessDisplay::start() else {
+        eprintln!("Skipping GTK4 UI memory-safety test: no headless display available");
+        return;
+    };
+    let bin = env!("CARGO_BIN_EXE_conflux");
+    let output = headless
+        .command(bin, &["--memory-safety-test"])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .output()
+        .expect("failed to launch conflux --memory-safety-test");
+    if !output.status.success() {
+        panic!(
+            "GTK4 UI memory-safety regression failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}

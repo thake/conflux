@@ -339,6 +339,16 @@ impl SpeechDenoiser {
         self.out_queue.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_df3_loaded(&self) -> bool {
+        self.df3.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_rnnoise_loaded(&self) -> bool {
+        self.rnnoise.is_some()
+    }
+
     /// Processes an in-place slice of 48 kHz mono `S16LE` samples according to `mode`,
     /// preserving exact buffer length across arbitrary chunk sizes.
     pub fn process_i16_in_place(
@@ -357,6 +367,10 @@ impl SpeechDenoiser {
             if self.last_mode != mode {
                 self.in_queue.clear();
                 self.out_queue.clear();
+                // Release heavy neural model weights (~20-40 MB for DeepFilterNet3) immediately
+                // when switching to passthrough / Standard WebRTC NS.
+                self.df3 = None;
+                self.rnnoise = None;
                 self.last_mode = mode;
             }
             if let Some(s) = stats {
@@ -368,6 +382,12 @@ impl SpeechDenoiser {
         if self.last_mode != mode {
             self.in_queue.clear();
             self.out_queue.clear();
+            if mode != NoiseSuppressionMode::AiStudio {
+                self.df3 = None;
+            }
+            if mode != NoiseSuppressionMode::AiFast {
+                self.rnnoise = None;
+            }
             self.last_mode = mode;
         }
 

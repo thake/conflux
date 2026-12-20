@@ -540,6 +540,8 @@ impl Drop for SrtpAudioTransport {
 ///   - optional local preview branch: `queue` -> `videoconvert` -> `gtk4paintablesink`
 pub struct SrtpVideoSender {
     pipeline: gst::Pipeline,
+    #[allow(dead_code)]
+    encoder_weak: gst::glib::WeakRef<gst::Element>,
     preview_sink: Option<gst::Element>,
     quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>>,
     applied_bitrate_bps: Arc<AtomicU32>,
@@ -587,7 +589,19 @@ impl SrtpVideoSender {
             .property_from_str("pattern", pattern)
             .build()
             .map_err(|_| MediaError::MissingElement("videotestsrc".into()))?;
-        Self::new_inner(src, cfg, payload_type, false, false, None, Some(ssrc))
+        Self::new_inner(
+            src,
+            cfg,
+            payload_type,
+            false,
+            false,
+            None,
+            Some(ssrc),
+            320,
+            180,
+            15,
+            250_000,
+        )
     }
 
     pub fn new_webcam(cfg: &SrtpEndpointConfig, payload_type: u32) -> Result<Self> {
@@ -645,7 +659,19 @@ impl SrtpVideoSender {
             .build()
             .map_err(|_| MediaError::MissingElement("pipewiresrc".into()))?;
         // Never horizontally mirror desktop screen shares (`mirror_preview = false`)
-        Self::new_inner(src, cfg, payload_type, with_preview, false, None, None)
+        Self::new_inner(
+            src,
+            cfg,
+            payload_type,
+            with_preview,
+            false,
+            None,
+            None,
+            1920,
+            1080,
+            15,
+            1_800_000,
+        )
     }
 
     pub fn new(src: gst::Element, cfg: &SrtpEndpointConfig, payload_type: u32) -> Result<Self> {
@@ -668,9 +694,58 @@ impl SrtpVideoSender {
         with_preview: bool,
         effect: Option<crate::effects::SharedBackgroundEffect>,
     ) -> Result<Self> {
-        Self::new_inner(src, cfg, payload_type, with_preview, true, effect, None)
+        let preset = crate::quality::camera_resolution_preset();
+        let (w, h) = preset.dimensions();
+        Self::new_inner(
+            src,
+            cfg,
+            payload_type,
+            with_preview,
+            true,
+            effect,
+            None,
+            w,
+            h,
+            preset.fps(),
+            preset.bitrate_config().start_bps,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_webcam_with_resolution(
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        with_preview: bool,
+        cam_target: Option<&str>,
+        effect: Option<crate::effects::SharedBackgroundEffect>,
+        width: i32,
+        height: i32,
+        fps: i32,
+    ) -> Result<Self> {
+        let src = crate::platform::make_camera_source(cam_target)?;
+        let start_bps = if width >= 1600 {
+            2_000_000
+        } else if width >= 1100 {
+            1_200_000
+        } else {
+            550_000
+        };
+        Self::new_inner(
+            src,
+            cfg,
+            payload_type,
+            with_preview,
+            true,
+            effect,
+            None,
+            width,
+            height,
+            fps,
+            start_bps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         src: gst::Element,
         cfg: &SrtpEndpointConfig,
@@ -679,6 +754,10 @@ impl SrtpVideoSender {
         mirror_preview: bool,
         effect: Option<crate::effects::SharedBackgroundEffect>,
         ssrc_override: Option<u32>,
+        width: i32,
+        height: i32,
+        fps: i32,
+        initial_bitrate_bps: u32,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-srtp-video-tx");
         crate::pipeline::install_bus_drain_handler(&pipeline, "sfb-srtp-video-tx");
@@ -687,14 +766,14 @@ impl SrtpVideoSender {
         let scale = make("videoscale")?;
         let rate = gst::ElementFactory::make("videorate")
             .property("drop-only", true)
-            .property("max-rate", 15i32)
+            .property("max-rate", fps.max(10))
             .build()
             .map_err(|_| MediaError::MissingElement("videorate".into()))?;
         let effect_stage = if let Some(eff) = effect {
             let rgba_caps = gst::Caps::builder("video/x-raw")
                 .field("format", "RGBA")
-                .field("width", 320i32)
-                .field("height", 180i32)
+                .field("width", width)
+                .field("height", height)
                 .build();
             let rgba_filter = gst::ElementFactory::make("capsfilter")
                 .property("caps", &rgba_caps)
@@ -708,18 +787,19 @@ impl SrtpVideoSender {
         };
         let built_enc = crate::hwaccel::build_video_encoder(
             crate::hwaccel::VideoCodec::H264,
-            250_000,
-            15,
+            initial_bitrate_bps,
+            fps.max(15),
             crate::hwaccel::is_hw_accel_enabled(),
         )?;
         let encoder_name = built_enc.element_name.clone();
         let is_hardware_encoder = built_enc.is_hardware;
         let enc = built_enc.element.clone();
+        let encoder_weak = enc.downgrade();
         let enc_label = built_enc.display_label();
         let raw_caps = gst::Caps::builder("video/x-raw")
             .field("format", built_enc.input_format)
-            .field("width", 320i32)
-            .field("height", 180i32)
+            .field("width", width)
+            .field("height", height)
             .build();
         let raw_capsfilter = gst::ElementFactory::make("capsfilter")
             .property("caps", &raw_caps)
@@ -727,11 +807,13 @@ impl SrtpVideoSender {
             .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
         let quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>> =
             Arc::new(std::sync::Mutex::new(None));
-        let applied_bitrate_bps = Arc::new(AtomicU32::new(250_000));
+        let applied_bitrate_bps = Arc::new(AtomicU32::new(initial_bitrate_bps));
         if let Some(enc_src) = enc.static_pad("src") {
             let quality_cb = Arc::clone(&quality);
             let applied_cb = Arc::clone(&applied_bitrate_bps);
-            let enc_ctrl = built_enc.clone();
+            // Store a weak reference so the pad probe never forms an `enc -> pad -> probe -> enc`
+            // strong GObject reference cycle that permanently leaks the H.264 encoder.
+            let enc_ctrl = built_enc.downgrade();
             enc_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
                 if let Ok(guard) = quality_cb.try_lock()
                     && let Some(ref q) = *guard
@@ -739,7 +821,7 @@ impl SrtpVideoSender {
                     if q.take_keyframe_request() {
                         let _ = enc_ctrl.force_keyframe();
                     }
-                    let desired = q.target_bps().clamp(80_000, 1_500_000);
+                    let desired = q.target_bps().clamp(80_000, 4_000_000);
                     let cur = applied_cb.load(Ordering::Relaxed);
                     if desired.abs_diff(cur) >= (cur / 20).max(15_000) {
                         enc_ctrl.set_bitrate_bps(desired);
@@ -831,6 +913,7 @@ impl SrtpVideoSender {
                 .map_err(|_| MediaError::MissingElement("appsrc".into()))?
                 .downcast::<gst_app::AppSrc>()
                 .map_err(|_| MediaError::Pipeline("rtp_appsrc is not AppSrc".into()))?;
+            crate::pipeline::configure_live_appsrc(&rtp_appsrc, 64, 512 * 1024);
 
             pipeline
                 .add_many([
@@ -1122,12 +1205,23 @@ impl SrtpVideoSender {
 
         Ok(Self {
             pipeline,
+            encoder_weak,
             preview_sink,
             quality,
             applied_bitrate_bps,
             encoder_name,
             is_hardware_encoder,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn weak_refs(
+        &self,
+    ) -> (
+        gst::glib::WeakRef<gst::Pipeline>,
+        gst::glib::WeakRef<gst::Element>,
+    ) {
+        (self.pipeline.downgrade(), self.encoder_weak.clone())
     }
 
     pub fn encoder_name(&self) -> &str {
@@ -1193,6 +1287,7 @@ impl SrtpVideoReceiver {
         dump_ppm_path: Option<String>,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-srtp-video-rx");
+        crate::pipeline::install_bus_drain_handler(&pipeline, "sfb-srtp-video-rx");
 
         let srtp_caps = gst::Caps::builder("application/x-srtp")
             .field("media", "video")
@@ -1425,14 +1520,26 @@ pub struct RemoteVideoStream {
     pub sink: gst::Element,
 }
 
+/// Maximum simultaneous decoded remote H.264 SSRC branches kept live in Gallery View.
+const MAX_GALLERY_SSRC_BRANCHES: usize = 16;
+/// Idle timeout after which an inactive remote SSRC decoder branch is eligible for reaping.
+const IDLE_GALLERY_SSRC_SECS: u64 = 15;
+
+struct GalleryBranchEntry {
+    bin: gst::Bin,
+    last_seen_ms: Arc<AtomicU64>,
+}
+
 /// Multi-stream SDES-SRTP H.264 video receiver for Gallery View.
 ///
 /// Demuxes inbound SRTP video packets by RTP SSRC via `rtpssrcdemux` and dynamically
 /// spawns an independent `queue ! rtph264depay ! avdec_h264 ! videoconvert ! gtk4paintablesink`
-/// branch for each remote video stream, notifying the UI via an unbounded channel.
+/// branch for each remote video stream (bounded to [`MAX_GALLERY_SSRC_BRANCHES`] with idle
+/// branch reaping), notifying the UI via a bounded channel.
 pub struct MultiStreamVideoReceiver {
     pipeline: gst::Pipeline,
     rx_decoded_frames: Arc<AtomicU64>,
+    active_branches: Arc<std::sync::Mutex<std::collections::HashMap<u32, GalleryBranchEntry>>>,
 }
 
 impl MultiStreamVideoReceiver {
@@ -1440,10 +1547,7 @@ impl MultiStreamVideoReceiver {
         cfg: &SrtpEndpointConfig,
         payload_type: i32,
         headless_test: bool,
-    ) -> Result<(
-        Self,
-        tokio::sync::mpsc::UnboundedReceiver<RemoteVideoStream>,
-    )> {
+    ) -> Result<(Self, tokio::sync::mpsc::Receiver<RemoteVideoStream>)> {
         let pipeline = gst::Pipeline::with_name("sfb-srtp-video-gallery-rx");
 
         let srtp_caps = gst::Caps::builder("application/x-srtp")
@@ -1473,6 +1577,9 @@ impl MultiStreamVideoReceiver {
         });
 
         let demux = make("rtpssrcdemux")?;
+        if demux.has_property("max-streams", None) {
+            demux.set_property("max-streams", MAX_GALLERY_SSRC_BRANCHES as u32);
+        }
 
         pipeline
             .add_many([&udpsrc, &srtpdec, &demux])
@@ -1486,14 +1593,17 @@ impl MultiStreamVideoReceiver {
             .map_err(|e| MediaError::Pipeline(format!("srtpdec->rtpssrcdemux failed: {e}")))?;
 
         crate::pipeline::install_bus_drain_handler(&pipeline, "sfb-srtp-video-demux");
-        let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stream_tx, stream_rx) = tokio::sync::mpsc::channel(32);
         let rx_decoded_frames = Arc::new(AtomicU64::new(0));
         let pipeline_weak = pipeline.downgrade();
         let pipeline_weak_rem = pipeline.downgrade();
         let counter = Arc::clone(&rx_decoded_frames);
-        let active_branches: Arc<std::sync::Mutex<std::collections::HashMap<u32, gst::Bin>>> =
-            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let started_at = std::time::Instant::now();
+        let active_branches: Arc<
+            std::sync::Mutex<std::collections::HashMap<u32, GalleryBranchEntry>>,
+        > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let active_branches_rem = Arc::clone(&active_branches);
+        let active_branches_out = Arc::clone(&active_branches);
 
         demux.connect_pad_removed(move |_demux, old_pad| {
             let pad_name = old_pad.name();
@@ -1504,12 +1614,12 @@ impl MultiStreamVideoReceiver {
                 return;
             };
             if let Ok(mut map) = active_branches_rem.lock()
-                && let Some(branch_bin) = map.remove(&ssrc)
+                && let Some(entry) = map.remove(&ssrc)
             {
                 if let Some(pipe) = pipeline_weak_rem.upgrade() {
-                    let _ = pipe.remove(&branch_bin);
+                    let _ = pipe.remove(&entry.bin);
                 }
-                let _ = branch_bin.set_state(gst::State::Null);
+                let _ = entry.bin.set_state(gst::State::Null);
                 info!(
                     ssrc,
                     "Gallery View: tore down departed remote H.264 SSRC decoder branch"
@@ -1517,7 +1627,7 @@ impl MultiStreamVideoReceiver {
             }
         });
 
-        demux.connect_pad_added(move |_demux, src_pad| {
+        demux.connect_pad_added(move |demux_el, src_pad| {
             let pad_name = src_pad.name();
             let Some(ssrc_str) = pad_name.strip_prefix("src_") else {
                 return;
@@ -1529,8 +1639,60 @@ impl MultiStreamVideoReceiver {
                 return;
             };
 
+            // Reap idle (>15 s) or oldest SSRC decoder branches so SSRC churn / camera toggles
+            // can never accumulate unbounded H.264 decoder bins in memory.
+            let now_ms = started_at.elapsed().as_millis() as u64;
+            let mut to_evict: Vec<(u32, gst::Bin)> = Vec::new();
+            if let Ok(mut map) = active_branches.lock() {
+                let stale_ssrcs: Vec<u32> = map
+                    .iter()
+                    .filter(|(id, entry)| {
+                        **id != ssrc
+                            && now_ms.saturating_sub(entry.last_seen_ms.load(Ordering::Relaxed))
+                                >= IDLE_GALLERY_SSRC_SECS * 1000
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for stale in stale_ssrcs {
+                    if let Some(entry) = map.remove(&stale) {
+                        to_evict.push((stale, entry.bin));
+                    }
+                }
+                while map.len() >= MAX_GALLERY_SSRC_BRANCHES {
+                    let oldest = map
+                        .iter()
+                        .filter(|&(&id, _)| id != ssrc)
+                        .min_by_key(|(_, e)| e.last_seen_ms.load(Ordering::Relaxed))
+                        .map(|(&id, _)| id);
+                    let Some(old_ssrc) = oldest else {
+                        break;
+                    };
+                    if let Some(entry) = map.remove(&old_ssrc) {
+                        to_evict.push((old_ssrc, entry.bin));
+                    }
+                }
+            }
+            for (evict_ssrc, evict_bin) in to_evict {
+                let _ = pipe.remove(&evict_bin);
+                let _ = evict_bin.set_state(gst::State::Null);
+                demux_el.emit_by_name::<()>("clear-ssrc", &[&evict_ssrc]);
+                info!(
+                    evict_ssrc,
+                    "Gallery View: reaped idle/oldest H.264 SSRC decoder branch"
+                );
+            }
+
             let branch_bin = gst::Bin::with_name(&format!("gallery-ssrc-bin-{ssrc}"));
-            let Ok(queue) = gst::ElementFactory::make("queue").build() else {
+            // Bounded leaky RTP packet queue before `rtph264depay`: large enough to hold a full
+            // FU-A fragmented H.264 IDR frame (up to 120 RTP packets / 256 KiB), yet strictly
+            // capped so a stalled decoder branch cannot grow memory unboundedly.
+            let Ok(queue) = gst::ElementFactory::make("queue")
+                .property_from_str("leaky", "downstream")
+                .property("max-size-buffers", 120u32)
+                .property("max-size-bytes", 256 * 1024u32)
+                .property("max-size-time", 0u64)
+                .build()
+            else {
                 return;
             };
             let Ok(depay) = gst::ElementFactory::make("rtph264depay").build() else {
@@ -1602,24 +1764,34 @@ impl MultiStreamVideoReceiver {
             let _ = queue.sync_state_with_parent();
             let _ = branch_bin.sync_state_with_parent();
 
+            let last_seen_ms = Arc::new(AtomicU64::new(now_ms));
+            let last_seen_probe = Arc::clone(&last_seen_ms);
             let c = Arc::clone(&counter);
             if let Some(dec_src) = dec.static_pad("src") {
                 dec_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
                     c.fetch_add(1, Ordering::Relaxed);
+                    last_seen_probe
+                        .store(started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
                     gst::PadProbeReturn::Ok
                 });
             }
 
             if src_pad.link(&ghost).is_ok() {
                 if let Ok(mut map) = active_branches.lock() {
-                    map.insert(ssrc, branch_bin);
+                    map.insert(
+                        ssrc,
+                        GalleryBranchEntry {
+                            bin: branch_bin,
+                            last_seen_ms,
+                        },
+                    );
                 }
                 info!(
                     ssrc,
                     decoder = %dec_label,
                     "Gallery View: linked new remote H.264 video stream"
                 );
-                let _ = stream_tx.send(RemoteVideoStream { ssrc, sink });
+                let _ = stream_tx.try_send(RemoteVideoStream { ssrc, sink });
             } else {
                 let _ = pipe.remove(&branch_bin);
                 let _ = branch_bin.set_state(gst::State::Null);
@@ -1630,9 +1802,23 @@ impl MultiStreamVideoReceiver {
             Self {
                 pipeline,
                 rx_decoded_frames,
+                active_branches: active_branches_out,
             },
             stream_rx,
         ))
+    }
+
+    /// Number of currently active remote H.264 decoder branches (capped at [`MAX_GALLERY_SSRC_BRANCHES`]).
+    pub fn active_branch_count(&self) -> usize {
+        self.active_branches.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn branch_weaks(&self) -> Vec<(u32, gst::glib::WeakRef<gst::Bin>)> {
+        self.active_branches
+            .lock()
+            .map(|m| m.iter().map(|(&id, e)| (id, e.bin.downgrade())).collect())
+            .unwrap_or_default()
     }
 
     /// Total decoded H.264 frames across all demuxed remote SSRC streams.
@@ -1650,6 +1836,12 @@ impl MultiStreamVideoReceiver {
 
     pub fn stop(&self) {
         let _ = self.pipeline.set_state(gst::State::Null);
+        if let Ok(mut map) = self.active_branches.lock() {
+            for (_, entry) in map.drain() {
+                let _ = self.pipeline.remove(&entry.bin);
+                let _ = entry.bin.set_state(gst::State::Null);
+            }
+        }
     }
 }
 
@@ -1711,23 +1903,23 @@ pub fn build_ms_rtp_vsr_rtcp(
     entry[1] = 0x00; // offset 1 (1B): UCConfig Mode (0 = single stream)
     entry[2] = 0x00; // offset 2 (1B): NoSPFrames / Baseline / CGS flags
     entry[3] = 0x3F; // offset 3 (1B): Aspect Ratio Bitmask (4:3, 16:9, 1:1, 3:4, 9:16, 20:3)
-    entry[4..6].copy_from_slice(&1280u16.to_be_bytes()); // offset 4..6 (2B): Max Width
-    entry[6..8].copy_from_slice(&720u16.to_be_bytes()); // offset 6..8 (2B): Max Height
+    entry[4..6].copy_from_slice(&1920u16.to_be_bytes()); // offset 4..6 (2B): Max Width (1080p Full HD)
+    entry[6..8].copy_from_slice(&1080u16.to_be_bytes()); // offset 6..8 (2B): Max Height (1080p Full HD)
     entry[8..12].copy_from_slice(&50_000u32.to_be_bytes()); // offset 8..12 (4B): Min Bitrate (50 kbps)
     // offset 12..16 (4B): Reserved = 0
     entry[16..20].copy_from_slice(&200_000u32.to_be_bytes()); // offset 16..20 (4B): Bitrate Per Level (200 kbps)
-    // offset 20..40 (20B = 10 x u16): Bitrate Histogram -> 1 receiver at bin 2 (450 - 650 kbps)
-    entry[24..26].copy_from_slice(&1u16.to_be_bytes());
+    // offset 20..40 (20B = 10 x u16): Bitrate Histogram -> 1 receiver at bin 9 (2.05 Mbps for 1080p)
+    entry[38..40].copy_from_slice(&1u16.to_be_bytes());
     // offset 40..44 (4B): Frame Rate Bit Mask (7.5, 12.5, 15, 25, 30 fps)
     entry[40..44].copy_from_slice(&0x0000_003Fu32.to_be_bytes());
     // offset 44..46 (2B): Number of MUST instances = 1
     entry[44..46].copy_from_slice(&1u16.to_be_bytes());
     // offset 46..48 (2B): Number of MAY instances = 0
     entry[46..48].copy_from_slice(&0u16.to_be_bytes());
-    // offset 48..64 (16B = 8 x u16): Quality Histogram -> 1 receiver at quality level 5
-    entry[56..58].copy_from_slice(&1u16.to_be_bytes());
-    // offset 64..68 (4B): Max Number of Pixels (1280 * 720 = 921,600)
-    entry[64..68].copy_from_slice(&(1280u32 * 720u32).to_be_bytes());
+    // offset 48..64 (16B = 8 x u16): Quality Histogram -> 1 receiver at quality level 7
+    entry[60..62].copy_from_slice(&1u16.to_be_bytes());
+    // offset 64..68 (4B): Max Number of Pixels (1920 * 1080 = 2,073,600)
+    entry[64..68].copy_from_slice(&(1920u32 * 1080u32).to_be_bytes());
     pkt.extend_from_slice(&entry);
 
     debug_assert_eq!(pkt.len(), 124);
@@ -1865,6 +2057,7 @@ impl SrtpRtcpBridge {
         quality: Arc<AdaptiveVideoQuality>,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-srtp-rtcp-bridge");
+        crate::pipeline::install_bus_drain_handler(&pipeline, "sfb-srtp-rtcp-bridge");
 
         let rtcp_caps = gst::Caps::builder("application/x-rtcp").build();
         let appsrc = gst::ElementFactory::make("appsrc")
@@ -1872,6 +2065,9 @@ impl SrtpRtcpBridge {
             .property("caps", &rtcp_caps)
             .build()
             .map_err(|_| MediaError::MissingElement("appsrc".into()))?;
+        if let Ok(app_src) = appsrc.clone().downcast::<gst_app::AppSrc>() {
+            crate::pipeline::configure_live_appsrc(&app_src, 32, 64 * 1024);
+        }
 
         let srtpenc = gst::ElementFactory::make("srtpenc")
             .property("key", gst::Buffer::from_slice(cfg.local_key))

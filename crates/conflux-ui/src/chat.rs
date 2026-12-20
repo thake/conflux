@@ -238,6 +238,33 @@ pub(crate) fn make_chat_bubble(sender: &str, text: &str, time_str: &str, is_self
     bubble
 }
 
+/// Maximum number of chat bubbles / system dividers kept in the GTK `ListBox` so multi-hour
+/// meetings never grow the GTK widget tree without bound.
+pub const MAX_CHAT_ROWS: usize = 500;
+
+/// Appends `row` to `chat_list` and evicts the oldest leading rows whenever the total row count
+/// exceeds `max_rows`.
+pub(crate) fn append_chat_row_capped(
+    chat_list: &gtk4::ListBox,
+    row: &impl gtk4::prelude::IsA<gtk4::Widget>,
+    max_rows: usize,
+) {
+    chat_list.append(row);
+    let mut count = 0usize;
+    let mut child = chat_list.first_child();
+    while let Some(w) = child {
+        count += 1;
+        child = w.next_sibling();
+    }
+    while count > max_rows {
+        let Some(first) = chat_list.first_child() else {
+            break;
+        };
+        chat_list.remove(&first);
+        count -= 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

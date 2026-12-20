@@ -58,6 +58,9 @@ impl LayoutMode {
 #[derive(Clone)]
 pub(crate) struct RemoteTileData {
     pub(crate) ssrc: u32,
+    /// Optional WebRTC SDP `mid` (set for LiveKit / BBB / CMS WebRTC tracks so the stage
+    /// can report rendered tile dimensions for receive-side simulcast / Adaptive Stream).
+    pub(crate) mid: Option<String>,
     pub(crate) label: String,
     pub(crate) paintable: gdk::Paintable,
 }
@@ -87,6 +90,7 @@ pub(crate) enum UiMsg {
     GalleryStreamAdded(RemoteVideoStream),
     GalleryStreamLabeledAdded {
         stream: RemoteVideoStream,
+        mid: Option<String>,
         label: String,
     },
     GalleryStreamRemoved(u32),
@@ -195,6 +199,7 @@ pub(crate) struct MediaState {
     pub(crate) screen_audio_active: bool,
     pub(crate) webrtc_video_codec: conflux_media::VideoCodec,
     pub(crate) webrtc_simulcast_rids: Vec<String>,
+    pub(crate) last_viewport_reports: HashMap<String, (u32, u32, bool, u32)>,
     pub(crate) webrtc_audio_rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) webrtc_speaker_muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) webrtc_speaker_dev_tx: Option<tokio::sync::watch::Sender<Option<String>>>,
@@ -208,6 +213,93 @@ pub(crate) struct MediaState {
 }
 
 impl MediaState {
+    pub(crate) fn new_headless() -> Self {
+        Self {
+            audio: None,
+            srtp_audio: None,
+            srtp_video_rx: None,
+            remote_tiles: Vec::new(),
+            roster_participants: Vec::new(),
+            layout_mode: LayoutMode::Gallery,
+            pinned_ssrcs: Vec::new(),
+            hide_self_view: false,
+            hide_non_video: false,
+            hide_whiteboard: false,
+            screen_popped_out: false,
+            popout_window: None,
+            presenter_window: None,
+            srtp_video_tx: None,
+            srtp_video_quality: None,
+            video_tx_port: None,
+            video_payload_type: 96,
+            sdp_version: 1,
+            av_started: false,
+            app_sharing_started: false,
+            rdp_active: false,
+            rdp_task: None,
+            local_audio_port: 54300,
+            local_srtp_key: SrtpKeyMaterial::generate(),
+            local_video_srtp_key: SrtpKeyMaterial::generate(),
+            video: None,
+            screencast: None,
+            screen_capture: None,
+            fake_screen_sharing: false,
+            selected_mic: None,
+            selected_speaker: None,
+            selected_camera: None,
+            audio_endpoint: None,
+            prejoin_join_muted: true,
+            prejoin_cam_wanted: false,
+            unread_chat_count: 0,
+            active_speaker_name: None,
+            connected_since: None,
+            prejoin_video: None,
+            mic_monitor: None,
+            screen_zoom: 1.0,
+            rdp_resolution: None,
+            ptt_active: false,
+            typing_users: HashMap::new(),
+            raised_hands: std::collections::HashSet::new(),
+            last_typing_sent: None,
+            last_media_detail: "Not connected".into(),
+            background_effect: conflux_media::new_shared_background_effect(
+                conflux_media::BackgroundEffect::Off,
+            ),
+            audio_dsp: conflux_media::new_shared_audio_processing(
+                conflux_media::AudioProcessingConfig::default(),
+            ),
+            webrtc_echo_probe: None,
+            settings: UserSettings::default(),
+            persist_settings: false,
+            webrtc_outbound_tx: None,
+            webrtc_cmd_tx: None,
+            webrtc_keyframe_flag: None,
+            webrtc_screen_keyframe_flag: None,
+            webrtc_quality: None,
+            notification_test_log: Vec::new(),
+            webrtc_mic: None,
+            webrtc_video_tx: None,
+            webrtc_screen_tx: None,
+            webrtc_screen_audio_mode: conflux_core::ScreenAudioMode::DedicatedTrack,
+            webrtc_screen_audio_tx: None,
+            screen_audio_capture: None,
+            screen_audio_active: false,
+            webrtc_video_codec: conflux_media::VideoCodec::Vp8,
+            webrtc_simulcast_rids: Vec::new(),
+            last_viewport_reports: HashMap::new(),
+            webrtc_audio_rx_packets: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            webrtc_speaker_muted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            webrtc_speaker_dev_tx: None,
+            webrtc_rx_task: None,
+            webrtc_speakers_task: None,
+            webrtc_media_started: false,
+            stage_is_whiteboard: false,
+            breakout_timers: Vec::new(),
+            breakout_active_name: None,
+            breakout_active_deadline: None,
+        }
+    }
+
     /// Starts desktop / system audio capture for the active screen share if enabled in settings.
     ///
     /// - Dedicated-track protocols (BBB 4.0 LiveKit, Standalone LiveKit, BBB 3.0 SFU): starts a
@@ -483,7 +575,10 @@ pub(crate) fn hot_switch_camera_device(
         && let Some(outbound_tx) = m.webrtc_outbound_tx.clone()
     {
         m.webrtc_video_tx = None;
-        let sim_specs = m.desired_webcam_simulcast_specs(640, 480, 20);
+        let preset = conflux_media::camera_resolution_preset();
+        let (cw, ch) = preset.dimensions();
+        let cfps = preset.fps();
+        let sim_specs = m.desired_webcam_simulcast_specs(cw, ch, cfps);
         match WebRtcVideoSender::start_with_simulcast(
             conflux_media::VideoSource::Webcam,
             outbound_tx,
@@ -492,9 +587,9 @@ pub(crate) fn hot_switch_camera_device(
             &sim_specs,
             m.selected_camera.as_deref(),
             Some(std::sync::Arc::clone(&m.background_effect)),
-            640,
-            480,
-            20,
+            cw,
+            ch,
+            cfps,
         ) {
             Ok(vtx) => {
                 if let Some(ref kf) = m.webrtc_keyframe_flag {

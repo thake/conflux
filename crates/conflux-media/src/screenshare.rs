@@ -92,42 +92,58 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
         .await
         .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
 
-    proxy
-        .select_sources(
-            &session,
-            CursorMode::Embedded,
-            SourceType::Monitor | SourceType::Window,
-            false,
-            None,
-            PersistMode::DoNot,
-        )
-        .await
-        .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
+    let acquire = async {
+        proxy
+            .select_sources(
+                &session,
+                CursorMode::Embedded,
+                SourceType::Monitor | SourceType::Window,
+                false,
+                None,
+                PersistMode::DoNot,
+            )
+            .await
+            .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
 
-    let response = proxy
-        .start(&session, None)
-        .await
-        .map_err(|e| MediaError::ScreenCast(e.to_string()))?
-        .response()
-        .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
+        let response = proxy
+            .start(&session, None)
+            .await
+            .map_err(|e| MediaError::ScreenCast(e.to_string()))?
+            .response()
+            .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
 
-    let stream = response
-        .streams()
-        .first()
-        .ok_or_else(|| MediaError::ScreenCast("no screen/window stream selected".into()))?;
-    let node_id = stream.pipe_wire_node_id();
-    let (width, height) = compute_share_dimensions(stream.size());
+        let stream = response
+            .streams()
+            .first()
+            .ok_or_else(|| MediaError::ScreenCast("no screen/window stream selected".into()))?;
+        let node_id = stream.pipe_wire_node_id();
+        let (width, height) = compute_share_dimensions(stream.size());
+        let portal_size = stream.size();
 
-    let pipewire_fd = proxy
-        .open_pipe_wire_remote(&session)
-        .await
-        .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
+        let pipewire_fd = proxy
+            .open_pipe_wire_remote(&session)
+            .await
+            .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
+
+        Ok::<_, MediaError>((pipewire_fd, node_id, width, height, portal_size))
+    }
+    .await;
+
+    let (pipewire_fd, node_id, width, height, portal_size) = match acquire {
+        Ok(vals) => vals,
+        Err(err) => {
+            // Explicitly close the portal session on any early error or user cancellation so
+            // xdg-desktop-portal does not leak a dangling ScreenCast session.
+            let _ = session.close().await;
+            return Err(err);
+        }
+    };
 
     info!(
         node_id,
         width,
         height,
-        portal_size = ?stream.size(),
+        ?portal_size,
         "Wayland ScreenCast PipeWire stream acquired"
     );
     Ok(ScreenCastSession {

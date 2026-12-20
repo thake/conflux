@@ -8,7 +8,8 @@ use crate::protocol::{CoreError, CoreResult};
 use crate::resilience::{MediaHealthDecision, ResilientOutboundPump, evaluate_webrtc_health};
 use conflux_livekit::{
     LiveKitClient, LiveKitEvent, LiveKitJoinInfo, LiveKitSimulcastLayer, LiveKitTarget,
-    LiveKitTrackInfo, LiveKitTrackKind, LiveKitTrackSource,
+    LiveKitTrackInfo, LiveKitTrackKind, LiveKitTrackSettings, LiveKitTrackSource,
+    LiveKitVideoQuality,
 };
 use conflux_media::webrtc::{
     WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcOutboundSample, WebRtcPeer,
@@ -21,6 +22,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tracing::{debug, info, warn};
+
+/// Maximum queued remote trickle ICE candidates retained per PeerConnection before SDP bind.
+pub const MAX_PENDING_TRICKLE_CANDIDATES: usize = 128;
+
+/// Cached `(width, height, visible, priority)` receive-side viewport preference for a remote video `mid`.
+type ViewportSpec = (u32, u32, bool, u32);
 
 #[derive(Debug, Clone)]
 struct PublishVideoParams {
@@ -48,6 +55,14 @@ pub struct LiveKitSession {
     screen_video_track: Arc<Mutex<Option<(LiveKitTrackInfo, String)>>>,
     screen_audio_track: Arc<Mutex<Option<(LiveKitTrackInfo, String)>>>,
     pending_pub_candidates: Arc<Mutex<Vec<String>>>,
+    pending_sub_candidates: Arc<Mutex<Vec<String>>>,
+    track_labels: Arc<RwLock<HashMap<String, String>>>,
+    mid_labels: Arc<RwLock<HashMap<String, String>>>,
+    track_to_mid: Arc<Mutex<HashMap<String, String>>>,
+    mid_to_track_sid: Arc<Mutex<HashMap<String, String>>>,
+    desired_viewports: Arc<Mutex<HashMap<String, ViewportSpec>>>,
+    participant_video_tracks: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    participant_audio_tracks: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     inbound_media_tx: broadcast::Sender<WebRtcInboundSample>,
     keyframe_requested: Arc<AtomicBool>,
     screen_keyframe_requested: Arc<AtomicBool>,
@@ -82,15 +97,24 @@ impl LiveKitSession {
             Arc::new(RwLock::new(HashMap::new()));
         let track_to_mid: Arc<Mutex<HashMap<String, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let mid_to_track_sid: Arc<Mutex<HashMap<String, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let desired_viewports: Arc<Mutex<HashMap<String, ViewportSpec>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let participant_video_tracks: Arc<Mutex<HashMap<String, HashSet<String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let participant_audio_tracks: Arc<Mutex<HashMap<String, HashSet<String>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let muted_video_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let active_video_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let active_audio_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         {
             let mut tl = track_labels.write().await;
             let mut pvt = participant_video_tracks.lock().await;
+            let mut pat = participant_audio_tracks.lock().await;
             for p in &join_info.other_participants {
-                let entry = pvt.entry(p.sid.clone()).or_default();
+                let v_entry = pvt.entry(p.sid.clone()).or_default();
+                let a_entry = pat.entry(p.sid.clone()).or_default();
                 for t in &p.tracks {
                     let lbl = if t.source == LiveKitTrackSource::ScreenShare {
                         format!("{} (Screen Share)", p.name)
@@ -98,8 +122,14 @@ impl LiveKitSession {
                         p.name.clone()
                     };
                     tl.insert(t.sid.clone(), lbl);
-                    if t.kind == LiveKitTrackKind::Video {
-                        entry.insert(t.sid.clone());
+                    match t.kind {
+                        LiveKitTrackKind::Video => {
+                            v_entry.insert(t.sid.clone());
+                        }
+                        LiveKitTrackKind::Audio => {
+                            a_entry.insert(t.sid.clone());
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -115,9 +145,13 @@ impl LiveKitSession {
         let track_labels_bg = Arc::clone(&track_labels);
         let mid_labels_bg = Arc::clone(&mid_labels);
         let track_to_mid_bg = Arc::clone(&track_to_mid);
+        let mid_to_track_bg = Arc::clone(&mid_to_track_sid);
+        let desired_vp_bg = Arc::clone(&desired_viewports);
         let pvt_bg = Arc::clone(&participant_video_tracks);
+        let pat_bg = Arc::clone(&participant_audio_tracks);
         let muted_mids_bg = Arc::clone(&muted_video_mids);
         let active_mids_bg = Arc::clone(&active_video_mids);
+        let active_audio_bg = Arc::clone(&active_audio_mids);
         let signal_task = tokio::spawn(async move {
             loop {
                 let ev = match rx.recv().await {
@@ -130,14 +164,21 @@ impl LiveKitSession {
                 };
                 match ev {
                     LiveKitEvent::ParticipantUpdated(p) => {
-                        let mut ended_to_emit: Vec<String> = Vec::new();
+                        let mut video_ended_to_emit: Vec<String> = Vec::new();
+                        let mut audio_ended_to_emit: Vec<String> = Vec::new();
                         {
                             let mut tl = track_labels_bg.write().await;
                             let mut ml = mid_labels_bg.write().await;
                             let mut t2m = track_to_mid_bg.lock().await;
+                            let mut m2t = mid_to_track_bg.lock().await;
+                            let mut dvp = desired_vp_bg.lock().await;
                             let mut pvt = pvt_bg.lock().await;
+                            let mut pat = pat_bg.lock().await;
                             let mut muted_mids = muted_mids_bg.lock().await;
+                            let mut active_v = active_mids_bg.lock().await;
+                            let mut active_a = active_audio_bg.lock().await;
                             let mut current_video_sids = HashSet::new();
+                            let mut current_audio_sids = HashSet::new();
                             for t in &p.tracks {
                                 let lbl = if t.source == LiveKitTrackSource::ScreenShare {
                                     format!("{} (Screen Share)", p.name)
@@ -148,81 +189,158 @@ impl LiveKitSession {
                                 if let Some(mid) = t2m.get(&t.sid) {
                                     ml.insert(mid.clone(), lbl);
                                 }
-                                if t.kind == LiveKitTrackKind::Video {
-                                    current_video_sids.insert(t.sid.clone());
-                                    if let Some(mid) = t2m.get(&t.sid) {
-                                        if t.muted {
-                                            if muted_mids.insert(mid.clone()) {
-                                                ended_to_emit.push(mid.clone());
+                                match t.kind {
+                                    LiveKitTrackKind::Video => {
+                                        current_video_sids.insert(t.sid.clone());
+                                        if let Some(mid) = t2m.get(&t.sid) {
+                                            if t.muted {
+                                                if muted_mids.insert(mid.clone()) {
+                                                    video_ended_to_emit.push(mid.clone());
+                                                }
+                                            } else {
+                                                muted_mids.remove(mid);
                                             }
-                                        } else {
-                                            muted_mids.remove(mid);
                                         }
                                     }
+                                    LiveKitTrackKind::Audio => {
+                                        current_audio_sids.insert(t.sid.clone());
+                                    }
+                                    _ => {}
                                 }
                             }
                             if let Some(prev_sids) =
                                 pvt.insert(p.sid.clone(), current_video_sids.clone())
                             {
                                 for removed_sid in prev_sids.difference(&current_video_sids) {
+                                    tl.remove(removed_sid);
                                     if let Some(mid) = t2m.remove(removed_sid) {
+                                        active_v.remove(&mid);
+                                        m2t.remove(&mid);
+                                        dvp.remove(&mid);
                                         ml.remove(&mid);
                                         muted_mids.remove(&mid);
-                                        ended_to_emit.push(mid);
+                                        video_ended_to_emit.push(mid);
+                                    }
+                                }
+                            }
+                            if let Some(prev_audio_sids) =
+                                pat.insert(p.sid.clone(), current_audio_sids.clone())
+                            {
+                                for removed_sid in prev_audio_sids.difference(&current_audio_sids) {
+                                    tl.remove(removed_sid);
+                                    if let Some(mid) = t2m.remove(removed_sid) {
+                                        active_a.remove(&mid);
+                                        m2t.remove(&mid);
+                                        ml.remove(&mid);
+                                        audio_ended_to_emit.push(mid);
                                     }
                                 }
                             }
                         }
-                        for mid in ended_to_emit {
+                        for mid in video_ended_to_emit {
                             let _ = inbound_tx_bg.send(WebRtcInboundSample::video_ended(mid));
+                        }
+                        for mid in audio_ended_to_emit {
+                            let _ = inbound_tx_bg.send(WebRtcInboundSample::audio_ended(mid));
                         }
                     }
                     LiveKitEvent::ParticipantLeft { sid } => {
-                        let mut ended_to_emit: Vec<String> = Vec::new();
+                        let mut video_ended_to_emit: Vec<String> = Vec::new();
+                        let mut audio_ended_to_emit: Vec<String> = Vec::new();
                         {
+                            let mut tl = track_labels_bg.write().await;
                             let mut ml = mid_labels_bg.write().await;
                             let mut t2m = track_to_mid_bg.lock().await;
+                            let mut m2t = mid_to_track_bg.lock().await;
+                            let mut dvp = desired_vp_bg.lock().await;
                             let mut pvt = pvt_bg.lock().await;
+                            let mut pat = pat_bg.lock().await;
                             let mut muted_mids = muted_mids_bg.lock().await;
-                            let mut active = active_mids_bg.lock().await;
+                            let mut active_v = active_mids_bg.lock().await;
+                            let mut active_a = active_audio_bg.lock().await;
                             if let Some(sids) = pvt.remove(&sid) {
                                 for track_sid in sids {
+                                    tl.remove(&track_sid);
                                     if let Some(mid) = t2m.remove(&track_sid) {
-                                        active.remove(&mid);
+                                        active_v.remove(&mid);
+                                        m2t.remove(&mid);
+                                        dvp.remove(&mid);
                                         ml.remove(&mid);
                                         muted_mids.remove(&mid);
-                                        ended_to_emit.push(mid);
+                                        video_ended_to_emit.push(mid);
+                                    }
+                                }
+                            }
+                            if let Some(audio_sids) = pat.remove(&sid) {
+                                for track_sid in audio_sids {
+                                    tl.remove(&track_sid);
+                                    if let Some(mid) = t2m.remove(&track_sid) {
+                                        active_a.remove(&mid);
+                                        m2t.remove(&mid);
+                                        ml.remove(&mid);
+                                        audio_ended_to_emit.push(mid);
                                     }
                                 }
                             }
                         }
-                        for mid in ended_to_emit {
+                        for mid in video_ended_to_emit {
                             let _ = inbound_tx_bg.send(WebRtcInboundSample::video_ended(mid));
+                        }
+                        for mid in audio_ended_to_emit {
+                            let _ = inbound_tx_bg.send(WebRtcInboundSample::audio_ended(mid));
                         }
                     }
                     LiveKitEvent::OfferReceived { sdp, id } => {
-                        // Parse video mids, msid track IDs, and inactive transitions from LiveKit's offer
-                        let (parsed_mids, inactive_mids) = parse_livekit_video_mids(&sdp);
+                        // Parse active & inactive video AND audio mids from LiveKit's Subscriber SDP offer
+                        let (parsed_video, inactive_video, parsed_audio, inactive_audio) =
+                            parse_livekit_mids(&sdp);
+                        let mut newly_added_tracks: Vec<(String, String)> = Vec::new();
                         {
                             let tl = track_labels_bg.read().await;
                             let mut ml = mid_labels_bg.write().await;
                             let mut t2m = track_to_mid_bg.lock().await;
+                            let mut m2t = mid_to_track_bg.lock().await;
+                            let mut dvp = desired_vp_bg.lock().await;
                             let mut muted_mids = muted_mids_bg.lock().await;
-                            let mut active = active_mids_bg.lock().await;
-                            for (mid, track_id) in parsed_mids {
-                                active.insert(mid.clone());
+                            let mut active_v = active_mids_bg.lock().await;
+                            let mut active_a = active_audio_bg.lock().await;
+                            for (mid, track_id) in parsed_video {
+                                let is_new = active_v.insert(mid.clone());
                                 t2m.insert(track_id.clone(), mid.clone());
+                                m2t.insert(mid.clone(), track_id.clone());
+                                if is_new {
+                                    newly_added_tracks.push((mid.clone(), track_id.clone()));
+                                }
                                 if let Some(lbl) = tl.get(&track_id) {
                                     ml.insert(mid, lbl.clone());
                                 }
                             }
-                            for ended_mid in inactive_mids {
-                                if active.remove(&ended_mid) {
+                            for (mid, track_id) in parsed_audio {
+                                active_a.insert(mid.clone());
+                                t2m.insert(track_id.clone(), mid.clone());
+                                m2t.insert(mid.clone(), track_id.clone());
+                                if let Some(lbl) = tl.get(&track_id) {
+                                    ml.insert(mid, lbl.clone());
+                                }
+                            }
+                            for ended_mid in inactive_video {
+                                if active_v.remove(&ended_mid) {
                                     ml.remove(&ended_mid);
+                                    m2t.remove(&ended_mid);
+                                    dvp.remove(&ended_mid);
                                     muted_mids.remove(&ended_mid);
                                     t2m.retain(|_, m| m != &ended_mid);
                                     let _ = inbound_tx_bg
                                         .send(WebRtcInboundSample::video_ended(ended_mid));
+                                }
+                            }
+                            for ended_mid in inactive_audio {
+                                if active_a.remove(&ended_mid) {
+                                    ml.remove(&ended_mid);
+                                    m2t.remove(&ended_mid);
+                                    t2m.retain(|_, m| m != &ended_mid);
+                                    let _ = inbound_tx_bg
+                                        .send(WebRtcInboundSample::audio_ended(ended_mid));
                                 }
                             }
                         }
@@ -280,6 +398,29 @@ impl LiveKitSession {
                                 );
                                 if let Err(e) = client_bg.send_answer(&answer_sdp, id).await {
                                     warn!(error = %e, "Failed to send LiveKit Subscriber Answer");
+                                } else if !newly_added_tracks.is_empty() {
+                                    // With `adaptive_stream=1`, LiveKit starts subscribed video tracks
+                                    // waiting for initial viewport dimensions. Send any UI-reported
+                                    // viewport immediately, or default to unpaused 1280x720 HIGH until
+                                    // the UI layout narrows individual tiles (e.g. filmstrip thumbnails).
+                                    let dvp = desired_vp_bg.lock().await.clone();
+                                    for (mid, track_sid) in newly_added_tracks {
+                                        let settings =
+                                            if let Some(&(w, h, vis, prio)) = dvp.get(&mid) {
+                                                build_track_settings(track_sid, w, h, vis, prio)
+                                            } else {
+                                                build_track_settings(track_sid, 1280, 720, true, 0)
+                                            };
+                                        if let Err(e) =
+                                            client_bg.update_track_settings(&settings).await
+                                        {
+                                            debug!(
+                                                error = %e,
+                                                %mid,
+                                                "Initial Adaptive Stream UpdateTrackSettings failed"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -304,11 +445,17 @@ impl LiveKitSession {
                         if let Some(handle) = slot.lock().await.as_ref() {
                             let _ = handle.add_remote_candidate(candidate).await;
                         } else {
-                            pending.lock().await.push(candidate);
+                            let mut q = pending.lock().await;
+                            if q.len() >= MAX_PENDING_TRICKLE_CANDIDATES {
+                                q.remove(0);
+                            }
+                            q.push(candidate);
                         }
                     }
                     LiveKitEvent::Disconnected { reason } => {
                         debug!(%reason, "LiveKit session disconnected");
+                        pending_pub_bg.lock().await.clear();
+                        pending_sub_bg.lock().await.clear();
                         break;
                     }
                     _ => {}
@@ -335,6 +482,14 @@ impl LiveKitSession {
             screen_video_track: Arc::new(Mutex::new(None)),
             screen_audio_track: Arc::new(Mutex::new(None)),
             pending_pub_candidates,
+            pending_sub_candidates,
+            track_labels,
+            mid_labels,
+            track_to_mid,
+            mid_to_track_sid,
+            desired_viewports,
+            participant_video_tracks,
+            participant_audio_tracks,
             inbound_media_tx,
             keyframe_requested: Arc::new(AtomicBool::new(false)),
             screen_keyframe_requested: Arc::new(AtomicBool::new(false)),
@@ -403,6 +558,47 @@ impl LiveKitSession {
         if let Some(sid) = self.cam_track_sid.lock().await.clone() {
             let _ = self.client.mute_track(&sid, !active).await;
         }
+    }
+
+    /// Sends receive-side Adaptive Stream / simulcast layer preferences (`UpdateTrackSettings`)
+    /// for the subscribed remote video track mapped to `mid`. Deduplicates identical viewport
+    /// reports so layout rebuilds without dimension changes never spam signaling.
+    pub async fn set_remote_video_viewport(
+        &self,
+        mid: &str,
+        width: u32,
+        height: u32,
+        visible: bool,
+        priority: u32,
+    ) -> CoreResult<bool> {
+        let key = (width, height, visible, priority);
+        {
+            let mut dvp = self.desired_viewports.lock().await;
+            if dvp.get(mid).copied() == Some(key) {
+                return Ok(false);
+            }
+            dvp.insert(mid.to_string(), key);
+        }
+        let track_sid = self.mid_to_track_sid.lock().await.get(mid).cloned();
+        let Some(track_sid) = track_sid else {
+            return Ok(false);
+        };
+        let settings = build_track_settings(track_sid.clone(), width, height, visible, priority);
+        debug!(
+            %mid,
+            %track_sid,
+            width = settings.width,
+            height = settings.height,
+            disabled = settings.disabled,
+            quality = ?settings.quality,
+            priority = settings.priority,
+            "Sending LiveKit receive-side simulcast UpdateTrackSettings"
+        );
+        self.client
+            .update_track_settings(&settings)
+            .await
+            .map_err(|e| CoreError::Media(e.to_string()))?;
+        Ok(true)
     }
 
     /// Returns `true` if `sid` matches our currently active local microphone track SID.
@@ -1053,26 +1249,114 @@ impl Drop for LiveKitSession {
     }
 }
 
-/// Parses active `(mid, track_sid)` pairs and newly `a=inactive` video `mid`s from a LiveKit Subscriber SDP offer.
-fn parse_livekit_video_mids(sdp: &str) -> (Vec<(String, String)>, Vec<String>) {
-    let mut active = Vec::new();
-    let mut inactive = Vec::new();
-    let mut in_video = false;
+fn build_track_settings(
+    track_sid: String,
+    width: u32,
+    height: u32,
+    visible: bool,
+    priority: u32,
+) -> LiveKitTrackSettings {
+    let disabled = !visible || width == 0 || height == 0;
+    let quality = LiveKitVideoQuality::for_viewport(width, height, visible);
+    let fps = match quality {
+        LiveKitVideoQuality::Off => 0,
+        LiveKitVideoQuality::Low => 15,
+        LiveKitVideoQuality::Medium => 24,
+        LiveKitVideoQuality::High => 30,
+    };
+    LiveKitTrackSettings {
+        track_sids: vec![track_sid],
+        disabled,
+        width: if disabled { 0 } else { width },
+        height: if disabled { 0 } else { height },
+        quality,
+        fps,
+        priority,
+    }
+}
+
+/// Snapshot of internal map sizes for memory-leak / churn regression testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveKitSessionStateCounts {
+    pub track_labels: usize,
+    pub mid_labels: usize,
+    pub track_to_mid: usize,
+    pub mid_to_track_sid: usize,
+    pub desired_viewports: usize,
+    pub participant_video_tracks: usize,
+    pub participant_audio_tracks: usize,
+    pub pending_pub_candidates: usize,
+    pub pending_sub_candidates: usize,
+}
+
+impl LiveKitSession {
+    /// Returns live counts of all internal tracking maps/queues for churn-leak verification.
+    pub async fn debug_state_counts(&self) -> LiveKitSessionStateCounts {
+        LiveKitSessionStateCounts {
+            track_labels: self.track_labels.read().await.len(),
+            mid_labels: self.mid_labels.read().await.len(),
+            track_to_mid: self.track_to_mid.lock().await.len(),
+            mid_to_track_sid: self.mid_to_track_sid.lock().await.len(),
+            desired_viewports: self.desired_viewports.lock().await.len(),
+            participant_video_tracks: self.participant_video_tracks.lock().await.len(),
+            participant_audio_tracks: self.participant_audio_tracks.lock().await.len(),
+            pending_pub_candidates: self.pending_pub_candidates.lock().await.len(),
+            pending_sub_candidates: self.pending_sub_candidates.lock().await.len(),
+        }
+    }
+}
+
+/// Parses active `(mid, track_sid)` pairs and `a=inactive` `mid`s for BOTH video and audio
+/// m-lines from a LiveKit Subscriber SDP offer.
+#[allow(clippy::type_complexity)]
+fn parse_livekit_mids(
+    sdp: &str,
+) -> (
+    Vec<(String, String)>,
+    Vec<String>,
+    Vec<(String, String)>,
+    Vec<String>,
+) {
+    let mut active_video = Vec::new();
+    let mut inactive_video = Vec::new();
+    let mut active_audio = Vec::new();
+    let mut inactive_audio = Vec::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SectionKind {
+        None,
+        Video,
+        Audio,
+    }
+    let mut section = SectionKind::None;
     let mut cur_mid: Option<String> = None;
     let mut cur_track: Option<String> = None;
     let mut cur_inactive = false;
 
-    let flush = |in_video: bool,
+    let flush = |section: SectionKind,
                  cur_mid: &mut Option<String>,
                  cur_track: &mut Option<String>,
                  cur_inactive: &mut bool,
-                 active: &mut Vec<(String, String)>,
-                 inactive: &mut Vec<String>| {
-        if in_video && let Some(mid) = cur_mid.take() {
-            if *cur_inactive {
-                inactive.push(mid);
-            } else if let Some(tid) = cur_track.take() {
-                active.push((mid, tid));
+                 active_video: &mut Vec<(String, String)>,
+                 inactive_video: &mut Vec<String>,
+                 active_audio: &mut Vec<(String, String)>,
+                 inactive_audio: &mut Vec<String>| {
+        if let Some(mid) = cur_mid.take() {
+            match section {
+                SectionKind::Video => {
+                    if *cur_inactive {
+                        inactive_video.push(mid);
+                    } else if let Some(tid) = cur_track.take() {
+                        active_video.push((mid, tid));
+                    }
+                }
+                SectionKind::Audio => {
+                    if *cur_inactive {
+                        inactive_audio.push(mid);
+                    } else if let Some(tid) = cur_track.take() {
+                        active_audio.push((mid, tid));
+                    }
+                }
+                SectionKind::None => {}
             }
         }
         *cur_mid = None;
@@ -1084,15 +1368,23 @@ fn parse_livekit_video_mids(sdp: &str) -> (Vec<(String, String)>, Vec<String>) {
         let line = raw.trim();
         if line.starts_with("m=") {
             flush(
-                in_video,
+                section,
                 &mut cur_mid,
                 &mut cur_track,
                 &mut cur_inactive,
-                &mut active,
-                &mut inactive,
+                &mut active_video,
+                &mut inactive_video,
+                &mut active_audio,
+                &mut inactive_audio,
             );
-            in_video = line.starts_with("m=video ");
-        } else if in_video {
+            section = if line.starts_with("m=video ") {
+                SectionKind::Video
+            } else if line.starts_with("m=audio ") {
+                SectionKind::Audio
+            } else {
+                SectionKind::None
+            };
+        } else if section != SectionKind::None {
             if let Some(m) = line.strip_prefix("a=mid:") {
                 cur_mid = Some(m.trim().to_string());
             } else if let Some(msid) = line.strip_prefix("a=msid:") {
@@ -1105,12 +1397,14 @@ fn parse_livekit_video_mids(sdp: &str) -> (Vec<(String, String)>, Vec<String>) {
         }
     }
     flush(
-        in_video,
+        section,
         &mut cur_mid,
         &mut cur_track,
         &mut cur_inactive,
-        &mut active,
-        &mut inactive,
+        &mut active_video,
+        &mut inactive_video,
+        &mut active_audio,
+        &mut inactive_audio,
     );
-    (active, inactive)
+    (active_video, inactive_video, active_audio, inactive_audio)
 }

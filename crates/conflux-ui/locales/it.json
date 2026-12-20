@@ -177,5 +177,7 @@
   "settings.share_screen_audio_tooltip": "Includi l’audio del desktop e delle applicazioni con la condivisione schermo (continua anche a microfono silenziato)",
   "presenter.screen_audio_tooltip": "Attiva o disattiva l’audio dello schermo condiviso",
   "settings.simulcast_enabled": "Video simulcast multistrato (riunioni SFU)",
-  "settings.simulcast_enabled_tooltip": "Codifica simultaneamente i livelli q / h / f nelle riunioni LiveKit e BBB 4.0, sospendendo automaticamente i livelli superiori su reti lente"
+  "settings.simulcast_enabled_tooltip": "Codifica simultaneamente i livelli q / h / f nelle riunioni LiveKit e BBB 4.0, sospendendo automaticamente i livelli superiori su reti lente",
+  "settings.camera_resolution": "Risoluzione fotocamera in uscita",
+  "settings.camera_resolution_tooltip": "Risoluzione target della fotocamera su tutti i protocolli (360p, 480p, 720p HD, 1080p Full HD); i livelli simulcast si adattano automaticamente"
 }

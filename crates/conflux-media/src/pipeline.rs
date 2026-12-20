@@ -11,6 +11,20 @@
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+
+/// Configures a live `appsrc` with bounded downstream-leaky backpressure so a stalled downstream
+/// decoder or sink drops stale buffers instead of growing memory without bound.
+pub(crate) fn configure_live_appsrc(appsrc: &gst_app::AppSrc, max_buffers: u64, max_bytes: u64) {
+    appsrc.set_block(false);
+    appsrc.set_max_bytes(max_bytes);
+    if appsrc.has_property("max-buffers", None) {
+        appsrc.set_property("max-buffers", max_buffers);
+    }
+    if appsrc.has_property("leaky-type", None) {
+        appsrc.set_property_from_str("leaky-type", "downstream");
+    }
+}
 
 /// RAII guard that resets `pipeline` to `gst::State::Null` if dropped before [`Self::disarm`].
 pub(crate) struct PipelineStartGuard<'a> {

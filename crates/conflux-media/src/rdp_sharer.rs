@@ -84,6 +84,8 @@ impl ScreenCaptureSource {
         let pipeline = elem.downcast::<gst::Pipeline>().map_err(|_| {
             MediaError::Pipeline("screen capture pipeline is not a gst::Pipeline".into())
         })?;
+        let start_guard =
+            crate::pipeline::PipelineStartGuard::new(&pipeline, "sfb-rdp-screen-capture");
 
         let sink = pipeline
             .by_name("sink")
@@ -102,8 +104,10 @@ impl ScreenCaptureSource {
                     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
                     let expected = (w * h * 4) as usize;
-                    if map.len() >= expected {
-                        let _ = tx.try_send(RdpFrame {
+                    if map.len() >= expected
+                        && let Ok(permit) = tx.try_reserve()
+                    {
+                        permit.send(RdpFrame {
                             width: w,
                             height: h,
                             rgba: map[..expected].to_vec(),
@@ -117,6 +121,7 @@ impl ScreenCaptureSource {
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| MediaError::Pipeline(format!("failed to start screen capture: {e}")))?;
+        start_guard.disarm();
         info!(
             width,
             height, "Started RGBA screen capture pipeline for RDP sharing"
@@ -423,12 +428,20 @@ pub fn spawn_rdp_sharer(
                 // Frame ironrdp-server's outgoing PDUs so each PDU is delivered atomically
                 // into xdata_tx without interleaving with our 16bpp Fast-Path Bitmap PDUs.
                 let tx_bridge = tokio::task::spawn_local(async move {
+                    const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
                     let mut buf = vec![0u8; 32 * 1024];
                     let mut pending = Vec::<u8>::with_capacity(64 * 1024);
                     loop {
                         match bridge_rx.read(&mut buf).await {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
+                                if pending.len().saturating_add(n) > MAX_PENDING_BYTES {
+                                    warn!(
+                                        pending_bytes = pending.len(),
+                                        "Oversized RDP sharer TX framing buffer (>16 MiB); closing bridge"
+                                    );
+                                    break;
+                                }
                                 pending.extend_from_slice(&buf[..n]);
                                 let mut pos = 0usize;
                                 while let Ok(Some(info)) = ironrdp::pdu::find_size(&pending[pos..])
@@ -445,6 +458,9 @@ pub fn spawn_rdp_sharer(
                                 if pos > 0 {
                                     if pos >= pending.len() {
                                         pending.clear();
+                                        if pending.capacity() > 256 * 1024 {
+                                            pending.shrink_to(64 * 1024);
+                                        }
                                     } else {
                                         pending.drain(..pos);
                                     }

@@ -49,6 +49,7 @@ struct MockShared {
     cfg: LiveKitMockConfig,
     connections: AtomicUsize,
     received_offers: tokio::sync::Mutex<Vec<String>>,
+    received_track_settings: tokio::sync::Mutex<Vec<crate::LiveKitTrackSettings>>,
 }
 
 pub struct LiveKitMockServer {
@@ -74,6 +75,10 @@ impl LiveKitMockServer {
         self.shared.received_offers.lock().await.clone()
     }
 
+    pub async fn received_track_settings(&self) -> Vec<crate::LiveKitTrackSettings> {
+        self.shared.received_track_settings.lock().await.clone()
+    }
+
     pub fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -97,6 +102,7 @@ pub async fn start_livekit_mock_server(
         cfg: config.clone(),
         connections: AtomicUsize::new(0),
         received_offers: tokio::sync::Mutex::new(Vec::new()),
+        received_track_settings: tokio::sync::Mutex::new(Vec::new()),
     });
     let app = Router::new()
         .route("/rtc", get(livekit_rtc_ws))
@@ -305,6 +311,21 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
                         .send(WsMessage::Binary(unpub_resp.encode_to_vec().into()))
                         .await;
                 }
+            }
+            lk::signal_request::Message::TrackSetting(ts) => {
+                shared
+                    .received_track_settings
+                    .lock()
+                    .await
+                    .push(crate::LiveKitTrackSettings {
+                        track_sids: ts.track_sids,
+                        disabled: ts.disabled,
+                        width: ts.width,
+                        height: ts.height,
+                        quality: crate::LiveKitVideoQuality::from_proto(ts.quality),
+                        fps: ts.fps,
+                        priority: ts.priority,
+                    });
             }
             lk::signal_request::Message::Leave(_) => break,
             _ => {}

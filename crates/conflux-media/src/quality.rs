@@ -2,7 +2,119 @@
 //! for BBB 3.0 SFU, BBB 4.0 LiveKit, Standalone LiveKit) and Skype for Business 2019
 //! (encrypted SDES-SRTCP Receiver Reports, REMB, and `[MS-RTP]` VSR bitrate ceilings).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+/// Outbound webcam resolution & framerate preset shared across all 5 protocols
+/// (BigBlueButton 3.0 SFU, BigBlueButton 4.0 LiveKit, Standalone LiveKit, Cisco Meeting Server,
+/// and Skype for Business 2019).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CameraResolutionPreset {
+    /// 640×360 @ 20 fps (16:9 bandwidth saver)
+    P360 = 0,
+    /// 640×480 @ 24 fps (4:3 standard definition)
+    P480 = 1,
+    /// 1280×720 @ 30 fps (16:9 HD — default across modern conferencing protocols)
+    P720 = 2,
+    /// 1920×1080 @ 30 fps (16:9 Full HD)
+    P1080 = 3,
+}
+
+impl CameraResolutionPreset {
+    pub const ALL: [Self; 4] = [Self::P360, Self::P480, Self::P720, Self::P1080];
+
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::P360 => "360p",
+            Self::P480 => "480p",
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "360p" | "low" => Self::P360,
+            "480p" | "sd" | "medium" => Self::P480,
+            "1080p" | "fhd" | "fullhd" | "full_hd" => Self::P1080,
+            _ => Self::P720,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::P360,
+            1 => Self::P480,
+            3 => Self::P1080,
+            _ => Self::P720,
+        }
+    }
+
+    pub const fn dimensions(self) -> (i32, i32) {
+        match self {
+            Self::P360 => (640, 360),
+            Self::P480 => (640, 480),
+            Self::P720 => (1280, 720),
+            Self::P1080 => (1920, 1080),
+        }
+    }
+
+    pub const fn fps(self) -> i32 {
+        match self {
+            Self::P360 => 20,
+            Self::P480 => 24,
+            Self::P720 => 30,
+            Self::P1080 => 30,
+        }
+    }
+
+    pub const fn bitrate_config(self) -> AdaptiveBitrateConfig {
+        match self {
+            Self::P360 => AdaptiveBitrateConfig {
+                min_bps: 100_000,
+                start_bps: 350_000,
+                max_bps: 750_000,
+                audio_reserve_bps: 64_000,
+            },
+            Self::P480 => AdaptiveBitrateConfig {
+                min_bps: 120_000,
+                start_bps: 550_000,
+                max_bps: 1_200_000,
+                audio_reserve_bps: 64_000,
+            },
+            Self::P720 => AdaptiveBitrateConfig {
+                min_bps: 150_000,
+                start_bps: 1_200_000,
+                max_bps: 2_500_000,
+                audio_reserve_bps: 64_000,
+            },
+            Self::P1080 => AdaptiveBitrateConfig {
+                min_bps: 200_000,
+                start_bps: 2_000_000,
+                max_bps: 4_000_000,
+                audio_reserve_bps: 64_000,
+            },
+        }
+    }
+}
+
+static CAMERA_RESOLUTION_PRESET: AtomicU8 = AtomicU8::new(CameraResolutionPreset::P720 as u8);
+
+/// Sets the process-wide preferred outbound camera resolution preset (persisted in UI settings).
+pub fn set_camera_resolution_preset(preset: CameraResolutionPreset) {
+    CAMERA_RESOLUTION_PRESET.store(preset as u8, Ordering::Relaxed);
+}
+
+/// Returns the active outbound camera resolution preset (honoring `CONFLUX_CAMERA_RESOLUTION`
+/// override when set, otherwise the UI-configured preset; defaults to `720p` `1280×720 @ 30 fps`).
+pub fn camera_resolution_preset() -> CameraResolutionPreset {
+    if let Ok(env_val) = std::env::var("CONFLUX_CAMERA_RESOLUTION")
+        && !env_val.trim().is_empty()
+    {
+        return CameraResolutionPreset::from_key(&env_val);
+    }
+    CameraResolutionPreset::from_u8(CAMERA_RESOLUTION_PRESET.load(Ordering::Relaxed))
+}
 
 /// Discrete visual quality tier derived from the current adapted video target bitrate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,9 +136,9 @@ impl VideoQualityTier {
     /// Recommended webcam framerate ceiling so low-bandwidth links preserve per-frame sharpness.
     pub fn recommended_cam_fps(self) -> i32 {
         match self {
-            Self::High => 20,
-            Self::Medium => 15,
-            Self::Low => 10,
+            Self::High => 30,
+            Self::Medium => 20,
+            Self::Low => 12,
         }
     }
 }
@@ -41,32 +153,33 @@ pub struct AdaptiveBitrateConfig {
 }
 
 impl AdaptiveBitrateConfig {
-    /// Default bounds for WebRTC VP8 webcam streams (BBB 3.0 SFU, BBB 4.0 LiveKit, LiveKit).
+    /// Default bounds for WebRTC webcam streams up to 1080p Full HD (BBB 3.0 SFU, BBB 4.0 LiveKit,
+    /// Standalone LiveKit, CMS Web Bridge 3).
     pub const fn webrtc_camera() -> Self {
         Self {
             min_bps: 120_000,
-            start_bps: 550_000,
-            max_bps: 1_500_000,
+            start_bps: 1_000_000,
+            max_bps: 4_000_000,
             audio_reserve_bps: 64_000,
         }
     }
 
-    /// Default bounds for WebRTC VP8 screen share streams.
+    /// Default bounds for WebRTC screen share streams up to 1080p Full HD.
     pub const fn webrtc_screenshare() -> Self {
         Self {
             min_bps: 200_000,
-            start_bps: 1_200_000,
-            max_bps: 2_500_000,
+            start_bps: 1_500_000,
+            max_bps: 4_000_000,
             audio_reserve_bps: 64_000,
         }
     }
 
-    /// Default bounds for Skype for Business 2019 H.264 / X-H264UC webcam streams.
+    /// Default bounds for Skype for Business 2019 H.264 / X-H264UC webcam streams up to 1080p Full HD.
     pub const fn sfb_camera() -> Self {
         Self {
             min_bps: 80_000,
-            start_bps: 250_000,
-            max_bps: 900_000,
+            start_bps: 600_000,
+            max_bps: 3_000_000,
             audio_reserve_bps: 48_000,
         }
     }
@@ -428,7 +541,7 @@ mod tests {
     #[test]
     fn bwe_reserves_audio_steps_down_immediately_and_recovers_smoothly() {
         let q = AdaptiveVideoQuality::new(AdaptiveBitrateConfig::webrtc_camera());
-        assert_eq!(q.target_bps(), 550_000);
+        assert_eq!(q.target_bps(), 1_000_000);
         assert_eq!(q.tier(), VideoQualityTier::High);
 
         // Severe congestion: 240 kbps total egress -> minus 64k audio = 176k * 0.85 = 149.6k
@@ -438,7 +551,7 @@ mod tests {
             "expected immediate drop to Low tier, got {dropped}"
         );
         assert_eq!(q.tier(), VideoQualityTier::Low);
-        assert_eq!(q.tier().recommended_cam_fps(), 10);
+        assert_eq!(q.tier().recommended_cam_fps(), 12);
 
         // Recovery to 2 Mbps: ramps up smoothly rather than jumping straight to 1.5 Mbps
         let step1 = q.on_bwe_estimate(2_000_000);
@@ -457,7 +570,7 @@ mod tests {
     fn aimd_rtcp_loss_remb_and_ms_rtp_vsr_roundtrip() {
         let q = AdaptiveVideoQuality::new(AdaptiveBitrateConfig::sfb_camera());
         let start = q.target_bps();
-        assert_eq!(start, 250_000);
+        assert_eq!(start, 600_000);
 
         // 1. Parse & apply 25% packet loss RTCP Receiver Report (fraction_lost = 64)
         let rr_loss = build_rtcp_receiver_report(999, 1001, 64, 50, 1200);
@@ -481,7 +594,7 @@ mod tests {
 
         // 2. Clean 0% loss reports recover upward
         let rr_clean = build_rtcp_receiver_report(999, 1001, 0, 50, 100);
-        for _ in 0..8 {
+        for _ in 0..10 {
             for fb in parse_rtcp_video_feedback(&rr_clean) {
                 q.on_rtcp_feedback(fb);
             }
@@ -500,24 +613,24 @@ mod tests {
             q.on_rtcp_feedback(fb);
         }
         assert!(
-            q.target_bps() <= 130_000,
+            q.target_bps() <= 140_000,
             "expected REMB backoff, got {}",
             q.target_bps()
         );
 
-        // 4. [MS-RTP] VSR parser extracts ceiling AND K=1 keyframe bit from 124-byte compound VSR packet
+        // 4. [MS-RTP] VSR parser extracts 1080p ceiling AND K=1 keyframe bit from 124-byte VSR packet
         let vsr = build_ms_rtp_vsr_rtcp(1001, 2001, 10, 1, 122);
         let parsed_vsr = parse_rtcp_video_feedback(&vsr);
         assert!(
             parsed_vsr.iter().any(|fb| matches!(
                 fb,
                 RtcpVideoFeedback::MsRtpVsr {
-                    max_bitrate_bps: 650_000,
-                    max_width: 1280,
-                    max_height: 720,
+                    max_bitrate_bps: 2_050_000,
+                    max_width: 1920,
+                    max_height: 1080,
                 }
             )),
-            "expected parsed MS-RTP VSR ceiling, got {parsed_vsr:?}"
+            "expected parsed 1080p MS-RTP VSR ceiling, got {parsed_vsr:?}"
         );
         assert!(
             parsed_vsr.contains(&RtcpVideoFeedback::KeyframeRequest),
@@ -534,6 +647,35 @@ mod tests {
         assert_eq!(
             parse_rtcp_video_feedback(&pli),
             vec![RtcpVideoFeedback::KeyframeRequest]
+        );
+    }
+
+    #[test]
+    fn camera_resolution_presets_scale_dimensions_fps_and_bitrates() {
+        assert_eq!(
+            CameraResolutionPreset::from_key("360p").dimensions(),
+            (640, 360)
+        );
+        assert_eq!(
+            CameraResolutionPreset::from_key("480p").dimensions(),
+            (640, 480)
+        );
+        assert_eq!(
+            CameraResolutionPreset::from_key("720p").dimensions(),
+            (1280, 720)
+        );
+        assert_eq!(
+            CameraResolutionPreset::from_key("1080p").dimensions(),
+            (1920, 1080)
+        );
+        assert_eq!(
+            CameraResolutionPreset::from_key("unknown"),
+            CameraResolutionPreset::P720
+        );
+        assert_eq!(CameraResolutionPreset::P1080.fps(), 30);
+        assert!(
+            CameraResolutionPreset::P1080.bitrate_config().max_bps
+                > CameraResolutionPreset::P720.bitrate_config().max_bps
         );
     }
 }

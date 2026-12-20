@@ -202,6 +202,72 @@ impl BuiltVideoEncoder {
         let mode = if self.is_hardware { "GPU" } else { "CPU" };
         format!("{} ({}, {})", self.codec.as_str(), self.element_name, mode)
     }
+
+    /// Creates a weak handle suitable for GStreamer pad probes and `AppSink` callbacks so
+    /// callbacks never form strong GObject reference cycles back to the encoder element.
+    pub fn downgrade(&self) -> WeakVideoEncoder {
+        WeakVideoEncoder {
+            element: self.element.downgrade(),
+            element_name: self.element_name.clone(),
+            codec: self.codec,
+            is_hardware: self.is_hardware,
+            bitrate_ctrl: self.bitrate_ctrl,
+        }
+    }
+}
+
+/// Weak reference counterpart to [`BuiltVideoEncoder`] for use inside GStreamer callbacks and
+/// pad probes so no strong `GstElement` reference cycle prevents encoder finalization.
+#[derive(Debug, Clone)]
+pub struct WeakVideoEncoder {
+    element: gst::glib::WeakRef<gst::Element>,
+    pub element_name: String,
+    pub codec: VideoCodec,
+    pub is_hardware: bool,
+    pub bitrate_ctrl: BitrateControl,
+}
+
+impl WeakVideoEncoder {
+    pub fn set_bitrate_bps(&self, bps: u32) {
+        let Some(element) = self.element.upgrade() else {
+            return;
+        };
+        match self.bitrate_ctrl {
+            BitrateControl::KbpsU32(prop) => {
+                let kbps = (bps / 1000).clamp(64, 12_000);
+                element.set_property(prop, kbps);
+            }
+            BitrateControl::BpsI32(prop) => {
+                let clamped = bps.clamp(64_000, 12_000_000) as i32;
+                element.set_property(prop, clamped);
+            }
+            BitrateControl::BpsU32(prop) => {
+                let clamped = bps.clamp(64_000, 12_000_000);
+                element.set_property(prop, clamped);
+            }
+        }
+    }
+
+    pub fn force_keyframe(&self) -> bool {
+        let Some(element) = self.element.upgrade() else {
+            return false;
+        };
+        if let Some(src_pad) = element.static_pad("src") {
+            let ev = gst::event::CustomUpstream::new(
+                gst::Structure::builder("GstForceKeyUnit")
+                    .field("all-headers", true)
+                    .build(),
+            );
+            src_pad.send_event(ev)
+        } else {
+            false
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        let mode = if self.is_hardware { "GPU" } else { "CPU" };
+        format!("{} ({}, {})", self.codec.as_str(), self.element_name, mode)
+    }
 }
 
 /// Constructed GStreamer video decoder together with its metadata & parser requirements.

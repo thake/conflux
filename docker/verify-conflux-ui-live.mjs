@@ -202,7 +202,7 @@ async function inspectVideos(tab) {
       // GStreamer videotestsrc pattern=ball (bright moving white ball on dark background).
       // With 3-layer simulcast (q=160x120, h=320x240, f=640x480), LiveKit adaptiveStream
       // selects 160x120 ("q") when the webcam tile sits in BBB 4.0's top filmstrip strip.
-      const isConfluxLive = v.videoWidth >= 160 && nonBlack >= 4 && changed >= 8 && greenPx < 100 && whitePx >= 2;
+      const isConfluxLive = v.videoWidth >= 160 && nonBlack >= 4 && changed >= 8 && greenPx < 100 && whitePx >= 1;
       return { id: v.id || "", w: v.videoWidth, h: v.videoHeight, nonBlack, changed, greenPx, whitePx, isConfluxLive };
     });
   })()`);

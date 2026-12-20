@@ -78,10 +78,10 @@ pub struct BbbBackend {
 
 /// Active media transport automatically selected for a BigBlueButton 3.0 or 4.0 room.
 pub enum BbbMediaTransport {
-    LiveKit(LiveKitSession),
+    LiveKit(Box<LiveKitSession>),
     Sfu {
         client: BbbSfuClient,
-        peer: WebRtcHandle,
+        peer: Box<WebRtcHandle>,
     },
 }
 
@@ -155,12 +155,15 @@ impl BbbBackend {
         let bridges = self.client.media_bridges().await;
         if bridges.uses_livekit() || self.client.livekit_connection_info().await.is_ok() {
             let session = self.connect_livekit(bind_addr).await?;
-            return Ok(BbbMediaTransport::LiveKit(session));
+            return Ok(BbbMediaTransport::LiveKit(Box::new(session)));
         }
         let (client, peer) = self
             .connect_webrtc_stream(SfuMediaType::Audio, SfuRole::SendRecv, None)
             .await?;
-        Ok(BbbMediaTransport::Sfu { client, peer })
+        Ok(BbbMediaTransport::Sfu {
+            client,
+            peer: Box::new(peer),
+        })
     }
 
     /// Negotiates a standard WebRTC DTLS-SRTP media stream (audio, webcam, or screenshare)
@@ -679,8 +682,9 @@ impl BbbBackend {
             .unwrap_or_else(|| "conflux".into());
         let cam_stream_name = format!("{self_uid}_conflux_cam_1");
         let screen_stream_name = format!("{self_uid}_conflux_screen_1");
+        let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
         let _ = session
-            .publish_audio_and_video(&cam_stream_name, 640, 480, bind_addr)
+            .publish_audio_and_video(&cam_stream_name, cam_w as u32, cam_h as u32, bind_addr)
             .await?;
         let outbound_tx = session
             .publisher_outbound_tx()
@@ -907,6 +911,19 @@ impl BbbBackend {
                                     screen_audio_announced = false;
                                 }
                             }
+                            WebRtcMediaCommand::SetRemoteVideoViewport {
+                                mid,
+                                width,
+                                height,
+                                visible,
+                                priority,
+                            } => {
+                                let _ = session
+                                    .set_remote_video_viewport(
+                                        &mid, width, height, visible, priority,
+                                    )
+                                    .await;
+                            }
                             WebRtcMediaCommand::Close => {
                                 break;
                             }
@@ -943,6 +960,7 @@ impl BbbBackend {
         });
 
         if let Ok(mut tasks) = self.media_tasks.lock() {
+            tasks.retain(|h| !h.is_finished());
             tasks.push(lk_ev_task);
             tasks.push(lk_cmd_task);
         }
@@ -1188,11 +1206,12 @@ impl BbbBackend {
         let local_sharing_view = Arc::clone(&local_sharing_screen);
         let sfu_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sfu_closed_view = Arc::clone(&sfu_closed);
-        let remote_cam_handles: Arc<Mutex<HashMap<String, (BbbSfuClient, WebRtcHandle)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let remote_cam_handles: Arc<
+            std::sync::Mutex<HashMap<String, (BbbSfuClient, WebRtcHandle)>>,
+        > = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let remote_cams_bg = Arc::clone(&remote_cam_handles);
-        let remote_screen_handle: Arc<Mutex<Option<(BbbSfuClient, WebRtcHandle)>>> =
-            Arc::new(Mutex::new(None));
+        let remote_screen_handle: Arc<std::sync::Mutex<Option<(BbbSfuClient, WebRtcHandle)>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let remote_screen_bg = Arc::clone(&remote_screen_handle);
         let remote_cam_task = tokio::spawn(async move {
             // Seed with already-active remote cameras & screenshare so late-starting media bridges
@@ -1226,7 +1245,7 @@ impl BbbBackend {
                 match ev {
                     BbbEvent::ScreenShareStarted { .. } => {
                         if local_sharing_view.load(std::sync::atomic::Ordering::Relaxed)
-                            || remote_screen_bg.lock().await.is_some()
+                            || remote_screen_bg.lock().is_ok_and(|g| g.is_some())
                         {
                             continue;
                         }
@@ -1296,7 +1315,14 @@ impl BbbBackend {
                                                 has_audio = remote_has_audio,
                                                 "Subscribed to remote BBB 3.0 SFU screen share"
                                             );
-                                            *remote_screen_bg.lock().await = Some((sfu, handle));
+                                            if sfu_closed_view
+                                                .load(std::sync::atomic::Ordering::Relaxed)
+                                            {
+                                                handle.stop();
+                                                sfu.close();
+                                            } else if let Ok(mut g) = remote_screen_bg.lock() {
+                                                *g = Some((sfu, handle));
+                                            }
                                         } else {
                                             sfu.close();
                                         }
@@ -1314,19 +1340,21 @@ impl BbbBackend {
                         }
                     }
                     BbbEvent::ScreenShareStopped { .. } => {
-                        if let Some((sfu, peer)) = remote_screen_bg.lock().await.take() {
+                        let taken = remote_screen_bg.lock().ok().and_then(|mut g| g.take());
+                        if let Some((sfu, peer)) = taken {
                             peer.stop();
                             sfu.close();
                             let _ = inbound_tx_cam
                                 .send(WebRtcInboundSample::video_ended("screenshare"));
+                            let _ = inbound_tx_cam
+                                .send(WebRtcInboundSample::audio_ended("screenshare-audio"));
                             info!("Stopped remote BBB 3.0 SFU screen share viewer");
                         }
                     }
                     BbbEvent::CameraStreamsUpdated(streams) => {
                         let active_ids: HashSet<String> =
                             streams.iter().map(|(s, _, _)| s.clone()).collect();
-                        {
-                            let mut map = remote_cams_bg.lock().await;
+                        if let Ok(mut map) = remote_cams_bg.lock() {
                             let stale: Vec<String> = map
                                 .keys()
                                 .filter(|k| !active_ids.contains(*k))
@@ -1348,7 +1376,9 @@ impl BbbBackend {
                             {
                                 continue;
                             }
-                            if remote_cams_bg.lock().await.contains_key(&stream_id)
+                            if remote_cams_bg
+                                .lock()
+                                .is_ok_and(|m| m.contains_key(&stream_id))
                                 || !connecting_cams.lock().await.insert(stream_id.clone())
                             {
                                 continue;
@@ -1418,7 +1448,9 @@ impl BbbBackend {
                                         sfu.close();
                                     } else {
                                         info!(%stream_id, "Subscribed to remote BBB 3.0 SFU webcam");
-                                        cams_c.lock().await.insert(stream_id, (sfu, handle));
+                                        if let Ok(mut m) = cams_c.lock() {
+                                            m.insert(stream_id, (sfu, handle));
+                                        }
                                     }
                                 }
                             });
@@ -1479,16 +1511,88 @@ impl BbbBackend {
         let sfu_self_cmd_tx = cmd_tx.downgrade();
         let sfu_watchdog_events_tx = self.events_tx.clone();
         let sfu_ctrl_task = tokio::spawn(async move {
+            // RAII drop guard guarantees that even if `sfu_ctrl_task` is aborted immediately by
+            // `BbbBackend::leave()` or `Drop` (before reaching the post-loop cleanup block),
+            // every child task is aborted and every SFU WebSocket + `str0m` peer is closed.
+            struct SfuAbortGuard {
+                sfu_closed: Arc<std::sync::atomic::AtomicBool>,
+                fixed_tasks: Vec<tokio::task::JoinHandle<()>>,
+                cam_announce_task: Option<tokio::task::JoinHandle<()>>,
+                screen_watch_task: Option<tokio::task::JoinHandle<()>>,
+                audio_sfu_opt: Option<BbbSfuClient>,
+                audio_peer_opt: Option<WebRtcHandle>,
+                active_cam_sfu: Option<(String, BbbSfuClient, WebRtcHandle)>,
+                active_screen_sfu: Option<(BbbSfuClient, WebRtcHandle)>,
+                remote_cam_handles:
+                    Arc<std::sync::Mutex<HashMap<String, (BbbSfuClient, WebRtcHandle)>>>,
+                remote_screen_handle: Arc<std::sync::Mutex<Option<(BbbSfuClient, WebRtcHandle)>>>,
+            }
+            impl Drop for SfuAbortGuard {
+                fn drop(&mut self) {
+                    self.sfu_closed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    for t in self.fixed_tasks.drain(..) {
+                        t.abort();
+                    }
+                    if let Some(h) = self.cam_announce_task.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = self.screen_watch_task.take() {
+                        h.abort();
+                    }
+                    if let Some((sfu, handle)) = self.active_screen_sfu.take() {
+                        handle.stop();
+                        sfu.close();
+                    }
+                    if let Some((_, sfu, handle)) = self.active_cam_sfu.take() {
+                        handle.stop();
+                        sfu.close();
+                    }
+                    if let Ok(mut g) = self.remote_screen_handle.lock()
+                        && let Some((sfu, peer)) = g.take()
+                    {
+                        peer.stop();
+                        sfu.close();
+                    }
+                    if let Ok(mut map) = self.remote_cam_handles.lock() {
+                        for (_, (sfu, peer)) in map.drain() {
+                            peer.stop();
+                            sfu.close();
+                        }
+                    }
+                    if let Some(peer) = self.audio_peer_opt.take() {
+                        peer.stop();
+                    }
+                    if let Some(sfu) = self.audio_sfu_opt.take() {
+                        sfu.close();
+                    }
+                }
+            }
+            let mut fixed_tasks = vec![outbound_router_task, remote_cam_task];
+            if let Some(h) = audio_rx_task {
+                fixed_tasks.push(h);
+            }
+            if let Some(h) = audio_sfu_watch {
+                fixed_tasks.push(h);
+            }
+            let mut guard = SfuAbortGuard {
+                sfu_closed: Arc::clone(&sfu_closed),
+                fixed_tasks,
+                cam_announce_task: None,
+                screen_watch_task: None,
+                audio_sfu_opt,
+                audio_peer_opt,
+                active_cam_sfu: None,
+                active_screen_sfu: None,
+                remote_cam_handles: Arc::clone(&remote_cam_handles),
+                remote_screen_handle: Arc::clone(&remote_screen_handle),
+            };
             let mut want_cam = false;
             let mut want_screen = false;
-            let mut active_cam_sfu: Option<(String, BbbSfuClient, WebRtcHandle)> = None;
             let mut cam_ice_disc_since: Option<std::time::Instant> = None;
-            let mut cam_announce_task: Option<tokio::task::JoinHandle<()>> = None;
-            let mut active_screen_sfu: Option<(BbbSfuClient, WebRtcHandle)> = None;
             let mut screen_ice_disc_since: Option<std::time::Instant> = None;
             let mut last_screen_dims: (u32, u32) = (1280, 720);
             let mut last_screen_has_audio = false;
-            let mut screen_watch_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut sfu_backoff = crate::resilience::ReconnectBackoff::new(1, 6);
             let mut sfu_watchdog = tokio::time::interval(std::time::Duration::from_secs(2));
             sfu_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1505,7 +1609,7 @@ impl BbbBackend {
                         if !sfu_backoff.is_ready() {
                             continue;
                         }
-                        let cam_dead = active_cam_sfu.as_ref().is_some_and(|(_, _, h)| {
+                        let cam_dead = guard.active_cam_sfu.as_ref().is_some_and(|(_, _, h)| {
                             matches!(
                                 crate::resilience::evaluate_webrtc_health(
                                     h,
@@ -1516,13 +1620,13 @@ impl BbbBackend {
                                 crate::resilience::MediaHealthDecision::NeedRebuild { .. }
                             )
                         });
-                        if cam_dead || (want_cam && active_cam_sfu.is_none()) {
+                        if cam_dead || (want_cam && guard.active_cam_sfu.is_none()) {
                             if cam_dead {
                                 warn!("BBB 3.0 SFU camera ICE disconnected — rebuilding camera SFU in-place");
                                 let _ = sfu_watchdog_events_tx.send(ConferenceEvent::Error(
                                     "Connection dropped — reconnecting BBB camera…".into(),
                                 ));
-                                if let Some((old_name, old_sfu, old_h)) = active_cam_sfu.take() {
+                                if let Some((old_name, old_sfu, old_h)) = guard.active_cam_sfu.take() {
                                     let _ = cam_out_tx.send(None);
                                     old_h.stop();
                                     old_sfu.close();
@@ -1531,15 +1635,16 @@ impl BbbBackend {
                                 cam_ice_disc_since = None;
                             }
                             sfu_backoff.record_failure();
+                            let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
                             if let Some(tx) = sfu_self_cmd_tx.upgrade() {
                                 let _ = tx.try_send(WebRtcMediaCommand::SetCameraActive {
                                     active: true,
-                                    width: 640,
-                                    height: 480,
+                                    width: cam_w as u32,
+                                    height: cam_h as u32,
                                 });
                             }
                         }
-                        let ss_dead = active_screen_sfu.as_ref().is_some_and(|(_, h)| {
+                        let ss_dead = guard.active_screen_sfu.as_ref().is_some_and(|(_, h)| {
                             matches!(
                                 crate::resilience::evaluate_webrtc_health(
                                     h,
@@ -1550,13 +1655,13 @@ impl BbbBackend {
                                 crate::resilience::MediaHealthDecision::NeedRebuild { .. }
                             )
                         });
-                        if ss_dead || (want_screen && active_screen_sfu.is_none()) {
+                        if ss_dead || (want_screen && guard.active_screen_sfu.is_none()) {
                             if ss_dead {
                                 warn!("BBB 3.0 SFU screen share ICE disconnected — rebuilding screen share SFU in-place");
                                 let _ = sfu_watchdog_events_tx.send(ConferenceEvent::Error(
                                     "Connection dropped — reconnecting BBB screen share…".into(),
                                 ));
-                                if let Some((old_sfu, old_h)) = active_screen_sfu.take() {
+                                if let Some((old_sfu, old_h)) = guard.active_screen_sfu.take() {
                                     let _ = screen_out_tx.send(None);
                                     old_h.stop();
                                     old_sfu.close();
@@ -1583,7 +1688,7 @@ impl BbbBackend {
                     WebRtcMediaCommand::SetCameraActive { active, .. } => {
                         want_cam = active;
                         if active {
-                            if let Some((_, _, ref handle)) = active_cam_sfu {
+                            if let Some((_, _, ref handle)) = guard.active_cam_sfu {
                                 let _ = cam_out_tx.send(Some(handle.outbound_tx.clone()));
                                 continue;
                             }
@@ -1656,12 +1761,12 @@ impl BbbBackend {
                                                             let stream_ann =
                                                                 cam_stream_name.clone();
                                                             if let Some(prev) =
-                                                                cam_announce_task.take()
+                                                                guard.cam_announce_task.take()
                                                             {
                                                                 prev.abort();
                                                             }
-                                                            cam_announce_task = Some(tokio::spawn(
-                                                                async move {
+                                                            guard.cam_announce_task = Some(
+                                                                tokio::spawn(async move {
                                                                     let got_play_start = tokio::time::timeout(
                                                                     std::time::Duration::from_secs(4),
                                                                     async {
@@ -1752,13 +1857,13 @@ impl BbbBackend {
                                                                             }
                                                                         }
                                                                     }
-                                                                },
-                                                            ));
+                                                                }),
+                                                            );
                                                             info!(
                                                                 %cam_stream_name,
                                                                 "Started BBB 3.0 SFU webcam publish (awaiting playStart)"
                                                             );
-                                                            active_cam_sfu = Some((
+                                                            guard.active_cam_sfu = Some((
                                                                 cam_stream_name,
                                                                 cam_sfu,
                                                                 handle,
@@ -1789,9 +1894,10 @@ impl BbbBackend {
                                 Err(e) => warn!(error = %e, "BBB 3.0 SFU camera WS connect failed"),
                             }
                         } else if !active
-                            && let Some((active_cam_name, cam_sfu, handle)) = active_cam_sfu.take()
+                            && let Some((active_cam_name, cam_sfu, handle)) =
+                                guard.active_cam_sfu.take()
                         {
-                            if let Some(h) = cam_announce_task.take() {
+                            if let Some(h) = guard.cam_announce_task.take() {
                                 h.abort();
                             }
                             let _ = cam_out_tx.send(None);
@@ -1815,7 +1921,7 @@ impl BbbBackend {
                         has_audio,
                     } => {
                         want_screen = active;
-                        if active && active_screen_sfu.is_none() {
+                        if active && guard.active_screen_sfu.is_none() {
                             last_screen_dims = (width.max(640), height.max(360));
                             last_screen_has_audio = has_audio;
                             // BBB 3.0 SFU uses independent mediasoup producers for webcam (`active_cam_sfu`)
@@ -1916,7 +2022,10 @@ impl BbbBackend {
                                                 let ss_cmd_tx = cmd_tx_self.clone();
                                                 let ss_events_tx = events_tx_sfu.clone();
                                                 let ss_uid = self_uid.clone();
-                                                screen_watch_task = Some(tokio::spawn(
+                                                if let Some(prev) = guard.screen_watch_task.take() {
+                                                    prev.abort();
+                                                }
+                                                guard.screen_watch_task = Some(tokio::spawn(
                                                     async move {
                                                         let health_fut = tokio::time::sleep(
                                                             std::time::Duration::from_secs(3),
@@ -1971,7 +2080,7 @@ impl BbbBackend {
                                                         }
                                                     },
                                                 ));
-                                                active_screen_sfu = Some((ss_sfu, handle));
+                                                guard.active_screen_sfu = Some((ss_sfu, handle));
                                                 info!(
                                                     has_audio = try_audio,
                                                     "Started BBB 3.0 SFU outbound screen share"
@@ -1998,8 +2107,10 @@ impl BbbBackend {
                                     }
                                 }
                             }
-                        } else if !active && let Some((ss_sfu, handle)) = active_screen_sfu.take() {
-                            if let Some(h) = screen_watch_task.take() {
+                        } else if !active
+                            && let Some((ss_sfu, handle)) = guard.active_screen_sfu.take()
+                        {
+                            if let Some(h) = guard.screen_watch_task.take() {
                                 h.abort();
                             }
                             local_sharing_screen.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2014,23 +2125,27 @@ impl BbbBackend {
                             info!("Stopped BBB 3.0 SFU outbound screen share");
                         }
                     }
+                    WebRtcMediaCommand::SetRemoteVideoViewport { .. } => {}
                     WebRtcMediaCommand::Close => {
                         break;
                     }
                 }
             }
-            // Unified post-loop teardown so both explicit `Close` AND dropped `cmd_tx` clean up 100% (`C1`)
-            sfu_closed.store(true, std::sync::atomic::Ordering::Relaxed);
-            if let Some(h) = audio_sfu_watch {
+            // Unified post-loop teardown so explicit `Close` / dropped `cmd_tx` send graceful
+            // `stop_media` before `guard` drops (and abrupt aborts still run `SfuAbortGuard::drop`).
+            guard
+                .sfu_closed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            for h in guard.fixed_tasks.drain(..) {
                 h.abort();
             }
-            if let Some(h) = cam_announce_task.take() {
+            if let Some(h) = guard.cam_announce_task.take() {
                 h.abort();
             }
-            if let Some(h) = screen_watch_task.take() {
+            if let Some(h) = guard.screen_watch_task.take() {
                 h.abort();
             }
-            if let Some((ss_sfu, handle)) = active_screen_sfu.take() {
+            if let Some((ss_sfu, handle)) = guard.active_screen_sfu.take() {
                 local_sharing_screen.store(false, std::sync::atomic::Ordering::Relaxed);
                 let _ = screen_out_tx.send(None);
                 handle.stop();
@@ -2039,7 +2154,7 @@ impl BbbBackend {
                     .await;
                 ss_sfu.close();
             }
-            if let Some((active_cam_name, cam_sfu, handle)) = active_cam_sfu.take() {
+            if let Some((active_cam_name, cam_sfu, handle)) = guard.active_cam_sfu.take() {
                 let _ = cam_out_tx.send(None);
                 handle.stop();
                 let _ = cam_sfu
@@ -2048,29 +2163,34 @@ impl BbbBackend {
                 cam_sfu.close();
                 let _ = bbb_client.camera_broadcast_stop(&active_cam_name).await;
             }
-            remote_cam_task.abort();
-            if let Some((sfu, peer)) = remote_screen_handle.lock().await.take() {
+            let taken_screen = guard
+                .remote_screen_handle
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some((sfu, peer)) = taken_screen {
                 peer.stop();
                 let _ = sfu
                     .stop_media(SfuMediaType::Screenshare, SfuRole::Recv, None)
                     .await;
                 sfu.close();
             }
-            for (stream, (sfu, peer)) in remote_cam_handles.lock().await.drain() {
+            let drained_cams: Vec<(String, (BbbSfuClient, WebRtcHandle))> = guard
+                .remote_cam_handles
+                .lock()
+                .map(|mut m| m.drain().collect())
+                .unwrap_or_default();
+            for (stream, (sfu, peer)) in drained_cams {
                 peer.stop();
                 let _ = sfu
                     .stop_media(SfuMediaType::Video, SfuRole::Viewer, Some(&stream))
                     .await;
                 sfu.close();
             }
-            if let Some(h) = audio_rx_task {
-                h.abort();
-            }
-            outbound_router_task.abort();
-            if let Some(audio_peer) = audio_peer_opt.take() {
+            if let Some(audio_peer) = guard.audio_peer_opt.take() {
                 audio_peer.stop();
             }
-            if let Some(audio_sfu) = audio_sfu_opt {
+            if let Some(audio_sfu) = guard.audio_sfu_opt.take() {
                 let _ = audio_sfu
                     .stop_media(SfuMediaType::Audio, SfuRole::SendRecv, None)
                     .await;
@@ -2079,6 +2199,7 @@ impl BbbBackend {
         });
 
         if let Ok(mut tasks) = self.media_tasks.lock() {
+            tasks.retain(|h| !h.is_finished());
             tasks.push(sfu_ctrl_task);
         }
 

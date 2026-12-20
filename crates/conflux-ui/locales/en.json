@@ -177,5 +177,7 @@
   "settings.share_screen_audio_tooltip": "Include desktop and application audio alongside your screen share (continues even when your microphone is muted)",
   "presenter.screen_audio_tooltip": "Toggle shared screen audio",
   "settings.simulcast_enabled": "Multi-layer simulcast video (SFU meetings)",
-  "settings.simulcast_enabled_tooltip": "Encode q / h / f spatial quality layers simultaneously on LiveKit & BBB 4.0 meetings, suspending upper layers automatically on slow networks"
+  "settings.simulcast_enabled_tooltip": "Encode q / h / f spatial quality layers simultaneously on LiveKit & BBB 4.0 meetings, suspending upper layers automatically on slow networks",
+  "settings.camera_resolution": "Outbound Camera Resolution",
+  "settings.camera_resolution_tooltip": "Target webcam capture & encoding resolution across all protocols (360p, 480p, 720p HD, 1080p Full HD); simulcast layers scale automatically"
 }

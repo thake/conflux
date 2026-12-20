@@ -66,6 +66,15 @@ unsafe extern "C" {
         destroy_data: *const c_void,
         connect_flags: c_int,
     ) -> c_ulong;
+    fn g_signal_handlers_disconnect_matched(
+        instance: *mut c_void,
+        mask: c_uint,
+        signal_id: c_uint,
+        detail: u32,
+        closure: *mut c_void,
+        func: *mut c_void,
+        data: *mut c_void,
+    ) -> c_uint;
 
     fn nice_agent_new(ctx: *mut GMainContext, compat: c_int) -> *mut NiceAgent;
     fn nice_agent_add_stream(agent: *mut NiceAgent, n_components: c_uint) -> c_uint;
@@ -1178,6 +1187,17 @@ impl Drop for NiceIceSession {
             let _ = handle.join();
         }
         unsafe {
+            // Disconnect all GLib signal handlers referencing `self.cb_state` before releasing
+            // `NiceAgent` and freeing `cb_state` (G_SIGNAL_MATCH_DATA = 1 << 4 = 16).
+            g_signal_handlers_disconnect_matched(
+                self.agent as *mut c_void,
+                16,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                self.cb_state as *mut c_void,
+            );
             g_object_unref(self.agent as *mut c_void);
             g_main_loop_unref(self.main_loop as *mut GMainLoop);
             g_main_context_unref(self.main_ctx as *mut GMainContext);

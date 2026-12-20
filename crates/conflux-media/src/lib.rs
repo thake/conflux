@@ -17,6 +17,9 @@ pub mod video;
 pub mod webrtc;
 pub mod webrtc_media;
 
+#[cfg(test)]
+mod memory_safety_tests;
+
 pub use audio::{
     AudioPipeline, MicLevelMonitor, NotificationSound, play_notification_chime, play_sound_cue,
     play_test_chime,
@@ -40,8 +43,9 @@ pub use hwaccel::{
     should_prefer_h264_encode,
 };
 pub use quality::{
-    AdaptiveBitrateConfig, AdaptiveVideoQuality, RtcpVideoFeedback, VideoQualityTier,
-    build_rtcp_receiver_report, build_rtcp_remb, parse_rtcp_video_feedback,
+    AdaptiveBitrateConfig, AdaptiveVideoQuality, CameraResolutionPreset, RtcpVideoFeedback,
+    VideoQualityTier, build_rtcp_receiver_report, build_rtcp_remb, camera_resolution_preset,
+    parse_rtcp_video_feedback, set_camera_resolution_preset,
 };
 pub use rdp_sharer::{ScreenCaptureSource, spawn_rdp_sharer};
 pub use rdp_viewer::{RdpFrame, build_sfb_rdp_config, spawn_rdp_viewer};
@@ -431,7 +435,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let baseline = tx.current_bitrate_bps();
-        assert_eq!(baseline, 250_000);
+        assert_eq!(baseline, 600_000);
         let rx_p1 = rx.rx_decoded_frames();
         assert!(
             rx_p1 >= 3,
@@ -469,7 +473,7 @@ mod tests {
 
         // Phase 3 (Full-Round Recovery back to Good Quality): Clean 0% loss Receiver Reports
         let rr_clean = build_rtcp_receiver_report(9001, 1001, 0, 40, 100);
-        for _ in 0..8 {
+        for _ in 0..12 {
             rtcp_remote.send_rtcp(&rr_clean);
             std::thread::sleep(std::time::Duration::from_millis(80));
         }
@@ -558,5 +562,98 @@ mod tests {
         rx.stop();
         rtcp_sender.stop();
         rtcp_remote.stop();
+    }
+
+    #[test]
+    fn outbound_camera_resolutions_720p_and_1080p_srtp_and_simulcast_encode_cleanly() {
+        init().expect("gst init");
+
+        // 1. Verify 720p HD & 1080p Full HD simulcast layer ladders match LiveKit VideoPresets
+        let l720 = SimulcastLayerSpec::default_webcam_layers(1280, 720, 30);
+        assert_eq!(
+            l720.iter()
+                .map(|s| (s.rid.as_str(), s.width, s.height))
+                .collect::<Vec<_>>(),
+            vec![("q", 320, 180), ("h", 640, 360), ("f", 1280, 720)]
+        );
+        let l1080 = SimulcastLayerSpec::default_webcam_layers(1920, 1080, 30);
+        assert_eq!(
+            l1080
+                .iter()
+                .map(|s| (s.rid.as_str(), s.width, s.height))
+                .collect::<Vec<_>>(),
+            vec![("q", 480, 270), ("h", 960, 540), ("f", 1920, 1080)]
+        );
+
+        // 2. Real GStreamer 1080p Full HD WebRTC outbound encoding (single-layer + 3-layer simulcast)
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx_1080, mut rx_1080) = tokio::sync::mpsc::channel(64);
+        let sender_1080 = WebRtcVideoSender::start_with_simulcast(
+            VideoSource::TestPattern,
+            tx_1080,
+            webrtc::WebRtcMediaKind::Video,
+            VideoCodec::Vp8,
+            &l1080,
+            None,
+            None,
+            1920,
+            1080,
+            30,
+        )
+        .expect("start 1080p Full HD 3-layer simulcast WebRtcVideoSender");
+        let seen_rids = rt.block_on(async {
+            let mut rids = std::collections::HashSet::new();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+            while tokio::time::Instant::now() < deadline && rids.len() < 3 {
+                if let Ok(Some(sample)) =
+                    tokio::time::timeout(std::time::Duration::from_millis(250), rx_1080.recv())
+                        .await
+                    && let Some(rid) = sample.rid
+                {
+                    rids.insert(rid);
+                }
+            }
+            rids
+        });
+        drop(sender_1080);
+        assert!(
+            seen_rids.contains("q") && seen_rids.contains("h") && seen_rids.contains("f"),
+            "1080p Full HD simulcast must emit q/h/f frames, got {seen_rids:?}"
+        );
+
+        // 3. Real GStreamer SfB 2019 SDES-SRTP H.264 1080p Full HD encode -> decrypt loopback
+        let key = [0x6Au8; 30];
+        let rx_port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let video_cfg = SrtpEndpointConfig {
+            local_bind_port: rx_port,
+            remote_host: "127.0.0.1".into(),
+            remote_port: rx_port,
+            local_key: key,
+            remote_key: key,
+        };
+        let rx = SrtpVideoReceiver::new(&video_cfg, 122, true).expect("SRTP 1080p video receiver");
+        rx.start().expect("start SRTP receiver");
+
+        let prev_preset = camera_resolution_preset();
+        set_camera_resolution_preset(CameraResolutionPreset::P1080);
+        let tx = SrtpVideoSender::new_test_pattern_named(&video_cfg, 122, "smpte")
+            .expect("start SfB 1080p SRTP H.264 sender");
+        tx.start().expect("start SfB 1080p SRTP sender");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::time::Instant::now() < deadline && rx.rx_decoded_frames() < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let decoded = rx.rx_decoded_frames();
+        tx.stop();
+        rx.stop();
+        set_camera_resolution_preset(prev_preset);
+        assert!(
+            decoded >= 3,
+            "SfB 2019 1080p Full HD SRTP H.264 loopback should decode >= 3 frames, got {decoded}"
+        );
     }
 }

@@ -88,6 +88,13 @@ struct CmsActivePeer {
 
 impl CmsActivePeer {
     fn stop(self) {
+        // Drop handles aborting `inbound_task` and stopping `handle`.
+        drop(self);
+    }
+}
+
+impl Drop for CmsActivePeer {
+    fn drop(&mut self) {
         self.inbound_task.abort();
         self.handle.stop();
     }
@@ -969,6 +976,12 @@ impl MeetingBackend for CmsBackend {
         let (inbound_tx, inbound_rx) = broadcast::channel::<WebRtcInboundSample>(512);
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
 
+        // Tear down any previous media tasks/peer cleanly if start_webrtc_media is called again.
+        self.abort_media_tasks();
+        if let Some(old_peer) = self.peer.lock().await.take() {
+            old_peer.stop();
+        }
+
         let initial_peer = establish_cms_webrtc_peer(
             &client,
             &keyframe_requested,
@@ -1039,15 +1052,23 @@ impl MeetingBackend for CmsBackend {
                     "Connection dropped — reconnecting CMS media…".into(),
                 ));
                 let _ = sink.send(None);
-                let prev_screen_mid = {
+                let (prev_audio_mid, prev_video_mid, prev_screen_mid) = {
                     let mut guard = peer_slot.lock().await;
                     let old = guard.take();
+                    let am = old.as_ref().and_then(|p| p.audio_mid.clone());
+                    let vm = old.as_ref().and_then(|p| p.video_mid.clone());
                     let sm = old.as_ref().and_then(|p| p.screen_mid.clone());
                     if let Some(old_peer) = old {
                         old_peer.stop();
                     }
-                    sm
+                    (am, vm, sm)
                 };
+                if let Some(am) = prev_audio_mid {
+                    let _ = inbound_tx.send(WebRtcInboundSample::audio_ended(am));
+                }
+                if let Some(vm) = prev_video_mid {
+                    let _ = inbound_tx.send(WebRtcInboundSample::video_ended(vm));
+                }
                 if let Some(sm) = prev_screen_mid {
                     let _ = inbound_tx.send(WebRtcInboundSample::video_ended(sm));
                 }
@@ -1255,6 +1276,7 @@ impl MeetingBackend for CmsBackend {
                                     }
                                 }
                             }
+                            WebRtcMediaCommand::SetRemoteVideoViewport { .. } => {}
                             WebRtcMediaCommand::Close => {
                                 break;
                             }

@@ -5,7 +5,7 @@
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tracing::{info, warn};
 use tract_onnx::prelude::*;
 use tract_onnx::tract_hir::infer::Factoid;
@@ -86,6 +86,11 @@ pub fn attach_rgba_effect_probe(capsfilter: &gst::Element, effect: SharedBackgro
         let current = match effect.read() {
             Ok(g) => {
                 if matches!(&*g, BackgroundEffect::Off) {
+                    if let Ok(mut proc) = processor.try_lock()
+                        && proc.has_allocated_buffers()
+                    {
+                        proc.release_buffers();
+                    }
                     return gst::PadProbeReturn::Ok;
                 }
                 g.clone()
@@ -118,12 +123,25 @@ pub fn attach_rgba_effect_probe(capsfilter: &gst::Element, effect: SharedBackgro
 
 type RunnableSegModel = Arc<TypedRunnableModel>;
 
+static SHARED_SEG_MODEL: OnceLock<Option<Arc<LoadedSegModel>>> = OnceLock::new();
+
 struct LoadedSegModel {
     plan: RunnableSegModel,
     is_nchw: bool,
 }
 
 impl LoadedSegModel {
+    fn shared() -> Option<Arc<Self>> {
+        SHARED_SEG_MODEL
+            .get_or_init(|| match Self::load() {
+                Ok(m) => Some(Arc::new(m)),
+                Err(e) => {
+                    warn!(error = %e, "Failed to load selfie segmentation model; effects disabled");
+                    None
+                }
+            })
+            .clone()
+    }
     fn load() -> Result<Self, String> {
         let mut reader = std::io::Cursor::new(MODEL_BYTES);
         let raw = tract_onnx::onnx()
@@ -163,12 +181,19 @@ impl LoadedSegModel {
 
     /// Runs segmentation on an RGBA frame (`width × height`) and writes the `MODEL_W × MODEL_H`
     /// foreground probability mask (`0.0..=1.0`) into `mask_out`.
-    fn infer_mask(&self, rgba: &[u8], width: usize, height: usize, mask_out: &mut [f32]) -> bool {
+    fn infer_mask(
+        &self,
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        input: &mut Vec<f32>,
+        mask_out: &mut [f32],
+    ) -> bool {
         if width == 0 || height == 0 || rgba.len() < width * height * 4 {
             return false;
         }
-        let mut input = vec![0.0f32; 3 * MODEL_H * MODEL_W];
         let plane = MODEL_H * MODEL_W;
+        input.resize(3 * plane, 0.0f32);
 
         // Area-averaged downsampling from RGBA -> normalized RGB [0.0..1.0].
         // Precompute the horizontal source ranges once per frame (saves MODEL_H redundant passes).
@@ -227,16 +252,12 @@ impl LoadedSegModel {
             }
         }
 
-        let tensor = if self.is_nchw {
-            tract_ndarray::Array4::from_shape_vec((1, 3, MODEL_H, MODEL_W), input)
-                .ok()
-                .map(Tensor::from)
+        let shape: &[usize] = if self.is_nchw {
+            &[1, 3, MODEL_H, MODEL_W]
         } else {
-            tract_ndarray::Array4::from_shape_vec((1, MODEL_H, MODEL_W, 3), input)
-                .ok()
-                .map(Tensor::from)
+            &[1, MODEL_H, MODEL_W, 3]
         };
-        let Some(tensor) = tensor else {
+        let Ok(tensor) = Tensor::from_shape(shape, &input[..3 * plane]) else {
             return false;
         };
 
@@ -294,10 +315,12 @@ struct CachedBackground {
 }
 
 /// Stateful per-pipeline processor that applies AI background blur or virtual image
-/// replacement in-place on `RGBA` frames. Lazily loads the ONNX model on first active frame.
+/// replacement in-place on `RGBA` frames. Lazily binds the shared process-wide ONNX model on
+/// first active frame and releases all scratch framebuffers when switched to `Off`.
 pub struct BackgroundProcessor {
-    model: Option<LoadedSegModel>,
+    model: Option<Arc<LoadedSegModel>>,
     load_failed: bool,
+    input_buf: Vec<f32>,
     prev_mask: Vec<f32>,
     curr_mask: Vec<f32>,
     full_mask: Vec<f32>,
@@ -336,8 +359,9 @@ impl BackgroundProcessor {
         Self {
             model: None,
             load_failed: false,
+            input_buf: Vec::new(),
             prev_mask: Vec::new(),
-            curr_mask: vec![0.0; MODEL_W * MODEL_H],
+            curr_mask: Vec::new(),
             full_mask: Vec::new(),
             guide_luma: Vec::new(),
             guided_scratch: GuidedScratch::default(),
@@ -352,21 +376,83 @@ impl BackgroundProcessor {
         }
     }
 
-    fn ensure_model(&mut self) -> Option<&LoadedSegModel> {
+    /// Returns `true` if any per-frame scratch buffers or cached backgrounds are currently allocated.
+    pub fn has_allocated_buffers(&self) -> bool {
+        self.retained_buffer_bytes() > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_model_with(&self, other: &Self) -> bool {
+        match (&self.model, &other.model) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_cover_rgba_for_test(
+        path: &Path,
+        width: usize,
+        height: usize,
+    ) -> Result<Vec<u8>, String> {
+        load_cover_rgba(path, width, height)
+    }
+
+    /// Approximate heap bytes currently retained by scratch buffers and cached virtual background.
+    pub fn retained_buffer_bytes(&self) -> usize {
+        self.input_buf.capacity() * std::mem::size_of::<f32>()
+            + self.prev_mask.capacity() * std::mem::size_of::<f32>()
+            + self.curr_mask.capacity() * std::mem::size_of::<f32>()
+            + self.full_mask.capacity() * std::mem::size_of::<f32>()
+            + self.guide_luma.capacity() * std::mem::size_of::<f32>()
+            + (self.guided_scratch.mean_i.capacity()
+                + self.guided_scratch.mean_p.capacity()
+                + self.guided_scratch.corr_i.capacity()
+                + self.guided_scratch.corr_ip.capacity()
+                + self.guided_scratch.a.capacity()
+                + self.guided_scratch.b.capacity()
+                + self.guided_scratch.tmp.capacity()
+                + self.guided_scratch.col_sum.capacity())
+                * std::mem::size_of::<f32>()
+            + self.work_buf.capacity()
+            + self.tmp_buf.capacity()
+            + (self.blur_accum.capacity() + self.blur_tmp.capacity()) * std::mem::size_of::<f32>()
+            + self.x_lut.capacity() * std::mem::size_of::<(usize, usize, f32)>()
+            + self.box_col_sum.capacity() * std::mem::size_of::<u32>()
+            + self.cached_bg.as_ref().map_or(0, |b| b.rgba.capacity())
+    }
+
+    /// Releases all frame-sized scratch buffers and cached background images (~160+ MB at 1080p)
+    /// while keeping the process-wide shared ONNX model reference lightweight.
+    pub fn release_buffers(&mut self) {
+        self.input_buf = Vec::new();
+        self.prev_mask = Vec::new();
+        self.curr_mask = Vec::new();
+        self.full_mask = Vec::new();
+        self.guide_luma = Vec::new();
+        self.guided_scratch = GuidedScratch::default();
+        self.work_buf = Vec::new();
+        self.tmp_buf = Vec::new();
+        self.blur_accum = Vec::new();
+        self.blur_tmp = Vec::new();
+        self.x_lut = Vec::new();
+        self.box_col_sum = Vec::new();
+        self.cached_bg = None;
+        self.failed_bg_file = None;
+    }
+
+    fn ensure_model(&mut self) -> Option<Arc<LoadedSegModel>> {
         if self.model.is_none() && !self.load_failed {
-            match LoadedSegModel::load() {
-                Ok(m) => self.model = Some(m),
-                Err(e) => {
-                    warn!(error = %e, "Failed to load selfie segmentation model; effects disabled");
-                    self.load_failed = true;
-                }
+            match LoadedSegModel::shared() {
+                Some(m) => self.model = Some(m),
+                None => self.load_failed = true,
             }
         }
-        self.model.as_ref()
+        self.model.clone()
     }
 
     /// Processes a mutable `RGBA` frame (`width × height × 4`) in place according to `effect`.
-    /// Returns immediately with zero allocations when `effect == BackgroundEffect::Off`.
+    /// Releases scratch buffers and returns immediately when `effect == BackgroundEffect::Off`.
     pub fn process_rgba_in_place(
         &mut self,
         rgba: &mut [u8],
@@ -375,7 +461,9 @@ impl BackgroundProcessor {
         effect: &BackgroundEffect,
     ) {
         if matches!(effect, BackgroundEffect::Off) || width == 0 || height == 0 {
-            self.prev_mask.clear();
+            if self.has_allocated_buffers() {
+                self.release_buffers();
+            }
             return;
         }
         if rgba.len() < width * height * 4 {
@@ -385,9 +473,10 @@ impl BackgroundProcessor {
         // 1. Run segmentation inference with area-averaged downsampling
         let mut curr = std::mem::take(&mut self.curr_mask);
         curr.resize(MODEL_W * MODEL_H, 0.0);
-        let ok = self
-            .ensure_model()
-            .is_some_and(|m| m.infer_mask(rgba, width, height, &mut curr));
+        let model = self.ensure_model();
+        let ok = model
+            .as_ref()
+            .is_some_and(|m| m.infer_mask(rgba, width, height, &mut self.input_buf, &mut curr));
         if !ok {
             self.curr_mask = curr;
             return;
@@ -609,9 +698,16 @@ fn render_minimal_gradient_rgba(width: usize, height: usize) -> Vec<u8> {
     out
 }
 
-/// Loads an image (PNG/JPEG/WebP) and center-crops/scales it to cover `width × height` RGBA.
+/// Loads an image (PNG/JPEG/WebP) with strict decompression limits (<= 4096×4096, <= 64 MiB)
+/// and center-crops/scales it to cover `width × height` RGBA.
 fn load_cover_rgba(path: &Path, width: usize, height: usize) -> Result<Vec<u8>, String> {
-    let img = image::open(path).map_err(|e| e.to_string())?;
+    let mut reader = image::ImageReader::open(path).map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| e.to_string())?;
     let resized = img.resize_to_fill(
         width as u32,
         height as u32,
@@ -1084,8 +1180,9 @@ mod tests {
 
         // 1. Direct ONNX inference check: center person > 0.7, top-left background corner < 0.3
         let model = LoadedSegModel::load().expect("MediaPipe ONNX model should load");
+        let mut input_buf = Vec::new();
         let mut mask = vec![0.0f32; MODEL_W * MODEL_H];
-        assert!(model.infer_mask(&original, w, h, &mut mask));
+        assert!(model.infer_mask(&original, w, h, &mut input_buf, &mut mask));
         let center_score = mask[(MODEL_H / 2) * MODEL_W + (MODEL_W / 2)];
         let corner_score = mask[2 * MODEL_W + 2];
         assert!(

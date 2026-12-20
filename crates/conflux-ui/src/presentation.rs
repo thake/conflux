@@ -25,6 +25,18 @@ thread_local! {
     static SLIDE_PIXBUF_CACHE: RefCell<Option<CachedSlidePixbuf>> = const { RefCell::new(None) };
 }
 
+/// Drops any cached decoded slide `Pixbuf` and its raw SVG/image `Arc<[u8]>` so memory is
+/// reclaimed immediately when leaving a meeting or clearing a presentation.
+pub fn clear_slide_pixbuf_cache() {
+    SLIDE_PIXBUF_CACHE.with(|c| {
+        *c.borrow_mut() = None;
+    });
+}
+
+pub(crate) fn has_cached_slide_pixbuf() -> bool {
+    SLIDE_PIXBUF_CACHE.with(|c| c.borrow().is_some())
+}
+
 fn decode_slide_pixbuf_cached(
     presentation_id: &str,
     page_num: u32,
@@ -94,11 +106,11 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
         let _ = cr.paint();
 
         // If the backend provided actual slide bytes (SVG/PNG/JPEG), decode once & reuse from cache
-        if let Some(ref bytes) = slide.image_bytes
+        if let Some(bytes) = slide.image_bytes.as_ref().and_then(|b| b.as_arc())
             && let Some(pixbuf) = decode_slide_pixbuf_cached(
                 &slide.presentation_id,
                 slide.page_num,
-                bytes,
+                &bytes,
                 w,
                 content_h,
             )

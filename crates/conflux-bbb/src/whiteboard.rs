@@ -7,6 +7,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Maximum points retained per freehand `tldraw` polyline (uniformly decimated if exceeded).
+pub const MAX_POLYLINE_POINTS: usize = 2_048;
+/// Maximum UTF-8 byte length retained per `tldraw` text annotation.
+pub const MAX_TEXT_BYTES: usize = 4_096;
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BbbColor {
     pub r: f64,
@@ -177,10 +182,28 @@ pub fn parse_tldraw_annotation(
             if pts.len() < 2 {
                 return None;
             }
+            if pts.len() > MAX_POLYLINE_POINTS {
+                let len = pts.len();
+                let mut decimated = Vec::with_capacity(MAX_POLYLINE_POINTS);
+                for i in 0..MAX_POLYLINE_POINTS {
+                    let src_idx = (i * (len - 1)) / (MAX_POLYLINE_POINTS - 1);
+                    decimated.push(pts[src_idx]);
+                }
+                pts = decimated;
+            }
             BbbWhiteboardShapeKind::Polyline { points: pts }
         }
         "text" => {
-            let text = props.get("text").and_then(Value::as_str)?.to_string();
+            let raw = props.get("text").and_then(Value::as_str)?;
+            let text = if raw.len() > MAX_TEXT_BYTES {
+                let mut end = MAX_TEXT_BYTES;
+                while end > 0 && !raw.is_char_boundary(end) {
+                    end -= 1;
+                }
+                raw[..end].to_string()
+            } else {
+                raw.to_string()
+            };
             BbbWhiteboardShapeKind::Text {
                 x: x / sw,
                 y: y / sh,

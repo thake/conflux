@@ -104,6 +104,61 @@ pub enum LiveKitParticipantState {
     Disconnected,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveKitVideoQuality {
+    Low,
+    Medium,
+    High,
+    Off,
+}
+
+impl LiveKitVideoQuality {
+    pub fn to_proto(self) -> i32 {
+        match self {
+            Self::Low => lk::VideoQuality::Low as i32,
+            Self::Medium => lk::VideoQuality::Medium as i32,
+            Self::High => lk::VideoQuality::High as i32,
+            Self::Off => lk::VideoQuality::Off as i32,
+        }
+    }
+
+    pub fn from_proto(raw: i32) -> Self {
+        match lk::VideoQuality::try_from(raw) {
+            Ok(lk::VideoQuality::Low) => Self::Low,
+            Ok(lk::VideoQuality::Medium) => Self::Medium,
+            Ok(lk::VideoQuality::Off) => Self::Off,
+            _ => Self::High,
+        }
+    }
+
+    /// Maps a rendered tile viewport `(width, height, visible)` to LiveKit's optimal receive
+    /// simulcast quality tier (`Off` when hidden, `Low` for small thumbnails, `Medium` for
+    /// mid-size gallery tiles, `High` for spotlight / large tiles).
+    pub fn for_viewport(width: u32, height: u32, visible: bool) -> Self {
+        if !visible || width == 0 || height == 0 {
+            Self::Off
+        } else if width <= 240 && height <= 180 {
+            Self::Low
+        } else if width <= 640 && height <= 360 {
+            Self::Medium
+        } else {
+            Self::High
+        }
+    }
+}
+
+/// Receive-side Adaptive Stream / simulcast layer request sent to LiveKit (`UpdateTrackSettings`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveKitTrackSettings {
+    pub track_sids: Vec<String>,
+    pub disabled: bool,
+    pub width: u32,
+    pub height: u32,
+    pub quality: LiveKitVideoQuality,
+    pub fps: u32,
+    pub priority: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveKitSimulcastLayer {
     pub rid: String,
@@ -278,7 +333,7 @@ impl LiveKitClient {
                 .append_pair("sdk", "rust")
                 .append_pair("version", "0.1.0")
                 .append_pair("protocol", "15")
-                .append_pair("adaptive_stream", "0");
+                .append_pair("adaptive_stream", "1");
             if let Some(sid) = reconnect_sid
                 && !sid.is_empty()
             {
@@ -492,6 +547,10 @@ impl LiveKitClient {
                         }
                     }
                 };
+
+                // Drain pending publish waiters immediately on WebSocket drop so callers do not
+                // hang until their 10s RPC timeout.
+                pending_bg.lock().await.clear();
 
                 if intentional_bg.load(Ordering::Relaxed) || server_requested_leave {
                     break 'session;
@@ -754,6 +813,28 @@ impl LiveKitClient {
         .await
     }
 
+    /// Sends receive-side Adaptive Stream / simulcast layer preferences (`UpdateTrackSettings`)
+    /// for one or more subscribed remote tracks so LiveKit's SFU forwards the optimal spatial
+    /// layer (`q` / `h` / `f`) or pauses hidden tiles (`disabled = true`).
+    pub async fn update_track_settings(&self, settings: &LiveKitTrackSettings) -> Result<()> {
+        if settings.track_sids.is_empty() {
+            return Ok(());
+        }
+        self.send_signal(lk::signal_request::Message::TrackSetting(
+            lk::UpdateTrackSettings {
+                track_sids: settings.track_sids.clone(),
+                disabled: settings.disabled,
+                quality: settings.quality.to_proto(),
+                width: settings.width,
+                height: settings.height,
+                fps: settings.fps,
+                priority: settings.priority,
+                fec: None,
+            },
+        ))
+        .await
+    }
+
     /// Updates the local participant's display name on LiveKit.
     pub async fn update_name(&self, name: &str) -> Result<()> {
         self.send_signal(lk::signal_request::Message::UpdateMetadata(
@@ -967,6 +1048,7 @@ mod tests {
         assert!(u1.contains("access_token=tok123"));
         assert!(u1.contains("auto_subscribe=1"));
         assert!(u1.contains("protocol=15"));
+        assert!(u1.contains("adaptive_stream=1"));
 
         let u2 =
             LiveKitClient::build_rtc_url("ws://127.0.0.1:7880/livekit/rtc", "abc", false).unwrap();
@@ -1040,6 +1122,30 @@ mod tests {
             .await
             .expect("add_track succeeds after automatic reconnect");
         assert!(!track.sid.is_empty());
+
+        // Verify receive-side Adaptive Stream UpdateTrackSettings roundtrip
+        let req_settings = LiveKitTrackSettings {
+            track_sids: vec!["TR_remote_vid_1".into()],
+            disabled: false,
+            width: 196,
+            height: 114,
+            quality: LiveKitVideoQuality::for_viewport(196, 114, true),
+            fps: 15,
+            priority: 2,
+        };
+        assert_eq!(req_settings.quality, LiveKitVideoQuality::Low);
+        client
+            .update_track_settings(&req_settings)
+            .await
+            .expect("update_track_settings sends cleanly");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if !server.received_track_settings().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(server.received_track_settings().await, vec![req_settings]);
 
         client.leave().await.unwrap();
         server.shutdown();

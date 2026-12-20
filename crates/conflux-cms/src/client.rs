@@ -596,6 +596,8 @@ async fn run_ws_session(params: WsSessionParams) {
         loop {
             tokio::select! {
                 _ = ping_ticker.tick() => {
+                    // Evict timed-out RPC callers whose oneshot receivers have already dropped.
+                    pending.retain(|_, tx| !tx.is_closed());
                     if last_rx_at.elapsed() >= LIVENESS_TIMEOUT {
                         warn!(
                             idle_secs = last_rx_at.elapsed().as_secs(),

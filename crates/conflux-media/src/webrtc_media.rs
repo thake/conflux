@@ -327,6 +327,8 @@ pub struct WebRtcScreenAudioSender {
 impl WebRtcScreenAudioSender {
     pub fn start(outbound_tx: mpsc::Sender<WebRtcOutboundSample>) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("conflux-webrtc-screen-audio-tx");
+        let start_guard =
+            crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-webrtc-screen-audio-tx");
         let src = platform::make_screen_audio_source()?;
         let conv = gst::ElementFactory::make("audioconvert")
             .build()
@@ -391,6 +393,7 @@ impl WebRtcScreenAudioSender {
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| MediaError::Pipeline(format!("WebRTC screen audio start failed: {e}")))?;
+        start_guard.disarm();
 
         Ok(Self {
             pipeline,
@@ -454,6 +457,7 @@ impl WebRtcAudioPlayer {
             .map_err(|_| MediaError::MissingElement("appsrc".into()))?
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| MediaError::Pipeline("audio rx src is not AppSrc".into()))?;
+        crate::pipeline::configure_live_appsrc(&src, 32, 64 * 1024);
         let parse = gst::ElementFactory::make("opusparse")
             .build()
             .map_err(|_| MediaError::MissingElement("opusparse".into()))?;
@@ -567,38 +571,50 @@ pub struct SimulcastLayerSpec {
 }
 
 impl SimulcastLayerSpec {
-    /// Standard 3-layer SFU webcam simulcast ladder (`q` = 1/4, `h` = 1/2, `f` = full).
+    /// Standard 3-layer SFU webcam simulcast ladder (`q` = 1/4, `h` = 1/2, `f` = full)
+    /// scaling bitrates proportionally from 360p/480p up to 720p HD and 1080p Full HD
+    /// (matching official LiveKit `VideoPresets` `h180` / `h360` / `h720` / `h540` / `h1080`).
     pub fn default_webcam_layers(width: i32, height: i32, fps: i32) -> Vec<Self> {
         let even = |v: i32| ((v.max(64)) / 2) * 2;
         let fw = even(width);
         let fh = even(height);
         let hw = even((fw / 2).max(240));
         let hh = even((fh / 2).max(180));
-        // Keep quarter-layer >= 176x132 (exact 4:3, multiples of 4) so hardware encoders
+        // Keep quarter-layer >= 176x132 (multiples of 4) so hardware encoders
         // (e.g. AMD/Intel VA-API `vah264enc` min 128x128, NVENC min 145x49) link cleanly.
         let qw = even((fw / 4).max(176));
         let qh = even((fh / 4).max(132));
         let top_fps = fps.max(15);
+        let (q_bps, h_bps, f_bps) = if fw >= 1600 || fh >= 900 {
+            // 1080p Full HD ladder (480x270 / 960x540 / 1920x1080)
+            (250_000, 900_000, 3_200_000)
+        } else if fw >= 1100 || fh >= 640 {
+            // 720p HD ladder (320x180 / 640x360 / 1280x720)
+            (150_000, 500_000, 1_700_000)
+        } else {
+            // 360p / 480p SD ladder (176x132 / 320x240 / 640x480)
+            (120_000, 300_000, 650_000)
+        };
         vec![
             Self {
                 rid: "q".to_string(),
                 width: qw,
                 height: qh,
-                max_bitrate_bps: 120_000,
+                max_bitrate_bps: q_bps,
                 max_fps: top_fps.min(15),
             },
             Self {
                 rid: "h".to_string(),
                 width: hw,
                 height: hh,
-                max_bitrate_bps: 300_000,
-                max_fps: top_fps,
+                max_bitrate_bps: h_bps,
+                max_fps: top_fps.min(24),
             },
             Self {
                 rid: "f".to_string(),
                 width: fw,
                 height: fh,
-                max_bitrate_bps: 650_000,
+                max_bitrate_bps: f_bps,
                 max_fps: top_fps,
             },
         ]
@@ -615,8 +631,8 @@ pub fn is_simulcast_env_disabled() -> bool {
 
 struct SimulcastLayerState {
     spec: SimulcastLayerSpec,
-    valve: gst::Element,
-    encoder: BuiltVideoEncoder,
+    valve: gst::glib::WeakRef<gst::Element>,
+    encoder: hwaccel::WeakVideoEncoder,
     active: Arc<AtomicBool>,
     force_kf: Arc<AtomicBool>,
     awaiting_keyframe: Arc<AtomicBool>,
@@ -631,6 +647,7 @@ struct SimulcastLayerState {
 pub struct WebRtcVideoSender {
     pipeline: gst::Pipeline,
     encoder: BuiltVideoEncoder,
+    appsinks: Vec<gst_app::AppSink>,
     simulcast_layers: Vec<SimulcastLayerSpec>,
     layer_states: Vec<Arc<SimulcastLayerState>>,
     preview_sink: Option<gst::Element>,
@@ -888,6 +905,7 @@ impl WebRtcVideoSender {
 
         let mut layer_states: Vec<Arc<SimulcastLayerState>> = Vec::new();
         let mut active_simulcast_specs: Vec<SimulcastLayerSpec> = Vec::new();
+        let mut appsinks: Vec<gst_app::AppSink> = Vec::new();
         let primary_encoder: BuiltVideoEncoder;
 
         if use_simulcast {
@@ -920,11 +938,9 @@ impl WebRtcVideoSender {
                 let conv_enc = gst::ElementFactory::make("videoconvert")
                     .build()
                     .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
-                let init_layer_bps = match idx {
-                    0 => 85_000.min(spec.max_bitrate_bps),
-                    1 => 165_000.min(spec.max_bitrate_bps),
-                    _ => 300_000.min(spec.max_bitrate_bps),
-                };
+                let init_layer_bps = ((spec.max_bitrate_bps as u64 * 2) / 3)
+                    .clamp(85_000, spec.max_bitrate_bps as u64)
+                    as u32;
                 // Hardware encoders (e.g. VA-API min 128x128, NVENC min 145x49) reject tiny
                 // sub-128px dimensions; fall back to CPU for any custom sub-128px layer.
                 let allow_hw_for_layer =
@@ -1036,13 +1052,14 @@ impl WebRtcVideoSender {
                 layer_states.push(Arc::new(SimulcastLayerState {
                     applied_bps: Arc::new(AtomicU32::new(init_layer_bps)),
                     spec,
-                    valve,
-                    encoder: built_enc,
+                    valve: valve.downgrade(),
+                    encoder: built_enc.downgrade(),
                     active: Arc::new(AtomicBool::new(true)),
                     force_kf: Arc::new(AtomicBool::new(false)),
                     awaiting_keyframe: Arc::new(AtomicBool::new(false)),
                     sent_frames: Arc::new(AtomicU64::new(0)),
                 }));
+                appsinks.push(appsink.clone());
                 appsinks_and_layers.push((appsink, idx));
             }
 
@@ -1057,7 +1074,6 @@ impl WebRtcVideoSender {
                 let keyframe_cb = Arc::clone(&keyframe_flag);
                 let quality_cb = Arc::clone(&quality);
                 let applied_top_cb = Arc::clone(&applied_bitrate_bps);
-                let bus_cb = pipeline.bus();
                 let frame_ms = (1000 / layer.spec.max_fps.max(1)) as u32;
                 let is_base_layer = idx == 0;
 
@@ -1081,7 +1097,7 @@ impl WebRtcVideoSender {
                                 && let Ok(guard) = quality_cb.try_lock()
                                 && let Some(ref q) = *guard
                             {
-                                let raw_target = q.target_bps().clamp(80_000, 1_500_000);
+                                let raw_target = q.target_bps().clamp(80_000, 4_000_000);
                                 let mut should_enable: Vec<bool> =
                                     Vec::with_capacity(all_layers_cb.len());
                                 for (li, l) in all_layers_cb.iter().enumerate() {
@@ -1113,7 +1129,9 @@ impl WebRtcVideoSender {
                                     let should_be_active = should_enable[li];
                                     if should_be_active != was_active {
                                         l.active.store(should_be_active, Ordering::Relaxed);
-                                        l.valve.set_property("drop", !should_be_active);
+                                        if let Some(v) = l.valve.upgrade() {
+                                            v.set_property("drop", !should_be_active);
+                                        }
                                         if should_be_active {
                                             l.awaiting_keyframe.store(true, Ordering::Relaxed);
                                             l.force_kf.store(true, Ordering::Relaxed);
@@ -1180,7 +1198,6 @@ impl WebRtcVideoSender {
                             if is_base_layer {
                                 sent_base_cb.fetch_add(1, Ordering::Relaxed);
                             }
-                            let _ = &bus_cb;
                             if ln == 1 {
                                 tracing::info!(
                                     rid = %layer.spec.rid,
@@ -1315,11 +1332,11 @@ impl WebRtcVideoSender {
             let keyframe_cb = Arc::clone(&keyframe_flag);
             let quality_cb = Arc::clone(&quality);
             let applied_br_cb = Arc::clone(&applied_bitrate_bps);
-            let enc_cb = built_enc.clone();
-            let rate_cb = rate.clone();
-            let bus_cb = pipeline.bus();
+            let enc_cb = built_enc.downgrade();
+            let rate_cb = rate.downgrade();
             let frame_ms = (1000 / fps.max(1)) as u32;
             primary_encoder = built_enc;
+            appsinks.push(appsink.clone());
 
             appsink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
@@ -1341,16 +1358,19 @@ impl WebRtcVideoSender {
                         {
                             let raw_target = q.target_bps();
                             let desired = if is_screenshare {
-                                raw_target.clamp(150_000, 2_500_000)
+                                raw_target.clamp(150_000, 4_000_000)
                             } else {
-                                raw_target.clamp(100_000, 1_500_000)
+                                raw_target.clamp(100_000, 4_000_000)
                             };
                             let cur = applied_br_cb.load(Ordering::Relaxed);
                             if desired.abs_diff(cur) >= (cur / 20).max(15_000) {
                                 enc_cb.set_bitrate_bps(desired);
-                                if !is_pipewire_screen && !is_screenshare {
+                                if !is_pipewire_screen
+                                    && !is_screenshare
+                                    && let Some(r) = rate_cb.upgrade()
+                                {
                                     let target_fps = q.tier().recommended_cam_fps().min(fps.max(5));
-                                    rate_cb.set_property("max-rate", target_fps);
+                                    r.set_property("max-rate", target_fps);
                                 }
                                 applied_br_cb.store(desired, Ordering::Relaxed);
                                 tracing::info!(
@@ -1389,7 +1409,6 @@ impl WebRtcVideoSender {
                         {
                             let _ = enc_cb.force_keyframe();
                         }
-                        let _ = &bus_cb;
                         Ok(gst::FlowSuccess::Ok)
                     })
                     .build(),
@@ -1427,6 +1446,7 @@ impl WebRtcVideoSender {
         Ok(Self {
             pipeline,
             encoder: primary_encoder,
+            appsinks,
             simulcast_layers: active_simulcast_specs,
             layer_states,
             preview_sink,
@@ -1517,6 +1537,21 @@ impl WebRtcVideoSender {
 impl Drop for WebRtcVideoSender {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
+        for sink in &self.appsinks {
+            sink.set_callbacks(gst_app::AppSinkCallbacks::builder().build());
+        }
+    }
+}
+
+#[cfg(test)]
+impl WebRtcVideoSender {
+    pub(crate) fn weak_refs(
+        &self,
+    ) -> (
+        gst::glib::WeakRef<gst::Pipeline>,
+        gst::glib::WeakRef<gst::Element>,
+    ) {
+        (self.pipeline.downgrade(), self.encoder.element.downgrade())
     }
 }
 
@@ -1554,6 +1589,7 @@ impl WebRtcVideoDecoderTile {
             .map_err(|_| MediaError::MissingElement("appsrc".into()))?
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| MediaError::Pipeline("video rx src is not AppSrc".into()))?;
+        crate::pipeline::configure_live_appsrc(&src, 16, 4 * 1024 * 1024);
         let built_dec = hwaccel::build_video_decoder(parsed_codec, hwaccel::is_hw_accel_enabled())?;
         let decoder_name = built_dec.element_name.clone();
         let is_hardware_decoder = built_dec.is_hardware;

@@ -95,6 +95,58 @@ pub struct BbbCreateBreakoutRoomsRequest {
     pub assignments: Vec<(u32, String)>,
 }
 
+/// Maximum number of chat message IDs retained in the deduplication ring.
+pub const MAX_SEEN_CHAT_IDS: usize = 2_000;
+/// Maximum number of whiteboard shapes retained per presentation slide.
+pub const MAX_WHITEBOARD_SHAPES: usize = 2_000;
+
+/// Revocable shared slide image buffer.
+///
+/// Stored inside [`BbbPresentationSlide`] so that when a newer slide replaces the current one
+/// (or when the meeting ends), calling [`Self::clear`] immediately releases the underlying
+/// `Arc<[u8]>` even if older `PresentationUpdated` events are still sitting inside `broadcast`
+/// ring buffers.
+#[derive(Debug, Clone, Default)]
+pub struct SlideImageBytes {
+    inner: Arc<std::sync::RwLock<Option<Arc<[u8]>>>>,
+}
+
+impl PartialEq for SlideImageBytes {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner) || self.as_arc() == other.as_arc()
+    }
+}
+
+impl SlideImageBytes {
+    pub fn new(bytes: impl Into<Arc<[u8]>>) -> Self {
+        Self {
+            inner: Arc::new(std::sync::RwLock::new(Some(bytes.into()))),
+        }
+    }
+
+    pub fn as_arc(&self) -> Option<Arc<[u8]>> {
+        self.inner.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|b| b.len()))
+            .unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut g) = self.inner.write() {
+            *g = None;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BbbPresentationSlide {
     pub presentation_id: String,
@@ -102,7 +154,7 @@ pub struct BbbPresentationSlide {
     pub page_num: u32,
     pub total_pages: u32,
     pub image_url: Option<String>,
-    pub image_bytes: Option<Arc<[u8]>>,
+    pub image_bytes: Option<SlideImageBytes>,
     pub width: f64,
     pub height: f64,
     pub annotations: Vec<BbbWhiteboardShape>,
@@ -219,14 +271,29 @@ struct SharedBbbState {
     breakout_free_join: Option<bool>,
     active_breakout_id: Option<String>,
     current_slide: Option<BbbPresentationSlide>,
+    slide_fetch_task: Option<tokio::task::JoinHandle<()>>,
     participants: HashMap<String, BbbParticipant>,
     active_cameras: Vec<(String, String, String)>,
     last_self_role: Option<(bool, bool)>,
     last_self_muted: Option<bool>,
     seen_chat_ids: std::collections::HashSet<String>,
+    seen_chat_order: std::collections::VecDeque<String>,
     active_typers: HashMap<String, String>,
     seen_screenshare: bool,
     screenshare_has_audio: bool,
+}
+
+impl Drop for SharedBbbState {
+    fn drop(&mut self) {
+        if let Some(h) = self.slide_fetch_task.take() {
+            h.abort();
+        }
+        if let Some(sl) = self.current_slide.take()
+            && let Some(bytes) = sl.image_bytes
+        {
+            bytes.clear();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -501,15 +568,13 @@ impl BbbClient {
         // Reset shared state and store SFU/LiveKit endpoints + detected version for media negotiation
         {
             let mut s = self.shared.write().await;
-            *s = SharedBbbState {
-                origin: parsed.origin.clone(),
-                session_token: Some(session_token.clone()),
-                ws_cookie: ws_cookie.clone(),
-                ws_sfu_url: Some(parsed.ws_sfu_url.clone()),
-                ws_livekit_url: Some(parsed.ws_livekit_url.clone()),
-                server_version: server_version.clone(),
-                ..SharedBbbState::default()
-            };
+            *s = SharedBbbState::default();
+            s.origin = parsed.origin.clone();
+            s.session_token = Some(session_token.clone());
+            s.ws_cookie = ws_cookie.clone();
+            s.ws_sfu_url = Some(parsed.ws_sfu_url.clone());
+            s.ws_livekit_url = Some(parsed.ws_livekit_url.clone());
+            s.server_version = server_version.clone();
         }
         let _ = self.events_tx.send(BbbEvent::ServerInfo {
             version: server_version,
@@ -1208,7 +1273,23 @@ impl BbbClient {
     }
 
     pub async fn leave(&self) -> Result<()> {
-        self.shared.write().await.state = Some(BbbState::Left);
+        {
+            let mut s = self.shared.write().await;
+            s.state = Some(BbbState::Left);
+            if let Some(h) = s.slide_fetch_task.take() {
+                h.abort();
+            }
+            if let Some(sl) = s.current_slide.take()
+                && let Some(bytes) = sl.image_bytes
+            {
+                bytes.clear();
+            }
+            s.seen_chat_ids.clear();
+            s.seen_chat_order.clear();
+            s.participants.clear();
+            s.active_cameras.clear();
+            s.active_typers.clear();
+        }
         if self.conn.lock().await.is_some() {
             let _ = self
                 .execute_mutation("mutation UserLeaveMeeting { userLeaveMeeting }", json!({}))
@@ -1701,6 +1782,12 @@ async fn handle_graphql_frame(
                 if !s.seen_chat_ids.insert(mid.to_string()) {
                     continue;
                 }
+                s.seen_chat_order.push_back(mid.to_string());
+                while s.seen_chat_order.len() > MAX_SEEN_CHAT_IDS {
+                    if let Some(old) = s.seen_chat_order.pop_front() {
+                        s.seen_chat_ids.remove(&old);
+                    }
+                }
                 let sender_id = m
                     .get("senderId")
                     .or_else(|| m.pointer("/user/userId"))
@@ -1862,13 +1949,27 @@ async fn handle_graphql_frame(
                 let same_slide = s
                     .current_slide
                     .as_ref()
-                    .filter(|sl| sl.presentation_id == pres_id && sl.page_num == page_num);
-                let prev_ann = same_slide
-                    .map(|sl| sl.annotations.clone())
-                    .unwrap_or_default();
-                let prev_bytes = same_slide
-                    .filter(|sl| sl.image_url == raw_url)
-                    .and_then(|sl| sl.image_bytes.clone());
+                    .is_some_and(|sl| sl.presentation_id == pres_id && sl.page_num == page_num);
+                let (prev_ann, prev_bytes) = if same_slide {
+                    let cur = s.current_slide.as_ref().unwrap();
+                    let keep_bytes = if cur.image_url == raw_url {
+                        cur.image_bytes.clone()
+                    } else {
+                        if let Some(ref old_b) = cur.image_bytes {
+                            old_b.clear();
+                        }
+                        None
+                    };
+                    (cur.annotations.clone(), keep_bytes)
+                } else {
+                    if let Some(old_sl) = s.current_slide.take()
+                        && let Some(old_b) = old_sl.image_bytes
+                    {
+                        // Immediately release superseded slide bytes across all broadcast rings.
+                        old_b.clear();
+                    }
+                    (Vec::new(), None)
+                };
                 let need_fetch = raw_url.is_some() && prev_bytes.is_none();
                 let sl = BbbPresentationSlide {
                     presentation_id: pres_id.clone(),
@@ -1887,6 +1988,7 @@ async fn handle_graphql_frame(
             let _ = events_tx.send(BbbEvent::PresentationUpdated(slide));
 
             // Fetch slide SVG asynchronously so slow HTTP responses never stall GraphQL ping/pong.
+            // Cancel any superseded in-flight slide download so rapid slide flipping never piles up HTTP buffers.
             if need_fetch && let Some(url) = raw_url {
                 let is_same_origin = url::Url::parse(origin)
                     .ok()
@@ -1909,7 +2011,7 @@ async fn handle_graphql_frame(
                 let shared_bg = Arc::clone(shared);
                 let events_bg = events_tx.clone();
                 let pres_id_bg = pres_id;
-                tokio::spawn(async move {
+                let fetch_handle = tokio::spawn(async move {
                     let fetched = match http_bg.get(&fetch_url).send().await {
                         Ok(mut resp) if resp.status().is_success() => {
                             const MAX_SLIDE_BYTES: usize = 16 * 1024 * 1024;
@@ -1941,7 +2043,10 @@ async fn handle_graphql_frame(
                                 && sl.presentation_id == pres_id_bg
                                 && sl.page_num == page_num
                             {
-                                sl.image_bytes = Some(Arc::from(bytes));
+                                if let Some(ref old_b) = sl.image_bytes {
+                                    old_b.clear();
+                                }
+                                sl.image_bytes = Some(SlideImageBytes::new(bytes));
                                 Some(sl.clone())
                             } else {
                                 None
@@ -1952,9 +2057,22 @@ async fn handle_graphql_frame(
                         }
                     }
                 });
+                let mut s = shared.write().await;
+                if let Some(prev) = s.slide_fetch_task.replace(fetch_handle) {
+                    prev.abort();
+                }
             }
         } else {
-            shared.write().await.current_slide = None;
+            let mut s = shared.write().await;
+            if let Some(prev) = s.slide_fetch_task.take() {
+                prev.abort();
+            }
+            if let Some(old_sl) = s.current_slide.take()
+                && let Some(old_b) = old_sl.image_bytes
+            {
+                old_b.clear();
+            }
+            drop(s);
             let _ = events_tx.send(BbbEvent::PresentationCleared);
         }
     }
@@ -1966,8 +2084,8 @@ async fn handle_graphql_frame(
             if let Some(sl) = s.current_slide.as_mut() {
                 let sw = sl.width;
                 let sh = sl.height;
-                let mut shapes = Vec::new();
-                for a in anns {
+                let mut shapes = Vec::with_capacity(anns.len().min(MAX_WHITEBOARD_SHAPES));
+                for a in anns.iter().take(MAX_WHITEBOARD_SHAPES) {
                     let aid = a.get("annotationId").and_then(Value::as_str).unwrap_or("");
                     if let Some(info) = a.get("annotationInfo")
                         && let Some(shape) = parse_tldraw_annotation(aid, info, sw, sh)

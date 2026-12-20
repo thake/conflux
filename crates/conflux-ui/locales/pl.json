@@ -177,5 +177,7 @@
   "settings.share_screen_audio_tooltip": "Dołącz dźwięk pulpitu i aplikacji do udostępniania ekranu (działa również przy wyciszonym mikrofonie)",
   "presenter.screen_audio_tooltip": "Przełącz udostępniany dźwięk ekranu",
   "settings.simulcast_enabled": "Wielowarstwowe wideo simulcast (spotkania SFU)",
-  "settings.simulcast_enabled_tooltip": "Koduje jednocześnie warstwy jakości q / h / f na spotkaniach LiveKit i BBB 4.0, automatycznie wstrzymując wyższe warstwy przy wolnym łączu"
+  "settings.simulcast_enabled_tooltip": "Koduje jednocześnie warstwy jakości q / h / f na spotkaniach LiveKit i BBB 4.0, automatycznie wstrzymując wyższe warstwy przy wolnym łączu",
+  "settings.camera_resolution": "Rozdzielczość kamery wychodzącej",
+  "settings.camera_resolution_tooltip": "Docelowa rozdzielczość kamery we wszystkich protokołach (360p, 480p, 720p HD, 1080p Full HD); warstwy simulcast skalują się automatycznie"
 }

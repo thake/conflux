@@ -207,7 +207,9 @@ fn cached_regex(pattern: &str) -> Option<Regex> {
             return Some(re.clone());
         }
         let re = Regex::new(pattern).ok()?;
-        guard.insert(pattern.to_string(), re.clone());
+        if guard.len() < 128 {
+            guard.insert(pattern.to_string(), re.clone());
+        }
         Some(re)
     } else {
         Regex::new(pattern).ok()

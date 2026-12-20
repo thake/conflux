@@ -40,6 +40,7 @@ impl VideoPipeline {
         effect: Option<crate::effects::SharedBackgroundEffect>,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-video-stage");
+        crate::pipeline::install_bus_drain_handler(&pipeline, "sfb-video-stage");
 
         let src = match source {
             VideoSource::Webcam => crate::platform::make_camera_source(camera_device)?,

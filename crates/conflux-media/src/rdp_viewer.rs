@@ -24,6 +24,18 @@ use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput, DrawingOrdersConfi
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+/// Maximum buffered unframed x-data bytes before terminating the viewer (16 MiB).
+pub const MAX_RDP_RX_BUF_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum accepted remote RDP desktop dimensions (4K UHD) so a malformed or hostile
+/// `desktop_size` (e.g. `65535×65535`) cannot trigger a 16 GiB framebuffer allocation.
+pub const MAX_RDP_DESKTOP_WIDTH: u16 = 4096;
+pub const MAX_RDP_DESKTOP_HEIGHT: u16 = 2160;
+
+/// Validates that a peer-advertised RDP desktop size is within safe memory bounds.
+pub fn is_valid_rdp_desktop_size(width: u16, height: u16) -> bool {
+    width > 0 && height > 0 && width <= MAX_RDP_DESKTOP_WIDTH && height <= MAX_RDP_DESKTOP_HEIGHT
+}
+
 /// A decoded RGBA32 screen-share frame ready for GTK4 `gdk::MemoryTexture`.
 #[derive(Debug, Clone)]
 pub struct RdpFrame {
@@ -192,6 +204,14 @@ pub fn spawn_rdp_viewer(
         let activation_factory = conn_res.activation_factory;
 
         // Phase 2: Active Session (Fast-Path & Slow-Path graphics -> RGBA32 framebuffer)
+        if !is_valid_rdp_desktop_size(conn_res.desktop_size.width, conn_res.desktop_size.height) {
+            warn!(
+                width = conn_res.desktop_size.width,
+                height = conn_res.desktop_size.height,
+                "Rejecting oversized/invalid RDP desktop dimensions to prevent OOM"
+            );
+            return;
+        }
         let mut image = DecodedImage::new(
             PixelFormat::RgbA32,
             conn_res.desktop_size.width,
@@ -220,7 +240,7 @@ pub fn spawn_rdp_viewer(
             // Coalesce any already-queued x-data chunks before decoding so a multi-PDU frame
             // triggers only one 8.3 MB RGBA snapshot instead of one per TCP chunk.
             while let Ok(chunk) = xdata_rx.try_recv() {
-                if rx_buf.len() + chunk.len() > 16 * 1024 * 1024 {
+                if rx_buf.len().saturating_add(chunk.len()) > MAX_RDP_RX_BUF_BYTES {
                     warn!(
                         "Oversized x-data buffer (>16 MiB) during active RDP session; terminating viewer"
                     );
@@ -267,7 +287,17 @@ pub fn spawn_rdp_viewer(
                                                 break size;
                                             }
                                             Ok(_) => match xdata_rx.recv().await {
-                                                Some(chunk) => rx_buf.extend_from_slice(&chunk),
+                                                Some(chunk) => {
+                                                    if rx_buf.len().saturating_add(chunk.len())
+                                                        > MAX_RDP_RX_BUF_BYTES
+                                                    {
+                                                        warn!(
+                                                            "Oversized x-data buffer (>16 MiB) during RDP reactivation; terminating viewer"
+                                                        );
+                                                        return;
+                                                    }
+                                                    rx_buf.extend_from_slice(&chunk);
+                                                }
                                                 None => return,
                                             },
                                             Err(e) => {
@@ -320,6 +350,17 @@ pub fn spawn_rdp_viewer(
                                     share_id,
                                     "IronRDP REACTIVATED for presenter desktop!"
                                 );
+                                if !is_valid_rdp_desktop_size(
+                                    desktop_size.width,
+                                    desktop_size.height,
+                                ) {
+                                    warn!(
+                                        width = desktop_size.width,
+                                        height = desktop_size.height,
+                                        "Rejecting oversized/invalid RDP desktop dimensions on reactivation"
+                                    );
+                                    return;
+                                }
                                 image = DecodedImage::new(
                                     PixelFormat::RgbA32,
                                     desktop_size.width,
@@ -401,6 +442,9 @@ pub fn spawn_rdp_viewer(
             if rx_pos > 0 {
                 if rx_pos >= rx_buf.len() {
                     rx_buf.clear();
+                    if rx_buf.capacity() > 256 * 1024 {
+                        rx_buf.shrink_to(64 * 1024);
+                    }
                 } else {
                     rx_buf.drain(..rx_pos);
                 }
@@ -427,7 +471,15 @@ pub fn spawn_rdp_viewer(
             }
 
             match xdata_rx.recv().await {
-                Some(chunk) => rx_buf.extend_from_slice(&chunk),
+                Some(chunk) => {
+                    if rx_buf.len().saturating_add(chunk.len()) > MAX_RDP_RX_BUF_BYTES {
+                        warn!(
+                            "Oversized x-data buffer (>16 MiB) during active RDP receive; terminating viewer"
+                        );
+                        return;
+                    }
+                    rx_buf.extend_from_slice(&chunk);
+                }
                 None => {
                     info!("x-data stream closed, stopping RDP viewer");
                     break;

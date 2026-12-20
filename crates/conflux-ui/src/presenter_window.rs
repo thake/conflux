@@ -75,8 +75,12 @@ impl PresenterWindow {
             .css_classes(["presenter-close-btn"])
             .build();
         {
-            let win_c = window.clone();
-            close_btn.connect_clicked(move |_| win_c.set_visible(false));
+            let win_c = window.downgrade();
+            close_btn.connect_clicked(move |_| {
+                if let Some(w) = win_c.upgrade() {
+                    w.set_visible(false);
+                }
+            });
         }
         title_bar.append(&live_dot);
         title_bar.append(&title_lbl);
@@ -198,34 +202,45 @@ impl PresenterWindow {
             rendered_tile_count: Cell::new(0),
         });
 
-        // Wire compact controls to main meeting controls
+        // Wire compact controls to main meeting controls using weak references so
+        // button clicked closures never form strong `PresenterWindow <-> Button` GObject cycles.
         {
-            let mic_main = main_mic_btn.clone();
-            let pw_c = Rc::clone(&pw);
-            let media_c = Rc::clone(&media);
+            let mic_main = main_mic_btn.downgrade();
+            let pw_c = Rc::downgrade(&pw);
+            let media_c = Rc::downgrade(&media);
             pw.mic_btn.connect_clicked(move |_| {
-                mic_main.emit_clicked();
-                let m = media_c.borrow();
-                pw_c.sync_control_states(&m);
+                if let Some(btn) = mic_main.upgrade() {
+                    btn.emit_clicked();
+                }
+                if let (Some(p), Some(media_rc)) = (pw_c.upgrade(), media_c.upgrade()) {
+                    let m = media_rc.borrow();
+                    p.sync_control_states(&m);
+                }
             });
         }
         {
-            let cam_main = main_cam_btn.clone();
-            let pw_c = Rc::clone(&pw);
-            let media_c = Rc::clone(&media);
+            let cam_main = main_cam_btn.downgrade();
+            let pw_c = Rc::downgrade(&pw);
+            let media_c = Rc::downgrade(&media);
             pw.cam_btn.connect_clicked(move |_| {
-                cam_main.emit_clicked();
-                let m = media_c.borrow();
-                pw_c.sync_control_states(&m);
+                if let Some(btn) = cam_main.upgrade() {
+                    btn.emit_clicked();
+                }
+                if let (Some(p), Some(media_rc)) = (pw_c.upgrade(), media_c.upgrade()) {
+                    let m = media_rc.borrow();
+                    p.sync_control_states(&m);
+                }
             });
         }
         {
-            let pw_c = Rc::clone(&pw);
-            let media_c = Rc::clone(&media);
+            let pw_c = Rc::downgrade(&pw);
+            let media_c = Rc::downgrade(&media);
             pw.screen_audio_btn.connect_clicked(move |_| {
-                let mut m = media_c.borrow_mut();
-                m.toggle_screen_audio();
-                pw_c.sync_control_states(&m);
+                if let (Some(p), Some(media_rc)) = (pw_c.upgrade(), media_c.upgrade()) {
+                    let mut m = media_rc.borrow_mut();
+                    m.toggle_screen_audio();
+                    p.sync_control_states(&m);
+                }
             });
         }
         {
@@ -238,24 +253,29 @@ impl PresenterWindow {
             });
         }
         {
-            let share_main = main_share_btn.clone();
-            pw.stop_share_btn_ref(&stop_share_btn, share_main);
+            let share_main = main_share_btn.downgrade();
+            stop_share_btn.connect_clicked(move |_| {
+                if let Some(btn) = share_main.upgrade() {
+                    btn.emit_clicked();
+                }
+            });
         }
         {
-            let pw_c = Rc::clone(&pw);
-            let media_c = Rc::clone(&media);
+            let pw_c = Rc::downgrade(&pw);
+            let media_c = Rc::downgrade(&media);
             pw.mode_btn.connect_clicked(move |_| {
-                let next = !pw_c.speaker_only.get();
-                pw_c.speaker_only.set(next);
-                pw_c.mode_btn.set_label(&tr(if next {
-                    "presenter.mode_speaker"
-                } else {
-                    "presenter.mode_strip"
-                }));
-                pw_c.window
-                    .set_default_size(256, if next { 218 } else { 482 });
-                let m = media_c.borrow();
-                pw_c.refresh(&m);
+                if let (Some(p), Some(media_rc)) = (pw_c.upgrade(), media_c.upgrade()) {
+                    let next = !p.speaker_only.get();
+                    p.speaker_only.set(next);
+                    p.mode_btn.set_label(&tr(if next {
+                        "presenter.mode_speaker"
+                    } else {
+                        "presenter.mode_strip"
+                    }));
+                    p.window.set_default_size(256, if next { 218 } else { 482 });
+                    let m = media_rc.borrow();
+                    p.refresh(&m);
+                }
             });
         }
         {
@@ -268,12 +288,6 @@ impl PresenterWindow {
         }
 
         pw
-    }
-
-    fn stop_share_btn_ref(&self, stop_btn: &Button, main_share_btn: Button) {
-        stop_btn.connect_clicked(move |_| {
-            main_share_btn.emit_clicked();
-        });
     }
 
     pub(crate) fn window(&self) -> &Window {
