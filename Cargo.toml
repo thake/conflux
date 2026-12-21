@@ -6,6 +6,7 @@ members = [
     "crates/conflux-livekit",
     "crates/conflux-bbb",
     "crates/conflux-cms",
+    "crates/conflux-jitsi",
     "crates/conflux-cli",
     "crates/conflux-media",
     "crates/conflux-core",
@@ -19,6 +20,7 @@ default-members = [
     "crates/conflux-livekit",
     "crates/conflux-bbb",
     "crates/conflux-cms",
+    "crates/conflux-jitsi",
 ]
 
 [workspace.package]
@@ -31,6 +33,7 @@ conflux-sfb = { path = "crates/conflux-sfb" }
 conflux-livekit = { path = "crates/conflux-livekit" }
 conflux-bbb = { path = "crates/conflux-bbb" }
 conflux-cms = { path = "crates/conflux-cms" }
+conflux-jitsi = { path = "crates/conflux-jitsi" }
 conflux-media = { path = "crates/conflux-media" }
 conflux-core = { path = "crates/conflux-core" }
 

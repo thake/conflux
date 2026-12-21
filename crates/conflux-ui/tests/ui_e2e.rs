@@ -999,6 +999,144 @@ fn headless_gtk4_ui_live_standalone_livekit_e2e() {
     );
 }
 
+/// Real live headless GTK4 UI E2E test against a running local Docker Jitsi Meet stack
+/// (Prosody + Jicofo + JVB + Web, started via `./docker/jitsi-ctl.sh up`).
+/// Spawns a live remote Conflux Jitsi peer streaming synthetic Opus + VP8 and launches the real
+/// headless GTK4 desktop binary against `CONFLUX_LIVE_JITSI_URL`, proving bidirectional JVB
+/// Opus + VP8 media, decoded remote GTK4 video tile, capability-driven UI, chat, raise hand,
+/// and clean leave.
+#[test]
+#[ignore = "Requires live Docker Jitsi stack (run via ./docker/jitsi-ctl.sh test)"]
+fn headless_gtk4_ui_live_jitsi_e2e() {
+    use conflux_core::jitsi_backend::JitsiBackend;
+    use conflux_core::{ConferenceEvent, MeetingBackend, WebRtcMediaCommand};
+    use conflux_media::webrtc::SyntheticWebRtcProducer;
+
+    let url = std::env::var("CONFLUX_LIVE_JITSI_URL").unwrap_or_else(|_| {
+        format!(
+            "https://localhost:8444/conflux-jitsi-ui-{}",
+            chrono::Utc::now().timestamp_millis()
+        )
+    });
+    let Some(headless) = common::HeadlessDisplay::start() else {
+        panic!("neither xvfb-run nor gnome-shell --headless is available");
+    };
+
+    conflux_media::init().expect("GStreamer init");
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let stop_peer = Arc::new(tokio::sync::Notify::new());
+    let stop_peer_bg = Arc::clone(&stop_peer);
+    let ready_peer = Arc::new(tokio::sync::Notify::new());
+    let ready_peer_bg = Arc::clone(&ready_peer);
+    let url_peer = url.clone();
+
+    let peer_task = rt.spawn(async move {
+        let mut peer = JitsiBackend::new().expect("JitsiBackend::new");
+        let mut ev_rx = peer.subscribe();
+        peer.join(&url_peer, "Remote Jitsi Peer")
+            .await
+            .expect("Remote Jitsi peer join");
+        let bridge = peer
+            .start_webrtc_media()
+            .await
+            .expect("peer start_webrtc_media")
+            .expect("peer media bridge");
+        let _ = bridge
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetMicMuted(false))
+            .await;
+        let _ = bridge
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetCameraActive {
+                active: true,
+                width: 640,
+                height: 480,
+            })
+            .await;
+        let mut rx_audio_pkts = 0u64;
+        let mut rx_video_frames = 0u64;
+        let mut got_gtk_chat = false;
+        let mut inbound = bridge.inbound_rx;
+        let mut producer =
+            SyntheticWebRtcProducer::start(bridge.outbound_tx, true, true, 640, 480, 15)
+                .expect("start remote SyntheticWebRtcProducer");
+        ready_peer_bg.notify_one();
+
+        let wait_stop = stop_peer_bg.notified();
+        tokio::pin!(wait_stop);
+        loop {
+            tokio::select! {
+                _ = &mut wait_stop => break,
+                Ok(ev) = ev_rx.recv() => {
+                    if let ConferenceEvent::ChatReceived(m) = ev
+                        && m.text.contains("Hello from GTK4 Jitsi UI!")
+                    {
+                        got_gtk_chat = true;
+                    }
+                }
+                Ok(sample) = inbound.recv() => {
+                    if !sample.ended {
+                        match sample.kind {
+                            conflux_media::webrtc::WebRtcMediaKind::Audio
+                            | conflux_media::webrtc::WebRtcMediaKind::ScreenAudio => {
+                                rx_audio_pkts += 1;
+                            }
+                            conflux_media::webrtc::WebRtcMediaKind::Video
+                            | conflux_media::webrtc::WebRtcMediaKind::ScreenVideo => {
+                                rx_video_frames += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        producer.stop();
+        let _ = peer.leave().await;
+        (rx_audio_pkts, rx_video_frames, got_gtk_chat)
+    });
+
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), ready_peer.notified())
+            .await
+            .expect("remote Jitsi peer did not become ready");
+    });
+
+    let bin = env!("CARGO_BIN_EXE_conflux");
+    let mut cmd = headless.command(bin, &["--bbb-e2e-test", &url]);
+    cmd.env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_JITSI_UI_E2E", "1");
+    if let Ok(ca) = std::env::var("SSL_CERT_FILE") {
+        cmd.env("SSL_CERT_FILE", ca);
+    }
+    let output = cmd
+        .output()
+        .expect("failed to launch conflux for live Jitsi Meet GTK4 UI E2E");
+
+    stop_peer.notify_one();
+    let (peer_rx_audio, peer_rx_video, got_gtk_chat) =
+        rt.block_on(peer_task).expect("peer task panicked");
+
+    if !output.status.success() {
+        panic!(
+            "live Jitsi Meet GTK4 UI E2E failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+    assert!(
+        peer_rx_audio >= 15 && peer_rx_video >= 5,
+        "Expected remote Jitsi peer to receive live Opus + VP8 from GTK4 UI via JVB (audio={peer_rx_audio}, video={peer_rx_video})"
+    );
+    assert!(
+        got_gtk_chat,
+        "Expected remote Jitsi peer to receive chat message sent from GTK4 UI"
+    );
+    println!(
+        "[JITSI-UI-LIVE] PASS: Headless GTK4 UI <-> Live Docker Jitsi Meet bidirectional JVB audio/video & MUC chat verified (peer_rx_audio={peer_rx_audio}, peer_rx_video={peer_rx_video})!"
+    );
+}
+
 /// Real headless GTK4 UI E2E test for Cisco Meeting Server (Web Bridge 3):
 /// Exercises BOTH `/en-US/meeting/<id>?passcode=<passcode>` AND `/invited.sf?id=<id>&secret=<secret>`
 /// against a real local `MockCmsServer` backed by a real `str0m` DTLS-SRTP answering peer,

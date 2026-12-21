@@ -1,0 +1,1117 @@
+//! Pure-Rust XEP-0166 Jingle XML <-> Unified Plan SDP translator for Jitsi Meet (Jicofo/JVB).
+//!
+//! Translates Jicofo's `session-initiate`, `source-add`, and `source-remove` stanzas into
+//! standard RFC 8829 Unified Plan SDP offers for `str0m`, and translates `str0m`'s SDP answers
+//! back into Jingle `session-accept` / `source-add` IQ stanzas.
+
+use roxmltree::{Document, Node};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JinglePayloadType {
+    pub id: String,
+    pub name: String,
+    pub clockrate: String,
+    pub channels: Option<String>,
+    pub params: Vec<(String, String)>,
+    pub rtcp_fbs: Vec<(String, Option<String>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JingleHdrExt {
+    pub id: String,
+    pub uri: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JingleCandidate {
+    pub foundation: String,
+    pub component: String,
+    pub protocol: String,
+    pub priority: String,
+    pub ip: String,
+    pub port: String,
+    pub cand_type: String,
+    pub generation: Option<String>,
+    pub rel_addr: Option<String>,
+    pub rel_port: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JingleSsrc {
+    pub ssrc: String,
+    pub cname: Option<String>,
+    pub msid: Option<String>,
+    pub label: Option<String>,
+    pub mslabel: Option<String>,
+    pub owner: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JingleSsrcGroup {
+    pub semantics: String,
+    pub ssrcs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JingleContent {
+    pub name: String,
+    pub creator: String,
+    pub senders: String,
+    pub media: String, // "audio" | "video" | "application"
+    pub payload_types: Vec<JinglePayloadType>,
+    pub hdrexts: Vec<JingleHdrExt>,
+    pub rtcp_mux: bool,
+    pub ssrcs: Vec<JingleSsrc>,
+    pub ssrc_groups: Vec<JingleSsrcGroup>,
+    pub ice_ufrag: String,
+    pub ice_pwd: String,
+    pub fingerprint_hash: String,
+    pub fingerprint_val: String,
+    pub fingerprint_setup: String,
+    pub candidates: Vec<JingleCandidate>,
+    pub sctp_port: Option<u16>,
+    pub sctp_max_msg_size: Option<u32>,
+    pub colibri_ws_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JingleStanza {
+    pub iq_id: String,
+    pub from: String,
+    pub to: String,
+    pub action: String,
+    pub sid: String,
+    pub initiator: String,
+    pub bundle_mids: Vec<String>,
+    pub contents: Vec<JingleContent>,
+}
+
+/// Parses an incoming XMPP `<iq><jingle ...>` XML stanza.
+pub fn parse_jingle_iq(xml: &str) -> Option<JingleStanza> {
+    let doc = Document::parse(xml).ok()?;
+    let iq = doc.root_element();
+    if iq.tag_name().name() != "iq" {
+        return None;
+    }
+    let jingle = iq
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "jingle")?;
+    let iq_id = iq.attribute("id").unwrap_or("").to_string();
+    let from = iq.attribute("from").unwrap_or("").to_string();
+    let to = iq.attribute("to").unwrap_or("").to_string();
+    let action = jingle.attribute("action").unwrap_or("").to_string();
+    let sid = jingle.attribute("sid").unwrap_or("").to_string();
+    let initiator = jingle.attribute("initiator").unwrap_or(&from).to_string();
+
+    let mut bundle_mids = Vec::new();
+    for g in jingle
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "group")
+    {
+        if g.attribute("semantics") == Some("BUNDLE") {
+            for c in g
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "content")
+            {
+                if let Some(name) = c.attribute("name") {
+                    bundle_mids.push(name.to_string());
+                }
+            }
+        }
+    }
+
+    let mut contents = Vec::new();
+    for c in jingle
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "content")
+    {
+        if let Some(parsed) = parse_jingle_content(c) {
+            contents.push(parsed);
+        }
+    }
+
+    Some(JingleStanza {
+        iq_id,
+        from,
+        to,
+        action,
+        sid,
+        initiator,
+        bundle_mids,
+        contents,
+    })
+}
+
+fn parse_jingle_content(c: Node<'_, '_>) -> Option<JingleContent> {
+    let name = c.attribute("name")?.to_string();
+    let creator = c.attribute("creator").unwrap_or("initiator").to_string();
+    let senders = c.attribute("senders").unwrap_or("both").to_string();
+
+    let desc = c
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "description");
+    let transport = c
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "transport");
+
+    let mut media = desc
+        .and_then(|d| d.attribute("media"))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if name.eq_ignore_ascii_case("data") || name.eq_ignore_ascii_case("application") {
+                "application".to_string()
+            } else if name.to_ascii_lowercase().contains("video") {
+                "video".to_string()
+            } else {
+                "audio".to_string()
+            }
+        });
+
+    let mut payload_types = Vec::new();
+    let mut hdrexts = Vec::new();
+    let mut rtcp_mux = false;
+    let mut ssrcs = Vec::new();
+    let mut ssrc_groups = Vec::new();
+
+    if let Some(d) = desc {
+        if d.attribute("media").is_none()
+            && d.tag_name()
+                .namespace()
+                .is_some_and(|ns| ns.contains("datachannel"))
+        {
+            media = "application".to_string();
+        }
+        for child in d.children().filter(|n| n.is_element()) {
+            match child.tag_name().name() {
+                "payload-type" => {
+                    let Some(id) = child.attribute("id") else {
+                        continue;
+                    };
+                    let Some(pt_name) = child.attribute("name") else {
+                        continue;
+                    };
+                    let clockrate = child.attribute("clockrate").unwrap_or("90000").to_string();
+                    let channels = child.attribute("channels").map(str::to_string);
+                    let mut params = Vec::new();
+                    let mut rtcp_fbs = Vec::new();
+                    for sub in child.children().filter(|n| n.is_element()) {
+                        match sub.tag_name().name() {
+                            "parameter" => {
+                                if let (Some(k), Some(v)) =
+                                    (sub.attribute("name"), sub.attribute("value"))
+                                {
+                                    params.push((k.to_string(), v.to_string()));
+                                }
+                            }
+                            "rtcp-fb" => {
+                                if let Some(t) = sub.attribute("type") {
+                                    rtcp_fbs.push((
+                                        t.to_string(),
+                                        sub.attribute("subtype").map(str::to_string),
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    payload_types.push(JinglePayloadType {
+                        id: id.to_string(),
+                        name: pt_name.to_string(),
+                        clockrate,
+                        channels,
+                        params,
+                        rtcp_fbs,
+                    });
+                }
+                "rtp-hdrext" => {
+                    if let (Some(id), Some(uri)) = (child.attribute("id"), child.attribute("uri")) {
+                        hdrexts.push(JingleHdrExt {
+                            id: id.to_string(),
+                            uri: uri.to_string(),
+                        });
+                    }
+                }
+                "rtcp-mux" => {
+                    rtcp_mux = true;
+                }
+                "source" => {
+                    if let Some(ssrc) = child.attribute("ssrc") {
+                        let mut s = JingleSsrc {
+                            ssrc: ssrc.to_string(),
+                            cname: None,
+                            msid: None,
+                            label: None,
+                            mslabel: None,
+                            owner: None,
+                        };
+                        for sub in child.children().filter(|n| n.is_element()) {
+                            match sub.tag_name().name() {
+                                "parameter" => {
+                                    let k = sub.attribute("name").unwrap_or("");
+                                    let v = sub.attribute("value").unwrap_or("").to_string();
+                                    match k {
+                                        "cname" => s.cname = Some(v),
+                                        "msid" => s.msid = Some(v),
+                                        "label" => s.label = Some(v),
+                                        "mslabel" => s.mslabel = Some(v),
+                                        _ => {}
+                                    }
+                                }
+                                "ssrc-info" => {
+                                    if let Some(o) = sub.attribute("owner") {
+                                        s.owner = Some(o.to_string());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        ssrcs.push(s);
+                    }
+                }
+                "ssrc-group" => {
+                    if let Some(sem) = child.attribute("semantics") {
+                        let group_ssrcs: Vec<String> = child
+                            .children()
+                            .filter(|n| n.is_element() && n.tag_name().name() == "source")
+                            .filter_map(|n| n.attribute("ssrc").map(str::to_string))
+                            .collect();
+                        if !group_ssrcs.is_empty() {
+                            ssrc_groups.push(JingleSsrcGroup {
+                                semantics: sem.to_string(),
+                                ssrcs: group_ssrcs,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut ice_ufrag = String::new();
+    let mut ice_pwd = String::new();
+    let mut fingerprint_hash = String::new();
+    let mut fingerprint_val = String::new();
+    let mut fingerprint_setup = "actpass".to_string();
+    let mut candidates = Vec::new();
+    let mut sctp_port = None;
+    let mut sctp_max_msg_size = None;
+    let mut colibri_ws_url = None;
+
+    if let Some(tr) = transport {
+        ice_ufrag = tr.attribute("ufrag").unwrap_or("").to_string();
+        ice_pwd = tr.attribute("pwd").unwrap_or("").to_string();
+        for child in tr.children().filter(|n| n.is_element()) {
+            match child.tag_name().name() {
+                "fingerprint" => {
+                    fingerprint_hash = child.attribute("hash").unwrap_or("sha-256").to_string();
+                    fingerprint_setup = child.attribute("setup").unwrap_or("actpass").to_string();
+                    fingerprint_val = child.text().unwrap_or("").trim().to_string();
+                }
+                "candidate" => {
+                    if let (Some(ip), Some(port)) = (child.attribute("ip"), child.attribute("port"))
+                    {
+                        candidates.push(JingleCandidate {
+                            foundation: child.attribute("foundation").unwrap_or("1").to_string(),
+                            component: child.attribute("component").unwrap_or("1").to_string(),
+                            protocol: child
+                                .attribute("protocol")
+                                .unwrap_or("udp")
+                                .to_ascii_lowercase(),
+                            priority: child
+                                .attribute("priority")
+                                .unwrap_or("2113937151")
+                                .to_string(),
+                            ip: ip.to_string(),
+                            port: port.to_string(),
+                            cand_type: child.attribute("type").unwrap_or("host").to_string(),
+                            generation: child.attribute("generation").map(str::to_string),
+                            rel_addr: child.attribute("rel-addr").map(str::to_string),
+                            rel_port: child.attribute("rel-port").map(str::to_string),
+                        });
+                    }
+                }
+                "web-socket" => {
+                    if let Some(url) = child.attribute("url")
+                        && !url.trim().is_empty()
+                    {
+                        colibri_ws_url = Some(url.trim().to_string());
+                    }
+                }
+                "sctpmap" => {
+                    media = "application".to_string();
+                    if let Some(num) = child
+                        .attribute("number")
+                        .and_then(|s| s.parse::<u16>().ok())
+                    {
+                        sctp_port = Some(num);
+                    }
+                    if let Some(ms) = child
+                        .attribute("max-message-size")
+                        .and_then(|s| s.parse::<u32>().ok())
+                    {
+                        sctp_max_msg_size = Some(ms);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Some(JingleContent {
+        name,
+        creator,
+        senders,
+        media,
+        payload_types,
+        hdrexts,
+        rtcp_mux,
+        ssrcs,
+        ssrc_groups,
+        ice_ufrag,
+        ice_pwd,
+        fingerprint_hash,
+        fingerprint_val,
+        fingerprint_setup,
+        candidates,
+        sctp_port,
+        sctp_max_msg_size,
+        colibri_ws_url,
+    })
+}
+
+/// A remote participant's Plan-B Jingle source (`source-add`) converted into a dedicated
+/// Unified Plan `a=sendonly` m-section for `str0m`.
+#[derive(Debug, Clone)]
+pub struct UnifiedPlanRemoteTrack {
+    pub mid: String,
+    pub media: String, // "audio" | "video"
+    pub ssrcs: Vec<JingleSsrc>,
+    pub ssrc_groups: Vec<JingleSsrcGroup>,
+}
+
+/// Converts a parsed Jingle `session-initiate` into an RFC 8829 Unified Plan SDP offer
+/// accepted by `str0m::Rtc` (`WebRtcPeer::accept_offer`).
+pub fn jingle_to_sdp_offer(jingle: &JingleStanza) -> String {
+    jingle_to_unified_plan_sdp(jingle, &[])
+}
+
+/// Converts a parsed Jingle `session-initiate` plus any accumulated Jingle `source-add`
+/// remote tracks into an RFC 8829 Unified Plan SDP offer/re-offer for `str0m`.
+pub fn jingle_to_unified_plan_sdp(
+    jingle: &JingleStanza,
+    remote_tracks: &[UnifiedPlanRemoteTrack],
+) -> String {
+    let mut sdp = String::with_capacity(4096);
+    sdp.push_str("v=0\r\n");
+    sdp.push_str("o=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n");
+    sdp.push_str("s=-\r\n");
+    sdp.push_str("t=0 0\r\n");
+
+    let mut bundle_names: Vec<&str> = if !jingle.bundle_mids.is_empty() {
+        jingle.bundle_mids.iter().map(String::as_str).collect()
+    } else {
+        jingle.contents.iter().map(|c| c.name.as_str()).collect()
+    };
+    for rt in remote_tracks {
+        bundle_names.push(rt.mid.as_str());
+    }
+    if !bundle_names.is_empty() {
+        sdp.push_str(&format!("a=group:BUNDLE {}\r\n", bundle_names.join(" ")));
+    }
+    sdp.push_str("a=msid-semantic: WMS *\r\n");
+
+    // Inherit first content's ICE/DTLS credentials if JVB omits them on bundled secondary m-lines
+    let first_ufrag = jingle
+        .contents
+        .iter()
+        .find(|c| !c.ice_ufrag.is_empty())
+        .map(|c| c.ice_ufrag.as_str())
+        .unwrap_or("");
+    let first_pwd = jingle
+        .contents
+        .iter()
+        .find(|c| !c.ice_pwd.is_empty())
+        .map(|c| c.ice_pwd.as_str())
+        .unwrap_or("");
+    let first_fp_hash = jingle
+        .contents
+        .iter()
+        .find(|c| !c.fingerprint_val.is_empty())
+        .map(|c| c.fingerprint_hash.as_str())
+        .unwrap_or("sha-256");
+    let first_fp_val = jingle
+        .contents
+        .iter()
+        .find(|c| !c.fingerprint_val.is_empty())
+        .map(|c| c.fingerprint_val.as_str())
+        .unwrap_or("");
+    let first_fp_setup = jingle
+        .contents
+        .iter()
+        .find(|c| !c.fingerprint_val.is_empty())
+        .map(|c| c.fingerprint_setup.as_str())
+        .unwrap_or("actpass");
+
+    for c in &jingle.contents {
+        let ufrag = if c.ice_ufrag.is_empty() {
+            first_ufrag
+        } else {
+            &c.ice_ufrag
+        };
+        let pwd = if c.ice_pwd.is_empty() {
+            first_pwd
+        } else {
+            &c.ice_pwd
+        };
+        let fp_hash = if c.fingerprint_val.is_empty() {
+            first_fp_hash
+        } else {
+            &c.fingerprint_hash
+        };
+        let fp_val = if c.fingerprint_val.is_empty() {
+            first_fp_val
+        } else {
+            &c.fingerprint_val
+        };
+        let fp_setup = if c.fingerprint_val.is_empty() {
+            first_fp_setup
+        } else {
+            &c.fingerprint_setup
+        };
+
+        if c.media == "application" {
+            let sctp_port = c.sctp_port.unwrap_or(5000);
+            sdp.push_str("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n");
+            sdp.push_str("c=IN IP4 0.0.0.0\r\n");
+            sdp.push_str(&format!("a=mid:{}\r\n", c.name));
+            if !ufrag.is_empty() {
+                sdp.push_str(&format!("a=ice-ufrag:{ufrag}\r\n"));
+            }
+            if !pwd.is_empty() {
+                sdp.push_str(&format!("a=ice-pwd:{pwd}\r\n"));
+            }
+            if !fp_val.is_empty() {
+                sdp.push_str(&format!("a=fingerprint:{fp_hash} {fp_val}\r\n"));
+                sdp.push_str(&format!("a=setup:{fp_setup}\r\n"));
+            }
+            sdp.push_str(&format!("a=sctp-port:{sctp_port}\r\n"));
+            if let Some(max_sz) = c.sctp_max_msg_size {
+                sdp.push_str(&format!("a=max-message-size:{max_sz}\r\n"));
+            }
+        } else {
+            let pt_list: Vec<&str> = c.payload_types.iter().map(|p| p.id.as_str()).collect();
+            let pts = if pt_list.is_empty() {
+                if c.media == "audio" { "111" } else { "100" }.to_string()
+            } else {
+                pt_list.join(" ")
+            };
+            sdp.push_str(&format!("m={} 9 UDP/TLS/RTP/SAVPF {pts}\r\n", c.media));
+            sdp.push_str("c=IN IP4 0.0.0.0\r\n");
+            sdp.push_str("a=rtcp:9 IN IP4 0.0.0.0\r\n");
+            sdp.push_str(&format!("a=mid:{}\r\n", c.name));
+            let dir = match c.senders.as_str() {
+                "initiator" => "sendonly",
+                "responder" => "recvonly",
+                "none" => "inactive",
+                _ => "sendrecv",
+            };
+            sdp.push_str(&format!("a={dir}\r\n"));
+            if c.rtcp_mux || true {
+                sdp.push_str("a=rtcp-mux\r\n");
+            }
+            if !ufrag.is_empty() {
+                sdp.push_str(&format!("a=ice-ufrag:{ufrag}\r\n"));
+            }
+            if !pwd.is_empty() {
+                sdp.push_str(&format!("a=ice-pwd:{pwd}\r\n"));
+            }
+            if !fp_val.is_empty() {
+                sdp.push_str(&format!("a=fingerprint:{fp_hash} {fp_val}\r\n"));
+                sdp.push_str(&format!("a=setup:{fp_setup}\r\n"));
+            }
+            for ext in &c.hdrexts {
+                sdp.push_str(&format!("a=extmap:{} {}\r\n", ext.id, ext.uri));
+            }
+            for pt in &c.payload_types {
+                if let Some(ref ch) = pt.channels {
+                    sdp.push_str(&format!(
+                        "a=rtpmap:{} {}/{}/{ch}\r\n",
+                        pt.id, pt.name, pt.clockrate
+                    ));
+                } else {
+                    sdp.push_str(&format!(
+                        "a=rtpmap:{} {}/{}\r\n",
+                        pt.id, pt.name, pt.clockrate
+                    ));
+                }
+                if !pt.params.is_empty() {
+                    let kv: Vec<String> = pt
+                        .params
+                        .iter()
+                        .map(|(k, v)| {
+                            if k.is_empty() {
+                                v.clone()
+                            } else {
+                                format!("{k}={v}")
+                            }
+                        })
+                        .collect();
+                    sdp.push_str(&format!("a=fmtp:{} {}\r\n", pt.id, kv.join(";")));
+                }
+                for (fb_t, fb_sub) in &pt.rtcp_fbs {
+                    if let Some(sub) = fb_sub {
+                        sdp.push_str(&format!("a=rtcp-fb:{} {fb_t} {sub}\r\n", pt.id));
+                    } else {
+                        sdp.push_str(&format!("a=rtcp-fb:{} {fb_t}\r\n", pt.id));
+                    }
+                }
+            }
+            for grp in &c.ssrc_groups {
+                sdp.push_str(&format!(
+                    "a=ssrc-group:{} {}\r\n",
+                    grp.semantics,
+                    grp.ssrcs.join(" ")
+                ));
+            }
+            for s in &c.ssrcs {
+                let cname = s.cname.as_deref().unwrap_or("jitsi");
+                sdp.push_str(&format!("a=ssrc:{} cname:{cname}\r\n", s.ssrc));
+                if let Some(ref msid) = s.msid {
+                    sdp.push_str(&format!("a=ssrc:{} msid:{msid}\r\n", s.ssrc));
+                }
+            }
+        }
+
+        for cand in &c.candidates {
+            let mut line = format!(
+                "a=candidate:{} {} {} {} {} {} typ {}",
+                cand.foundation,
+                cand.component,
+                cand.protocol,
+                cand.priority,
+                cand.ip,
+                cand.port,
+                cand.cand_type
+            );
+            if let (Some(ra), Some(rp)) = (&cand.rel_addr, &cand.rel_port) {
+                line.push_str(&format!(" raddr {ra} rport {rp}"));
+            }
+            if let Some(ref g) = cand.generation {
+                line.push_str(&format!(" generation {g}"));
+            }
+            line.push_str("\r\n");
+            sdp.push_str(&line);
+        }
+    }
+
+    // Append each remote `source-add` track as a bundled Unified Plan `a=sendonly` m-section
+    for rt in remote_tracks {
+        let Some(base) = jingle.contents.iter().find(|c| c.media == rt.media) else {
+            continue;
+        };
+        let ufrag = if base.ice_ufrag.is_empty() {
+            first_ufrag
+        } else {
+            &base.ice_ufrag
+        };
+        let pwd = if base.ice_pwd.is_empty() {
+            first_pwd
+        } else {
+            &base.ice_pwd
+        };
+        let fp_hash = if base.fingerprint_val.is_empty() {
+            first_fp_hash
+        } else {
+            &base.fingerprint_hash
+        };
+        let fp_val = if base.fingerprint_val.is_empty() {
+            first_fp_val
+        } else {
+            &base.fingerprint_val
+        };
+        let fp_setup = if base.fingerprint_val.is_empty() {
+            first_fp_setup
+        } else {
+            &base.fingerprint_setup
+        };
+        let pt_list: Vec<&str> = base.payload_types.iter().map(|p| p.id.as_str()).collect();
+        let pts = if pt_list.is_empty() {
+            if rt.media == "audio" { "111" } else { "100" }.to_string()
+        } else {
+            pt_list.join(" ")
+        };
+        sdp.push_str(&format!("m={} 9 UDP/TLS/RTP/SAVPF {pts}\r\n", rt.media));
+        sdp.push_str("c=IN IP4 0.0.0.0\r\n");
+        sdp.push_str("a=rtcp:9 IN IP4 0.0.0.0\r\n");
+        sdp.push_str(&format!("a=mid:{}\r\n", rt.mid));
+        sdp.push_str("a=sendonly\r\n");
+        sdp.push_str("a=rtcp-mux\r\n");
+        if !ufrag.is_empty() {
+            sdp.push_str(&format!("a=ice-ufrag:{ufrag}\r\n"));
+        }
+        if !pwd.is_empty() {
+            sdp.push_str(&format!("a=ice-pwd:{pwd}\r\n"));
+        }
+        if !fp_val.is_empty() {
+            sdp.push_str(&format!("a=fingerprint:{fp_hash} {fp_val}\r\n"));
+            sdp.push_str(&format!("a=setup:{fp_setup}\r\n"));
+        }
+        for ext in &base.hdrexts {
+            sdp.push_str(&format!("a=extmap:{} {}\r\n", ext.id, ext.uri));
+        }
+        for pt in &base.payload_types {
+            if let Some(ref ch) = pt.channels {
+                sdp.push_str(&format!(
+                    "a=rtpmap:{} {}/{}/{ch}\r\n",
+                    pt.id, pt.name, pt.clockrate
+                ));
+            } else {
+                sdp.push_str(&format!(
+                    "a=rtpmap:{} {}/{}\r\n",
+                    pt.id, pt.name, pt.clockrate
+                ));
+            }
+            if !pt.params.is_empty() {
+                let kv: Vec<String> = pt
+                    .params
+                    .iter()
+                    .map(|(k, v)| {
+                        if k.is_empty() {
+                            v.clone()
+                        } else {
+                            format!("{k}={v}")
+                        }
+                    })
+                    .collect();
+                sdp.push_str(&format!("a=fmtp:{} {}\r\n", pt.id, kv.join(";")));
+            }
+            for (fb_t, fb_sub) in &pt.rtcp_fbs {
+                if let Some(sub) = fb_sub {
+                    sdp.push_str(&format!("a=rtcp-fb:{} {fb_t} {sub}\r\n", pt.id));
+                } else {
+                    sdp.push_str(&format!("a=rtcp-fb:{} {fb_t}\r\n", pt.id));
+                }
+            }
+        }
+        for grp in &rt.ssrc_groups {
+            sdp.push_str(&format!(
+                "a=ssrc-group:{} {}\r\n",
+                grp.semantics,
+                grp.ssrcs.join(" ")
+            ));
+        }
+        for s in &rt.ssrcs {
+            let cname = s.cname.as_deref().unwrap_or("jitsi");
+            sdp.push_str(&format!("a=ssrc:{} cname:{cname}\r\n", s.ssrc));
+            if let Some(ref msid) = s.msid {
+                sdp.push_str(&format!("a=ssrc:{} msid:{msid}\r\n", s.ssrc));
+            }
+        }
+    }
+
+    sdp
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Converts `str0m`'s Unified Plan SDP Answer back into a Jingle `session-accept` `<iq>` stanza
+/// ready to send to `jingle.from` (Jicofo).
+pub fn sdp_answer_to_jingle_accept(
+    answer_sdp: &str,
+    iq_id: &str,
+    offer: &JingleStanza,
+    our_jid: &str,
+) -> String {
+    // Parse answer SDP per m-section
+    struct AnsSection {
+        media: String,
+        mid: String,
+        ice_ufrag: String,
+        ice_pwd: String,
+        fp_hash: String,
+        fp_val: String,
+        fp_setup: String,
+        candidates: Vec<Vec<String>>,
+        rtpmaps: Vec<(String, String, String, Option<String>)>,
+        fmtps: Vec<(String, String)>,
+        rtcp_fbs: Vec<(String, String, Option<String>)>,
+        hdrexts: Vec<(String, String)>,
+        ssrcs: Vec<(String, String, Option<String>)>,
+        ssrc_groups: Vec<(String, Vec<String>)>,
+        sctp_port: Option<String>,
+    }
+
+    let mut sections: Vec<AnsSection> = Vec::new();
+    let mut sess_ufrag = String::new();
+    let mut sess_pwd = String::new();
+    let mut sess_fp_hash = String::new();
+    let mut sess_fp_val = String::new();
+    let mut sess_fp_setup = "active".to_string();
+
+    for raw_line in answer_sdp.lines() {
+        let line = raw_line.trim();
+        if let Some(m) = line.strip_prefix("m=") {
+            let media = m.split_whitespace().next().unwrap_or("audio").to_string();
+            sections.push(AnsSection {
+                media,
+                mid: String::new(),
+                ice_ufrag: sess_ufrag.clone(),
+                ice_pwd: sess_pwd.clone(),
+                fp_hash: sess_fp_hash.clone(),
+                fp_val: sess_fp_val.clone(),
+                fp_setup: sess_fp_setup.clone(),
+                candidates: Vec::new(),
+                rtpmaps: Vec::new(),
+                fmtps: Vec::new(),
+                rtcp_fbs: Vec::new(),
+                hdrexts: Vec::new(),
+                ssrcs: Vec::new(),
+                ssrc_groups: Vec::new(),
+                sctp_port: None,
+            });
+            continue;
+        }
+        let Some(cur) = sections.last_mut() else {
+            if let Some(v) = line.strip_prefix("a=ice-ufrag:") {
+                sess_ufrag = v.to_string();
+            } else if let Some(v) = line.strip_prefix("a=ice-pwd:") {
+                sess_pwd = v.to_string();
+            } else if let Some(v) = line.strip_prefix("a=fingerprint:") {
+                let mut sp = v.split_whitespace();
+                sess_fp_hash = sp.next().unwrap_or("sha-256").to_string();
+                sess_fp_val = sp.next().unwrap_or("").to_string();
+            } else if let Some(v) = line.strip_prefix("a=setup:") {
+                sess_fp_setup = v.to_string();
+            }
+            continue;
+        };
+
+        if let Some(v) = line.strip_prefix("a=mid:") {
+            cur.mid = v.to_string();
+        } else if let Some(v) = line.strip_prefix("a=ice-ufrag:") {
+            cur.ice_ufrag = v.to_string();
+        } else if let Some(v) = line.strip_prefix("a=ice-pwd:") {
+            cur.ice_pwd = v.to_string();
+        } else if let Some(v) = line.strip_prefix("a=fingerprint:") {
+            let mut sp = v.split_whitespace();
+            cur.fp_hash = sp.next().unwrap_or("sha-256").to_string();
+            cur.fp_val = sp.next().unwrap_or("").to_string();
+        } else if let Some(v) = line.strip_prefix("a=setup:") {
+            cur.fp_setup = v.to_string();
+        } else if let Some(v) = line.strip_prefix("a=sctp-port:") {
+            cur.sctp_port = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("a=candidate:") {
+            cur.candidates
+                .push(v.split_whitespace().map(str::to_string).collect());
+        } else if let Some(v) = line.strip_prefix("a=rtpmap:") {
+            if let Some((pt, rest)) = v.split_once(' ') {
+                let parts: Vec<&str> = rest.split('/').collect();
+                if parts.len() >= 2 {
+                    cur.rtpmaps.push((
+                        pt.to_string(),
+                        parts[0].to_string(),
+                        parts[1].to_string(),
+                        parts.get(2).map(|s| (*s).to_string()),
+                    ));
+                }
+            }
+        } else if let Some(v) = line.strip_prefix("a=fmtp:") {
+            if let Some((pt, rest)) = v.split_once(' ') {
+                cur.fmtps.push((pt.to_string(), rest.to_string()));
+            }
+        } else if let Some(v) = line.strip_prefix("a=rtcp-fb:") {
+            let parts: Vec<&str> = v.split_whitespace().collect();
+            if parts.len() >= 2 {
+                cur.rtcp_fbs.push((
+                    parts[0].to_string(),
+                    parts[1].to_string(),
+                    parts.get(2).map(|s| (*s).to_string()),
+                ));
+            }
+        } else if let Some(v) = line.strip_prefix("a=extmap:") {
+            let mut sp = v.split_whitespace();
+            if let (Some(id), Some(uri)) = (sp.next(), sp.next()) {
+                let clean_id = id.split('/').next().unwrap_or(id);
+                cur.hdrexts.push((clean_id.to_string(), uri.to_string()));
+            }
+        } else if let Some(v) = line.strip_prefix("a=ssrc-group:") {
+            let mut parts = v.split_whitespace();
+            if let Some(sem) = parts.next() {
+                let ssrcs: Vec<String> = parts.map(str::to_string).collect();
+                if !ssrcs.is_empty() {
+                    cur.ssrc_groups.push((sem.to_string(), ssrcs));
+                }
+            }
+        } else if let Some(v) = line.strip_prefix("a=ssrc:")
+            && let Some((ssrc, attr)) = v.split_once(' ')
+        {
+            if let Some(cname) = attr.strip_prefix("cname:") {
+                if let Some(existing) = cur.ssrcs.iter_mut().find(|(s, _, _)| s == ssrc) {
+                    existing.1 = cname.to_string();
+                } else {
+                    cur.ssrcs.push((ssrc.to_string(), cname.to_string(), None));
+                }
+            } else if let Some(msid) = attr.strip_prefix("msid:") {
+                if let Some(existing) = cur.ssrcs.iter_mut().find(|(s, _, _)| s == ssrc) {
+                    existing.2 = Some(msid.to_string());
+                } else {
+                    cur.ssrcs.push((
+                        ssrc.to_string(),
+                        "conflux".to_string(),
+                        Some(msid.to_string()),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut xml = String::with_capacity(4096);
+    xml.push_str(&format!(
+        "<iq id=\"{}\" to=\"{}\" type=\"set\" xmlns=\"jabber:client\">",
+        xml_escape(iq_id),
+        xml_escape(&offer.from)
+    ));
+    xml.push_str(&format!(
+        "<jingle action=\"session-accept\" initiator=\"{}\" responder=\"{}\" sid=\"{}\" xmlns=\"urn:xmpp:jingle:1\">",
+        xml_escape(&offer.initiator),
+        xml_escape(our_jid),
+        xml_escape(&offer.sid)
+    ));
+
+    if !offer.bundle_mids.is_empty() {
+        xml.push_str("<group semantics=\"BUNDLE\" xmlns=\"urn:xmpp:jingle:apps:grouping:0\">");
+        for m in &offer.bundle_mids {
+            xml.push_str(&format!("<content name=\"{}\"/>", xml_escape(m)));
+        }
+        xml.push_str("</group>");
+    }
+
+    for (idx, oc) in offer.contents.iter().enumerate() {
+        let sec = sections
+            .iter()
+            .find(|s| !s.mid.is_empty() && s.mid == oc.name)
+            .or_else(|| sections.get(idx));
+        let Some(sec) = sec else {
+            continue;
+        };
+
+        xml.push_str(&format!(
+            "<content creator=\"{}\" name=\"{}\" senders=\"both\">",
+            xml_escape(&oc.creator),
+            xml_escape(&oc.name)
+        ));
+
+        if sec.media == "application" {
+            xml.push_str("<description xmlns=\"urn:xmpp:jingle:apps:datachannel:0\"/>");
+        } else {
+            xml.push_str(&format!(
+                "<description media=\"{}\" xmlns=\"urn:xmpp:jingle:apps:rtp:1\">",
+                xml_escape(&sec.media)
+            ));
+            for (pt, name, rate, ch) in &sec.rtpmaps {
+                xml.push_str(&format!(
+                    "<payload-type clockrate=\"{}\" id=\"{}\" name=\"{}\"",
+                    xml_escape(rate),
+                    xml_escape(pt),
+                    xml_escape(name)
+                ));
+                if let Some(c) = ch {
+                    xml.push_str(&format!(" channels=\"{}\"", xml_escape(c)));
+                }
+                xml.push('>');
+                for (fpt, fval) in &sec.fmtps {
+                    if fpt == pt {
+                        for kv in fval.split(';') {
+                            let kv = kv.trim();
+                            if let Some((k, v)) = kv.split_once('=') {
+                                xml.push_str(&format!(
+                                    "<parameter name=\"{}\" value=\"{}\"/>",
+                                    xml_escape(k.trim()),
+                                    xml_escape(v.trim())
+                                ));
+                            } else if !kv.is_empty() {
+                                xml.push_str(&format!(
+                                    "<parameter name=\"\" value=\"{}\"/>",
+                                    xml_escape(kv)
+                                ));
+                            }
+                        }
+                    }
+                }
+                for (fb_pt, fb_t, fb_sub) in &sec.rtcp_fbs {
+                    if fb_pt == pt {
+                        if let Some(sub) = fb_sub {
+                            xml.push_str(&format!(
+                                "<rtcp-fb subtype=\"{}\" type=\"{}\" xmlns=\"urn:xmpp:jingle:apps:rtp:rtcp-fb:0\"/>",
+                                xml_escape(sub),
+                                xml_escape(fb_t)
+                            ));
+                        } else {
+                            xml.push_str(&format!(
+                                "<rtcp-fb type=\"{}\" xmlns=\"urn:xmpp:jingle:apps:rtp:rtcp-fb:0\"/>",
+                                xml_escape(fb_t)
+                            ));
+                        }
+                    }
+                }
+                xml.push_str("</payload-type>");
+            }
+            for (eid, uri) in &sec.hdrexts {
+                xml.push_str(&format!(
+                    "<rtp-hdrext id=\"{}\" uri=\"{}\" xmlns=\"urn:xmpp:jingle:apps:rtp:rtp-hdrext:0\"/>",
+                    xml_escape(eid),
+                    xml_escape(uri)
+                ));
+            }
+            for (ssrc, cname, msid) in &sec.ssrcs {
+                xml.push_str(&format!(
+                    "<source ssrc=\"{}\" xmlns=\"urn:xmpp:jingle:apps:rtp:ssma:0\">",
+                    xml_escape(ssrc)
+                ));
+                xml.push_str(&format!(
+                    "<parameter name=\"cname\" value=\"{}\"/>",
+                    xml_escape(cname)
+                ));
+                if let Some(ms) = msid {
+                    xml.push_str(&format!(
+                        "<parameter name=\"msid\" value=\"{}\"/>",
+                        xml_escape(ms)
+                    ));
+                }
+                xml.push_str("</source>");
+            }
+            for (sem, group_ssrcs) in &sec.ssrc_groups {
+                xml.push_str(&format!(
+                    "<ssrc-group semantics=\"{}\" xmlns=\"urn:xmpp:jingle:apps:rtp:ssma:0\">",
+                    xml_escape(sem)
+                ));
+                for s in group_ssrcs {
+                    xml.push_str(&format!("<source ssrc=\"{}\"/>", xml_escape(s)));
+                }
+                xml.push_str("</ssrc-group>");
+            }
+            xml.push_str("<rtcp-mux/>");
+            xml.push_str("</description>");
+        }
+
+        xml.push_str(&format!(
+            "<transport pwd=\"{}\" ufrag=\"{}\" xmlns=\"urn:xmpp:jingle:transports:ice-udp:1\">",
+            xml_escape(&sec.ice_pwd),
+            xml_escape(&sec.ice_ufrag)
+        ));
+        if !sec.fp_val.is_empty() {
+            xml.push_str(&format!(
+                "<fingerprint hash=\"{}\" setup=\"{}\" xmlns=\"urn:xmpp:jingle:apps:dtls:0\">{}</fingerprint>",
+                xml_escape(&sec.fp_hash),
+                xml_escape(&sec.fp_setup),
+                xml_escape(&sec.fp_val)
+            ));
+        }
+        if sec.media == "application" {
+            let port = sec.sctp_port.as_deref().unwrap_or("5000");
+            xml.push_str(&format!(
+                "<sctpmap number=\"{}\" protocol=\"webrtc-datachannel\" xmlns=\"urn:xmpp:jingle:transports:dtls-sctp:1\"/>",
+                xml_escape(port)
+            ));
+        }
+        for c in &sec.candidates {
+            if c.len() >= 8 {
+                let foundation = &c[0];
+                let component = &c[1];
+                let protocol = c[2].to_ascii_lowercase();
+                let priority = &c[3];
+                let ip = &c[4];
+                let port = &c[5];
+                let cand_type = &c[7];
+                xml.push_str(&format!(
+                    "<candidate component=\"{}\" foundation=\"{}\" generation=\"0\" ip=\"{}\" network=\"1\" port=\"{}\" priority=\"{}\" protocol=\"{}\" type=\"{}\"/>",
+                    xml_escape(component),
+                    xml_escape(foundation),
+                    xml_escape(ip),
+                    xml_escape(port),
+                    xml_escape(priority),
+                    xml_escape(&protocol),
+                    xml_escape(cand_type),
+                ));
+            }
+        }
+        xml.push_str("</transport></content>");
+    }
+
+    xml.push_str("</jingle></iq>");
+    xml
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_jingle_session_initiate_to_unified_plan_sdp_and_back() {
+        let sample_iq = r#"
+<iq id="iq-1" from="room@muc.meet.jitsi/focus" to="me@meet.jitsi/res" type="set" xmlns="jabber:client">
+  <jingle action="session-initiate" initiator="room@muc.meet.jitsi/focus" sid="sid-123" xmlns="urn:xmpp:jingle:1">
+    <group semantics="BUNDLE" xmlns="urn:xmpp:jingle:apps:grouping:0">
+      <content name="audio"/>
+      <content name="video"/>
+      <content name="data"/>
+    </group>
+    <content creator="initiator" name="audio" senders="both">
+      <description media="audio" xmlns="urn:xmpp:jingle:apps:rtp:1">
+        <payload-type id="111" name="opus" clockrate="48000" channels="2">
+          <parameter name="minptime" value="10"/>
+          <parameter name="useinbandfec" value="1"/>
+        </payload-type>
+        <rtcp-mux/>
+      </description>
+      <transport ufrag="u123" pwd="p456789012345678901234" xmlns="urn:xmpp:jingle:transports:ice-udp:1">
+        <fingerprint hash="sha-256" setup="actpass" xmlns="urn:xmpp:jingle:apps:dtls:0">AA:BB:CC</fingerprint>
+        <candidate foundation="1" component="1" protocol="udp" priority="2113937151" ip="127.0.0.1" port="10000" type="host"/>
+      </transport>
+    </content>
+    <content creator="initiator" name="video" senders="both">
+      <description media="video" xmlns="urn:xmpp:jingle:apps:rtp:1">
+        <payload-type id="100" name="VP8" clockrate="90000">
+          <rtcp-fb type="nack" subtype="pli" xmlns="urn:xmpp:jingle:apps:rtp:rtcp-fb:0"/>
+        </payload-type>
+        <rtcp-mux/>
+      </description>
+      <transport ufrag="u123" pwd="p456789012345678901234" xmlns="urn:xmpp:jingle:transports:ice-udp:1">
+        <fingerprint hash="sha-256" setup="actpass" xmlns="urn:xmpp:jingle:apps:dtls:0">AA:BB:CC</fingerprint>
+      </transport>
+    </content>
+    <content creator="initiator" name="data" senders="both">
+      <transport ufrag="u123" pwd="p456789012345678901234" xmlns="urn:xmpp:jingle:transports:ice-udp:1">
+        <fingerprint hash="sha-256" setup="actpass" xmlns="urn:xmpp:jingle:apps:dtls:0">AA:BB:CC</fingerprint>
+        <sctpmap number="5000" protocol="webrtc-datachannel" xmlns="urn:xmpp:jingle:transports:dtls-sctp:1"/>
+      </transport>
+    </content>
+  </jingle>
+</iq>"#;
+
+        let parsed = parse_jingle_iq(sample_iq).expect("parse jingle IQ");
+        assert_eq!(parsed.action, "session-initiate");
+        assert_eq!(parsed.sid, "sid-123");
+        assert_eq!(parsed.contents.len(), 3);
+
+        let sdp = jingle_to_sdp_offer(&parsed);
+        assert!(sdp.contains("a=group:BUNDLE audio video data"));
+        assert!(sdp.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111"));
+        assert!(sdp.contains("a=rtpmap:111 opus/48000/2"));
+        assert!(sdp.contains("m=video 9 UDP/TLS/RTP/SAVPF 100"));
+        assert!(sdp.contains("m=application 9 UDP/DTLS/SCTP webrtc-datachannel"));
+        assert!(sdp.contains("a=candidate:1 1 udp 2113937151 127.0.0.1 10000 typ host"));
+
+        let accept_xml = sdp_answer_to_jingle_accept(&sdp, "acc-1", &parsed, "me@meet.jitsi/res");
+        let reparsed = parse_jingle_iq(&accept_xml).expect("reparse session-accept");
+        assert_eq!(reparsed.action, "session-accept");
+        assert_eq!(reparsed.contents.len(), 3);
+    }
+}

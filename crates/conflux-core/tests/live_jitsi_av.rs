@@ -1,0 +1,304 @@
+//! Live Jitsi Meet (XMPP/MUC + Jingle + JVB WebRTC) End-to-End Test Suite
+//!
+//! Runs against a real local Docker Jitsi Meet stack (`./docker/jitsi-ctl.sh up`) with two
+//! concurrent Conflux peers (Alice Moderator + Bob Participant):
+//!   J1. URL auto-detection & `/config.js` server probe
+//!   J2. RFC 7395 XMPP-over-WebSocket SASL ANONYMOUS + MUC join + deduplicated roster
+//!   J3. Public groupchat + Private 1:1 DM + Raise Hand + Quick Emoji Reaction (`👍`)
+//!   J4. Jicofo Jingle `session-initiate` -> Unified Plan SDP -> `str0m` DTLS-SRTP `session-accept`
+//!       + bidirectional Opus audio & VP8 video streaming via real JVB UDP 10000
+//!   J5. Moderator remote mute + clean leave & zero ghost participants
+//!
+//! Run via: `./docker/jitsi-ctl.sh test`
+
+use conflux_core::jitsi_backend::JitsiBackend;
+use conflux_core::{ConferenceEvent, ConferenceState, MeetingBackend, default_registry};
+use conflux_media::webrtc::{SyntheticWebRtcProducer, WebRtcMediaKind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+async fn wait_for<F, Fut>(secs: u64, mut pred: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    while tokio::time::Instant::now() < deadline {
+        if pred().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    false
+}
+
+#[tokio::test]
+#[ignore = "requires local Docker Jitsi stack (`./docker/jitsi-ctl.sh up`)"]
+async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "info,conflux_jitsi=info,conflux_core=info,conflux_media=info".into()
+            }),
+        )
+        .try_init();
+    conflux_media::init().expect("GStreamer init");
+
+    let url = std::env::var("CONFLUX_LIVE_JITSI_URL").unwrap_or_else(|_| {
+        format!(
+            "https://localhost:8444/conflux-jitsi-{}",
+            chrono::Utc::now().timestamp_millis()
+        )
+    });
+
+    // J1. URL auto-detection & `/config.js` probe
+    let reg = default_registry();
+    let provider = reg
+        .detect(&url)
+        .expect("[J1] ProtocolRegistry did not detect Jitsi Meet URL");
+    assert_eq!(provider.protocol_id(), "jitsi");
+    let probe = provider
+        .create_backend()
+        .unwrap()
+        .probe(&url)
+        .await
+        .expect("[J1] Jitsi /config.js probe failed");
+    println!("[JITSI-LIVE][J1] Probe: {}", probe.summary);
+    assert!(probe.summary.contains("reachable=true"));
+    assert!(
+        probe.capabilities.chat
+            && probe.capabilities.private_chat
+            && probe.capabilities.reactions
+            && probe.capabilities.raise_hand
+    );
+
+    // J2. Connect Alice & Bob into the same live Jitsi room via RFC 7395 XMPP-over-WebSocket
+    let mut alice = JitsiBackend::new().expect("Alice JitsiBackend");
+    let mut bob = JitsiBackend::new().expect("Bob JitsiBackend");
+    let mut alice_ev = alice.subscribe();
+    let mut bob_ev = bob.subscribe();
+
+    let alice_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bob_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bob_chats: Arc<Mutex<Vec<(String, String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let bob_reactions: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let bob_force_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let ac = Arc::clone(&alice_connected);
+    let ta = tokio::spawn(async move {
+        while let Ok(ev) = alice_ev.recv().await {
+            if matches!(
+                ev,
+                ConferenceEvent::StateChanged(ConferenceState::Connected)
+            ) {
+                ac.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    let bc = Arc::clone(&bob_connected);
+    let b_chats = Arc::clone(&bob_chats);
+    let b_reacts = Arc::clone(&bob_reactions);
+    let b_muted = Arc::clone(&bob_force_muted);
+    let tb = tokio::spawn(async move {
+        while let Ok(ev) = bob_ev.recv().await {
+            match ev {
+                ConferenceEvent::StateChanged(ConferenceState::Connected) => {
+                    bc.store(true, Ordering::Relaxed);
+                }
+                ConferenceEvent::ChatReceived(m) => {
+                    b_chats
+                        .lock()
+                        .await
+                        .push((m.sender_name, m.text, m.recipient_id.is_some()));
+                }
+                ConferenceEvent::ReactionReceived {
+                    participant_name,
+                    emoji,
+                    ..
+                } => {
+                    b_reacts.lock().await.push((participant_name, emoji));
+                }
+                ConferenceEvent::LocalAudioMuted(true) => {
+                    b_muted.store(true, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    alice
+        .join(&url, "Alice Jitsi")
+        .await
+        .expect("[J2] Alice join");
+    assert!(
+        wait_for(12, || async { alice_connected.load(Ordering::Relaxed) }).await,
+        "[J2] Alice did not reach Connected state"
+    );
+    bob.join(&url, "Bob Jitsi").await.expect("[J2] Bob join");
+    assert!(
+        wait_for(12, || async { bob_connected.load(Ordering::Relaxed) }).await,
+        "[J2] Bob did not reach Connected state"
+    );
+
+    let roster_ok = wait_for(10, || async {
+        let a_list = alice.participants().await;
+        let b_list = bob.participants().await;
+        a_list.iter().any(|p| p.display_name == "Bob Jitsi")
+            && b_list.iter().any(|p| p.display_name == "Alice Jitsi")
+    })
+    .await;
+    assert!(
+        roster_ok,
+        "[J2] Alice & Bob did not see each other in MUC roster"
+    );
+    println!("[JITSI-LIVE][J2] PASS: Both peers joined live Jitsi MUC with deduplicated rosters!");
+
+    // J3. Public Chat + Private 1:1 DM + Raise Hand + Quick Emoji Reaction
+    let bob_nick = alice
+        .participants()
+        .await
+        .into_iter()
+        .find(|p| p.display_name == "Bob Jitsi")
+        .map(|p| p.id)
+        .expect("[J3] Bob nick in Alice roster");
+
+    alice
+        .send_chat("Hello live Jitsi MUC! 🚀")
+        .await
+        .expect("[J3] send_chat");
+    alice
+        .send_private_chat(&bob_nick, "Private 1:1 Jitsi DM! 🔒")
+        .await
+        .expect("[J3] send_private_chat");
+    alice
+        .set_raise_hand(true)
+        .await
+        .expect("[J3] set_raise_hand");
+    alice.send_reaction("👍").await.expect("[J3] send_reaction");
+
+    let collab_ok = wait_for(10, || async {
+        let chats = bob_chats.lock().await;
+        let has_pub = chats
+            .iter()
+            .any(|(s, t, priv_m)| s == "Alice Jitsi" && t == "Hello live Jitsi MUC! 🚀" && !priv_m);
+        let has_dm = chats
+            .iter()
+            .any(|(s, t, priv_m)| s == "Alice Jitsi" && t == "Private 1:1 Jitsi DM! 🔒" && *priv_m);
+        let has_react = bob_reactions
+            .lock()
+            .await
+            .iter()
+            .any(|(s, e)| s == "Alice Jitsi" && e == "👍");
+        let has_hand = bob
+            .participants()
+            .await
+            .iter()
+            .any(|p| p.display_name == "Alice Jitsi" && p.hand_raised);
+        has_pub && has_dm && has_react && has_hand
+    })
+    .await;
+    assert!(
+        collab_ok,
+        "[J3] Collaboration check failed: chats={:?} reactions={:?} bob_roster={:?}",
+        bob_chats.lock().await,
+        bob_reactions.lock().await,
+        bob.participants().await,
+    );
+    println!(
+        "[JITSI-LIVE][J3] PASS: Public chat, Private 1:1 DM, Raise Hand & Emoji Reaction (👍) verified live!"
+    );
+
+    // J4. Jingle WebRTC media bridge (Jicofo session-initiate -> str0m DTLS-SRTP -> JVB UDP 10000!)
+    let mut bridge_a = alice
+        .start_webrtc_media()
+        .await
+        .expect("[J4] Alice start_webrtc_media")
+        .expect("[J4] Alice bridge");
+    let mut bridge_b = bob
+        .start_webrtc_media()
+        .await
+        .expect("[J4] Bob start_webrtc_media")
+        .expect("[J4] Bob bridge");
+
+    let bob_rx_audio = Arc::new(AtomicU64::new(0));
+    let bob_rx_video = Arc::new(AtomicU64::new(0));
+    let bra = Arc::clone(&bob_rx_audio);
+    let brv = Arc::clone(&bob_rx_video);
+    let tb_media = tokio::spawn(async move {
+        while let Ok(sample) = bridge_b.inbound_rx.recv().await {
+            if !sample.ended {
+                match sample.kind {
+                    WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => {
+                        bra.fetch_add(1, Ordering::Relaxed);
+                    }
+                    WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
+                        brv.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    });
+    let ta_media =
+        tokio::spawn(async move { while let Ok(_s) = bridge_a.inbound_rx.recv().await {} });
+
+    let mut prod_a =
+        SyntheticWebRtcProducer::start(bridge_a.outbound_tx.clone(), true, true, 640, 480, 15)
+            .expect("[J4] Alice SyntheticWebRtcProducer");
+    let mut prod_b =
+        SyntheticWebRtcProducer::start(bridge_b.outbound_tx.clone(), true, true, 640, 480, 15)
+            .expect("[J4] Bob SyntheticWebRtcProducer");
+    let _ = bridge_a
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetMicMuted(false))
+        .await;
+    let _ = bridge_a
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetCameraActive {
+            active: true,
+            width: 640,
+            height: 480,
+        })
+        .await;
+
+    let jvb_media_ok = wait_for(12, || async {
+        bob_rx_audio.load(Ordering::Relaxed) >= 20 && bob_rx_video.load(Ordering::Relaxed) >= 10
+    })
+    .await;
+    println!(
+        "[JITSI-LIVE][J4] Bob inbound via live JVB: audio_pkts={}, video_frames={}",
+        bob_rx_audio.load(Ordering::Relaxed),
+        bob_rx_video.load(Ordering::Relaxed),
+    );
+    assert!(
+        jvb_media_ok,
+        "[J4] Expected live Opus audio + VP8 video routed through Docker JVB to Bob (got audio={}, video={})",
+        bob_rx_audio.load(Ordering::Relaxed),
+        bob_rx_video.load(Ordering::Relaxed),
+    );
+    println!("[JITSI-LIVE][J4] PASS: Live Opus audio + VP8 video routed through Docker JVB!");
+
+    // J5. Moderator mute & clean leave
+    if let Some(mod_ctl) = alice.moderation() {
+        let _ = mod_ctl.mute_participant(&bob_nick, true).await;
+        let muted_ok = wait_for(6, || async { bob_force_muted.load(Ordering::Relaxed) }).await;
+        assert!(
+            muted_ok,
+            "[J5] Bob did not receive Alice's moderator mute IQ"
+        );
+    }
+
+    prod_a.stop();
+    prod_b.stop();
+    ta_media.abort();
+    tb_media.abort();
+    ta.abort();
+    tb.abort();
+    bob.leave().await.expect("[J5] Bob leave");
+    let left_ok = wait_for(8, || async { alice.participants().await.is_empty() }).await;
+    assert!(left_ok, "[J5] Alice still saw Bob after Bob left");
+    alice.leave().await.expect("[J5] Alice leave");
+    println!("[JITSI-LIVE][J5] PASS: Moderator mute + clean leave verified live!");
+    println!("\n[JITSI-LIVE] === ALL 5 LIVE JITSI MEET CHECKS PASSED! ===");
+}

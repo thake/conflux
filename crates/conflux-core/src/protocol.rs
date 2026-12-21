@@ -247,7 +247,23 @@ pub struct WhiteboardShape {
     pub kind: WhiteboardShapeKind,
 }
 
+#[cfg(feature = "protocol-bbb")]
 pub use conflux_bbb::SlideImageBytes;
+
+#[cfg(not(feature = "protocol-bbb"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlideImageBytes(std::sync::Arc<Vec<u8>>);
+
+#[cfg(not(feature = "protocol-bbb"))]
+impl SlideImageBytes {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(std::sync::Arc::new(bytes))
+    }
+
+    pub fn as_arc(&self) -> Option<std::sync::Arc<Vec<u8>>> {
+        Some(std::sync::Arc::clone(&self.0))
+    }
+}
 
 mod opt_slide_bytes {
     use super::SlideImageBytes;

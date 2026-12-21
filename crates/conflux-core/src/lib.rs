@@ -10,6 +10,8 @@
 pub mod bbb_backend;
 #[cfg(feature = "protocol-cms")]
 pub mod cms_backend;
+#[cfg(feature = "protocol-jitsi")]
+pub mod jitsi_backend;
 #[cfg(feature = "protocol-livekit")]
 pub mod livekit_backend;
 #[cfg(any(feature = "protocol-bbb", feature = "protocol-livekit"))]
@@ -40,6 +42,8 @@ pub fn default_registry() -> ProtocolRegistry {
     reg.register(Box::new(livekit_backend::LiveKitProvider));
     #[cfg(feature = "protocol-cms")]
     reg.register(Box::new(cms_backend::CmsProvider));
+    #[cfg(feature = "protocol-jitsi")]
+    reg.register(Box::new(jitsi_backend::JitsiProvider));
     reg
 }
 
