@@ -1677,17 +1677,24 @@ impl MultiStreamVideoReceiver {
             else {
                 return;
             };
-            if let Ok(mut map) = active_branches_rem.lock()
-                && let Some(entry) = map.remove(&ssrc)
-            {
-                if let Some(pipe) = pipeline_weak_rem.upgrade() {
-                    let _ = pipe.remove(&entry.bin);
-                }
-                let _ = entry.bin.set_state(gst::State::Null);
-                info!(
-                    ssrc,
-                    "Gallery View: tore down departed remote H.264 SSRC decoder branch"
-                );
+            let removed = active_branches_rem
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&ssrc));
+            if let Some(entry) = removed {
+                // Never call set_state(Null) synchronously on rtpssrcdemux's streaming thread
+                // (GStreamer stream-lock deadlock hazard). Offload teardown via call_async.
+                let pipe_weak = pipeline_weak_rem.clone();
+                entry.bin.call_async(move |bin| {
+                    if let Some(pipe) = pipe_weak.upgrade() {
+                        let _ = pipe.remove(bin);
+                    }
+                    let _ = bin.set_state(gst::State::Null);
+                    info!(
+                        ssrc,
+                        "Gallery View: tore down departed remote H.264 SSRC decoder branch"
+                    );
+                });
             }
         });
 
@@ -1737,13 +1744,18 @@ impl MultiStreamVideoReceiver {
                 }
             }
             for (evict_ssrc, evict_bin) in to_evict {
-                let _ = pipe.remove(&evict_bin);
-                let _ = evict_bin.set_state(gst::State::Null);
                 demux_el.emit_by_name::<()>("clear-ssrc", &[&evict_ssrc]);
-                info!(
-                    evict_ssrc,
-                    "Gallery View: reaped idle/oldest H.264 SSRC decoder branch"
-                );
+                let pipe_weak = pipeline_weak.clone();
+                evict_bin.call_async(move |bin| {
+                    if let Some(pipe) = pipe_weak.upgrade() {
+                        let _ = pipe.remove(bin);
+                    }
+                    let _ = bin.set_state(gst::State::Null);
+                    info!(
+                        evict_ssrc,
+                        "Gallery View: reaped idle/oldest H.264 SSRC decoder branch"
+                    );
+                });
             }
 
             let branch_bin = gst::Bin::with_name(&format!("gallery-ssrc-bin-{ssrc}"));
@@ -1765,7 +1777,11 @@ impl MultiStreamVideoReceiver {
             let Ok(built_dec) = crate::hwaccel::build_video_decoder(
                 crate::hwaccel::VideoCodec::H264,
                 crate::hwaccel::is_hw_accel_enabled(),
-            ) else {
+            )
+            .or_else(|e| {
+                tracing::warn!(error = %e, ssrc, "Gallery H.264 HW decoder unavailable; falling back to software");
+                crate::hwaccel::build_video_decoder(crate::hwaccel::VideoCodec::H264, false)
+            }) else {
                 return;
             };
             let dec_label = built_dec.display_label();

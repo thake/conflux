@@ -45,6 +45,7 @@ pub(crate) struct SettingsDialog {
     pub(crate) test_mic_btn: Button,
     pub(crate) test_speaker_btn: Button,
     pub(crate) test_video_btn: Button,
+    pub(crate) test_video_preview: gtk4::Picture,
     pub(crate) presenter_companion_check: CheckButton,
     pub(crate) share_screen_audio_check: CheckButton,
     pub(crate) simulcast_check: CheckButton,
@@ -488,6 +489,13 @@ impl SettingsDialog {
         simulcast_check.set_tooltip_text(Some(&tr("settings.simulcast_enabled_tooltip")));
 
         let test_video_btn = Button::with_label(&tr("settings.test_video"));
+        let test_video_preview = gtk4::Picture::builder()
+            .height_request(180)
+            .can_shrink(true)
+            .content_fit(gtk4::ContentFit::Contain)
+            .visible(false)
+            .css_classes(["video-tile"])
+            .build();
 
         video_page.append(&cam_res_lbl);
         video_page.append(&cam_res_dropdown);
@@ -495,6 +503,7 @@ impl SettingsDialog {
         video_page.append(&hw_accel_hint);
         video_page.append(&simulcast_check);
         video_page.append(&test_video_btn);
+        video_page.append(&test_video_preview);
 
         video_page.append(&Separator::new(Orientation::Horizontal));
         video_page.append(&make_group_heading(&tr("settings.section_sharing")));
@@ -703,8 +712,8 @@ impl SettingsDialog {
             ),
             (
                 "LiveKit Meet",
-                "https://meet.livekit.io/rooms/my-room",
-                "Paste the LiveKit room URL or a livekit:// / wss://.../rtc?access_token=... join link.",
+                "wss://livekit.example.com/rtc?access_token=<jwt>",
+                "Paste a LiveKit wss://.../rtc?access_token=... or livekit://host/room?token=... join link with an access token.",
             ),
         ];
         for (product, example_url, how_to) in protocol_guides {
@@ -825,6 +834,7 @@ impl SettingsDialog {
             test_mic_btn,
             test_speaker_btn,
             test_video_btn,
+            test_video_preview,
             presenter_companion_check,
             share_screen_audio_check,
             simulcast_check,

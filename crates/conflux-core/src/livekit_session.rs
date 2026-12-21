@@ -361,8 +361,25 @@ impl LiveKitSession {
                         }
 
                         let mut guard = sub_bg.lock().await;
-                        let answer_res = if let Some(existing) = guard.as_ref() {
-                            existing.accept_reoffer(&sdp).await
+                        let reoffer_attempt = if let Some(existing) = guard.as_ref() {
+                            match existing.accept_reoffer(&sdp).await {
+                                Ok(ans) => Some(Ok(ans)),
+                                Err(e) => {
+                                    warn!(
+                                        error = %e,
+                                        "LiveKit Subscriber accept_reoffer failed; recreating fresh Subscriber PeerConnection"
+                                    );
+                                    if let Some(old) = guard.take() {
+                                        old.stop();
+                                    }
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let answer_res = if let Some(res) = reoffer_attempt {
+                            res
                         } else {
                             match WebRtcPeer::accept_offer_with_ice_and_e2ee(
                                 &sdp,

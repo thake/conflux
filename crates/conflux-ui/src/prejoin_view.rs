@@ -167,6 +167,42 @@ pub(crate) enum PassphraseMode {
     Passcode,
 }
 
+/// Normalizes user-typed meeting links before protocol detection or joining.
+/// Prepends `https://` (or `http://` for loopback hosts) when the user omits the scheme
+/// (e.g. `meet.jit.si/standup` -> `https://meet.jit.si/standup`).
+pub(crate) fn normalize_meeting_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("://")
+        || lower.starts_with("lync15:")
+        || lower.starts_with("lync15classic:")
+        || lower.starts_with("sfb:")
+        || lower.starts_with("conf:")
+    {
+        return trimmed.to_string();
+    }
+    let host_part = trimmed
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_loopback = host_part == "localhost"
+        || host_part.starts_with("localhost:")
+        || host_part == "127.0.0.1"
+        || host_part.starts_with("127.0.0.1:")
+        || host_part.starts_with("[::1]");
+    if is_loopback {
+        format!("http://{trimmed}")
+    } else if host_part.contains('.') && !trimmed.contains(' ') {
+        format!("https://{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Detects from a meeting URL alone whether end-to-end encryption (E2EE) passphrase input
 /// should be presented automatically.
 pub(crate) fn detect_url_passphrase_mode(url: &str) -> PassphraseMode {
@@ -187,26 +223,58 @@ pub(crate) fn detect_url_passphrase_mode(url: &str) -> PassphraseMode {
     }
 }
 
-/// Returns `true` when a join error message indicates the server requires a meeting passcode/PIN.
-pub(crate) fn error_requests_passcode(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("passcode")
-        || lower.contains("invalidpasscode")
-        || lower.contains("password")
-        || lower.contains("pin required")
-        || lower.contains("401")
-        || lower.contains("unauthorized")
+/// Extracts an inline E2EE secret if supplied in the URL fragment (`#e2ee=mysecret`).
+pub(crate) fn extract_url_e2ee_secret(url: &str) -> Option<String> {
+    let (_, frag) = url.trim().split_once('#')?;
+    for part in frag.split('&') {
+        if let Some((k, v)) = part.split_once('=')
+            && (k.eq_ignore_ascii_case("e2ee") || k.eq_ignore_ascii_case("e2ee_key"))
+        {
+            let val = v.trim();
+            if !val.is_empty()
+                && !val.eq_ignore_ascii_case("true")
+                && !val.eq_ignore_ascii_case("1")
+                && !val.eq_ignore_ascii_case("on")
+            {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
 }
 
-/// Appends or replaces the `passcode=` query parameter on a meeting URL (e.g. CMS Web Bridge 3).
+/// Returns `true` when a join error message specifically indicates the server requires a
+/// meeting passcode/access code/PIN (never firing on generic JWT/Matrix/SfB HTTP 401 errors).
+pub(crate) fn error_requests_passcode(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("access token")
+        || lower.contains("jwt")
+        || lower.contains("matrix")
+        || lower.contains("guest access")
+        || lower.contains("sessiontoken")
+    {
+        return false;
+    }
+    lower.contains("passcode")
+        || lower.contains("invalidpasscode")
+        || lower.contains("access code")
+        || lower.contains("invalidaccesscode")
+        || lower.contains("pin required")
+        || lower.contains("room password")
+        || (lower.contains("cms") && (lower.contains("401") || lower.contains("unauthorized")))
+}
+
+/// Appends or replaces the `passcode=` query parameter on a meeting URL (e.g. CMS Web Bridge 3
+/// or BigBlueButton Greenlight), trimming whitespace and stripping any stale redacted `secret=`.
 pub(crate) fn append_passcode_to_url(raw_url: &str, passcode: &str) -> String {
+    let clean_url = raw_url.trim();
     let trimmed = passcode.trim();
     if trimmed.is_empty() {
-        return raw_url.to_string();
+        return clean_url.to_string();
     }
-    let (without_frag, frag) = match raw_url.split_once('#') {
+    let (without_frag, frag) = match clean_url.split_once('#') {
         Some((before, f)) => (before, Some(f)),
-        None => (raw_url, None),
+        None => (clean_url, None),
     };
     let encoded: String = trimmed
         .bytes()
@@ -223,7 +291,10 @@ pub(crate) fn append_passcode_to_url(raw_url: &str, passcode: &str) -> String {
             .split('&')
             .filter(|kv| {
                 let k = kv.split('=').next().unwrap_or("");
-                !k.is_empty() && !k.eq_ignore_ascii_case("passcode")
+                !k.is_empty()
+                    && !k.eq_ignore_ascii_case("passcode")
+                    && !k.eq_ignore_ascii_case("access_code")
+                    && !k.eq_ignore_ascii_case("secret")
             })
             .collect();
         let param = format!("passcode={encoded}");
@@ -992,5 +1063,76 @@ impl LobbyView {
             lobby_label,
             lobby_cancel_btn,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_schemeless_urls_without_touching_protocol_handlers() {
+        assert_eq!(
+            normalize_meeting_url("meet.jit.si/my-room"),
+            "https://meet.jit.si/my-room"
+        );
+        assert_eq!(
+            normalize_meeting_url("  localhost:8444/standup  "),
+            "http://localhost:8444/standup"
+        );
+        assert_eq!(
+            normalize_meeting_url("lync15:confjoin?url=https%3A%2F%2Fmeet.example.com%2Fa%2F1"),
+            "lync15:confjoin?url=https%3A%2F%2Fmeet.example.com%2Fa%2F1"
+        );
+        assert_eq!(normalize_meeting_url("   "), "");
+    }
+
+    #[test]
+    fn passcode_detection_and_url_rewriting_handle_edge_cases() {
+        // Real passcode prompts
+        assert!(error_requests_passcode(
+            "CMS join failed (401 Unauthorized)"
+        ));
+        assert!(error_requests_passcode("invalidPasscode"));
+        assert!(error_requests_passcode(
+            "BigBlueButton room requires a valid access code"
+        ));
+        // Non-passcode auth failures MUST NOT trigger a bogus passcode loop
+        assert!(!error_requests_passcode(
+            "LiveKit access token expired (401 Unauthorized)"
+        ));
+        assert!(!error_requests_passcode(
+            "Matrix server rejected guest access (401 Unauthorized)"
+        ));
+        assert!(!error_requests_passcode(
+            "BBB sessionToken expired (401 Unauthorized)"
+        ));
+
+        // Trims trailing spaces and strips stale redacted secret=
+        assert_eq!(
+            append_passcode_to_url(
+                "https://cms.example.com/invited.sf?id=10091500&secret=[REDACTED] ",
+                "9850559056"
+            ),
+            "https://cms.example.com/invited.sf?id=10091500&passcode=9850559056"
+        );
+        assert_eq!(
+            append_passcode_to_url("https://cms.example.com/en-US/meeting/5543327 ", "1234"),
+            "https://cms.example.com/en-US/meeting/5543327?passcode=1234"
+        );
+
+        // Inline #e2ee=<secret> extraction
+        assert_eq!(
+            extract_url_e2ee_secret("https://meet.jit.si/standup#e2ee=my-secret-key"),
+            Some("my-secret-key".to_string())
+        );
+        assert_eq!(
+            extract_url_e2ee_secret("https://meet.jit.si/standup#e2ee"),
+            None
+        );
+        assert_eq!(
+            extract_url_e2ee_secret("https://meet.jit.si/standup#e2ee=true"),
+            None
+        );
     }
 }

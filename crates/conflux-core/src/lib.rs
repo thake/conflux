@@ -415,6 +415,13 @@ mod sfb_media_bridge {
             .await;
         tokio::time::sleep(Duration::from_millis(500)).await;
 
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
         if offer.role == AppSharingRole::Sharer {
             if let Some(src) = sharer_source {
                 info!(
@@ -422,24 +429,24 @@ mod sfb_media_bridge {
                     height = src.height,
                     "Starting IronRDP server for outbound screen share"
                 );
-                let sharer_handle = spawn_rdp_sharer(
+                let mut sharer_guard = AbortOnDrop(spawn_rdp_sharer(
                     tr.tx.clone(),
                     tr.take_rx(),
                     src.frame_rx,
                     src.width,
                     src.height,
-                );
-                let _ = sharer_handle.await;
+                ));
+                let _ = (&mut sharer_guard.0).await;
             }
         } else if let Some(tx) = viewer_frame_tx {
             let (mut frame_rx, rdp_handle) =
                 spawn_rdp_viewer(tr.tx.clone(), tr.take_rx(), tr.local_addr);
+            let _rdp_guard = AbortOnDrop(rdp_handle);
             while let Some(frame) = frame_rx.recv().await {
                 if tx.send(frame).await.is_err() {
                     break;
                 }
             }
-            rdp_handle.abort();
         }
 
         Ok(())

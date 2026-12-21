@@ -386,6 +386,7 @@ impl MeetingView {
             .build();
         let chat_scroll = ScrolledWindow::builder()
             .vexpand(true)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
             .child(&chat_list)
             .build();
         let chat_input_row = GtkBox::builder()
@@ -460,6 +461,7 @@ impl MeetingView {
             .label("")
             .xalign(0.0)
             .margin_start(6)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
             .visible(false)
             .css_classes(["dim-label", "typing-indicator"])
             .build();
@@ -864,6 +866,7 @@ impl MeetingView {
         {
             let dock_hovered = Rc::new(RefCell::new(false));
             let more_open = Rc::new(RefCell::new(false));
+            let reactions_open = Rc::new(RefCell::new(false));
             let last_motion = Rc::new(RefCell::new(std::time::Instant::now()));
 
             {
@@ -873,6 +876,16 @@ impl MeetingView {
                 let lm_close = Rc::clone(&last_motion);
                 more_popover.connect_closed(move |_| {
                     *mo_close.borrow_mut() = false;
+                    *lm_close.borrow_mut() = std::time::Instant::now();
+                });
+            }
+            {
+                let ro_show = Rc::clone(&reactions_open);
+                reactions_popover.connect_show(move |_| *ro_show.borrow_mut() = true);
+                let ro_close = Rc::clone(&reactions_open);
+                let lm_close = Rc::clone(&last_motion);
+                reactions_popover.connect_closed(move |_| {
+                    *ro_close.borrow_mut() = false;
                     *lm_close.borrow_mut() = std::time::Instant::now();
                 });
             }
@@ -892,10 +905,17 @@ impl MeetingView {
             let lm_move = Rc::clone(&last_motion);
             let dock_show = controls_wrap.clone();
             let fs_check_ref = fullscreen_check.clone();
-            stage_motion.connect_motion(move |_, _, _| {
+            let stage_ov_weak = stage_overlay.downgrade();
+            stage_motion.connect_motion(move |_, _, y| {
                 *lm_move.borrow_mut() = std::time::Instant::now();
                 if !fs_check_ref.is_active() {
                     dock_show.set_visible(true);
+                } else if let Some(ov) = stage_ov_weak.upgrade() {
+                    // In Fullscreen mode, reveal the dock whenever the pointer approaches the bottom strip.
+                    let h = ov.height() as f64;
+                    if h <= 0.0 || y >= (h - 140.0).max(0.0) {
+                        dock_show.set_visible(true);
+                    }
                 }
             });
             stage_overlay.add_controller(stage_motion);
@@ -912,6 +932,7 @@ impl MeetingView {
             let dock_timer = controls_wrap.downgrade();
             let h_timer = Rc::clone(&dock_hovered);
             let mo_timer = Rc::clone(&more_open);
+            let ro_timer = Rc::clone(&reactions_open);
             let lm_timer = Rc::clone(&last_motion);
             let stack_timer = stack.downgrade();
             glib::timeout_add_seconds_local(1, move || {
@@ -923,6 +944,7 @@ impl MeetingView {
                 if stack_timer.visible_child_name().as_deref() == Some("meeting")
                     && !*h_timer.borrow()
                     && !*mo_timer.borrow()
+                    && !*ro_timer.borrow()
                     && lm_timer.borrow().elapsed().as_secs() >= 4
                 {
                     dock_timer.set_visible(false);

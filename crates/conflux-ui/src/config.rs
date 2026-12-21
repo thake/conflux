@@ -186,11 +186,16 @@ impl UserSettings {
         let Some(path) = Self::config_path() else {
             return;
         };
-        if let Some(parent) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            tracing::warn!(error = %e, path = %parent.display(), "Failed to create config directory");
-            return;
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                tracing::warn!(error = %e, path = %parent.display(), "Failed to create config directory");
+                return;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let json = match serde_json::to_string_pretty(self) {
             Ok(j) => j,
@@ -203,13 +208,14 @@ impl UserSettings {
         #[cfg(unix)]
         let write_res = (|| -> std::io::Result<()> {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .mode(0o600)
                 .open(&tmp_path)?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             f.write_all(json.as_bytes())?;
             f.sync_all()?;
             std::fs::rename(&tmp_path, &path)
@@ -440,43 +446,81 @@ pub fn matches_room_query(query: &str, name: &str, url: &str, tags: &[String]) -
     })
 }
 
-/// Strips sensitive bearer/session query parameters (`access_token`, `sessionToken`,
-/// `checksum`, `password`, `passcode`, `token`, `secret`) from a URL before logging or persisting.
+/// Strips sensitive bearer/session/passphrase query parameters, URL userinfo passwords,
+/// and fragment secrets (`jwt`, `e2ee`, `passphrase`, `access_token`, `sessionToken`,
+/// `checksum`, `password`, `passcode`, `token`, `secret`, `key`, `pwd`, `pin`) from a URL
+/// before logging or persisting.
 pub fn redact_url_secrets(raw: &str) -> String {
-    let Some((base, rest)) = raw.split_once('?') else {
-        return raw.to_string();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (without_frag, fragment) = match trimmed.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (trimmed, None),
     };
-    let (query, fragment) = match rest.split_once('#') {
-        Some((q, f)) => (q, Some(f)),
-        None => (rest, None),
+    let (base_raw, query) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
     };
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
-            !matches!(
-                key.as_str(),
-                "access_token"
-                    | "sessiontoken"
-                    | "session_token"
-                    | "checksum"
-                    | "password"
-                    | "passcode"
-                    | "token"
-                    | "secret"
-                    | "authtoken"
-                    | "auth_token"
-            )
-        })
-        .collect();
-    let mut out = base.to_string();
-    if !kept.is_empty() {
-        out.push('?');
-        out.push_str(&kept.join("&"));
+    // Strip userinfo password if present (`scheme://user:pass@host/path` -> `scheme://user@host/path`)
+    let base = if let Some((scheme, rest)) = base_raw.split_once("://") {
+        let auth_end = rest.find('/').unwrap_or(rest.len());
+        let (auth, path) = rest.split_at(auth_end);
+        if let Some((userinfo, host)) = auth.rsplit_once('@')
+            && let Some((user, _pass)) = userinfo.split_once(':')
+        {
+            format!("{scheme}://{user}@{host}{path}")
+        } else {
+            base_raw.to_string()
+        }
+    } else {
+        base_raw.to_string()
+    };
+
+    let mut out = base;
+    if let Some(q) = query {
+        let kept: Vec<&str> = q
+            .split('&')
+            .filter(|pair| {
+                let key = pair.split('=').next().unwrap_or("");
+                !conflux_core::protocol::is_sensitive_url_key(key)
+            })
+            .collect();
+        if !kept.is_empty() {
+            out.push('?');
+            out.push_str(&kept.join("&"));
+        }
     }
     if let Some(frag) = fragment {
-        out.push('#');
-        out.push_str(frag);
+        let cleaned_frag = if let Some((prefix, qs)) = frag.split_once('?') {
+            let kept: Vec<&str> = qs
+                .split('&')
+                .filter(|pair| {
+                    let key = pair.split('=').next().unwrap_or("");
+                    !conflux_core::protocol::is_sensitive_url_key(key)
+                })
+                .collect();
+            if kept.is_empty() {
+                prefix.to_string()
+            } else {
+                format!("{prefix}?{}", kept.join("&"))
+            }
+        } else if frag.contains('=') {
+            frag.split('&')
+                .filter(|pair| {
+                    let key = pair.split('=').next().unwrap_or("");
+                    !conflux_core::protocol::is_sensitive_url_key(key)
+                })
+                .collect::<Vec<_>>()
+                .join("&")
+        } else {
+            frag.to_string()
+        };
+        if !cleaned_frag.is_empty() {
+            out.push('#');
+            out.push_str(&cleaned_frag);
+        }
     }
     out
 }
@@ -595,6 +639,19 @@ mod tests {
         assert_eq!(
             s.recent_meetings[0],
             "https://cms.example.com/invited.sf?id=10091500"
+        );
+        // Jitsi JWT, E2EE fragment secrets, and userinfo passwords must all be stripped
+        assert_eq!(
+            redact_url_secrets(
+                "https://meet.jit.si/TeamRoom?jwt=eyJhbGciOiJIUzI1NiJ9.sig#e2ee=topsecret"
+            ),
+            "https://meet.jit.si/TeamRoom"
+        );
+        assert_eq!(
+            redact_url_secrets(
+                "https://alice:hunter2@matrix.example.org/room/dev#?roomId=!abc:ex&access_token=syt_secret"
+            ),
+            "https://alice@matrix.example.org/room/dev#?roomId=!abc:ex"
         );
     }
 

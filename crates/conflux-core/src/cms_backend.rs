@@ -92,7 +92,11 @@ impl ModeratorController for CmsModeratorAdapter {
             .values()
             .filter(|p| {
                 p.id != self_guid
-                    && (!except_presenters || !matches!(p.role, ConferenceRole::Organizer))
+                    && (!except_presenters
+                        || !matches!(
+                            p.role,
+                            ConferenceRole::Organizer | ConferenceRole::Presenter
+                        ))
             })
             .map(|p| p.id.clone())
             .collect();
@@ -256,7 +260,7 @@ fn map_cms_participant(p: &CmsParticipant) -> ConferenceParticipant {
     ConferenceParticipant {
         id: p.guid.clone(),
         display_name,
-        role: if p.guest {
+        role: if p.guest.unwrap_or(true) {
             ConferenceRole::Attendee
         } else {
             ConferenceRole::Presenter
@@ -909,10 +913,14 @@ impl MeetingBackend for CmsBackend {
                             ));
                         }
                         CmsSessionState::Disconnected { reason } => {
-                            if let Some(r) = reason {
-                                let _ = tx.send(ConferenceEvent::Error(r));
+                            if let Some(r) = reason.filter(|s| !s.trim().is_empty()) {
+                                let _ = tx.send(ConferenceEvent::StateChanged(
+                                    ConferenceState::Failed(r),
+                                ));
+                            } else {
+                                let _ =
+                                    tx.send(ConferenceEvent::StateChanged(ConferenceState::Left));
                             }
-                            let _ = tx.send(ConferenceEvent::StateChanged(ConferenceState::Left));
                             break;
                         }
                     },
@@ -962,7 +970,7 @@ impl MeetingBackend for CmsBackend {
                             timestamp: msg.timestamp,
                             is_self,
                             recipient_id: None,
-                            recipient_name: None,
+                            recipient_name: msg.is_direct.then(|| "You".to_string()),
                         }));
                     }
                     CmsEvent::RemoteMediaBlocked {
@@ -1437,16 +1445,16 @@ impl MeetingBackend for CmsBackend {
                                     speaking_participants.remove(&p.guid);
                                 }
                                 let active: Vec<(String, f32)> = speaking_participants
-                                    .values()
-                                    .map(|name| (name.clone(), 0.85_f32))
+                                    .keys()
+                                    .map(|guid| (guid.clone(), 0.85_f32))
                                     .collect();
                                 let _ = speakers_tx.send(active);
                             }
                             Ok(CmsEvent::ParticipantRemoved { guid }) => {
                                 if speaking_participants.remove(&guid).is_some() {
                                     let active: Vec<(String, f32)> = speaking_participants
-                                        .values()
-                                        .map(|name| (name.clone(), 0.85_f32))
+                                        .keys()
+                                        .map(|guid| (guid.clone(), 0.85_f32))
                                         .collect();
                                     let _ = speakers_tx.send(active);
                                 }

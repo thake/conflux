@@ -8,7 +8,7 @@ pub enum BbbError {
     InvalidUrl(String),
 
     #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(String),
 
     #[error("WebSocket error: {0}")]
     WebSocket(String),
@@ -21,4 +21,10 @@ pub enum BbbError {
 
     #[error("breakout room error: {0}")]
     Breakout(String),
+}
+
+impl From<reqwest::Error> for BbbError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Http(e.without_url().to_string())
+    }
 }

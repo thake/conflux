@@ -227,7 +227,11 @@ impl UcwaClient {
             .await
             .map_err(|e| SfbError::Ucwa(format!("invalid UCWA application JSON: {e}")))?;
 
-        debug!(?body, "Created UCWA 2.0 application");
+        debug!(
+            has_comm = body.pointer("/_embedded/communication").is_some(),
+            has_events = body.pointer("/_links/events/href").is_some(),
+            "Created UCWA 2.0 application"
+        );
 
         // Advertise supportedModalities (including ApplicationSharing / RDP) via PUT .../communication
         if let Some(comm) = body.pointer("/_embedded/communication")
@@ -411,7 +415,13 @@ impl UcwaClient {
             .await
             .map_err(|e| SfbError::Ucwa(format!("invalid UCWA event batch JSON: {e}")))?;
 
-        debug!(?body, "UCWA 2.0 event batch");
+        debug!(
+            senders = body
+                .get("sender")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len),
+            "UCWA 2.0 event batch"
+        );
 
         let next_events_url = body
             .pointer("/_links/next/href")
@@ -1124,7 +1134,18 @@ impl UcwaClient {
             .json()
             .await
             .map_err(|e| SfbError::MediaNegotiation(format!("invalid MRAS JSON: {e}")))?;
-        debug!(?raw, "Fetched UCWA mediaRelayAccessToken");
+        debug!(
+            has_username = raw
+                .get("userName")
+                .or_else(|| raw.get("username"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty()),
+            has_password = raw
+                .get("password")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty()),
+            "Fetched UCWA mediaRelayAccessToken"
+        );
 
         let username = raw
             .get("userName")

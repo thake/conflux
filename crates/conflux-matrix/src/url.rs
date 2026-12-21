@@ -11,7 +11,7 @@ use url::Url;
 /// - `https://call.element.io/<room_slug>[#?roomId=!id:domain&...]`
 /// - `https://matrix.example.org/room/<room_slug>`
 /// - `https://matrix.example.org/#/room/<room_id_or_alias>`
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MatrixCallUrl {
     pub homeserver_url: String,
     pub host: String,
@@ -19,6 +19,19 @@ pub struct MatrixCallUrl {
     pub access_token: Option<String>,
     pub user_id: Option<String>,
     pub livekit_service_url: Option<String>,
+}
+
+impl std::fmt::Debug for MatrixCallUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MatrixCallUrl")
+            .field("homeserver_url", &self.homeserver_url)
+            .field("host", &self.host)
+            .field("room_ref", &self.room_ref)
+            .field("has_access_token", &self.access_token.is_some())
+            .field("user_id", &self.user_id)
+            .field("livekit_service_url", &self.livekit_service_url)
+            .finish()
+    }
 }
 
 impl MatrixCallUrl {
@@ -99,6 +112,7 @@ impl MatrixCallUrl {
 
         // Also inspect Element Call hash fragment parameters (`#?roomId=!abc:matrix.org&...` or `#/room/...`)
         let mut frag_room = None;
+        let mut via_server: Option<String> = None;
         if let Some(frag) = url.fragment() {
             if let Some(rest) = frag.strip_prefix("/room/") {
                 let r = rest.split(['?', '#']).next().unwrap_or("").trim();
@@ -112,17 +126,15 @@ impl MatrixCallUrl {
                         frag_room = Some(v.into_owned());
                     } else if (k == "homeserver" || k == "hs") && !v.is_empty() {
                         homeserver_override = Some(v.into_owned());
+                    } else if k.eq_ignore_ascii_case("viaservers")
+                        && let Some(first_srv) = v.split(',').next().map(str::trim)
+                        && !first_srv.is_empty()
+                    {
+                        via_server = Some(first_srv.to_string());
                     }
                 }
             }
         }
-
-        let homeserver_url = if let Some(hs) = homeserver_override {
-            hs.trim_end_matches('/').to_string()
-        } else {
-            let port_part = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-            format!("{scheme}://{host}{port_part}")
-        };
 
         let path_room = url
             .path_segments()
@@ -139,6 +151,32 @@ impl MatrixCallUrl {
             .or(path_room)
             .filter(|r| !r.is_empty())
             .ok_or_else(|| MatrixError::InvalidUrl("missing room identifier or slug".into()))?;
+
+        // Derive the Matrix homeserver from `?homeserver=`, `viaServers=`, or the `:server_name`
+        // suffix of a room ID/alias (`!room:example.org` / `#room:example.org`) when hosted via
+        // a static Element Call SPA (like `call.element.io`).
+        let homeserver_url = if let Some(hs) = homeserver_override {
+            hs.trim_end_matches('/').to_string()
+        } else if host.eq_ignore_ascii_case("call.element.io") {
+            let derived_domain = via_server.or_else(|| {
+                room_ref
+                    .split_once(':')
+                    .map(|(_, srv)| srv.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            if let Some(domain) = derived_domain {
+                if domain.starts_with("http://") || domain.starts_with("https://") {
+                    domain.trim_end_matches('/').to_string()
+                } else {
+                    format!("https://{domain}")
+                }
+            } else {
+                "https://matrix-client.matrix.org".to_string()
+            }
+        } else {
+            let port_part = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+            format!("{scheme}://{host}{port_part}")
+        };
 
         Ok(Self {
             homeserver_url,
@@ -181,5 +219,18 @@ mod tests {
             MatrixCallUrl::match_score("livekit://localhost:7880?token=abc"),
             0
         );
+
+        // Standard Element Call share URL without explicit ?homeserver= derives homeserver from roomId suffix
+        let u3 =
+            MatrixCallUrl::parse("https://call.element.io/#?roomId=!room:example.org").unwrap();
+        assert_eq!(u3.homeserver_url, "https://example.org");
+        assert_eq!(u3.room_ref, "!room:example.org");
+
+        // Element Call URL with viaServers= prefers viaServers when homeserver= is absent
+        let u4 = MatrixCallUrl::parse(
+            "https://call.element.io/daily#?roomId=!abc:other.org&viaServers=matrix.company.de",
+        )
+        .unwrap();
+        assert_eq!(u4.homeserver_url, "https://matrix.company.de");
     }
 }

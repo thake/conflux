@@ -774,18 +774,25 @@ impl WebRtcPeer {
                 _ => None,
             }
         });
+        let (prefer_h264, av1_ok) = tokio::task::spawn_blocking(|| {
+            (
+                hwaccel::should_prefer_h264_encode(),
+                hwaccel::has_av1_support(),
+            )
+        })
+        .await
+        .unwrap_or((false, false));
         let effective_policy = if cfg.video_codec_policy != WebRtcVideoCodecPolicy::Auto {
             cfg.video_codec_policy
         } else if cfg.opus_vp8_only {
             WebRtcVideoCodecPolicy::Vp8Only
         } else if let Some(p) = env_codec_policy {
             p
-        } else if hwaccel::should_prefer_h264_encode() {
+        } else if prefer_h264 {
             WebRtcVideoCodecPolicy::PreferH264
         } else {
             WebRtcVideoCodecPolicy::PreferVp8
         };
-        let av1_ok = hwaccel::has_av1_support();
         let initial_codec = match effective_policy {
             WebRtcVideoCodecPolicy::PreferH264 => VideoCodec::H264,
             WebRtcVideoCodecPolicy::PreferVp9 => VideoCodec::Vp9,
@@ -1396,8 +1403,24 @@ impl WebRtcPeer {
                 std::collections::HashMap::new();
             let mut pending_dc_sends: std::collections::HashMap<String, Vec<(bool, Vec<u8>)>> =
                 std::collections::HashMap::new();
+            let mut pending_ended: std::collections::VecDeque<WebRtcInboundSample> =
+                std::collections::VecDeque::new();
 
             loop {
+                // Flush any track-ended lifecycle sentinels that previously saw a full media channel
+                // so departed remote decoders/players are never leaked.
+                while let Some(front) = pending_ended.front() {
+                    match inbound_tx.try_send(front.clone()) {
+                        Ok(()) => {
+                            pending_ended.pop_front();
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => break,
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            pending_ended.clear();
+                            break;
+                        }
+                    }
+                }
                 if bwe_enabled
                     && connected_bg.load(Ordering::Relaxed)
                     && let Some(ref mask_atomic) = sfu_subscribed_mask_bg
@@ -1559,14 +1582,22 @@ impl WebRtcPeer {
                                     last_video_rx_by_mid.remove(&c.mid);
                                     last_pli_by_mid.remove(&c.mid);
                                     if was_audio {
-                                        let _ = inbound_tx.try_send(
-                                            WebRtcInboundSample::audio_ended(c.mid.to_string()),
-                                        );
+                                        let ended =
+                                            WebRtcInboundSample::audio_ended(c.mid.to_string());
+                                        if let Err(mpsc::error::TrySendError::Full(s)) =
+                                            inbound_tx.try_send(ended)
+                                        {
+                                            pending_ended.push_back(s);
+                                        }
                                     }
                                     if was_video {
-                                        let _ = inbound_tx.try_send(
-                                            WebRtcInboundSample::video_ended(c.mid.to_string()),
-                                        );
+                                        let ended =
+                                            WebRtcInboundSample::video_ended(c.mid.to_string());
+                                        if let Err(mpsc::error::TrySendError::Full(s)) =
+                                            inbound_tx.try_send(ended)
+                                        {
+                                            pending_ended.push_back(s);
+                                        }
                                     }
                                     debug!(mid = %c.mid, was_audio, was_video, "Pruned inactive WebRTC media mid");
                                 }
@@ -1588,11 +1619,13 @@ impl WebRtcPeer {
                                     .get(&cd.id)
                                     .cloned()
                                     .unwrap_or_else(|| "_reliable".to_string());
-                                let _ = inbound_data_tx.try_send(WebRtcDataMessage {
-                                    label,
+                                if let Err(e) = inbound_data_tx.try_send(WebRtcDataMessage {
+                                    label: label.clone(),
                                     binary: cd.binary,
                                     data: cd.data,
-                                });
+                                }) {
+                                    warn!(%label, error = %e, "WebRTC inbound DataChannel queue full/closed; dropped message");
+                                }
                             }
                             Event::ChannelClose(cid) => {
                                 if let Some(label) = dc_id_to_label.remove(&cid) {

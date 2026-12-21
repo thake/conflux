@@ -363,6 +363,30 @@ impl MatrixClient {
             warn!(%status, body = %txt, "Publishing org.matrix.msc3401.call.member returned non-2xx");
         }
 
+        // Reject plaintext HTTP for non-loopback endpoints before transmitting Bearer/OpenID credentials
+        let is_secure_or_loopback = |raw_u: &str| -> bool {
+            url::Url::parse(raw_u).ok().is_some_and(|u| {
+                u.scheme() == "https"
+                    || (u.scheme() == "http"
+                        && u.host_str().is_some_and(|h| {
+                            let h = h.trim_matches(['[', ']']);
+                            h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+                        }))
+            })
+        };
+        if !is_secure_or_loopback(&hs) {
+            return Err(MatrixError::Auth(
+                "Refusing to send Matrix credentials over plaintext http:// to a non-loopback homeserver"
+                    .into(),
+            ));
+        }
+        if !is_secure_or_loopback(&lk_svc) {
+            return Err(MatrixError::Auth(
+                "Refusing to send Matrix OpenID token over plaintext http:// to a non-loopback LiveKit JWT service"
+                    .into(),
+            ));
+        }
+
         // 4. Request Matrix OpenID token & exchange it at lk-jwt-service (`POST /sfu/get`)
         let openid: OpenIdToken = self
             .http
@@ -510,8 +534,15 @@ impl MatrixClient {
         if !guest_resp.status().is_success() {
             let st = guest_resp.status();
             let txt = guest_resp.text().await.unwrap_or_default();
+            let friendly = serde_json::from_str::<Value>(&txt)
+                .ok()
+                .and_then(|v| {
+                    let msg = v.get("error").and_then(Value::as_str)?;
+                    Some(msg.to_string())
+                })
+                .unwrap_or_else(|| format!("HTTP {st}"));
             return Err(MatrixError::Auth(format!(
-                "Matrix user & guest registration failed ({st}): {txt}"
+                "Matrix server rejected guest access ({friendly}). Provide a Matrix access token (?token=...) or use a server with guest registration enabled."
             )));
         }
         let v: Value = guest_resp.json().await?;
@@ -934,6 +965,10 @@ impl MatrixClient {
     }
 
     /// Closes an MSC3381 Matrix poll (`org.matrix.msc3381.poll.end`).
+    pub async fn polls(&self) -> Vec<MatrixPoll> {
+        self.shared.read().await.polls.values().cloned().collect()
+    }
+
     pub async fn end_poll(&self, poll_id: &str) -> Result<()> {
         let (hs, token, room_id) = {
             let s = self.shared.read().await;

@@ -826,6 +826,59 @@ impl WebRtcVideoSender {
         height: i32,
         fps: i32,
     ) -> Result<Self> {
+        let prefer_hw = hwaccel::is_hw_accel_enabled();
+        match Self::start_with_simulcast_inner(
+            source.clone(),
+            outbound_tx.clone(),
+            media_kind,
+            codec,
+            simulcast_specs,
+            camera_device,
+            effect.clone(),
+            width,
+            height,
+            fps,
+            prefer_hw,
+        ) {
+            Ok(sender) => Ok(sender),
+            Err(hw_err) if prefer_hw => {
+                tracing::warn!(
+                    error = %hw_err,
+                    codec = codec.as_str(),
+                    "WebRtcVideoSender hardware pipeline start failed; falling back to CPU software encoder"
+                );
+                Self::start_with_simulcast_inner(
+                    source,
+                    outbound_tx,
+                    media_kind,
+                    codec,
+                    simulcast_specs,
+                    camera_device,
+                    effect,
+                    width,
+                    height,
+                    fps,
+                    false,
+                )
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_simulcast_inner(
+        source: VideoSource,
+        outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
+        media_kind: WebRtcMediaKind,
+        codec: VideoCodec,
+        simulcast_specs: &[SimulcastLayerSpec],
+        camera_device: Option<&str>,
+        effect: Option<SharedBackgroundEffect>,
+        width: i32,
+        height: i32,
+        fps: i32,
+        allow_hw: bool,
+    ) -> Result<Self> {
         let is_screenshare = media_kind == WebRtcMediaKind::ScreenVideo;
         let use_simulcast =
             !is_screenshare && simulcast_specs.len() >= 2 && !is_simulcast_env_disabled();
@@ -1010,8 +1063,7 @@ impl WebRtcVideoSender {
                     as u32;
                 // Hardware encoders (e.g. VA-API min 128x128, NVENC min 145x49) reject tiny
                 // sub-128px dimensions; fall back to CPU for any custom sub-128px layer.
-                let allow_hw_for_layer =
-                    hwaccel::is_hw_accel_enabled() && spec.width >= 128 && spec.height >= 128;
+                let allow_hw_for_layer = allow_hw && spec.width >= 128 && spec.height >= 128;
                 let built_enc = hwaccel::build_video_encoder(
                     codec,
                     init_layer_bps,
@@ -1149,16 +1201,26 @@ impl WebRtcVideoSender {
                         .ok()
                         .and_then(|g| g.as_ref().map(|a| a.load(Ordering::Relaxed)))
                         .unwrap_or(SIMULCAST_MASK_ALL);
-                    let raw_target_opt = quality_probe
+                    let (raw_target_opt, ext_max_h) = quality_probe
                         .try_lock()
                         .ok()
-                        .and_then(|g| g.as_ref().map(|q| q.target_bps().clamp(80_000, 4_000_000)));
+                        .and_then(|g| {
+                            g.as_ref().map(|q| {
+                                (
+                                    Some(q.target_bps().clamp(80_000, 4_000_000)),
+                                    q.external_max_height(),
+                                )
+                            })
+                        })
+                        .unwrap_or((None, 0));
                     let layer_count = all_layers_probe.len();
                     let mut should_enable: Vec<bool> = Vec::with_capacity(layer_count);
 
                     for (li, l) in all_layers_probe.iter().enumerate() {
                         let was_active = l.active.load(Ordering::Relaxed);
                         let sfu_ok = sfu_mask_allows_layer(sfu_mask, &l.spec.rid, layer_count);
+                        let height_ok =
+                            li == 0 || ext_max_h == 0 || (l.spec.height as u32) <= ext_max_h;
                         let bwe_ok = match raw_target_opt {
                             None => true,
                             Some(raw_target) => {
@@ -1194,7 +1256,7 @@ impl WebRtcVideoSender {
                                 }
                             }
                         };
-                        should_enable.push(sfu_ok && bwe_ok);
+                        should_enable.push(sfu_ok && height_ok && bwe_ok);
                     }
 
                     let active_cnt = should_enable.iter().filter(|&&b| b).count();
@@ -1350,12 +1412,8 @@ impl WebRtcVideoSender {
             let conv_enc = gst::ElementFactory::make("videoconvert")
                 .build()
                 .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
-            let built_enc = hwaccel::build_video_encoder(
-                codec,
-                initial_bitrate_bps,
-                fps.max(15),
-                hwaccel::is_hw_accel_enabled(),
-            )?;
+            let built_enc =
+                hwaccel::build_video_encoder(codec, initial_bitrate_bps, fps.max(15), allow_hw)?;
             let enc_fmt_caps = gst::Caps::builder("video/x-raw")
                 .field("format", built_enc.input_format)
                 .build();
@@ -1743,6 +1801,22 @@ pub struct WebRtcVideoDecoderTile {
 
 impl WebRtcVideoDecoderTile {
     pub fn start(codec: &str) -> Result<Self> {
+        let prefer_hw = hwaccel::is_hw_accel_enabled();
+        match Self::start_with_hw(codec, prefer_hw) {
+            Ok(tile) => Ok(tile),
+            Err(hw_err) if prefer_hw => {
+                tracing::warn!(
+                    error = %hw_err,
+                    %codec,
+                    "WebRtcVideoDecoderTile hardware decoder start failed; falling back to CPU software decoder"
+                );
+                Self::start_with_hw(codec, false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn start_with_hw(codec: &str, allow_hw: bool) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("conflux-webrtc-video-rx");
         let start_guard =
             crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-webrtc-video-rx");
@@ -1766,7 +1840,7 @@ impl WebRtcVideoDecoderTile {
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| MediaError::Pipeline("video rx src is not AppSrc".into()))?;
         crate::pipeline::configure_live_appsrc(&src, 16, 4 * 1024 * 1024);
-        let built_dec = hwaccel::build_video_decoder(parsed_codec, hwaccel::is_hw_accel_enabled())?;
+        let built_dec = hwaccel::build_video_decoder(parsed_codec, allow_hw)?;
         let decoder_name = built_dec.element_name.clone();
         let is_hardware_decoder = built_dec.is_hardware;
         let dec_label = built_dec.display_label();

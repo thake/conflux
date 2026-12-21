@@ -28,7 +28,7 @@ pub fn sfb_capabilities() -> Capabilities {
         raise_hand: false,
         reactions: false,
         polls: false,
-        moderator_controls: true,
+        moderator_controls: false,
     }
 }
 

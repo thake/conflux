@@ -193,7 +193,7 @@ pub struct CmsParticipant {
     #[serde(default)]
     pub awaiting_activation: bool,
     #[serde(default)]
-    pub guest: bool,
+    pub guest: Option<bool>,
     #[serde(default)]
     pub is_host: bool,
     #[serde(default)]
@@ -218,7 +218,7 @@ impl CmsParticipant {
     /// Returns `true` when this participant holds CMS host/moderator privileges
     /// (authenticated non-guest member or explicit host/moderation permission flags).
     pub fn has_host_privileges(&self) -> bool {
-        !self.guest
+        self.guest == Some(false)
             || self.is_host
             || self.can_mute_others
             || self.can_remove_others

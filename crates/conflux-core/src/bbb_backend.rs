@@ -37,7 +37,7 @@ pub fn bbb_capabilities_for_roles(is_moderator: bool, is_presenter: bool) -> Cap
     Capabilities {
         audio: true,
         video: true,
-        screenshare: true,
+        screenshare: is_moderator || is_presenter,
         share_screen_audio: true,
         chat: true,
         private_chat: true,
@@ -100,7 +100,7 @@ impl BbbBackend {
         let client = BbbClient::new().map_err(|e| CoreError::Protocol(e.to_string()))?;
         let mut bbb_rx = client.subscribe();
         let (events_tx, _) = broadcast::channel(256);
-        let is_moderator = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let is_moderator = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let is_presenter = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let is_mod_bg = Arc::clone(&is_moderator);
         let is_pres_bg = Arc::clone(&is_presenter);
@@ -781,9 +781,13 @@ impl MeetingBackend for BbbBackend {
     }
 
     fn moderation(&self) -> Option<Arc<dyn ModeratorController>> {
-        Some(Arc::new(BbbModeratorAdapter {
-            client: self.client.clone(),
-        }))
+        if self.is_moderator.load(std::sync::atomic::Ordering::Relaxed) {
+            Some(Arc::new(BbbModeratorAdapter {
+                client: self.client.clone(),
+            }))
+        } else {
+            None
+        }
     }
 
     fn polls(&self) -> Option<Arc<dyn PollController>> {
@@ -1290,21 +1294,30 @@ impl BbbBackend {
             None
         };
 
+        let (audio_out_tx, mut audio_out_rx) =
+            tokio::sync::watch::channel::<Option<mpsc::Sender<WebRtcOutboundSample>>>(
+                audio_peer_opt.as_ref().map(|p| p.outbound_tx.clone()),
+            );
         let (cam_out_tx, mut cam_out_rx) =
             tokio::sync::watch::channel::<Option<mpsc::Sender<WebRtcOutboundSample>>>(None);
         let (screen_out_tx, mut screen_out_rx) =
             tokio::sync::watch::channel::<Option<mpsc::Sender<WebRtcOutboundSample>>>(None);
         let (screen_has_audio_tx, mut screen_has_audio_rx) = tokio::sync::watch::channel(false);
-        let audio_out_tx = audio_peer_opt.as_ref().map(|p| p.outbound_tx.clone());
 
         // Lock-free outbound demuxer (zero mutex locks per frame, hot-swappable on SFU rebuild!)
         let outbound_router_task = tokio::spawn(async move {
+            let mut active_audio_tx = audio_out_rx.borrow().clone();
             let mut active_cam_tx = cam_out_rx.borrow().clone();
             let mut active_screen_tx = screen_out_rx.borrow().clone();
             let mut active_screen_audio = *screen_has_audio_rx.borrow();
             loop {
                 tokio::select! {
                     biased;
+                    changed = audio_out_rx.changed() => {
+                        if changed.is_ok() {
+                            active_audio_tx = audio_out_rx.borrow_and_update().clone();
+                        }
+                    }
                     changed = cam_out_rx.changed() => {
                         if changed.is_ok() {
                             active_cam_tx = cam_out_rx.borrow_and_update().clone();
@@ -1326,7 +1339,7 @@ impl BbbBackend {
                         };
                         match sample.kind {
                             WebRtcMediaKind::Audio => {
-                                if let Some(ref atx) = audio_out_tx {
+                                if let Some(ref atx) = active_audio_tx {
                                     let _ = atx.try_send(sample);
                                 }
                             }
@@ -1754,6 +1767,14 @@ impl BbbBackend {
         // WeakSender breaks the cmd_tx <-> cmd_rx cycle if ConferenceMediaBridge is dropped without Close
         let cmd_tx_self = cmd_tx.downgrade();
         let audio_sfu_events_tx = self.events_tx.clone();
+        let audio_sfu_ws_dropped =
+            Arc::new(std::sync::atomic::AtomicBool::new(audio_sfu_opt.is_none()));
+        if audio_sfu_opt.is_none() {
+            let _ = audio_sfu_events_tx.send(ConferenceEvent::Error(
+                "BBB audio connection failed — reconnecting…".into(),
+            ));
+        }
+        let audio_sfu_ws_dropped_watch = Arc::clone(&audio_sfu_ws_dropped);
         let audio_sfu_watch = audio_sfu_opt.as_ref().map(|audio_sfu| {
             let mut audio_sfu_ev = audio_sfu.subscribe();
             tokio::spawn(async move {
@@ -1768,9 +1789,11 @@ impl BbbBackend {
                     };
                     match ev {
                         SfuEvent::Disconnected { reason } => {
-                            warn!(%reason, "BBB 3.0 SFU audio WebSocket interrupted");
+                            warn!(%reason, "BBB 3.0 SFU audio WebSocket interrupted — scheduling reconnect");
+                            audio_sfu_ws_dropped_watch
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
                             let _ = audio_sfu_events_tx.send(ConferenceEvent::Error(format!(
-                                "BBB audio stream interrupted: {reason}"
+                                "BBB audio stream interrupted — reconnecting… ({reason})"
                             )));
                             break;
                         }
@@ -1805,6 +1828,8 @@ impl BbbBackend {
                 screen_watch_task: Option<tokio::task::JoinHandle<()>>,
                 audio_sfu_opt: Option<BbbSfuClient>,
                 audio_peer_opt: Option<WebRtcHandle>,
+                audio_rx_task: Option<tokio::task::JoinHandle<()>>,
+                audio_sfu_watch: Option<tokio::task::JoinHandle<()>>,
                 active_cam_sfu: Option<(String, BbbSfuClient, WebRtcHandle)>,
                 active_screen_sfu: Option<(BbbSfuClient, WebRtcHandle)>,
                 remote_cam_handles:
@@ -1822,6 +1847,12 @@ impl BbbBackend {
                         h.abort();
                     }
                     if let Some(h) = self.screen_watch_task.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = self.audio_rx_task.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = self.audio_sfu_watch.take() {
                         h.abort();
                     }
                     if let Some((sfu, handle)) = self.active_screen_sfu.take() {
@@ -1852,13 +1883,7 @@ impl BbbBackend {
                     }
                 }
             }
-            let mut fixed_tasks = vec![outbound_router_task, remote_cam_task];
-            if let Some(h) = audio_rx_task {
-                fixed_tasks.push(h);
-            }
-            if let Some(h) = audio_sfu_watch {
-                fixed_tasks.push(h);
-            }
+            let fixed_tasks = vec![outbound_router_task, remote_cam_task];
             let mut guard = SfuAbortGuard {
                 sfu_closed: Arc::clone(&sfu_closed),
                 fixed_tasks,
@@ -1866,6 +1891,8 @@ impl BbbBackend {
                 screen_watch_task: None,
                 audio_sfu_opt,
                 audio_peer_opt,
+                audio_rx_task,
+                audio_sfu_watch,
                 active_cam_sfu: None,
                 active_screen_sfu: None,
                 remote_cam_handles: Arc::clone(&remote_cam_handles),
@@ -1873,8 +1900,10 @@ impl BbbBackend {
             };
             let mut want_cam = false;
             let mut want_screen = false;
+            let mut audio_ice_disc_since: Option<std::time::Instant> = None;
             let mut cam_ice_disc_since: Option<std::time::Instant> = None;
             let mut screen_ice_disc_since: Option<std::time::Instant> = None;
+            let inbound_tx_audio_reconn = inbound_tx.clone();
             let mut last_screen_dims: (u32, u32) = (1280, 720);
             let mut last_screen_has_audio = false;
             let mut sfu_backoff = crate::resilience::ReconnectBackoff::new(1, 6);
@@ -1892,6 +1921,123 @@ impl BbbBackend {
                     _ = sfu_watchdog.tick() => {
                         if !sfu_backoff.is_ready() {
                             continue;
+                        }
+                        let audio_ws_dead =
+                            audio_sfu_ws_dropped.load(std::sync::atomic::Ordering::Relaxed);
+                        let audio_ice_dead = guard.audio_peer_opt.as_ref().is_some_and(|h| {
+                            matches!(
+                                crate::resilience::evaluate_webrtc_health(
+                                    h,
+                                    &mut audio_ice_disc_since,
+                                    std::time::Duration::from_secs(4),
+                                    std::time::Duration::from_secs(10),
+                                ),
+                                crate::resilience::MediaHealthDecision::NeedRebuild { .. }
+                            )
+                        });
+                        if audio_ws_dead || audio_ice_dead {
+                            warn!(
+                                audio_ws_dead,
+                                audio_ice_dead,
+                                "BBB 3.0 SFU audio unhealthy — rebuilding audio SFU in-place"
+                            );
+                            let _ = sfu_watchdog_events_tx.send(ConferenceEvent::Error(
+                                "Connection dropped — reconnecting BBB audio…".into(),
+                            ));
+                            let _ = audio_out_tx.send(None);
+                            if let Some(h) = guard.audio_rx_task.take() {
+                                h.abort();
+                            }
+                            if let Some(h) = guard.audio_sfu_watch.take() {
+                                h.abort();
+                            }
+                            if let Some(old_p) = guard.audio_peer_opt.take() {
+                                old_p.stop();
+                            }
+                            if let Some(old_s) = guard.audio_sfu_opt.take() {
+                                old_s.close();
+                            }
+                            audio_ice_disc_since = None;
+                            audio_sfu_ws_dropped
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                            if let Ok(new_sfu) = BbbSfuClient::connect_with_cookie(
+                                &ws_sfu_url,
+                                &token,
+                                cookie.as_deref(),
+                            )
+                            .await
+                            {
+                                let rebuilt = match new_sfu
+                                    .start_audio_server_offered(SfuRole::SendRecv, true)
+                                    .await
+                                {
+                                    Ok(server_offer_sdp) => {
+                                        let clean_offer = sanitize_sfu_sdp(&server_offer_sdp, "0");
+                                        match WebRtcPeer::accept_offer(&clean_offer, bind_addr).await
+                                        {
+                                            Ok((peer, answer_sdp))
+                                                if new_sfu
+                                                    .send_audio_subscriber_answer(
+                                                        SfuRole::SendRecv,
+                                                        &answer_sdp,
+                                                    )
+                                                    .await
+                                                    .is_ok() =>
+                                            {
+                                                Some(peer.start())
+                                            }
+                                            _ => None,
+                                        }
+                                    }
+                                    Err(_) => None,
+                                };
+                                if let Some(mut new_peer) = rebuilt {
+                                    let _ = audio_out_tx.send(Some(new_peer.outbound_tx.clone()));
+                                    let mut new_in_rx = std::mem::replace(
+                                        &mut new_peer.inbound_rx,
+                                        mpsc::channel(1).1,
+                                    );
+                                    let fwd_tx = inbound_tx_audio_reconn.clone();
+                                    guard.audio_rx_task = Some(tokio::spawn(async move {
+                                        while let Some(sample) = new_in_rx.recv().await {
+                                            let _ = fwd_tx.send(sample);
+                                        }
+                                    }));
+                                    let mut watch_rx = new_sfu.subscribe();
+                                    let drop_flag = Arc::clone(&audio_sfu_ws_dropped);
+                                    let ev_tx = sfu_watchdog_events_tx.clone();
+                                    guard.audio_sfu_watch = Some(tokio::spawn(async move {
+                                        while let Ok(ev) = watch_rx.recv().await {
+                                            if let SfuEvent::Disconnected { reason } = ev {
+                                                drop_flag.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                let _ = ev_tx.send(ConferenceEvent::Error(format!(
+                                                    "BBB audio stream interrupted — reconnecting… ({reason})"
+                                                )));
+                                                break;
+                                            }
+                                        }
+                                    }));
+                                    guard.audio_peer_opt = Some(new_peer);
+                                    guard.audio_sfu_opt = Some(new_sfu);
+                                    sfu_backoff.record_success();
+                                    let _ = sfu_watchdog_events_tx.send(
+                                        ConferenceEvent::StateChanged(ConferenceState::Connected),
+                                    );
+                                    info!("Reconnected BBB 3.0 SFU audio in-place");
+                                } else {
+                                    new_sfu.close();
+                                    audio_sfu_ws_dropped
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                                    sfu_backoff.record_failure();
+                                }
+                            } else {
+                                audio_sfu_ws_dropped
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                                sfu_backoff.record_failure();
+                            }
                         }
                         let cam_dead = guard.active_cam_sfu.as_ref().is_some_and(|(_, _, h)| {
                             matches!(
@@ -2156,7 +2302,7 @@ impl BbbBackend {
                                                         Err(e) => {
                                                             warn!(
                                                                 error = %e,
-                                                                ans_sdp = %normalized_ans,
+                                                                ans_sdp = %crate::protocol::redact_sdp(&normalized_ans),
                                                                 "BBB 3.0 SFU camera apply_answer failed"
                                                             );
                                                             cam_sfu.close();

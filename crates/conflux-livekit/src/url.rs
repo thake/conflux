@@ -33,7 +33,10 @@ impl LiveKitMeetingUrl {
     pub fn match_score(raw: &str) -> u8 {
         let trimmed = raw.trim();
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("livekit://") || lower.starts_with("livekit+wss://") {
+        if lower.starts_with("livekit://")
+            || lower.starts_with("livekit+wss://")
+            || lower.starts_with("livekit+ws://")
+        {
             return 100;
         }
         let Ok(parsed) = Url::parse(trimmed) else {
@@ -82,11 +85,12 @@ impl LiveKitMeetingUrl {
             trimmed.to_string()
         };
 
+        let safe_raw = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
         let parsed = Url::parse(&normalized_input)
-            .map_err(|e| LiveKitError::InvalidUrl(format!("'{raw}': {e}")))?;
+            .map_err(|e| LiveKitError::InvalidUrl(format!("'{safe_raw}': {e}")))?;
         let host = parsed
             .host_str()
-            .ok_or_else(|| LiveKitError::InvalidUrl(format!("missing host in '{raw}'")))?
+            .ok_or_else(|| LiveKitError::InvalidUrl(format!("missing host in '{safe_raw}'")))?
             .to_string();
 
         let ws_scheme = match parsed.scheme() {
@@ -111,8 +115,9 @@ impl LiveKitMeetingUrl {
         });
 
         let ws_base_url = if let Some(ov) = server_override {
+            let safe_ov = ov.trim().split(['?', '#']).next().unwrap_or(ov.trim());
             let ov_parsed = Url::parse(ov.trim()).map_err(|e| {
-                LiveKitError::InvalidUrl(format!("invalid server override '{ov}': {e}"))
+                LiveKitError::InvalidUrl(format!("invalid server override '{safe_ov}': {e}"))
             })?;
             let ov_scheme = match ov_parsed.scheme() {
                 "ws" | "http" => "ws",
@@ -124,7 +129,7 @@ impl LiveKitMeetingUrl {
                 }
             };
             let ov_host = ov_parsed.host_str().ok_or_else(|| {
-                LiveKitError::InvalidUrl(format!("missing host in server override '{ov}'"))
+                LiveKitError::InvalidUrl(format!("missing host in server override '{safe_ov}'"))
             })?;
             let ov_port = ov_parsed
                 .port()
@@ -140,6 +145,24 @@ impl LiveKitMeetingUrl {
                 format!("{ws_scheme}://{host}{port_part}")
             }
         };
+
+        // Refuse plaintext ws:// when carrying a bearer token to a non-loopback server
+        if token.is_some()
+            && ws_base_url.starts_with("ws://")
+            && let Ok(u) = Url::parse(&ws_base_url)
+            && let Some(h) = u.host_str()
+        {
+            let h_clean = h.trim_matches(['[', ']']);
+            let is_loopback = h_clean.eq_ignore_ascii_case("localhost")
+                || h_clean == "127.0.0.1"
+                || h_clean == "::1";
+            if !is_loopback {
+                return Err(LiveKitError::InvalidUrl(
+                    "refusing to send LiveKit access_token over plaintext ws:// to a non-loopback host"
+                        .into(),
+                ));
+            }
+        }
 
         let path_trimmed = parsed.path().trim_end_matches('/');
         let path_room = if path_trimmed.ends_with("/rtc") {

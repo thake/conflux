@@ -76,7 +76,12 @@ pub(crate) fn dispatch_notification(
 }
 
 pub(crate) fn format_participant_status_label(p: &conflux_core::ConferenceParticipant) -> String {
-    let mut parts = vec![format!("{:?}", p.role)];
+    let mut parts = Vec::with_capacity(4);
+    if p.in_lobby {
+        parts.push("In Lobby".to_string());
+    } else {
+        parts.push(format!("{:?}", p.role));
+    }
     if p.audio_muted {
         parts.push("Muted".to_string());
     }
@@ -89,32 +94,57 @@ pub(crate) fn format_participant_status_label(p: &conflux_core::ConferencePartic
     parts.join(" · ")
 }
 
+/// Sentinel ID placed in `ChatRecipientList` when the currently selected private-chat
+/// recipient leaves the call, preventing accidental fallback to `"Everyone (Public)"`.
+pub(crate) const DEPARTED_RECIPIENT_SENTINEL: &str = "__conflux_departed__";
+
 pub(crate) fn sync_chat_recipient_dropdown(
     dd: &gtk4::DropDown,
     recipients_slot: &ChatRecipientList,
     roster: &[(String, String)],
 ) {
-    let prev_id = {
+    let prev_sel = {
         let idx = dd.selected() as usize;
-        recipients_slot
-            .borrow()
-            .get(idx)
-            .and_then(|(id, _)| id.clone())
+        recipients_slot.borrow().get(idx).cloned()
     };
+    let prev_id = prev_sel.as_ref().and_then(|(id, _)| id.clone());
     let mut entries: Vec<(Option<String>, String)> = vec![(None, "Everyone (Public)".to_string())];
     for (id, name) in roster {
         entries.push((Some(id.clone()), name.clone()));
     }
+    let next_idx = if let Some(pid) = prev_id.as_deref() {
+        if let Some(pos) = entries
+            .iter()
+            .position(|(id, _)| id.as_deref() == Some(pid))
+        {
+            pos
+        } else if !roster.is_empty() && pid != DEPARTED_RECIPIENT_SENTINEL {
+            // Privacy guard: never silently switch a private DM back to "Everyone (Public)"
+            // when the recipient disconnects! Insert an explicit "(left)" sentinel instead.
+            let prev_name = prev_sel
+                .as_ref()
+                .map(|(_, n)| n.as_str())
+                .unwrap_or("Participant");
+            entries.push((
+                Some(DEPARTED_RECIPIENT_SENTINEL.to_string()),
+                format!("{prev_name} (left — choose recipient)"),
+            ));
+            entries.len() - 1
+        } else if pid == DEPARTED_RECIPIENT_SENTINEL && !roster.is_empty() {
+            if let Some((_, prev_lbl)) = prev_sel {
+                entries.push((Some(DEPARTED_RECIPIENT_SENTINEL.to_string()), prev_lbl));
+                entries.len() - 1
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     let labels: Vec<&str> = entries.iter().map(|(_, n)| n.as_str()).collect();
     dd.set_model(Some(&gtk4::StringList::new(&labels)));
-    let next_idx = prev_id
-        .as_deref()
-        .and_then(|pid| {
-            entries
-                .iter()
-                .position(|(id, _)| id.as_deref() == Some(pid))
-        })
-        .unwrap_or(0);
     *recipients_slot.borrow_mut() = entries;
     dd.set_selected(next_idx as u32);
 }

@@ -14,7 +14,7 @@ use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,7 +304,26 @@ impl JitsiClient {
             stun_urls = extract_stun_urls(&body);
             if let Some(w) = extract_js_string(&body, "websocket") {
                 let mut resolved = if w.starts_with("ws://") || w.starts_with("wss://") {
-                    w
+                    let is_safe = url::Url::parse(&w).ok().is_some_and(|wu| {
+                        let scheme_ok = if parsed.origin.starts_with("https://") {
+                            wu.scheme() == "wss"
+                        } else {
+                            true
+                        };
+                        let host_ok = wu
+                            .host_str()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&parsed.host));
+                        scheme_ok && (parsed.jwt.is_none() || host_ok)
+                    });
+                    if is_safe {
+                        w
+                    } else {
+                        warn!(
+                            host = %parsed.host,
+                            "Ignoring Jitsi config.js websocket that downgrades TLS or crosses host with JWT"
+                        );
+                        parsed.default_ws_url()
+                    }
                 } else if w.starts_with('/') {
                     let ws_origin = parsed
                         .origin
@@ -415,10 +434,18 @@ impl JitsiClient {
             let mut ping_iv = tokio::time::interval(std::time::Duration::from_secs(20));
             ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ping_iv.tick().await;
+            let mut last_rx = tokio::time::Instant::now();
 
             loop {
                 tokio::select! {
                     _ = ping_iv.tick() => {
+                        if last_rx.elapsed() >= std::time::Duration::from_secs(50) {
+                            warn!("Jitsi XMPP WebSocket silent for >50 s (half-open socket); disconnecting");
+                            let _ = events_tx.send(JitsiEvent::Error(
+                                "Jitsi signaling connection timed out".into(),
+                            ));
+                            break;
+                        }
                         let ping_id = format!("ping-{}", Uuid::new_v4().simple());
                         let ping_iq = format!(
                             "<iq id='{ping_id}' to='{}' type='get' xmlns='jabber:client'><ping xmlns='urn:xmpp:ping'/></iq>",
@@ -440,6 +467,7 @@ impl JitsiClient {
                         let Ok(frame) = frame_res else {
                             break;
                         };
+                        last_rx = tokio::time::Instant::now();
                         let text = match frame {
                             Message::Text(t) => t.to_string(),
                             Message::Ping(p) => {
@@ -707,6 +735,24 @@ impl JitsiClient {
                                         let _ = events_tx.send(JitsiEvent::ParticipantLeft {
                                             nick: nick.to_string(),
                                         });
+                                    } else {
+                                        let kicked = root.descendants().any(|n| {
+                                            n.is_element()
+                                                && n.tag_name().name() == "status"
+                                                && matches!(
+                                                    n.attribute("code"),
+                                                    Some("307" | "301" | "321" | "322")
+                                                )
+                                        });
+                                        if kicked {
+                                            let _ = events_tx.send(JitsiEvent::StateChanged(
+                                                JitsiState::Denied(
+                                                    "You were removed from the meeting by a moderator."
+                                                        .into(),
+                                                ),
+                                            ));
+                                            break;
+                                        }
                                     }
                                     continue;
                                 }
@@ -935,7 +981,13 @@ impl JitsiClient {
                     }
                 }
             }
-            let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Left));
+            if joined_muc {
+                let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Failed(
+                    "Connection to Jitsi server lost. Please rejoin.".into(),
+                )));
+            } else {
+                let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Left));
+            }
         });
 
         *self.conn.lock().await = Some(ActiveJitsiConn { ws_tx, task });

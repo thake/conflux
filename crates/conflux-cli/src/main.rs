@@ -128,8 +128,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(uri) = &info.conference_uri {
                 println!("  Conference URI: {uri}");
             }
-            if let Some(key) = &info.conference_key {
-                println!("  Conference Key: {key}");
+            if info.conference_key.is_some() {
+                println!("  Conference Key: [REDACTED]");
             }
             if let Some(ucwa) = &info.ucwa_public_url {
                 println!("  UCWA Public:    {ucwa}");
@@ -1092,7 +1092,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                             _xdata_guard = Some(tr);
                                         } else {
-                                            println!("[appshare] Missing tcp-pass/ice/key in answer:\n{sdp_answer}");
+                                            println!(
+                                                "[appshare] Missing tcp-pass/ice/key in answer:\n{}",
+                                                conflux_core::protocol::redact_sdp(&sdp_answer)
+                                            );
                                         }
                                     }
                             }

@@ -212,6 +212,12 @@ pub(crate) struct MediaState {
     pub(crate) breakout_timers: Vec<BreakoutTimerEntry>,
     pub(crate) breakout_active_name: Option<String>,
     pub(crate) breakout_active_deadline: Option<std::time::Instant>,
+    /// Isolated video test pipeline for Settings -> "Test Local Video" (never touches meeting stage).
+    pub(crate) settings_test_video: Option<VideoPipeline>,
+    /// True while signaling or media is actively reconnecting (pauses timer overwrites & notification spam).
+    pub(crate) is_reconnecting: bool,
+    /// Prevents repeating the E2EE passphrase-mismatch banner every second.
+    pub(crate) e2ee_mismatch_warned: bool,
     /// Active desktop session screen-sleep / suspend inhibition cookie (`gtk4::Application::inhibit`).
     pub(crate) inhibit_cookie: Option<u32>,
     /// Logical guard tracking whether screen-sleep / suspend inhibition is currently held for an active call.
@@ -305,6 +311,9 @@ impl MediaState {
             breakout_timers: Vec::new(),
             breakout_active_name: None,
             breakout_active_deadline: None,
+            settings_test_video: None,
+            is_reconnecting: false,
+            e2ee_mismatch_warned: false,
             inhibit_cookie: None,
             inhibit_active: false,
         }

@@ -10,8 +10,8 @@ use crate::i18n::{Language, tr};
 use crate::meeting_view::MeetingView;
 use crate::prejoin_view::{
     LobbyView, PassphraseMode, PreJoinView, RoomListAction, SaveRoomDialog, append_passcode_to_url,
-    detect_url_passphrase_mode, error_requests_passcode, refresh_recent_meetings_popover,
-    refresh_rooms_list,
+    detect_url_passphrase_mode, error_requests_passcode, extract_url_e2ee_secret,
+    normalize_meeting_url, refresh_recent_meetings_popover, refresh_rooms_list,
 };
 use crate::presentation::{clear_slide_pixbuf_cache, render_presentation_slide_texture};
 use crate::settings_dialog::SettingsDialog;
@@ -31,8 +31,8 @@ use crate::theme::{
     set_header_status, set_self_pip_speaking,
 };
 use crate::ui_helpers::{
-    ChatRecipientList, attach_moderator_menu, dispatch_notification, format_compact_protocol_badge,
-    format_participant_status_label, sync_chat_recipient_dropdown,
+    ChatRecipientList, DEPARTED_RECIPIENT_SENTINEL, attach_moderator_menu, dispatch_notification,
+    format_compact_protocol_badge, format_participant_status_label, sync_chat_recipient_dropdown,
 };
 use conflux_core::{
     BreakoutController, ConferenceEvent, ConferenceState, CreateBreakoutRoomsRequest,
@@ -133,6 +133,7 @@ pub fn build_ui(
         test_mic_btn,
         test_speaker_btn,
         test_video_btn,
+        test_video_preview,
         presenter_companion_check,
         share_screen_audio_check,
         simulcast_check,
@@ -359,6 +360,8 @@ pub fn build_ui(
 
     let stack = Stack::builder()
         .transition_type(StackTransitionType::Crossfade)
+        .hhomogeneous(false)
+        .vhomogeneous(false)
         .build();
     window.set_child(Some(&stack));
 
@@ -383,9 +386,16 @@ pub fn build_ui(
         });
     }
 
-    // --- 1. Join Screen ("Green Room" two-column layout) ---
+    // --- 1. Join Screen ("Green Room" two-column layout inside ScrolledWindow for narrow/laptop viewports) ---
     let prejoin = PreJoinView::new(&loaded_settings, initial_url);
-    stack.add_named(&prejoin.root, Some("join"));
+    let prejoin_scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .hexpand(true)
+        .vexpand(true)
+        .child(&prejoin.root)
+        .build();
+    stack.add_named(&prejoin_scroll, Some("join"));
     let PreJoinView {
         prejoin_picture,
         prejoin_placeholder,
@@ -417,6 +427,7 @@ pub fn build_ui(
     let active_passphrase_mode: Rc<std::cell::Cell<PassphraseMode>> = Rc::new(
         std::cell::Cell::new(detect_url_passphrase_mode(&url_entry.text())),
     );
+    let join_in_flight: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
     let save_room_dialog = SaveRoomDialog::new(&window);
     let editing_room_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
@@ -647,6 +658,9 @@ pub fn build_ui(
         webrtc_speaker_muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         webrtc_speaker_dev_tx: None,
         webrtc_rx_task: None,
+        settings_test_video: None,
+        is_reconnecting: false,
+        e2ee_mismatch_warned: false,
         webrtc_speakers_task: None,
         webrtc_media_started: false,
         stage_is_whiteboard: false,
@@ -663,7 +677,7 @@ pub fn build_ui(
         let sidebar_dock_pw = sidebar_dock_btn.clone();
         let people_dock_pw = people_dock_btn.clone();
         let show_sidebar_pw = show_sidebar_check.clone();
-        let media_pw_chat = Rc::clone(&media);
+        let media_pw_chat = Rc::downgrade(&media);
         let pw = crate::presenter_window::PresenterWindow::new(
             Rc::clone(&media),
             window.clone(),
@@ -671,6 +685,9 @@ pub fn build_ui(
             cam_btn.clone(),
             share_btn.clone(),
             move || {
+                let Some(media_pw_chat) = media_pw_chat.upgrade() else {
+                    return;
+                };
                 show_sidebar_pw.set_active(true);
                 let count = {
                     let mut m = media_pw_chat.borrow_mut();
@@ -927,6 +944,9 @@ pub fn build_ui(
             let media_key_s = Rc::downgrade(&media);
             let refresh_key = Rc::clone(&refresh_shortcut_labels);
             let sw_ctrl = EventControllerKey::new();
+            // Capture phase ensures Space, Enter, and Tab are captured during shortcut rebinding
+            // before the focused shortcut Button consumes them.
+            sw_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
             sw_ctrl.connect_key_pressed(move |_, key, _, mods| {
                 let maybe_action = *cap_key.borrow();
                 if let Some(action) = maybe_action {
@@ -967,7 +987,9 @@ pub fn build_ui(
                 }
                 if key == gdk::Key::Escape {
                     if let Some(sw) = sw_key.upgrade() {
-                        sw.set_visible(false);
+                        // Use close() (with hide_on_close=true) so connect_close_request runs
+                        // and cleanly stops any active Mic/Video test pipelines.
+                        sw.close();
                     }
                     return glib::Propagation::Stop;
                 }
@@ -991,17 +1013,24 @@ pub fn build_ui(
             let prejoin_test_close = prejoin_mic_test_btn.clone();
             let mic_bar_close = mic_level_bar.clone();
             let prejoin_bar_close = prejoin_mic_bar.clone();
+            let test_vid_btn_close = test_video_btn.clone();
+            let test_vid_prev_close = test_video_preview.clone();
             settings_window.connect_close_request(move |_| {
                 if cap_close.borrow_mut().take().is_some() {
                     refresh_close();
                 }
-                // UX Fix #2: Stop active MicLevelMonitor when Settings dialog closes
+                // Stop active MicLevelMonitor & Test Local Video preview when Settings dialog closes
                 let mut m = media_close.borrow_mut();
                 if m.mic_monitor.take().is_some() {
                     mic_bar_close.set_fraction(0.0);
                     prejoin_bar_close.set_fraction(0.0);
                     test_mic_close.set_label(&tr("settings.test_mic"));
                     prejoin_test_close.set_label(&tr("prejoin.mic_test"));
+                }
+                if m.settings_test_video.take().is_some() {
+                    test_vid_prev_close.set_paintable(None::<&gdk::Paintable>);
+                    test_vid_prev_close.set_visible(false);
+                    test_vid_btn_close.set_label(&tr("settings.test_video"));
                 }
                 glib::Propagation::Proceed
             });
@@ -1185,14 +1214,24 @@ pub fn build_ui(
         });
     }
 
-    // Outbound UCWA typing indicator (throttled to once every 3s while typing in chat)
+    // Outbound typing indicator (throttled to once every 3s while typing in chat;
+    // routes through active unified backend when supported, falling back to SfB UCWA)
     {
         let client_t = Arc::clone(&client);
+        let backend_t = Arc::clone(&active_backend);
         let rt_t = Arc::clone(&rt);
         let media_t = Rc::clone(&media);
-        let stack_t = stack.clone();
+        let stack_t = stack.downgrade();
+        let chat_dd_t = chat_recipient_dropdown.clone();
         chat_buffer.connect_changed(move |buf| {
-            if buf.char_count() == 0 || stack_t.visible_child_name().as_deref() != Some("meeting") {
+            let Some(stack_t) = stack_t.upgrade() else {
+                return;
+            };
+            // Privacy guard: never broadcast public typing indicators while composing a private DM.
+            if buf.char_count() == 0
+                || stack_t.visible_child_name().as_deref() != Some("meeting")
+                || chat_dd_t.selected() != 0
+            {
                 return;
             }
             let should_send = {
@@ -1207,9 +1246,16 @@ pub fn build_ui(
                 ok
             };
             if should_send {
+                let b_slot = Arc::clone(&backend_t);
                 let c = Arc::clone(&client_t);
                 rt_t.spawn(async move {
-                    let _ = c.lock().await.send_typing_indicator().await;
+                    if let Some(b) = b_slot.lock().await.as_ref() {
+                        if b.capabilities().typing_indicator {
+                            let _ = b.send_typing().await;
+                        }
+                    } else {
+                        let _ = c.lock().await.send_typing_indicator().await;
+                    }
                 });
             }
         });
@@ -1230,6 +1276,9 @@ pub fn build_ui(
         let is_snapshot_mode = snapshot_dir.is_some();
         let typing_lbl_t = typing_label.clone();
         let br_active_lbl_t = breakout_active_label.clone();
+        let e2ee_badge_t = e2ee_badge.clone();
+        let toast_lbl_t = reaction_toast_label.clone();
+        let toast_gen_t = Rc::clone(&reaction_toast_gen);
         glib::timeout_add_seconds_local(1, move || {
             if win_weak.upgrade().is_none() {
                 return glib::ControlFlow::Break;
@@ -1242,20 +1291,36 @@ pub fn build_ui(
                 }
                 let rem_text = if let Some(deadline) = entry.deadline {
                     let rem = deadline.saturating_duration_since(now).as_secs();
-                    format!("{} left", format_breakout_countdown(rem))
-                } else {
+                    if rem == 0 {
+                        "Closing…".to_string()
+                    } else {
+                        format!("{} left", format_breakout_countdown(rem))
+                    }
+                } else if entry.duration_secs > 0 {
                     format!("{}m", entry.duration_secs / 60)
+                } else {
+                    String::new()
                 };
-                entry.meta_label.set_text(&format!(
-                    "{} participants · {rem_text}",
-                    entry.participant_count
-                ));
+                if rem_text.is_empty() {
+                    entry
+                        .meta_label
+                        .set_text(&format!("{} participants", entry.participant_count));
+                } else {
+                    entry.meta_label.set_text(&format!(
+                        "{} participants · {rem_text}",
+                        entry.participant_count
+                    ));
+                }
             }
             if let Some(ref name) = m.breakout_active_name {
                 if let Some(deadline) = m.breakout_active_deadline {
                     let rem = deadline.saturating_duration_since(now).as_secs();
-                    br_active_lbl_t
-                        .set_text(&format!("{name} · {} left", format_breakout_countdown(rem)));
+                    if rem == 0 {
+                        br_active_lbl_t.set_text(&format!("{name} · Closing…"));
+                    } else {
+                        br_active_lbl_t
+                            .set_text(&format!("{name} · {} left", format_breakout_countdown(rem)));
+                    }
                 } else {
                     br_active_lbl_t.set_text(name);
                 }
@@ -1265,7 +1330,9 @@ pub fn build_ui(
             if m.typing_users.len() != before_typing {
                 update_typing_label(&typing_lbl_t, &m.typing_users);
             }
-            if let Some(started) = m.connected_since {
+            if let Some(started) = m.connected_since
+                && !m.is_reconnecting
+            {
                 let secs = started.elapsed().as_secs();
                 let mins = secs / 60;
                 let rem = secs % 60;
@@ -1278,6 +1345,30 @@ pub fn build_ui(
                     ));
                 } else {
                     status_badge_t.set_text(&format!("{:02}:{:02}", mins, rem));
+                }
+            }
+            // Warn visibly if E2EE decrypt failures spike (wrong room passphrase)
+            if let Some(cryptor) = m.webrtc_e2ee.as_ref().filter(|c| c.is_enabled()) {
+                let st = cryptor.stats();
+                if st.decrypt_failures >= 10 && st.decrypted_frames == 0 && !m.e2ee_mismatch_warned
+                {
+                    m.e2ee_mismatch_warned = true;
+                    e2ee_badge_t.set_text("⚠ E2EE Key Mismatch");
+                    e2ee_badge_t.set_tooltip_text(Some(
+                        "Cannot decrypt remote media — verify the E2EE room passphrase and rejoin.",
+                    ));
+                    e2ee_badge_t.set_visible(true);
+                    toast_lbl_t.set_text("⚠ E2EE decryption failed — check the room passphrase");
+                    toast_lbl_t.set_visible(true);
+                    let seq = toast_gen_t.get().wrapping_add(1);
+                    toast_gen_t.set(seq);
+                    let tl = toast_lbl_t.clone();
+                    let tg = Rc::clone(&toast_gen_t);
+                    glib::timeout_add_seconds_local_once(6, move || {
+                        if tg.get() == seq {
+                            tl.set_visible(false);
+                        }
+                    });
                 }
             }
             if stats_conn_t.is_mapped() {
@@ -1588,10 +1679,14 @@ pub fn build_ui(
     }
 
     // Per-host display name auto-population whenever URL changes (typed, pasted, or clicked from Rooms)
+    let user_edited_name = Rc::new(std::cell::Cell::new(false));
+    let programmatic_name_set = Rc::new(std::cell::Cell::new(false));
     {
         let media_host = Rc::clone(&media);
         let name_entry_h = name_entry.clone();
         let host_hint_h = host_name_hint.clone();
+        let user_edited_h = Rc::clone(&user_edited_name);
+        let prog_set_h = Rc::clone(&programmatic_name_set);
         let last_host: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let apply_host_name = move |raw_url: &str| {
             let cur_host = extract_host_key(raw_url);
@@ -1608,7 +1703,10 @@ pub fn build_ui(
                     .get(&host)
                     .cloned();
                 if let Some(dn) = saved_name {
+                    prog_set_h.set(true);
                     name_entry_h.set_text(&dn);
+                    prog_set_h.set(false);
+                    user_edited_h.set(false);
                     host_hint_h.set_text(&tr("rooms.host_name_recalled").replace("{host}", &host));
                     host_hint_h.set_visible(true);
                 } else {
@@ -1625,6 +1723,7 @@ pub fn build_ui(
         let pp_entry_u = e2ee_entry.clone();
         let pp_hint_u = e2ee_active_hint.clone();
         let pp_mode_u = Rc::clone(&active_passphrase_mode);
+        let join_status_u = join_status.clone();
         let apply_url_passphrase_detection = move |raw_url: &str| {
             let detected = detect_url_passphrase_mode(raw_url);
             match detected {
@@ -1632,6 +1731,11 @@ pub fn build_ui(
                     pp_mode_u.set(PassphraseMode::E2ee);
                     pp_lbl_u.set_text(&tr("prejoin.e2ee_passphrase"));
                     pp_entry_u.set_placeholder_text(Some(&tr("prejoin.e2ee_placeholder")));
+                    if let Some(inline_secret) = extract_url_e2ee_secret(raw_url)
+                        && pp_entry_u.text().is_empty()
+                    {
+                        pp_entry_u.set_text(&inline_secret);
+                    }
                     pp_hint_u.set_text(&format!("🔒 {}", tr("prejoin.e2ee_detected_hint")));
                     pp_hint_u.set_visible(true);
                     pp_box_u.set_visible(true);
@@ -1651,16 +1755,26 @@ pub fn build_ui(
         apply_url_passphrase_detection(&url_entry.text());
         url_entry.connect_changed(move |e| {
             let txt = e.text();
+            if join_status_u.is_visible() {
+                join_status_u.set_visible(false);
+                join_status_u.set_text("");
+            }
             apply_host_name(&txt);
             apply_url_passphrase_detection(&txt);
         });
     }
-    // UX Fix #6: Hide the "Display name recalled for <host>" badge if the user edits the name away
+    // UX Fix #6: Track manual display-name edits & hide the recalled-host badge when edited away
     {
         let media_nh = Rc::clone(&media);
         let url_nh = url_entry.clone();
         let hint_nh = host_name_hint.clone();
+        let user_edited_nh = Rc::clone(&user_edited_name);
+        let prog_set_nh = Rc::clone(&programmatic_name_set);
         name_entry.connect_changed(move |e| {
+            if prog_set_nh.get() {
+                return;
+            }
+            user_edited_nh.set(true);
             if !hint_nh.is_visible() {
                 return;
             }
@@ -2318,6 +2432,9 @@ pub fn build_ui(
     // Configurable industry-standard keyboard shortcuts + Push-to-Talk
     {
         let key_ctrl = EventControllerKey::new();
+        // Capture phase ensures Push-to-Talk (Space) and global shortcuts intercept keys
+        // before a focused call-control button (such as Leave Meeting) can accidentally activate.
+        key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let fullscreen_check_key = fullscreen_check.clone();
         let stack_key = stack.clone();
         let window_key = window.downgrade();
@@ -2433,8 +2550,9 @@ pub fn build_ui(
                             &media_key,
                             &layout_btn_key,
                         );
+                        return glib::Propagation::Stop;
                     }
-                    return glib::Propagation::Stop;
+                    return glib::Propagation::Proceed;
                 }
             }
             // Push-to-Talk: hold configured PTT key while muted (and not typing) to unmute temporarily
@@ -2763,6 +2881,9 @@ pub fn build_ui(
         let status_dot = status_dot.clone();
         let status_badge = status_badge.clone();
         let join_status = join_status.clone();
+        let join_btn_for_loop = join_btn.clone();
+        let join_in_flight_for_loop = Rc::clone(&join_in_flight);
+        let wb_draw_toggle_for_loop = wb_draw_toggle_btn.clone();
         let passphrase_box_for_loop = passphrase_box.clone();
         let passphrase_label_for_loop = passphrase_label.clone();
         let e2ee_entry_for_loop = e2ee_entry.clone();
@@ -2905,6 +3026,9 @@ pub fn build_ui(
                     m.webrtc_video_tx = None;
                     m.webrtc_screen_tx = None;
                     m.webrtc_simulcast_rids.clear();
+                    m.webrtc_video_codec = conflux_media::VideoCodec::Vp8;
+                    m.webrtc_echo_probe = None;
+                    m.webrtc_screen_audio_mode = conflux_core::ScreenAudioMode::DedicatedTrack;
                     m.stop_screen_audio();
                     m.webrtc_speaker_dev_tx = None;
                     m.webrtc_speaker_muted
@@ -2961,7 +3085,10 @@ pub fn build_ui(
                 );
                 rebuild_stage(stage_box, video_pic, local_prev, media, layout_b);
             };
-            let cleanup_session_on_exit = |disconnect_backends: bool| {
+            let cleanup_session_on_exit = |disconnect_backends: bool, clear_passphrase: bool| {
+                join_in_flight_for_loop.set(false);
+                join_btn_for_loop.set_sensitive(true);
+                join_btn_for_loop.set_label(&tr("prejoin.join_now"));
                 *raised_state_for_loop.borrow_mut() = false;
                 set_dock_btn_state(
                     &raise_hand_for_loop,
@@ -2972,12 +3099,13 @@ pub fn build_ui(
                 protocol_badge_for_loop.set_visible(false);
                 protocol_badge_for_loop.set_text("");
                 e2ee_badge_for_loop.set_visible(false);
+                e2ee_badge_for_loop.set_text("🔒 E2EE");
                 diag_hud_chk_for_loop.set_active(false);
                 fullscreen_check_for_loop.set_active(false);
                 popout_check_for_loop.set_active(false);
                 *current_poll_id_for_loop.borrow_mut() = None;
-                poll_question_for_loop.set_text(&tr("polls.none_active"));
-                poll_status_for_loop.set_text(&tr("polls.wait_hint"));
+                poll_question_for_loop.set_text(&tr("polls.no_active"));
+                poll_status_for_loop.set_text(&tr("polls.waiting_hint"));
                 while let Some(child) = poll_options_for_loop.first_child() {
                     poll_options_for_loop.remove(&child);
                 }
@@ -2990,9 +3118,24 @@ pub fn build_ui(
                 breakouts_dock_for_loop.remove_css_class("active");
                 polls_dock_for_loop.remove_css_class("active");
                 show_sidebar_for_loop.set_active(false);
+                wb_draw_toggle_for_loop.set_active(false);
                 wb_draw_bar_for_loop.set_visible(false);
+                *active_slide_for_loop.borrow_mut() = None;
+                can_moderate_for_loop.set(false);
+                can_wb_draw_for_loop.set(false);
+                sync_chat_recipient_dropdown(
+                    &chat_recipient_dd_for_loop,
+                    &chat_recipients_for_loop,
+                    &[],
+                );
+                if clear_passphrase {
+                    conflux_media::set_global_e2ee_passphrase(None);
+                    e2ee_entry_for_loop.set_text("");
+                }
                 {
                     let mut m = media.borrow_mut();
+                    m.is_reconnecting = false;
+                    m.e2ee_mismatch_warned = false;
                     m.breakout_active_name = None;
                     m.breakout_active_deadline = None;
                     m.raised_hands.clear();
@@ -3120,7 +3263,9 @@ pub fn build_ui(
                         breakouts_dock_for_loop.set_visible(caps.breakout_rooms);
                         breakout_controls_for_loop.set_visible(caps.breakout_control);
                         polls_dock_for_loop.set_visible(caps.polls);
-                        poll_controls_for_loop.set_visible(caps.polls && caps.breakout_control);
+                        poll_controls_for_loop.set_visible(
+                            caps.polls && (caps.moderator_controls || caps.whiteboard_draw),
+                        );
                         raise_hand_for_loop.set_visible(caps.raise_hand);
                         if !caps.breakout_rooms {
                             breakout_banner_for_loop.set_visible(false);
@@ -3145,6 +3290,14 @@ pub fn build_ui(
                                 );
                             }
                             ConferenceState::InLobby => {
+                                join_in_flight_for_loop.set(false);
+                                join_btn_for_loop.set_sensitive(true);
+                                join_btn_for_loop.set_label(&tr("prejoin.join_now"));
+                                {
+                                    let mut m = media.borrow_mut();
+                                    m.connected_since = None;
+                                    m.is_reconnecting = false;
+                                }
                                 stack.set_visible_child_name("lobby");
                                 layout_btn_for_loop.set_visible(false);
                                 lobby_label.set_text("Waiting for moderator admission…");
@@ -3158,25 +3311,41 @@ pub fn build_ui(
                                 );
                             }
                             ConferenceState::Connected => {
+                                join_in_flight_for_loop.set(false);
+                                join_btn_for_loop.set_sensitive(true);
+                                join_btn_for_loop.set_label(&tr("prejoin.join_now"));
                                 let was_lobby =
                                     stack.visible_child_name().as_deref() == Some("lobby");
                                 stack.set_visible_child_name("meeting");
                                 layout_btn_for_loop.set_visible(true);
-                                {
+                                let elapsed_badge = {
                                     let mut m = media.borrow_mut();
                                     m.acquire_call_inhibit(&app_for_quit, &window_for_loop);
                                     m.prejoin_video = None;
                                     m.mic_monitor = None;
-                                    if m.connected_since.is_none() {
-                                        m.connected_since = Some(std::time::Instant::now());
+                                    m.is_reconnecting = false;
+                                    let started = *m
+                                        .connected_since
+                                        .get_or_insert_with(std::time::Instant::now);
+                                    let secs = started.elapsed().as_secs();
+                                    let mins = secs / 60;
+                                    if mins >= 60 {
+                                        format!(
+                                            "{:02}:{:02}:{:02}",
+                                            mins / 60,
+                                            mins % 60,
+                                            secs % 60
+                                        )
+                                    } else {
+                                        format!("{:02}:{:02}", mins, secs % 60)
                                     }
-                                }
+                                };
                                 set_header_status(
                                     &status_pill,
                                     &status_dot,
                                     &status_badge,
                                     StatusKind::Live,
-                                    "00:00",
+                                    &elapsed_badge,
                                     "Connected to meeting",
                                 );
                                 if was_lobby {
@@ -3202,7 +3371,8 @@ pub fn build_ui(
                                     &local_preview_for_loop,
                                     &layout_btn_for_loop,
                                 );
-                                cleanup_session_on_exit(true);
+                                cleanup_session_on_exit(true, true);
+                                *latest_presentation.borrow_mut() = None;
                                 stack.set_visible_child_name("join");
                                 layout_btn_for_loop.set_visible(false);
                                 protocol_badge_for_loop.set_visible(false);
@@ -3230,7 +3400,10 @@ pub fn build_ui(
                                         &local_preview_for_loop,
                                         &layout_btn_for_loop,
                                     );
-                                    cleanup_session_on_exit(false);
+                                    cleanup_session_on_exit(true, true);
+                                    *latest_presentation.borrow_mut() = None;
+                                    join_status.set_visible(false);
+                                    join_status.set_text("");
                                     stack.set_visible_child_name("join");
                                     layout_btn_for_loop.set_visible(false);
                                     protocol_badge_for_loop.set_visible(false);
@@ -3256,7 +3429,8 @@ pub fn build_ui(
                                     &local_preview_for_loop,
                                     &layout_btn_for_loop,
                                 );
-                                cleanup_session_on_exit(true);
+                                cleanup_session_on_exit(true, true);
+                                *latest_presentation.borrow_mut() = None;
                                 stack.set_visible_child_name("join");
                                 layout_btn_for_loop.set_visible(false);
                                 protocol_badge_for_loop.set_visible(false);
@@ -3303,7 +3477,9 @@ pub fn build_ui(
                                     );
                                 }
                                 let row_widget = make_participant_row(&p.display_name, &status_lbl);
-                                if can_moderate_for_loop.get() {
+                                if can_moderate_for_loop.get()
+                                    && !p.display_name.eq_ignore_ascii_case(&local_name)
+                                {
                                     attach_moderator_menu(
                                         &row_widget,
                                         &p.id,
@@ -3350,6 +3526,22 @@ pub fn build_ui(
                         }
                         ConferenceEvent::ParticipantUpdated(p) => {
                             let status_lbl = format_participant_status_label(&p);
+                            let local_name = name_entry_for_media.text().to_string();
+                            let build_updated_row = || {
+                                let rw = make_participant_row(&p.display_name, &status_lbl);
+                                if can_moderate_for_loop.get()
+                                    && !p.display_name.eq_ignore_ascii_case(&local_name)
+                                {
+                                    attach_moderator_menu(
+                                        &rw,
+                                        &p.id,
+                                        p.in_lobby,
+                                        &active_backend_for_loop,
+                                        &rt_for_media,
+                                    );
+                                }
+                                rw
+                            };
                             let mut child = participants_list.first_child();
                             let mut found = false;
                             while let Some(w) = child {
@@ -3358,21 +3550,16 @@ pub fn build_ui(
                                     || w.first_child()
                                         .is_some_and(|c| c.widget_name() == p.id.as_str());
                                 if matches_id {
+                                    let row_widget = build_updated_row();
                                     if let Ok(lbr) = w.clone().downcast::<gtk4::ListBoxRow>() {
-                                        lbr.set_child(Some(&make_participant_row(
-                                            &p.display_name,
-                                            &status_lbl,
-                                        )));
+                                        lbr.set_child(Some(&row_widget));
                                     } else {
                                         participants_list.remove(&w);
                                         let row = gtk4::ListBoxRow::builder()
                                             .name(&p.id)
                                             .selectable(false)
                                             .activatable(false)
-                                            .child(&make_participant_row(
-                                                &p.display_name,
-                                                &status_lbl,
-                                            ))
+                                            .child(&row_widget)
                                             .build();
                                         participants_list.append(&row);
                                     }
@@ -3390,7 +3577,7 @@ pub fn build_ui(
                                         .name(&p.id)
                                         .selectable(false)
                                         .activatable(false)
-                                        .child(&make_participant_row(&p.display_name, &status_lbl))
+                                        .child(&build_updated_row())
                                         .build();
                                     participants_list.append(&row);
                                 }
@@ -3411,7 +3598,6 @@ pub fn build_ui(
                                     false
                                 }
                             };
-                            let local_name = name_entry_for_media.text().to_string();
                             if newly_raised_hand
                                 && !p.display_name.eq_ignore_ascii_case(&local_name)
                             {
@@ -3681,6 +3867,7 @@ pub fn build_ui(
                         }
                         ConferenceEvent::PresentationCleared => {
                             *active_slide_for_loop.borrow_mut() = None;
+                            wb_draw_toggle_for_loop.set_active(false);
                             wb_draw_bar_for_loop.set_visible(false);
                             *latest_presentation.borrow_mut() = None;
                             clear_slide_pixbuf_cache();
@@ -3690,6 +3877,7 @@ pub fn build_ui(
                                 m.rdp_active = false;
                                 m.stage_is_whiteboard = false;
                                 m.rdp_resolution = None;
+                                m.screen_zoom = 1.0;
                             }
                             sync_popout_window(
                                 &stage_container,
@@ -3744,7 +3932,9 @@ pub fn build_ui(
                                         .xalign(0.0)
                                         .css_classes(["heading"])
                                         .build();
-                                    let rem_secs = room.remaining_secs.or(Some(room.duration_secs));
+                                    let rem_secs = room.remaining_secs.or_else(|| {
+                                        (room.duration_secs > 0).then_some(room.duration_secs)
+                                    });
                                     let deadline = rem_secs.map(|s| {
                                         now + std::time::Duration::from_secs(u64::from(s))
                                     });
@@ -3923,15 +4113,23 @@ pub fn build_ui(
                             mod_controls_bar_for_loop.set_visible(caps.moderator_controls);
                             can_moderate_for_loop.set(caps.moderator_controls);
                             can_wb_draw_for_loop.set(caps.whiteboard_draw);
+                            if !caps.whiteboard_draw {
+                                wb_draw_toggle_for_loop.set_active(false);
+                            }
+                            let wb_hidden = media.borrow().hide_whiteboard;
                             wb_draw_bar_for_loop.set_visible(
-                                caps.whiteboard_draw && active_slide_for_loop.borrow().is_some(),
+                                caps.whiteboard_draw
+                                    && !wb_hidden
+                                    && active_slide_for_loop.borrow().is_some(),
                             );
                             reactions_btn_for_loop.set_visible(caps.reactions);
                             hide_wb_check_for_loop.set_visible(caps.presentation_view);
                             breakouts_dock_for_loop.set_visible(caps.breakout_rooms);
                             breakout_controls_for_loop.set_visible(caps.breakout_control);
                             polls_dock_for_loop.set_visible(caps.polls);
-                            poll_controls_for_loop.set_visible(caps.polls && caps.breakout_control);
+                            poll_controls_for_loop.set_visible(
+                                caps.polls && (caps.moderator_controls || caps.whiteboard_draw),
+                            );
                             raise_hand_for_loop.set_visible(caps.raise_hand);
                         }
                         ConferenceEvent::LocalAudioMuted(muted) => {
@@ -3983,16 +4181,34 @@ pub fn build_ui(
                             status_pill.set_tooltip_text(Some(&detail));
                             if start_webrtc {
                                 let backend_slot = Arc::clone(&active_backend_for_loop);
+                                let gen_check = Arc::clone(&session_gen_for_loop);
+                                let start_gen = gen_check.load(std::sync::atomic::Ordering::SeqCst);
                                 let tx = tx_for_media.clone();
                                 rt_for_media.spawn(async move {
                                     // Wait briefly if join() is still storing the newly-connected backend into active_slot
                                     let mut started = false;
                                     for _ in 0..80 {
+                                        if gen_check.load(std::sync::atomic::Ordering::SeqCst)
+                                            != start_gen
+                                        {
+                                            return;
+                                        }
                                         let guard = backend_slot.lock().await;
                                         if let Some(backend) = guard.as_ref() {
                                             match backend.start_webrtc_media().await {
                                                 Ok(Some(bridge)) => {
-                                                    let _ = tx.send(UiMsg::WebRtcMediaReady(bridge)).await;
+                                                    if gen_check
+                                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                                        == start_gen
+                                                    {
+                                                        let _ = tx
+                                                            .send(UiMsg::WebRtcMediaReady(bridge))
+                                                            .await;
+                                                    } else {
+                                                        let _ = bridge.cmd_tx.try_send(
+                                                            conflux_core::WebRtcMediaCommand::Close,
+                                                        );
+                                                    }
                                                     started = true;
                                                 }
                                                 Ok(None) => {}
@@ -4005,7 +4221,10 @@ pub fn build_ui(
                                         drop(guard);
                                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                                     }
-                                    if !started {
+                                    if !started
+                                        && gen_check.load(std::sync::atomic::Ordering::SeqCst)
+                                            == start_gen
+                                    {
                                         let _ = tx.send(UiMsg::WebRtcMediaFailed).await;
                                     }
                                 });
@@ -4015,6 +4234,12 @@ pub fn build_ui(
                             error!(%err, "Conference backend error");
                             let lower = err.to_ascii_lowercase();
                             if err.starts_with("Reconnecting") || lower.contains("reconnecting") {
+                                let was_reconnecting = {
+                                    let mut m = media.borrow_mut();
+                                    let prev = m.is_reconnecting;
+                                    m.is_reconnecting = true;
+                                    prev
+                                };
                                 set_header_status(
                                     &status_pill,
                                     &status_dot,
@@ -4023,17 +4248,32 @@ pub fn build_ui(
                                     "Reconnecting…",
                                     &err,
                                 );
-                                dispatch_notification(
-                                    &app_for_quit,
-                                    &window_for_loop,
-                                    &media,
-                                    NotificationSound::ConnectionAlert,
-                                    "conflux-connection",
-                                    "Connection Interrupted",
-                                    &err,
-                                );
+                                // Debounce ConnectionAlert sound/desktop notification to once per outage
+                                if !was_reconnecting {
+                                    dispatch_notification(
+                                        &app_for_quit,
+                                        &window_for_loop,
+                                        &media,
+                                        NotificationSound::ConnectionAlert,
+                                        "conflux-connection",
+                                        "Connection Interrupted",
+                                        &err,
+                                    );
+                                }
                             } else {
                                 status_pill.set_tooltip_text(Some(&err));
+                                // Surface non-reconnecting errors visibly via the stage toast banner
+                                reaction_toast_for_loop.set_text(&format!("⚠ {err}"));
+                                reaction_toast_for_loop.set_visible(true);
+                                let seq = reaction_gen_for_loop.get().wrapping_add(1);
+                                reaction_gen_for_loop.set(seq);
+                                let tl = reaction_toast_for_loop.clone();
+                                let tg = Rc::clone(&reaction_gen_for_loop);
+                                glib::timeout_add_seconds_local_once(5, move || {
+                                    if tg.get() == seq {
+                                        tl.set_visible(false);
+                                    }
+                                });
                             }
                         }
                     },
@@ -4046,16 +4286,26 @@ pub fn build_ui(
                         join_status.set_visible(true);
                     }
                     UiMsg::JoinError(err) => {
+                        let already_tried_passcode = passphrase_mode_for_loop.get()
+                            == PassphraseMode::Passcode
+                            && !e2ee_entry_for_loop.text().trim().is_empty();
+                        teardown_media(
+                            &media,
+                            &mic_btn_for_media,
+                            &cam_btn_for_media,
+                            &share_btn_for_loop,
+                            &video_picture,
+                            &stage_container,
+                            &local_preview_for_loop,
+                            &layout_btn_for_loop,
+                        );
+                        // Preserve typed E2EE passphrase on transient network/typo errors
+                        cleanup_session_on_exit(true, false);
+                        *latest_presentation.borrow_mut() = None;
                         stack.set_visible_child_name("join");
+                        layout_btn_for_loop.set_visible(false);
                         protocol_badge_for_loop.set_visible(false);
                         protocol_badge_for_loop.set_text("");
-                        media.borrow_mut().connected_since = None;
-                        let main_task_slot = Arc::clone(&main_task_for_loop);
-                        rt_for_media.spawn(async move {
-                            if let Some(h) = main_task_slot.lock().await.take() {
-                                h.abort();
-                            }
-                        });
                         set_header_status(
                             &status_pill,
                             &status_dot,
@@ -4071,8 +4321,13 @@ pub fn build_ui(
                                 .set_placeholder_text(Some(&tr("prejoin.passcode_placeholder")));
                             e2ee_hint_for_loop.set_visible(false);
                             passphrase_box_for_loop.set_visible(true);
+                            if already_tried_passcode {
+                                e2ee_entry_for_loop.set_text("");
+                                join_status.set_text("Incorrect passcode — please try again.");
+                            } else {
+                                join_status.set_text(&tr("prejoin.passcode_detected_hint"));
+                            }
                             e2ee_entry_for_loop.grab_focus();
-                            join_status.set_text(&tr("prejoin.passcode_detected_hint"));
                         } else {
                             join_status.set_text(&format!("Join failed: {err}"));
                         }
@@ -4363,13 +4618,24 @@ pub fn build_ui(
                             &local_preview_for_loop,
                             &layout_btn_for_loop,
                         );
-                        // Keep `webrtc_media_started = true` and restore live mute + camera state (`C2`)
+                        // Keep `webrtc_media_started = true`, restore live mute + camera state (`C2`),
+                        // and re-acquire screen-sleep inhibition since we are still in the call.
                         {
                             let mut m = media.borrow_mut();
+                            m.acquire_call_inhibit(&app_for_quit, &window_for_loop);
                             m.webrtc_media_started = true;
                             m.prejoin_join_muted = preserve_muted;
                             m.prejoin_cam_wanted = preserve_cam;
+                            m.breakout_active_deadline = None;
                         }
+                        *active_slide_for_loop.borrow_mut() = None;
+                        wb_draw_toggle_for_loop.set_active(false);
+                        wb_draw_bar_for_loop.set_visible(false);
+                        sync_chat_recipient_dropdown(
+                            &chat_recipient_dd_for_loop,
+                            &chat_recipients_for_loop,
+                            &[],
+                        );
                         *raised_state_for_loop.borrow_mut() = false;
                         set_dock_btn_state(
                             &raise_hand_for_loop,
@@ -4433,6 +4699,12 @@ pub fn build_ui(
                         });
                     }
                     UiMsg::WebRtcMediaReady(mut bridge) => {
+                        if stack.visible_child_name().as_deref() == Some("join") {
+                            let _ = bridge
+                                .cmd_tx
+                                .try_send(conflux_core::WebRtcMediaCommand::Close);
+                            continue;
+                        }
                         let (
                             join_muted,
                             cam_wanted,
@@ -4526,6 +4798,8 @@ pub fn build_ui(
                             > = HashMap::new();
                             let mut video_tiles: HashMap<String, (u32, WebRtcVideoDecoderTile)> =
                                 HashMap::new();
+                            let mut failed_video_mids: HashMap<String, std::time::Instant> =
+                                HashMap::new();
                             let mut next_ssrc: u32 = 9000;
                             let mut audio_reap_tick =
                                 tokio::time::interval(std::time::Duration::from_secs(15));
@@ -4539,14 +4813,18 @@ pub fn build_ui(
                                         audio_players.retain(|_, (_, last_rx)| {
                                             now.saturating_duration_since(*last_rx) < IDLE_AUDIO_TTL
                                         });
+                                        failed_video_mids.retain(|_, t| {
+                                            now.saturating_duration_since(*t)
+                                                < std::time::Duration::from_secs(30)
+                                        });
                                     }
                                     Ok(()) = codec_rx.changed() => {
                                         let next_codec = *codec_rx.borrow_and_update();
-                                        let _ = tx_gal.send(UiMsg::WebRtcVideoCodecChanged(next_codec)).await;
+                                        let _ = tx_gal.try_send(UiMsg::WebRtcVideoCodecChanged(next_codec));
                                     }
                                     Ok(()) = sim_rids_rx.changed() => {
                                         let next_rids = sim_rids_rx.borrow_and_update().clone();
-                                        let _ = tx_gal.send(UiMsg::WebRtcSimulcastChanged(next_rids)).await;
+                                        let _ = tx_gal.try_send(UiMsg::WebRtcSimulcastChanged(next_rids));
                                     }
                                     Ok(()) = spk_dev_rx.changed() => {
                                         cur_spk_dev = spk_dev_rx.borrow().clone();
@@ -4604,16 +4882,22 @@ pub fn build_ui(
                                             conflux_media::webrtc::WebRtcMediaKind::Video
                                             | conflux_media::webrtc::WebRtcMediaKind::ScreenVideo => {
                                                 if sample.ended {
+                                                    failed_video_mids.remove(&sample.mid);
                                                     if let Some((ssrc, _tile)) = video_tiles.remove(&sample.mid) {
                                                         let _ = tx_gal
-                                                            .send(UiMsg::GalleryStreamRemoved(ssrc))
-                                                            .await;
+                                                            .try_send(UiMsg::GalleryStreamRemoved(ssrc));
                                                     }
                                                     continue;
                                                 }
                                                 if !video_tiles.contains_key(&sample.mid) {
+                                                    if let Some(last_fail) = failed_video_mids.get(&sample.mid)
+                                                        && last_fail.elapsed() < std::time::Duration::from_secs(5)
+                                                    {
+                                                        continue;
+                                                    }
                                                     match WebRtcVideoDecoderTile::start(&sample.codec) {
                                                         Ok(tile) => {
+                                                            failed_video_mids.remove(&sample.mid);
                                                             let is_ss = sample.mid == "screenshare";
                                                             let ssrc = if is_ss {
                                                                 0x5353_0001
@@ -4630,23 +4914,26 @@ pub fn build_ui(
                                                                 }
                                                             });
                                                             let _ = tx_gal
-                                                                .send(UiMsg::GalleryStreamLabeledAdded {
+                                                                .try_send(UiMsg::GalleryStreamLabeledAdded {
                                                                     stream: RemoteVideoStream {
                                                                         ssrc,
                                                                         sink: tile.sink_element().clone(),
                                                                     },
                                                                     mid: Some(sample.mid.clone()),
                                                                     label,
-                                                                })
-                                                                .await;
+                                                                });
                                                             video_tiles.insert(sample.mid.clone(), (ssrc, tile));
                                                         }
                                                         Err(e) => {
+                                                            failed_video_mids.insert(
+                                                                sample.mid.clone(),
+                                                                std::time::Instant::now(),
+                                                            );
                                                             error!(
                                                                 mid = %sample.mid,
                                                                 codec = %sample.codec,
                                                                 error = %e,
-                                                                "Failed to start WebRTC video decoder tile"
+                                                                "Failed to start WebRTC video decoder tile (cooling down 5 s)"
                                                             );
                                                         }
                                                     }
@@ -4711,6 +4998,26 @@ pub fn build_ui(
                     }
                     UiMsg::WebRtcMediaFailed => {
                         media.borrow_mut().webrtc_media_started = false;
+                        set_header_status(
+                            &status_pill,
+                            &status_dot,
+                            &status_badge,
+                            StatusKind::Off,
+                            "Media error",
+                            "Audio/video media connection failed — try rejoining the meeting",
+                        );
+                        reaction_toast_for_loop
+                            .set_text("⚠ Audio/video media connection failed — try rejoining");
+                        reaction_toast_for_loop.set_visible(true);
+                        let seq = reaction_gen_for_loop.get().wrapping_add(1);
+                        reaction_gen_for_loop.set(seq);
+                        let tl = reaction_toast_for_loop.clone();
+                        let tg = Rc::clone(&reaction_gen_for_loop);
+                        glib::timeout_add_seconds_local_once(6, move || {
+                            if tg.get() == seq {
+                                tl.set_visible(false);
+                            }
+                        });
                     }
                     UiMsg::WebRtcSimulcastChanged(next_rids) => {
                         let mut m = media.borrow_mut();
@@ -4777,7 +5084,11 @@ pub fn build_ui(
                                         sh,
                                         15,
                                     ) {
-                                        if let Some(ref kf) = m.webrtc_keyframe_flag {
+                                        if let Some(kf) = m
+                                            .webrtc_screen_keyframe_flag
+                                            .as_ref()
+                                            .or(m.webrtc_keyframe_flag.as_ref())
+                                        {
                                             stx.set_keyframe_flag(Arc::clone(kf));
                                         }
                                         if let Some(ref q) = m.webrtc_quality {
@@ -4795,7 +5106,7 @@ pub fn build_ui(
                             let next_speaker = ids.first().and_then(|sid| {
                                 m.roster_participants
                                     .iter()
-                                    .find(|(id, _)| id == sid)
+                                    .find(|(id, name)| id == sid || name == sid)
                                     .map(|(_, name)| name.clone())
                             });
                             if m.active_speaker_name != next_speaker {
@@ -4931,6 +5242,9 @@ pub fn build_ui(
                         remote_tx_port,
                         remote_key,
                     } => {
+                        if stack.visible_child_name().as_deref() == Some("join") {
+                            continue;
+                        }
                         let mut m = media.borrow_mut();
                         m.audio_endpoint = Some((local_rx_port, remote_tx_port, remote_key));
                         let join_muted = m.prejoin_join_muted;
@@ -4982,6 +5296,9 @@ pub fn build_ui(
                         payload_type,
                         video_quality,
                     } => {
+                        if stack.visible_child_name().as_deref() == Some("join") {
+                            continue;
+                        }
                         let want_cam = {
                             let mut m = media.borrow_mut();
                             m.video_tx_port = Some(remote_tx_port);
@@ -5032,6 +5349,10 @@ pub fn build_ui(
                         }
                     }
                     UiMsg::ScreenCastReady(Ok(sc)) => {
+                        if stack.visible_child_name().as_deref() == Some("join") {
+                            drop(sc);
+                            continue;
+                        }
                         let node_id = sc.node_id;
                         let fd = sc.raw_fd();
                         let (share_w, share_h) = (sc.width, sc.height);
@@ -5189,6 +5510,14 @@ pub fn build_ui(
                                 );
                             }
                             MeetingState::InLobby { message } => {
+                                join_in_flight_for_loop.set(false);
+                                join_btn_for_loop.set_sensitive(true);
+                                join_btn_for_loop.set_label(&tr("prejoin.join_now"));
+                                {
+                                    let mut m = media.borrow_mut();
+                                    m.connected_since = None;
+                                    m.is_reconnecting = false;
+                                }
                                 lobby_label.set_text(&message);
                                 set_header_status(
                                     &status_pill,
@@ -5201,25 +5530,41 @@ pub fn build_ui(
                                 stack.set_visible_child_name("lobby");
                             }
                             MeetingState::Connected => {
-                                let was_lobby = {
+                                join_in_flight_for_loop.set(false);
+                                join_btn_for_loop.set_sensitive(true);
+                                join_btn_for_loop.set_label(&tr("prejoin.join_now"));
+                                let (was_lobby, elapsed_badge) = {
                                     let mut m = media.borrow_mut();
                                     m.acquire_call_inhibit(&app_for_quit, &window_for_loop);
                                     let was_in_lobby =
                                         stack.visible_child_name().as_deref() == Some("lobby");
                                     m.prejoin_video = None;
                                     m.mic_monitor = None;
+                                    m.is_reconnecting = false;
                                     m.last_media_detail = "Connected to meeting".into();
-                                    if m.connected_since.is_none() {
-                                        m.connected_since = Some(std::time::Instant::now());
-                                    }
-                                    was_in_lobby
+                                    let started = *m
+                                        .connected_since
+                                        .get_or_insert_with(std::time::Instant::now);
+                                    let secs = started.elapsed().as_secs();
+                                    let mins = secs / 60;
+                                    let badge = if mins >= 60 {
+                                        format!(
+                                            "{:02}:{:02}:{:02}",
+                                            mins / 60,
+                                            mins % 60,
+                                            secs % 60
+                                        )
+                                    } else {
+                                        format!("{:02}:{:02}", mins, secs % 60)
+                                    };
+                                    (was_in_lobby, badge)
                                 };
                                 set_header_status(
                                     &status_pill,
                                     &status_dot,
                                     &status_badge,
                                     StatusKind::Live,
-                                    "00:00",
+                                    &elapsed_badge,
                                     "Connected to meeting",
                                 );
                                 stack.set_visible_child_name("meeting");
@@ -5338,16 +5683,23 @@ pub fn build_ui(
                                     &local_preview_for_loop,
                                     &layout_btn_for_loop,
                                 );
-                                cleanup_session_on_exit(true);
+                                let was_in_meeting =
+                                    stack.visible_child_name().as_deref() == Some("meeting");
+                                cleanup_session_on_exit(true, true);
+                                *latest_presentation.borrow_mut() = None;
                                 set_header_status(
                                     &status_pill,
                                     &status_dot,
                                     &status_badge,
                                     StatusKind::Off,
-                                    "Denied",
+                                    if was_in_meeting { "Ended" } else { "Denied" },
                                     &reason,
                                 );
-                                join_status.set_text(&format!("Lobby denied: {reason}"));
+                                join_status.set_text(&if was_in_meeting {
+                                    format!("Disconnected from meeting: {reason}")
+                                } else {
+                                    format!("Lobby denied: {reason}")
+                                });
                                 join_status.set_visible(true);
                                 stack.set_visible_child_name("join");
                             }
@@ -5363,7 +5715,10 @@ pub fn build_ui(
                                         &local_preview_for_loop,
                                         &layout_btn_for_loop,
                                     );
-                                    cleanup_session_on_exit(false);
+                                    cleanup_session_on_exit(true, true);
+                                    *latest_presentation.borrow_mut() = None;
+                                    join_status.set_visible(false);
+                                    join_status.set_text("");
                                     set_header_status(
                                         &status_pill,
                                         &status_dot,
@@ -5386,7 +5741,8 @@ pub fn build_ui(
                                     &local_preview_for_loop,
                                     &layout_btn_for_loop,
                                 );
-                                cleanup_session_on_exit(true);
+                                cleanup_session_on_exit(true, true);
+                                *latest_presentation.borrow_mut() = None;
                                 set_header_status(
                                     &status_pill,
                                     &status_dot,
@@ -5480,6 +5836,25 @@ pub fn build_ui(
                             }
                         }
                         MeetingEvent::ParticipantUpdated(p) => {
+                            let status_lbl = if p.audio_muted {
+                                format!("{:?} · Muted", p.role)
+                            } else {
+                                format!("{:?}", p.role)
+                            };
+                            let mut child = participants_list.first_child();
+                            while let Some(w) = child {
+                                let next = w.next_sibling();
+                                if w.widget_name() == p.id.as_str() {
+                                    if let Ok(lbr) = w.clone().downcast::<gtk4::ListBoxRow>() {
+                                        lbr.set_child(Some(&make_participant_row(
+                                            &p.display_name,
+                                            &status_lbl,
+                                        )));
+                                    }
+                                    break;
+                                }
+                                child = next;
+                            }
                             if p.audio_muted {
                                 let cleared = {
                                     let mut m = media.borrow_mut();
@@ -5670,6 +6045,9 @@ pub fn build_ui(
                                     let (count, unread) = {
                                         let mut m = media.borrow_mut();
                                         m.unread_chat_count += 1;
+                                        if let Some(ref pw) = m.presenter_window {
+                                            pw.sync_control_states(&m);
+                                        }
                                         (m.roster_participants.len(), m.unread_chat_count)
                                     };
                                     let tab = sidebar_stack_for_loop
@@ -6226,7 +6604,8 @@ pub fn build_ui(
             let tx = tx.clone();
             rt.spawn(async move {
                 let registry = default_registry();
-                if let Some(provider) = registry.detect(&url)
+                let detected_provider = registry.detect(&url);
+                if let Some(provider) = detected_provider
                     && provider.protocol_id() != "sfb"
                 {
                     let res = match provider.create_backend() {
@@ -6287,22 +6666,48 @@ pub fn build_ui(
         let passphrase_mode_j = Rc::clone(&active_passphrase_mode);
         let prejoin_mic_test_j = prejoin_mic_test_btn.clone();
         let prejoin_mic_bar_j = prejoin_mic_bar.clone();
+        let test_mic_btn_j = test_mic_btn.clone();
+        let mic_level_bar_j = mic_level_bar.clone();
+        let test_vid_btn_j = test_video_btn.clone();
+        let test_vid_prev_j = test_video_preview.clone();
+        let join_in_flight_j = Rc::clone(&join_in_flight);
+        let join_btn_self = join_btn.clone();
         let rebuild_rooms_j = Rc::clone(&rebuild_rooms);
         let media_join = Rc::clone(&media);
         let tx = ui_tx.clone();
         join_btn.connect_clicked(move |_| {
-            let raw_url = url_entry.text().to_string();
-            if raw_url.trim().is_empty() {
+            if join_in_flight_j.get() {
+                return;
+            }
+            let raw_url = normalize_meeting_url(&url_entry.text());
+            if raw_url.is_empty() {
                 join_status_j.set_text("Please enter a meeting link first.");
                 join_status_j.set_visible(true);
                 url_entry.grab_focus();
                 return;
             }
+            if raw_url != url_entry.text().as_str() {
+                url_entry.set_text(&raw_url);
+            }
+            let entered_secret = e2ee_entry_j.text();
+            if passphrase_mode_j.get() == PassphraseMode::E2ee && entered_secret.trim().is_empty() {
+                join_status_j.set_text("This link requires an E2EE passphrase before joining.");
+                join_status_j.set_visible(true);
+                e2ee_entry_j.grab_focus();
+                return;
+            }
+            join_in_flight_j.set(true);
+            join_btn_self.set_sensitive(false);
+            join_btn_self.set_label(&tr("app.status.joining"));
             join_status_j.set_text(&tr("app.status.joining"));
             join_status_j.set_visible(true);
             session_gen_join.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let name = name_entry.text().to_string();
-            let entered_secret = e2ee_entry_j.text();
+            let raw_name = name_entry.text().to_string();
+            let name = if raw_name.trim().is_empty() {
+                UserSettings::default().display_name
+            } else {
+                raw_name.trim().to_string()
+            };
             let (url, e2ee_opt) = if passphrase_mode_j.get() == PassphraseMode::Passcode
                 && !entered_secret.trim().is_empty()
             {
@@ -6315,12 +6720,20 @@ pub fn build_ui(
             conflux_media::set_global_e2ee_passphrase(e2ee_opt);
             prejoin_mic_test_j.set_label(&tr("prejoin.mic_test"));
             prejoin_mic_bar_j.set_fraction(0.0);
+            test_mic_btn_j.set_label(&tr("settings.test_mic"));
+            mic_level_bar_j.set_fraction(0.0);
+            test_vid_prev_j.set_paintable(None::<&gdk::Paintable>);
+            test_vid_prev_j.set_visible(false);
+            test_vid_btn_j.set_label(&tr("settings.test_video"));
             let safe_url = redact_url_secrets(&url);
             info!(url = %safe_url, %name, "Join button clicked");
             let updated_recent = {
                 let mut m = media_join.borrow_mut();
                 m.prejoin_video = None;
+                m.settings_test_video = None;
                 m.mic_monitor = None;
+                m.is_reconnecting = false;
+                m.e2ee_mismatch_warned = false;
                 m.settings.record_host_display_name(&url, &name);
                 m.settings.record_recent_meeting(&url);
                 if m.persist_settings {
@@ -6372,7 +6785,8 @@ pub fn build_ui(
                     let _ = prev_b.leave().await;
                 }
                 let registry = default_registry();
-                if let Some(provider) = registry.detect(&url)
+                let detected_provider = registry.detect(&url);
+                if let Some(provider) = detected_provider
                     && provider.protocol_id() != "sfb"
                 {
                     let safe_url = redact_url_secrets(&url);
@@ -6441,6 +6855,15 @@ pub fn build_ui(
                     }
                     return;
                 }
+                if detected_provider.is_none() {
+                    let _ = tx
+                        .send(UiMsg::JoinError(
+                            "Unsupported meeting link. Open Settings → Meeting Links (or click '?' beside Meeting Link) to see supported URL formats."
+                                .into(),
+                        ))
+                        .await;
+                    return;
+                }
                 *backend_slot.lock().await = None;
                 *breakouts_slot.lock().await = None;
                 *polls_slot.lock().await = None;
@@ -6463,6 +6886,7 @@ pub fn build_ui(
         let chat_buf_for_send = chat_buffer.clone();
         let chat_dd_for_send = chat_recipient_dropdown.clone();
         let chat_recips_for_send = Rc::clone(&chat_recipients);
+        let chat_list_for_send = chat_list.clone();
         let send_action = move || {
             let text = chat_buf_for_send
                 .text(
@@ -6474,7 +6898,6 @@ pub fn build_ui(
             if text.trim().is_empty() {
                 return;
             }
-            chat_buf_for_send.set_text("");
             let selected_recipient_id = {
                 let idx = chat_dd_for_send.selected() as usize;
                 chat_recips_for_send
@@ -6482,6 +6905,20 @@ pub fn build_ui(
                     .get(idx)
                     .and_then(|(id, _)| id.clone())
             };
+            // Privacy guard: block sending if the previously selected DM recipient has left
+            if selected_recipient_id.as_deref() == Some(DEPARTED_RECIPIENT_SENTINEL) {
+                let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
+                append_chat_row_capped(
+                    &chat_list_for_send,
+                    &make_system_divider(
+                        "Private recipient has left — select a new recipient before sending",
+                        &now_hhmm,
+                    ),
+                    MAX_CHAT_ROWS,
+                );
+                return;
+            }
+            chat_buf_for_send.set_text("");
             let client = Arc::clone(&client);
             let backend_slot = Arc::clone(&backend_slot);
             rt_chat.spawn(async move {
@@ -6582,12 +7019,17 @@ pub fn build_ui(
             let stroke_pts: Rc<RefCell<Vec<(f64, f64)>>> = Rc::new(RefCell::new(Vec::new()));
             let stroke_origin: Rc<RefCell<(f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0)));
             let draw_toggle_b = wb_draw_toggle_btn.clone();
+            let can_draw_b = Rc::clone(&can_whiteboard_draw);
+            let media_draw_b = Rc::clone(&media);
             let vid_pic_b = video_picture.clone();
             let pts_begin = Rc::clone(&stroke_pts);
             let orig_begin = Rc::clone(&stroke_origin);
             drag.connect_drag_begin(move |_, sx, sy| {
                 pts_begin.borrow_mut().clear();
-                if !draw_toggle_b.is_active() {
+                if !draw_toggle_b.is_active()
+                    || !can_draw_b.get()
+                    || media_draw_b.borrow().hide_whiteboard
+                {
                     return;
                 }
                 let w = vid_pic_b.width().max(1) as f64;
@@ -6598,11 +7040,16 @@ pub fn build_ui(
                     .push(((sx / w).clamp(0.0, 1.0), (sy / h).clamp(0.0, 1.0)));
             });
             let draw_toggle_u = wb_draw_toggle_btn.clone();
+            let can_draw_u = Rc::clone(&can_whiteboard_draw);
+            let media_draw_u = Rc::clone(&media);
             let vid_pic_u = video_picture.clone();
             let pts_upd = Rc::clone(&stroke_pts);
             let orig_upd = Rc::clone(&stroke_origin);
             drag.connect_drag_update(move |_, ox, oy| {
-                if !draw_toggle_u.is_active() {
+                if !draw_toggle_u.is_active()
+                    || !can_draw_u.get()
+                    || media_draw_u.borrow().hide_whiteboard
+                {
                     return;
                 }
                 let (sx, sy) = *orig_upd.borrow();
@@ -6617,13 +7064,18 @@ pub fn build_ui(
                 }
             });
             let draw_toggle_e = wb_draw_toggle_btn.clone();
+            let can_draw_e = Rc::clone(&can_whiteboard_draw);
+            let media_draw_e = Rc::clone(&media);
             let slide_end = Rc::clone(&active_slide_for_draw);
             let pts_end = Rc::clone(&stroke_pts);
             let color_idx_end = Rc::clone(&wb_color_idx);
             let backend_draw = Arc::clone(&active_backend);
             let rt_draw = Arc::clone(&rt);
             drag.connect_drag_end(move |_, _, _| {
-                if !draw_toggle_e.is_active() {
+                if !draw_toggle_e.is_active()
+                    || !can_draw_e.get()
+                    || media_draw_e.borrow().hide_whiteboard
+                {
                     return;
                 }
                 let points = std::mem::take(&mut *pts_end.borrow_mut());
@@ -7047,69 +7499,32 @@ pub fn build_ui(
 
     {
         let media = Rc::clone(&media);
-        let video_picture = video_picture.clone();
-        let stage_container = stage_container.clone();
-        let layout_btn = layout_btn.clone();
-        let local_preview_picture = local_preview_picture.clone();
-        let local_preview_frame = local_preview_frame.clone();
-        test_video_btn.connect_clicked(move |_| {
-            {
-                let mut m = media.borrow_mut();
-                if let Some(v_tx_port) = m.video_tx_port {
-                    let vcfg = SrtpEndpointConfig {
-                        local_bind_port: 0,
-                        remote_host: "127.0.0.1".into(),
-                        remote_port: v_tx_port,
-                        local_key: m.local_video_srtp_key.raw,
-                        remote_key: m.local_video_srtp_key.raw,
-                    };
-                    match SrtpVideoSender::new_test_pattern_with_preview(
-                        &vcfg,
-                        m.video_payload_type,
-                        "smpte",
-                        true,
-                    ) {
-                        Ok(tx) => {
-                            if let Some(sink) = tx.preview_sink_element() {
-                                let paintable = sink.property::<gdk::Paintable>("paintable");
-                                local_preview_picture.set_paintable(Some(&paintable));
-                                local_preview_frame.set_visible(!m.hide_self_view);
-                            }
-                            if let Err(e) = tx.start() {
-                                error!(error = %e, "Failed to start live SRTP test video");
-                                local_preview_picture.set_paintable(None::<&gdk::Paintable>);
-                                local_preview_frame.set_visible(false);
-                            } else {
-                                info!("Started live SRTP SMPTE test video sender");
-                                m.srtp_video_tx = Some(tx);
-                                return;
-                            }
-                        }
-                        Err(e) => error!(error = %e, "SRTP test video init failed"),
-                    }
-                }
-                match VideoPipeline::new(VideoSource::TestPattern) {
-                    Ok(vp) => {
-                        let paintable = vp.sink_element().property::<gdk::Paintable>("paintable");
-                        video_picture.set_paintable(Some(&paintable));
-                        if let Err(e) = vp.start() {
-                            error!(error = %e, "Failed to start test video");
-                        } else {
-                            info!("Started GStreamer gtk4paintablesink test video");
-                            m.video = Some(vp);
-                            m.rdp_active = true;
-                        }
-                    }
-                    Err(e) => error!(error = %e, "Failed to create test video pipeline"),
-                }
+        let test_vid_prev = test_video_preview.clone();
+        test_video_btn.connect_clicked(move |btn| {
+            let mut m = media.borrow_mut();
+            if m.settings_test_video.take().is_some() {
+                test_vid_prev.set_paintable(None::<&gdk::Paintable>);
+                test_vid_prev.set_visible(false);
+                btn.set_label(&tr("settings.test_video"));
+                return;
             }
-            rebuild_stage(
-                &stage_container,
-                &video_picture,
-                &local_preview_frame,
-                &media,
-                &layout_btn,
-            );
+            match VideoPipeline::new(VideoSource::TestPattern) {
+                Ok(vp) => {
+                    let paintable = vp.sink_element().property::<gdk::Paintable>("paintable");
+                    test_vid_prev.set_paintable(Some(&paintable));
+                    if let Err(e) = vp.start() {
+                        error!(error = %e, "Failed to start Settings test video preview");
+                        test_vid_prev.set_paintable(None::<&gdk::Paintable>);
+                        test_vid_prev.set_visible(false);
+                    } else {
+                        info!("Started isolated Settings test video preview");
+                        test_vid_prev.set_visible(true);
+                        btn.set_label(&tr("settings.stop_test"));
+                        m.settings_test_video = Some(vp);
+                    }
+                }
+                Err(e) => error!(error = %e, "Failed to create Settings test video pipeline"),
+            }
         });
     }
 
@@ -7347,7 +7762,29 @@ pub fn build_ui(
         let share_btn = share_btn.clone();
         let presenter_dock_leave = presenter_dock_btn.clone();
         let breakout_banner_leave = breakout_active_banner.clone();
+        let session_gen_leave = Arc::clone(&session_gen);
+        let e2ee_entry_leave = e2ee_entry.clone();
+        let active_slide_leave = Rc::clone(&active_slide_for_draw);
+        let chat_recipients_leave = Rc::clone(&chat_recipients);
+        let chat_recipient_dd_leave = chat_recipient_dropdown.clone();
+        let can_moderate_leave = Rc::clone(&can_moderate);
+        let can_wb_draw_leave = Rc::clone(&can_whiteboard_draw);
+        let join_status_leave = join_status.clone();
+        let join_btn_leave = join_btn.clone();
+        let join_in_flight_leave = Rc::clone(&join_in_flight);
         btn.connect_clicked(move |_| {
+            join_in_flight_leave.set(false);
+            join_btn_leave.set_sensitive(true);
+            join_btn_leave.set_label(&tr("prejoin.join_now"));
+            join_status_leave.set_visible(false);
+            join_status_leave.set_text("");
+            session_gen_leave.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            conflux_media::set_global_e2ee_passphrase(None);
+            e2ee_entry_leave.set_text("");
+            *active_slide_leave.borrow_mut() = None;
+            can_moderate_leave.set(false);
+            can_wb_draw_leave.set(false);
+            sync_chat_recipient_dropdown(&chat_recipient_dd_leave, &chat_recipients_leave, &[]);
             stack.set_visible_child_name("join");
             layout_btn.set_visible(false);
             protocol_badge.set_visible(false);
@@ -7453,6 +7890,10 @@ pub fn build_ui(
                 m.webrtc_mic = None;
                 m.webrtc_video_tx = None;
                 m.webrtc_screen_tx = None;
+                m.webrtc_simulcast_rids.clear();
+                m.webrtc_video_codec = conflux_media::VideoCodec::Vp8;
+                m.webrtc_echo_probe = None;
+                m.webrtc_screen_audio_mode = conflux_core::ScreenAudioMode::DedicatedTrack;
                 m.stop_screen_audio();
                 m.webrtc_speaker_dev_tx = None;
                 m.webrtc_speaker_muted
@@ -7463,6 +7904,9 @@ pub fn build_ui(
                 m.breakout_timers.clear();
                 m.breakout_active_name = None;
                 m.breakout_active_deadline = None;
+                m.is_reconnecting = false;
+                m.e2ee_mismatch_warned = false;
+                m.settings_test_video = None;
                 if let Some(h) = m.webrtc_rx_task.take() {
                     h.abort();
                 }
@@ -7614,8 +8058,11 @@ pub fn build_ui(
         let main_task_close = Arc::clone(&main_event_task);
         let br_task_close = Arc::clone(&breakout_event_task);
         let vsr_task_close = Arc::clone(&vsr_task);
+        let av_neg_close = Arc::clone(&av_neg_task);
+        let as_init_close = Arc::clone(&as_init_task);
         let nice_close = Arc::clone(&nice_ice);
         let settings_win_close = settings_window.clone();
+        let save_room_win_close = save_room_dialog.window.clone();
         let ui_tx_close = ui_tx.clone();
         let app_close = app.clone();
         let rt = Arc::clone(&rt);
@@ -7624,6 +8071,7 @@ pub fn build_ui(
             // Closing `ui_tx` immediately terminates the `glib::spawn_future_local` event loop
             // so `window`, `stack`, `media`, and all GLib timers drop cleanly on window close.
             ui_tx_close.close();
+            conflux_media::set_global_e2ee_passphrase(None);
             clear_slide_pixbuf_cache();
             let (popout_to_close, pw_to_destroy) = {
                 let mut m = media.borrow_mut();
@@ -7632,6 +8080,8 @@ pub fn build_ui(
                 m.srtp_audio = None;
                 m.srtp_video_tx = None;
                 m.srtp_video_rx = None;
+                m.remote_tiles.clear();
+                m.breakout_timers.clear();
                 m.video = None;
                 m.prejoin_video = None;
                 m.mic_monitor = None;
@@ -7661,9 +8111,21 @@ pub fn build_ui(
             }
             settings_win_close.set_hide_on_close(false);
             settings_win_close.destroy();
+            save_room_win_close.set_hide_on_close(false);
+            save_room_win_close.destroy();
             if let Some(w) = popout_to_close {
                 w.set_child(None::<&gtk4::Widget>);
                 w.destroy();
+            }
+            if let Ok(mut g) = av_neg_close.lock()
+                && let Some(h) = g.take()
+            {
+                h.abort();
+            }
+            if let Ok(mut g) = as_init_close.lock()
+                && let Some(h) = g.take()
+            {
+                h.abort();
             }
             let c = Arc::clone(&client);
             let b = Arc::clone(&backend_slot);
@@ -7673,17 +8135,17 @@ pub fn build_ui(
             let vt = Arc::clone(&vsr_task_close);
             let ni = Arc::clone(&nice_close);
             rt.block_on(async move {
-                if let Some(h) = mt.lock().await.take() {
-                    h.abort();
-                }
-                if let Some(h) = bt.lock().await.take() {
-                    h.abort();
-                }
-                if let Some(h) = vt.lock().await.take() {
-                    h.abort();
-                }
-                *ni.lock().await = None;
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async move {
+                    if let Some(h) = mt.lock().await.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = bt.lock().await.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = vt.lock().await.take() {
+                        h.abort();
+                    }
+                    *ni.lock().await = None;
                     if let Some(mut backend) = b.lock().await.take() {
                         let _ = backend.leave().await;
                     }
@@ -9649,9 +10111,20 @@ pub fn build_ui(
                     }
                 }
                 if !ss_ok {
-                    fail(
-                        "Standalone LiveKit simultaneous webcam + screen share + screen audio + Presenter Companion failed in GTK4 UI",
-                    );
+                    let m = media_b.borrow();
+                    fail(&format!(
+                        "Standalone LiveKit simultaneous webcam + screen share + screen audio + Presenter Companion failed in GTK4 UI: fake_ss={} ss_frames={:?} sa_active={} sa_pkts={} cam_before={} cam_now={:?} pip={} pw_open={}",
+                        m.fake_screen_sharing,
+                        m.webrtc_screen_tx.as_ref().map(|v| v.sent_frame_count()),
+                        m.screen_audio_active,
+                        m.screen_audio_tx_packets(),
+                        cam_frames_before,
+                        m.webrtc_video_tx.as_ref().map(|v| v.sent_frame_count()),
+                        local_pip_b.paintable().is_some(),
+                        m.presenter_window
+                            .as_ref()
+                            .is_some_and(|pw| pw.is_visible()),
+                    ));
                 }
                 {
                     let m = media_b.borrow();

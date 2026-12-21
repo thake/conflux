@@ -93,11 +93,13 @@ pub(crate) fn make_participant_row(name: &str, role: &str) -> GtkBox {
     let name_lbl = Label::builder()
         .label(name)
         .xalign(0.0)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
         .css_classes(["chat-sender"])
         .build();
     let role_lbl = Label::builder()
         .label(role)
         .xalign(0.0)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
         .css_classes(["dim-label", "chat-time"])
         .build();
     info_col.append(&name_lbl);
@@ -186,6 +188,7 @@ pub(crate) fn make_system_divider(text: &str, time_str: &str) -> GtkBox {
         .build();
     let lbl = Label::builder()
         .label(format!("{text} · {time_str}"))
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
         .css_classes(["dim-label", "system-divider-lbl"])
         .build();
     let right = Separator::builder()
@@ -213,10 +216,20 @@ pub(crate) fn make_chat_bubble(sender: &str, text: &str, time_str: &str, is_self
         .orientation(Orientation::Horizontal)
         .spacing(6)
         .build();
+    let display_label = if is_self {
+        if let Some(idx) = sender.find("(Private") {
+            format!("You {}", &sender[idx..])
+        } else {
+            "You".to_string()
+        }
+    } else {
+        sender.to_string()
+    };
     let sender_lbl = Label::builder()
-        .label(if is_self { "You" } else { sender })
+        .label(display_label)
         .xalign(0.0)
         .hexpand(true)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
         .css_classes(["chat-sender"])
         .build();
     let time_lbl = Label::builder()

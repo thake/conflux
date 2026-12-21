@@ -63,8 +63,9 @@ impl BbbMeetingUrl {
     }
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
+        let safe_raw = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
         let parsed =
-            Url::parse(trimmed).map_err(|e| BbbError::InvalidUrl(format!("{trimmed}: {e}")))?;
+            Url::parse(trimmed).map_err(|e| BbbError::InvalidUrl(format!("{safe_raw}: {e}")))?;
         let scheme = parsed.scheme();
         if scheme != "http" && scheme != "https" {
             return Err(BbbError::InvalidUrl(format!(
@@ -117,7 +118,7 @@ impl BbbMeetingUrl {
 
         if !looks_like_bbb {
             return Err(BbbError::InvalidUrl(format!(
-                "URL does not look like a BigBlueButton 3.0 meeting: {trimmed}"
+                "URL does not look like a BigBlueButton 3.0 meeting: {safe_raw}"
             )));
         }
 

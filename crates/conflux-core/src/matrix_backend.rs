@@ -41,7 +41,7 @@ pub fn matrix_capabilities() -> Capabilities {
         raise_hand: true,
         reactions: true,
         polls: true,
-        moderator_controls: true,
+        moderator_controls: false,
     }
 }
 
@@ -74,6 +74,13 @@ impl PollController for MatrixPollAdapter {
     }
 
     async fn cancel_poll(&self) -> CoreResult<()> {
+        let polls = self.client.polls().await;
+        if let Some(active) = polls.into_iter().rev().find(|p| !p.ended) {
+            self.client
+                .end_poll(&active.id)
+                .await
+                .map_err(|e| CoreError::Protocol(e.to_string()))?;
+        }
         Ok(())
     }
 }
@@ -85,15 +92,24 @@ struct MatrixModeratorAdapter {
 #[async_trait]
 impl ModeratorController for MatrixModeratorAdapter {
     async fn mute_participant(&self, _user_id: &str, _muted: bool) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::UnsupportedCapability {
+            backend: "matrix",
+            capability: "mute_participant",
+        })
     }
 
     async fn mute_all(&self, _except_presenters: bool) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::UnsupportedCapability {
+            backend: "matrix",
+            capability: "mute_all",
+        })
     }
 
     async fn admit_guest(&self, _user_id: &str, _allow: bool) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::UnsupportedCapability {
+            backend: "matrix",
+            capability: "admit_guest",
+        })
     }
 
     async fn kick_participant(&self, user_id: &str) -> CoreResult<()> {
@@ -104,7 +120,10 @@ impl ModeratorController for MatrixModeratorAdapter {
     }
 
     async fn assign_presenter(&self, _user_id: &str) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::UnsupportedCapability {
+            backend: "matrix",
+            capability: "assign_presenter",
+        })
     }
 }
 
@@ -114,7 +133,7 @@ fn map_matrix_poll(p: MatrixPoll) -> ConferencePoll {
         question: p.question,
         multiple_response: false,
         ended: p.ended,
-        published: true,
+        published: p.ended,
         options: p
             .options
             .into_iter()
@@ -358,7 +377,9 @@ impl MeetingBackend for MatrixBackend {
         self.client
             .send_chat(text)
             .await
-            .map_err(|e| CoreError::Protocol(e.to_string()))
+            .map_err(|e| CoreError::Protocol(e.to_string()))?;
+        let _ = self.client.send_typing(false, 0).await;
+        Ok(())
     }
 
     async fn send_typing(&self) -> CoreResult<()> {
@@ -453,78 +474,138 @@ impl MeetingBackend for MatrixBackend {
 
         let session_ctrl = Arc::clone(&session);
         let session_slot_ctrl = Arc::clone(&self.session);
+        let mut lk_events_recovery = session.client.subscribe();
+        let events_for_recovery = self.events_tx.clone();
         let ctrl_task = tokio::spawn(async move {
             let mut sharing_active = false;
             let mut sharing_audio_active = false;
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    WebRtcMediaCommand::SetMicMuted(muted) => {
-                        session_ctrl.set_mic_muted(muted).await;
-                    }
-                    WebRtcMediaCommand::SetCameraActive { active, .. } => {
-                        session_ctrl.set_camera_active(active).await;
-                    }
-                    WebRtcMediaCommand::SetScreenShareActive {
-                        active,
-                        width,
-                        height,
-                        has_audio,
-                    } => {
-                        if active {
-                            if !sharing_active
-                                && session_ctrl
-                                    .publish_screenshare_on_existing_publisher(
-                                        "screenshare",
-                                        width.max(1280),
-                                        height.max(720),
-                                    )
-                                    .await
-                                    .is_ok()
-                            {
-                                sharing_active = true;
+            let mut backoff = crate::resilience::ReconnectBackoff::new(1, 6);
+            let mut watchdog = tokio::time::interval(std::time::Duration::from_secs(2));
+            watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            watchdog.tick().await;
+            loop {
+                tokio::select! {
+                    maybe_cmd = cmd_rx.recv() => {
+                        let Some(cmd) = maybe_cmd else {
+                            break;
+                        };
+                        match cmd {
+                            WebRtcMediaCommand::SetMicMuted(muted) => {
+                                session_ctrl.set_mic_muted(muted).await;
                             }
-                            if has_audio {
-                                if !sharing_audio_active
-                                    && session_ctrl
-                                        .publish_screenshare_audio_on_existing_publisher(
-                                            "screenshare_audio",
-                                        )
-                                        .await
-                                        .is_ok()
-                                {
-                                    sharing_audio_active = true;
+                            WebRtcMediaCommand::SetCameraActive { active, .. } => {
+                                session_ctrl.set_camera_active(active).await;
+                            }
+                            WebRtcMediaCommand::SetScreenShareActive {
+                                active,
+                                width,
+                                height,
+                                has_audio,
+                            } => {
+                                if active {
+                                    if !sharing_active
+                                        && session_ctrl
+                                            .publish_screenshare_on_existing_publisher(
+                                                "screenshare",
+                                                width.max(1280),
+                                                height.max(720),
+                                            )
+                                            .await
+                                            .is_ok()
+                                    {
+                                        sharing_active = true;
+                                    }
+                                    if has_audio {
+                                        if !sharing_audio_active
+                                            && session_ctrl
+                                                .publish_screenshare_audio_on_existing_publisher(
+                                                    "screenshare_audio",
+                                                )
+                                                .await
+                                                .is_ok()
+                                        {
+                                            sharing_audio_active = true;
+                                        }
+                                    } else if sharing_audio_active {
+                                        session_ctrl.stop_screenshare_audio().await;
+                                        sharing_audio_active = false;
+                                    }
+                                } else {
+                                    if sharing_active {
+                                        session_ctrl.stop_screenshare_video().await;
+                                        session_ctrl.mark_screenshare_stopped().await;
+                                        sharing_active = false;
+                                    }
+                                    if sharing_audio_active {
+                                        session_ctrl.stop_screenshare_audio().await;
+                                        sharing_audio_active = false;
+                                    }
                                 }
-                            } else if sharing_audio_active {
-                                session_ctrl.stop_screenshare_audio().await;
-                                sharing_audio_active = false;
                             }
-                        } else {
-                            if sharing_active {
-                                session_ctrl.stop_screenshare_video().await;
-                                session_ctrl.mark_screenshare_stopped().await;
-                                sharing_active = false;
+                            WebRtcMediaCommand::SetRemoteVideoViewport {
+                                mid,
+                                width,
+                                height,
+                                visible,
+                                priority,
+                            } => {
+                                let _ = session_ctrl
+                                    .set_remote_video_viewport(&mid, width, height, visible, priority)
+                                    .await;
                             }
-                            if sharing_audio_active {
-                                session_ctrl.stop_screenshare_audio().await;
-                                sharing_audio_active = false;
+                            WebRtcMediaCommand::Close => {
+                                session_ctrl.close().await;
+                                *session_slot_ctrl.lock().await = None;
+                                break;
                             }
                         }
                     }
-                    WebRtcMediaCommand::SetRemoteVideoViewport {
-                        mid,
-                        width,
-                        height,
-                        visible,
-                        priority,
-                    } => {
-                        let _ = session_ctrl
-                            .set_remote_video_viewport(&mid, width, height, visible, priority)
-                            .await;
+                    ev = lk_events_recovery.recv() => {
+                        if let Ok(LiveKitEvent::Reconnected { full_rejoin }) = ev {
+                            if full_rejoin
+                                || session_ctrl
+                                    .publisher_needs_recovery_after_ws_reconnect()
+                                    .await
+                            {
+                                let _ = events_for_recovery.send(ConferenceEvent::Error(
+                                    "Connection dropped — reconnecting MatrixRTC media…".into(),
+                                ));
+                                if session_ctrl
+                                    .rebuild_publisher_media("MatrixRTC LiveKit WS reconnected")
+                                    .await
+                                    .is_ok()
+                                {
+                                    backoff.record_success();
+                                    let _ = events_for_recovery.send(
+                                        ConferenceEvent::StateChanged(ConferenceState::Connected),
+                                    );
+                                } else {
+                                    backoff.record_failure();
+                                }
+                            } else {
+                                session_ctrl.request_keyframes().await;
+                            }
+                        }
                     }
-                    WebRtcMediaCommand::Close => {
-                        session_ctrl.close().await;
-                        *session_slot_ctrl.lock().await = None;
-                        break;
+                    _ = watchdog.tick() => {
+                        if !backoff.is_ready() {
+                            continue;
+                        }
+                        if let crate::resilience::MediaHealthDecision::NeedRebuild { reason } =
+                            session_ctrl.publisher_health_decision().await
+                        {
+                            let _ = events_for_recovery.send(ConferenceEvent::Error(
+                                "Connection dropped — reconnecting MatrixRTC media…".into(),
+                            ));
+                            if session_ctrl.rebuild_publisher_media(reason).await.is_ok() {
+                                backoff.record_success();
+                                let _ = events_for_recovery.send(ConferenceEvent::StateChanged(
+                                    ConferenceState::Connected,
+                                ));
+                            } else {
+                                backoff.record_failure();
+                            }
+                        }
                     }
                 }
             }

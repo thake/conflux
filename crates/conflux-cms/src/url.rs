@@ -10,7 +10,7 @@ use url::Url;
 /// - `https://<host>/meeting/<numericId>?passcode=<passcode>`
 /// - `https://<host>/<locale>/meeting/<uri>` (URL-encoded `user@domain`)
 /// - `cms://<host>/...` (explicit scheme alias)
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CmsMeetingUrl {
     /// Scheme + authority (e.g. `https://cms.example.com` or `http://127.0.0.1:8443`).
     pub origin: String,
@@ -32,6 +32,23 @@ pub struct CmsMeetingUrl {
     pub video_disabled: Option<bool>,
     /// Whether `cms://` scheme was explicitly used.
     pub explicit_scheme: bool,
+}
+
+impl std::fmt::Debug for CmsMeetingUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CmsMeetingUrl")
+            .field("origin", &self.origin)
+            .field("lang", &self.lang)
+            .field("numeric_id", &self.numeric_id)
+            .field("uri", &self.uri)
+            .field("has_secret", &self.secret.is_some())
+            .field("has_passcode", &self.passcode.is_some())
+            .field("display_name", &self.display_name)
+            .field("audio_muted", &self.audio_muted)
+            .field("video_disabled", &self.video_disabled)
+            .field("explicit_scheme", &self.explicit_scheme)
+            .finish()
+    }
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -187,7 +204,7 @@ impl CmsMeetingUrl {
 
         let query_map: HashMap<String, String> = parsed
             .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
             .collect();
 
         // Normalize `/invited.sf` to `/meeting` just like CMS Web Bridge 3 `meeting.js` does.
@@ -245,20 +262,20 @@ impl CmsMeetingUrl {
         let secret = query_map
             .get("secret")
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && s != "[REDACTED]");
         let passcode = query_map
             .get("passcode")
             .map(|s| s.chars().filter(|c| !c.is_whitespace()).collect::<String>())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && s != "[REDACTED]");
         let display_name = query_map
             .get("name")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let audio_muted = query_map
-            .get("audioMuted")
+            .get("audiomuted")
             .and_then(|v| parse_bool_param(v));
         let video_disabled = query_map
-            .get("videoDisabled")
+            .get("videodisabled")
             .and_then(|v| parse_bool_param(v));
 
         if !recognized_app && !explicit_scheme {

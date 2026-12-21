@@ -2,7 +2,7 @@ use crate::error::{JitsiError, Result};
 use url::Url;
 
 /// Parsed Jitsi Meet room URL (`https://meet.jit.si/MyRoom`, `jitsi://host/room`, etc.).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct JitsiMeetingUrl {
     pub raw: String,
     pub origin: String,
@@ -10,6 +10,18 @@ pub struct JitsiMeetingUrl {
     pub room: String,
     pub jwt: Option<String>,
     pub explicit_ws_url: Option<String>,
+}
+
+impl std::fmt::Debug for JitsiMeetingUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JitsiMeetingUrl")
+            .field("origin", &self.origin)
+            .field("host", &self.host)
+            .field("room", &self.room)
+            .field("has_jwt", &self.jwt.is_some())
+            .field("has_explicit_ws_url", &self.explicit_ws_url.is_some())
+            .finish()
+    }
 }
 
 impl JitsiMeetingUrl {

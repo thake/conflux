@@ -30,6 +30,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                - Skype for Business Server 2019 (https://..., lync15://..., sfb://...)\n  \
                - BigBlueButton 3.0 / 4.0 (Greenlight & sessionToken URLs, LiveKit & SFU)\n  \
                - LiveKit Meet (livekit://..., wss://.../rtc?access_token=..., https://meet.livekit.io/...)\n  \
+               - Jitsi Meet (https://meet.jit.si/<room>, jitsi://<host>/<room>)\n  \
+               - MatrixRTC / Element Call (https://call.element.io/<room>, matrix://<host>/<room>)\n  \
                - Cisco Meeting Server Web Bridge 3 (https://.../invited.sf?id=...&secret=..., https://.../en-US/meeting/<id>?passcode=...)\n\n\
              Options:\n  \
                -h, --help                 Show this help message and exit\n  \
@@ -56,6 +58,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     conflux_media::init()?;
+    // Warm GPU hardware codec capabilities on a background thread so opening Settings or
+    // starting the first WebRTC PeerConnection never stalls the GTK4 main loop.
+    std::thread::spawn(|| {
+        let _ = conflux_media::hwaccel::probe_capabilities();
+    });
 
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
     let self_test = args.iter().any(|a| a == "--self-test");

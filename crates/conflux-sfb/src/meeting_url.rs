@@ -28,17 +28,18 @@ impl MeetingUrl {
         }
 
         // Unwrap desktop protocol handlers such as `lync15:confjoin?url=...` or `sfb://...`
-        let unwrapped = if trimmed.starts_with("lync15:")
-            || trimmed.starts_with("lync15classic:")
-            || trimmed.starts_with("lync://")
-            || trimmed.starts_with("conf:")
+        let lower = trimmed.to_ascii_lowercase();
+        let unwrapped = if lower.starts_with("lync15:")
+            || lower.starts_with("lync15classic:")
+            || lower.starts_with("lync://")
+            || lower.starts_with("conf:")
         {
             extract_embedded_url(trimmed)?
-        } else if trimmed.starts_with("sfb://") || trimmed.starts_with("sfb:") {
-            if trimmed.contains("url=") {
+        } else if lower.starts_with("sfb://") || lower.starts_with("sfb:") {
+            if lower.contains("url=") {
                 extract_embedded_url(trimmed)?
-            } else if let Some(rest) = trimmed.strip_prefix("sfb://") {
-                format!("https://{rest}")
+            } else if lower.starts_with("sfb://") {
+                format!("https://{}", &trimmed[6..])
             } else {
                 extract_embedded_url(trimmed)?
             }
@@ -71,8 +72,16 @@ impl MeetingUrl {
             ));
         }
 
-        let organizer = segments[0].to_string();
-        let meeting_id = segments.get(1).map(|s| (*s).to_string());
+        // Handle 3-segment `/meet/<organizer>/<meeting-id>` URLs without truncating the ID
+        let (organizer, meeting_id) =
+            if segments.len() >= 3 && segments[0].eq_ignore_ascii_case("meet") {
+                (segments[1].to_string(), Some(segments[2].to_string()))
+            } else {
+                (
+                    segments[0].to_string(),
+                    segments.get(1).map(|s| (*s).to_string()),
+                )
+            };
 
         Ok(Self {
             raw: unwrapped,
@@ -170,5 +179,14 @@ mod tests {
         assert_eq!(u.host, "meet.contoso.com");
         assert_eq!(u.organizer, "alice");
         assert_eq!(u.meeting_id.as_deref(), Some("12345678"));
+
+        // Case-insensitive LYNC15: scheme and 3-segment /meet/<organizer>/<id> path
+        let u2 = MeetingUrl::parse(
+            "LYNC15:confjoin?url=https%3A%2F%2Fcompany.example.com%2Fmeet%2Falice%2FABCD1234",
+        )
+        .unwrap();
+        assert_eq!(u2.host, "company.example.com");
+        assert_eq!(u2.organizer, "alice");
+        assert_eq!(u2.meeting_id.as_deref(), Some("ABCD1234"));
     }
 }

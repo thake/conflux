@@ -116,6 +116,8 @@ fn make_compact_audio_chip(name: &str, is_speaking: bool) -> GtkBox {
         .build();
     let lbl = Label::builder()
         .label(name)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .max_width_chars(22)
         .css_classes(["audio-chip-name"])
         .build();
     chip.append(&avatar);
@@ -146,6 +148,8 @@ fn make_avatar_tile(name: &str, is_speaking: bool) -> Overlay {
         .valign(gtk4::Align::End)
         .margin_start(6)
         .margin_bottom(6)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .max_width_chars(24)
         .css_classes(["name-pill"])
         .build();
 

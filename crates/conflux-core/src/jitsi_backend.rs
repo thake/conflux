@@ -110,7 +110,10 @@ impl ModeratorController for JitsiModeratorAdapter {
     }
 
     async fn assign_presenter(&self, _user_id: &str) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::UnsupportedCapability {
+            backend: "jitsi",
+            capability: "assign_presenter",
+        })
     }
 }
 
@@ -141,7 +144,10 @@ impl PollController for JitsiPollAdapter {
     }
 
     async fn cancel_poll(&self) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::UnsupportedCapability {
+            backend: "jitsi",
+            capability: "cancel_poll",
+        })
     }
 }
 
@@ -157,6 +163,7 @@ impl BreakoutController for JitsiBreakoutAdapter {
             .breakout_rooms()
             .await
             .into_iter()
+            .filter(|r| !r.is_main)
             .enumerate()
             .map(|(i, r)| map_jitsi_breakout(i as u32 + 1, r))
             .collect())
@@ -212,7 +219,10 @@ impl BreakoutController for JitsiBreakoutAdapter {
     }
 
     async fn extend_rooms(&self, _extra_minutes: u32) -> CoreResult<()> {
-        Ok(())
+        Err(CoreError::UnsupportedCapability {
+            backend: "jitsi",
+            capability: "extend_rooms",
+        })
     }
 
     async fn send_broadcast_message(&self, message: &str) -> CoreResult<()> {
@@ -368,6 +378,7 @@ impl JitsiBackend {
                         JitsiEvent::BreakoutRoomsUpdated(rooms) => {
                             let mapped = rooms
                                 .into_iter()
+                                .filter(|r| !r.is_main)
                                 .enumerate()
                                 .map(|(i, r)| map_jitsi_breakout(i as u32 + 1, r))
                                 .collect();
@@ -969,9 +980,13 @@ impl MeetingBackend for JitsiBackend {
     }
 
     fn moderation(&self) -> Option<Arc<dyn ModeratorController>> {
-        Some(Arc::new(JitsiModeratorAdapter {
-            client: self.client.clone(),
-        }))
+        if self.is_moderator.load(Ordering::Relaxed) {
+            Some(Arc::new(JitsiModeratorAdapter {
+                client: self.client.clone(),
+            }))
+        } else {
+            None
+        }
     }
 
     fn polls(&self) -> Option<Arc<dyn PollController>> {

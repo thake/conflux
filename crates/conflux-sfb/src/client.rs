@@ -254,10 +254,19 @@ impl MeetingClient {
                 .await?;
         }
 
-        self.set_state(MeetingState::InLobby {
-            message: "Connecting to conference / waiting in lobby...".into(),
-        })
-        .await;
+        let cur_state = self.state.read().await.clone();
+        if !matches!(
+            cur_state,
+            MeetingState::Connected
+                | MeetingState::Denied { .. }
+                | MeetingState::Disconnected
+                | MeetingState::Left
+        ) {
+            self.set_state(MeetingState::InLobby {
+                message: "Connecting to conference / waiting in lobby...".into(),
+            })
+            .await;
+        }
 
         Ok(session)
     }

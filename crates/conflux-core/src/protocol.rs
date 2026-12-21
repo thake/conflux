@@ -592,29 +592,79 @@ impl ProtocolRegistry {
     }
 }
 
-/// Redacts sensitive query parameters (`token`, `access_token`, `sessionToken`, `secret`,
-/// `passcode`, `password`, `checksum`) from any meeting URL before storing inprobe reports,
-/// diagnostics, or errors.
+/// Returns `true` if a query/fragment parameter name may carry a secret or auth token.
+pub fn is_sensitive_url_key(key: &str) -> bool {
+    let low = key.trim().to_ascii_lowercase();
+    let tail = low.rsplit('.').next().unwrap_or(low.as_str());
+    matches!(
+        tail,
+        "token"
+            | "access_token"
+            | "authtoken"
+            | "auth_token"
+            | "sessiontoken"
+            | "session_token"
+            | "jwt"
+            | "secret"
+            | "passcode"
+            | "password"
+            | "pwd"
+            | "pin"
+            | "checksum"
+            | "key"
+            | "e2ee"
+            | "e2ee_key"
+            | "passphrase"
+            | "apikey"
+            | "api_key"
+            | "signature"
+            | "sig"
+    )
+}
+
+fn redact_fragment_secrets(frag: &str) -> String {
+    let (prefix, qs) = if let Some((p, q)) = frag.split_once('?') {
+        (Some(p), q)
+    } else if frag.contains('=') {
+        (None, frag)
+    } else {
+        return frag.to_string();
+    };
+    let parts: Vec<String> = qs
+        .split('&')
+        .map(|pair| {
+            if let Some((k, _)) = pair.split_once('=')
+                && is_sensitive_url_key(k)
+            {
+                return format!("{k}=[REDACTED]");
+            }
+            pair.to_string()
+        })
+        .collect();
+    match prefix {
+        Some(p) => format!("{p}?{}", parts.join("&")),
+        None => parts.join("&"),
+    }
+}
+
+/// Redacts sensitive query parameters, URL userinfo passwords, and fragment secrets from any
+/// meeting URL before storing in probe reports, diagnostics, logs, or errors.
 pub fn redact_url_secrets(raw: &str) -> String {
     let trimmed = raw.trim();
     let Ok(mut parsed) = url::Url::parse(trimmed) else {
-        return trimmed.split('?').next().unwrap_or(trimmed).to_string();
+        return trimmed
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(trimmed)
+            .to_string();
     };
+    if parsed.password().is_some() {
+        let _ = parsed.set_password(Some("[REDACTED]"));
+    }
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
         .map(|(k, v)| {
-            let low = k.to_ascii_lowercase();
-            if matches!(
-                low.as_str(),
-                "token"
-                    | "access_token"
-                    | "sessiontoken"
-                    | "secret"
-                    | "passcode"
-                    | "password"
-                    | "checksum"
-                    | "key"
-            ) {
+            if is_sensitive_url_key(&k) {
                 (k.into_owned(), "[REDACTED]".to_string())
             } else {
                 (k.into_owned(), v.into_owned())
@@ -628,5 +678,25 @@ pub fn redact_url_secrets(raw: &str) -> String {
             qp.append_pair(&k, &v);
         }
     }
+    if let Some(frag) = parsed.fragment().map(redact_fragment_secrets) {
+        parsed.set_fragment(Some(&frag));
+    }
     parsed.to_string()
+}
+
+/// Redacts SDES-SRTP master keys (`a=crypto:`), ICE passwords (`a=ice-pwd:`), and DTLS
+/// passphrases from an SDP blob before writing it to logs or CLI diagnostics.
+pub fn redact_sdp(sdp: &str) -> String {
+    sdp.lines()
+        .map(|line| {
+            if line.starts_with("a=ice-pwd:") {
+                "a=ice-pwd:[REDACTED]"
+            } else if line.starts_with("a=crypto:") {
+                "a=crypto:[REDACTED]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }

@@ -713,21 +713,57 @@ impl BbbClient {
 
                 if candidate_join_url.is_none() {
                     let gl3_url = format!("{}/api/v1/rooms/{slug}/join.json", parsed.origin);
+                    let access_code = ::url::Url::parse(&parsed.raw)
+                        .ok()
+                        .and_then(|u| {
+                            u.query_pairs()
+                                .find(|(k, _)| {
+                                    k.eq_ignore_ascii_case("passcode")
+                                        || k.eq_ignore_ascii_case("access_code")
+                                })
+                                .map(|(_, v)| v.into_owned())
+                        })
+                        .unwrap_or_default();
                     if let Ok(resp) = self
                         .http
                         .post(&gl3_url)
                         .header("Accept", "application/json")
-                        .json(&json!({ "name": display_name, "access_code": "" }))
+                        .json(&json!({ "name": display_name, "access_code": access_code }))
                         .send()
                         .await
-                        && resp.status().is_success()
-                        && let Ok(body) = resp.json::<Value>().await
-                        && let Some(u) = body
-                            .pointer("/data/joinUrl")
-                            .or_else(|| body.get("joinUrl"))
-                            .and_then(Value::as_str)
                     {
-                        candidate_join_url = Some(u.to_string());
+                        let st = resp.status();
+                        if st.is_success() {
+                            if let Ok(body) = resp.json::<Value>().await
+                                && let Some(u) = body
+                                    .pointer("/data/joinUrl")
+                                    .or_else(|| body.get("joinUrl"))
+                                    .and_then(Value::as_str)
+                            {
+                                candidate_join_url = Some(u.to_string());
+                            }
+                        } else if matches!(st.as_u16(), 401 | 403 | 422) {
+                            let body_txt = resp.text().await.unwrap_or_default();
+                            let lower_b = body_txt.to_ascii_lowercase();
+                            if lower_b.contains("access_code")
+                                || lower_b.contains("invalidaccesscode")
+                                || lower_b.contains("passcode")
+                            {
+                                return Err(BbbError::GraphQl(
+                                    "BigBlueButton room requires a valid access code (passcode)"
+                                        .into(),
+                                ));
+                            }
+                            if lower_b.contains("not running")
+                                || lower_b.contains("roomnotrunning")
+                                || lower_b.contains("has not started")
+                            {
+                                return Err(BbbError::GraphQl(
+                                    "Meeting has not started yet — waiting for the moderator to start the room"
+                                        .into(),
+                                ));
+                            }
+                        }
                     }
                 }
 
@@ -780,6 +816,14 @@ impl BbbClient {
                     parsed = resolved;
                     tok
                 } else {
+                    let pre_ver = detect_server_version(&self.http, &parsed.origin).await;
+                    if !pre_ver.is_supported() {
+                        return Err(BbbError::GraphQl(format!(
+                            "Server at {} is running {} — Conflux requires BigBlueButton 3.0+ with GraphQL WebSocket",
+                            parsed.origin,
+                            pre_ver.label()
+                        )));
+                    }
                     return Err(BbbError::GraphQl(
                         "Could not extract BBB 3.0 sessionToken from room join URL (if the room requires a login/CAPTCHA or access code, join via browser or copy the /bigbluebutton/api/join URL)".into(),
                     ));
@@ -797,7 +841,25 @@ impl BbbClient {
             )));
         }
         if let Some(ref advertised_ws) = server_version.graphql_ws_url {
-            parsed.ws_graphql_url = advertised_ws.clone();
+            let safe_ws = url::Url::parse(advertised_ws)
+                .ok()
+                .zip(url::Url::parse(&parsed.origin).ok())
+                .is_some_and(|(ws_u, orig_u)| {
+                    let scheme_ok = if orig_u.scheme() == "https" {
+                        ws_u.scheme() == "wss"
+                    } else {
+                        matches!(ws_u.scheme(), "ws" | "wss")
+                    };
+                    scheme_ok && ws_u.host_str() == orig_u.host_str()
+                });
+            if safe_ws {
+                parsed.ws_graphql_url = advertised_ws.clone();
+            } else {
+                warn!(
+                    origin = %parsed.origin,
+                    "Ignoring advertised graphqlWebsocketUrl that downgrades TLS or crosses origin"
+                );
+            }
         }
         info!(
             version = %server_version.label(),
@@ -2589,72 +2651,75 @@ async fn handle_graphql_frame(
                     .ok()
                     .zip(url::Url::parse(&url).ok())
                     .is_some_and(|(base, target)| target.origin() == base.origin());
-                let fetch_url = if is_same_origin
-                    && let Some(ref tok) = session_tok
-                    && !url.contains("sessionToken=")
-                {
-                    if url.contains('?') {
-                        format!("{url}&sessionToken={tok}")
-                    } else {
-                        format!("{url}?sessionToken={tok}")
-                    }
+                let log_url = url.split(['?', '#']).next().unwrap_or(&url).to_string();
+                if !is_same_origin {
+                    warn!(url = %log_url, "Refusing cross-origin BBB slide fetch (SSRF protection)");
                 } else {
-                    url.clone()
-                };
-                let log_url = url.split('?').next().unwrap_or(&url).to_string();
-                let http_bg = http.clone();
-                let shared_bg = Arc::clone(shared);
-                let events_bg = events_tx.clone();
-                let pres_id_bg = pres_id;
-                let fetch_handle = tokio::spawn(async move {
-                    let fetched = match http_bg.get(&fetch_url).send().await {
-                        Ok(mut resp) if resp.status().is_success() => {
-                            const MAX_SLIDE_BYTES: usize = 16 * 1024 * 1024;
-                            let mut buf = Vec::with_capacity(32 * 1024);
-                            let mut ok = true;
-                            while let Ok(Some(chunk)) = resp.chunk().await {
-                                if buf.len() + chunk.len() > MAX_SLIDE_BYTES {
-                                    warn!(url = %log_url, "BBB slide image exceeded 16 MiB cap; dropping");
-                                    ok = false;
-                                    break;
-                                }
-                                buf.extend_from_slice(&chunk);
-                            }
-                            ok.then_some(buf)
+                    let fetch_url = if let Some(ref tok) = session_tok
+                        && !url.contains("sessionToken=")
+                    {
+                        if url.contains('?') {
+                            format!("{url}&sessionToken={tok}")
+                        } else {
+                            format!("{url}?sessionToken={tok}")
                         }
-                        Ok(resp) => {
-                            warn!(status = %resp.status(), url = %log_url, "Failed to fetch BBB slide image");
-                            None
-                        }
-                        Err(e) => {
-                            warn!(error = %e, url = %log_url, "Error fetching BBB slide image");
-                            None
-                        }
+                    } else {
+                        url.clone()
                     };
-                    if let Some(bytes) = fetched {
-                        let updated = {
-                            let mut s = shared_bg.write().await;
-                            if let Some(sl) = s.current_slide.as_mut()
-                                && sl.presentation_id == pres_id_bg
-                                && sl.page_num == page_num
-                            {
-                                if let Some(ref old_b) = sl.image_bytes {
-                                    old_b.clear();
+                    let http_bg = http.clone();
+                    let shared_bg = Arc::clone(shared);
+                    let events_bg = events_tx.clone();
+                    let pres_id_bg = pres_id;
+                    let fetch_handle = tokio::spawn(async move {
+                        let fetched = match http_bg.get(&fetch_url).send().await {
+                            Ok(mut resp) if resp.status().is_success() => {
+                                const MAX_SLIDE_BYTES: usize = 16 * 1024 * 1024;
+                                let mut buf = Vec::with_capacity(32 * 1024);
+                                let mut ok = true;
+                                while let Ok(Some(chunk)) = resp.chunk().await {
+                                    if buf.len() + chunk.len() > MAX_SLIDE_BYTES {
+                                        warn!(url = %log_url, "BBB slide image exceeded 16 MiB cap; dropping");
+                                        ok = false;
+                                        break;
+                                    }
+                                    buf.extend_from_slice(&chunk);
                                 }
-                                sl.image_bytes = Some(SlideImageBytes::new(bytes));
-                                Some(sl.clone())
-                            } else {
+                                ok.then_some(buf)
+                            }
+                            Ok(resp) => {
+                                warn!(status = %resp.status(), url = %log_url, "Failed to fetch BBB slide image");
+                                None
+                            }
+                            Err(e) => {
+                                warn!(error = %e.without_url(), url = %log_url, "Error fetching BBB slide image");
                                 None
                             }
                         };
-                        if let Some(sl) = updated {
-                            let _ = events_bg.send(BbbEvent::PresentationUpdated(sl));
+                        if let Some(bytes) = fetched {
+                            let updated = {
+                                let mut s = shared_bg.write().await;
+                                if let Some(sl) = s.current_slide.as_mut()
+                                    && sl.presentation_id == pres_id_bg
+                                    && sl.page_num == page_num
+                                {
+                                    if let Some(ref old_b) = sl.image_bytes {
+                                        old_b.clear();
+                                    }
+                                    sl.image_bytes = Some(SlideImageBytes::new(bytes));
+                                    Some(sl.clone())
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(sl) = updated {
+                                let _ = events_bg.send(BbbEvent::PresentationUpdated(sl));
+                            }
                         }
+                    });
+                    let mut s = shared.write().await;
+                    if let Some(prev) = s.slide_fetch_task.replace(fetch_handle) {
+                        prev.abort();
                     }
-                });
-                let mut s = shared.write().await;
-                if let Some(prev) = s.slide_fetch_task.replace(fetch_handle) {
-                    prev.abort();
                 }
             }
         } else {
@@ -2722,6 +2787,12 @@ async fn handle_graphql_frame(
                 let sh = sl.height;
                 let mut changed = false;
                 for a in deltas {
+                    if let Some(delta_page) = a.get("pageId").and_then(Value::as_str)
+                        && !sl.page_id.is_empty()
+                        && delta_page != sl.page_id
+                    {
+                        continue;
+                    }
                     let aid = a.get("annotationId").and_then(Value::as_str).unwrap_or("");
                     if aid.is_empty() {
                         continue;

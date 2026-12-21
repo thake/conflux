@@ -354,6 +354,8 @@ impl PresenterWindow {
             "presenter.mode_expanded"
         }));
         self.mode_btn.set_visible(!expanded);
+        // Rebuild tiles BEFORE shrinking window size so a 3-column FlowBox never prevents shrinking to 256px.
+        self.refresh(m);
         if expanded {
             self.window.set_default_size(920, 620);
         } else {
@@ -361,7 +363,6 @@ impl PresenterWindow {
             self.window
                 .set_default_size(256, if self.speaker_only.get() { 218 } else { 482 });
         }
-        self.refresh(m);
     }
 
     pub(crate) fn is_expanded(&self) -> bool {
@@ -462,7 +463,11 @@ impl PresenterWindow {
         let mut cam_tiles: Vec<RemoteTileData> = m
             .remote_tiles
             .iter()
-            .filter(|t| t.label != "Screen Share" && t.ssrc != 0x5353_0001)
+            .filter(|t| {
+                t.label != "Screen Share"
+                    && !t.label.ends_with("(Screen Share)")
+                    && t.ssrc != 0x5353_0001
+            })
             .cloned()
             .collect();
 
@@ -656,6 +661,8 @@ fn make_presenter_avatar_card(name: &str, is_speaking: bool, expanded: bool) -> 
         .valign(gtk4::Align::End)
         .margin_start(4)
         .margin_bottom(4)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .max_width_chars(24)
         .css_classes(["name-pill"])
         .build();
 

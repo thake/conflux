@@ -306,8 +306,20 @@ impl MeetingBackend for LiveKitBackend {
                             LiveKitEvent::Reconnected { .. } => {
                                 let _ = tx.send(ConferenceEvent::StateChanged(ConferenceState::Connected));
                             }
-                            LiveKitEvent::Disconnected { .. } => {
-                                let _ = tx.send(ConferenceEvent::StateChanged(ConferenceState::Left));
+                            LiveKitEvent::Disconnected { reason } => {
+                                let clean = reason.trim().is_empty()
+                                    || reason.eq_ignore_ascii_case("client_initiated")
+                                    || reason.eq_ignore_ascii_case("left");
+                                if clean {
+                                    let _ = tx
+                                        .send(ConferenceEvent::StateChanged(ConferenceState::Left));
+                                } else {
+                                    let _ = tx.send(ConferenceEvent::StateChanged(
+                                        ConferenceState::Failed(format!(
+                                            "Disconnected from LiveKit room: {reason}"
+                                        )),
+                                    ));
+                                }
                                 break;
                             }
                             _ => {}
@@ -500,7 +512,9 @@ impl MeetingBackend for LiveKitBackend {
                 let ident = s2i.get(&p.id).cloned().unwrap_or_else(|| p.id.clone());
                 (ident, p.display_name.clone())
             } else {
-                (recipient_id.to_string(), recipient_id.to_string())
+                return Err(CoreError::Protocol(
+                    "Participant has left the room — private message not sent".into(),
+                ));
             }
         };
         let id = uuid::Uuid::new_v4().to_string();
