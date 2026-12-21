@@ -14,8 +14,9 @@ pub use client::{
 };
 pub use error::{JitsiError, Result};
 pub use jingle::{
-    JingleCandidate, JingleContent, JingleSsrc, JingleSsrcGroup, JingleStanza,
-    UnifiedPlanRemoteTrack, jingle_to_sdp_offer, jingle_to_unified_plan_sdp,
+    JITSI_LOCAL_SCREEN_MID, JingleCandidate, JingleContent, JingleSsrc, JingleSsrcGroup,
+    JingleStanza, UnifiedPlanRemoteTrack, build_jingle_source_stanza, extract_sdp_section_ssrcs,
+    jingle_to_sdp_offer, jingle_to_unified_plan_sdp, jingle_to_unified_plan_sdp_full,
     jingle_to_unified_plan_sdp_with_simulcast, parse_jingle_iq, sdp_answer_to_jingle_accept,
 };
 pub use url::JitsiMeetingUrl;

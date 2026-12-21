@@ -195,6 +195,14 @@ pub struct CmsParticipant {
     #[serde(default)]
     pub guest: bool,
     #[serde(default)]
+    pub is_host: bool,
+    #[serde(default)]
+    pub can_mute_others: bool,
+    #[serde(default)]
+    pub can_remove_others: bool,
+    #[serde(default)]
+    pub can_admit_others: bool,
+    #[serde(default)]
     pub is_important: bool,
     #[serde(default)]
     pub hand_status: String,
@@ -205,6 +213,16 @@ pub struct CmsParticipant {
 impl CmsParticipant {
     pub fn hand_raised(&self) -> bool {
         self.hand_status.eq_ignore_ascii_case("raised")
+    }
+
+    /// Returns `true` when this participant holds CMS host/moderator privileges
+    /// (authenticated non-guest member or explicit host/moderation permission flags).
+    pub fn has_host_privileges(&self) -> bool {
+        !self.guest
+            || self.is_host
+            || self.can_mute_others
+            || self.can_remove_others
+            || self.can_admit_others
     }
 }
 

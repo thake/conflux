@@ -256,17 +256,25 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
 
     let bob_rx_audio = Arc::new(AtomicU64::new(0));
     let bob_rx_video = Arc::new(AtomicU64::new(0));
+    let bob_video_by_mid: Arc<Mutex<std::collections::HashMap<String, u64>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let bob_ended_mids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let bra = Arc::clone(&bob_rx_audio);
     let brv = Arc::clone(&bob_rx_video);
+    let bvm = Arc::clone(&bob_video_by_mid);
+    let bem = Arc::clone(&bob_ended_mids);
     let tb_media = tokio::spawn(async move {
         while let Ok(sample) = bridge_b.inbound_rx.recv().await {
-            if !sample.ended {
+            if sample.ended {
+                bem.lock().await.push(sample.mid);
+            } else {
                 match sample.kind {
                     WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => {
                         bra.fetch_add(1, Ordering::Relaxed);
                     }
                     WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
                         brv.fetch_add(1, Ordering::Relaxed);
+                        *bvm.lock().await.entry(sample.mid).or_insert(0) += 1;
                     }
                 }
             }
@@ -358,6 +366,73 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
         .await;
     println!(
         "[JITSI-LIVE][J4] PASS: Live Opus + 3-layer SIM Simulcast VP8 + TWCC BWE + Colibri ReceiverVideoConstraints routed through Docker JVB!"
+    );
+
+    // J4b. Simultaneous outbound Camera + Screen Share via Jingle `source-add` / `source-remove`!
+    let _ = bridge_a
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+            active: true,
+            width: 1280,
+            height: 720,
+            has_audio: false,
+        })
+        .await;
+    let alice_screen = WebRtcVideoSender::start_with_codec(
+        VideoSource::TestPattern,
+        bridge_a.outbound_tx.clone(),
+        WebRtcMediaKind::ScreenVideo,
+        VideoCodec::Vp8,
+        None,
+        None,
+        1280,
+        720,
+        15,
+    )
+    .expect("[J4b] Alice simultaneous ScreenVideo sender");
+    alice_screen.set_keyframe_flag(Arc::clone(&bridge_a.screen_keyframe_requested));
+
+    let dual_ok = wait_for(12, || async {
+        let map = bob_video_by_mid.lock().await;
+        map.values().filter(|&&c| c >= 3).count() >= 2
+    })
+    .await;
+    let dual_snapshot = bob_video_by_mid.lock().await.clone();
+    println!(
+        "[JITSI-LIVE][J4b] Bob concurrent inbound video tracks via JVB (cam + screen): {dual_snapshot:?}"
+    );
+    assert!(
+        dual_ok,
+        "[J4b] Expected Bob to receive 2 concurrent video tracks (camera + simultaneous screen share) via live Docker JVB, got {dual_snapshot:?}"
+    );
+
+    // Stop screen share -> Jingle source-remove -> Bob receives ended tombstone while webcam continues!
+    drop(alice_screen);
+    let _ = bridge_a
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+            active: false,
+            width: 0,
+            height: 0,
+            has_audio: false,
+        })
+        .await;
+    let ended_ok = wait_for(8, || async { !bob_ended_mids.lock().await.is_empty() }).await;
+    assert!(
+        ended_ok,
+        "[J4b] Expected Bob to receive video_ended tombstone after Jitsi screen share source-remove"
+    );
+    let cam_before = bob_rx_video.load(Ordering::Relaxed);
+    let cam_continues = wait_for(6, || async {
+        bob_rx_video.load(Ordering::Relaxed) >= cam_before + 5
+    })
+    .await;
+    assert!(
+        cam_continues,
+        "[J4b] Expected Alice's webcam stream to keep flowing uninterrupted after stopping screen share"
+    );
+    println!(
+        "[JITSI-LIVE][J4b] PASS: Simultaneous outbound Camera + Screen Share (`source-add`/`source-remove`) verified live on Docker JVB!"
     );
 
     // J5. Moderator mute & clean leave

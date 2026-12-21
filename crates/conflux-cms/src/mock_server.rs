@@ -68,6 +68,8 @@ pub struct MockCmsConfig {
     pub reject_sdp_answer: bool,
     /// Optional TURN relay server descriptors returned in `POST /api/join` `"turnServers"`.
     pub turn_servers: Vec<Value>,
+    /// If `true`, mark the joining participant as a non-guest CMS host with full moderation rights.
+    pub join_as_host: bool,
     /// Optional custom WebRTC SDP offer -> answer handler (for real `str0m` loopback).
     pub offer_handler: Option<OfferAnswerHandler>,
 }
@@ -81,6 +83,7 @@ struct MockCmsState {
     received_offers: Mutex<Vec<String>>,
     received_selections: Mutex<Vec<Value>>,
     received_chats: Mutex<Vec<String>>,
+    received_moderation_ops: Mutex<Vec<(String, String, Value)>>,
     next_server_req_id: AtomicU64,
 }
 
@@ -101,6 +104,7 @@ impl MockCmsServer {
             received_offers: Mutex::new(Vec::new()),
             received_selections: Mutex::new(Vec::new()),
             received_chats: Mutex::new(Vec::new()),
+            received_moderation_ops: Mutex::new(Vec::new()),
             next_server_req_id: AtomicU64::new(1000),
         });
 
@@ -153,6 +157,14 @@ impl MockCmsServer {
 
     pub async fn received_chats(&self) -> Vec<String> {
         self.state.received_chats.lock().await.clone()
+    }
+
+    pub async fn received_moderation_ops(&self) -> Vec<(String, String, Value)> {
+        self.state.received_moderation_ops.lock().await.clone()
+    }
+
+    pub fn remote_participant_guid(&self) -> &str {
+        &self.state.remote_guid
     }
 }
 
@@ -398,6 +410,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
 
     let mut self_audio_muted = false;
     let mut self_hand_status = "lowered".to_string();
+    let self_is_host = state.cfg.join_as_host;
     let push_self = |muted: bool, hand: &str| {
         Value::String(
             json!({
@@ -410,7 +423,11 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
                 "speaking": false,
                 "sharing": false,
                 "awaitingActivation": false,
-                "guest": true,
+                "guest": !self_is_host,
+                "isHost": self_is_host,
+                "canMuteOthers": self_is_host,
+                "canRemoveOthers": self_is_host,
+                "canAdmitOthers": self_is_host,
                 "handStatus": hand,
                 "state": "connected"
             })
@@ -645,6 +662,63 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
                             )
                             .await;
                         }
+                    }
+                    ("PUT", p) if p.starts_with("/api/call/participants/") => {
+                        let target_guid = p.trim_start_matches("/api/call/participants/");
+                        let payload = data.cloned().unwrap_or(Value::Null);
+                        state
+                            .received_moderation_ops
+                            .lock()
+                            .await
+                            .push(("PUT".into(), p.to_string(), payload.clone()));
+                        if target_guid == state.remote_guid {
+                            let muted = payload
+                                .get("audioMuted")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let important = payload
+                                .get("isImportant")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let awaiting = payload
+                                .get("awaitingActivation")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let updated = Value::String(
+                                json!({
+                                    "displayName": "CMS Remote Presenter",
+                                    "uri": "presenter@cms.mock",
+                                    "audioMuted": muted,
+                                    "audioBlocked": false,
+                                    "videoBlocked": false,
+                                    "audioOnly": false,
+                                    "speaking": !muted,
+                                    "sharing": false,
+                                    "awaitingActivation": awaiting,
+                                    "guest": false,
+                                    "isImportant": important,
+                                    "handStatus": "lowered",
+                                    "state": "connected"
+                                })
+                                .to_string(),
+                            );
+                            let _ = send_push(&mut sink, &state, "PUT", p, updated).await;
+                        }
+                    }
+                    ("DELETE", p) if p.starts_with("/api/call/participants/") => {
+                        state
+                            .received_moderation_ops
+                            .lock()
+                            .await
+                            .push(("DELETE".into(), p.to_string(), Value::Null));
+                        let _ = send_push(&mut sink, &state, "DELETE", p, Value::Null).await;
+                    }
+                    ("PUT", "/api/call/info/") | ("PUT", "/api/call/info") => {
+                        state.received_moderation_ops.lock().await.push((
+                            "PUT".into(),
+                            path.to_string(),
+                            data.cloned().unwrap_or(Value::Null),
+                        ));
                     }
                     ("POST", "/api/call/messageBoard") => {
                         if let Some(body) = data.and_then(|d| d.get("body")).and_then(Value::as_str) {

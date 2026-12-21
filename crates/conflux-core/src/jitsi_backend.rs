@@ -11,10 +11,11 @@ use crate::protocol::{
 use crate::resilience::ResilientOutboundPump;
 use async_trait::async_trait;
 use conflux_jitsi::{
-    JingleSsrc, JingleSsrcGroup, JingleStanza, JitsiBreakoutRoom, JitsiClient, JitsiEvent,
-    JitsiMeetingUrl, JitsiParticipant, JitsiPoll, JitsiState, UnifiedPlanRemoteTrack,
-    build_colibri_receiver_constraints, jingle_to_unified_plan_sdp_with_simulcast,
-    parse_colibri_sender_constraints, sdp_answer_to_jingle_accept,
+    JITSI_LOCAL_SCREEN_MID, JingleSsrc, JingleSsrcGroup, JingleStanza, JitsiBreakoutRoom,
+    JitsiClient, JitsiEvent, JitsiMeetingUrl, JitsiParticipant, JitsiPoll, JitsiState,
+    UnifiedPlanRemoteTrack, build_colibri_receiver_constraints, build_jingle_source_stanza,
+    extract_sdp_section_ssrcs, jingle_to_unified_plan_sdp_full, parse_colibri_sender_constraints,
+    sdp_answer_to_jingle_accept,
 };
 use conflux_media::hwaccel::VideoCodec;
 use conflux_media::webrtc::{WebRtcHandle, WebRtcInboundSample, WebRtcMediaKind, WebRtcPeer};
@@ -440,6 +441,7 @@ struct JingleMediaCtx {
     colibri_tx: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     colibri_task: Arc<Mutex<Option<AbortOnDrop>>>,
     bridge_keyframe_flag: Arc<AtomicBool>,
+    bridge_screen_keyframe_flag: Arc<AtomicBool>,
     quality: Arc<AdaptiveVideoQuality>,
     sfu_subscribed_mask: Arc<AtomicU8>,
     codec_tx: tokio::sync::watch::Sender<VideoCodec>,
@@ -483,8 +485,12 @@ pub(crate) fn apply_jitsi_sender_video_constraints(
     );
 }
 
-async fn accept_jingle_offer(ctx: &JingleMediaCtx, offer: &JingleStanza) -> CoreResult<()> {
-    let offer_sdp = jingle_to_unified_plan_sdp_with_simulcast(offer, &[], &ctx.simulcast_rids);
+async fn accept_jingle_offer(
+    ctx: &JingleMediaCtx,
+    offer: &JingleStanza,
+    local_screen: Option<bool>,
+) -> CoreResult<()> {
+    let offer_sdp = jingle_to_unified_plan_sdp_full(offer, &[], &ctx.simulcast_rids, local_screen);
     let content_summary: Vec<String> = offer
         .contents
         .iter()
@@ -568,6 +574,7 @@ async fn accept_jingle_offer(ctx: &JingleMediaCtx, offer: &JingleStanza) -> Core
 
     let mut handle = peer.start();
     let peer_kf = handle.keyframe_flag();
+    let peer_screen_kf = handle.screen_keyframe_flag();
     let mut peer_codec_rx = handle.subscribe_video_codec();
     let mut peer_sim_rx = handle.subscribe_simulcast_rids();
     let _ = ctx.codec_tx.send(*peer_codec_rx.borrow());
@@ -588,6 +595,7 @@ async fn accept_jingle_offer(ctx: &JingleMediaCtx, offer: &JingleStanza) -> Core
     let mid_map = Arc::clone(&ctx.mid_to_owner);
     let client_lbl = ctx.client.clone();
     let bridge_kf = Arc::clone(&ctx.bridge_keyframe_flag);
+    let bridge_screen_kf = Arc::clone(&ctx.bridge_screen_keyframe_flag);
     let quality_dc = Arc::clone(&ctx.quality);
     let mask_dc = Arc::clone(&ctx.sfu_subscribed_mask);
     let codec_tx_bg = ctx.codec_tx.clone();
@@ -599,6 +607,9 @@ async fn accept_jingle_offer(ctx: &JingleMediaCtx, offer: &JingleStanza) -> Core
                 _ = kf_iv.tick() => {
                     if peer_kf.swap(false, Ordering::Relaxed) {
                         bridge_kf.store(true, Ordering::Relaxed);
+                    }
+                    if peer_screen_kf.swap(false, Ordering::Relaxed) {
+                        bridge_screen_kf.store(true, Ordering::Relaxed);
                     }
                 }
                 Ok(()) = peer_codec_rx.changed() => {
@@ -655,6 +666,7 @@ async fn apply_jingle_source_add(
     mid_to_owner: &Arc<Mutex<HashMap<String, String>>>,
     active_peer: &Arc<Mutex<Option<JitsiActivePeer>>>,
     simulcast_rids: &[&str],
+    local_screen: Option<bool>,
 ) {
     let Some(base) = base_offer.lock().await.clone() else {
         return;
@@ -748,7 +760,7 @@ async fn apply_jingle_source_add(
     if !changed {
         return;
     }
-    let reoffer_sdp = jingle_to_unified_plan_sdp_with_simulcast(&base, &tracks, simulcast_rids);
+    let reoffer_sdp = jingle_to_unified_plan_sdp_full(&base, &tracks, simulcast_rids, local_screen);
     let track_count = tracks.iter().filter(|t| t.active).count();
     drop(owner_map);
     drop(tracks);
@@ -768,6 +780,7 @@ async fn apply_jingle_source_add(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_jingle_source_remove(
     src_rem: &JingleStanza,
     base_offer: &Arc<Mutex<Option<JingleStanza>>>,
@@ -776,6 +789,7 @@ async fn apply_jingle_source_remove(
     inbound_tx: &broadcast::Sender<WebRtcInboundSample>,
     active_peer: &Arc<Mutex<Option<JitsiActivePeer>>>,
     simulcast_rids: &[&str],
+    local_screen: Option<bool>,
 ) {
     let removed_ssrcs: std::collections::HashSet<&str> = src_rem
         .contents
@@ -807,7 +821,7 @@ async fn apply_jingle_source_remove(
     if deactivated.is_empty() {
         return;
     }
-    let reoffer_sdp = jingle_to_unified_plan_sdp_with_simulcast(&base, &tracks, simulcast_rids);
+    let reoffer_sdp = jingle_to_unified_plan_sdp_full(&base, &tracks, simulcast_rids, local_screen);
     drop(owner_map);
     drop(tracks);
 
@@ -823,6 +837,7 @@ async fn apply_jingle_source_remove(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn deactivate_tracks_for_participant(
     nick: &str,
     base_offer: &Arc<Mutex<Option<JingleStanza>>>,
@@ -831,6 +846,7 @@ async fn deactivate_tracks_for_participant(
     inbound_tx: &broadcast::Sender<WebRtcInboundSample>,
     active_peer: &Arc<Mutex<Option<JitsiActivePeer>>>,
     simulcast_rids: &[&str],
+    local_screen: Option<bool>,
 ) {
     let mut owner_map = mid_to_owner.lock().await;
     let gone_mids: std::collections::HashSet<String> = owner_map
@@ -856,11 +872,10 @@ async fn deactivate_tracks_for_participant(
             }
         }
     }
-    let reoffer_sdp = base_offer
-        .lock()
-        .await
-        .as_ref()
-        .map(|base| jingle_to_unified_plan_sdp_with_simulcast(base, &tracks, simulcast_rids));
+    let reoffer_sdp =
+        base_offer.lock().await.as_ref().map(|base| {
+            jingle_to_unified_plan_sdp_full(base, &tracks, simulcast_rids, local_screen)
+        });
     drop(tracks);
     drop(owner_map);
 
@@ -1007,8 +1022,15 @@ impl MeetingBackend for JitsiBackend {
 
         let mut jrx = self.client.subscribe();
         let base_offer: Arc<Mutex<Option<JingleStanza>>> = Arc::new(Mutex::new(None));
+        let base_offer_ctrl = Arc::clone(&base_offer);
         let remote_tracks: Arc<Mutex<Vec<UnifiedPlanRemoteTrack>>> =
             Arc::new(Mutex::new(Vec::new()));
+        let remote_tracks_ctrl = Arc::clone(&remote_tracks);
+        // Tracks secondary local outbound screen share slot (`None` = not yet created,
+        // `Some((active, ssrcs, groups))` = created & bound to `JITSI_LOCAL_SCREEN_MID`).
+        type LocalScreenSlot = Option<(bool, Vec<JingleSsrc>, Vec<JingleSsrcGroup>)>;
+        let local_screen_slot: Arc<Mutex<LocalScreenSlot>> = Arc::new(Mutex::new(None));
+        let local_screen_ctrl = Arc::clone(&local_screen_slot);
         let mid_to_owner: Arc<Mutex<HashMap<String, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let mid_to_owner_ctrl = Arc::clone(&mid_to_owner);
@@ -1017,6 +1039,7 @@ impl MeetingBackend for JitsiBackend {
         let colibri_task: Arc<Mutex<Option<AbortOnDrop>>> = Arc::new(Mutex::new(None));
         let colibri_task_ctrl = Arc::clone(&colibri_task);
         let keyframe_requested = Arc::new(AtomicBool::new(false));
+        let screen_keyframe_requested = Arc::new(AtomicBool::new(false));
         let quality = Arc::new(AdaptiveVideoQuality::new(
             AdaptiveBitrateConfig::webrtc_camera(),
         ));
@@ -1028,6 +1051,7 @@ impl MeetingBackend for JitsiBackend {
         } else {
             vec!["q", "f"]
         };
+        let simulcast_rids_ctrl = simulcast_rids.clone();
         let e2ee = conflux_media::global_frame_cryptor(conflux_media::JITSI_E2EE_SALT);
         let media_ctx = JingleMediaCtx {
             client: self.client.clone(),
@@ -1039,6 +1063,7 @@ impl MeetingBackend for JitsiBackend {
             colibri_tx: Arc::clone(&colibri_tx),
             colibri_task: Arc::clone(&colibri_task),
             bridge_keyframe_flag: Arc::clone(&keyframe_requested),
+            bridge_screen_keyframe_flag: Arc::clone(&screen_keyframe_requested),
             quality: Arc::clone(&quality),
             sfu_subscribed_mask: Arc::clone(&sfu_subscribed_simulcast_mask),
             codec_tx,
@@ -1047,10 +1072,11 @@ impl MeetingBackend for JitsiBackend {
             e2ee: e2ee.clone(),
         };
 
-        // If Jicofo already sent `session-initiate` before start_webrtc_media was invoked, accept it now!
+        // Pre-allocate `JITSI_LOCAL_SCREEN_MID` as `a=inactive` from the very first offer so its
+        // RFC 8829 m-line index stays fixed even after remote `source-add` tracks are appended.
         if let Some(existing_offer) = self.client.last_jingle_offer().await {
             *base_offer.lock().await = Some(existing_offer.clone());
-            if let Err(e) = accept_jingle_offer(&media_ctx, &existing_offer).await {
+            if let Err(e) = accept_jingle_offer(&media_ctx, &existing_offer, Some(false)).await {
                 warn!(error = %e, "Initial Jitsi Jingle session-initiate accept failed");
             } else {
                 for sa in self.client.pending_source_adds().await {
@@ -1061,6 +1087,7 @@ impl MeetingBackend for JitsiBackend {
                         &mid_to_owner,
                         &media_ctx.active_peer,
                         &media_ctx.simulcast_rids,
+                        Some(false),
                     )
                     .await;
                 }
@@ -1082,12 +1109,20 @@ impl MeetingBackend for JitsiBackend {
                     JitsiEvent::JingleOffer(offer) => {
                         *base_offer.lock().await = Some(offer.clone());
                         remote_tracks.lock().await.clear();
+                        *local_screen_slot.lock().await = None;
                         media_ctx.mid_to_owner.lock().await.clear();
-                        if let Err(e) = accept_jingle_offer(&media_ctx, &offer).await {
+                        if let Err(e) = accept_jingle_offer(&media_ctx, &offer, Some(false)).await {
                             warn!(error = %e, "Jitsi Jingle session-initiate accept failed");
                         }
                     }
                     JitsiEvent::JingleSourceAdd(src_add) => {
+                        let ls = Some(
+                            local_screen_slot
+                                .lock()
+                                .await
+                                .as_ref()
+                                .is_some_and(|(a, _, _)| *a),
+                        );
                         apply_jingle_source_add(
                             &src_add,
                             &base_offer,
@@ -1095,10 +1130,18 @@ impl MeetingBackend for JitsiBackend {
                             &media_ctx.mid_to_owner,
                             &media_ctx.active_peer,
                             &media_ctx.simulcast_rids,
+                            ls,
                         )
                         .await;
                     }
                     JitsiEvent::JingleSourceRemove(src_rem) => {
+                        let ls = Some(
+                            local_screen_slot
+                                .lock()
+                                .await
+                                .as_ref()
+                                .is_some_and(|(a, _, _)| *a),
+                        );
                         apply_jingle_source_remove(
                             &src_rem,
                             &base_offer,
@@ -1107,10 +1150,18 @@ impl MeetingBackend for JitsiBackend {
                             &media_ctx.inbound_tx,
                             &media_ctx.active_peer,
                             &media_ctx.simulcast_rids,
+                            ls,
                         )
                         .await;
                     }
                     JitsiEvent::ParticipantLeft { nick } => {
+                        let ls = Some(
+                            local_screen_slot
+                                .lock()
+                                .await
+                                .as_ref()
+                                .is_some_and(|(a, _, _)| *a),
+                        );
                         deactivate_tracks_for_participant(
                             &nick,
                             &base_offer,
@@ -1119,6 +1170,7 @@ impl MeetingBackend for JitsiBackend {
                             &media_ctx.inbound_tx,
                             &media_ctx.active_peer,
                             &media_ctx.simulcast_rids,
+                            ls,
                         )
                         .await;
                     }
@@ -1147,16 +1199,149 @@ impl MeetingBackend for JitsiBackend {
         let ctrl_task = tokio::spawn(async move {
             let mut close_tx = Some(close_tx);
             let mut viewports_by_mid: HashMap<String, (u32, bool, u8)> = HashMap::new();
+            let mut cam_active = false;
+            let mut screen_active = false;
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     WebRtcMediaCommand::SetMicMuted(muted) => {
                         let _ = client_ctrl.set_audio_muted(muted).await;
                     }
                     WebRtcMediaCommand::SetCameraActive { active, .. } => {
-                        let _ = client_ctrl.set_video_muted(!active).await;
+                        cam_active = active;
+                        let _ = client_ctrl
+                            .set_video_muted(!(cam_active || screen_active))
+                            .await;
                     }
                     WebRtcMediaCommand::SetScreenShareActive { active, .. } => {
-                        let _ = client_ctrl.set_video_muted(!active).await;
+                        screen_active = active;
+                        let _ = client_ctrl
+                            .set_video_muted(!(cam_active || screen_active))
+                            .await;
+                        let base_opt = base_offer_ctrl.lock().await.clone();
+                        if let Some(base) = base_opt {
+                            if active {
+                                let tracks_snap = remote_tracks_ctrl.lock().await.clone();
+                                let reoffer_sdp = jingle_to_unified_plan_sdp_full(
+                                    &base,
+                                    &tracks_snap,
+                                    &simulcast_rids_ctrl,
+                                    Some(true),
+                                );
+                                let ans_res =
+                                    if let Some(peer) = active_peer_ctrl.lock().await.as_ref() {
+                                        peer.handle.accept_reoffer(reoffer_sdp).await
+                                    } else {
+                                        Err(conflux_media::MediaError::Pipeline(
+                                            "No active Jitsi WebRTC peer".into(),
+                                        ))
+                                    };
+                                match ans_res {
+                                    Ok(ans_sdp) => {
+                                        let (ssrcs, groups) = extract_sdp_section_ssrcs(
+                                            &ans_sdp,
+                                            JITSI_LOCAL_SCREEN_MID,
+                                        );
+                                        if !ssrcs.is_empty() {
+                                            let our_jid = client_ctrl.local_jid().await;
+                                            let ep_id = base
+                                                .to
+                                                .rsplit('/')
+                                                .next()
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or("local");
+                                            let source_name = format!("{ep_id}-v1");
+                                            let iq_id = format!(
+                                                "src-add-{}",
+                                                uuid::Uuid::new_v4().simple()
+                                            );
+                                            let msid = format!("conflux-screen-{ep_id} screen0");
+                                            let xml = build_jingle_source_stanza(
+                                                "source-add",
+                                                &iq_id,
+                                                &base,
+                                                &our_jid,
+                                                &ssrcs,
+                                                &groups,
+                                                Some(&msid),
+                                                Some(&source_name),
+                                                Some("desktop"),
+                                            );
+                                            *local_screen_ctrl.lock().await =
+                                                Some((true, ssrcs.clone(), groups));
+                                            if let Err(e) = client_ctrl.send_jingle_xml(xml).await {
+                                                warn!(
+                                                    error = %e,
+                                                    "Failed to send Jitsi screen share source-add IQ"
+                                                );
+                                            } else {
+                                                info!(
+                                                    ssrc_count = ssrcs.len(),
+                                                    "Advertised simultaneous Jitsi screen share track via Jingle source-add"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        warn!(
+                                            error = %e,
+                                            "Failed to negotiate secondary Jitsi screen share m-section"
+                                        );
+                                    }
+                                }
+                            } else {
+                                let prev = {
+                                    let mut guard = local_screen_ctrl.lock().await;
+                                    match guard.take() {
+                                        Some((true, ssrcs, groups)) => {
+                                            *guard = Some((false, Vec::new(), Vec::new()));
+                                            Some((ssrcs, groups))
+                                        }
+                                        other => {
+                                            *guard = other;
+                                            None
+                                        }
+                                    }
+                                };
+                                if let Some((ssrcs, groups)) = prev {
+                                    let our_jid = client_ctrl.local_jid().await;
+                                    let ep_id = base
+                                        .to
+                                        .rsplit('/')
+                                        .next()
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("local");
+                                    let source_name = format!("{ep_id}-v1");
+                                    let iq_id =
+                                        format!("src-rem-{}", uuid::Uuid::new_v4().simple());
+                                    let msid = format!("conflux-screen-{ep_id} screen0");
+                                    let xml = build_jingle_source_stanza(
+                                        "source-remove",
+                                        &iq_id,
+                                        &base,
+                                        &our_jid,
+                                        &ssrcs,
+                                        &groups,
+                                        Some(&msid),
+                                        Some(&source_name),
+                                        Some("desktop"),
+                                    );
+                                    let _ = client_ctrl.send_jingle_xml(xml).await;
+                                    let tracks_snap = remote_tracks_ctrl.lock().await.clone();
+                                    let reoffer_sdp = jingle_to_unified_plan_sdp_full(
+                                        &base,
+                                        &tracks_snap,
+                                        &simulcast_rids_ctrl,
+                                        Some(false),
+                                    );
+                                    if let Some(peer) = active_peer_ctrl.lock().await.as_ref() {
+                                        let _ = peer.handle.accept_reoffer(reoffer_sdp).await;
+                                    }
+                                    info!(
+                                        "Stopped Jitsi screen share via Jingle source-remove (webcam kept active)"
+                                    );
+                                }
+                            }
+                        }
                     }
                     WebRtcMediaCommand::SetRemoteVideoViewport {
                         mid,
@@ -1224,7 +1409,7 @@ impl MeetingBackend for JitsiBackend {
             speakers_rx,
             cmd_tx,
             keyframe_requested,
-            screen_keyframe_requested: Arc::new(AtomicBool::new(false)),
+            screen_keyframe_requested,
             quality,
             negotiated_video_codec: codec_rx,
             negotiated_simulcast_rids: sim_rx,
@@ -1322,6 +1507,7 @@ mod tests {
                 &mid_to_owner,
                 &active_peer,
                 &["q", "h", "f"],
+                None,
             )
             .await;
 
@@ -1335,6 +1521,7 @@ mod tests {
                 &inbound_tx,
                 &active_peer,
                 &["q", "h", "f"],
+                None,
             )
             .await;
         }
@@ -1382,6 +1569,7 @@ mod tests {
             &mid_to_owner,
             &active_peer,
             &["q", "h", "f"],
+            None,
         )
         .await;
         assert_eq!(

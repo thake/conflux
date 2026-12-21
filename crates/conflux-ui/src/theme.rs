@@ -337,10 +337,57 @@ pub(crate) fn load_app_css() {
             background-color: #22c55e;
         }
         .rooms-section-title {
-            font-size: 10px;
-            font-weight: 700;
-            letter-spacing: 0.5px;
-            opacity: 0.65;
+            font-size: 12px;
+            font-weight: 600;
+            opacity: 0.72;
+        }
+        .help-protocol-card {
+            background-color: rgba(255, 255, 255, 0.04);
+            border: 1px solid rgba(255, 255, 255, 0.09);
+            border-radius: 10px;
+            padding: 10px 12px;
+        }
+        .conflux-light .help-protocol-card {
+            background-color: #f8fafc;
+            border-color: rgba(0, 0, 0, 0.10);
+        }
+        .help-example-url {
+            font-family: monospace;
+            font-size: 11px;
+            color: #60a5fa;
+        }
+        .conflux-light .help-example-url {
+            color: #1d4ed8;
+        }
+        .settings-sidebar {
+            background-color: #161820;
+            padding: 8px 6px;
+        }
+        .settings-nav-row {
+            border-radius: 8px;
+            margin: 2px 4px;
+            color: #d1d5db;
+        }
+        .settings-nav-row:hover {
+            background-color: rgba(255, 255, 255, 0.06);
+        }
+        .settings-nav-row:selected {
+            background-color: rgba(59, 130, 246, 0.22);
+            color: #ffffff;
+            font-weight: 600;
+        }
+        .conflux-light .settings-sidebar {
+            background-color: #f3f4f6;
+        }
+        .conflux-light .settings-nav-row {
+            color: #1f2937;
+        }
+        .conflux-light .settings-nav-row:hover {
+            background-color: rgba(0, 0, 0, 0.05);
+        }
+        .conflux-light .settings-nav-row:selected {
+            background-color: rgba(37, 99, 235, 0.14);
+            color: #1d4ed8;
         }
         .room-row {
             background-color: rgba(127, 127, 127, 0.06);
@@ -370,9 +417,9 @@ pub(crate) fn load_app_css() {
             color: #1d4ed8;
             border: 1px solid rgba(37, 99, 235, 0.28);
             border-radius: 999px;
-            padding: 0 7px;
-            min-height: 18px;
-            font-size: 10px;
+            padding: 1px 8px;
+            min-height: 20px;
+            font-size: 11px;
             font-weight: 600;
             box-shadow: none;
         }
@@ -751,10 +798,10 @@ pub(crate) fn load_app_css() {
         }
         window.presenter-window button.presenter-mode-btn {
             background-image: none;
-            font-size: 10.5px;
+            font-size: 11px;
             font-weight: 600;
-            padding: 1px 7px;
-            min-height: 18px;
+            padding: 1px 8px;
+            min-height: 20px;
             min-width: 0;
             margin: 0;
             border-radius: 5px;
@@ -781,7 +828,7 @@ pub(crate) fn load_app_css() {
             color: #ffffff;
         }
         .presenter-title {
-            font-size: 11.5px;
+            font-size: 12px;
             font-weight: 600;
             color: #f4f4f5;
         }

@@ -6,18 +6,21 @@ use crate::config::{
     NotificationSettings, ShortcutSettings, UserSettings, extract_host_key, parse_tags,
     redact_url_secrets, suggest_room_name,
 };
-use crate::i18n::{Language, language_dropdown_options, tr};
+use crate::i18n::{Language, tr};
 use crate::meeting_view::MeetingView;
 use crate::prejoin_view::{
-    LobbyView, PreJoinView, RoomListAction, SaveRoomDialog, refresh_recent_meetings_popover,
+    LobbyView, PassphraseMode, PreJoinView, RoomListAction, SaveRoomDialog, append_passcode_to_url,
+    detect_url_passphrase_mode, error_requests_passcode, refresh_recent_meetings_popover,
     refresh_rooms_list,
 };
 use crate::presentation::{clear_slide_pixbuf_cache, render_presentation_slide_texture};
+use crate::settings_dialog::SettingsDialog;
 use crate::shortcuts::{
     ShortcutAction, assign_binding_resolving_conflicts, format_binding, matches_binding,
     matches_key_only,
 };
-use crate::snapshot_demo::{capture_window_snapshot, load_demo_portrait, make_demo_screen_texture};
+use crate::snapshot_demo::capture_window_snapshot;
+use crate::snapshots::{SnapshotWidgets, spawn_snapshot_capture};
 use crate::stage::{rebuild_stage, sync_popout_window};
 use crate::state::{
     BreakoutTimerEntry, LayoutMode, MediaState, RemoteTileData, UiMsg, format_breakout_countdown,
@@ -26,6 +29,10 @@ use crate::state::{
 use crate::theme::{
     AppearanceMode, DockStyle, StatusKind, apply_appearance, load_app_css, set_dock_btn_state,
     set_header_status, set_self_pip_speaking,
+};
+use crate::ui_helpers::{
+    ChatRecipientList, attach_moderator_menu, dispatch_notification, format_compact_protocol_badge,
+    format_participant_status_label, sync_chat_recipient_dropdown,
 };
 use conflux_core::{
     BreakoutController, ConferenceEvent, ConferenceState, CreateBreakoutRoomsRequest,
@@ -49,9 +56,9 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, DropDown, Entry,
-    EventControllerKey, HeaderBar, Label, MenuButton, Orientation, Popover, ProgressBar, Separator,
-    Stack, StackTransitionType, StringList, TextView,
+    Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, Entry, EventControllerKey,
+    HeaderBar, Label, MenuButton, Orientation, Popover, Separator, Stack, StackTransitionType,
+    TextView,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -59,67 +66,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{error, info};
-
-/// Dispatches a configurable sound chime and/or Freedesktop desktop notification according
-/// to the user's [`NotificationSettings`] and current window focus state.
-fn dispatch_notification(
-    app: &Application,
-    window: &ApplicationWindow,
-    media: &Rc<RefCell<MediaState>>,
-    cue: NotificationSound,
-    notif_id: &str,
-    title: &str,
-    body: &str,
-) {
-    let (persist, spk, cfg) = {
-        let m = media.borrow();
-        (
-            m.persist_settings,
-            m.selected_speaker.clone(),
-            m.settings.notifications.clone(),
-        )
-    };
-    let event_enabled = match cue {
-        NotificationSound::Chat => cfg.on_chat,
-        NotificationSound::ParticipantJoined | NotificationSound::ParticipantLeft => {
-            cfg.on_participant_join_leave
-        }
-        NotificationSound::HandRaised => cfg.on_hand_raised,
-        NotificationSound::LobbyAdmitted => cfg.on_lobby_event,
-        NotificationSound::ConnectionAlert => cfg.on_connection_change,
-    };
-    if !event_enabled {
-        return;
-    }
-    if cfg.only_when_unfocused && window.is_active() {
-        return;
-    }
-    // Always record into `notification_test_log` (capped at 64 entries) so headless GTK4 E2E
-    // tests can verify per-event notification & focus-guard filtering without OS popups!
-    {
-        let mut m = media.borrow_mut();
-        if m.notification_test_log.len() >= 64 {
-            m.notification_test_log.remove(0);
-        }
-        m.notification_test_log.push(format!(
-            "{notif_id}:sound={}:desktop={}",
-            cfg.sound_enabled, cfg.desktop_enabled
-        ));
-    }
-    if !persist {
-        return;
-    }
-    if cfg.sound_enabled {
-        play_sound_cue(spk.as_deref(), cue);
-    }
-    if cfg.desktop_enabled {
-        let notif = gio::Notification::new(title);
-        if !body.is_empty() {
-            notif.set_body(Some(body));
-        }
-        app.send_notification(Some(notif_id), &notif);
-    }
-}
 
 pub fn build_ui(
     app: &Application,
@@ -153,528 +99,66 @@ pub fn build_ui(
     let header = HeaderBar::new();
     header.add_css_class("compact-header");
 
-    // Proper Settings Dialog Window (Audio & Video | Background | Breakouts | Shortcuts | Notifications)
-    let settings_window = gtk4::Window::builder()
-        .title(format!("{} — Conflux", tr("settings.title")))
-        .transient_for(&window)
-        .destroy_with_parent(true)
-        .default_width(580)
-        .default_height(620)
-        .resizable(false)
-        .hide_on_close(true)
-        .build();
-    let settings_stack = Stack::builder()
-        .transition_type(StackTransitionType::Crossfade)
-        .build();
-    let settings_switcher = gtk4::StackSwitcher::builder()
-        .stack(&settings_stack)
-        .build();
-    let settings_header = HeaderBar::builder()
-        .title_widget(&settings_switcher)
-        .show_title_buttons(true)
-        .build();
-    settings_window.set_titlebar(Some(&settings_header));
-    settings_window.set_child(Some(&settings_stack));
-    let capturing_shortcut: Rc<RefCell<Option<ShortcutAction>>> = Rc::new(RefCell::new(None));
-
-    let devices_box = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(10)
-        .margin_top(18)
-        .margin_bottom(18)
-        .margin_start(20)
-        .margin_end(20)
-        .build();
-
-    let all_devices = conflux_media::list_devices();
-    let mic_devices: Vec<_> = all_devices
-        .iter()
-        .filter(|d| d.device_class.contains("Audio/Source"))
-        .cloned()
-        .collect();
-    let speaker_devices: Vec<_> = all_devices
-        .iter()
-        .filter(|d| d.device_class.contains("Audio/Sink"))
-        .cloned()
-        .collect();
-    let camera_devices: Vec<_> = all_devices
-        .iter()
-        .filter(|d| d.device_class.contains("Video/Source"))
-        .cloned()
-        .collect();
-
-    let build_device_dropdown = |label_text: &str, devs: &[conflux_media::MediaDeviceInfo]| {
-        let mut names = vec![tr("settings.language_auto")];
-        let mut targets: Vec<Option<String>> = vec![None];
-        for d in devs {
-            names.push(d.display_name.clone());
-            targets.push(d.target_object.clone());
-        }
-        let strs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-        let dd = DropDown::new(Some(StringList::new(&strs)), gtk4::Expression::NONE);
-        dd.set_selected(0);
-        let lbl = Label::builder().label(label_text).xalign(0.0).build();
-        devices_box.append(&lbl);
-        devices_box.append(&dd);
-        (dd, targets)
-    };
-
-    let (mic_dropdown, mic_targets) =
-        build_device_dropdown(&tr("settings.microphone"), &mic_devices);
-    let (speaker_dropdown, speaker_targets) =
-        build_device_dropdown(&tr("settings.speaker"), &speaker_devices);
-    let (camera_dropdown, camera_targets) =
-        build_device_dropdown(&tr("settings.camera"), &camera_devices);
-
-    // Language & Appearance row (System Default + 8 locales | System + Dark Calls / Always Dark / Always Light)
-    let lang_opts = language_dropdown_options();
-    let lang_labels: Vec<&str> = lang_opts.iter().map(|(_, lbl)| lbl.as_str()).collect();
-    let lang_codes: Vec<&'static str> = lang_opts.iter().map(|(code, _)| *code).collect();
-    let lang_dropdown = DropDown::new(Some(StringList::new(&lang_labels)), gtk4::Expression::NONE);
-    let initial_lang_idx = lang_codes
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case(&loaded_settings.language))
-        .unwrap_or(0) as u32;
-    lang_dropdown.set_selected(initial_lang_idx);
-    let lang_lbl = Label::builder()
-        .label(tr("settings.language"))
-        .xalign(0.0)
-        .build();
-    let lang_col = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(4)
-        .hexpand(true)
-        .build();
-    lang_col.append(&lang_lbl);
-    lang_col.append(&lang_dropdown);
-
-    let appearance_modes = [
-        AppearanceMode::Dark,
-        AppearanceMode::Light,
-        AppearanceMode::Auto,
-    ];
-    let appearance_labels = [
-        tr("settings.appearance_dark"),
-        tr("settings.appearance_light"),
-        tr("settings.appearance_system"),
-    ];
-    let appearance_refs: Vec<&str> = appearance_labels.iter().map(String::as_str).collect();
-    let appearance_dropdown = DropDown::new(
-        Some(StringList::new(&appearance_refs)),
-        gtk4::Expression::NONE,
-    );
+    // GNOME Settings-style Preferences Dialog (sidebar navigation with 6 categorized pages)
+    let settings_dlg = SettingsDialog::new(&window, &loaded_settings);
     let initial_appearance = AppearanceMode::from_key(&loaded_settings.appearance);
-    let initial_appearance_idx = appearance_modes
-        .iter()
-        .position(|m| *m == initial_appearance)
-        .unwrap_or(0) as u32;
-    appearance_dropdown.set_selected(initial_appearance_idx);
-    let appearance_lbl = Label::builder()
-        .label(tr("settings.appearance"))
-        .xalign(0.0)
-        .build();
-    let appearance_col = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(4)
-        .hexpand(true)
-        .build();
-    appearance_col.append(&appearance_lbl);
-    appearance_col.append(&appearance_dropdown);
-
-    let lang_appearance_row = GtkBox::new(Orientation::Horizontal, 12);
-    lang_appearance_row.append(&lang_col);
-    lang_appearance_row.append(&appearance_col);
-
-    let lang_restart_hint = Label::builder()
-        .label(tr("settings.language_restart_hint"))
-        .xalign(0.0)
-        .wrap(true)
-        .visible(false)
-        .css_classes(["dim-label", "chat-time"])
-        .build();
-    devices_box.append(&lang_appearance_row);
-    devices_box.append(&lang_restart_hint);
-
-    // Restore persisted device selections if still present; otherwise fall back to System Default
-    let select_saved =
-        |dd: &DropDown, targets: &[Option<String>], saved: Option<&str>| -> Option<String> {
-            if let Some(target) = saved
-                && let Some(pos) = targets.iter().position(|t| t.as_deref() == Some(target))
-            {
-                dd.set_selected(pos as u32);
-                return Some(target.to_string());
-            }
-            None
-        };
-    let initial_selected_mic = select_saved(
-        &mic_dropdown,
-        &mic_targets,
-        loaded_settings.selected_mic.as_deref(),
-    );
-    let initial_selected_speaker = select_saved(
-        &speaker_dropdown,
-        &speaker_targets,
-        loaded_settings.selected_speaker.as_deref(),
-    );
-    let initial_selected_camera = select_saved(
-        &camera_dropdown,
-        &camera_targets,
-        loaded_settings.selected_camera.as_deref(),
-    );
-
-    let bg_page = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(10)
-        .margin_top(18)
-        .margin_bottom(18)
-        .margin_start(20)
-        .margin_end(20)
-        .build();
-    let bg_heading = Label::builder()
-        .label(tr("settings.bg_heading"))
-        .css_classes(["heading"])
-        .xalign(0.0)
-        .build();
-    let bg_desc = Label::builder()
-        .label(tr("settings.bg_desc"))
-        .css_classes(["dim-label"])
-        .wrap(true)
-        .xalign(0.0)
-        .margin_bottom(4)
-        .build();
-    let initial_bg_effect = BackgroundEffect::from_key(&loaded_settings.background_effect);
-    let bg_off_radio = CheckButton::with_label(&tr("settings.bg_off"));
-    let bg_soft_radio = CheckButton::builder()
-        .label(tr("settings.bg_soft"))
-        .group(&bg_off_radio)
-        .build();
-    let bg_strong_radio = CheckButton::builder()
-        .label(tr("settings.bg_strong"))
-        .group(&bg_off_radio)
-        .build();
-    let bg_office_radio = CheckButton::builder()
-        .label(tr("settings.bg_office"))
-        .group(&bg_off_radio)
-        .build();
-    let bg_studio_radio = CheckButton::builder()
-        .label(tr("settings.bg_studio"))
-        .group(&bg_off_radio)
-        .build();
-    let bg_grad_radio = CheckButton::builder()
-        .label(tr("settings.bg_gradient"))
-        .group(&bg_off_radio)
-        .build();
-    let bg_custom_row = GtkBox::new(Orientation::Horizontal, 10);
-    let bg_custom_radio = CheckButton::builder()
-        .label(tr("settings.bg_custom"))
-        .group(&bg_off_radio)
-        .hexpand(true)
-        .build();
-    let bg_browse_btn = Button::builder()
-        .label(tr("settings.bg_choose"))
-        .tooltip_text("Choose a virtual background image (PNG / JPEG / WebP)")
-        .build();
-    bg_custom_row.append(&bg_custom_radio);
-    bg_custom_row.append(&bg_browse_btn);
-    match initial_bg_effect {
-        BackgroundEffect::Off => bg_off_radio.set_active(true),
-        BackgroundEffect::SoftBlur => bg_soft_radio.set_active(true),
-        BackgroundEffect::StrongBlur => bg_strong_radio.set_active(true),
-        BackgroundEffect::Preset(BackgroundPreset::ModernOffice) => {
-            bg_office_radio.set_active(true);
-        }
-        BackgroundEffect::Preset(BackgroundPreset::WarmStudio) => bg_studio_radio.set_active(true),
-        BackgroundEffect::Preset(BackgroundPreset::MinimalGradient) => {
-            bg_grad_radio.set_active(true);
-        }
-        BackgroundEffect::Image(_) => bg_custom_radio.set_active(true),
-    }
-    bg_page.append(&bg_heading);
-    bg_page.append(&bg_desc);
-    bg_page.append(&bg_off_radio);
-    bg_page.append(&bg_soft_radio);
-    bg_page.append(&bg_strong_radio);
-    bg_page.append(&Separator::new(Orientation::Horizontal));
-    bg_page.append(&bg_office_radio);
-    bg_page.append(&bg_studio_radio);
-    bg_page.append(&bg_grad_radio);
-    bg_page.append(&bg_custom_row);
-
-    let mic_level_lbl = Label::builder()
-        .label(tr("settings.mic_level"))
-        .xalign(0.0)
-        .margin_top(4)
-        .build();
-    let mic_level_bar = ProgressBar::builder().fraction(0.0).hexpand(true).build();
-    let audio_test_row = GtkBox::new(Orientation::Horizontal, 8);
-    let test_mic_btn = Button::builder()
-        .label(tr("settings.test_mic"))
-        .hexpand(true)
-        .build();
-    let test_speaker_btn = Button::builder()
-        .label(tr("settings.test_speaker"))
-        .hexpand(true)
-        .build();
-    audio_test_row.append(&test_mic_btn);
-    audio_test_row.append(&test_speaker_btn);
-
-    let presenter_companion_check = CheckButton::with_label(&tr("settings.presenter_on_share"));
-    presenter_companion_check.set_active(loaded_settings.presenter_window_on_share);
-    presenter_companion_check.set_tooltip_text(Some(&tr("settings.presenter_on_share_tooltip")));
-
-    let share_screen_audio_check = CheckButton::with_label(&tr("settings.share_screen_audio"));
-    share_screen_audio_check.set_active(loaded_settings.share_screen_audio);
-    share_screen_audio_check.set_tooltip_text(Some(&tr("settings.share_screen_audio_tooltip")));
-
-    let simulcast_check = CheckButton::with_label(&tr("settings.simulcast_enabled"));
-    simulcast_check.set_active(loaded_settings.simulcast_enabled);
-    simulcast_check.set_tooltip_text(Some(&tr("settings.simulcast_enabled_tooltip")));
-
-    let cam_res_lbl = Label::builder()
-        .label(tr("settings.camera_resolution"))
-        .xalign(0.0)
-        .build();
-    let cam_res_presets = conflux_media::CameraResolutionPreset::ALL;
-    let cam_res_labels = [
-        "360p (640×360 · 20 fps)",
-        "480p (640×480 · 24 fps)",
-        "720p HD (1280×720 · 30 fps)",
-        "1080p Full HD (1920×1080 · 30 fps)",
-    ];
-    let cam_res_dropdown = DropDown::from_strings(&cam_res_labels);
-    let initial_cam_res = conflux_media::camera_resolution_preset();
-    let initial_cam_res_idx = cam_res_presets
-        .iter()
-        .position(|p| *p == initial_cam_res)
-        .unwrap_or(2) as u32;
-    cam_res_dropdown.set_selected(initial_cam_res_idx);
-    cam_res_dropdown.set_tooltip_text(Some(&tr("settings.camera_resolution_tooltip")));
-
-    // Protocol-independent Audio Processing controls (AI Studio DeepFilterNet3 default!)
-    let ns_lbl = Label::builder()
-        .label(tr("settings.noise_suppression"))
-        .xalign(0.0)
-        .build();
-    let ns_modes = [
-        NoiseSuppressionMode::AiStudio,
-        NoiseSuppressionMode::AiFast,
-        NoiseSuppressionMode::Standard,
-        NoiseSuppressionMode::Off,
-    ];
-    let ns_labels = [
-        tr("settings.ns_ai_studio"),
-        tr("settings.ns_ai_fast"),
-        tr("settings.ns_standard"),
-        tr("settings.ns_off"),
-    ];
-    let ns_label_refs: Vec<&str> = ns_labels.iter().map(String::as_str).collect();
-    let ns_dropdown = DropDown::from_strings(&ns_label_refs);
-    let initial_audio_dsp = loaded_settings.audio_processing_config();
-    let initial_ns_idx = ns_modes
-        .iter()
-        .position(|&m| m == initial_audio_dsp.noise_suppression)
-        .unwrap_or(0);
-    ns_dropdown.set_selected(initial_ns_idx as u32);
-
-    let audio_dsp_checks_row = GtkBox::new(Orientation::Horizontal, 16);
-    let aec_check = CheckButton::with_label(&tr("settings.echo_cancellation"));
-    aec_check.set_active(initial_audio_dsp.echo_cancellation);
-    let agc_check = CheckButton::with_label(&tr("settings.auto_gain_control"));
-    agc_check.set_active(initial_audio_dsp.auto_gain_control);
-    audio_dsp_checks_row.append(&aec_check);
-    audio_dsp_checks_row.append(&agc_check);
-
-    let hw_force_off = conflux_media::is_hw_accel_force_disabled();
-    let hw_accel_check = CheckButton::with_label(&tr("settings.hardware_acceleration"));
-    hw_accel_check.set_active(!hw_force_off && loaded_settings.hardware_acceleration);
-    hw_accel_check.set_sensitive(!hw_force_off);
-    hw_accel_check.set_tooltip_text(Some(&tr("settings.hardware_acceleration_tooltip")));
-    let hw_accel_hint = Label::builder()
-        .label(format!("GPU: {}", conflux_media::active_summary_label()))
-        .xalign(0.0)
-        .css_classes(["dim-label", "chat-time"])
-        .build();
-
-    let test_video_btn = Button::with_label(&tr("settings.test_video"));
-    devices_box.append(&Separator::new(Orientation::Horizontal));
-    devices_box.append(&ns_lbl);
-    devices_box.append(&ns_dropdown);
-    devices_box.append(&audio_dsp_checks_row);
-    devices_box.append(&Separator::new(Orientation::Horizontal));
-    devices_box.append(&hw_accel_check);
-    devices_box.append(&hw_accel_hint);
-    devices_box.append(&cam_res_lbl);
-    devices_box.append(&cam_res_dropdown);
-    devices_box.append(&simulcast_check);
-    devices_box.append(&presenter_companion_check);
-    devices_box.append(&share_screen_audio_check);
-    devices_box.append(&Separator::new(Orientation::Horizontal));
-    devices_box.append(&mic_level_lbl);
-    devices_box.append(&mic_level_bar);
-    devices_box.append(&audio_test_row);
-    devices_box.append(&test_video_btn);
-
-    // Breakouts settings tab (default room count & duration in minutes)
-    let breakouts_settings_box = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(12)
-        .margin_top(18)
-        .margin_bottom(18)
-        .margin_start(20)
-        .margin_end(20)
-        .build();
-    let br_rooms_row = GtkBox::new(Orientation::Horizontal, 10);
-    let br_rooms_lbl = Label::builder()
-        .label(tr("settings.breakout_rooms"))
-        .xalign(0.0)
-        .hexpand(true)
-        .build();
-    let settings_br_rooms_spin = gtk4::SpinButton::with_range(1.0, 24.0, 1.0);
-    settings_br_rooms_spin.set_value(f64::from(
-        loaded_settings.breakout_default_rooms.clamp(1, 24),
-    ));
-    br_rooms_row.append(&br_rooms_lbl);
-    br_rooms_row.append(&settings_br_rooms_spin);
-
-    let br_duration_row = GtkBox::new(Orientation::Horizontal, 10);
-    let br_duration_lbl = Label::builder()
-        .label(tr("settings.breakout_minutes"))
-        .xalign(0.0)
-        .hexpand(true)
-        .build();
-    let settings_br_duration_spin = gtk4::SpinButton::with_range(1.0, 180.0, 1.0);
-    settings_br_duration_spin.set_value(f64::from(
-        loaded_settings.breakout_default_minutes.clamp(1, 180),
-    ));
-    br_duration_row.append(&br_duration_lbl);
-    br_duration_row.append(&settings_br_duration_spin);
-
-    let br_settings_hint = Label::builder()
-        .label(tr("settings.breakout_hint"))
-        .wrap(true)
-        .xalign(0.0)
-        .css_classes(["dim-label", "chat-time"])
-        .build();
-    breakouts_settings_box.append(&br_rooms_row);
-    breakouts_settings_box.append(&br_duration_row);
-    breakouts_settings_box.append(&br_settings_hint);
-
-    // Shortcuts settings tab (industry-standard configurable keybindings + conflict resolution)
-    let shortcuts_box = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(10)
-        .margin_top(18)
-        .margin_bottom(18)
-        .margin_start(20)
-        .margin_end(20)
-        .build();
-    let shortcuts_heading = Label::builder()
-        .label(tr("shortcuts.heading"))
-        .xalign(0.0)
-        .css_classes(["title-4"])
-        .build();
-    let shortcuts_hint = Label::builder()
-        .label(tr("shortcuts.hint"))
-        .wrap(true)
-        .xalign(0.0)
-        .css_classes(["dim-label", "chat-time"])
-        .build();
-    shortcuts_box.append(&shortcuts_heading);
-    shortcuts_box.append(&shortcuts_hint);
-    let mut shortcut_buttons: Vec<(ShortcutAction, Button)> = Vec::new();
-    for action in ShortcutAction::ALL {
-        let row = GtkBox::new(Orientation::Horizontal, 10);
-        let lbl = Label::builder()
-            .label(tr(action.i18n_key()))
-            .xalign(0.0)
-            .hexpand(true)
-            .build();
-        let cur = action.get(&loaded_settings.shortcuts);
-        let btn_text = if cur.is_empty() {
-            tr("shortcuts.disabled")
-        } else {
-            cur.to_string()
-        };
-        let btn = Button::builder()
-            .label(&btn_text)
-            .width_request(140)
-            .build();
-        row.append(&lbl);
-        row.append(&btn);
-        shortcuts_box.append(&row);
-        shortcut_buttons.push((action, btn));
-    }
-    let shortcuts_reset_btn = Button::with_label(&tr("shortcuts.reset"));
-    shortcuts_box.append(&Separator::new(Orientation::Horizontal));
-    shortcuts_box.append(&shortcuts_reset_btn);
-
-    // Notifications settings tab (configurable sounds + desktop alerts + per-event toggles)
-    let notifications_box = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(10)
-        .margin_top(18)
-        .margin_bottom(18)
-        .margin_start(20)
-        .margin_end(20)
-        .build();
-    let notif_heading = Label::builder()
-        .label(tr("notifications.heading"))
-        .xalign(0.0)
-        .css_classes(["title-4"])
-        .build();
-    let notif_sound_check = CheckButton::with_label(&tr("notifications.sound_enabled"));
-    notif_sound_check.set_active(loaded_settings.notifications.sound_enabled);
-    let notif_desktop_check = CheckButton::with_label(&tr("notifications.desktop_enabled"));
-    notif_desktop_check.set_active(loaded_settings.notifications.desktop_enabled);
-    let notif_unfocused_check = CheckButton::with_label(&tr("notifications.only_unfocused"));
-    notif_unfocused_check.set_active(loaded_settings.notifications.only_when_unfocused);
-    let notif_events_lbl = Label::builder()
-        .label(tr("notifications.events_heading"))
-        .xalign(0.0)
-        .css_classes(["dim-label"])
-        .build();
-    let notif_chat_check = CheckButton::with_label(&tr("notifications.on_chat"));
-    notif_chat_check.set_active(loaded_settings.notifications.on_chat);
-    let notif_join_check = CheckButton::with_label(&tr("notifications.on_join_leave"));
-    notif_join_check.set_active(loaded_settings.notifications.on_participant_join_leave);
-    let notif_hand_check = CheckButton::with_label(&tr("notifications.on_hand_raised"));
-    notif_hand_check.set_active(loaded_settings.notifications.on_hand_raised);
-    let notif_lobby_check = CheckButton::with_label(&tr("notifications.on_lobby"));
-    notif_lobby_check.set_active(loaded_settings.notifications.on_lobby_event);
-    let notif_conn_check = CheckButton::with_label(&tr("notifications.on_connection"));
-    notif_conn_check.set_active(loaded_settings.notifications.on_connection_change);
-    let notif_test_btn = Button::with_label(&tr("notifications.test_sound"));
-    notifications_box.append(&notif_heading);
-    notifications_box.append(&notif_sound_check);
-    notifications_box.append(&notif_desktop_check);
-    notifications_box.append(&notif_unfocused_check);
-    notifications_box.append(&Separator::new(Orientation::Horizontal));
-    notifications_box.append(&notif_events_lbl);
-    notifications_box.append(&notif_chat_check);
-    notifications_box.append(&notif_join_check);
-    notifications_box.append(&notif_hand_check);
-    notifications_box.append(&notif_lobby_check);
-    notifications_box.append(&notif_conn_check);
-    notifications_box.append(&Separator::new(Orientation::Horizontal));
-    notifications_box.append(&notif_test_btn);
-
-    settings_stack.add_titled(&devices_box, Some("devices"), &tr("settings.tab_av"));
-    settings_stack.add_titled(&bg_page, Some("background"), &tr("settings.tab_background"));
-    settings_stack.add_titled(
-        &breakouts_settings_box,
-        Some("breakouts"),
-        &tr("settings.tab_breakouts"),
-    );
-    settings_stack.add_titled(
-        &shortcuts_box,
-        Some("shortcuts"),
-        &tr("settings.tab_shortcuts"),
-    );
-    settings_stack.add_titled(
-        &notifications_box,
-        Some("notifications"),
-        &tr("settings.tab_notifications"),
-    );
+    let SettingsDialog {
+        window: settings_window,
+        stack: settings_stack,
+        sidebar_list: _settings_sidebar_list,
+        mic_dropdown,
+        mic_targets,
+        speaker_dropdown,
+        speaker_targets,
+        camera_dropdown,
+        camera_targets,
+        initial_selected_mic,
+        initial_selected_speaker,
+        initial_selected_camera,
+        lang_dropdown,
+        lang_codes,
+        lang_restart_hint,
+        appearance_dropdown,
+        appearance_modes,
+        initial_bg_effect,
+        bg_off_radio,
+        bg_soft_radio,
+        bg_strong_radio,
+        bg_office_radio,
+        bg_studio_radio,
+        bg_grad_radio,
+        bg_custom_radio,
+        bg_browse_btn,
+        mic_level_bar,
+        test_mic_btn,
+        test_speaker_btn,
+        test_video_btn,
+        presenter_companion_check,
+        share_screen_audio_check,
+        simulcast_check,
+        cam_res_dropdown,
+        ns_dropdown,
+        ns_modes,
+        initial_audio_dsp,
+        aec_check,
+        agc_check,
+        hw_accel_check,
+        hw_accel_hint,
+        settings_br_rooms_spin,
+        settings_br_duration_spin,
+        shortcut_buttons,
+        shortcuts_reset_btn,
+        notif_sound_check,
+        notif_desktop_check,
+        notif_unfocused_check,
+        notif_chat_check,
+        notif_join_check,
+        notif_hand_check,
+        notif_lobby_check,
+        notif_conn_check,
+        notif_test_btn,
+    } = settings_dlg;
+    let capturing_shortcut: Rc<RefCell<Option<ShortcutAction>>> = Rc::new(RefCell::new(None));
 
     let devices_btn = Button::builder()
         .icon_name("preferences-system-symbolic")
@@ -913,11 +397,14 @@ pub fn build_ui(
         prejoin_devices_btn,
         url_entry,
         save_room_btn,
+        link_help_btn,
         recent_box,
         recent_btn,
         recent_popover,
         name_entry,
         host_name_hint,
+        passphrase_box,
+        passphrase_label,
         e2ee_entry,
         e2ee_active_hint,
         probe_btn,
@@ -927,6 +414,9 @@ pub fn build_ui(
         rooms_list,
         ..
     } = prejoin;
+    let active_passphrase_mode: Rc<std::cell::Cell<PassphraseMode>> = Rc::new(
+        std::cell::Cell::new(detect_url_passphrase_mode(&url_entry.text())),
+    );
     let save_room_dialog = SaveRoomDialog::new(&window);
     let editing_room_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
@@ -1163,6 +653,8 @@ pub fn build_ui(
         breakout_timers: Vec::new(),
         breakout_active_name: None,
         breakout_active_deadline: None,
+        inhibit_cookie: None,
+        inhibit_active: false,
     }));
     {
         let sidebar_pw = sidebar.clone();
@@ -1965,11 +1457,21 @@ pub fn build_ui(
         });
     }
 
-    // Pre-join "Green Room" quick controls: Device Settings button, Mic Test meter, Background Effect dropdown, E2EE passphrase
+    // Pre-join "Green Room" quick controls: Device Settings button opens Audio page; Link Help opens Help page
     {
         let sw_prejoin = settings_window.clone();
+        let st_prejoin = settings_stack.clone();
         prejoin_devices_btn.connect_clicked(move |_| {
+            st_prejoin.set_visible_child_name("audio");
             sw_prejoin.present();
+        });
+    }
+    {
+        let sw_help = settings_window.clone();
+        let st_help = settings_stack.clone();
+        link_help_btn.connect_clicked(move |_| {
+            st_help.set_visible_child_name("help");
+            sw_help.present();
         });
     }
     {
@@ -2038,16 +1540,24 @@ pub fn build_ui(
     }
     {
         let hint_c = e2ee_active_hint.clone();
+        let mode_c = Rc::clone(&active_passphrase_mode);
         e2ee_entry.connect_changed(move |entry| {
             let txt = entry.text();
             let active = !txt.trim().is_empty();
-            conflux_media::set_global_e2ee_passphrase(if active {
-                Some(txt.to_string())
+            if mode_c.get() == PassphraseMode::Passcode {
+                conflux_media::set_global_e2ee_passphrase(None);
+                hint_c.set_visible(false);
             } else {
-                None
-            });
-            hint_c.set_visible(active);
+                conflux_media::set_global_e2ee_passphrase(if active {
+                    Some(txt.to_string())
+                } else {
+                    None
+                });
+                hint_c.set_visible(active);
+            }
         });
+        let join_act_pp = join_btn.clone();
+        e2ee_entry.connect_activate(move |_| join_act_pp.emit_clicked());
     }
 
     // Appearance selector live switching (System + Dark Calls | Always Dark | Always Light)
@@ -2108,10 +1618,41 @@ pub fn build_ui(
                 host_hint_h.set_visible(false);
             }
         };
+        // Auto-detect whether the entered URL needs an E2EE passphrase; hide the passphrase box
+        // cleanly when switching to a normal link that does not require one.
+        let pp_box_u = passphrase_box.clone();
+        let pp_lbl_u = passphrase_label.clone();
+        let pp_entry_u = e2ee_entry.clone();
+        let pp_hint_u = e2ee_active_hint.clone();
+        let pp_mode_u = Rc::clone(&active_passphrase_mode);
+        let apply_url_passphrase_detection = move |raw_url: &str| {
+            let detected = detect_url_passphrase_mode(raw_url);
+            match detected {
+                PassphraseMode::E2ee => {
+                    pp_mode_u.set(PassphraseMode::E2ee);
+                    pp_lbl_u.set_text(&tr("prejoin.e2ee_passphrase"));
+                    pp_entry_u.set_placeholder_text(Some(&tr("prejoin.e2ee_placeholder")));
+                    pp_hint_u.set_text(&format!("🔒 {}", tr("prejoin.e2ee_detected_hint")));
+                    pp_hint_u.set_visible(true);
+                    pp_box_u.set_visible(true);
+                }
+                PassphraseMode::None => {
+                    pp_mode_u.set(PassphraseMode::None);
+                    pp_entry_u.set_text("");
+                    conflux_media::set_global_e2ee_passphrase(None);
+                    pp_hint_u.set_visible(false);
+                    pp_box_u.set_visible(false);
+                }
+                PassphraseMode::Passcode => {}
+            }
+        };
         // Check initial URL on startup too
         apply_host_name(&url_entry.text());
+        apply_url_passphrase_detection(&url_entry.text());
         url_entry.connect_changed(move |e| {
-            apply_host_name(&e.text());
+            let txt = e.text();
+            apply_host_name(&txt);
+            apply_url_passphrase_detection(&txt);
         });
     }
     // UX Fix #6: Hide the "Display name recalled for <host>" badge if the user edits the name away
@@ -3222,6 +2763,11 @@ pub fn build_ui(
         let status_dot = status_dot.clone();
         let status_badge = status_badge.clone();
         let join_status = join_status.clone();
+        let passphrase_box_for_loop = passphrase_box.clone();
+        let passphrase_label_for_loop = passphrase_label.clone();
+        let e2ee_entry_for_loop = e2ee_entry.clone();
+        let e2ee_hint_for_loop = e2ee_active_hint.clone();
+        let passphrase_mode_for_loop = Rc::clone(&active_passphrase_mode);
         let lobby_label = lobby_label.clone();
         let participants_list = participants_list.clone();
         let chat_list = chat_list.clone();
@@ -3310,6 +2856,7 @@ pub fn build_ui(
                                   layout_b: &MenuButton| {
                 let (popout_to_close, pw_to_hide) = {
                     let mut m = media.borrow_mut();
+                    m.release_call_inhibit(&app_for_quit);
                     m.audio = None;
                     m.srtp_audio = None;
                     m.srtp_video_tx = None;
@@ -3617,6 +3164,7 @@ pub fn build_ui(
                                 layout_btn_for_loop.set_visible(true);
                                 {
                                     let mut m = media.borrow_mut();
+                                    m.acquire_call_inhibit(&app_for_quit, &window_for_loop);
                                     m.prejoin_video = None;
                                     m.mic_monitor = None;
                                     if m.connected_since.is_none() {
@@ -3660,6 +3208,7 @@ pub fn build_ui(
                                 protocol_badge_for_loop.set_visible(false);
                                 breakout_banner_for_loop.set_visible(false);
                                 join_status.set_text(&format!("Entry denied: {reason}"));
+                                join_status.set_visible(true);
                                 set_header_status(
                                     &status_pill,
                                     &status_dot,
@@ -3713,6 +3262,7 @@ pub fn build_ui(
                                 protocol_badge_for_loop.set_visible(false);
                                 breakout_banner_for_loop.set_visible(false);
                                 join_status.set_text(&format!("Connection failed: {err}"));
+                                join_status.set_visible(true);
                                 set_header_status(
                                     &status_pill,
                                     &status_dot,
@@ -4487,9 +4037,13 @@ pub fn build_ui(
                             }
                         }
                     },
-                    UiMsg::ProbeResult(Ok(summary)) => join_status.set_text(&summary),
+                    UiMsg::ProbeResult(Ok(summary)) => {
+                        join_status.set_text(&summary);
+                        join_status.set_visible(true);
+                    }
                     UiMsg::ProbeResult(Err(err)) => {
                         join_status.set_text(&format!("Probe failed: {err}"));
+                        join_status.set_visible(true);
                     }
                     UiMsg::JoinError(err) => {
                         stack.set_visible_child_name("join");
@@ -4510,7 +4064,19 @@ pub fn build_ui(
                             "Error",
                             &err,
                         );
-                        join_status.set_text(&format!("Join failed: {err}"));
+                        if error_requests_passcode(&err) {
+                            passphrase_mode_for_loop.set(PassphraseMode::Passcode);
+                            passphrase_label_for_loop.set_text(&tr("prejoin.passcode_required"));
+                            e2ee_entry_for_loop
+                                .set_placeholder_text(Some(&tr("prejoin.passcode_placeholder")));
+                            e2ee_hint_for_loop.set_visible(false);
+                            passphrase_box_for_loop.set_visible(true);
+                            e2ee_entry_for_loop.grab_focus();
+                            join_status.set_text(&tr("prejoin.passcode_detected_hint"));
+                        } else {
+                            join_status.set_text(&format!("Join failed: {err}"));
+                        }
+                        join_status.set_visible(true);
                     }
                     UiMsg::MediaStatus(text) => {
                         media.borrow_mut().last_media_detail = text.clone();
@@ -5637,6 +5203,7 @@ pub fn build_ui(
                             MeetingState::Connected => {
                                 let was_lobby = {
                                     let mut m = media.borrow_mut();
+                                    m.acquire_call_inhibit(&app_for_quit, &window_for_loop);
                                     let was_in_lobby =
                                         stack.visible_child_name().as_deref() == Some("lobby");
                                     m.prejoin_video = None;
@@ -5781,6 +5348,7 @@ pub fn build_ui(
                                     &reason,
                                 );
                                 join_status.set_text(&format!("Lobby denied: {reason}"));
+                                join_status.set_visible(true);
                                 stack.set_visible_child_name("join");
                             }
                             MeetingState::Left => {
@@ -5829,6 +5397,7 @@ pub fn build_ui(
                                 );
                                 join_status
                                     .set_text("Connection lost — click Join Now to reconnect.");
+                                join_status.set_visible(true);
                                 stack.set_visible_child_name("join");
                             }
                         },
@@ -6649,6 +6218,7 @@ pub fn build_ui(
             let url = url_entry.text().to_string();
             if url.trim().is_empty() {
                 join_status_p.set_text("Please enter a meeting link first.");
+                join_status_p.set_visible(true);
                 url_entry.grab_focus();
                 return;
             }
@@ -6714,27 +6284,35 @@ pub fn build_ui(
         let name_entry = name_entry.clone();
         let join_status_j = join_status.clone();
         let e2ee_entry_j = e2ee_entry.clone();
+        let passphrase_mode_j = Rc::clone(&active_passphrase_mode);
         let prejoin_mic_test_j = prejoin_mic_test_btn.clone();
         let prejoin_mic_bar_j = prejoin_mic_bar.clone();
         let rebuild_rooms_j = Rc::clone(&rebuild_rooms);
         let media_join = Rc::clone(&media);
         let tx = ui_tx.clone();
         join_btn.connect_clicked(move |_| {
-            let url = url_entry.text().to_string();
-            if url.trim().is_empty() {
+            let raw_url = url_entry.text().to_string();
+            if raw_url.trim().is_empty() {
                 join_status_j.set_text("Please enter a meeting link first.");
+                join_status_j.set_visible(true);
                 url_entry.grab_focus();
                 return;
             }
             join_status_j.set_text(&tr("app.status.joining"));
+            join_status_j.set_visible(true);
             session_gen_join.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let name = name_entry.text().to_string();
-            let e2ee_pass = e2ee_entry_j.text();
-            conflux_media::set_global_e2ee_passphrase(if e2ee_pass.trim().is_empty() {
-                None
+            let entered_secret = e2ee_entry_j.text();
+            let (url, e2ee_opt) = if passphrase_mode_j.get() == PassphraseMode::Passcode
+                && !entered_secret.trim().is_empty()
+            {
+                (append_passcode_to_url(&raw_url, &entered_secret), None)
+            } else if !entered_secret.trim().is_empty() {
+                (raw_url.clone(), Some(entered_secret.to_string()))
             } else {
-                Some(e2ee_pass.to_string())
-            });
+                (raw_url.clone(), None)
+            };
+            conflux_media::set_global_e2ee_passphrase(e2ee_opt);
             prejoin_mic_test_j.set_label(&tr("prejoin.mic_test"));
             prejoin_mic_bar_j.set_fraction(0.0);
             let safe_url = redact_url_secrets(&url);
@@ -7739,6 +7317,7 @@ pub fn build_ui(
         let show_sidebar_leave = show_sidebar_check.clone();
         let wb_draw_bar_leave = whiteboard_draw_bar.clone();
         let wb_draw_toggle_leave = wb_draw_toggle_btn.clone();
+        let app_leave = app.clone();
         let rt = Arc::clone(&rt);
         let media = Rc::clone(&media);
         let stack = stack.clone();
@@ -7838,6 +7417,7 @@ pub fn build_ui(
             );
             let (popout_to_close, pw_to_hide) = {
                 let mut m = media.borrow_mut();
+                m.release_call_inhibit(&app_leave);
                 m.audio = None;
                 m.srtp_audio = None;
                 m.srtp_video_tx = None;
@@ -8037,6 +7617,7 @@ pub fn build_ui(
         let nice_close = Arc::clone(&nice_ice);
         let settings_win_close = settings_window.clone();
         let ui_tx_close = ui_tx.clone();
+        let app_close = app.clone();
         let rt = Arc::clone(&rt);
         let media = Rc::clone(&media);
         window.connect_close_request(move |_| {
@@ -8046,6 +7627,7 @@ pub fn build_ui(
             clear_slide_pixbuf_cache();
             let (popout_to_close, pw_to_destroy) = {
                 let mut m = media.borrow_mut();
+                m.release_call_inhibit(&app_close);
                 m.audio = None;
                 m.srtp_audio = None;
                 m.srtp_video_tx = None;
@@ -8167,12 +7749,14 @@ pub fn build_ui(
         let bg_office_t = bg_office_radio.clone();
         let appearance_dd_t = appearance_dropdown.clone();
         let prejoin_bg_dd_t = prejoin_bg_dropdown.clone();
+        let passphrase_box_t = passphrase_box.clone();
         let e2ee_entry_t = e2ee_entry.clone();
         let e2ee_hint_t = e2ee_active_hint.clone();
         let diag_hud_chk_t = diagnostics_hud_check.clone();
         let diag_hud_t = diagnostics_hud.clone();
         let diag_hud_close_t = diagnostics_hud_close_btn.clone();
         let url_entry_t = url_entry.clone();
+        let link_help_btn_t = link_help_btn.clone();
         let name_entry_t = name_entry.clone();
         let host_hint_t = host_name_hint.clone();
         let save_room_btn_t = save_room_btn.clone();
@@ -8270,8 +7854,48 @@ pub fn build_ui(
             if !settings_window_t.is_visible() {
                 fail("Settings dialog did not become visible after clicking gear button");
             }
-            if settings_stack_t.visible_child_name().as_deref() != Some("devices") {
-                fail("Settings dialog did not default to Audio & Video tab");
+            if settings_stack_t.visible_child_name().as_deref() != Some("general") {
+                fail("Settings dialog did not default to General page in GNOME sidebar");
+            }
+            // Verify GNOME sidebar switches cleanly across Audio & Video pages too
+            settings_stack_t.set_visible_child_name("audio");
+            tick().await;
+            if settings_stack_t.visible_child_name().as_deref() != Some("audio") {
+                fail("Settings dialog failed to switch to Audio page");
+            }
+            settings_stack_t.set_visible_child_name("video");
+            tick().await;
+            if settings_stack_t.visible_child_name().as_deref() != Some("video") {
+                fail("Settings dialog failed to switch to Video & Sharing page");
+            }
+            settings_stack_t.set_visible_child_name("general");
+            tick().await;
+            // Verify Link Help button opens the per-product Meeting Links help page
+            link_help_btn_t.emit_clicked();
+            tick().await;
+            if settings_stack_t.visible_child_name().as_deref() != Some("help") {
+                fail(
+                    "Link Help button did not navigate Settings dialog to Meeting Links help page",
+                );
+            }
+            settings_stack_t.set_visible_child_name("general");
+            tick().await;
+            // Verify Presenter Companion Minimal <-> 2nd Monitor expanded mode toggle
+            if let Some(pw) = media_t.borrow().presenter_window.clone() {
+                {
+                    let m = media_t.borrow();
+                    pw.set_expanded(true, &m);
+                }
+                if !pw.is_expanded() {
+                    fail("Presenter Companion failed to enter 2nd-Monitor expanded mode");
+                }
+                {
+                    let m = media_t.borrow();
+                    pw.set_expanded(false, &m);
+                }
+                if pw.is_expanded() {
+                    fail("Presenter Companion failed to return to Minimal mode");
+                }
             }
             // Live Appearance switching: Dark -> Light -> Dark across all windows
             appearance_dd_t.set_selected(1); // Light
@@ -8327,6 +7951,18 @@ pub fn build_ui(
             }
             prejoin_bg_dd_t.set_selected(0);
             tick().await;
+            // Verify passphrase box is hidden by default and auto-detected when E2EE URL is entered
+            if passphrase_box_t.is_visible() {
+                fail(
+                    "Passphrase field should be hidden by default when URL does not require E2EE or passcode",
+                );
+            }
+            let saved_pre_url = url_entry_t.text().to_string();
+            url_entry_t.set_text("https://meet.jit.si/conflux-secret#e2ee");
+            tick().await;
+            if !passphrase_box_t.is_visible() {
+                fail("Passphrase field did not auto-reveal when #e2ee URL was entered");
+            }
             e2ee_entry_t.set_text("e2e-sframe-secret");
             tick().await;
             if !e2ee_hint_t.is_visible()
@@ -8334,10 +7970,10 @@ pub fn build_ui(
             {
                 fail("Green Room E2EE passphrase entry did not activate E2EE state & hint");
             }
-            e2ee_entry_t.set_text("");
+            url_entry_t.set_text(&saved_pre_url);
             tick().await;
-            if e2ee_hint_t.is_visible() || conflux_media::global_e2ee_passphrase().is_some() {
-                fail("Clearing E2EE passphrase entry did not deactivate E2EE state & hint");
+            if passphrase_box_t.is_visible() || conflux_media::global_e2ee_passphrase().is_some() {
+                fail("Switching back to non-E2EE URL did not hide & clear passphrase field");
             }
             diag_hud_chk_t.set_active(true);
             tick().await;
@@ -8659,7 +8295,7 @@ pub fn build_ui(
             notif_unfocused_t.set_active(true);
             tick().await;
 
-            settings_stack_t.set_visible_child_name("devices");
+            settings_stack_t.set_visible_child_name("general");
             settings_window_t.close();
             tick().await;
             if settings_window_t.is_visible() {
@@ -8820,6 +8456,9 @@ pub fn build_ui(
             }
 
             info!("[self-test] Step 7: Leaving meeting cleanly (while sidebar is open)...");
+            if !media_t.borrow().inhibit_active {
+                fail("Screen-sleep/suspend inhibition was not active during meeting #1");
+            }
             // Leave with sidebar open to verify Leave resets drawer & all 4 dock button states
             sidebar_dock_t.emit_clicked();
             glib::timeout_future(std::time::Duration::from_millis(80)).await;
@@ -8835,6 +8474,9 @@ pub fn build_ui(
                     "Expected stack page 'join' after leave, got {:?}",
                     stack.visible_child_name()
                 ));
+            }
+            if media_t.borrow().inhibit_active {
+                fail("Screen-sleep/suspend inhibition was not released after leaving meeting #1");
             }
             if sidebar_t.is_visible()
                 || show_sidebar_t.is_active()
@@ -8860,6 +8502,9 @@ pub fn build_ui(
             if stack.visible_child_name().as_deref() != Some("meeting") {
                 fail("2nd consecutive join in same session did not reach active meeting");
             }
+            if !media_t.borrow().inhibit_active {
+                fail("Screen-sleep/suspend inhibition was not re-acquired during meeting #2");
+            }
             leave_btn.emit_clicked();
             for _ in 0..20 {
                 glib::timeout_future(std::time::Duration::from_millis(100)).await;
@@ -8869,6 +8514,9 @@ pub fn build_ui(
             }
             if stack.visible_child_name().as_deref() != Some("join") {
                 fail("2nd leave did not return cleanly to join screen");
+            }
+            if media_t.borrow().inhibit_active {
+                fail("Screen-sleep/suspend inhibition was not released after leaving meeting #2");
             }
             info!(
                 "[self-test] All exhaustive UX click-path E2E assertions passed! Post-leave badge: {}",
@@ -11680,767 +11328,72 @@ pub fn build_ui(
     }
 
     if let Some(dir) = snapshot_dir {
-        let window_s = window.clone();
-        let settings_window_s = settings_window.clone();
-        let settings_stack_s = settings_stack.clone();
-        let bg_office_s = bg_office_radio.clone();
-        let stack_s = stack.clone();
-        let status_pill_s = status_pill.clone();
-        let status_dot_s = status_dot.clone();
-        let status_badge_s = status_badge.clone();
-        let url_entry_s = url_entry.clone();
-        let name_entry_s = name_entry.clone();
-        let prejoin_pic_s = prejoin_picture.clone();
-        let prejoin_ph_s = prejoin_placeholder.clone();
-        let prejoin_cam_s = prejoin_cam_btn.clone();
-        let prejoin_mic_bar_s = prejoin_mic_bar.clone();
-        let prejoin_bg_dd_s = prejoin_bg_dropdown.clone();
-        let host_hint_s = host_name_hint.clone();
-        let save_dlg_win_s = save_room_dialog.window.clone();
-        let save_dlg_name_s = save_room_dialog.name_entry.clone();
-        let save_dlg_url_s = save_room_dialog.url_entry.clone();
-        let save_dlg_tags_s = save_room_dialog.tags_entry.clone();
-        let rebuild_rooms_s = Rc::clone(&rebuild_rooms);
-        let participants_list_s = participants_list.clone();
-        let mod_controls_s = mod_controls_bar.clone();
-        let chat_list_s = chat_list.clone();
-        let chat_recip_row_s = chat_recipient_row.clone();
-        let typing_label_s = typing_label.clone();
-        let stage_container_s = stage_container.clone();
-        let video_picture_s = video_picture.clone();
-        let local_preview_picture_s = local_preview_picture.clone();
-        let local_preview_frame_s = local_preview_frame.clone();
-        let layout_btn_s = layout_btn.clone();
-        let gallery_btn_s = gallery_mode_btn.clone();
-        let speaker_btn_s = speaker_mode_btn.clone();
-        let top_strip_btn_s = top_strip_btn.clone();
-        let side_by_side_btn_s = side_by_side_btn.clone();
-        let focus_btn_s = focus_mode_btn.clone();
-        let show_sidebar_s = show_sidebar_check.clone();
-        let sidebar_s = sidebar.clone();
-        let sidebar_title_s = sidebar_title.clone();
-        let sidebar_stack_s = sidebar_stack.clone();
-        let chat_dock_s = sidebar_dock_btn.clone();
-        let people_dock_s = people_dock_btn.clone();
-        let mic_btn_s = mic_btn.clone();
-        let cam_btn_s = cam_btn.clone();
-        let raise_hand_s = raise_hand_btn.clone();
-        let reactions_btn_s = reactions_btn.clone();
-        let wb_draw_bar_s = whiteboard_draw_bar.clone();
-        let protocol_badge_s = protocol_badge.clone();
-        let e2ee_badge_s = e2ee_badge.clone();
-        let diag_hud_chk_s = diagnostics_hud_check.clone();
-        let diag_hud_body_s = diagnostics_hud_body.clone();
-        let breakouts_dock_s = breakouts_dock_btn.clone();
-        let breakouts_list_s = breakouts_list.clone();
-        let breakout_banner_s = breakout_active_banner.clone();
-        let breakout_label_s = breakout_active_label.clone();
-        let polls_dock_s = polls_dock_btn.clone();
-        let poll_controls_s = poll_controls_box.clone();
-        let poll_q_lbl_s = poll_question_label.clone();
-        let poll_status_s = poll_status_label.clone();
-        let poll_opts_s = poll_options_box.clone();
-        let media_s = Rc::clone(&media);
-        let app_handle = app.clone();
-
-        glib::spawn_future_local(async move {
-            let _ = std::fs::create_dir_all(&dir);
-            let wait_frame = || glib::timeout_future(std::time::Duration::from_millis(360));
-
-            let tex_anna = load_demo_portrait("anna.jpg", [36, 62, 92], [78, 168, 222]);
-            let tex_lukas = load_demo_portrait("lukas.jpg", [48, 72, 58], [108, 204, 152]);
-            let tex_marie = load_demo_portrait("marie.jpg", [78, 52, 86], [212, 134, 218]);
-            let tex_self = load_demo_portrait("felix.jpg", [58, 60, 74], [244, 182, 92]);
-            let tex_screen = make_demo_screen_texture(1280, 720);
-
-            // 1. Join Screen ("Green Room" with active camera preview, Saved & Recent Rooms, Quick Search & per-host name recall)
-            {
-                let mut m = media_s.borrow_mut();
-                m.settings.record_host_display_name(
-                    "https://bbb.contoso.example/b/weekly-arch",
-                    "Felix Wagner (Engineering)",
-                );
-                m.settings.save_room(
-                    None,
-                    "Weekly Architecture Standup",
-                    "https://bbb.contoso.example/b/weekly-arch",
-                    parse_tags("engineering, daily, bbb"),
-                );
-                m.settings.save_room(
-                    None,
-                    "MatrixRTC Design Sync",
-                    "matrix://chat.contoso.example/design-sync",
-                    parse_tags("design, e2ee, matrix"),
-                );
-                m.settings
-                    .record_recent_meeting("https://meet.jit.si/friday-coffee-chat");
-            }
-            rebuild_rooms_s();
-            url_entry_s.set_text("https://bbb.contoso.example/b/weekly-arch");
-            name_entry_s.set_text("Felix Wagner (Engineering)");
-            host_hint_s.set_text("Display name recalled for bbb.contoso.example");
-            host_hint_s.set_visible(true);
-            prejoin_mic_bar_s.set_fraction(0.42);
-            prejoin_bg_dd_s.set_selected(1);
-            prejoin_pic_s.set_paintable(Some(&tex_self));
-            prejoin_ph_s.set_visible(false);
-            set_dock_btn_state(
-                &prejoin_cam_s,
-                "camera-web-symbolic",
-                "Camera On",
-                DockStyle::Normal,
-            );
-            stack_s.set_visible_child_name("join");
-            set_header_status(
-                &status_pill_s,
-                &status_dot_s,
-                &status_badge_s,
-                StatusKind::Off,
-                "Ready",
-                "Not connected to a meeting",
-            );
-            wait_frame().await;
-            if let Err(e) = capture_window_snapshot(&window_s, &dir.join("01_join_screen.png")) {
-                error!(error = %e, "Snapshot 01 failed");
-            }
-
-            // 14. Save Conference Room Dialog (custom name + URL + optional tags)
-            save_dlg_win_s.set_title(Some(&tr("rooms.dialog_title")));
-            save_dlg_name_s.set_text("Frontend Weekly Review");
-            save_dlg_url_s.set_text("https://meet.jit.si/frontend-weekly");
-            save_dlg_tags_s.set_text("frontend, team, jitsi");
-            save_dlg_win_s.present();
-            wait_frame().await;
-            if let Err(e) =
-                capture_window_snapshot(&save_dlg_win_s, &dir.join("14_save_room_dialog.png"))
-            {
-                error!(error = %e, "Snapshot 14 failed");
-            }
-            save_dlg_win_s.close();
-
-            // 9, 10, 16, 17. Settings Dialog tabs (OS theme alongside Pre-Join)
-            settings_stack_s.set_visible_child_name("devices");
-            settings_window_s.present();
-            wait_frame().await;
-            if let Err(e) = capture_window_snapshot(
-                &settings_window_s,
-                &dir.join("09_settings_audio_video.png"),
-            ) {
-                error!(error = %e, "Snapshot 09 failed");
-            }
-            settings_stack_s.set_visible_child_name("background");
-            bg_office_s.set_active(true);
-            wait_frame().await;
-            if let Err(e) =
-                capture_window_snapshot(&settings_window_s, &dir.join("10_settings_background.png"))
-            {
-                error!(error = %e, "Snapshot 10 failed");
-            }
-            settings_stack_s.set_visible_child_name("shortcuts");
-            wait_frame().await;
-            if let Err(e) =
-                capture_window_snapshot(&settings_window_s, &dir.join("16_settings_shortcuts.png"))
-            {
-                error!(error = %e, "Snapshot 16 failed");
-            }
-            settings_stack_s.set_visible_child_name("notifications");
-            wait_frame().await;
-            if let Err(e) = capture_window_snapshot(
-                &settings_window_s,
-                &dir.join("17_settings_notifications.png"),
-            ) {
-                error!(error = %e, "Snapshot 17 failed");
-            }
-            settings_window_s.close();
-
-            // 2. Lobby Screen
-            stack_s.set_visible_child_name("lobby");
-            set_header_status(
-                &status_pill_s,
-                &status_dot_s,
-                &status_badge_s,
-                StatusKind::Waiting,
-                "In Lobby",
-                "Waiting for organizer admission",
-            );
-            wait_frame().await;
-            if let Err(e) = capture_window_snapshot(&window_s, &dir.join("02_lobby_screen.png")) {
-                error!(error = %e, "Snapshot 02 failed");
-            }
-
-            // Populate realistic active meeting data (3 video feeds, 2 audio-only attendees,
-            // local camera PiP, participants list, chat messages, and a shared screen slide).
-            stack_s.set_visible_child_name("meeting");
-            set_header_status(
-                &status_pill_s,
-                &status_dot_s,
-                &status_badge_s,
-                StatusKind::Live,
-                "14:28",
-                "Connected (Live ICE/SRTP Gallery Video)",
-            );
-            set_dock_btn_state(
-                &mic_btn_s,
-                "audio-input-microphone-symbolic",
-                "Mic",
-                DockStyle::Normal,
-            );
-            set_dock_btn_state(
-                &cam_btn_s,
-                "camera-web-symbolic",
-                "Camera",
-                DockStyle::Normal,
-            );
-
-            let demo_participants = [
-                ("p1", "Anna Weber", "Presenter"),
-                ("p2", "Lukas Becker", "Attendee"),
-                ("p3", "Marie Hoffmann", "Attendee"),
-                ("p4", "Jonas Richter", "Attendee"),
-                ("p5", "Clara Neumann", "Guest"),
-            ];
-            for (_, name, role) in &demo_participants {
-                participants_list_s.append(&make_participant_row(name, role));
-            }
-            chat_list_s.append(&make_system_divider("Anna Weber joined", "09:01"));
-            for (sender, text, time, is_self) in [
-                (
-                    "Anna Weber",
-                    "Welcome everyone! Let's review the Q4 architecture roadmap.",
-                    "09:02",
-                    false,
-                ),
-                (
-                    "Lukas Becker",
-                    "Audio and video are crystal clear on Linux 👍",
-                    "09:03",
-                    false,
-                ),
-                (
-                    "Felix Wagner",
-                    "Sharing the architecture diagram shortly:\nhttps://docs.contoso.example/q4-roadmap",
-                    "09:04",
-                    true,
-                ),
-            ] {
-                chat_list_s.append(&make_chat_bubble(sender, text, time, is_self));
-            }
-            chat_list_s.append(&make_system_divider("Anna Weber started sharing", "09:05"));
-            typing_label_s.set_text("Marie Hoffmann is typing…");
-            typing_label_s.set_visible(true);
-
-            local_preview_picture_s.set_paintable(Some(&tex_self));
-            local_preview_frame_s.set_visible(true);
-            video_picture_s.set_paintable(Some(&tex_screen));
-
-            {
-                let mut m = media_s.borrow_mut();
-                m.remote_tiles = vec![
-                    RemoteTileData {
-                        ssrc: 4828,
-                        mid: None,
-                        label: "Anna Weber".into(),
-                        paintable: tex_anna.upcast(),
-                    },
-                    RemoteTileData {
-                        ssrc: 4928,
-                        mid: None,
-                        label: "Lukas Becker".into(),
-                        paintable: tex_lukas.upcast(),
-                    },
-                    RemoteTileData {
-                        ssrc: 5028,
-                        mid: None,
-                        label: "Marie Hoffmann".into(),
-                        paintable: tex_marie.upcast(),
-                    },
-                ];
-                m.roster_participants = demo_participants
-                    .iter()
-                    .map(|(id, name, _)| ((*id).to_string(), (*name).to_string()))
-                    .collect();
-                m.rdp_active = false;
-                m.active_speaker_name = Some("Anna Weber".into());
-                m.layout_mode = LayoutMode::Gallery;
-            }
-
-            // 3. Meeting — Gallery View (3 video tiles + 2 audio-only avatar cards + self-view)
-            gallery_btn_s.set_active(true);
-            sync_drawer_ui(
-                &sidebar_s,
-                &sidebar_stack_s,
-                &sidebar_title_s,
-                &chat_dock_s,
-                &people_dock_s,
-                true,
-                "chat",
-                demo_participants.len(),
-                0,
-            );
-            rebuild_stage(
-                &stage_container_s,
-                &video_picture_s,
-                &local_preview_frame_s,
-                &media_s,
-                &layout_btn_s,
-            );
-            wait_frame().await;
-            if let Err(e) = capture_window_snapshot(&window_s, &dir.join("03_meeting_gallery.png"))
-            {
-                error!(error = %e, "Snapshot 03 failed");
-            }
-
-            // 4. Meeting — Speaker View (Stage + bottom filmstrip)
-            media_s.borrow_mut().layout_mode = LayoutMode::Speaker;
-            speaker_btn_s.set_active(true);
-            rebuild_stage(
-                &stage_container_s,
-                &video_picture_s,
-                &local_preview_frame_s,
-                &media_s,
-                &layout_btn_s,
-            );
-            wait_frame().await;
-            if let Err(e) = capture_window_snapshot(&window_s, &dir.join("04_meeting_speaker.png"))
-            {
-                error!(error = %e, "Snapshot 04 failed");
-            }
-
-            // 5. Meeting — Gallery at Top (Webcam Focus, local mic sending -> self PiP + Mic speaking)
-            media_s.borrow_mut().layout_mode = LayoutMode::TopStrip;
-            top_strip_btn_s.set_active(true);
-            set_self_pip_speaking(&local_preview_frame_s, true);
-            set_dock_btn_state(
-                &mic_btn_s,
-                "audio-input-microphone-symbolic",
-                "Mic",
-                DockStyle::Speaking,
-            );
-            rebuild_stage(
-                &stage_container_s,
-                &video_picture_s,
-                &local_preview_frame_s,
-                &media_s,
-                &layout_btn_s,
-            );
-            wait_frame().await;
-            if let Err(e) =
-                capture_window_snapshot(&window_s, &dir.join("05_meeting_top_strip.png"))
-            {
-                error!(error = %e, "Snapshot 05 failed");
-            }
-            set_self_pip_speaking(&local_preview_frame_s, false);
-            set_dock_btn_state(
-                &mic_btn_s,
-                "audio-input-microphone-symbolic",
-                "Mic",
-                DockStyle::Normal,
-            );
-
-            // 6. Meeting — Side-by-Side (Shared Screen + resizable vertical strip)
-            {
-                let mut m = media_s.borrow_mut();
-                m.rdp_active = true;
-                m.layout_mode = LayoutMode::SideBySide;
-            }
-            side_by_side_btn_s.set_active(true);
-            rebuild_stage(
-                &stage_container_s,
-                &video_picture_s,
-                &local_preview_frame_s,
-                &media_s,
-                &layout_btn_s,
-            );
-            wait_frame().await;
-            if let Err(e) =
-                capture_window_snapshot(&window_s, &dir.join("06_meeting_side_by_side.png"))
-            {
-                error!(error = %e, "Snapshot 06 failed");
-            }
-
-            // 7. Meeting — Focus View (Full Stage, Sidebar hidden)
-            media_s.borrow_mut().layout_mode = LayoutMode::Focus;
-            focus_btn_s.set_active(true);
-            show_sidebar_s.set_active(false);
-            rebuild_stage(
-                &stage_container_s,
-                &video_picture_s,
-                &local_preview_frame_s,
-                &media_s,
-                &layout_btn_s,
-            );
-            wait_frame().await;
-            if let Err(e) = capture_window_snapshot(&window_s, &dir.join("07_meeting_focus.png")) {
-                error!(error = %e, "Snapshot 07 failed");
-            }
-
-            // 8. Meeting — People List Drawer (Gallery + People panel + Moderator Controls bar)
-            {
-                let mut m = media_s.borrow_mut();
-                m.rdp_active = false;
-                m.layout_mode = LayoutMode::Gallery;
-            }
-            mod_controls_s.set_visible(true);
-            gallery_btn_s.set_active(true);
-            show_sidebar_s.set_active(true);
-            sync_drawer_ui(
-                &sidebar_s,
-                &sidebar_stack_s,
-                &sidebar_title_s,
-                &chat_dock_s,
-                &people_dock_s,
-                true,
-                "people",
-                demo_participants.len(),
-                0,
-            );
-            rebuild_stage(
-                &stage_container_s,
-                &video_picture_s,
-                &local_preview_frame_s,
-                &media_s,
-                &layout_btn_s,
-            );
-            wait_frame().await;
-            if let Err(e) = capture_window_snapshot(&window_s, &dir.join("08_meeting_people.png")) {
-                error!(error = %e, "Snapshot 08 failed");
-            }
-
-            // 15. Active Meeting — Live Diagnostics HUD (Ctrl+Shift+I) + E2EE Padlock Badge + Quick Reactions + Private 1:1 Chat
-            protocol_badge_s.set_text("MatrixRTC · LiveKit");
-            protocol_badge_s.set_visible(true);
-            e2ee_badge_s.set_visible(true);
-            reactions_btn_s.set_visible(true);
-            raise_hand_s.set_visible(true);
-            chat_recip_row_s.set_visible(true);
-            diag_hud_body_s.set_text(
-                "Codec:     H.264 (vah264enc, GPU) (720p)\nQuality:   High · 1800 kbps · loss 0.0% · 0 adapts\nSimulcast: q/h/f (active: q,h,f)\nMedia:     3 remote video · audio tx 418 / rx 412\nSecurity:  AES-128-GCM · key #0 · tx 1240 / rx 1236 (0 err)",
-            );
-            diag_hud_chk_s.set_active(true);
-            sync_drawer_ui(
-                &sidebar_s,
-                &sidebar_stack_s,
-                &sidebar_title_s,
-                &chat_dock_s,
-                &people_dock_s,
-                true,
-                "chat",
-                demo_participants.len(),
-                0,
-            );
-            rebuild_stage(
-                &stage_container_s,
-                &video_picture_s,
-                &local_preview_frame_s,
-                &media_s,
-                &layout_btn_s,
-            );
-            if let Some(wrap) = mic_btn_s.parent().and_then(|p| p.parent()) {
-                wrap.set_visible(true);
-            }
-            wait_frame().await;
-            if let Err(e) =
-                capture_window_snapshot(&window_s, &dir.join("15_diagnostics_hud_e2ee.png"))
-            {
-                error!(error = %e, "Snapshot 15 failed");
-            }
-            diag_hud_chk_s.set_active(false);
-            e2ee_badge_s.set_visible(false);
-            chat_recip_row_s.set_visible(false);
-
-            // 11. BigBlueButton — Interactive Presentation & Whiteboard Draw Bar + Breakouts Drawer
-            protocol_badge_s.set_text("BBB v4.0.3 · LiveKit");
-            protocol_badge_s.set_visible(true);
-            raise_hand_s.set_visible(true);
-            wb_draw_bar_s.set_visible(true);
-            breakouts_dock_s.set_visible(true);
-            polls_dock_s.set_visible(true);
-            while let Some(child) = breakouts_list_s.first_child() {
-                breakouts_list_s.remove(&child);
-            }
-            for (rname, pcount, rem_txt) in [
-                ("Room 1 — Architecture", 4, "12:45 left"),
-                ("Room 2 — Media Engine", 3, "12:45 left"),
-                ("Room 3 — Frontend GTK4", 2, "12:45 left"),
-                ("Room 4 — QA & Interop", 3, "12:45 left"),
-            ] {
-                let row = GtkBox::builder()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(8)
-                    .margin_top(4)
-                    .margin_bottom(4)
-                    .margin_start(4)
-                    .margin_end(4)
-                    .build();
-                let info_col = GtkBox::new(Orientation::Vertical, 2);
-                info_col.set_hexpand(true);
-                info_col.append(
-                    &Label::builder()
-                        .label(rname)
-                        .xalign(0.0)
-                        .css_classes(["heading"])
-                        .build(),
-                );
-                info_col.append(
-                    &Label::builder()
-                        .label(format!("{pcount} participants · {rem_txt}"))
-                        .xalign(0.0)
-                        .css_classes(["dim-label", "chat-time"])
-                        .build(),
-                );
-                row.append(&info_col);
-                row.append(&Button::with_label("Join"));
-                breakouts_list_s.append(&row);
-            }
-            breakout_label_s.set_text("Room 1 — Architecture · 12:45");
-            breakout_banner_s.set_visible(true);
-            {
-                let mut m = media_s.borrow_mut();
-                m.rdp_active = true;
-                m.stage_is_whiteboard = true;
-                m.layout_mode = LayoutMode::SideBySide;
-            }
-            sidebar_s.set_visible(true);
-            sidebar_stack_s.set_visible_child_name("breakouts");
-            sidebar_title_s.set_text("Breakouts");
-            rebuild_stage(
-                &stage_container_s,
-                &video_picture_s,
-                &local_preview_frame_s,
-                &media_s,
-                &layout_btn_s,
-            );
-            if let Some(wrap) = mic_btn_s.parent().and_then(|p| p.parent()) {
-                wrap.set_visible(true);
-            }
-            wait_frame().await;
-            if let Some(wrap) = mic_btn_s.parent().and_then(|p| p.parent()) {
-                wrap.set_visible(true);
-            }
-            glib::timeout_future(std::time::Duration::from_millis(80)).await;
-            if let Err(e) =
-                capture_window_snapshot(&window_s, &dir.join("11_bbb_whiteboard_breakouts.png"))
-            {
-                error!(error = %e, "Snapshot 11 failed");
-            }
-
-            // 12. BigBlueButton / Jitsi / MatrixRTC — Live Polls Drawer (with creator controls)
-            breakout_banner_s.set_visible(false);
-            wb_draw_bar_s.set_visible(false);
-            poll_controls_s.set_visible(true);
-            while let Some(child) = poll_opts_s.first_child() {
-                poll_opts_s.remove(&child);
-            }
-            poll_q_lbl_s.set_text("Ship Conflux multi-protocol release?");
-            poll_status_s.set_text("Live · 6 vote(s)");
-            for lbl in [
-                "Yes — Ready to ship  (5 · 83%)",
-                "Needs one more check  (1 · 17%)",
-                "No  (0 · 0%)",
-            ] {
-                poll_opts_s.append(&Button::builder().label(lbl).hexpand(true).build());
-            }
-            sidebar_stack_s.set_visible_child_name("polls");
-            sidebar_title_s.set_text("Polls");
-            if let Some(wrap) = mic_btn_s.parent().and_then(|p| p.parent()) {
-                wrap.set_visible(true);
-            }
-            wait_frame().await;
-            if let Err(e) = capture_window_snapshot(&window_s, &dir.join("12_bbb_live_polls.png")) {
-                glib::timeout_future(std::time::Duration::from_millis(200)).await;
-                if let Err(e2) =
-                    capture_window_snapshot(&window_s, &dir.join("12_bbb_live_polls.png"))
-                {
-                    error!(error = %e, retry_error = %e2, "Snapshot 12 failed");
-                }
-            }
-
-            // 13. Compact Presenter Companion Window (floating participant strip while sharing screen)
-            {
-                let pw = media_s.borrow().presenter_window.clone();
-                if let Some(pw) = pw {
-                    {
-                        let mut m = media_s.borrow_mut();
-                        m.unread_chat_count = 2;
-                        m.active_speaker_name = Some("Anna Weber".into());
-                    }
-                    pw.show(&media_s);
-                    wait_frame().await;
-                    glib::timeout_future(std::time::Duration::from_millis(120)).await;
-                    if let Err(e) = capture_window_snapshot(
-                        pw.window(),
-                        &dir.join("13_presenter_companion.png"),
-                    ) {
-                        error!(error = %e, "Snapshot 13 failed");
-                    }
-                    pw.hide();
-                }
-            }
-
-            info!(dir = %dir.display(), "Captured all 17 UI snapshots");
-            app_handle.quit();
-        });
+        spawn_snapshot_capture(
+            SnapshotWidgets {
+                window: window.clone(),
+                settings_window: settings_window.clone(),
+                settings_stack: settings_stack.clone(),
+                bg_office_radio: bg_office_radio.clone(),
+                stack: stack.clone(),
+                status_pill: status_pill.clone(),
+                status_dot: status_dot.clone(),
+                status_badge: status_badge.clone(),
+                url_entry: url_entry.clone(),
+                name_entry: name_entry.clone(),
+                prejoin_picture: prejoin_picture.clone(),
+                prejoin_placeholder: prejoin_placeholder.clone(),
+                prejoin_cam_btn: prejoin_cam_btn.clone(),
+                prejoin_mic_bar: prejoin_mic_bar.clone(),
+                prejoin_bg_dropdown: prejoin_bg_dropdown.clone(),
+                host_name_hint: host_name_hint.clone(),
+                save_dlg_win: save_room_dialog.window.clone(),
+                save_dlg_name: save_room_dialog.name_entry.clone(),
+                save_dlg_url: save_room_dialog.url_entry.clone(),
+                save_dlg_tags: save_room_dialog.tags_entry.clone(),
+                rebuild_rooms: Rc::clone(&rebuild_rooms),
+                participants_list: participants_list.clone(),
+                mod_controls_bar: mod_controls_bar.clone(),
+                chat_list: chat_list.clone(),
+                chat_recipient_row: chat_recipient_row.clone(),
+                typing_label: typing_label.clone(),
+                stage_container: stage_container.clone(),
+                video_picture: video_picture.clone(),
+                local_preview_picture: local_preview_picture.clone(),
+                local_preview_frame: local_preview_frame.clone(),
+                layout_btn: layout_btn.clone(),
+                gallery_mode_btn: gallery_mode_btn.clone(),
+                speaker_mode_btn: speaker_mode_btn.clone(),
+                top_strip_btn: top_strip_btn.clone(),
+                side_by_side_btn: side_by_side_btn.clone(),
+                focus_mode_btn: focus_mode_btn.clone(),
+                show_sidebar_check: show_sidebar_check.clone(),
+                sidebar: sidebar.clone(),
+                sidebar_title: sidebar_title.clone(),
+                sidebar_stack: sidebar_stack.clone(),
+                chat_dock_btn: sidebar_dock_btn.clone(),
+                people_dock_btn: people_dock_btn.clone(),
+                mic_btn: mic_btn.clone(),
+                cam_btn: cam_btn.clone(),
+                raise_hand_btn: raise_hand_btn.clone(),
+                reactions_btn: reactions_btn.clone(),
+                whiteboard_draw_bar: whiteboard_draw_bar.clone(),
+                protocol_badge: protocol_badge.clone(),
+                e2ee_badge: e2ee_badge.clone(),
+                diagnostics_hud_check: diagnostics_hud_check.clone(),
+                diagnostics_hud_body: diagnostics_hud_body.clone(),
+                breakouts_dock_btn: breakouts_dock_btn.clone(),
+                breakouts_list: breakouts_list.clone(),
+                breakout_active_banner: breakout_active_banner.clone(),
+                breakout_active_label: breakout_active_label.clone(),
+                polls_dock_btn: polls_dock_btn.clone(),
+                poll_controls_box: poll_controls_box.clone(),
+                poll_question_label: poll_question_label.clone(),
+                poll_status_label: poll_status_label.clone(),
+                poll_options_box: poll_options_box.clone(),
+                media: Rc::clone(&media),
+                app: app.clone(),
+            },
+            dir,
+        );
     }
-}
-
-fn format_participant_status_label(p: &conflux_core::ConferenceParticipant) -> String {
-    let mut parts = vec![format!("{:?}", p.role)];
-    if p.audio_muted {
-        parts.push("Muted".to_string());
-    }
-    if p.hand_raised {
-        parts.push("✋ Hand".to_string());
-    }
-    if let Some(ref emoji) = p.reaction_emoji {
-        parts.push(emoji.clone());
-    }
-    parts.join(" · ")
-}
-
-type ChatRecipientList = Rc<RefCell<Vec<(Option<String>, String)>>>;
-
-fn sync_chat_recipient_dropdown(
-    dd: &gtk4::DropDown,
-    recipients_slot: &ChatRecipientList,
-    roster: &[(String, String)],
-) {
-    let prev_id = {
-        let idx = dd.selected() as usize;
-        recipients_slot
-            .borrow()
-            .get(idx)
-            .and_then(|(id, _)| id.clone())
-    };
-    let mut entries: Vec<(Option<String>, String)> = vec![(None, "Everyone (Public)".to_string())];
-    for (id, name) in roster {
-        entries.push((Some(id.clone()), name.clone()));
-    }
-    let labels: Vec<&str> = entries.iter().map(|(_, n)| n.as_str()).collect();
-    dd.set_model(Some(&gtk4::StringList::new(&labels)));
-    let next_idx = prev_id
-        .as_deref()
-        .and_then(|pid| {
-            entries
-                .iter()
-                .position(|(id, _)| id.as_deref() == Some(pid))
-        })
-        .unwrap_or(0);
-    *recipients_slot.borrow_mut() = entries;
-    dd.set_selected(next_idx as u32);
-}
-
-fn attach_moderator_menu(
-    row_widget: &GtkBox,
-    user_id: &str,
-    in_lobby: bool,
-    backend_slot: &Arc<Mutex<Option<Box<dyn MeetingBackend>>>>,
-    rt: &Arc<tokio::runtime::Runtime>,
-) {
-    let pop = gtk4::Popover::builder()
-        .position(gtk4::PositionType::Left)
-        .autohide(true)
-        .build();
-    let vbox = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .spacing(4)
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(6)
-        .margin_end(6)
-        .build();
-
-    if in_lobby {
-        for (label, allow) in [("Admit", true), ("Deny", false)] {
-            let b = Button::with_label(label);
-            let bs = Arc::clone(backend_slot);
-            let rt_c = Arc::clone(rt);
-            let uid = user_id.to_string();
-            let pop_c = pop.clone();
-            b.connect_clicked(move |_| {
-                pop_c.popdown();
-                let bs2 = Arc::clone(&bs);
-                let uid2 = uid.clone();
-                rt_c.spawn(async move {
-                    if let Some(backend) = bs2.lock().await.as_ref()
-                        && let Some(m) = backend.moderation()
-                    {
-                        let _ = m.admit_guest(&uid2, allow).await;
-                    }
-                });
-            });
-            vbox.append(&b);
-        }
-    } else {
-        for (label, action) in [
-            ("Mute", 0u8),
-            ("Make Presenter", 1u8),
-            ("Remove from Meeting", 2u8),
-        ] {
-            let b = Button::with_label(label);
-            if action == 2 {
-                b.add_css_class("destructive-action");
-            }
-            let bs = Arc::clone(backend_slot);
-            let rt_c = Arc::clone(rt);
-            let uid = user_id.to_string();
-            let pop_c = pop.clone();
-            b.connect_clicked(move |_| {
-                pop_c.popdown();
-                let bs2 = Arc::clone(&bs);
-                let uid2 = uid.clone();
-                rt_c.spawn(async move {
-                    if let Some(backend) = bs2.lock().await.as_ref()
-                        && let Some(m) = backend.moderation()
-                    {
-                        let _ = match action {
-                            0 => m.mute_participant(&uid2, true).await,
-                            1 => m.assign_presenter(&uid2).await,
-                            _ => m.kick_participant(&uid2).await,
-                        };
-                    }
-                });
-            });
-            vbox.append(&b);
-        }
-    }
-
-    pop.set_child(Some(&vbox));
-    let btn = MenuButton::builder()
-        .icon_name("view-more-symbolic")
-        .popover(&pop)
-        .tooltip_text("Moderator actions")
-        .valign(gtk4::Align::Center)
-        .css_classes(["flat"])
-        .build();
-    row_widget.append(&btn);
-}
-
-/// Formats verbose `ConferenceEvent::ServerInfo` detail strings into a compact header badge
-/// (e.g. `"BigBlueButton 4.0.7 · Media: LiveKit (LiveKit ready)"` -> `"BBB 4.0.7 · LiveKit"`).
-fn format_compact_protocol_badge(detail: &str) -> String {
-    let trimmed = detail.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("bigbluebutton") {
-        let ver = trimmed
-            .split('·')
-            .next()
-            .unwrap_or("BBB")
-            .trim()
-            .replace("BigBlueButton", "BBB");
-        let transport = if lower.contains("livekit") {
-            "LiveKit"
-        } else if lower.contains("sfu") || lower.contains("mediasoup") {
-            "SFU"
-        } else {
-            "WebRTC"
-        };
-        return format!("{ver} · {transport}");
-    }
-    if lower.starts_with("livekit") {
-        return "LiveKit Meet".to_string();
-    }
-    trimmed.chars().take(28).collect()
 }

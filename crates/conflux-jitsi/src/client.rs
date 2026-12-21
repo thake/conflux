@@ -575,6 +575,8 @@ impl JitsiClient {
                                          <feature var='urn:ietf:rfc:4588'/>\
                                          <feature var='http://jitsi.org/tcc'/>\
                                          <feature var='http://jitsi.org/remb'/>\
+                                         <feature var='http://jitsi.org/source-name'/>\
+                                         <feature var='http://jitsi.org/receive-multiple-video-streams'/>\
                                          </query></iq>",
                                         xml_escape_attr(iq_id),
                                         xml_escape_attr(iq_from)

@@ -157,6 +157,87 @@ impl SaveRoomDialog {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PassphraseMode {
+    /// No passphrase or passcode needed (field hidden).
+    None,
+    /// End-to-end encryption (SFrame) shared room secret detected/requested.
+    E2ee,
+    /// Server-required meeting passcode detected (e.g. CMS HTTP 401).
+    Passcode,
+}
+
+/// Detects from a meeting URL alone whether end-to-end encryption (E2EE) passphrase input
+/// should be presented automatically.
+pub(crate) fn detect_url_passphrase_mode(url: &str) -> PassphraseMode {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return PassphraseMode::None;
+    }
+    if lower.contains("#e2ee")
+        || lower.contains("e2ee=true")
+        || lower.contains("e2ee=1")
+        || lower.contains("e2ee=on")
+        || lower.contains("perparticipante2ee=true")
+        || lower.contains("config.e2ee")
+    {
+        PassphraseMode::E2ee
+    } else {
+        PassphraseMode::None
+    }
+}
+
+/// Returns `true` when a join error message indicates the server requires a meeting passcode/PIN.
+pub(crate) fn error_requests_passcode(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("passcode")
+        || lower.contains("invalidpasscode")
+        || lower.contains("password")
+        || lower.contains("pin required")
+        || lower.contains("401")
+        || lower.contains("unauthorized")
+}
+
+/// Appends or replaces the `passcode=` query parameter on a meeting URL (e.g. CMS Web Bridge 3).
+pub(crate) fn append_passcode_to_url(raw_url: &str, passcode: &str) -> String {
+    let trimmed = passcode.trim();
+    if trimmed.is_empty() {
+        return raw_url.to_string();
+    }
+    let (without_frag, frag) = match raw_url.split_once('#') {
+        Some((before, f)) => (before, Some(f)),
+        None => (raw_url, None),
+    };
+    let encoded: String = trimmed
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let rebuilt = if let Some((base, query)) = without_frag.split_once('?') {
+        let mut kept: Vec<&str> = query
+            .split('&')
+            .filter(|kv| {
+                let k = kv.split('=').next().unwrap_or("");
+                !k.is_empty() && !k.eq_ignore_ascii_case("passcode")
+            })
+            .collect();
+        let param = format!("passcode={encoded}");
+        kept.push(&param);
+        format!("{base}?{}", kept.join("&"))
+    } else {
+        format!("{without_frag}?passcode={encoded}")
+    };
+    match frag {
+        Some(f) => format!("{rebuilt}#{f}"),
+        None => rebuilt,
+    }
+}
+
 pub(crate) struct PreJoinView {
     pub(crate) root: GtkBox,
     pub(crate) prejoin_picture: Picture,
@@ -169,11 +250,14 @@ pub(crate) struct PreJoinView {
     pub(crate) prejoin_devices_btn: Button,
     pub(crate) url_entry: Entry,
     pub(crate) save_room_btn: Button,
+    pub(crate) link_help_btn: Button,
     pub(crate) recent_box: GtkBox,
     pub(crate) recent_btn: MenuButton,
     pub(crate) recent_popover: Popover,
     pub(crate) name_entry: Entry,
     pub(crate) host_name_hint: Label,
+    pub(crate) passphrase_box: GtkBox,
+    pub(crate) passphrase_label: Label,
     pub(crate) e2ee_entry: PasswordEntry,
     pub(crate) e2ee_active_hint: Label,
     pub(crate) probe_btn: Button,
@@ -265,9 +349,10 @@ pub(crate) fn refresh_rooms_list(
     if !matching_saved.is_empty() {
         rooms_list.append(
             &Label::builder()
-                .label(tr("rooms.saved_section").to_uppercase())
+                .label(tr("rooms.saved_section"))
                 .xalign(0.0)
                 .margin_top(2)
+                .margin_bottom(2)
                 .css_classes(["rooms-section-title"])
                 .build(),
         );
@@ -387,9 +472,10 @@ pub(crate) fn refresh_rooms_list(
     if !matching_recent.is_empty() {
         rooms_list.append(
             &Label::builder()
-                .label(tr("rooms.recent_section").to_uppercase())
+                .label(tr("rooms.recent_section"))
                 .xalign(0.0)
-                .margin_top(6)
+                .margin_top(10)
+                .margin_bottom(2)
                 .css_classes(["rooms-section-title"])
                 .build(),
         );
@@ -646,11 +732,21 @@ impl PreJoinView {
             .margin_bottom(2)
             .build();
 
+        let url_header_row = GtkBox::new(Orientation::Horizontal, 6);
         let url_label = Label::builder()
             .label(tr("prejoin.meeting_link"))
             .css_classes(["caption-heading"])
             .xalign(0.0)
+            .hexpand(true)
             .build();
+        let link_help_btn = Button::builder()
+            .icon_name("help-about-symbolic")
+            .tooltip_text(tr("prejoin.link_help_tooltip"))
+            .css_classes(["flat"])
+            .focus_on_click(false)
+            .build();
+        url_header_row.append(&url_label);
+        url_header_row.append(&link_help_btn);
         let url_row = GtkBox::new(Orientation::Horizontal, 6);
         let url_entry = Entry::builder()
             .placeholder_text("https://meet.company.com/organizer/MEETINGID")
@@ -689,7 +785,6 @@ impl PreJoinView {
         recent_popover.set_child(Some(&recent_box));
         url_row.append(&url_entry);
         url_row.append(&save_room_btn);
-        url_row.append(&recent_btn);
 
         let name_header_row = GtkBox::new(Orientation::Horizontal, 8);
         let name_label = Label::builder()
@@ -712,7 +807,18 @@ impl PreJoinView {
             .text(initial_name)
             .build();
 
-        let e2ee_label = Label::builder()
+        // Contextual passphrase / passcode section: HIDDEN by default and automatically shown
+        // only when detected from the URL, server config, or a passcode-required auth error.
+        let initial_pp_mode = initial_url
+            .as_deref()
+            .map(detect_url_passphrase_mode)
+            .unwrap_or(PassphraseMode::None);
+        let passphrase_box = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(4)
+            .visible(initial_pp_mode != PassphraseMode::None)
+            .build();
+        let passphrase_label = Label::builder()
             .label(tr("prejoin.e2ee_passphrase"))
             .css_classes(["caption-heading"])
             .xalign(0.0)
@@ -728,26 +834,32 @@ impl PreJoinView {
             .visible(false)
             .css_classes(["e2ee-hint-active"])
             .build();
+        passphrase_box.append(&passphrase_label);
+        passphrase_box.append(&e2ee_entry);
+        passphrase_box.append(&e2ee_active_hint);
 
         let join_actions = GtkBox::new(Orientation::Horizontal, 8);
-        join_actions.set_margin_top(2);
-        let probe_btn = Button::with_label(&tr("prejoin.check_link"));
+        join_actions.set_margin_top(4);
+        // Kept hidden for programmatic probe invocations (e.g. headless E2E tests); normal users
+        // simply paste a link and click Join Now without developer diagnostic clutter.
+        let probe_btn = Button::builder()
+            .label(tr("prejoin.check_link"))
+            .visible(false)
+            .build();
         let join_btn = Button::builder()
             .label(tr("prejoin.join_now"))
             .css_classes(["suggested-action"])
             .hexpand(true)
             .build();
-        join_actions.append(&probe_btn);
         join_actions.append(&join_btn);
 
-        let initial_hint = conflux_media::check_runtime_plugins()
-            .warning_banner()
-            .unwrap_or_else(|| tr("prejoin.initial_hint"));
+        let plugin_warning = conflux_media::check_runtime_plugins().warning_banner();
         let join_status = Label::builder()
             .wrap(true)
             .xalign(0.0)
+            .visible(plugin_warning.is_some())
             .css_classes(["dim-label", "chat-time"])
-            .label(&initial_hint)
+            .label(plugin_warning.as_deref().unwrap_or(""))
             .build();
 
         // Always-visible Conference Rooms browser (Quick Search + Saved Rooms w/ Tags + Recent Rooms)
@@ -770,21 +882,19 @@ impl PreJoinView {
         let rooms_scroll = ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .min_content_height(242)
-            .max_content_height(265)
+            .min_content_height(260)
+            .max_content_height(290)
             .propagate_natural_height(false)
             .child(&rooms_list)
             .build();
 
         join_box.append(&title);
         join_box.append(&subtitle);
-        join_box.append(&url_label);
+        join_box.append(&url_header_row);
         join_box.append(&url_row);
         join_box.append(&name_header_row);
         join_box.append(&name_entry);
-        join_box.append(&e2ee_label);
-        join_box.append(&e2ee_entry);
-        join_box.append(&e2ee_active_hint);
+        join_box.append(&passphrase_box);
         join_box.append(&join_actions);
         join_box.append(&join_status);
         join_box.append(&Separator::new(Orientation::Horizontal));
@@ -815,11 +925,14 @@ impl PreJoinView {
             prejoin_devices_btn,
             url_entry,
             save_room_btn,
+            link_help_btn,
             recent_box,
             recent_btn,
             recent_popover,
             name_entry,
             host_name_hint,
+            passphrase_box,
+            passphrase_label,
             e2ee_entry,
             e2ee_active_hint,
             probe_btn,

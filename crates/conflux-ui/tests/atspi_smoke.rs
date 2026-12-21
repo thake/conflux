@@ -78,6 +78,29 @@ def click_accessible(node, label):
         raise RuntimeError(f"AT-SPI do_action(0) returned False for '{label}'")
 
 
+def select_sidebar_row(settings_win, label):
+    """Select a GNOME Settings-style sidebar ListBoxRow by accessible name."""
+    row = wait_for(
+        f"Settings sidebar item '{label}'",
+        lambda: find_node(settings_win, name=label, role="list item"),
+        timeout=5.0,
+        debug_root=settings_win,
+    )
+    # Try AT-SPI Action first, then fall back to Selection iface on parent list box
+    act = row.get_action_iface()
+    if act is not None and act.get_n_actions() > 0:
+        if act.do_action(0):
+            return
+    parent = row.get_parent()
+    if parent is not None:
+        sel = parent.get_selection_iface()
+        if sel is not None:
+            idx = row.get_index_in_parent()
+            if idx >= 0 and sel.select_child(idx):
+                return
+    raise RuntimeError(f"Could not activate sidebar row '{label}' via AT-SPI Action or Selection")
+
+
 def wait_for(desc, predicate, timeout=10.0, debug_root=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -180,25 +203,19 @@ def main():
         )
         print("[atspi] Opened dialog window:", settings_win.get_name())
 
-        # 4. Verify Audio & Video tab controls are accessible
+        # 4. Select 'Audio' sidebar page and verify Test Mic button is accessible
+        select_sidebar_row(settings_win, "Audio")
         wait_for(
-            "Test Mic button in Audio & Video tab",
+            "Test Mic button in Audio page",
             lambda: find_node(settings_win, name="Test Mic", role="button"),
-            timeout=5.0,
-        )
-        print("[atspi] Verified 'Audio & Video' tab controls")
-
-        # 5. Switch to Background tab via AT-SPI and verify all background radio buttons
-        bg_tab = wait_for(
-            "Background page tab",
-            lambda: find_node(
-                settings_win, name="Background", role="page tab", clickable=True
-            ),
             timeout=5.0,
             debug_root=settings_win,
         )
-        click_accessible(bg_tab, "Background")
-        print("[atspi] Switched to 'Background' tab via AT-SPI")
+        print("[atspi] Verified 'Audio' sidebar page controls")
+
+        # 5. Switch to 'Background' page via AT-SPI and verify all 7 background radio buttons
+        select_sidebar_row(settings_win, "Background")
+        print("[atspi] Switched to 'Background' sidebar page via AT-SPI")
 
         for radio_name in (
             "Off (Original Background)",
@@ -225,58 +242,43 @@ def main():
                     )
         print("[atspi] Verified all 7 Background radio buttons & default CHECKED state")
 
-        # 6. Switch to Shortcuts & Notifications tabs via AT-SPI and verify accessible controls
-        shortcuts_tab = wait_for(
-            "Shortcuts page tab",
-            lambda: find_node(
-                settings_win, name="Shortcuts", role="page tab", clickable=True
-            ),
-            timeout=5.0,
-            debug_root=settings_win,
-        )
-        click_accessible(shortcuts_tab, "Shortcuts")
+        # 6. Switch to 'Shortcuts' & 'Notifications' pages via AT-SPI
+        select_sidebar_row(settings_win, "Shortcuts")
         wait_for(
-            "Reset to Defaults button in Shortcuts tab",
+            "Reset to Defaults button in Shortcuts page",
             lambda: find_node(settings_win, name="Reset to Defaults", role="button"),
             timeout=5.0,
             debug_root=settings_win,
         )
-        print("[atspi] Verified 'Shortcuts' tab & 'Reset to Defaults' button via AT-SPI")
+        print("[atspi] Verified 'Shortcuts' page & 'Reset to Defaults' button via AT-SPI")
 
-        notif_tab = wait_for(
-            "Notifications page tab",
-            lambda: find_node(
-                settings_win, name="Notifications", role="page tab", clickable=True
-            ),
-            timeout=5.0,
-            debug_root=settings_win,
-        )
-        click_accessible(notif_tab, "Notifications")
+        select_sidebar_row(settings_win, "Notifications")
         wait_for(
-            "Test Sound button in Notifications tab",
+            "Test Sound button in Notifications page",
             lambda: find_node(settings_win, name_contains="Test", role="button"),
             timeout=5.0,
             debug_root=settings_win,
         )
-        print("[atspi] Verified 'Notifications' tab controls via AT-SPI")
+        print("[atspi] Verified 'Notifications' page controls via AT-SPI")
 
-        # 7. Switch back to Audio & Video tab via AT-SPI
-        av_tab = wait_for(
-            "Audio & Video page tab",
-            lambda: find_node(
-                settings_win, name="Audio & Video", role="page tab", clickable=True
-            ),
+        # 7. Switch to 'Meeting Links' help page and 'Video & Sharing' page via AT-SPI
+        select_sidebar_row(settings_win, "Meeting Links")
+        wait_for(
+            "Meeting Links heading in Help page",
+            lambda: find_node(settings_win, name_contains="Meeting Links", role="label"),
             timeout=5.0,
             debug_root=settings_win,
         )
-        click_accessible(av_tab, "Audio & Video")
+        print("[atspi] Verified 'Meeting Links' help page via AT-SPI")
+
+        select_sidebar_row(settings_win, "Video & Sharing")
         wait_for(
-            "Test Local Video button after switching back",
+            "Test Local Video button in Video & Sharing page",
             lambda: find_node(settings_win, name="Test Local Video", role="button"),
             timeout=5.0,
             debug_root=settings_win,
         )
-        print("[atspi] Switched back to 'Audio & Video' tab via AT-SPI")
+        print("[atspi] Verified 'Video & Sharing' page via AT-SPI")
 
     finally:
         if app_proc.poll() is None:

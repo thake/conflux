@@ -7,11 +7,14 @@ mod memory_safety_tests;
 mod prejoin_view;
 mod presentation;
 mod presenter_window;
+mod settings_dialog;
 mod shortcuts;
 mod snapshot_demo;
+mod snapshots;
 mod stage;
 mod state;
 mod theme;
+mod ui_helpers;
 
 use gtk4::Application;
 use gtk4::prelude::*;

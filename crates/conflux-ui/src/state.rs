@@ -212,6 +212,10 @@ pub(crate) struct MediaState {
     pub(crate) breakout_timers: Vec<BreakoutTimerEntry>,
     pub(crate) breakout_active_name: Option<String>,
     pub(crate) breakout_active_deadline: Option<std::time::Instant>,
+    /// Active desktop session screen-sleep / suspend inhibition cookie (`gtk4::Application::inhibit`).
+    pub(crate) inhibit_cookie: Option<u32>,
+    /// Logical guard tracking whether screen-sleep / suspend inhibition is currently held for an active call.
+    pub(crate) inhibit_active: bool,
 }
 
 impl MediaState {
@@ -301,7 +305,48 @@ impl MediaState {
             breakout_timers: Vec::new(),
             breakout_active_name: None,
             breakout_active_deadline: None,
+            inhibit_cookie: None,
+            inhibit_active: false,
         }
+    }
+
+    /// Acquires desktop screen-sleep & suspend inhibition while an active call is running.
+    ///
+    /// Uses `gtk4::Application::inhibit(IDLE | SUSPEND)` which bridges automatically to
+    /// `org.freedesktop.portal.Inhibit` on Wayland/Flatpak and `org.gnome.SessionManager` on X11.
+    /// Idempotent: calling twice while already inhibited is a no-op.
+    pub(crate) fn acquire_call_inhibit(
+        &mut self,
+        app: &gtk4::Application,
+        window: &gtk4::ApplicationWindow,
+    ) {
+        if self.inhibit_active {
+            return;
+        }
+        let cookie = app.inhibit(
+            Some(window),
+            gtk4::ApplicationInhibitFlags::IDLE | gtk4::ApplicationInhibitFlags::SUSPEND,
+            Some("Active video conference in Conflux"),
+        );
+        self.inhibit_cookie = if cookie != 0 { Some(cookie) } else { None };
+        self.inhibit_active = true;
+        info!(
+            cookie,
+            "Acquired screen-sleep and suspend inhibition for active call"
+        );
+    }
+
+    /// Releases any previously acquired screen-sleep & suspend inhibition.
+    /// Idempotent: safe to call multiple times on leave, disconnect, or window close.
+    pub(crate) fn release_call_inhibit(&mut self, app: &gtk4::Application) {
+        if let Some(cookie) = self.inhibit_cookie.take() {
+            app.uninhibit(cookie);
+            info!(
+                cookie,
+                "Released screen-sleep and suspend inhibition after call"
+            );
+        }
+        self.inhibit_active = false;
     }
 
     /// Starts desktop / system audio capture for the active screen share if enabled in settings.

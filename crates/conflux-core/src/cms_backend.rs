@@ -15,7 +15,8 @@
 use crate::protocol::{
     BackendProbeReport, Capabilities, ConferenceChatMessage, ConferenceEvent,
     ConferenceMediaBridge, ConferenceParticipant, ConferenceRole, ConferenceState, CoreError,
-    CoreResult, MeetingBackend, MeetingProvider, ScreenAudioMode, WebRtcMediaCommand,
+    CoreResult, MeetingBackend, MeetingProvider, ModeratorController, ScreenAudioMode,
+    WebRtcMediaCommand,
 };
 use async_trait::async_trait;
 use conflux_cms::client::build_default_stream_selection;
@@ -36,7 +37,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tracing::{info, warn};
 
-pub fn cms_capabilities() -> Capabilities {
+pub fn cms_capabilities(is_moderator: bool) -> Capabilities {
     Capabilities {
         audio: true,
         video: true,
@@ -52,7 +53,92 @@ pub fn cms_capabilities() -> Capabilities {
         raise_hand: true,
         reactions: false,
         polls: false,
-        moderator_controls: false,
+        moderator_controls: is_moderator,
+    }
+}
+
+struct CmsModeratorAdapter {
+    client: Arc<Mutex<Option<Arc<CmsClient>>>>,
+    participants: Arc<Mutex<HashMap<String, ConferenceParticipant>>>,
+}
+
+#[async_trait]
+impl ModeratorController for CmsModeratorAdapter {
+    async fn mute_participant(&self, user_id: &str, muted: bool) -> CoreResult<()> {
+        let client = self
+            .client
+            .lock()
+            .await
+            .clone()
+            .ok_or(CoreError::NotConnected)?;
+        client
+            .mute_participant(user_id, muted)
+            .await
+            .map_err(map_cms_error)
+    }
+
+    async fn mute_all(&self, except_presenters: bool) -> CoreResult<()> {
+        let client = self
+            .client
+            .lock()
+            .await
+            .clone()
+            .ok_or(CoreError::NotConnected)?;
+        let self_guid = client.self_participant_guid().await;
+        let targets: Vec<String> = self
+            .participants
+            .lock()
+            .await
+            .values()
+            .filter(|p| {
+                p.id != self_guid
+                    && (!except_presenters || !matches!(p.role, ConferenceRole::Organizer))
+            })
+            .map(|p| p.id.clone())
+            .collect();
+        for guid in targets {
+            let _ = client.mute_participant(&guid, true).await;
+        }
+        Ok(())
+    }
+
+    async fn admit_guest(&self, user_id: &str, allow: bool) -> CoreResult<()> {
+        let client = self
+            .client
+            .lock()
+            .await
+            .clone()
+            .ok_or(CoreError::NotConnected)?;
+        client
+            .admit_lobby_participant(user_id, allow)
+            .await
+            .map_err(map_cms_error)
+    }
+
+    async fn kick_participant(&self, user_id: &str) -> CoreResult<()> {
+        let client = self
+            .client
+            .lock()
+            .await
+            .clone()
+            .ok_or(CoreError::NotConnected)?;
+        client
+            .remove_participant(user_id)
+            .await
+            .map_err(map_cms_error)
+    }
+
+    async fn assign_presenter(&self, user_id: &str) -> CoreResult<()> {
+        let client = self
+            .client
+            .lock()
+            .await
+            .clone()
+            .ok_or(CoreError::NotConnected)?;
+        client
+            .set_participant_important(user_id, true)
+            .await
+            .map_err(map_cms_error)
     }
 }
 
@@ -68,7 +154,7 @@ impl MeetingProvider for CmsProvider {
     }
 
     fn capabilities(&self) -> Capabilities {
-        cms_capabilities()
+        cms_capabilities(false)
     }
 
     fn matches_url(&self, url: &str) -> u8 {
@@ -108,6 +194,7 @@ pub struct CmsBackend {
     client: Arc<Mutex<Option<Arc<CmsClient>>>>,
     peer: Arc<Mutex<Option<CmsActivePeer>>>,
     participants: Arc<Mutex<HashMap<String, ConferenceParticipant>>>,
+    is_moderator: Arc<AtomicBool>,
     events_tx: broadcast::Sender<ConferenceEvent>,
     event_task: Option<tokio::task::JoinHandle<()>>,
     media_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -126,6 +213,7 @@ impl CmsBackend {
             client: Arc::new(Mutex::new(None)),
             peer: Arc::new(Mutex::new(None)),
             participants: Arc::new(Mutex::new(HashMap::new())),
+            is_moderator: Arc::new(AtomicBool::new(false)),
             events_tx,
             event_task: None,
             media_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -715,7 +803,18 @@ impl MeetingBackend for CmsBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        cms_capabilities()
+        cms_capabilities(self.is_moderator.load(Ordering::Relaxed))
+    }
+
+    fn moderation(&self) -> Option<Arc<dyn ModeratorController>> {
+        if self.is_moderator.load(Ordering::Relaxed) {
+            Some(Arc::new(CmsModeratorAdapter {
+                client: Arc::clone(&self.client),
+                participants: Arc::clone(&self.participants),
+            }))
+        } else {
+            None
+        }
     }
 
     fn subscribe(&self) -> broadcast::Receiver<ConferenceEvent> {
@@ -754,7 +853,7 @@ impl MeetingBackend for CmsBackend {
             normalized_url: parsed.redacted_summary(),
             server_host: host,
             summary,
-            capabilities: cms_capabilities(),
+            capabilities: cms_capabilities(false),
         })
     }
 
@@ -778,6 +877,8 @@ impl MeetingBackend for CmsBackend {
         }
         let tx = self.events_tx.clone();
         let roster_bg = Arc::clone(&self.participants);
+        let is_mod_bg = Arc::clone(&self.is_moderator);
+        is_mod_bg.store(false, Ordering::Relaxed);
         self.event_task = Some(tokio::spawn(async move {
             loop {
                 let ev = match cms_rx.recv().await {
@@ -816,6 +917,15 @@ impl MeetingBackend for CmsBackend {
                         }
                     },
                     CmsEvent::ParticipantUpsert(p) => {
+                        if !self_guid.is_empty() && p.guid == self_guid {
+                            let is_mod = p.has_host_privileges();
+                            let prev_mod = is_mod_bg.swap(is_mod, Ordering::Relaxed);
+                            if is_mod != prev_mod {
+                                let _ = tx.send(ConferenceEvent::CapabilitiesChanged(
+                                    cms_capabilities(is_mod),
+                                ));
+                            }
+                        }
                         let mapped = map_cms_participant(&p);
                         let prev = roster_bg
                             .lock()
@@ -1742,5 +1852,123 @@ a=mid:s2\r\n";
         if let Some(sp) = server_peer_holder.lock().await.take() {
             sp.stop();
         }
+    }
+
+    #[tokio::test]
+    async fn cms_host_moderation_mute_admit_kick_and_spotlight_e2e() {
+        let server = conflux_cms::mock_server::MockCmsServer::start(
+            conflux_cms::mock_server::MockCmsConfig {
+                expected_numeric_id: Some("777001".into()),
+                expected_passcode: Some("hostpass".into()),
+                join_as_host: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let url = server.locale_meeting_url("de-DE", "777001", "hostpass");
+        let remote_guid = server.remote_participant_guid().to_string();
+
+        let mut backend = CmsBackend::new();
+        let mut events = backend.subscribe();
+        backend.join(&url, "CMS Host").await.expect("host join CMS");
+
+        // Wait until self ParticipantUpsert upgrades capabilities to moderator_controls=true
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut upgraded = false;
+        while tokio::time::Instant::now() < deadline && !upgraded {
+            if let Ok(Ok(ConferenceEvent::CapabilitiesChanged(caps))) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+                && caps.moderator_controls
+            {
+                upgraded = true;
+            }
+        }
+        assert!(
+            upgraded,
+            "CMS host should emit CapabilitiesChanged(moderator_controls=true)"
+        );
+        assert!(backend.capabilities().moderator_controls);
+
+        let mod_ctl = backend
+            .moderation()
+            .expect("CMS host must expose ModeratorController");
+
+        // Wait briefly for remote participant to populate roster
+        let r_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < r_deadline
+            && !backend
+                .participants()
+                .await
+                .iter()
+                .any(|p| p.id == remote_guid)
+        {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        // Exercise every CMS host moderation RPC: mute, unmute, mute_all, admit_guest, spotlight, kick
+        mod_ctl
+            .mute_participant(&remote_guid, true)
+            .await
+            .expect("mute_participant");
+        mod_ctl
+            .mute_participant(&remote_guid, false)
+            .await
+            .expect("unmute_participant");
+        mod_ctl.mute_all(false).await.expect("mute_all");
+        mod_ctl
+            .admit_guest("lobby-guest-1", true)
+            .await
+            .expect("admit_guest allow");
+        mod_ctl
+            .admit_guest("lobby-guest-2", false)
+            .await
+            .expect("admit_guest deny");
+        mod_ctl
+            .assign_presenter(&remote_guid)
+            .await
+            .expect("assign_presenter spotlight");
+        mod_ctl
+            .kick_participant(&remote_guid)
+            .await
+            .expect("kick_participant");
+
+        let ops = server.received_moderation_ops().await;
+        assert!(
+            ops.iter().any(|(m, p, d)| {
+                m == "PUT"
+                    && p == &format!("/api/call/participants/{remote_guid}")
+                    && d.get("audioMuted").and_then(|v| v.as_bool()) == Some(true)
+            }),
+            "expected PUT audioMuted=true, got {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|(m, p, d)| {
+                m == "PUT"
+                    && p == "/api/call/participants/lobby-guest-1"
+                    && d.get("awaitingActivation").and_then(|v| v.as_bool()) == Some(false)
+            }),
+            "expected PUT awaitingActivation=false, got {ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .any(|(m, p, _)| { m == "DELETE" && p == "/api/call/participants/lobby-guest-2" }),
+            "expected DELETE deny lobby guest, got {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|(m, p, d)| {
+                m == "PUT"
+                    && p == &format!("/api/call/participants/{remote_guid}")
+                    && d.get("isImportant").and_then(|v| v.as_bool()) == Some(true)
+            }),
+            "expected PUT isImportant=true, got {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|(m, p, _)| {
+                m == "DELETE" && p == &format!("/api/call/participants/{remote_guid}")
+            }),
+            "expected DELETE kick participant, got {ops:?}"
+        );
+
+        backend.leave().await.expect("host leave CMS");
     }
 }

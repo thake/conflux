@@ -252,6 +252,52 @@ impl CmsClient {
         Ok(())
     }
 
+    /// Host moderation: mutes or unmutes a participant (`PUT /api/call/participants/{guid}`).
+    pub async fn mute_participant(&self, participant_guid: &str, muted: bool) -> Result<()> {
+        let path = format!("/api/call/participants/{participant_guid}");
+        self.send_rpc("PUT", &path, Some(json!({ "audioMuted": muted })))
+            .await?;
+        Ok(())
+    }
+
+    /// Host moderation: admits (`PUT awaitingActivation=false`) or denies (`DELETE`) a lobby guest.
+    pub async fn admit_lobby_participant(&self, participant_guid: &str, allow: bool) -> Result<()> {
+        let path = format!("/api/call/participants/{participant_guid}");
+        if allow {
+            self.send_rpc("PUT", &path, Some(json!({ "awaitingActivation": false })))
+                .await?;
+        } else {
+            self.send_rpc("DELETE", &path, None).await?;
+        }
+        Ok(())
+    }
+
+    /// Host moderation: disconnects / removes a participant (`DELETE /api/call/participants/{guid}`).
+    pub async fn remove_participant(&self, participant_guid: &str) -> Result<()> {
+        let path = format!("/api/call/participants/{participant_guid}");
+        self.send_rpc("DELETE", &path, None).await?;
+        Ok(())
+    }
+
+    /// Host moderation: spotlights / marks a participant as important (`PUT /api/call/participants/{guid}`).
+    pub async fn set_participant_important(
+        &self,
+        participant_guid: &str,
+        important: bool,
+    ) -> Result<()> {
+        let path = format!("/api/call/participants/{participant_guid}");
+        self.send_rpc("PUT", &path, Some(json!({ "isImportant": important })))
+            .await?;
+        Ok(())
+    }
+
+    /// Host moderation: locks or unlocks the CMS meeting room (`PUT /api/call/info/`).
+    pub async fn set_call_locked(&self, locked: bool) -> Result<()> {
+        self.send_rpc("PUT", "/api/call/info/", Some(json!({ "locked": locked })))
+            .await?;
+        Ok(())
+    }
+
     /// Gracefully leaves the CMS meeting (`POST /api/call/session/end`).
     ///
     /// Note: `DELETE /api/call` ends the entire conference for all participants (host-only),

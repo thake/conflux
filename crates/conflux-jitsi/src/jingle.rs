@@ -406,6 +406,11 @@ pub fn jingle_to_unified_plan_sdp(
     jingle_to_unified_plan_sdp_with_simulcast(jingle, remote_tracks, &[])
 }
 
+/// Dedicated Unified Plan `mid` used for Conflux's secondary outbound Jitsi screen share
+/// video track (signaled to Jicofo via XEP-0339 `source-add` / `source-remove` while the
+/// primary `video` transceiver keeps streaming webcam frames uninterrupted).
+pub const JITSI_LOCAL_SCREEN_MID: &str = "l_v_screen";
+
 /// Converts a parsed Jingle `session-initiate` plus any accumulated Jingle `source-add`
 /// remote tracks into an RFC 8829 Unified Plan SDP offer/re-offer for `str0m`, optionally
 /// injecting `a=rid:<r> recv` + `a=simulcast:recv <rids>` on the primary video m-line so
@@ -414,6 +419,21 @@ pub fn jingle_to_unified_plan_sdp_with_simulcast(
     jingle: &JingleStanza,
     remote_tracks: &[UnifiedPlanRemoteTrack],
     simulcast_rids: &[&str],
+) -> String {
+    jingle_to_unified_plan_sdp_full(jingle, remote_tracks, simulcast_rids, None)
+}
+
+/// Full Unified Plan SDP builder supporting optional simulcast on the primary camera `video`
+/// m-line AND an optional secondary local screen share m-section (`JITSI_LOCAL_SCREEN_MID`):
+/// - `local_screen == None`: no screen share m-section emitted yet.
+/// - `local_screen == Some(true)`: appends a bundled `m=video` (`a=recvonly` in offer → `str0m`
+///   answers `a=sendonly` with fresh screen share SSRCs).
+/// - `local_screen == Some(false)`: keeps `JITSI_LOCAL_SCREEN_MID` as `a=inactive` per RFC 8829.
+pub fn jingle_to_unified_plan_sdp_full(
+    jingle: &JingleStanza,
+    remote_tracks: &[UnifiedPlanRemoteTrack],
+    simulcast_rids: &[&str],
+    local_screen: Option<bool>,
 ) -> String {
     let mut sdp = String::with_capacity(4096);
     sdp.push_str("v=0\r\n");
@@ -426,6 +446,9 @@ pub fn jingle_to_unified_plan_sdp_with_simulcast(
     } else {
         jingle.contents.iter().map(|c| c.name.as_str()).collect()
     };
+    if local_screen.is_some() {
+        bundle_names.push(JITSI_LOCAL_SCREEN_MID);
+    }
     for rt in remote_tracks {
         bundle_names.push(rt.mid.as_str());
     }
@@ -639,6 +662,102 @@ pub fn jingle_to_unified_plan_sdp_with_simulcast(
             }
             line.push_str("\r\n");
             sdp.push_str(&line);
+        }
+    }
+
+    // Optional secondary outbound video m-section for simultaneous Jitsi screen sharing.
+    // Placed right after `jingle.contents` (before dynamic `remote_tracks`) so its m-line index
+    // stays stable whenever remote participants join or leave.
+    if let Some(screen_active) = local_screen
+        && let Some(base) = jingle.contents.iter().find(|c| c.media == "video")
+    {
+        let ufrag = if base.ice_ufrag.is_empty() {
+            first_ufrag
+        } else {
+            &base.ice_ufrag
+        };
+        let pwd = if base.ice_pwd.is_empty() {
+            first_pwd
+        } else {
+            &base.ice_pwd
+        };
+        let fp_hash = if base.fingerprint_val.is_empty() {
+            first_fp_hash
+        } else {
+            &base.fingerprint_hash
+        };
+        let fp_val = if base.fingerprint_val.is_empty() {
+            first_fp_val
+        } else {
+            &base.fingerprint_val
+        };
+        let fp_setup = if base.fingerprint_val.is_empty() {
+            first_fp_setup
+        } else {
+            &base.fingerprint_setup
+        };
+        let pt_list: Vec<&str> = base.payload_types.iter().map(|p| p.id.as_str()).collect();
+        let pts = if pt_list.is_empty() {
+            "100".to_string()
+        } else {
+            pt_list.join(" ")
+        };
+        sdp.push_str(&format!("m=video 9 UDP/TLS/RTP/SAVPF {pts}\r\n"));
+        sdp.push_str("c=IN IP4 0.0.0.0\r\n");
+        sdp.push_str("a=rtcp:9 IN IP4 0.0.0.0\r\n");
+        sdp.push_str(&format!("a=mid:{JITSI_LOCAL_SCREEN_MID}\r\n"));
+        sdp.push_str(if screen_active {
+            "a=recvonly\r\n"
+        } else {
+            "a=inactive\r\n"
+        });
+        sdp.push_str("a=rtcp-mux\r\n");
+        if !ufrag.is_empty() {
+            sdp.push_str(&format!("a=ice-ufrag:{ufrag}\r\n"));
+        }
+        if !pwd.is_empty() {
+            sdp.push_str(&format!("a=ice-pwd:{pwd}\r\n"));
+        }
+        if !fp_val.is_empty() {
+            sdp.push_str(&format!("a=fingerprint:{fp_hash} {fp_val}\r\n"));
+            sdp.push_str(&format!("a=setup:{fp_setup}\r\n"));
+        }
+        for ext in &base.hdrexts {
+            sdp.push_str(&format!("a=extmap:{} {}\r\n", ext.id, ext.uri));
+        }
+        for pt in &base.payload_types {
+            if let Some(ref ch) = pt.channels {
+                sdp.push_str(&format!(
+                    "a=rtpmap:{} {}/{}/{ch}\r\n",
+                    pt.id, pt.name, pt.clockrate
+                ));
+            } else {
+                sdp.push_str(&format!(
+                    "a=rtpmap:{} {}/{}\r\n",
+                    pt.id, pt.name, pt.clockrate
+                ));
+            }
+            if !pt.params.is_empty() {
+                let kv: Vec<String> = pt
+                    .params
+                    .iter()
+                    .map(|(k, v)| {
+                        if k.is_empty() {
+                            v.clone()
+                        } else {
+                            format!("{k}={v}")
+                        }
+                    })
+                    .collect();
+                sdp.push_str(&format!("a=fmtp:{} {}\r\n", pt.id, kv.join(";")));
+            }
+            for (fb_t, fb_sub) in &pt.rtcp_fbs {
+                if let Some(sub) = fb_sub {
+                    sdp.push_str(&format!("a=rtcp-fb:{} {fb_t} {sub}\r\n", pt.id));
+                } else {
+                    sdp.push_str(&format!("a=rtcp-fb:{} {fb_t}\r\n", pt.id));
+                }
+            }
         }
     }
 
@@ -1051,9 +1170,17 @@ pub fn sdp_answer_to_jingle_accept(
                     xml_escape(uri)
                 ));
             }
+            let ep_id = offer.to.rsplit('/').next().filter(|s| !s.is_empty());
+            let source_name_attr = match (ep_id, sec.media.as_str()) {
+                (Some(ep), "audio") => format!(" name=\"{}-a0\"", xml_escape(ep)),
+                (Some(ep), "video") => {
+                    format!(" name=\"{}-v0\" videoType=\"camera\"", xml_escape(ep))
+                }
+                _ => String::new(),
+            };
             for (ssrc, cname, msid) in &sec.ssrcs {
                 xml.push_str(&format!(
-                    "<source ssrc=\"{}\" xmlns=\"urn:xmpp:jingle:apps:rtp:ssma:0\">",
+                    "<source{source_name_attr} ssrc=\"{}\" xmlns=\"urn:xmpp:jingle:apps:rtp:ssma:0\">",
                     xml_escape(ssrc)
                 ));
                 xml.push_str(&format!(
@@ -1170,6 +1297,170 @@ pub fn sdp_answer_to_jingle_accept(
     }
 
     xml.push_str("</jingle></iq>");
+    xml
+}
+
+/// Extracts all `a=ssrc:` and `a=ssrc-group:` entries from a specific `a=mid:<target_mid>`
+/// section of a Unified Plan SDP (such as `str0m`'s answer for `JITSI_LOCAL_SCREEN_MID`).
+pub fn extract_sdp_section_ssrcs(
+    sdp: &str,
+    target_mid: &str,
+) -> (Vec<JingleSsrc>, Vec<JingleSsrcGroup>) {
+    let mut in_section = false;
+    let mut matched = false;
+    let mut sec_lines: Vec<&str> = Vec::new();
+    let mut cur_lines: Vec<&str> = Vec::new();
+    let mut cur_mid: Option<&str> = None;
+
+    for raw in sdp.lines() {
+        let line = raw.trim();
+        if line.starts_with("m=") {
+            if in_section && cur_mid == Some(target_mid) {
+                sec_lines = std::mem::take(&mut cur_lines);
+                matched = true;
+                break;
+            }
+            in_section = true;
+            cur_lines = vec![line];
+            cur_mid = None;
+        } else if in_section {
+            if let Some(m) = line.strip_prefix("a=mid:") {
+                cur_mid = Some(m.trim());
+            }
+            cur_lines.push(line);
+        }
+    }
+    if !matched && in_section && cur_mid == Some(target_mid) {
+        sec_lines = cur_lines;
+    }
+
+    let mut ssrcs: Vec<JingleSsrc> = Vec::new();
+    let mut groups: Vec<JingleSsrcGroup> = Vec::new();
+    let mut section_msid: Option<String> = None;
+
+    for line in sec_lines {
+        if let Some(v) = line.strip_prefix("a=msid:") {
+            section_msid = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("a=ssrc-group:") {
+            let mut parts = v.split_whitespace();
+            if let Some(sem) = parts.next() {
+                let ids: Vec<String> = parts.map(str::to_string).collect();
+                if !ids.is_empty() {
+                    groups.push(JingleSsrcGroup {
+                        semantics: sem.to_string(),
+                        ssrcs: ids,
+                    });
+                }
+            }
+        } else if let Some(v) = line.strip_prefix("a=ssrc:")
+            && let Some((ssrc_id, attr)) = v.split_once(' ')
+        {
+            let entry = if let Some(ex) = ssrcs.iter_mut().find(|s| s.ssrc == ssrc_id) {
+                ex
+            } else {
+                ssrcs.push(JingleSsrc {
+                    ssrc: ssrc_id.to_string(),
+                    cname: None,
+                    msid: None,
+                    label: None,
+                    mslabel: None,
+                    owner: None,
+                });
+                ssrcs.last_mut().expect("just pushed")
+            };
+            if let Some(cname) = attr.strip_prefix("cname:") {
+                entry.cname = Some(cname.to_string());
+            } else if let Some(msid) = attr.strip_prefix("msid:") {
+                entry.msid = Some(msid.to_string());
+            }
+        }
+    }
+
+    if let Some(ref fallback_msid) = section_msid {
+        for s in &mut ssrcs {
+            if s.msid.is_none() {
+                s.msid = Some(fallback_msid.clone());
+            }
+        }
+    }
+
+    (ssrcs, groups)
+}
+
+/// Builds an XEP-0339 Jingle `source-add` or `source-remove` `<iq>` stanza to advertise or
+/// retract a secondary outbound video source (e.g. simultaneous screen share) to Jicofo.
+#[allow(clippy::too_many_arguments)]
+pub fn build_jingle_source_stanza(
+    action: &str,
+    iq_id: &str,
+    offer: &JingleStanza,
+    our_jid: &str,
+    ssrcs: &[JingleSsrc],
+    ssrc_groups: &[JingleSsrcGroup],
+    msid_override: Option<&str>,
+    source_name: Option<&str>,
+    video_type: Option<&str>,
+) -> String {
+    let vid_content = offer.contents.iter().find(|c| c.media == "video");
+    let content_name = vid_content.map(|c| c.name.as_str()).unwrap_or("video");
+    let creator = vid_content
+        .map(|c| c.creator.as_str())
+        .unwrap_or("initiator");
+
+    let mut xml = String::with_capacity(1024);
+    xml.push_str(&format!(
+        "<iq id=\"{}\" to=\"{}\" type=\"set\" xmlns=\"jabber:client\">",
+        xml_escape(iq_id),
+        xml_escape(&offer.from)
+    ));
+    xml.push_str(&format!(
+        "<jingle action=\"{}\" initiator=\"{}\" responder=\"{}\" sid=\"{}\" xmlns=\"urn:xmpp:jingle:1\">",
+        xml_escape(action),
+        xml_escape(&offer.initiator),
+        xml_escape(our_jid),
+        xml_escape(&offer.sid)
+    ));
+    xml.push_str(&format!(
+        "<content creator=\"{}\" name=\"{}\" senders=\"both\">",
+        xml_escape(creator),
+        xml_escape(content_name)
+    ));
+    xml.push_str("<description media=\"video\" xmlns=\"urn:xmpp:jingle:apps:rtp:1\">");
+    let name_attr = source_name
+        .map(|n| format!(" name=\"{}\"", xml_escape(n)))
+        .unwrap_or_default();
+    let vtype_attr = video_type
+        .map(|vt| format!(" videoType=\"{}\"", xml_escape(vt)))
+        .unwrap_or_default();
+    for s in ssrcs {
+        xml.push_str(&format!(
+            "<source{name_attr} ssrc=\"{}\"{vtype_attr} xmlns=\"urn:xmpp:jingle:apps:rtp:ssma:0\">",
+            xml_escape(&s.ssrc)
+        ));
+        let cname = s.cname.as_deref().unwrap_or("conflux");
+        xml.push_str(&format!(
+            "<parameter name=\"cname\" value=\"{}\"/>",
+            xml_escape(cname)
+        ));
+        if let Some(msid) = msid_override.or(s.msid.as_deref()) {
+            xml.push_str(&format!(
+                "<parameter name=\"msid\" value=\"{}\"/>",
+                xml_escape(msid)
+            ));
+        }
+        xml.push_str("</source>");
+    }
+    for grp in ssrc_groups {
+        xml.push_str(&format!(
+            "<ssrc-group semantics=\"{}\" xmlns=\"urn:xmpp:jingle:apps:rtp:ssma:0\">",
+            xml_escape(&grp.semantics)
+        ));
+        for s in &grp.ssrcs {
+            xml.push_str(&format!("<source ssrc=\"{}\"/>", xml_escape(s)));
+        }
+        xml.push_str("</ssrc-group>");
+    }
+    xml.push_str("</description></content></jingle></iq>");
     xml
 }
 
@@ -1387,5 +1678,97 @@ a=ssrc:7003 cname:conflux\r\n";
             .filter(|g| g.semantics == "FID")
             .count();
         assert_eq!(fid_count, 3);
+    }
+
+    #[test]
+    fn builds_secondary_local_screen_sdp_and_jingle_source_add_remove_stanzas() {
+        let iq = r#"
+<iq id="iq-scr" from="room@muc.meet.jitsi/focus" to="me@meet.jitsi/res" type="set" xmlns="jabber:client">
+  <jingle action="session-initiate" initiator="room@muc.meet.jitsi/focus" sid="sid-scr" xmlns="urn:xmpp:jingle:1">
+    <group semantics="BUNDLE" xmlns="urn:xmpp:jingle:apps:grouping:0">
+      <content name="audio"/>
+      <content name="video"/>
+    </group>
+    <content creator="initiator" name="audio" senders="both">
+      <description media="audio" xmlns="urn:xmpp:jingle:apps:rtp:1">
+        <payload-type id="111" name="opus" clockrate="48000" channels="2"/>
+        <rtcp-mux/>
+      </description>
+      <transport ufrag="u1" pwd="p123456789012345678901" xmlns="urn:xmpp:jingle:transports:ice-udp:1">
+        <fingerprint hash="sha-256" setup="actpass" xmlns="urn:xmpp:jingle:apps:dtls:0">AA:BB</fingerprint>
+      </transport>
+    </content>
+    <content creator="initiator" name="video" senders="both">
+      <description media="video" xmlns="urn:xmpp:jingle:apps:rtp:1">
+        <payload-type id="100" name="VP8" clockrate="90000"/>
+        <rtcp-mux/>
+      </description>
+      <transport ufrag="u1" pwd="p123456789012345678901" xmlns="urn:xmpp:jingle:transports:ice-udp:1">
+        <fingerprint hash="sha-256" setup="actpass" xmlns="urn:xmpp:jingle:apps:dtls:0">AA:BB</fingerprint>
+      </transport>
+    </content>
+  </jingle>
+</iq>"#;
+        let offer = parse_jingle_iq(iq).expect("parse offer");
+        let sdp_active = jingle_to_unified_plan_sdp_full(&offer, &[], &["q", "h", "f"], Some(true));
+        assert!(sdp_active.contains(&format!(
+            "a=group:BUNDLE audio video {JITSI_LOCAL_SCREEN_MID}"
+        )));
+        assert!(sdp_active.contains(&format!("a=mid:{JITSI_LOCAL_SCREEN_MID}\r\na=recvonly\r\n")));
+
+        let sdp_inactive =
+            jingle_to_unified_plan_sdp_full(&offer, &[], &["q", "h", "f"], Some(false));
+        assert!(
+            sdp_inactive.contains(&format!("a=mid:{JITSI_LOCAL_SCREEN_MID}\r\na=inactive\r\n"))
+        );
+
+        let fake_answer = format!(
+            "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 100\r\na=mid:video\r\na=ssrc:1111 cname:cam\r\n\
+             m=video 9 UDP/TLS/RTP/SAVPF 100\r\na=mid:{JITSI_LOCAL_SCREEN_MID}\r\n\
+             a=ssrc-group:FID 8001 8002\r\na=ssrc:8001 cname:conflux\r\na=ssrc:8002 cname:conflux\r\n"
+        );
+        let (ssrcs, groups) = extract_sdp_section_ssrcs(&fake_answer, JITSI_LOCAL_SCREEN_MID);
+        assert_eq!(ssrcs.len(), 2);
+        assert_eq!(ssrcs[0].ssrc, "8001");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].semantics, "FID");
+
+        let add_xml = build_jingle_source_stanza(
+            "source-add",
+            "sa-1",
+            &offer,
+            "me@meet.jitsi/res",
+            &ssrcs,
+            &groups,
+            Some("conflux-screen screen0"),
+            Some("res-v1"),
+            Some("desktop"),
+        );
+        let parsed = parse_jingle_iq(&add_xml).expect("parse source-add");
+        assert_eq!(parsed.action, "source-add");
+        assert_eq!(parsed.contents[0].ssrcs.len(), 2);
+        assert_eq!(
+            parsed.contents[0].ssrcs[0].msid.as_deref(),
+            Some("conflux-screen screen0")
+        );
+        assert_eq!(
+            parsed.contents[0].ssrc_groups[0].ssrcs,
+            vec!["8001", "8002"]
+        );
+
+        let rem_xml = build_jingle_source_stanza(
+            "source-remove",
+            "sr-1",
+            &offer,
+            "me@meet.jitsi/res",
+            &ssrcs,
+            &groups,
+            Some("conflux-screen screen0"),
+            Some("res-v1"),
+            Some("desktop"),
+        );
+        let parsed_rem = parse_jingle_iq(&rem_xml).expect("parse source-remove");
+        assert_eq!(parsed_rem.action, "source-remove");
+        assert_eq!(parsed_rem.contents[0].ssrcs.len(), 2);
     }
 }

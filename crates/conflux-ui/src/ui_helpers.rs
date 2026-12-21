@@ -1,0 +1,236 @@
+//! Shared UI helper functions for notifications, participant formatting,
+//! private chat recipient dropdowns, moderator context menus, and compact header badges.
+
+use crate::state::MediaState;
+use conflux_core::MeetingBackend;
+use conflux_media::{NotificationSound, play_sound_cue};
+use gtk4::gio;
+use gtk4::prelude::*;
+use gtk4::{Application, ApplicationWindow, Box as GtkBox, Button, MenuButton, Orientation};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+pub(crate) type ChatRecipientList = Rc<RefCell<Vec<(Option<String>, String)>>>;
+
+/// Dispatches a configurable sound chime and/or Freedesktop desktop notification according
+/// to the user's [`crate::config::NotificationSettings`] and current window focus state.
+pub(crate) fn dispatch_notification(
+    app: &Application,
+    window: &ApplicationWindow,
+    media: &Rc<RefCell<MediaState>>,
+    cue: NotificationSound,
+    notif_id: &str,
+    title: &str,
+    body: &str,
+) {
+    let (persist, spk, cfg) = {
+        let m = media.borrow();
+        (
+            m.persist_settings,
+            m.selected_speaker.clone(),
+            m.settings.notifications.clone(),
+        )
+    };
+    let event_enabled = match cue {
+        NotificationSound::Chat => cfg.on_chat,
+        NotificationSound::ParticipantJoined | NotificationSound::ParticipantLeft => {
+            cfg.on_participant_join_leave
+        }
+        NotificationSound::HandRaised => cfg.on_hand_raised,
+        NotificationSound::LobbyAdmitted => cfg.on_lobby_event,
+        NotificationSound::ConnectionAlert => cfg.on_connection_change,
+    };
+    if !event_enabled {
+        return;
+    }
+    if cfg.only_when_unfocused && window.is_active() {
+        return;
+    }
+    // Always record into `notification_test_log` (capped at 64 entries) so headless GTK4 E2E
+    // tests can verify per-event notification & focus-guard filtering without OS popups!
+    {
+        let mut m = media.borrow_mut();
+        if m.notification_test_log.len() >= 64 {
+            m.notification_test_log.remove(0);
+        }
+        m.notification_test_log.push(format!(
+            "{notif_id}:sound={}:desktop={}",
+            cfg.sound_enabled, cfg.desktop_enabled
+        ));
+    }
+    if !persist {
+        return;
+    }
+    if cfg.sound_enabled {
+        play_sound_cue(spk.as_deref(), cue);
+    }
+    if cfg.desktop_enabled {
+        let notif = gio::Notification::new(title);
+        if !body.is_empty() {
+            notif.set_body(Some(body));
+        }
+        app.send_notification(Some(notif_id), &notif);
+    }
+}
+
+pub(crate) fn format_participant_status_label(p: &conflux_core::ConferenceParticipant) -> String {
+    let mut parts = vec![format!("{:?}", p.role)];
+    if p.audio_muted {
+        parts.push("Muted".to_string());
+    }
+    if p.hand_raised {
+        parts.push("✋ Hand".to_string());
+    }
+    if let Some(ref emoji) = p.reaction_emoji {
+        parts.push(emoji.clone());
+    }
+    parts.join(" · ")
+}
+
+pub(crate) fn sync_chat_recipient_dropdown(
+    dd: &gtk4::DropDown,
+    recipients_slot: &ChatRecipientList,
+    roster: &[(String, String)],
+) {
+    let prev_id = {
+        let idx = dd.selected() as usize;
+        recipients_slot
+            .borrow()
+            .get(idx)
+            .and_then(|(id, _)| id.clone())
+    };
+    let mut entries: Vec<(Option<String>, String)> = vec![(None, "Everyone (Public)".to_string())];
+    for (id, name) in roster {
+        entries.push((Some(id.clone()), name.clone()));
+    }
+    let labels: Vec<&str> = entries.iter().map(|(_, n)| n.as_str()).collect();
+    dd.set_model(Some(&gtk4::StringList::new(&labels)));
+    let next_idx = prev_id
+        .as_deref()
+        .and_then(|pid| {
+            entries
+                .iter()
+                .position(|(id, _)| id.as_deref() == Some(pid))
+        })
+        .unwrap_or(0);
+    *recipients_slot.borrow_mut() = entries;
+    dd.set_selected(next_idx as u32);
+}
+
+pub(crate) fn attach_moderator_menu(
+    row_widget: &GtkBox,
+    user_id: &str,
+    in_lobby: bool,
+    backend_slot: &Arc<Mutex<Option<Box<dyn MeetingBackend>>>>,
+    rt: &Arc<tokio::runtime::Runtime>,
+) {
+    let pop = gtk4::Popover::builder()
+        .position(gtk4::PositionType::Left)
+        .autohide(true)
+        .build();
+    let vbox = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(4)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
+
+    if in_lobby {
+        for (label, allow) in [("Admit", true), ("Deny", false)] {
+            let b = Button::with_label(label);
+            let bs = Arc::clone(backend_slot);
+            let rt_c = Arc::clone(rt);
+            let uid = user_id.to_string();
+            let pop_c = pop.clone();
+            b.connect_clicked(move |_| {
+                pop_c.popdown();
+                let bs2 = Arc::clone(&bs);
+                let uid2 = uid.clone();
+                rt_c.spawn(async move {
+                    if let Some(backend) = bs2.lock().await.as_ref()
+                        && let Some(m) = backend.moderation()
+                    {
+                        let _ = m.admit_guest(&uid2, allow).await;
+                    }
+                });
+            });
+            vbox.append(&b);
+        }
+    } else {
+        for (label, action) in [
+            ("Mute", 0u8),
+            ("Make Presenter", 1u8),
+            ("Remove from Meeting", 2u8),
+        ] {
+            let b = Button::with_label(label);
+            if action == 2 {
+                b.add_css_class("destructive-action");
+            }
+            let bs = Arc::clone(backend_slot);
+            let rt_c = Arc::clone(rt);
+            let uid = user_id.to_string();
+            let pop_c = pop.clone();
+            b.connect_clicked(move |_| {
+                pop_c.popdown();
+                let bs2 = Arc::clone(&bs);
+                let uid2 = uid.clone();
+                rt_c.spawn(async move {
+                    if let Some(backend) = bs2.lock().await.as_ref()
+                        && let Some(m) = backend.moderation()
+                    {
+                        let _ = match action {
+                            0 => m.mute_participant(&uid2, true).await,
+                            1 => m.assign_presenter(&uid2).await,
+                            _ => m.kick_participant(&uid2).await,
+                        };
+                    }
+                });
+            });
+            vbox.append(&b);
+        }
+    }
+
+    pop.set_child(Some(&vbox));
+    let btn = MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .popover(&pop)
+        .tooltip_text("Moderator actions")
+        .valign(gtk4::Align::Center)
+        .css_classes(["flat"])
+        .build();
+    row_widget.append(&btn);
+}
+
+/// Formats verbose `ConferenceEvent::ServerInfo` detail strings into a compact header badge
+/// (e.g. `"BigBlueButton 4.0.7 · Media: LiveKit (LiveKit ready)"` -> `"BBB 4.0.7 · LiveKit"`).
+pub(crate) fn format_compact_protocol_badge(detail: &str) -> String {
+    let trimmed = detail.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("bigbluebutton") {
+        let ver = trimmed
+            .split('·')
+            .next()
+            .unwrap_or("BBB")
+            .trim()
+            .replace("BigBlueButton", "BBB");
+        let transport = if lower.contains("livekit") {
+            "LiveKit"
+        } else if lower.contains("sfu") || lower.contains("mediasoup") {
+            "SFU"
+        } else {
+            "WebRTC"
+        };
+        return format!("{ver} · {transport}");
+    }
+    if lower.starts_with("livekit") {
+        return "LiveKit Meet".to_string();
+    }
+    trimmed.chars().take(28).collect()
+}
