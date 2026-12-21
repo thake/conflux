@@ -34,6 +34,85 @@ pub struct AppSharingOffer {
     pub role: AppSharingRole,
 }
 
+/// Cloneable handle for invoking UCWA/C3P organizer moderation actions without borrowing
+/// [`MeetingClient`].
+#[derive(Clone)]
+pub struct SfbModerationHandle {
+    ucwa: UcwaClient,
+    session: Arc<RwLock<Option<AnonymousSession>>>,
+}
+
+impl SfbModerationHandle {
+    async fn resolve_ucwa_participant_action(
+        &self,
+        participant_id: &str,
+        action: &str,
+    ) -> Result<(String, String)> {
+        let sess = self
+            .session
+            .read()
+            .await
+            .clone()
+            .ok_or(SfbError::NotConnected)?;
+        let base = sess.app_self_url.trim_end_matches('/');
+        let pid = participant_id.trim_start_matches('/');
+        let url = if pid.starts_with("http://") || pid.starts_with("https://") {
+            format!("{}/{action}", pid.trim_end_matches('/'))
+        } else {
+            format!("{base}/communication/conversations/participants/{pid}/{action}")
+        };
+        Ok((url, sess.access_token))
+    }
+
+    pub async fn mute_participant(&self, participant_id: &str, muted: bool) -> Result<()> {
+        let action = if muted { "mute" } else { "unmute" };
+        let (url, token) = self
+            .resolve_ucwa_participant_action(participant_id, action)
+            .await?;
+        self.ucwa.post_organizer_action(&url, &token, action).await
+    }
+
+    pub async fn mute_all(&self) -> Result<()> {
+        let sess = self
+            .session
+            .read()
+            .await
+            .clone()
+            .ok_or(SfbError::NotConnected)?;
+        let url = format!(
+            "{}/communication/conversations/muteAll",
+            sess.app_self_url.trim_end_matches('/')
+        );
+        self.ucwa
+            .post_organizer_action(&url, &sess.access_token, "muteAll")
+            .await
+    }
+
+    pub async fn admit_lobby_guest(&self, participant_id: &str, allow: bool) -> Result<()> {
+        let action = if allow { "accept" } else { "reject" };
+        let (url, token) = self
+            .resolve_ucwa_participant_action(participant_id, action)
+            .await?;
+        self.ucwa.post_organizer_action(&url, &token, action).await
+    }
+
+    pub async fn eject_participant(&self, participant_id: &str) -> Result<()> {
+        let (url, token) = self
+            .resolve_ucwa_participant_action(participant_id, "eject")
+            .await?;
+        self.ucwa.post_organizer_action(&url, &token, "eject").await
+    }
+
+    pub async fn promote_participant(&self, participant_id: &str) -> Result<()> {
+        let (url, token) = self
+            .resolve_ucwa_participant_action(participant_id, "promote")
+            .await?;
+        self.ucwa
+            .post_organizer_action(&url, &token, "promote")
+            .await
+    }
+}
+
 /// High-level asynchronous Skype for Business 2019 anonymous meeting client.
 pub struct MeetingClient {
     http: Client,
@@ -212,6 +291,47 @@ impl MeetingClient {
         })?;
         self.ucwa
             .send_chat_plain(&send_url, &sess.access_token, text)
+            .await
+    }
+
+    /// Returns a lightweight cloneable handle for UCWA/C3P organizer moderation actions.
+    pub fn moderation_handle(&self) -> SfbModerationHandle {
+        SfbModerationHandle {
+            ucwa: self.ucwa.clone(),
+            session: Arc::clone(&self.session),
+        }
+    }
+
+    /// UCWA/C3P organizer control: mute or unmute a participant.
+    pub async fn mute_participant(&self, participant_id: &str, muted: bool) -> Result<()> {
+        self.moderation_handle()
+            .mute_participant(participant_id, muted)
+            .await
+    }
+
+    /// UCWA/C3P organizer control: mute all attendees (`muteAll`).
+    pub async fn mute_all(&self) -> Result<()> {
+        self.moderation_handle().mute_all().await
+    }
+
+    /// UCWA/C3P organizer control: admit (`accept`) or deny (`reject`) a lobby guest.
+    pub async fn admit_lobby_guest(&self, participant_id: &str, allow: bool) -> Result<()> {
+        self.moderation_handle()
+            .admit_lobby_guest(participant_id, allow)
+            .await
+    }
+
+    /// UCWA/C3P organizer control: eject (kick) a participant from the meeting.
+    pub async fn eject_participant(&self, participant_id: &str) -> Result<()> {
+        self.moderation_handle()
+            .eject_participant(participant_id)
+            .await
+    }
+
+    /// UCWA/C3P organizer control: promote an attendee to Presenter role.
+    pub async fn promote_participant(&self, participant_id: &str) -> Result<()> {
+        self.moderation_handle()
+            .promote_participant(participant_id)
             .await
     }
 
@@ -801,4 +921,79 @@ fn random_ice_token(len: usize) -> String {
     (0..len)
         .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn organizer_moderation_handle_posts_expected_ucwa_actions() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_paths = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = Arc::clone(&seen_paths);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if let Some(first) = req.lines().next() {
+                        seen.lock().await.push(first.to_string());
+                    }
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = MeetingClient::new().unwrap();
+        *client.session.write().await = Some(AnonymousSession {
+            origin: format!("http://127.0.0.1:{port}"),
+            app_self_url: format!("http://127.0.0.1:{port}/ucwa/oauth/v1/applications/1"),
+            events_url: format!("http://127.0.0.1:{port}/ucwa/events"),
+            join_online_meeting_url: None,
+            send_message_url: None,
+            set_is_typing_url: None,
+            media_url: None,
+            media_relay_token_url: None,
+            media_policies_url: None,
+            renegotiations_url: None,
+            add_application_sharing_url: None,
+            app_sharing_renegotiations_url: None,
+            stop_application_sharing_url: None,
+            add_audio_video_url: None,
+            expires_in_secs: 3600,
+            self_identity: None,
+            access_token: "test-bearer".into(),
+            display_name: "Organizer".into(),
+        });
+
+        let handle = client.moderation_handle();
+        handle.mute_participant("p1", true).await.unwrap();
+        handle.mute_participant("p1", false).await.unwrap();
+        handle.mute_all().await.unwrap();
+        handle.admit_lobby_guest("g2", true).await.unwrap();
+        handle.admit_lobby_guest("g3", false).await.unwrap();
+        handle.eject_participant("p4").await.unwrap();
+        handle.promote_participant("p5").await.unwrap();
+
+        let paths = seen_paths.lock().await.clone();
+        assert_eq!(paths.len(), 7);
+        assert!(paths.iter().any(|p| p.contains("participants/p1/mute ")));
+        assert!(paths.iter().any(|p| p.contains("participants/p1/unmute ")));
+        assert!(paths.iter().any(|p| p.contains("conversations/muteAll ")));
+        assert!(paths.iter().any(|p| p.contains("participants/g2/accept ")));
+        assert!(paths.iter().any(|p| p.contains("participants/g3/reject ")));
+        assert!(paths.iter().any(|p| p.contains("participants/p4/eject ")));
+        assert!(paths.iter().any(|p| p.contains("participants/p5/promote ")));
+        server.abort();
+    }
 }

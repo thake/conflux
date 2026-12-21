@@ -17,6 +17,9 @@ pub(crate) struct MeetingView {
     pub(crate) local_preview_picture: Picture,
     pub(crate) local_preview_frame: Overlay,
     pub(crate) fullscreen_overlay_btn: Button,
+    pub(crate) diagnostics_hud: GtkBox,
+    pub(crate) diagnostics_hud_body: Label,
+    pub(crate) diagnostics_hud_close_btn: Button,
     pub(crate) sidebar: GtkBox,
     pub(crate) sidebar_stack: Stack,
     pub(crate) sidebar_title: Label,
@@ -260,7 +263,7 @@ impl MeetingView {
             .margin_start(14)
             .margin_top(14)
             .visible(false)
-            .css_classes(["control-dock"])
+            .css_classes(["wb-toolbar"])
             .build();
         let wb_draw_toggle_btn = gtk4::ToggleButton::builder()
             .icon_name("document-edit-symbolic")
@@ -271,17 +274,51 @@ impl MeetingView {
             .label("● Red")
             .tooltip_text("Cycle pen color")
             .focus_on_click(false)
-            .css_classes(["flat"])
             .build();
         let wb_clear_btn = Button::builder()
             .icon_name("edit-clear-symbolic")
             .tooltip_text("Clear whiteboard annotations")
             .focus_on_click(false)
-            .css_classes(["flat"])
             .build();
         whiteboard_draw_bar.append(&wb_draw_toggle_btn);
         whiteboard_draw_bar.append(&wb_color_btn);
         whiteboard_draw_bar.append(&wb_clear_btn);
+
+        let diagnostics_hud = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(4)
+            .halign(gtk4::Align::Start)
+            .valign(gtk4::Align::Start)
+            .margin_start(14)
+            .margin_top(14)
+            .visible(false)
+            .css_classes(["diagnostics-hud"])
+            .build();
+        let diagnostics_hud_header = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(10)
+            .build();
+        let diagnostics_hud_title = Label::builder()
+            .label(tr("hud.title"))
+            .xalign(0.0)
+            .hexpand(true)
+            .css_classes(["diagnostics-hud-title"])
+            .build();
+        let diagnostics_hud_close_btn = Button::builder()
+            .icon_name("window-close-symbolic")
+            .focus_on_click(false)
+            .css_classes(["diagnostics-hud-close"])
+            .build();
+        diagnostics_hud_header.append(&diagnostics_hud_title);
+        diagnostics_hud_header.append(&diagnostics_hud_close_btn);
+        let diagnostics_hud_body = Label::builder()
+            .label("Codec: —\nQuality: —\nSimulcast: —\nNetwork: —\nE2EE: —")
+            .xalign(0.0)
+            .selectable(true)
+            .css_classes(["diagnostics-hud-body"])
+            .build();
+        diagnostics_hud.append(&diagnostics_hud_header);
+        diagnostics_hud.append(&diagnostics_hud_body);
 
         let stage_overlay = Overlay::builder()
             .hexpand(true)
@@ -298,6 +335,7 @@ impl MeetingView {
         stage_overlay.add_overlay(&fullscreen_overlay_btn);
         stage_overlay.add_overlay(&reaction_toast_label);
         stage_overlay.add_overlay(&whiteboard_draw_bar);
+        stage_overlay.add_overlay(&diagnostics_hud);
         paned.set_start_child(Some(&stage_overlay));
 
         // Tabbed Sidebar Drawer: Chat | People
@@ -456,9 +494,15 @@ impl MeetingView {
             .spacing(6)
             .visible(false)
             .build();
+        let mod_mute_all_box = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(6)
+            .halign(gtk4::Align::Center)
+            .build();
+        mod_mute_all_box.append(&gtk4::Image::from_icon_name("microphone-disabled-symbolic"));
+        mod_mute_all_box.append(&Label::new(Some("Mute All")));
         let mod_mute_all_btn = Button::builder()
-            .label("Mute All")
-            .icon_name("microphone-disabled-symbolic")
+            .child(&mod_mute_all_box)
             .tooltip_text("Mute all participants (except presenters)")
             .hexpand(true)
             .build();
@@ -896,6 +940,9 @@ impl MeetingView {
             local_preview_picture,
             local_preview_frame,
             fullscreen_overlay_btn,
+            diagnostics_hud,
+            diagnostics_hud_body,
+            diagnostics_hud_close_btn,
             sidebar,
             sidebar_stack,
             sidebar_title,

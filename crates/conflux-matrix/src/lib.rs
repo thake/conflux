@@ -5,8 +5,9 @@ pub mod error;
 pub mod url;
 
 pub use client::{
-    LiveKitSfuGrant, MatrixChatMessage, MatrixClient, MatrixEvent, MatrixParticipant,
-    MatrixServerConfig, MatrixState,
+    LiveKitSfuGrant, MatrixChatMessage, MatrixClient, MatrixEvent, MatrixParticipant, MatrixPoll,
+    MatrixPollOption, MatrixServerConfig, MatrixState, apply_matrix_poll_response,
+    parse_matrix_poll_start,
 };
 pub use error::{MatrixError, Result};
 pub use url::MatrixCallUrl;

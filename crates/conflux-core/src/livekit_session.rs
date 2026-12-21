@@ -75,6 +75,7 @@ pub struct LiveKitSession {
     negotiated_codec_tx: tokio::sync::watch::Sender<VideoCodec>,
     negotiated_simulcast_tx: tokio::sync::watch::Sender<Vec<String>>,
     sfu_subscribed_mask: Arc<AtomicU8>,
+    e2ee: Option<conflux_media::SharedFrameCryptor>,
     outbound_pump: ResilientOutboundPump,
     last_publish_params: Arc<Mutex<Option<PublishVideoParams>>>,
     last_screen_params: Arc<Mutex<Option<(String, u32, u32)>>>,
@@ -114,6 +115,8 @@ impl LiveKitSession {
             Arc::new(Mutex::new(HashMap::new()));
         let cam_track_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let sfu_subscribed_mask = Arc::new(AtomicU8::new(SIMULCAST_MASK_ALL));
+        let e2ee = conflux_media::global_frame_cryptor(conflux_media::LIVEKIT_E2EE_SALT);
+        let e2ee_sub = e2ee.clone();
         let muted_video_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let active_video_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let active_audio_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -361,7 +364,18 @@ impl LiveKitSession {
                         let answer_res = if let Some(existing) = guard.as_ref() {
                             existing.accept_reoffer(&sdp).await
                         } else {
-                            match WebRtcPeer::accept_offer(&sdp, bind_addr).await {
+                            match WebRtcPeer::accept_offer_with_ice_and_e2ee(
+                                &sdp,
+                                bind_addr,
+                                false,
+                                None,
+                                None,
+                                &[],
+                                &[],
+                                e2ee_sub.clone(),
+                            )
+                            .await
+                            {
                                 Ok((peer, ans)) => {
                                     let mut handle = peer.start();
                                     let mut sub_rx = std::mem::replace(
@@ -564,6 +578,7 @@ impl LiveKitSession {
             negotiated_codec_tx,
             negotiated_simulcast_tx,
             sfu_subscribed_mask,
+            e2ee,
             outbound_pump,
             last_publish_params: Arc::new(Mutex::new(None)),
             last_screen_params: Arc::new(Mutex::new(None)),
@@ -818,6 +833,11 @@ impl LiveKitSession {
         Arc::clone(&self.sfu_subscribed_mask)
     }
 
+    /// Optional active SFrame/LiveKit AES-128-GCM End-to-End Encryption cryptor.
+    pub fn e2ee(&self) -> Option<conflux_media::SharedFrameCryptor> {
+        self.e2ee.clone()
+    }
+
     /// Subscribes to decrypted inbound audio/video frames arriving on the LiveKit Subscriber PC.
     pub fn subscribe_inbound_media(&self) -> broadcast::Receiver<WebRtcInboundSample> {
         self.inbound_media_tx.subscribe()
@@ -989,6 +1009,7 @@ impl LiveKitSession {
             stun_servers: Vec::new(),
             turn_servers,
             data_channels: vec!["_reliable".to_string()],
+            e2ee: self.e2ee.clone(),
         })
         .await
         .map_err(|e| CoreError::Media(e.to_string()))?;

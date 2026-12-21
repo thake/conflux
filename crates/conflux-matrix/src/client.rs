@@ -30,6 +30,23 @@ pub struct MatrixParticipant {
     pub user_id: String,
     pub display_name: String,
     pub in_rtc_call: bool,
+    pub hand_raised: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatrixPollOption {
+    pub index: u32,
+    pub answer_id: String,
+    pub label: String,
+    pub votes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatrixPoll {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<MatrixPollOption>,
+    pub ended: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +68,11 @@ pub enum MatrixEvent {
         user_id: String,
     },
     ChatReceived(MatrixChatMessage),
+    TypingStatus {
+        participant_name: String,
+        is_typing: bool,
+    },
+    PollUpdated(Option<MatrixPoll>),
     ReactionReceived {
         sender_id: String,
         sender_name: String,
@@ -92,6 +114,10 @@ struct SharedMatrixState {
     last_event_id: Option<String>,
     livekit_grant: Option<LiveKitSfuGrant>,
     participants: HashMap<String, MatrixParticipant>,
+    polls: HashMap<String, MatrixPoll>,
+    /// `poll_id -> (voter_user_id -> selected answer IDs)` for MSC3381 latest-vote-wins tallying.
+    poll_voters: HashMap<String, HashMap<String, Vec<String>>>,
+    typing_users: std::collections::HashSet<String>,
 }
 
 struct ActiveMatrixSync(tokio::task::JoinHandle<()>);
@@ -689,6 +715,299 @@ impl MatrixClient {
         Ok(())
     }
 
+    /// Sends a Matrix `m.typing` ephemeral indicator (`PUT /rooms/{roomId}/typing/{userId}`).
+    pub async fn send_typing(&self, typing: bool, timeout_ms: u64) -> Result<()> {
+        let (hs, token, room_id, uid) = {
+            let s = self.shared.read().await;
+            (
+                s.homeserver_url.clone(),
+                s.access_token.clone(),
+                s.room_id.clone(),
+                s.user_id.clone(),
+            )
+        };
+        if token.is_empty() || room_id.is_empty() || uid.is_empty() {
+            return Err(MatrixError::NotConnected);
+        }
+        let body = if typing {
+            json!({ "typing": true, "timeout": timeout_ms.max(3_000) })
+        } else {
+            json!({ "typing": false })
+        };
+        self.http
+            .put(format!(
+                "{hs}/_matrix/client/v3/rooms/{}/typing/{}",
+                percent_encode(&room_id),
+                percent_encode(&uid)
+            ))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Publishes an Element Call hand-raise state event (`org.matrix.msc4143.raise_hand`).
+    pub async fn set_raise_hand(&self, raised: bool) -> Result<()> {
+        let (hs, token, room_id, uid) = {
+            let s = self.shared.read().await;
+            (
+                s.homeserver_url.clone(),
+                s.access_token.clone(),
+                s.room_id.clone(),
+                s.user_id.clone(),
+            )
+        };
+        if token.is_empty() || room_id.is_empty() || uid.is_empty() {
+            return Err(MatrixError::NotConnected);
+        }
+        let body = if raised {
+            json!({
+                "raised": true,
+                "timestamp": Utc::now().timestamp_millis(),
+            })
+        } else {
+            json!({ "raised": false })
+        };
+        self.http
+            .put(format!(
+                "{hs}/_matrix/client/v3/rooms/{}/state/org.matrix.msc4143.raise_hand/{}",
+                percent_encode(&room_id),
+                percent_encode(&uid)
+            ))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Creates a live MSC3381 Matrix poll (`org.matrix.msc3381.poll.start`).
+    pub async fn create_poll(&self, question: &str, options: &[String]) -> Result<String> {
+        let (hs, token, room_id) = {
+            let s = self.shared.read().await;
+            (
+                s.homeserver_url.clone(),
+                s.access_token.clone(),
+                s.room_id.clone(),
+            )
+        };
+        if token.is_empty() || room_id.is_empty() {
+            return Err(MatrixError::NotConnected);
+        }
+        let clean_q = question.trim();
+        let answers: Vec<Value> = options
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, opt)| {
+                let t = opt.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(json!({
+                        "id": format!("opt-{idx}"),
+                        "org.matrix.msc1767.text": t,
+                        "m.text": t,
+                    }))
+                }
+            })
+            .collect();
+        if clean_q.is_empty() || answers.is_empty() {
+            return Err(MatrixError::Protocol(
+                "Poll requires a question and at least one option".into(),
+            ));
+        }
+        let txn = Uuid::new_v4().simple().to_string();
+        let fallback_lines: Vec<String> = options
+            .iter()
+            .enumerate()
+            .map(|(i, o)| format!("{}. {}", i + 1, o.trim()))
+            .collect();
+        let payload = json!({
+            "org.matrix.msc3381.poll.start": {
+                "question": {
+                    "org.matrix.msc1767.text": clean_q,
+                    "m.text": clean_q,
+                    "body": clean_q,
+                },
+                "kind": "org.matrix.msc3381.poll.disclosed",
+                "max_selections": 1,
+                "answers": answers,
+            },
+            "org.matrix.msc1767.text": format!("{clean_q}\n{}", fallback_lines.join("\n")),
+        });
+        let resp = self
+            .http
+            .put(format!(
+                "{hs}/_matrix/client/v3/rooms/{}/send/org.matrix.msc3381.poll.start/{txn}",
+                percent_encode(&room_id)
+            ))
+            .bearer_auth(&token)
+            .json(&payload)
+            .send()
+            .await?
+            .error_for_status()?;
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        let event_id = body
+            .get("event_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or(txn);
+        if let Some(poll) = parse_matrix_poll_start(&event_id, &payload) {
+            self.shared
+                .write()
+                .await
+                .polls
+                .insert(event_id.clone(), poll.clone());
+            let _ = self.events_tx.send(MatrixEvent::PollUpdated(Some(poll)));
+        }
+        Ok(event_id)
+    }
+
+    /// Votes in an MSC3381 Matrix poll (`org.matrix.msc3381.poll.response`).
+    pub async fn vote_poll(&self, poll_id: &str, option_indices: &[u32]) -> Result<()> {
+        let (hs, token, room_id, answer_ids, uid) = {
+            let s = self.shared.read().await;
+            let ids: Vec<String> = if let Some(poll) = s.polls.get(poll_id) {
+                option_indices
+                    .iter()
+                    .filter_map(|idx| {
+                        poll.options
+                            .iter()
+                            .find(|o| o.index == *idx)
+                            .map(|o| o.answer_id.clone())
+                    })
+                    .collect()
+            } else {
+                option_indices
+                    .iter()
+                    .map(|idx| format!("opt-{idx}"))
+                    .collect()
+            };
+            (
+                s.homeserver_url.clone(),
+                s.access_token.clone(),
+                s.room_id.clone(),
+                ids,
+                s.user_id.clone(),
+            )
+        };
+        if token.is_empty() || room_id.is_empty() {
+            return Err(MatrixError::NotConnected);
+        }
+        let txn = Uuid::new_v4().simple().to_string();
+        self.http
+            .put(format!(
+                "{hs}/_matrix/client/v3/rooms/{}/send/org.matrix.msc3381.poll.response/{txn}",
+                percent_encode(&room_id)
+            ))
+            .bearer_auth(&token)
+            .json(&json!({
+                "m.relates_to": {
+                    "rel_type": "m.reference",
+                    "event_id": poll_id,
+                },
+                "org.matrix.msc3381.poll.response": {
+                    "answers": answer_ids,
+                }
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        let updated = {
+            let mut guard = self.shared.write().await;
+            let s = &mut *guard;
+            let voters = s.poll_voters.entry(poll_id.to_string()).or_default();
+            if let Some(poll) = s.polls.get_mut(poll_id) {
+                apply_matrix_poll_response(poll, voters, &uid, &answer_ids);
+                Some(poll.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(p) = updated {
+            let _ = self.events_tx.send(MatrixEvent::PollUpdated(Some(p)));
+        }
+        Ok(())
+    }
+
+    /// Closes an MSC3381 Matrix poll (`org.matrix.msc3381.poll.end`).
+    pub async fn end_poll(&self, poll_id: &str) -> Result<()> {
+        let (hs, token, room_id) = {
+            let s = self.shared.read().await;
+            (
+                s.homeserver_url.clone(),
+                s.access_token.clone(),
+                s.room_id.clone(),
+            )
+        };
+        if token.is_empty() || room_id.is_empty() {
+            return Err(MatrixError::NotConnected);
+        }
+        let txn = Uuid::new_v4().simple().to_string();
+        self.http
+            .put(format!(
+                "{hs}/_matrix/client/v3/rooms/{}/send/org.matrix.msc3381.poll.end/{txn}",
+                percent_encode(&room_id)
+            ))
+            .bearer_auth(&token)
+            .json(&json!({
+                "m.relates_to": {
+                    "rel_type": "m.reference",
+                    "event_id": poll_id,
+                },
+                "org.matrix.msc3381.poll.end": {},
+                "org.matrix.msc1767.text": "Poll closed.",
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        let updated = {
+            let mut s = self.shared.write().await;
+            if let Some(poll) = s.polls.get_mut(poll_id) {
+                poll.ended = true;
+                Some(poll.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(p) = updated {
+            let _ = self.events_tx.send(MatrixEvent::PollUpdated(Some(p)));
+        }
+        Ok(())
+    }
+
+    /// Removes (kicks) a user from the Matrix room (requires room moderator power level).
+    pub async fn kick_participant(&self, user_id: &str, reason: &str) -> Result<()> {
+        let (hs, token, room_id) = {
+            let s = self.shared.read().await;
+            (
+                s.homeserver_url.clone(),
+                s.access_token.clone(),
+                s.room_id.clone(),
+            )
+        };
+        if token.is_empty() || room_id.is_empty() {
+            return Err(MatrixError::NotConnected);
+        }
+        self.http
+            .post(format!(
+                "{hs}/_matrix/client/v3/rooms/{}/kick",
+                percent_encode(&room_id)
+            ))
+            .bearer_auth(&token)
+            .json(&json!({
+                "user_id": user_id,
+                "reason": reason,
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
     pub async fn leave(&self) -> Result<()> {
         // Dropping `ActiveMatrixSync` aborts the background `/sync` task immediately.
         let _ = self.sync_task.lock().await.take();
@@ -732,6 +1051,9 @@ impl MatrixClient {
         s.room_id.clear();
         s.last_event_id = None;
         s.participants.clear();
+        s.polls.clear();
+        s.poll_voters.clear();
+        s.typing_users.clear();
         s.livekit_grant = None;
         drop(s);
         let _ = self
@@ -797,6 +1119,59 @@ async fn sync_once_inner(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let ephemeral_events = room_obj
+        .pointer("/ephemeral/events")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    // Process ephemeral typing notifications (`m.typing`)
+    for ev in &ephemeral_events {
+        if ev.get("type").and_then(Value::as_str) == Some("m.typing")
+            && let Some(arr) = ev.pointer("/content/user_ids").and_then(Value::as_array)
+        {
+            let current: std::collections::HashSet<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|u| *u != my_uid)
+                .map(str::to_string)
+                .collect();
+            let mut started: Vec<String> = Vec::new();
+            let mut stopped: Vec<String> = Vec::new();
+            {
+                let mut s = shared.write().await;
+                let prev = std::mem::replace(&mut s.typing_users, current.clone());
+                for u in current.difference(&prev) {
+                    let name = s
+                        .participants
+                        .get(u)
+                        .map(|p| p.display_name.clone())
+                        .unwrap_or_else(|| u.clone());
+                    started.push(name);
+                }
+                for u in prev.difference(&current) {
+                    let name = s
+                        .participants
+                        .get(u)
+                        .map(|p| p.display_name.clone())
+                        .unwrap_or_else(|| u.clone());
+                    stopped.push(name);
+                }
+            }
+            for participant_name in started {
+                let _ = events_tx.send(MatrixEvent::TypingStatus {
+                    participant_name,
+                    is_typing: true,
+                });
+            }
+            for participant_name in stopped {
+                let _ = events_tx.send(MatrixEvent::TypingStatus {
+                    participant_name,
+                    is_typing: false,
+                });
+            }
+        }
+    }
 
     for (is_timeline, ev) in state_events
         .iter()
@@ -835,11 +1210,16 @@ async fn sync_once_inner(
                         .unwrap_or(uid)
                         .to_string();
                     let mut s = shared.write().await;
-                    let in_rtc = s.participants.get(uid).is_some_and(|p| p.in_rtc_call);
+                    let (in_rtc, hand) = s
+                        .participants
+                        .get(uid)
+                        .map(|p| (p.in_rtc_call, p.hand_raised))
+                        .unwrap_or((false, false));
                     let p = MatrixParticipant {
                         user_id: uid.to_string(),
                         display_name: dname,
                         in_rtc_call: in_rtc,
+                        hand_raised: hand,
                     };
                     let existed = s.participants.insert(uid.to_string(), p.clone()).is_some();
                     drop(s);
@@ -876,11 +1256,102 @@ async fn sync_once_inner(
                             user_id: sender.to_string(),
                             display_name: sender.to_string(),
                             in_rtc_call: active,
+                            hand_raised: false,
                         });
                 entry.in_rtc_call = active;
                 let p = entry.clone();
                 drop(s);
                 let _ = events_tx.send(MatrixEvent::ParticipantUpdated(p));
+            }
+            "org.matrix.msc4143.raise_hand" | "m.call.raise_hand" => {
+                let uid = ev
+                    .get("state_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(sender);
+                if uid.is_empty() || uid == my_uid {
+                    continue;
+                }
+                let raised = ev
+                    .pointer("/content/raised")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| ev.pointer("/content/timestamp").is_some());
+                let mut s = shared.write().await;
+                let entry =
+                    s.participants
+                        .entry(uid.to_string())
+                        .or_insert_with(|| MatrixParticipant {
+                            user_id: uid.to_string(),
+                            display_name: uid.to_string(),
+                            in_rtc_call: true,
+                            hand_raised: raised,
+                        });
+                entry.hand_raised = raised;
+                let p = entry.clone();
+                drop(s);
+                let _ = events_tx.send(MatrixEvent::ParticipantUpdated(p));
+            }
+            "m.poll.start" | "org.matrix.msc3381.poll.start" => {
+                if let Some(content) = ev.get("content")
+                    && !ev_id.is_empty()
+                    && let Some(poll) = parse_matrix_poll_start(&ev_id, content)
+                {
+                    shared.write().await.polls.insert(ev_id, poll.clone());
+                    let _ = events_tx.send(MatrixEvent::PollUpdated(Some(poll)));
+                }
+            }
+            "m.poll.response" | "org.matrix.msc3381.poll.response" => {
+                let poll_id = ev
+                    .pointer("/content/m.relates_to/event_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let answers: Vec<String> = ev
+                    .pointer("/content/org.matrix.msc3381.poll.response/answers")
+                    .or_else(|| ev.pointer("/content/m.poll.response/answers"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !poll_id.is_empty() && !sender.is_empty() {
+                    let updated = {
+                        let mut guard = shared.write().await;
+                        let s = &mut *guard;
+                        let voters = s.poll_voters.entry(poll_id.to_string()).or_default();
+                        if let Some(poll) = s.polls.get_mut(poll_id) {
+                            apply_matrix_poll_response(poll, voters, sender, &answers);
+                            Some(poll.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(p) = updated {
+                        let _ = events_tx.send(MatrixEvent::PollUpdated(Some(p)));
+                    }
+                }
+            }
+            "m.poll.end" | "org.matrix.msc3381.poll.end" => {
+                let poll_id = ev
+                    .pointer("/content/m.relates_to/event_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !poll_id.is_empty() {
+                    let updated = {
+                        let mut s = shared.write().await;
+                        if let Some(poll) = s.polls.get_mut(poll_id) {
+                            poll.ended = true;
+                            Some(poll.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(p) = updated {
+                        let _ = events_tx.send(MatrixEvent::PollUpdated(Some(p)));
+                    }
+                }
             }
             "m.room.message" => {
                 if is_initial {
@@ -951,6 +1422,69 @@ async fn sync_once_inner(
     }
 
     Ok(next_batch)
+}
+
+/// Parses an MSC3381 `m.poll.start` / `org.matrix.msc3381.poll.start` event content.
+pub fn parse_matrix_poll_start(event_id: &str, content: &Value) -> Option<MatrixPoll> {
+    let start = content
+        .get("org.matrix.msc3381.poll.start")
+        .or_else(|| content.get("m.poll.start"))?;
+    let question = start
+        .pointer("/question/org.matrix.msc1767.text")
+        .or_else(|| start.pointer("/question/m.text"))
+        .or_else(|| start.pointer("/question/body"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    let answers = start.get("answers").and_then(Value::as_array)?;
+    let options: Vec<MatrixPollOption> = answers
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, a)| {
+            let answer_id = a.get("id").and_then(Value::as_str)?.to_string();
+            let label = a
+                .get("org.matrix.msc1767.text")
+                .or_else(|| a.get("m.text"))
+                .or_else(|| a.get("body"))
+                .and_then(Value::as_str)?
+                .trim()
+                .to_string();
+            Some(MatrixPollOption {
+                index: idx as u32,
+                answer_id,
+                label,
+                votes: 0,
+            })
+        })
+        .collect();
+    if question.is_empty() || options.is_empty() {
+        return None;
+    }
+    Some(MatrixPoll {
+        id: event_id.to_string(),
+        question,
+        options,
+        ended: false,
+    })
+}
+
+/// Applies a voter's latest MSC3381 `poll.response` selection and recomputes tallies.
+pub fn apply_matrix_poll_response(
+    poll: &mut MatrixPoll,
+    voters: &mut HashMap<String, Vec<String>>,
+    voter_id: &str,
+    answer_ids: &[String],
+) {
+    if poll.ended {
+        return;
+    }
+    voters.insert(voter_id.to_string(), answer_ids.to_vec());
+    for opt in &mut poll.options {
+        opt.votes = voters
+            .values()
+            .filter(|chosen| chosen.iter().any(|id| id == &opt.answer_id))
+            .count() as u32;
+    }
 }
 
 fn percent_encode(input: &str) -> String {
@@ -1045,5 +1579,32 @@ mod tests {
             "Orphaned Matrix /sync task continued polling after MatrixClient drop"
         );
         server.abort();
+    }
+
+    #[test]
+    fn parses_matrix_msc3381_poll_start_and_tallies_votes() {
+        let start = json!({
+            "org.matrix.msc3381.poll.start": {
+                "question": { "org.matrix.msc1767.text": "Preferred codec?" },
+                "answers": [
+                    { "id": "a0", "org.matrix.msc1767.text": "AV1" },
+                    { "id": "a1", "org.matrix.msc1767.text": "VP9" }
+                ]
+            }
+        });
+        let mut poll = parse_matrix_poll_start("$poll1", &start).expect("poll start");
+        assert_eq!(poll.question, "Preferred codec?");
+        assert_eq!(poll.options.len(), 2);
+
+        let mut voters = HashMap::new();
+        apply_matrix_poll_response(&mut poll, &mut voters, "@alice:local", &["a0".into()]);
+        apply_matrix_poll_response(&mut poll, &mut voters, "@bob:local", &["a1".into()]);
+        assert_eq!(poll.options[0].votes, 1);
+        assert_eq!(poll.options[1].votes, 1);
+
+        // Latest response per voter replaces earlier vote per MSC3381
+        apply_matrix_poll_response(&mut poll, &mut voters, "@bob:local", &["a0".into()]);
+        assert_eq!(poll.options[0].votes, 2);
+        assert_eq!(poll.options[1].votes, 0);
     }
 }

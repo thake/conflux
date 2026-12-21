@@ -1,7 +1,19 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 const MAX_RECENT_MEETINGS: usize = 8;
+
+/// A user-saved conference room bookmark with a custom name and optional searchable tags.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SavedRoom {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub tags: Vec<String>,
+    pub last_used_unix: i64,
+}
 
 /// Configurable industry-standard keyboard shortcuts (Zoom / Teams / Meet / BBB conventions).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -92,6 +104,9 @@ pub struct UserSettings {
     pub shortcuts: ShortcutSettings,
     pub notifications: NotificationSettings,
     pub recent_meetings: Vec<String>,
+    pub saved_rooms: Vec<SavedRoom>,
+    /// Last chosen display name per conferencing installation hostname (lowercased `host[:port]`).
+    pub host_display_names: HashMap<String, String>,
 }
 
 impl Default for UserSettings {
@@ -121,6 +136,8 @@ impl Default for UserSettings {
             shortcuts: ShortcutSettings::default(),
             notifications: NotificationSettings::default(),
             recent_meetings: Vec::new(),
+            saved_rooms: Vec::new(),
+            host_display_names: HashMap::new(),
         }
     }
 }
@@ -214,6 +231,211 @@ impl UserSettings {
         self.recent_meetings.insert(0, clean);
         self.recent_meetings.truncate(MAX_RECENT_MEETINGS);
     }
+
+    /// Saves or updates a conference room bookmark (secret query parameters are stripped).
+    pub fn save_room(
+        &mut self,
+        id: Option<&str>,
+        name: &str,
+        url: &str,
+        tags: Vec<String>,
+    ) -> Option<SavedRoom> {
+        let clean_url = redact_url_secrets(url.trim());
+        if clean_url.is_empty() {
+            return None;
+        }
+        let clean_name = if name.trim().is_empty() {
+            suggest_room_name(&clean_url)
+        } else {
+            name.trim().to_string()
+        };
+        let clean_tags = normalize_tags(tags);
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        if let Some(existing_id) = id.filter(|s| !s.is_empty())
+            && let Some(pos) = self.saved_rooms.iter().position(|r| r.id == existing_id)
+        {
+            let mut room = self.saved_rooms.remove(pos);
+            room.name = clean_name;
+            room.url = clean_url;
+            room.tags = clean_tags;
+            room.last_used_unix = now_unix;
+            self.saved_rooms.insert(0, room.clone());
+            return Some(room);
+        }
+
+        if let Some(pos) = self
+            .saved_rooms
+            .iter()
+            .position(|r| r.url.eq_ignore_ascii_case(&clean_url))
+        {
+            let mut room = self.saved_rooms.remove(pos);
+            room.name = clean_name;
+            room.url = clean_url;
+            room.tags = clean_tags;
+            room.last_used_unix = now_unix;
+            self.saved_rooms.insert(0, room.clone());
+            return Some(room);
+        }
+
+        let new_id = format!(
+            "room-{now_unix}-{}",
+            self.saved_rooms.len().saturating_add(1)
+        );
+        let room = SavedRoom {
+            id: new_id,
+            name: clean_name,
+            url: clean_url,
+            tags: clean_tags,
+            last_used_unix: now_unix,
+        };
+        self.saved_rooms.insert(0, room.clone());
+        Some(room)
+    }
+
+    pub fn delete_saved_room(&mut self, id: &str) -> bool {
+        let before = self.saved_rooms.len();
+        self.saved_rooms.retain(|r| r.id != id);
+        self.saved_rooms.len() != before
+    }
+
+    /// Remembers the chosen display name for this conferencing installation's hostname and
+    /// bumps `last_used_unix` on any matching saved room.
+    pub fn record_host_display_name(&mut self, url: &str, display_name: &str) {
+        let trimmed_name = display_name.trim();
+        if !trimmed_name.is_empty() {
+            self.display_name = trimmed_name.to_string();
+            if let Some(host) = extract_host_key(url) {
+                self.host_display_names
+                    .insert(host, trimmed_name.to_string());
+            }
+        }
+        let clean_url = redact_url_secrets(url.trim());
+        if let Some(pos) = self
+            .saved_rooms
+            .iter()
+            .position(|r| r.url.eq_ignore_ascii_case(&clean_url))
+        {
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let mut room = self.saved_rooms.remove(pos);
+            room.last_used_unix = now_unix;
+            self.saved_rooms.insert(0, room);
+        }
+    }
+
+    /// Looks up the last chosen display name for the installation host in `url`.
+    pub fn display_name_for_url(&self, url: &str) -> Option<&str> {
+        let host = extract_host_key(url)?;
+        self.host_display_names.get(&host).map(String::as_str)
+    }
+}
+
+/// Normalizes a conferencing URL into its installation host key (lowercased `host`, preserving
+/// non-default ports like `localhost:8444` while stripping `:80` and `:443`).
+pub fn extract_host_key(raw_url: &str) -> Option<String> {
+    let mut s = raw_url.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Unwrap `lync15:https://...` or `lync15classic:https://...`
+    let lower_prefix = s.to_ascii_lowercase();
+    if let Some(rest) = lower_prefix
+        .strip_prefix("lync15classic:")
+        .or_else(|| lower_prefix.strip_prefix("lync15:"))
+    {
+        s = &s[s.len() - rest.len()..];
+    }
+    let after_scheme = if let Some((_, rest)) = s.split_once("://") {
+        rest
+    } else if s.contains('.') && !s.contains(' ') {
+        s
+    } else {
+        return None;
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("").trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    let lower = host_port.to_ascii_lowercase();
+    let normalized = lower
+        .strip_suffix(":443")
+        .or_else(|| lower.strip_suffix(":80"))
+        .unwrap_or(&lower)
+        .to_string();
+    if normalized.is_empty() || normalized.contains(' ') {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+/// Parses comma/semicolon/whitespace-separated tag input into clean deduplicated lowercase tags.
+pub fn parse_tags(raw: &str) -> Vec<String> {
+    normalize_tags(
+        raw.split([',', ';', ' ', '\t', '\n'])
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+fn normalize_tags(tags: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in tags {
+        let clean = t.trim().trim_start_matches('#').trim().to_ascii_lowercase();
+        if !clean.is_empty() && !out.iter().any(|existing| existing == &clean) {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+/// Derives a friendly default room name from a conference URL (e.g. `meet.jit.si / weekly-sync`).
+pub fn suggest_room_name(raw_url: &str) -> String {
+    let clean = redact_url_secrets(raw_url.trim());
+    let host = extract_host_key(&clean).unwrap_or_else(|| clean.clone());
+    let path_tail = clean
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(&clean)
+        .split_once('/')
+        .map(|(_, p)| p.split(['?', '#']).next().unwrap_or(""))
+        .unwrap_or("")
+        .trim_matches('/');
+    let last_seg = path_tail
+        .rsplit('/')
+        .find(|seg| !seg.is_empty() && !seg.eq_ignore_ascii_case("join"))
+        .unwrap_or("");
+    if last_seg.is_empty() {
+        host
+    } else {
+        format!("{last_seg} ({host})")
+    }
+}
+
+/// Case-insensitive multi-token search across room name, tags (with or without leading `#`), and URL.
+pub fn matches_room_query(query: &str, name: &str, url: &str, tags: &[String]) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let name_l = name.to_ascii_lowercase();
+    let url_l = url.to_ascii_lowercase();
+    q.split_whitespace().all(|raw_tok| {
+        let tok = raw_tok.trim_start_matches('#').to_ascii_lowercase();
+        if tok.is_empty() {
+            return true;
+        }
+        name_l.contains(&tok)
+            || url_l.contains(&tok)
+            || tags.iter().any(|t| t.to_ascii_lowercase().contains(&tok))
+    })
 }
 
 /// Strips sensitive bearer/session query parameters (`access_token`, `sessionToken`,
@@ -372,5 +594,77 @@ mod tests {
             s.recent_meetings[0],
             "https://cms.example.com/invited.sf?id=10091500"
         );
+    }
+
+    #[test]
+    fn saved_rooms_tags_quick_search_and_per_host_display_names_work() {
+        assert_eq!(
+            extract_host_key("https://BBB.Example.com:443/b/abc-123"),
+            Some("bbb.example.com".to_string())
+        );
+        assert_eq!(
+            extract_host_key("matrix://localhost:8445/room-a"),
+            Some("localhost:8445".to_string())
+        );
+        assert_eq!(
+            extract_host_key("lync15:https://meet.contoso.example/alice/ROOM1"),
+            Some("meet.contoso.example".to_string())
+        );
+
+        let mut s = UserSettings::default();
+        s.record_host_display_name("https://bbb.example.com/b/standup", "Dr. Felix Wagner");
+        s.record_host_display_name("https://meet.jit.si/friday-coffee", "Felix");
+        assert_eq!(
+            s.display_name_for_url("https://bbb.example.com/rooms/another-room"),
+            Some("Dr. Felix Wagner")
+        );
+        assert_eq!(
+            s.display_name_for_url("https://meet.jit.si/other-room"),
+            Some("Felix")
+        );
+        assert_eq!(
+            s.display_name_for_url("https://unknown.example.org/room"),
+            None
+        );
+
+        let saved = s
+            .save_room(
+                None,
+                "Daily Architecture Standup",
+                "https://bbb.example.com/b/arch?passcode=1234",
+                parse_tags("#Engineering, Daily, engineering"),
+            )
+            .expect("saved room");
+        assert_eq!(saved.url, "https://bbb.example.com/b/arch");
+        assert_eq!(saved.tags, vec!["engineering", "daily"]);
+        assert!(matches_room_query(
+            "#engineering arch",
+            &saved.name,
+            &saved.url,
+            &saved.tags
+        ));
+        assert!(matches_room_query(
+            "bbb.example.com",
+            &saved.name,
+            &saved.url,
+            &saved.tags
+        ));
+        assert!(!matches_room_query(
+            "marketing",
+            &saved.name,
+            &saved.url,
+            &saved.tags
+        ));
+
+        // Round-trip through JSON & delete
+        let json = serde_json::to_string(&s).unwrap();
+        let loaded: UserSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.saved_rooms.len(), 1);
+        assert_eq!(
+            loaded.display_name_for_url("https://bbb.example.com/any"),
+            Some("Dr. Felix Wagner")
+        );
+        assert!(s.delete_saved_room(&saved.id));
+        assert!(s.saved_rooms.is_empty());
     }
 }

@@ -2,18 +2,19 @@
 //! [`MeetingBackend`], and [`ModeratorController`].
 
 use crate::protocol::{
-    BackendProbeReport, Capabilities, ConferenceChatMessage, ConferenceEvent,
-    ConferenceMediaBridge, ConferenceParticipant, ConferenceRole, ConferenceState, CoreError,
-    CoreResult, MeetingBackend, MeetingProvider, ModeratorController, ScreenAudioMode,
-    WebRtcMediaCommand,
+    BackendProbeReport, BreakoutController, BreakoutJoinTarget, BreakoutParticipant, BreakoutRoom,
+    Capabilities, ConferenceChatMessage, ConferenceEvent, ConferenceMediaBridge,
+    ConferenceParticipant, ConferencePoll, ConferenceRole, ConferenceState, CoreError, CoreResult,
+    CreateBreakoutRoomsRequest, MeetingBackend, MeetingProvider, ModeratorController,
+    PollController, PollOption, ScreenAudioMode, WebRtcMediaCommand,
 };
 use crate::resilience::ResilientOutboundPump;
 use async_trait::async_trait;
 use conflux_jitsi::{
-    JingleSsrc, JingleSsrcGroup, JingleStanza, JitsiClient, JitsiEvent, JitsiMeetingUrl,
-    JitsiParticipant, JitsiState, UnifiedPlanRemoteTrack, build_colibri_receiver_constraints,
-    jingle_to_unified_plan_sdp_with_simulcast, parse_colibri_sender_constraints,
-    sdp_answer_to_jingle_accept,
+    JingleSsrc, JingleSsrcGroup, JingleStanza, JitsiBreakoutRoom, JitsiClient, JitsiEvent,
+    JitsiMeetingUrl, JitsiParticipant, JitsiPoll, JitsiState, UnifiedPlanRemoteTrack,
+    build_colibri_receiver_constraints, jingle_to_unified_plan_sdp_with_simulcast,
+    parse_colibri_sender_constraints, sdp_answer_to_jingle_accept,
 };
 use conflux_media::hwaccel::VideoCodec;
 use conflux_media::webrtc::{WebRtcHandle, WebRtcInboundSample, WebRtcMediaKind, WebRtcPeer};
@@ -33,17 +34,17 @@ pub fn jitsi_capabilities(is_moderator: bool) -> Capabilities {
         audio: true,
         video: true,
         screenshare: true,
-        share_screen_audio: false,
+        share_screen_audio: true,
         chat: true,
         private_chat: true,
         typing_indicator: false,
-        breakout_rooms: false,
-        breakout_control: false,
+        breakout_rooms: true,
+        breakout_control: is_moderator,
         presentation_view: false,
         whiteboard_draw: false,
         raise_hand: true,
         reactions: true,
-        polls: false,
+        polls: true,
         moderator_controls: is_moderator,
     }
 }
@@ -93,8 +94,11 @@ impl ModeratorController for JitsiModeratorAdapter {
         Ok(())
     }
 
-    async fn admit_guest(&self, _user_id: &str, _allow: bool) -> CoreResult<()> {
-        Ok(())
+    async fn admit_guest(&self, user_id: &str, allow: bool) -> CoreResult<()> {
+        self.client
+            .admit_lobby_guest(user_id, allow)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
     }
 
     async fn kick_participant(&self, user_id: &str) -> CoreResult<()> {
@@ -106,6 +110,154 @@ impl ModeratorController for JitsiModeratorAdapter {
 
     async fn assign_presenter(&self, _user_id: &str) -> CoreResult<()> {
         Ok(())
+    }
+}
+
+struct JitsiPollAdapter {
+    client: JitsiClient,
+}
+
+#[async_trait]
+impl PollController for JitsiPollAdapter {
+    async fn create_poll(&self, question: &str, options: Vec<String>) -> CoreResult<()> {
+        self.client
+            .create_poll(question, &options)
+            .await
+            .map(|_| ())
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn vote(&self, poll_id: &str, option_ids: Vec<u32>) -> CoreResult<()> {
+        self.client
+            .vote_poll(poll_id, &option_ids)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn publish_results(&self, _poll_id: &str) -> CoreResult<()> {
+        // Jitsi MUC JSON polls broadcast live tallies continuously as each vote arrives.
+        Ok(())
+    }
+
+    async fn cancel_poll(&self) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+struct JitsiBreakoutAdapter {
+    client: JitsiClient,
+}
+
+#[async_trait]
+impl BreakoutController for JitsiBreakoutAdapter {
+    async fn list_rooms(&self) -> CoreResult<Vec<BreakoutRoom>> {
+        Ok(self
+            .client
+            .breakout_rooms()
+            .await
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| map_jitsi_breakout(i as u32 + 1, r))
+            .collect())
+    }
+
+    async fn create_rooms(&self, req: CreateBreakoutRoomsRequest) -> CoreResult<()> {
+        let count = req.room_count.clamp(1, 20);
+        for i in 0..count {
+            let name = req
+                .room_names
+                .get(i as usize)
+                .cloned()
+                .unwrap_or_else(|| format!("Breakout Room {}", i + 1));
+            self.client
+                .create_breakout_room(&name)
+                .await
+                .map_err(|e| CoreError::Protocol(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    async fn join_room(&self, room_id: &str) -> CoreResult<BreakoutJoinTarget> {
+        let rooms = self.client.breakout_rooms().await;
+        let room = rooms
+            .iter()
+            .find(|r| r.id == room_id || r.jid == room_id)
+            .ok_or_else(|| {
+                CoreError::Protocol(format!("Jitsi breakout room '{room_id}' not found"))
+            })?;
+        let join_url = self
+            .client
+            .breakout_room_join_url(room_id)
+            .await
+            .ok_or_else(|| CoreError::Protocol("Unable to build Jitsi breakout join URL".into()))?;
+        Ok(BreakoutJoinTarget {
+            room_id: room.id.clone(),
+            room_name: room.name.clone(),
+            join_url,
+        })
+    }
+
+    async fn leave_room(&self) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn close_all_rooms(&self) -> CoreResult<()> {
+        for r in self.client.breakout_rooms().await {
+            if !r.is_main {
+                let _ = self.client.remove_breakout_room(&r.jid).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn extend_rooms(&self, _extra_minutes: u32) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn send_broadcast_message(&self, message: &str) -> CoreResult<()> {
+        self.client
+            .send_chat(message)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+}
+
+fn map_jitsi_poll(p: JitsiPoll) -> ConferencePoll {
+    ConferencePoll {
+        id: p.id,
+        question: p.question,
+        multiple_response: false,
+        ended: p.ended,
+        published: true,
+        options: p
+            .options
+            .into_iter()
+            .map(|o| PollOption {
+                id: o.id,
+                key: o.label,
+                vote_count: o.votes,
+            })
+            .collect(),
+    }
+}
+
+fn map_jitsi_breakout(seq: u32, r: JitsiBreakoutRoom) -> BreakoutRoom {
+    BreakoutRoom {
+        id: r.id,
+        name: r.name,
+        sequence: seq,
+        duration_secs: 0,
+        remaining_secs: None,
+        is_free_join: true,
+        join_url: None,
+        participants: r
+            .participants
+            .into_iter()
+            .map(|(uid, dname)| BreakoutParticipant {
+                user_id: uid,
+                display_name: dname,
+            })
+            .collect(),
     }
 }
 
@@ -154,6 +306,7 @@ impl JitsiBackend {
                         JitsiEvent::StateChanged(st) => {
                             let mapped = match st {
                                 JitsiState::Connecting => ConferenceState::Connecting,
+                                JitsiState::InLobby => ConferenceState::InLobby,
                                 JitsiState::Connected => {
                                     let is_mod = client_bg.is_moderator().await;
                                     is_mod_bg.store(is_mod, Ordering::Relaxed);
@@ -166,6 +319,7 @@ impl JitsiBackend {
                                     });
                                     ConferenceState::Connected
                                 }
+                                JitsiState::Denied(reason) => ConferenceState::Denied { reason },
                                 JitsiState::Left => ConferenceState::Left,
                                 JitsiState::Failed(msg) => ConferenceState::Failed(msg),
                             };
@@ -206,6 +360,17 @@ impl JitsiBackend {
                         }
                         JitsiEvent::LocalAudioMuted(muted) => {
                             let _ = tx.send(ConferenceEvent::LocalAudioMuted(muted));
+                        }
+                        JitsiEvent::PollUpdated(poll) => {
+                            let _ = tx.send(ConferenceEvent::PollUpdated(poll.map(map_jitsi_poll)));
+                        }
+                        JitsiEvent::BreakoutRoomsUpdated(rooms) => {
+                            let mapped = rooms
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, r)| map_jitsi_breakout(i as u32 + 1, r))
+                                .collect();
+                            let _ = tx.send(ConferenceEvent::BreakoutRoomsUpdated(mapped));
                         }
                         JitsiEvent::Error(e) => {
                             let _ = tx.send(ConferenceEvent::Error(e));
@@ -280,6 +445,7 @@ struct JingleMediaCtx {
     codec_tx: tokio::sync::watch::Sender<VideoCodec>,
     sim_tx: tokio::sync::watch::Sender<Vec<String>>,
     simulcast_rids: Vec<&'static str>,
+    e2ee: Option<conflux_media::SharedFrameCryptor>,
 }
 
 /// Applies a JVB Colibri `SenderVideoConstraints` `idealHeight` cap to both
@@ -339,12 +505,40 @@ async fn accept_jingle_offer(ctx: &JingleMediaCtx, offer: &JingleStanza) -> Core
         ?content_summary,
         "Translating Jitsi Jingle offer to Unified Plan SDP (TWCC BWE + Simulcast)"
     );
-    let (peer, answer_sdp) = WebRtcPeer::accept_offer_with_options(
+    // Resolve STUN servers from Jitsi `/config.js` so NATted users gather `typ srflx` candidates
+    let mut stun_addrs: Vec<SocketAddr> = Vec::new();
+    for raw in ctx.client.stun_urls().await {
+        let host_port = raw
+            .trim_start_matches("stuns:")
+            .trim_start_matches("stun:")
+            .trim_start_matches("//");
+        let target = if host_port.contains(':') {
+            host_port.to_string()
+        } else {
+            format!("{host_port}:3478")
+        };
+        if let Ok(Ok(addrs)) = tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            tokio::net::lookup_host(&target),
+        )
+        .await
+        {
+            for a in addrs {
+                if a.is_ipv4() && !stun_addrs.contains(&a) {
+                    stun_addrs.push(a);
+                }
+            }
+        }
+    }
+    let (peer, answer_sdp) = WebRtcPeer::accept_offer_with_ice_and_e2ee(
         &offer_sdp,
         ctx.bind_addr,
         true,
         Some(Arc::clone(&ctx.quality)),
         Some(Arc::clone(&ctx.sfu_subscribed_mask)),
+        &stun_addrs,
+        &[],
+        ctx.e2ee.clone(),
     )
     .await
     .map_err(|e| CoreError::Media(format!("Jitsi str0m accept_offer failed: {e}")))?;
@@ -765,6 +959,18 @@ impl MeetingBackend for JitsiBackend {
         }))
     }
 
+    fn polls(&self) -> Option<Arc<dyn PollController>> {
+        Some(Arc::new(JitsiPollAdapter {
+            client: self.client.clone(),
+        }))
+    }
+
+    fn breakouts(&self) -> Option<Arc<dyn BreakoutController>> {
+        Some(Arc::new(JitsiBreakoutAdapter {
+            client: self.client.clone(),
+        }))
+    }
+
     async fn participants(&self) -> Vec<ConferenceParticipant> {
         self.client
             .participants()
@@ -822,6 +1028,7 @@ impl MeetingBackend for JitsiBackend {
         } else {
             vec!["q", "f"]
         };
+        let e2ee = conflux_media::global_frame_cryptor(conflux_media::JITSI_E2EE_SALT);
         let media_ctx = JingleMediaCtx {
             client: self.client.clone(),
             bind_addr,
@@ -837,6 +1044,7 @@ impl MeetingBackend for JitsiBackend {
             codec_tx,
             sim_tx,
             simulcast_rids,
+            e2ee: e2ee.clone(),
         };
 
         // If Jicofo already sent `session-initiate` before start_webrtc_media was invoked, accept it now!
@@ -1022,6 +1230,7 @@ impl MeetingBackend for JitsiBackend {
             negotiated_simulcast_rids: sim_rx,
             sfu_subscribed_simulcast_mask,
             screen_audio_mode: ScreenAudioMode::MixIntoMainAudio,
+            e2ee,
         }))
     }
 }

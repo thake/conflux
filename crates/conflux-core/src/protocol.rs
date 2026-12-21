@@ -459,6 +459,9 @@ pub struct ConferenceMediaBridge {
     pub sfu_subscribed_simulcast_mask: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// How this backend transports shared desktop audio (dedicated WebRTC track vs. post-DSP mix).
     pub screen_audio_mode: ScreenAudioMode,
+    /// Optional active frame-level End-to-End Encryption (SFrame / AES-128-GCM) cryptor for
+    /// LiveKit (BBB 4.0, Standalone LiveKit, MatrixRTC) and Jitsi Meet rooms.
+    pub e2ee: Option<conflux_media::SharedFrameCryptor>,
 }
 
 impl std::fmt::Debug for ConferenceMediaBridge {

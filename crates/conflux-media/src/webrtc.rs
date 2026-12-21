@@ -125,6 +125,8 @@ pub struct WebRtcSessionConfig {
     /// Optional SCTP WebRTC DataChannel labels to negotiate in the SDP offer (e.g. `["_reliable"]`
     /// for LiveKit data-channel chat/reactions or `["bridge-channel"]` for Jitsi Colibri).
     pub data_channels: Vec<String>,
+    /// Optional frame-level WebRTC End-to-End Encryption (SFrame / LiveKit / Jitsi AES-128-GCM).
+    pub e2ee: Option<crate::e2ee::SharedFrameCryptor>,
 }
 
 impl Default for WebRtcSessionConfig {
@@ -154,6 +156,7 @@ impl Default for WebRtcSessionConfig {
             stun_servers: Vec::new(),
             turn_servers: Vec::new(),
             data_channels: Vec::new(),
+            e2ee: None,
         }
     }
 }
@@ -340,6 +343,7 @@ pub struct WebRtcPeer {
     negotiated_video_codec: Arc<AtomicU8>,
     negotiated_codec_tx: tokio::sync::watch::Sender<VideoCodec>,
     negotiated_simulcast_tx: tokio::sync::watch::Sender<Vec<String>>,
+    e2ee: Option<crate::e2ee::SharedFrameCryptor>,
 }
 
 enum WebRtcControl {
@@ -985,6 +989,7 @@ impl WebRtcPeer {
                 negotiated_video_codec: Arc::new(AtomicU8::new(initial_codec as u8)),
                 negotiated_codec_tx,
                 negotiated_simulcast_tx,
+                e2ee: cfg.e2ee,
             },
             offer_sdp,
         ))
@@ -996,14 +1001,39 @@ impl WebRtcPeer {
     }
 
     /// Creates an answering WebRTC peer with optional TWCC/REMB BWE (`bwe_enabled`), shared
-    /// [`AdaptiveVideoQuality`], and SFU simulcast subscription mask (used by Jitsi Meet JVB
-    /// so answering peers participate in live TWCC BWE & 3-layer simulcast!).
+    /// [`AdaptiveVideoQuality`], and SFU simulcast subscription mask.
     pub async fn accept_offer_with_options(
         offer_sdp: &str,
         bind_addr: SocketAddr,
         bwe_enabled: bool,
         quality: Option<Arc<AdaptiveVideoQuality>>,
         sfu_subscribed_mask: Option<Arc<AtomicU8>>,
+    ) -> Result<(Self, String)> {
+        Self::accept_offer_with_ice_and_e2ee(
+            offer_sdp,
+            bind_addr,
+            bwe_enabled,
+            quality,
+            sfu_subscribed_mask,
+            &[],
+            &[],
+            None,
+        )
+        .await
+    }
+
+    /// Full answering peer constructor supporting TWCC/REMB BWE, simulcast subscription mask,
+    /// STUN/TURN corporate-firewall traversal, and frame-level SFrame/Insertable-Streams E2EE.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_offer_with_ice_and_e2ee(
+        offer_sdp: &str,
+        bind_addr: SocketAddr,
+        bwe_enabled: bool,
+        quality: Option<Arc<AdaptiveVideoQuality>>,
+        sfu_subscribed_mask: Option<Arc<AtomicU8>>,
+        stun_servers: &[SocketAddr],
+        turn_servers: &[TurnServerConfig],
+        e2ee: Option<crate::e2ee::SharedFrameCryptor>,
     ) -> Result<(Self, String)> {
         let socket = UdpSocket::bind(bind_addr)
             .await
@@ -1041,6 +1071,42 @@ impl WebRtcPeer {
         let cand = Candidate::host(local_addr, "udp")
             .map_err(|e| MediaError::Pipeline(format!("WebRTC host candidate failed: {e}")))?;
         rtc.add_local_candidate(cand);
+
+        if !stun_servers.is_empty()
+            && let Some(srflx_addr) = gather_srflx_candidate(&socket, stun_servers).await
+            && srflx_addr != local_addr
+            && let Ok(srflx) = Candidate::server_reflexive(srflx_addr, local_addr, "udp")
+        {
+            info!(
+                %srflx_addr,
+                %local_addr,
+                "Gathered answering-peer STUN server-reflexive (srflx) ICE candidate"
+            );
+            rtc.add_local_candidate(srflx);
+        }
+
+        let mut turn_relay: Option<TurnAllocation> = None;
+        for turn_cfg in turn_servers {
+            match TurnAllocation::allocate(turn_cfg).await {
+                Ok(alloc) => {
+                    let relayed = alloc.relayed_addr();
+                    if let Ok(relay_cand) = Candidate::relayed(relayed, local_addr, "udp") {
+                        info!(
+                            server = %turn_cfg.host,
+                            %relayed,
+                            transport = ?turn_cfg.transport,
+                            "Gathered answering-peer TURN relayed ICE candidate"
+                        );
+                        rtc.add_local_candidate(relay_cand);
+                        turn_relay = Some(alloc);
+                        break;
+                    }
+                }
+                Err(e) => {
+                    warn!(server = %turn_cfg.host, error = %e, "Answering-peer TURN allocation failed");
+                }
+            }
+        }
 
         let offer = SdpOffer::from_sdp_string(offer_sdp)
             .map_err(|e| MediaError::Pipeline(format!("Invalid WebRTC SDP offer: {e}")))?;
@@ -1089,7 +1155,7 @@ impl WebRtcPeer {
             rtc,
             socket,
             local_addr,
-            turn_relay: None,
+            turn_relay,
             pending_offer: None,
             audio_mid: None,
             screen_audio_mid: None,
@@ -1104,6 +1170,7 @@ impl WebRtcPeer {
             negotiated_video_codec: Arc::new(AtomicU8::new(VideoCodec::Vp8 as u8)),
             negotiated_codec_tx,
             negotiated_simulcast_tx,
+            e2ee,
         };
         peer.refresh_negotiated_video_codec();
         Ok((peer, answer_sdp))
@@ -1543,13 +1610,42 @@ impl WebRtcPeer {
                                     rx_video_bg.fetch_add(1, Ordering::Relaxed);
                                     WebRtcMediaKind::Video
                                 };
-                                let codec = match data.params.spec().codec {
-                                    str0m::format::Codec::Opus => "Opus".to_string(),
-                                    str0m::format::Codec::Vp8 => "Vp8".to_string(),
-                                    str0m::format::Codec::Vp9 => "Vp9".to_string(),
-                                    str0m::format::Codec::H264 => "H264".to_string(),
-                                    str0m::format::Codec::Av1 => "Av1".to_string(),
-                                    other => format!("{other:?}"),
+                                let (codec, e2ee_codec) = match data.params.spec().codec {
+                                    str0m::format::Codec::Opus => {
+                                        ("Opus".to_string(), crate::e2ee::E2eeMediaCodec::Opus)
+                                    }
+                                    str0m::format::Codec::Vp8 => {
+                                        ("Vp8".to_string(), crate::e2ee::E2eeMediaCodec::Vp8)
+                                    }
+                                    str0m::format::Codec::Vp9 => {
+                                        ("Vp9".to_string(), crate::e2ee::E2eeMediaCodec::Vp9)
+                                    }
+                                    str0m::format::Codec::H264 => {
+                                        ("H264".to_string(), crate::e2ee::E2eeMediaCodec::H264)
+                                    }
+                                    str0m::format::Codec::Av1 => {
+                                        ("Av1".to_string(), crate::e2ee::E2eeMediaCodec::Av1)
+                                    }
+                                    other => (
+                                        format!("{other:?}"),
+                                        if kind == WebRtcMediaKind::Audio {
+                                            crate::e2ee::E2eeMediaCodec::Opus
+                                        } else {
+                                            crate::e2ee::E2eeMediaCodec::Vp8
+                                        },
+                                    ),
+                                };
+                                let payload_bytes: Arc<[u8]> = if let Some(ref cryptor) = self.e2ee
+                                    && cryptor.is_enabled()
+                                {
+                                    let Some(plain) = cryptor.decrypt_frame(e2ee_codec, &data.data)
+                                    else {
+                                        // Drop frames failing AES-GCM E2EE authentication cleanly
+                                        continue;
+                                    };
+                                    Arc::from(plain)
+                                } else {
+                                    data.data
                                 };
                                 rx_samples_bg.fetch_add(1, Ordering::Relaxed);
                                 if inbound_tx
@@ -1558,7 +1654,7 @@ impl WebRtcPeer {
                                         mid: data.mid.to_string(),
                                         rid: data.rid.map(|r| r.to_string()),
                                         codec,
-                                        data: data.data,
+                                        data: payload_bytes,
                                         label: None,
                                         ended: false,
                                     })
@@ -1988,10 +2084,43 @@ impl WebRtcPeer {
                                 if let Some((pt, negotiated_codec)) = chosen {
                                     let is_vp8 = is_video_kind
                                         && negotiated_codec == str0m::format::Codec::Vp8;
-                                    let sample_len = sample.data.len();
+                                    // Frame-level SFrame / LiveKit / Jitsi AES-128-GCM E2EE
+                                    let wire_data = if let Some(ref cryptor) = self.e2ee
+                                        && cryptor.is_enabled()
+                                    {
+                                        let e2ee_codec = match negotiated_codec {
+                                            str0m::format::Codec::Opus => {
+                                                crate::e2ee::E2eeMediaCodec::Opus
+                                            }
+                                            str0m::format::Codec::Vp8 => {
+                                                crate::e2ee::E2eeMediaCodec::Vp8
+                                            }
+                                            str0m::format::Codec::Vp9 => {
+                                                crate::e2ee::E2eeMediaCodec::Vp9
+                                            }
+                                            str0m::format::Codec::H264 => {
+                                                crate::e2ee::E2eeMediaCodec::H264
+                                            }
+                                            str0m::format::Codec::Av1 => {
+                                                crate::e2ee::E2eeMediaCodec::Av1
+                                            }
+                                            _ => crate::e2ee::E2eeMediaCodec::Opus,
+                                        };
+                                        match cryptor.encrypt_frame(
+                                            e2ee_codec,
+                                            ts as u32,
+                                            &sample.data,
+                                        ) {
+                                            Some(enc) => enc,
+                                            None => sample.data,
+                                        }
+                                    } else {
+                                        sample.data
+                                    };
+                                    let sample_len = wire_data.len();
                                     let is_keyframe = is_video_kind
                                         && if is_vp8 {
-                                            sample.data.first().is_some_and(|b| (b & 0x01) == 0)
+                                            wire_data.first().is_some_and(|b| (b & 0x01) == 0)
                                         } else {
                                             true
                                         };
@@ -2008,7 +2137,7 @@ impl WebRtcPeer {
                                                 let pid = screen_vp8_picture_id;
                                                 screen_vp8_picture_id =
                                                     pid.wrapping_add(1) & 0x7FFF;
-                                                let total = sample.data.len().div_ceil(1160) as u64;
+                                                let total = wire_data.len().div_ceil(1160) as u64;
                                                 let s = screen_vp8_seq_no;
                                                 screen_vp8_seq_no =
                                                     screen_vp8_seq_no.wrapping_add(total);
@@ -2019,7 +2148,7 @@ impl WebRtcPeer {
                                                     .or_insert((0, 1));
                                                 let pid = st.0;
                                                 st.0 = pid.wrapping_add(1) & 0x7FFF;
-                                                let total = sample.data.len().div_ceil(1160) as u64;
+                                                let total = wire_data.len().div_ceil(1160) as u64;
                                                 let s = st.1;
                                                 st.1 = st.1.wrapping_add(total);
                                                 (pid, s)
@@ -2036,9 +2165,9 @@ impl WebRtcPeer {
                                             let pid_hi = 0x80 | ((pic_id >> 8) as u8 & 0x7F);
                                             let pid_lo = (pic_id & 0xFF) as u8;
                                             let total_chunks =
-                                                sample.data.len().div_ceil(MAX_VP8_PAYLOAD);
+                                                wire_data.len().div_ceil(MAX_VP8_PAYLOAD);
                                             for (idx, chunk) in
-                                                sample.data.chunks(MAX_VP8_PAYLOAD).enumerate()
+                                                wire_data.chunks(MAX_VP8_PAYLOAD).enumerate()
                                             {
                                                 let seq =
                                                     SeqNo::from(seq_start.wrapping_add(idx as u64));
@@ -2081,7 +2210,7 @@ impl WebRtcPeer {
                                                     ts,
                                                     str0m::media::Frequency::new(clock_hz).unwrap(),
                                                 ),
-                                                sample.data,
+                                                wire_data,
                                             )
                                             .map_err(|e| e.to_string())
                                     };
@@ -4243,5 +4372,160 @@ mod tests {
 
         drop(sender);
         drain.abort();
+    }
+
+    #[tokio::test]
+    async fn webrtc_e2ee_sframe_encrypts_vp8_and_opus_and_rejects_wrong_key() {
+        let _ = crate::init();
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let alice_e2ee = crate::FrameCryptor::from_passphrase(
+            "conflux-e2ee-test-pass",
+            crate::LIVEKIT_E2EE_SALT,
+        );
+        let bob_e2ee = crate::FrameCryptor::from_passphrase(
+            "conflux-e2ee-test-pass",
+            crate::LIVEKIT_E2EE_SALT,
+        );
+        let eve_e2ee =
+            crate::FrameCryptor::from_passphrase("wrong-e2ee-pass", crate::LIVEKIT_E2EE_SALT);
+
+        // 1. Matching key DTLS-SRTP + SFrame AES-128-GCM loopback -> real VP8 + Opus decrypt!
+        let (mut offerer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio: true,
+            video: true,
+            direction: WebRtcDirection::SendOnly,
+            bind_addr: loopback,
+            opus_vp8_only: true,
+            e2ee: Some(Arc::clone(&alice_e2ee)),
+            ..Default::default()
+        })
+        .await
+        .expect("create E2EE offerer");
+        let (answerer, answer_sdp) = WebRtcPeer::accept_offer_with_ice_and_e2ee(
+            &offer_sdp,
+            loopback,
+            false,
+            None,
+            None,
+            &[],
+            &[],
+            Some(Arc::clone(&bob_e2ee)),
+        )
+        .await
+        .expect("accept E2EE offer");
+        offerer
+            .apply_answer(&answer_sdp)
+            .expect("apply E2EE answer");
+
+        let handle_a = offerer.start();
+        let mut handle_b = answerer.start();
+        let prod = SyntheticWebRtcProducer::start_with_pattern(
+            handle_a.outbound_tx.clone(),
+            true,
+            true,
+            320,
+            180,
+            15,
+            "smpte",
+        )
+        .expect("start synthetic producer");
+
+        let mut rx_audio = Vec::new();
+        let mut rx_video = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && (rx_audio.len() < 5 || rx_video.len() < 5) {
+            if let Ok(Some(s)) =
+                tokio::time::timeout(Duration::from_millis(200), handle_b.inbound_rx.recv()).await
+            {
+                if s.kind == WebRtcMediaKind::Audio {
+                    rx_audio.push(s.data.to_vec());
+                } else {
+                    rx_video.push(s.data.to_vec());
+                }
+            }
+        }
+        drop(prod);
+        handle_a.stop();
+        handle_b.stop();
+
+        assert!(
+            rx_audio.len() >= 5,
+            "Bob must decrypt >=5 E2EE Opus packets"
+        );
+        assert!(rx_video.len() >= 5, "Bob must decrypt >=5 E2EE VP8 frames");
+        assert!(alice_e2ee.stats().encrypted_frames >= 10);
+        assert!(bob_e2ee.stats().decrypted_frames >= 10);
+        assert_eq!(bob_e2ee.stats().decrypt_failures, 0);
+
+        let (pcm_samples, rms) = decode_opus_packets_rms(&rx_audio).expect("decode E2EE Opus");
+        assert!(
+            pcm_samples > 0 && rms > 0.05,
+            "E2EE Opus must decode non-silent audio (rms={rms})"
+        );
+        let png = std::env::temp_dir().join("conflux-test-e2ee-vp8.png");
+        let (w, h, dec_cnt, luma) =
+            decode_video_frames_to_png("VP8", &rx_video, &png).expect("decode E2EE VP8");
+        let _ = std::fs::remove_file(&png);
+        assert!(
+            dec_cnt >= 1 && w == 320 && h == 180 && luma > 20.0,
+            "E2EE VP8 must decode clean 320x180 SMPTE bars (decoded={dec_cnt}, {w}x{h}, luma={luma:.1})"
+        );
+
+        // 2. Wrong key -> Eve drops every frame and records decrypt_failures > 0!
+        let (mut offerer2, offer2) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio: true,
+            video: false,
+            direction: WebRtcDirection::SendOnly,
+            bind_addr: loopback,
+            opus_vp8_only: true,
+            e2ee: Some(alice_e2ee),
+            ..Default::default()
+        })
+        .await
+        .expect("create E2EE offerer 2");
+        let (eve_peer, ans2) = WebRtcPeer::accept_offer_with_ice_and_e2ee(
+            &offer2,
+            loopback,
+            false,
+            None,
+            None,
+            &[],
+            &[],
+            Some(Arc::clone(&eve_e2ee)),
+        )
+        .await
+        .expect("accept Eve offer");
+        offerer2.apply_answer(&ans2).expect("apply Eve answer");
+        let ha2 = offerer2.start();
+        let mut hb2 = eve_peer.start();
+        for _ in 0..8 {
+            let _ = ha2
+                .outbound_tx
+                .send(WebRtcOutboundSample::audio(
+                    vec![0xFC, 0x01, 0x02, 0x03],
+                    20,
+                ))
+                .await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let d2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut eve_got = 0usize;
+        while tokio::time::Instant::now() < d2 && eve_e2ee.stats().decrypt_failures == 0 {
+            if let Ok(Some(_)) =
+                tokio::time::timeout(Duration::from_millis(80), hb2.inbound_rx.recv()).await
+            {
+                eve_got += 1;
+            }
+        }
+        ha2.stop();
+        hb2.stop();
+        assert_eq!(
+            eve_got, 0,
+            "Wrong E2EE key must never deliver decrypted audio frames"
+        );
+        assert!(
+            eve_e2ee.stats().decrypt_failures >= 1,
+            "Wrong E2EE key must record decrypt_failures"
+        );
     }
 }

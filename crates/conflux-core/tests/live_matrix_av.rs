@@ -76,8 +76,14 @@ async fn live_matrix_rtc_element_call_signaling_and_livekit_sfu_suite() {
 
     let bob_chats: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let bob_reactions: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let bob_typing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bob_hand_raised = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bob_poll: Arc<Mutex<Option<conflux_core::ConferencePoll>>> = Arc::new(Mutex::new(None));
     let bc = Arc::clone(&bob_chats);
     let br = Arc::clone(&bob_reactions);
+    let bt = Arc::clone(&bob_typing);
+    let bh = Arc::clone(&bob_hand_raised);
+    let bp = Arc::clone(&bob_poll);
     let tb = tokio::spawn(async move {
         while let Ok(ev) = rx_b.recv().await {
             match ev {
@@ -90,6 +96,17 @@ async fn live_matrix_rtc_element_call_signaling_and_livekit_sfu_suite() {
                     ..
                 } => {
                     br.lock().await.push((participant_name, emoji));
+                }
+                ConferenceEvent::TypingStatus {
+                    is_typing: true, ..
+                } => {
+                    bt.store(true, Ordering::Relaxed);
+                }
+                ConferenceEvent::ParticipantUpdated(p) if p.hand_raised => {
+                    bh.store(true, Ordering::Relaxed);
+                }
+                ConferenceEvent::PollUpdated(Some(poll)) => {
+                    *bp.lock().await = Some(poll);
                 }
                 _ => {}
             }
@@ -124,14 +141,25 @@ async fn live_matrix_rtc_element_call_signaling_and_livekit_sfu_suite() {
         "[MATRIX-LIVE][M2] PASS: Both peers registered on Synapse, published MSC3401 call.member, exchanged OpenID JWT via lk-jwt-service & connected to LiveKit SFU!"
     );
 
-    // M3. Matrix room timeline chat (`m.room.message`) & emoji reaction (`m.reaction`)
+    // M3. Matrix room timeline chat (`m.room.message`), emoji reaction (`m.reaction`),
+    // typing indicator (`m.typing`), hand raise (`org.matrix.msc4143.raise_hand`), and MSC3381 poll
     alice
         .send_chat("Hello live MatrixRTC Element Call! 🚀")
         .await
         .expect("[M3] send_chat");
     alice.send_reaction("👍").await.expect("[M3] send_reaction");
+    alice.send_typing().await.expect("[M3] send_typing");
+    alice
+        .set_raise_hand(true)
+        .await
+        .expect("[M3] set_raise_hand");
+    let alice_polls = alice.polls().expect("[M3] Matrix polls controller");
+    alice_polls
+        .create_poll("Live Matrix poll?", vec!["Yes".into(), "No".into()])
+        .await
+        .expect("[M3] create_poll");
 
-    let collab_ok = wait_for(10, || async {
+    let collab_ok = wait_for(12, || async {
         let has_chat = bob_chats
             .lock()
             .await
@@ -142,16 +170,40 @@ async fn live_matrix_rtc_element_call_signaling_and_livekit_sfu_suite() {
             .await
             .iter()
             .any(|(s, e)| s == "Alice Matrix" && e == "👍");
-        has_chat && has_react
+        let has_typing = bob_typing.load(Ordering::Relaxed);
+        let has_hand = bob_hand_raised.load(Ordering::Relaxed);
+        let has_poll = bob_poll
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|p| p.question == "Live Matrix poll?");
+        has_chat && has_react && has_typing && has_hand && has_poll
     })
     .await;
     assert!(
         collab_ok,
-        "[M3] Matrix timeline sync failed: chats={:?} reactions={:?}",
+        "[M3] Matrix collab sync failed: chats={:?} reactions={:?} typing={} hand={} poll={:?}",
         bob_chats.lock().await,
-        bob_reactions.lock().await
+        bob_reactions.lock().await,
+        bob_typing.load(Ordering::Relaxed),
+        bob_hand_raised.load(Ordering::Relaxed),
+        bob_poll.lock().await
     );
-    println!("[MATRIX-LIVE][M3] PASS: Matrix room timeline chat & m.reaction (👍) verified live!");
+    let poll_id = bob_poll.lock().await.as_ref().unwrap().id.clone();
+    let bob_polls = bob.polls().expect("[M3] Bob polls controller");
+    bob_polls.vote(&poll_id, vec![0]).await.expect("[M3] vote");
+    let vote_ok = wait_for(10, || async {
+        bob_poll
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|p| p.options.first().is_some_and(|o| o.vote_count >= 1))
+    })
+    .await;
+    assert!(vote_ok, "[M3] MSC3381 poll vote tally did not update");
+    println!(
+        "[MATRIX-LIVE][M3] PASS: Matrix chat, m.reaction (👍), m.typing, msc4143 raise_hand & MSC3381 live poll+vote verified!"
+    );
 
     // M4. Bidirectional LiveKit SFU audio + video + dedicated Screen Share + ScreenShareAudio
     let mut bridge_a = alice

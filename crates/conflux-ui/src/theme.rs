@@ -57,10 +57,146 @@ pub(crate) fn load_app_css() {
             font-weight: 700;
         }
         headerbar.compact-header .protocol-badge,
+        headerbar.compact-header .e2ee-badge,
         headerbar.compact-header .status-pill {
             padding: 1px 8px;
             font-size: 11px;
             min-height: 20px;
+        }
+        .e2ee-badge {
+            background-color: rgba(22, 163, 74, 0.16);
+            color: #15803d;
+            border: 1px solid rgba(22, 163, 74, 0.45);
+            border-radius: 999px;
+            padding: 2px 9px;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        .e2ee-hint-active {
+            color: #15803d;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        .diagnostics-hud {
+            background-color: rgba(15, 17, 21, 0.88);
+            color: #e4e4e7;
+            border-radius: 10px;
+            border: 1px solid rgba(255, 255, 255, 0.18);
+            padding: 10px 12px;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.50);
+        }
+        .diagnostics-hud-title {
+            color: #93c5fd;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        .diagnostics-hud-body {
+            font-family: monospace;
+            font-size: 11px;
+            color: #e4e4e7;
+        }
+        .diagnostics-hud-close {
+            background-image: none;
+            background-color: transparent;
+            color: #e4e4e7;
+            border: none;
+            border-radius: 999px;
+            min-width: 22px;
+            min-height: 22px;
+            padding: 0;
+            box-shadow: none;
+        }
+        .diagnostics-hud-close:hover {
+            background-color: rgba(255, 255, 255, 0.16);
+        }
+        .wb-toolbar {
+            background-color: rgba(24, 26, 32, 0.88);
+            border: 1px solid rgba(255, 255, 255, 0.18);
+            border-radius: 999px;
+            padding: 3px 6px;
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.40);
+        }
+        .wb-toolbar button,
+        .wb-toolbar togglebutton {
+            background-image: none;
+            background-color: transparent;
+            color: #f4f4f5;
+            border: none;
+            border-radius: 999px;
+            min-height: 28px;
+            min-width: 28px;
+            padding: 0 8px;
+            font-size: 12px;
+            font-weight: 600;
+            box-shadow: none;
+        }
+        .wb-toolbar button:hover,
+        .wb-toolbar togglebutton:hover {
+            background-color: rgba(255, 255, 255, 0.14);
+        }
+        .wb-toolbar togglebutton:checked {
+            background-color: rgba(37, 99, 235, 0.90);
+            color: #ffffff;
+        }
+        .prejoin-mic-bar trough {
+            min-height: 8px;
+            border-radius: 999px;
+            background-image: none;
+            background-color: rgba(127, 127, 127, 0.22);
+        }
+        .prejoin-mic-bar progress {
+            min-height: 8px;
+            border-radius: 999px;
+            background-image: none;
+            background-color: #22c55e;
+        }
+        .rooms-section-title {
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.5px;
+            opacity: 0.65;
+        }
+        .room-row {
+            background-color: rgba(127, 127, 127, 0.06);
+            border: 1px solid rgba(127, 127, 127, 0.20);
+            border-radius: 8px;
+            padding: 3px 6px;
+        }
+        .room-row:hover {
+            background-color: rgba(37, 99, 235, 0.09);
+            border-color: rgba(37, 99, 235, 0.36);
+        }
+        .room-row-btn {
+            padding: 2px 4px;
+            min-height: 0;
+        }
+        .room-row-title {
+            font-size: 12px;
+            font-weight: 600;
+        }
+        .room-row-url {
+            font-size: 11px;
+            opacity: 0.68;
+        }
+        .room-tag-chip {
+            background-image: none;
+            background-color: rgba(37, 99, 235, 0.12);
+            color: #1d4ed8;
+            border: 1px solid rgba(37, 99, 235, 0.28);
+            border-radius: 999px;
+            padding: 0 7px;
+            min-height: 18px;
+            font-size: 10px;
+            font-weight: 600;
+            box-shadow: none;
+        }
+        .room-tag-chip:hover {
+            background-color: rgba(37, 99, 235, 0.22);
+        }
+        .host-name-hint {
+            color: #1d4ed8;
+            font-size: 11px;
+            font-weight: 600;
         }
         .video-tile {
             background-color: #24262b;

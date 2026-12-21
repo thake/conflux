@@ -1,11 +1,119 @@
-use crate::config::UserSettings;
+use crate::config::{
+    SavedRoom, UserSettings, extract_host_key, matches_room_query, suggest_room_name,
+};
 use crate::i18n::tr;
 use crate::theme::{DockStyle, initials_for, make_dock_button};
 use gtk4::prelude::*;
 use gtk4::{
-    Box as GtkBox, Button, ContentFit, Entry, Label, MenuButton, Orientation, Overflow, Overlay,
-    Picture, Popover, Spinner,
+    Box as GtkBox, Button, ContentFit, DropDown, Entry, HeaderBar, Label, MenuButton, Orientation,
+    Overflow, Overlay, PasswordEntry, Picture, Popover, ProgressBar, ScrolledWindow, SearchEntry,
+    Separator, Spinner, StringList, Window,
 };
+use std::rc::Rc;
+
+pub(crate) enum RoomListAction {
+    SelectUrl(String),
+    SaveRecent { url: String, suggested_name: String },
+    EditSaved(SavedRoom),
+    DeleteSaved(String),
+    FilterTag(String),
+}
+
+pub(crate) struct SaveRoomDialog {
+    pub(crate) window: Window,
+    pub(crate) name_entry: Entry,
+    pub(crate) url_entry: Entry,
+    pub(crate) tags_entry: Entry,
+    pub(crate) save_btn: Button,
+    pub(crate) cancel_btn: Button,
+}
+
+impl SaveRoomDialog {
+    pub(crate) fn new(parent: &impl IsA<Window>) -> Self {
+        let window = Window::builder()
+            .title(tr("rooms.dialog_title"))
+            .transient_for(parent)
+            .modal(true)
+            .destroy_with_parent(true)
+            .default_width(440)
+            .resizable(false)
+            .hide_on_close(true)
+            .build();
+        let header = HeaderBar::builder().show_title_buttons(true).build();
+        window.set_titlebar(Some(&header));
+
+        let body = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(10)
+            .margin_top(16)
+            .margin_bottom(16)
+            .margin_start(20)
+            .margin_end(20)
+            .build();
+
+        let name_lbl = Label::builder()
+            .label(tr("rooms.field_name"))
+            .css_classes(["caption-heading"])
+            .xalign(0.0)
+            .build();
+        let name_entry = Entry::builder()
+            .placeholder_text(tr("rooms.field_name_placeholder"))
+            .hexpand(true)
+            .build();
+
+        let url_lbl = Label::builder()
+            .label(tr("rooms.field_url"))
+            .css_classes(["caption-heading"])
+            .xalign(0.0)
+            .build();
+        let url_entry = Entry::builder()
+            .placeholder_text("https://meet.company.com/room")
+            .hexpand(true)
+            .build();
+
+        let tags_lbl = Label::builder()
+            .label(tr("rooms.field_tags"))
+            .css_classes(["caption-heading"])
+            .xalign(0.0)
+            .build();
+        let tags_entry = Entry::builder()
+            .placeholder_text(tr("rooms.field_tags_placeholder"))
+            .hexpand(true)
+            .build();
+
+        let actions = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(8)
+            .halign(gtk4::Align::End)
+            .margin_top(8)
+            .build();
+        let cancel_btn = Button::with_label(&tr("rooms.cancel_btn"));
+        let save_btn = Button::builder()
+            .label(tr("rooms.save_btn"))
+            .css_classes(["suggested-action"])
+            .build();
+        actions.append(&cancel_btn);
+        actions.append(&save_btn);
+
+        body.append(&name_lbl);
+        body.append(&name_entry);
+        body.append(&url_lbl);
+        body.append(&url_entry);
+        body.append(&tags_lbl);
+        body.append(&tags_entry);
+        body.append(&actions);
+        window.set_child(Some(&body));
+
+        Self {
+            window,
+            name_entry,
+            url_entry,
+            tags_entry,
+            save_btn,
+            cancel_btn,
+        }
+    }
+}
 
 pub(crate) struct PreJoinView {
     pub(crate) root: GtkBox,
@@ -13,14 +121,24 @@ pub(crate) struct PreJoinView {
     pub(crate) prejoin_placeholder: GtkBox,
     pub(crate) prejoin_cam_btn: Button,
     pub(crate) prejoin_mic_btn: Button,
+    pub(crate) prejoin_mic_bar: ProgressBar,
+    pub(crate) prejoin_mic_test_btn: Button,
+    pub(crate) prejoin_bg_dropdown: DropDown,
+    pub(crate) prejoin_devices_btn: Button,
     pub(crate) url_entry: Entry,
+    pub(crate) save_room_btn: Button,
     pub(crate) recent_box: GtkBox,
     pub(crate) recent_btn: MenuButton,
     pub(crate) recent_popover: Popover,
     pub(crate) name_entry: Entry,
+    pub(crate) host_name_hint: Label,
+    pub(crate) e2ee_entry: PasswordEntry,
+    pub(crate) e2ee_active_hint: Label,
     pub(crate) probe_btn: Button,
     pub(crate) join_btn: Button,
     pub(crate) join_status: Label,
+    pub(crate) rooms_search_entry: SearchEntry,
+    pub(crate) rooms_list: GtkBox,
 }
 
 pub(crate) fn refresh_recent_meetings_popover(
@@ -57,24 +175,269 @@ pub(crate) fn refresh_recent_meetings_popover(
     }
 }
 
+/// Renders the startup **Saved Rooms** + **Recent Rooms** list filtered by `query`.
+pub(crate) fn refresh_rooms_list(
+    rooms_list: &GtkBox,
+    saved_rooms: &[SavedRoom],
+    recent_meetings: &[String],
+    query: &str,
+    on_action: Rc<dyn Fn(RoomListAction)>,
+) {
+    while let Some(child) = rooms_list.first_child() {
+        rooms_list.remove(&child);
+    }
+
+    let matching_saved: Vec<&SavedRoom> = saved_rooms
+        .iter()
+        .filter(|r| matches_room_query(query, &r.name, &r.url, &r.tags))
+        .collect();
+
+    // Recent rooms not already represented in saved_rooms
+    let matching_recent: Vec<&String> = recent_meetings
+        .iter()
+        .filter(|u| !saved_rooms.iter().any(|s| s.url.eq_ignore_ascii_case(u)))
+        .filter(|u| {
+            let suggested = suggest_room_name(u);
+            matches_room_query(query, &suggested, u, &[])
+        })
+        .collect();
+
+    if matching_saved.is_empty() && matching_recent.is_empty() {
+        let msg = if query.trim().is_empty() {
+            tr("rooms.empty_hint")
+        } else {
+            tr("rooms.no_matches")
+        };
+        rooms_list.append(
+            &Label::builder()
+                .label(msg)
+                .xalign(0.0)
+                .wrap(true)
+                .margin_top(6)
+                .css_classes(["dim-label"])
+                .build(),
+        );
+        return;
+    }
+
+    if !matching_saved.is_empty() {
+        rooms_list.append(
+            &Label::builder()
+                .label(tr("rooms.saved_section").to_uppercase())
+                .xalign(0.0)
+                .margin_top(2)
+                .css_classes(["rooms-section-title"])
+                .build(),
+        );
+        for room in matching_saved {
+            let row = GtkBox::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(6)
+                .css_classes(["room-row"])
+                .build();
+
+            let info_col = GtkBox::builder()
+                .orientation(Orientation::Vertical)
+                .spacing(2)
+                .hexpand(true)
+                .build();
+
+            let title_lbl = Label::builder()
+                .label(&room.name)
+                .xalign(0.0)
+                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                .css_classes(["room-row-title"])
+                .build();
+            let host_or_url = extract_host_key(&room.url)
+                .map(|h| format!("{h} · {}", room.url))
+                .unwrap_or_else(|| room.url.clone());
+            let url_lbl = Label::builder()
+                .label(&host_or_url)
+                .xalign(0.0)
+                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                .css_classes(["room-row-url"])
+                .build();
+            info_col.append(&title_lbl);
+            info_col.append(&url_lbl);
+
+            let select_btn = Button::builder()
+                .child(&info_col)
+                .hexpand(true)
+                .css_classes(["flat", "room-row-btn"])
+                .build();
+            {
+                let cb = Rc::clone(&on_action);
+                let url_c = room.url.clone();
+                select_btn.connect_clicked(move |_| {
+                    cb(RoomListAction::SelectUrl(url_c.clone()));
+                });
+            }
+
+            let left_col = GtkBox::builder()
+                .orientation(Orientation::Vertical)
+                .spacing(3)
+                .hexpand(true)
+                .build();
+            left_col.append(&select_btn);
+
+            if !room.tags.is_empty() {
+                let tags_row = GtkBox::builder()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(4)
+                    .margin_start(6)
+                    .build();
+                for tag in &room.tags {
+                    let chip = Button::builder()
+                        .label(format!("#{tag}"))
+                        .css_classes(["room-tag-chip"])
+                        .focus_on_click(false)
+                        .build();
+                    let cb = Rc::clone(&on_action);
+                    let tag_c = tag.clone();
+                    chip.connect_clicked(move |_| {
+                        cb(RoomListAction::FilterTag(tag_c.clone()));
+                    });
+                    tags_row.append(&chip);
+                }
+                left_col.append(&tags_row);
+            }
+
+            let btn_col = GtkBox::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(2)
+                .valign(gtk4::Align::Center)
+                .build();
+            let edit_btn = Button::builder()
+                .icon_name("document-edit-symbolic")
+                .tooltip_text(tr("rooms.edit_tooltip"))
+                .css_classes(["flat"])
+                .focus_on_click(false)
+                .build();
+            {
+                let cb = Rc::clone(&on_action);
+                let room_c = room.clone();
+                edit_btn.connect_clicked(move |_| {
+                    cb(RoomListAction::EditSaved(room_c.clone()));
+                });
+            }
+            let del_btn = Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text(tr("rooms.delete_tooltip"))
+                .css_classes(["flat"])
+                .focus_on_click(false)
+                .build();
+            {
+                let cb = Rc::clone(&on_action);
+                let id_c = room.id.clone();
+                del_btn.connect_clicked(move |_| {
+                    cb(RoomListAction::DeleteSaved(id_c.clone()));
+                });
+            }
+            btn_col.append(&edit_btn);
+            btn_col.append(&del_btn);
+
+            row.append(&left_col);
+            row.append(&btn_col);
+            rooms_list.append(&row);
+        }
+    }
+
+    if !matching_recent.is_empty() {
+        rooms_list.append(
+            &Label::builder()
+                .label(tr("rooms.recent_section").to_uppercase())
+                .xalign(0.0)
+                .margin_top(6)
+                .css_classes(["rooms-section-title"])
+                .build(),
+        );
+        for url in matching_recent {
+            let suggested = suggest_room_name(url);
+            let row = GtkBox::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(6)
+                .css_classes(["room-row"])
+                .build();
+
+            let info_col = GtkBox::builder()
+                .orientation(Orientation::Vertical)
+                .spacing(2)
+                .hexpand(true)
+                .build();
+            info_col.append(
+                &Label::builder()
+                    .label(&suggested)
+                    .xalign(0.0)
+                    .ellipsize(gtk4::pango::EllipsizeMode::End)
+                    .css_classes(["room-row-title"])
+                    .build(),
+            );
+            info_col.append(
+                &Label::builder()
+                    .label(url)
+                    .xalign(0.0)
+                    .ellipsize(gtk4::pango::EllipsizeMode::End)
+                    .css_classes(["room-row-url"])
+                    .build(),
+            );
+            let select_btn = Button::builder()
+                .child(&info_col)
+                .hexpand(true)
+                .css_classes(["flat", "room-row-btn"])
+                .build();
+            {
+                let cb = Rc::clone(&on_action);
+                let url_c = url.clone();
+                select_btn.connect_clicked(move |_| {
+                    cb(RoomListAction::SelectUrl(url_c.clone()));
+                });
+            }
+
+            let save_btn = Button::builder()
+                .icon_name("bookmark-new-symbolic")
+                .tooltip_text(tr("rooms.save_tooltip"))
+                .valign(gtk4::Align::Center)
+                .css_classes(["flat"])
+                .focus_on_click(false)
+                .build();
+            {
+                let cb = Rc::clone(&on_action);
+                let url_c = url.clone();
+                let name_c = suggested.clone();
+                save_btn.connect_clicked(move |_| {
+                    cb(RoomListAction::SaveRecent {
+                        url: url_c.clone(),
+                        suggested_name: name_c.clone(),
+                    });
+                });
+            }
+
+            row.append(&select_btn);
+            row.append(&save_btn);
+            rooms_list.append(&row);
+        }
+    }
+}
+
 impl PreJoinView {
     pub(crate) fn new(loaded_settings: &UserSettings, initial_url: Option<String>) -> Self {
         let join_outer = GtkBox::builder()
             .orientation(Orientation::Horizontal)
-            .spacing(32)
+            .spacing(28)
             .halign(gtk4::Align::Center)
             .valign(gtk4::Align::Center)
-            .margin_top(32)
-            .margin_bottom(32)
-            .margin_start(40)
-            .margin_end(40)
+            .margin_top(16)
+            .margin_bottom(16)
+            .margin_start(32)
+            .margin_end(32)
             .build();
 
         // Left column: Pre-join camera & audio preview ("Green Room")
         let preview_col = GtkBox::builder()
             .orientation(Orientation::Vertical)
-            .spacing(12)
-            .width_request(420)
+            .spacing(10)
+            .valign(gtk4::Align::Center)
+            .width_request(430)
             .build();
         let prejoin_picture = Picture::builder()
             .hexpand(true)
@@ -88,8 +451,12 @@ impl PreJoinView {
             .halign(gtk4::Align::Center)
             .valign(gtk4::Align::Center)
             .build();
+        let initial_name = initial_url
+            .as_deref()
+            .and_then(|u| loaded_settings.display_name_for_url(u))
+            .unwrap_or(&loaded_settings.display_name);
         let prejoin_avatar = Label::builder()
-            .label(initials_for(&loaded_settings.display_name))
+            .label(initials_for(initial_name))
             .halign(gtk4::Align::Center)
             .css_classes(["avatar-circle", "avatar-c0"])
             .build();
@@ -101,8 +468,8 @@ impl PreJoinView {
         prejoin_placeholder.append(&prejoin_hint);
 
         let prejoin_overlay = Overlay::builder()
-            .width_request(420)
-            .height_request(248)
+            .width_request(430)
+            .height_request(242)
             .overflow(Overflow::Hidden)
             .css_classes(["preview-card"])
             .build();
@@ -151,28 +518,89 @@ impl PreJoinView {
         prejoin_controls.append(&prejoin_mic_btn);
         prejoin_controls.append(&prejoin_cam_btn);
 
+        // Live Green Room microphone meter + quick test toggle
+        let prejoin_mic_row = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(8)
+            .valign(gtk4::Align::Center)
+            .build();
+        let prejoin_mic_bar = ProgressBar::builder()
+            .fraction(0.0)
+            .hexpand(true)
+            .valign(gtk4::Align::Center)
+            .css_classes(["prejoin-mic-bar"])
+            .build();
+        let prejoin_mic_test_btn = Button::builder()
+            .label(tr("prejoin.mic_test"))
+            .css_classes(["flat"])
+            .build();
+        prejoin_mic_row.append(&prejoin_mic_bar);
+        prejoin_mic_row.append(&prejoin_mic_test_btn);
+
+        // Quick Green Room background blur / virtual background selector + device settings button
+        let prejoin_bg_row = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(8)
+            .valign(gtk4::Align::Center)
+            .build();
+        let prejoin_bg_lbl = Label::builder()
+            .label(tr("prejoin.bg_effect"))
+            .css_classes(["caption-heading"])
+            .xalign(0.0)
+            .build();
+        let bg_labels = [
+            tr("settings.bg_off"),
+            tr("settings.bg_soft"),
+            tr("settings.bg_strong"),
+            tr("settings.bg_office"),
+            tr("settings.bg_studio"),
+            tr("settings.bg_gradient"),
+        ];
+        let bg_refs: Vec<&str> = bg_labels.iter().map(String::as_str).collect();
+        let prejoin_bg_dropdown =
+            DropDown::new(Some(StringList::new(&bg_refs)), gtk4::Expression::NONE);
+        prejoin_bg_dropdown.set_hexpand(true);
+        let initial_bg_idx = match loaded_settings.background_effect.as_str() {
+            "soft_blur" => 1,
+            "strong_blur" => 2,
+            "preset:office" => 3,
+            "preset:studio" => 4,
+            "preset:gradient" => 5,
+            _ => 0,
+        };
+        prejoin_bg_dropdown.set_selected(initial_bg_idx);
+        let prejoin_devices_btn = Button::builder()
+            .icon_name("preferences-system-symbolic")
+            .tooltip_text(tr("prejoin.device_settings"))
+            .build();
+        prejoin_bg_row.append(&prejoin_bg_lbl);
+        prejoin_bg_row.append(&prejoin_bg_dropdown);
+        prejoin_bg_row.append(&prejoin_devices_btn);
+
         preview_col.append(&prejoin_overlay);
         preview_col.append(&prejoin_controls);
+        preview_col.append(&prejoin_mic_row);
+        preview_col.append(&prejoin_bg_row);
 
-        // Right column: Meeting link + guest display name + actions
+        // Right column: Join Form + Saved & Recent Conference Rooms with Quick Search
         let join_box = GtkBox::builder()
             .orientation(Orientation::Vertical)
-            .spacing(12)
+            .spacing(6)
             .valign(gtk4::Align::Center)
-            .width_request(400)
+            .width_request(510)
             .css_classes(["join-card"])
             .build();
 
         let title = Label::builder()
             .label(tr("prejoin.title"))
-            .css_classes(["title-1"])
+            .css_classes(["title-2"])
             .xalign(0.0)
             .build();
         let subtitle = Label::builder()
             .label(tr("prejoin.subtitle"))
             .css_classes(["dim-label"])
             .xalign(0.0)
-            .margin_bottom(6)
+            .margin_bottom(2)
             .build();
 
         let url_label = Label::builder()
@@ -185,9 +613,13 @@ impl PreJoinView {
             .placeholder_text("https://meet.company.com/organizer/MEETINGID")
             .hexpand(true)
             .build();
-        if let Some(url) = initial_url {
-            url_entry.set_text(&url);
+        if let Some(ref url) = initial_url {
+            url_entry.set_text(url);
         }
+        let save_room_btn = Button::builder()
+            .icon_name("bookmark-new-symbolic")
+            .tooltip_text(tr("rooms.save_tooltip"))
+            .build();
         let recent_popover = Popover::new();
         let recent_box = GtkBox::builder()
             .orientation(Orientation::Vertical)
@@ -213,20 +645,49 @@ impl PreJoinView {
         );
         recent_popover.set_child(Some(&recent_box));
         url_row.append(&url_entry);
+        url_row.append(&save_room_btn);
         url_row.append(&recent_btn);
 
+        let name_header_row = GtkBox::new(Orientation::Horizontal, 8);
         let name_label = Label::builder()
             .label(tr("prejoin.display_name"))
             .css_classes(["caption-heading"])
             .xalign(0.0)
+            .hexpand(true)
             .build();
+        let host_name_hint = Label::builder()
+            .label("")
+            .xalign(1.0)
+            .visible(false)
+            .css_classes(["host-name-hint"])
+            .build();
+        name_header_row.append(&name_label);
+        name_header_row.append(&host_name_hint);
+
         let name_entry = Entry::builder()
             .placeholder_text(tr("prejoin.display_name_placeholder"))
-            .text(&loaded_settings.display_name)
+            .text(initial_name)
+            .build();
+
+        let e2ee_label = Label::builder()
+            .label(tr("prejoin.e2ee_passphrase"))
+            .css_classes(["caption-heading"])
+            .xalign(0.0)
+            .build();
+        let e2ee_entry = PasswordEntry::builder()
+            .placeholder_text(tr("prejoin.e2ee_placeholder"))
+            .show_peek_icon(true)
+            .hexpand(true)
+            .build();
+        let e2ee_active_hint = Label::builder()
+            .label(format!("🔒 {}", tr("prejoin.e2ee_active_hint")))
+            .xalign(0.0)
+            .visible(false)
+            .css_classes(["e2ee-hint-active"])
             .build();
 
         let join_actions = GtkBox::new(Orientation::Horizontal, 8);
-        join_actions.set_margin_top(6);
+        join_actions.set_margin_top(2);
         let probe_btn = Button::with_label(&tr("prejoin.check_link"));
         let join_btn = Button::builder()
             .label(tr("prejoin.join_now"))
@@ -242,18 +703,51 @@ impl PreJoinView {
         let join_status = Label::builder()
             .wrap(true)
             .xalign(0.0)
-            .css_classes(["dim-label"])
+            .css_classes(["dim-label", "chat-time"])
             .label(&initial_hint)
+            .build();
+
+        // Always-visible Conference Rooms browser (Quick Search + Saved Rooms w/ Tags + Recent Rooms)
+        let rooms_header = Label::builder()
+            .label(tr("rooms.heading"))
+            .css_classes(["heading"])
+            .xalign(0.0)
+            .margin_top(2)
+            .build();
+        let rooms_search_entry = SearchEntry::builder()
+            .placeholder_text(tr("rooms.search_placeholder"))
+            .hexpand(true)
+            .build();
+        let rooms_list = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(5)
+            .margin_top(2)
+            .margin_bottom(2)
+            .build();
+        let rooms_scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .min_content_height(242)
+            .max_content_height(265)
+            .propagate_natural_height(false)
+            .child(&rooms_list)
             .build();
 
         join_box.append(&title);
         join_box.append(&subtitle);
         join_box.append(&url_label);
         join_box.append(&url_row);
-        join_box.append(&name_label);
+        join_box.append(&name_header_row);
         join_box.append(&name_entry);
+        join_box.append(&e2ee_label);
+        join_box.append(&e2ee_entry);
+        join_box.append(&e2ee_active_hint);
         join_box.append(&join_actions);
         join_box.append(&join_status);
+        join_box.append(&Separator::new(Orientation::Horizontal));
+        join_box.append(&rooms_header);
+        join_box.append(&rooms_search_entry);
+        join_box.append(&rooms_scroll);
 
         join_outer.append(&preview_col);
         join_outer.append(&join_box);
@@ -272,14 +766,24 @@ impl PreJoinView {
             prejoin_placeholder,
             prejoin_cam_btn,
             prejoin_mic_btn,
+            prejoin_mic_bar,
+            prejoin_mic_test_btn,
+            prejoin_bg_dropdown,
+            prejoin_devices_btn,
             url_entry,
+            save_room_btn,
             recent_box,
             recent_btn,
             recent_popover,
             name_entry,
+            host_name_hint,
+            e2ee_entry,
+            e2ee_active_hint,
             probe_btn,
             join_btn,
             join_status,
+            rooms_search_entry,
+            rooms_list,
         }
     }
 }

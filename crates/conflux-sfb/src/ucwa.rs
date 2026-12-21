@@ -1074,6 +1074,32 @@ impl UcwaClient {
         Ok(())
     }
 
+    /// Executes a UCWA 2.0 / C3P conference organizer action (`POST <action_url>`) such as
+    /// `mute`, `unmute`, `muteAll`, `accept` (admit lobby), `reject` (deny lobby), `eject`,
+    /// or `promote` (assign presenter).
+    pub async fn post_organizer_action(
+        &self,
+        action_url: &str,
+        token: &str,
+        action_name: &str,
+    ) -> Result<()> {
+        let resp = self
+            .http
+            .post(action_url)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_LENGTH, "0")
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(SfbError::Ucwa(format!(
+                "UCWA organizer action '{action_name}' failed ({status}): {body}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Fetches MRAS ([MS-TURN]) relay credentials from UCWA `mediaRelayAccessToken`.
     pub async fn fetch_media_relay_token(
         &self,

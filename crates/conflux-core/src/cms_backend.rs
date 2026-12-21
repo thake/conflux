@@ -548,6 +548,7 @@ async fn establish_cms_webrtc_peer(
         sfu_subscribed_mask: None,
         stun_servers,
         turn_servers,
+        e2ee: None,
         data_channels: Vec::new(),
     })
     .await
@@ -1482,6 +1483,7 @@ impl MeetingBackend for CmsBackend {
             negotiated_simulcast_rids,
             sfu_subscribed_simulcast_mask,
             screen_audio_mode: ScreenAudioMode::MixIntoMainAudio,
+            e2ee: None,
         }))
     }
 }

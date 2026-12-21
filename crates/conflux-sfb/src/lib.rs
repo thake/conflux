@@ -11,7 +11,7 @@ pub mod stun;
 pub mod turn;
 pub mod ucwa;
 
-pub use client::{AppSharingOffer, MeetingClient, ProbeReport};
+pub use client::{AppSharingOffer, MeetingClient, ProbeReport, SfbModerationHandle};
 pub use conference::{ChatMessage, MeetingEvent, MeetingState, Participant, ParticipantRole};
 pub use error::{Result, SfbError};
 pub use ice::{IceSrtpBridge, spawn_ice_srtp_bridge, spawn_ice_tcp_srtp_bridge};

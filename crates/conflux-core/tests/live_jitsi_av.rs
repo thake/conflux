@@ -85,6 +85,7 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
     let bob_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let bob_chats: Arc<Mutex<Vec<(String, String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
     let bob_reactions: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let bob_poll: Arc<Mutex<Option<conflux_core::ConferencePoll>>> = Arc::new(Mutex::new(None));
     let bob_force_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let ac = Arc::clone(&alice_connected);
@@ -101,6 +102,7 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
     let bc = Arc::clone(&bob_connected);
     let b_chats = Arc::clone(&bob_chats);
     let b_reacts = Arc::clone(&bob_reactions);
+    let b_poll = Arc::clone(&bob_poll);
     let b_muted = Arc::clone(&bob_force_muted);
     let tb = tokio::spawn(async move {
         while let Ok(ev) = bob_ev.recv().await {
@@ -120,6 +122,9 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
                     ..
                 } => {
                     b_reacts.lock().await.push((participant_name, emoji));
+                }
+                ConferenceEvent::PollUpdated(Some(poll)) => {
+                    *b_poll.lock().await = Some(poll);
                 }
                 ConferenceEvent::LocalAudioMuted(true) => {
                     b_muted.store(true, Ordering::Relaxed);
@@ -178,6 +183,11 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
         .await
         .expect("[J3] set_raise_hand");
     alice.send_reaction("👍").await.expect("[J3] send_reaction");
+    let alice_polls = alice.polls().expect("[J3] Jitsi polls controller");
+    alice_polls
+        .create_poll("Live Jitsi poll?", vec!["VP8".into(), "H.264".into()])
+        .await
+        .expect("[J3] create_poll");
 
     let collab_ok = wait_for(10, || async {
         let chats = bob_chats.lock().await;
@@ -197,18 +207,39 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
             .await
             .iter()
             .any(|p| p.display_name == "Alice Jitsi" && p.hand_raised);
-        has_pub && has_dm && has_react && has_hand
+        let has_poll = bob_poll
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|p| p.question == "Live Jitsi poll?");
+        has_pub && has_dm && has_react && has_hand && has_poll
     })
     .await;
     assert!(
         collab_ok,
-        "[J3] Collaboration check failed: chats={:?} reactions={:?} bob_roster={:?}",
+        "[J3] Collaboration check failed: chats={:?} reactions={:?} poll={:?} bob_roster={:?}",
         bob_chats.lock().await,
         bob_reactions.lock().await,
+        bob_poll.lock().await,
         bob.participants().await,
     );
+    let jitsi_poll_id = bob_poll.lock().await.as_ref().unwrap().id.clone();
+    let bob_polls = bob.polls().expect("[J3] Bob polls controller");
+    bob_polls
+        .vote(&jitsi_poll_id, vec![0])
+        .await
+        .expect("[J3] vote_poll");
+    let jitsi_vote_ok = wait_for(10, || async {
+        bob_poll
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|p| p.options.first().is_some_and(|o| o.vote_count >= 1))
+    })
+    .await;
+    assert!(jitsi_vote_ok, "[J3] Jitsi MUC poll vote did not tally");
     println!(
-        "[JITSI-LIVE][J3] PASS: Public chat, Private 1:1 DM, Raise Hand & Emoji Reaction (👍) verified live!"
+        "[JITSI-LIVE][J3] PASS: Public chat, Private 1:1 DM, Raise Hand, Emoji Reaction (👍) & MUC JSON Poll+Vote verified live!"
     );
 
     // J4. Jingle WebRTC media bridge (Jicofo session-initiate -> str0m DTLS-SRTP -> JVB UDP 10000!)

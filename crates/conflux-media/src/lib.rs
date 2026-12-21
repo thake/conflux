@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod audio_dsp;
 pub mod devices;
+pub mod e2ee;
 pub mod effects;
 pub mod error;
 pub mod hwaccel;
@@ -30,6 +31,11 @@ pub use audio_dsp::{
 };
 pub use devices::{
     MediaDeviceInfo, list_audio_inputs, list_audio_outputs, list_cameras, list_devices,
+};
+pub use e2ee::{
+    E2eeKeyMaterial, E2eeMediaCodec, E2eeStatsSnapshot, FrameCryptor, JITSI_E2EE_SALT,
+    LIVEKIT_E2EE_SALT, SharedFrameCryptor, global_e2ee_passphrase, global_frame_cryptor,
+    set_global_e2ee_passphrase,
 };
 pub use effects::{
     BackgroundEffect, BackgroundPreset, BackgroundProcessor, SharedBackgroundEffect,

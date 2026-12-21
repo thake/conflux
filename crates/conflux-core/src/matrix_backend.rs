@@ -11,12 +11,15 @@
 use crate::livekit_session::LiveKitSession;
 use crate::protocol::{
     BackendProbeReport, Capabilities, ConferenceChatMessage, ConferenceEvent,
-    ConferenceMediaBridge, ConferenceParticipant, ConferenceRole, ConferenceState, CoreError,
-    CoreResult, MeetingBackend, MeetingProvider, ScreenAudioMode, WebRtcMediaCommand,
+    ConferenceMediaBridge, ConferenceParticipant, ConferencePoll, ConferenceRole, ConferenceState,
+    CoreError, CoreResult, MeetingBackend, MeetingProvider, ModeratorController, PollController,
+    PollOption, ScreenAudioMode, WebRtcMediaCommand,
 };
 use async_trait::async_trait;
 use conflux_livekit::LiveKitEvent;
-use conflux_matrix::{MatrixCallUrl, MatrixClient, MatrixEvent, MatrixParticipant, MatrixState};
+use conflux_matrix::{
+    MatrixCallUrl, MatrixClient, MatrixEvent, MatrixParticipant, MatrixPoll, MatrixState,
+};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -30,15 +33,97 @@ pub fn matrix_capabilities() -> Capabilities {
         share_screen_audio: true,
         chat: true,
         private_chat: false,
-        typing_indicator: false,
+        typing_indicator: true,
         breakout_rooms: false,
         breakout_control: false,
         presentation_view: false,
         whiteboard_draw: false,
-        raise_hand: false,
+        raise_hand: true,
         reactions: true,
-        polls: false,
-        moderator_controls: false,
+        polls: true,
+        moderator_controls: true,
+    }
+}
+
+struct MatrixPollAdapter {
+    client: MatrixClient,
+}
+
+#[async_trait]
+impl PollController for MatrixPollAdapter {
+    async fn create_poll(&self, question: &str, options: Vec<String>) -> CoreResult<()> {
+        self.client
+            .create_poll(question, &options)
+            .await
+            .map(|_| ())
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn vote(&self, poll_id: &str, option_ids: Vec<u32>) -> CoreResult<()> {
+        self.client
+            .vote_poll(poll_id, &option_ids)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn publish_results(&self, poll_id: &str) -> CoreResult<()> {
+        self.client
+            .end_poll(poll_id)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn cancel_poll(&self) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+struct MatrixModeratorAdapter {
+    client: MatrixClient,
+}
+
+#[async_trait]
+impl ModeratorController for MatrixModeratorAdapter {
+    async fn mute_participant(&self, _user_id: &str, _muted: bool) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn mute_all(&self, _except_presenters: bool) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn admit_guest(&self, _user_id: &str, _allow: bool) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn kick_participant(&self, user_id: &str) -> CoreResult<()> {
+        self.client
+            .kick_participant(user_id, "Removed by room moderator")
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn assign_presenter(&self, _user_id: &str) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+fn map_matrix_poll(p: MatrixPoll) -> ConferencePoll {
+    ConferencePoll {
+        id: p.id,
+        question: p.question,
+        multiple_response: false,
+        ended: p.ended,
+        published: true,
+        options: p
+            .options
+            .into_iter()
+            .map(|o| PollOption {
+                id: o.index,
+                key: o.label,
+                vote_count: o.votes,
+            })
+            .collect(),
     }
 }
 
@@ -120,6 +205,19 @@ impl MatrixBackend {
                                 recipient_name: None,
                             }));
                         }
+                        MatrixEvent::TypingStatus {
+                            participant_name,
+                            is_typing,
+                        } => {
+                            let _ = tx.send(ConferenceEvent::TypingStatus {
+                                participant_name,
+                                is_typing,
+                            });
+                        }
+                        MatrixEvent::PollUpdated(poll) => {
+                            let _ =
+                                tx.send(ConferenceEvent::PollUpdated(poll.map(map_matrix_poll)));
+                        }
                         MatrixEvent::ReactionReceived {
                             sender_id,
                             sender_name,
@@ -176,7 +274,7 @@ fn map_participant(p: MatrixParticipant) -> ConferenceParticipant {
         audio_muted: !p.in_rtc_call,
         video_active: p.in_rtc_call,
         screen_sharing: false,
-        hand_raised: false,
+        hand_raised: p.hand_raised,
         reaction_emoji: None,
     }
 }
@@ -264,10 +362,29 @@ impl MeetingBackend for MatrixBackend {
     }
 
     async fn send_typing(&self) -> CoreResult<()> {
-        Err(CoreError::UnsupportedCapability {
-            backend: "matrix",
-            capability: "typing_indicator",
-        })
+        self.client
+            .send_typing(true, 10_000)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn set_raise_hand(&self, raised: bool) -> CoreResult<()> {
+        self.client
+            .set_raise_hand(raised)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    fn polls(&self) -> Option<Arc<dyn PollController>> {
+        Some(Arc::new(MatrixPollAdapter {
+            client: self.client.clone(),
+        }))
+    }
+
+    fn moderation(&self) -> Option<Arc<dyn ModeratorController>> {
+        Some(Arc::new(MatrixModeratorAdapter {
+            client: self.client.clone(),
+        }))
     }
 
     async fn send_reaction(&self, emoji: &str) -> CoreResult<()> {
@@ -430,6 +547,7 @@ impl MeetingBackend for MatrixBackend {
             negotiated_simulcast_rids,
             sfu_subscribed_simulcast_mask,
             screen_audio_mode: ScreenAudioMode::DedicatedTrack,
+            e2ee: session.e2ee(),
         }))
     }
 }

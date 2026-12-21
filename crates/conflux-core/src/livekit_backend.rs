@@ -616,6 +616,7 @@ impl MeetingBackend for LiveKitBackend {
         let negotiated_video_codec = session.negotiated_video_codec_rx();
         let negotiated_simulcast_rids = session.negotiated_simulcast_rids_rx();
         let sfu_subscribed_simulcast_mask = session.sfu_subscribed_mask();
+        let e2ee = session.e2ee();
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
 
@@ -823,6 +824,7 @@ impl MeetingBackend for LiveKitBackend {
             negotiated_simulcast_rids,
             sfu_subscribed_simulcast_mask,
             screen_audio_mode: ScreenAudioMode::DedicatedTrack,
+            e2ee,
         }))
     }
 }

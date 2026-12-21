@@ -20,9 +20,36 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JitsiState {
     Connecting,
+    InLobby,
     Connected,
+    Denied(String),
     Left,
     Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JitsiPollOption {
+    pub id: u32,
+    pub label: String,
+    pub votes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JitsiPoll {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<JitsiPollOption>,
+    pub voters: HashMap<String, Vec<bool>>,
+    pub ended: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JitsiBreakoutRoom {
+    pub id: String,
+    pub jid: String,
+    pub name: String,
+    pub is_main: bool,
+    pub participants: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +97,8 @@ pub enum JitsiEvent {
     SenderVideoConstraints {
         ideal_height: u32,
     },
+    PollUpdated(Option<JitsiPoll>),
+    BreakoutRoomsUpdated(Vec<JitsiBreakoutRoom>),
     LocalAudioMuted(bool),
     Error(String),
 }
@@ -79,6 +108,7 @@ pub struct JitsiServerConfig {
     pub domain: String,
     pub muc_domain: String,
     pub ws_url: String,
+    pub stun_urls: Vec<String>,
     pub server_reachable: bool,
 }
 
@@ -109,6 +139,10 @@ struct SharedJitsiState {
     participants: HashMap<String, JitsiParticipant>,
     last_jingle_offer: Option<JingleStanza>,
     pending_source_adds: Vec<JingleStanza>,
+    stun_urls: Vec<String>,
+    lobby_room_jid: Option<String>,
+    active_poll: Option<JitsiPoll>,
+    breakout_rooms: Vec<JitsiBreakoutRoom>,
 }
 
 #[derive(Clone)]
@@ -170,6 +204,18 @@ impl JitsiClient {
 
     pub async fn pending_source_adds(&self) -> Vec<JingleStanza> {
         self.shared.read().await.pending_source_adds.clone()
+    }
+
+    pub async fn stun_urls(&self) -> Vec<String> {
+        self.shared.read().await.stun_urls.clone()
+    }
+
+    pub async fn active_poll(&self) -> Option<JitsiPoll> {
+        self.shared.read().await.active_poll.clone()
+    }
+
+    pub async fn breakout_rooms(&self) -> Vec<JitsiBreakoutRoom> {
+        self.shared.read().await.breakout_rooms.clone()
     }
 
     /// Connects a JVB Colibri WebSocket (`<web-socket url="..."/>` from Jingle transport),
@@ -239,6 +285,7 @@ impl JitsiClient {
         let mut domain = "meet.jitsi".to_string();
         let mut muc_domain = "muc.meet.jitsi".to_string();
         let mut ws_url = parsed.default_ws_url();
+        let mut stun_urls: Vec<String> = Vec::new();
         let mut reachable = false;
 
         if let Ok(resp) = self.http.get(&cfg_url).send().await
@@ -254,6 +301,7 @@ impl JitsiClient {
             } else {
                 muc_domain = format!("conference.{domain}");
             }
+            stun_urls = extract_stun_urls(&body);
             if let Some(w) = extract_js_string(&body, "websocket") {
                 let mut resolved = if w.starts_with("ws://") || w.starts_with("wss://") {
                     w
@@ -285,6 +333,7 @@ impl JitsiClient {
                 domain,
                 muc_domain,
                 ws_url,
+                stun_urls,
                 server_reachable: reachable,
             },
         ))
@@ -323,6 +372,10 @@ impl JitsiClient {
             s.audio_muted = true;
             s.video_muted = true;
             s.hand_raised_ts = None;
+            s.stun_urls = cfg.stun_urls.clone();
+            s.lobby_room_jid = None;
+            s.active_poll = None;
+            s.breakout_rooms.clear();
         }
 
         let mut req = cfg
@@ -619,6 +672,33 @@ impl JitsiClient {
                                     continue;
                                 }
 
+                                if ptype == "error" && nick == lnick {
+                                    // Prosody Lobby (`mod_muc_lobby_rooms`): `<error><registration-required/><lobbyroom>...</lobbyroom></error>`
+                                    let lobby_jid = root
+                                        .descendants()
+                                        .find(|n| n.is_element() && n.tag_name().name() == "lobbyroom")
+                                        .and_then(|n| n.text())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string);
+                                    if let Some(ljid) = lobby_jid {
+                                        let dname = {
+                                            let mut s = shared.write().await;
+                                            s.lobby_room_jid = Some(ljid.clone());
+                                            s.display_name.clone()
+                                        };
+                                        info!(lobby = %ljid, "Jitsi Prosody Lobby required; entering waiting room");
+                                        let pres = build_muc_presence(&ljid, &lnick, &dname, true, true, None);
+                                        let _ = ws_tx_bg.send(pres).await;
+                                        let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::InLobby));
+                                    } else {
+                                        let _ = events_tx.send(JitsiEvent::StateChanged(
+                                            JitsiState::Denied("Entry rejected by Jitsi room".into()),
+                                        ));
+                                    }
+                                    continue;
+                                }
+
                                 if ptype == "unavailable" {
                                     if nick != lnick {
                                         shared.write().await.participants.remove(nick);
@@ -719,27 +799,106 @@ impl JitsiClient {
                                     (s.local_nick.clone(), s.display_name.clone(), sname)
                                 };
 
-                                // Check Jitsi JSON-in-XMPP reactions (`<json-message>`)
+                                // Prosody Lobby admission invite (`<x xmlns='http://jabber.org/protocol/muc#user'><invite .../><password>...</password></x>`)
+                                // or lobby denial (`<decline>`).
+                                if let Some(muc_x) = root.children().find(|n| {
+                                    n.is_element()
+                                        && n.tag_name().name() == "x"
+                                        && n.tag_name().namespace()
+                                            == Some("http://jabber.org/protocol/muc#user")
+                                }) {
+                                    if muc_x
+                                        .children()
+                                        .any(|n| n.is_element() && n.tag_name().name() == "invite")
+                                    {
+                                        let password = muc_x
+                                            .children()
+                                            .find(|n| n.is_element() && n.tag_name().name() == "password")
+                                            .and_then(|n| n.text())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty());
+                                        let (rjid, dname, lnick_now) = {
+                                            let mut s = shared.write().await;
+                                            s.lobby_room_jid = None;
+                                            (s.room_jid.clone(), s.display_name.clone(), s.local_nick.clone())
+                                        };
+                                        info!(room = %rjid, "Admitted from Jitsi Prosody Lobby; joining main room");
+                                        let pres = build_muc_presence_with_password(
+                                            &rjid, &lnick_now, &dname, true, true, None, password,
+                                        );
+                                        let _ = ws_tx_bg.send(pres).await;
+                                        continue;
+                                    }
+                                    if muc_x
+                                        .children()
+                                        .any(|n| n.is_element() && n.tag_name().name() == "decline")
+                                    {
+                                        shared.write().await.lobby_room_jid = None;
+                                        let _ = events_tx.send(JitsiEvent::StateChanged(
+                                            JitsiState::Denied("Host denied entry from Jitsi Lobby".into()),
+                                        ));
+                                        continue;
+                                    }
+                                }
+
+                                // Check Jitsi JSON-in-XMPP payloads (`<json-message>`): reactions, polls, breakout rooms
                                 if let Some(jm) = root
                                     .children()
                                     .find(|n| n.is_element() && n.tag_name().name() == "json-message")
                                     .and_then(|n| n.text())
                                     && let Ok(v) = serde_json::from_str::<serde_json::Value>(jm)
-                                    && v.get("type").and_then(serde_json::Value::as_str)
-                                        == Some("reactions")
-                                    && let Some(arr) =
-                                        v.get("reactions").and_then(serde_json::Value::as_array)
                                 {
-                                    for r in arr {
-                                        if let Some(emoji) = r.as_str().filter(|e| !e.is_empty()) {
-                                            let _ = events_tx.send(JitsiEvent::ReactionReceived {
-                                                sender_nick: sender_nick.clone(),
-                                                sender_name: sender_name.clone(),
-                                                emoji: emoji.to_string(),
-                                            });
+                                    let jtype = v
+                                        .get("type")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("");
+                                    match jtype {
+                                        "reactions" => {
+                                            if let Some(arr) =
+                                                v.get("reactions").and_then(serde_json::Value::as_array)
+                                            {
+                                                for r in arr {
+                                                    if let Some(emoji) = r.as_str().filter(|e| !e.is_empty()) {
+                                                        let _ = events_tx.send(JitsiEvent::ReactionReceived {
+                                                            sender_nick: sender_nick.clone(),
+                                                            sender_name: sender_name.clone(),
+                                                            emoji: emoji.to_string(),
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                            continue;
                                         }
+                                        "new-poll" => {
+                                            if let Some(poll) = parse_jitsi_new_poll(&v) {
+                                                shared.write().await.active_poll = Some(poll.clone());
+                                                let _ = events_tx.send(JitsiEvent::PollUpdated(Some(poll)));
+                                            }
+                                            continue;
+                                        }
+                                        "answer-poll" => {
+                                            let updated = {
+                                                let mut s = shared.write().await;
+                                                apply_jitsi_poll_answer(
+                                                    s.active_poll.as_mut(),
+                                                    &sender_nick,
+                                                    &v,
+                                                )
+                                            };
+                                            if let Some(poll) = updated {
+                                                let _ = events_tx.send(JitsiEvent::PollUpdated(Some(poll)));
+                                            }
+                                            continue;
+                                        }
+                                        "breakout-rooms" => {
+                                            if let Some(rooms) = parse_jitsi_breakout_rooms(&v) {
+                                                shared.write().await.breakout_rooms = rooms.clone();
+                                                let _ = events_tx.send(JitsiEvent::BreakoutRoomsUpdated(rooms));
+                                            }
+                                            continue;
+                                        }
+                                        _ => {}
                                     }
-                                    continue;
                                 }
 
                                 // Standard XEP-0045 `<body>` (groupchat or private `chat`)
@@ -918,6 +1077,156 @@ impl JitsiClient {
         self.send_raw(xml).await
     }
 
+    /// Admits or denies a participant waiting in the Jitsi Prosody Lobby.
+    pub async fn admit_lobby_guest(&self, target_nick: &str, allow: bool) -> Result<()> {
+        let (room_jid, lobby_jid) = {
+            let s = self.shared.read().await;
+            let lobby = s.lobby_room_jid.clone().unwrap_or_else(|| {
+                let room = s.room_jid.split('@').next().unwrap_or("room");
+                format!("{room}@lobby.{}", s.domain)
+            });
+            (s.room_jid.clone(), lobby)
+        };
+        let xml = if allow {
+            format!(
+                "<message to='{}' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><invite to='{}/{}'/></x></message>",
+                xml_escape_attr(&room_jid),
+                xml_escape_attr(&lobby_jid),
+                xml_escape_attr(target_nick)
+            )
+        } else {
+            format!(
+                "<iq id='deny-{}' to='{}' type='set' xmlns='jabber:client'><query xmlns='http://jabber.org/protocol/muc#admin'><item nick='{}' role='none'/></query></iq>",
+                Uuid::new_v4().simple(),
+                xml_escape_attr(&lobby_jid),
+                xml_escape_attr(target_nick)
+            )
+        };
+        self.send_raw(xml).await
+    }
+
+    /// Creates and broadcasts a Jitsi MUC JSON poll (`type: "new-poll"`).
+    pub async fn create_poll(&self, question: &str, options: &[String]) -> Result<JitsiPoll> {
+        let (room_jid, lnick, dname) = {
+            let s = self.shared.read().await;
+            (
+                s.room_jid.clone(),
+                s.local_nick.clone(),
+                s.display_name.clone(),
+            )
+        };
+        let poll_id = Uuid::new_v4().to_string();
+        let answers_json: Vec<serde_json::Value> = options
+            .iter()
+            .map(|o| serde_json::json!({ "name": o }))
+            .collect();
+        let payload = serde_json::json!({
+            "type": "new-poll",
+            "pollId": poll_id,
+            "senderId": lnick,
+            "senderName": dname,
+            "question": question,
+            "answers": answers_json,
+        })
+        .to_string();
+        let xml = format!(
+            "<message to='{}' type='groupchat' xmlns='jabber:client'><json-message xmlns='http://jitsi.org/protocol/json-message'>{}</json-message></message>",
+            xml_escape_attr(&room_jid),
+            xml_esc(&payload)
+        );
+        self.send_raw(xml).await?;
+        let poll = JitsiPoll {
+            id: poll_id,
+            question: question.to_string(),
+            options: options
+                .iter()
+                .enumerate()
+                .map(|(i, label)| JitsiPollOption {
+                    id: i as u32,
+                    label: label.clone(),
+                    votes: 0,
+                })
+                .collect(),
+            voters: HashMap::new(),
+            ended: false,
+        };
+        self.shared.write().await.active_poll = Some(poll.clone());
+        let _ = self
+            .events_tx
+            .send(JitsiEvent::PollUpdated(Some(poll.clone())));
+        Ok(poll)
+    }
+
+    /// Votes in an active Jitsi MUC JSON poll (`type: "answer-poll"`).
+    pub async fn vote_poll(&self, poll_id: &str, option_ids: &[u32]) -> Result<()> {
+        let (room_jid, lnick, num_opts) = {
+            let s = self.shared.read().await;
+            let cnt = s
+                .active_poll
+                .as_ref()
+                .filter(|p| p.id == poll_id)
+                .map(|p| p.options.len())
+                .unwrap_or(0);
+            (s.room_jid.clone(), s.local_nick.clone(), cnt)
+        };
+        let answers: Vec<bool> = (0..num_opts)
+            .map(|i| option_ids.contains(&(i as u32)))
+            .collect();
+        let payload = serde_json::json!({
+            "type": "answer-poll",
+            "id": poll_id,
+            "answers": answers,
+        });
+        let xml = format!(
+            "<message to='{}' type='groupchat' xmlns='jabber:client'><json-message xmlns='http://jitsi.org/protocol/json-message'>{}</json-message></message>",
+            xml_escape_attr(&room_jid),
+            xml_esc(&payload.to_string())
+        );
+        self.send_raw(xml).await?;
+        let updated = {
+            let mut s = self.shared.write().await;
+            apply_jitsi_poll_answer(s.active_poll.as_mut(), &lnick, &payload)
+        };
+        if let Some(p) = updated {
+            let _ = self.events_tx.send(JitsiEvent::PollUpdated(Some(p)));
+        }
+        Ok(())
+    }
+
+    /// Requests creation of a Prosody Jitsi breakout room (`mod_muc_breakout_rooms`).
+    pub async fn create_breakout_room(&self, name: &str) -> Result<()> {
+        let domain = self.shared.read().await.domain.clone();
+        let xml = format!(
+            "<message to='breakout.{}' xmlns='jabber:client'><breakout_rooms xmlns='http://jitsi.org/protocol/breakout_rooms' add='true' subject='{}'/></message>",
+            xml_escape_attr(&domain),
+            xml_escape_attr(name)
+        );
+        self.send_raw(xml).await
+    }
+
+    /// Requests removal of a Prosody Jitsi breakout room.
+    pub async fn remove_breakout_room(&self, room_jid: &str) -> Result<()> {
+        let domain = self.shared.read().await.domain.clone();
+        let xml = format!(
+            "<message to='breakout.{}' xmlns='jabber:client'><breakout_rooms xmlns='http://jitsi.org/protocol/breakout_rooms' remove='true' room_jid='{}'/></message>",
+            xml_escape_attr(&domain),
+            xml_escape_attr(room_jid)
+        );
+        self.send_raw(xml).await
+    }
+
+    /// Returns a joinable Jitsi room URL for a given breakout room JID.
+    pub async fn breakout_room_join_url(&self, room_id: &str) -> Option<String> {
+        let s = self.shared.read().await;
+        let origin = s.url.as_ref().map(|u| u.origin.as_str())?;
+        let room = s
+            .breakout_rooms
+            .iter()
+            .find(|r| r.id == room_id || r.jid == room_id)?;
+        let slug = room.jid.split('@').next().unwrap_or(&room.id);
+        Some(format!("{origin}/{slug}"))
+    }
+
     pub async fn leave(&self) -> Result<()> {
         if let Some(conn) = self.conn.lock().await.take() {
             let (rjid, lnick) = {
@@ -962,13 +1271,40 @@ fn build_muc_presence(
     video_muted: bool,
     hand_raised_ts: Option<i64>,
 ) -> String {
+    build_muc_presence_with_password(
+        room_jid,
+        nick,
+        display_name,
+        audio_muted,
+        video_muted,
+        hand_raised_ts,
+        None,
+    )
+}
+
+fn build_muc_presence_with_password(
+    room_jid: &str,
+    nick: &str,
+    display_name: &str,
+    audio_muted: bool,
+    video_muted: bool,
+    hand_raised_ts: Option<i64>,
+    password: Option<&str>,
+) -> String {
     let hand_el = match hand_raised_ts {
         Some(ts) => format!("<jitsi_participant_raisedHand>{ts}</jitsi_participant_raisedHand>"),
         None => "<jitsi_participant_raisedHand/>".to_string(),
     };
+    let muc_x = match password {
+        Some(pw) => format!(
+            "<x xmlns='http://jabber.org/protocol/muc'><password>{}</password></x>",
+            xml_esc(pw)
+        ),
+        None => "<x xmlns='http://jabber.org/protocol/muc'/>".to_string(),
+    };
     format!(
         "<presence to='{}/{}' xmlns='jabber:client'>\
-         <x xmlns='http://jabber.org/protocol/muc'/>\
+         {muc_x}\
          <c hash='sha-1' node='https://github.com/thake/conflux' ver='conflux1' xmlns='http://jabber.org/protocol/caps'/>\
          <nick xmlns='http://jabber.org/protocol/nick'>{}</nick>\
          <audiomuted>{}</audiomuted>\
@@ -981,6 +1317,133 @@ fn build_muc_presence(
         audio_muted,
         video_muted,
     )
+}
+
+fn extract_stun_urls(js: &str) -> Vec<String> {
+    let Ok(re) = Regex::new(r#"['"](stuns?:[^'"]+)['"]"#) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for cap in re.captures_iter(js) {
+        if let Some(m) = cap.get(1) {
+            let url = m.as_str().trim().to_string();
+            if !url.is_empty() && !out.contains(&url) {
+                out.push(url);
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_jitsi_new_poll(v: &serde_json::Value) -> Option<JitsiPoll> {
+    let id = v
+        .get("pollId")
+        .and_then(serde_json::Value::as_str)?
+        .to_string();
+    let question = v
+        .get("question")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let options = v
+        .get("answers")
+        .and_then(serde_json::Value::as_array)?
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let label = a
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| a.as_str())
+                .unwrap_or("Option")
+                .to_string();
+            JitsiPollOption {
+                id: i as u32,
+                label,
+                votes: 0,
+            }
+        })
+        .collect();
+    Some(JitsiPoll {
+        id,
+        question,
+        options,
+        voters: HashMap::new(),
+        ended: false,
+    })
+}
+
+pub fn apply_jitsi_poll_answer(
+    active: Option<&mut JitsiPoll>,
+    voter_nick: &str,
+    v: &serde_json::Value,
+) -> Option<JitsiPoll> {
+    let poll = active?;
+    let pid = v.get("id").and_then(serde_json::Value::as_str)?;
+    if poll.id != pid {
+        return None;
+    }
+    let answers: Vec<bool> = v
+        .get("answers")
+        .and_then(serde_json::Value::as_array)?
+        .iter()
+        .map(|b| b.as_bool().unwrap_or(false))
+        .collect();
+    poll.voters.insert(voter_nick.to_string(), answers);
+    for (idx, opt) in poll.options.iter_mut().enumerate() {
+        opt.votes = poll
+            .voters
+            .values()
+            .filter(|a| a.get(idx).copied().unwrap_or(false))
+            .count() as u32;
+    }
+    Some(poll.clone())
+}
+
+pub fn parse_jitsi_breakout_rooms(v: &serde_json::Value) -> Option<Vec<JitsiBreakoutRoom>> {
+    let rooms_obj = v.get("rooms").and_then(serde_json::Value::as_object)?;
+    let mut rooms = Vec::new();
+    for (jid, val) in rooms_obj {
+        let id = val
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(jid.as_str())
+            .to_string();
+        let name = val
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Breakout Room")
+            .to_string();
+        let is_main = val
+            .get("isMainRoom")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let participants = val
+            .get("participants")
+            .and_then(serde_json::Value::as_object)
+            .map(|pm| {
+                pm.iter()
+                    .map(|(pjid, pv)| {
+                        let pname = pv
+                            .get("displayName")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(pjid.as_str())
+                            .to_string();
+                        (pjid.clone(), pname)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        rooms.push(JitsiBreakoutRoom {
+            id,
+            jid: jid.clone(),
+            name,
+            is_main,
+            participants,
+        });
+    }
+    rooms.sort_by(|a, b| a.name.cmp(&b.name));
+    Some(rooms)
 }
 
 fn extract_js_string(js: &str, key: &str) -> Option<String> {
@@ -1173,5 +1636,45 @@ mod tests {
             .await
             .expect("mock Colibri WS server did not observe clean close")
             .unwrap();
+    }
+
+    #[test]
+    fn parses_jitsi_muc_polls_and_breakout_rooms() {
+        let new_poll = serde_json::json!({
+            "type": "new-poll",
+            "pollId": "p-1",
+            "question": "Ready?",
+            "answers": [{"name": "Yes"}, {"name": "No"}]
+        });
+        let mut poll = parse_jitsi_new_poll(&new_poll).expect("parse new-poll");
+        assert_eq!(poll.options.len(), 2);
+        let ans = serde_json::json!({
+            "type": "answer-poll",
+            "id": "p-1",
+            "answers": [true, false]
+        });
+        let updated =
+            apply_jitsi_poll_answer(Some(&mut poll), "alice", &ans).expect("apply answer");
+        assert_eq!(updated.options[0].votes, 1);
+        assert_eq!(updated.options[1].votes, 0);
+
+        let br = serde_json::json!({
+            "type": "breakout-rooms",
+            "event": "update",
+            "rooms": {
+                "r1@breakout.meet.jitsi": {
+                    "id": "r1",
+                    "name": "Room Alpha",
+                    "isMainRoom": false,
+                    "participants": {
+                        "u1": { "displayName": "Alice" }
+                    }
+                }
+            }
+        });
+        let rooms = parse_jitsi_breakout_rooms(&br).expect("parse breakout rooms");
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0].name, "Room Alpha");
+        assert_eq!(rooms[0].participants.len(), 1);
     }
 }

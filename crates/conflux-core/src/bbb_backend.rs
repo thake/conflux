@@ -861,6 +861,7 @@ impl BbbBackend {
         let negotiated_video_codec = session.negotiated_video_codec_rx();
         let negotiated_simulcast_rids = session.negotiated_simulcast_rids_rx();
         let sfu_subscribed_simulcast_mask = session.sfu_subscribed_mask();
+        let e2ee = session.e2ee();
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
         let mut lk_events = session.client.subscribe();
         let lk_events_tx = self.events_tx.clone();
@@ -1138,6 +1139,7 @@ impl BbbBackend {
             negotiated_simulcast_rids,
             sfu_subscribed_simulcast_mask,
             screen_audio_mode: ScreenAudioMode::DedicatedTrack,
+            e2ee,
         })
     }
 
@@ -2503,6 +2505,7 @@ impl BbbBackend {
             negotiated_simulcast_rids,
             sfu_subscribed_simulcast_mask,
             screen_audio_mode: ScreenAudioMode::DedicatedTrack,
+            e2ee: None,
         })
     }
 }

@@ -189,10 +189,104 @@ impl Drop for MicLevelMonitor {
     }
 }
 
-/// Plays a short non-blocking sine chime on the chosen speaker (for speaker testing or notifications).
-/// Rate-limited to at most one concurrent/150 ms chime so rapid meeting events never spawn unbounded
-/// OS threads or PipeWire connections.
-pub fn play_chime(speaker_target: Option<&str>, freq_hz: f64, duration_ms: u64, volume: f64) {
+/// A single note in a polyphonic harmonic notification chime.
+#[derive(Debug, Clone, Copy)]
+pub struct ChimeNote {
+    /// Fundamental frequency in Hz.
+    pub freq_hz: f64,
+    /// Start offset from the beginning of the chime in milliseconds.
+    pub start_ms: u64,
+    /// Ringing duration of this note in milliseconds.
+    pub duration_ms: u64,
+    /// Exponential decay time constant in milliseconds.
+    pub decay_ms: f64,
+    /// Relative note gain (`0.0..=1.0`).
+    pub gain: f64,
+}
+
+const CHIME_SAMPLE_RATE: u32 = 48_000;
+
+/// Synthesizes a rich, bright, click-free polyphonic bell/marimba PCM buffer (`48 kHz`, mono `S16LE`).
+///
+/// Each note layers fundamental + harmonic partials (2×, 3×, 4×, 5.04× shimmer) with faster
+/// upper-partial decay, a 5 ms raised-cosine attack, natural exponential decay, and gentle
+/// `tanh` soft-limiting so chimes sound crisp and clearly audible without ever clipping.
+pub fn synthesize_chime_pcm(notes: &[ChimeNote], master_gain: f64) -> Vec<i16> {
+    if notes.is_empty() {
+        return Vec::new();
+    }
+    let total_ms = notes
+        .iter()
+        .map(|n| n.start_ms.saturating_add(n.duration_ms))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(25);
+    let total_samples = ((total_ms as usize) * (CHIME_SAMPLE_RATE as usize)) / 1000;
+    if total_samples == 0 {
+        return Vec::new();
+    }
+
+    let mut mix = vec![0.0f64; total_samples];
+    let sr = CHIME_SAMPLE_RATE as f64;
+    let two_pi = std::f64::consts::TAU;
+
+    for note in notes {
+        let start_idx = ((note.start_ms as usize) * (CHIME_SAMPLE_RATE as usize)) / 1000;
+        let len_samples = ((note.duration_ms as usize) * (CHIME_SAMPLE_RATE as usize)) / 1000;
+        if len_samples == 0 || start_idx >= total_samples {
+            continue;
+        }
+        let end_idx = (start_idx + len_samples).min(total_samples);
+        let attack_s = 0.005;
+        let release_s = 0.015;
+        let dur_s = (end_idx - start_idx) as f64 / sr;
+        let decay_s = (note.decay_ms / 1000.0).max(0.025);
+
+        for (i, slot) in mix[start_idx..end_idx].iter_mut().enumerate() {
+            let t = i as f64 / sr;
+            let attack = if t < attack_s {
+                0.5 * (1.0 - (std::f64::consts::PI * t / attack_s).cos())
+            } else {
+                1.0
+            };
+            let rem = dur_s - t;
+            let release = if rem < release_s {
+                0.5 * (1.0 - (std::f64::consts::PI * rem.max(0.0) / release_s).cos())
+            } else {
+                1.0
+            };
+            let env_base = (-t / decay_s).exp();
+            let env_upper = (-t / (decay_s * 0.45)).exp();
+            let env_shimmer = (-t / (decay_s * 0.22)).exp();
+
+            let w = two_pi * note.freq_hz * t;
+            let sample = (1.00 * w.sin() * env_base
+                + 0.42 * (2.0 * w).sin() * env_upper
+                + 0.20 * (3.0 * w).sin() * env_upper
+                + 0.10 * (4.0 * w).sin() * env_shimmer
+                + 0.06 * (5.04 * w).sin() * env_shimmer)
+                * attack
+                * release
+                * note.gain;
+            *slot += sample;
+        }
+    }
+
+    let gain = master_gain.clamp(0.0, 1.0);
+    mix.into_iter()
+        .map(|s| {
+            // Smooth saturation prevents hard clipping while keeping chimes punchy & full
+            let shaped = (s * gain * 1.15).tanh() * 0.92;
+            (shaped * f64::from(i16::MAX))
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+        })
+        .collect()
+}
+
+/// Plays a non-blocking polyphonic harmonic chime melody on the chosen speaker.
+/// Rate-limited to at most one chime every 150 ms so rapid meeting events never flood audio sinks.
+pub fn play_melody(speaker_target: Option<&str>, notes: &'static [ChimeNote], master_gain: f64) {
     static LAST_CHIME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -204,18 +298,30 @@ pub fn play_chime(speaker_target: Option<&str>, freq_hz: f64, duration_ms: u64, 
     }
     LAST_CHIME_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
 
+    let pcm = synthesize_chime_pcm(notes, master_gain);
+    if pcm.is_empty() {
+        return;
+    }
     let target = speaker_target.map(ToOwned::to_owned);
     std::thread::spawn(move || {
         let pipeline = gst::Pipeline::new();
         let guard = crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-chime");
-        let Ok(src) = gst::ElementFactory::make("audiotestsrc")
-            .property_from_str("wave", "sine")
-            .property("freq", freq_hz)
-            .property("volume", volume)
-            .build()
-        else {
+        let Ok(src_elem) = gst::ElementFactory::make("appsrc").build() else {
             return;
         };
+        let Ok(appsrc) = src_elem.clone().downcast::<gstreamer_app::AppSrc>() else {
+            return;
+        };
+        let caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "S16LE")
+            .field("layout", "interleaved")
+            .field("rate", CHIME_SAMPLE_RATE as i32)
+            .field("channels", 1i32)
+            .build();
+        appsrc.set_caps(Some(&caps));
+        appsrc.set_format(gst::Format::Time);
+        appsrc.set_is_live(false);
+
         let Ok(conv) = gst::ElementFactory::make("audioconvert").build() else {
             return;
         };
@@ -225,20 +331,119 @@ pub fn play_chime(speaker_target: Option<&str>, freq_hz: f64, duration_ms: u64, 
         let Ok(sink) = crate::platform::make_audio_sink(target.as_deref(), true) else {
             return;
         };
-        if pipeline.add_many([&src, &conv, &resamp, &sink]).is_err() {
+        if pipeline
+            .add_many([&src_elem, &conv, &resamp, &sink])
+            .is_err()
+        {
             return;
         }
-        if gst::Element::link_many([&src, &conv, &resamp, &sink]).is_err() {
+        if gst::Element::link_many([&src_elem, &conv, &resamp, &sink]).is_err() {
             return;
         }
+
+        let mut bytes = Vec::with_capacity(pcm.len() * 2);
+        for s in &pcm {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let duration_ns =
+            (pcm.len() as u64).saturating_mul(1_000_000_000) / u64::from(CHIME_SAMPLE_RATE);
+        let mut buf = gst::Buffer::from_slice(bytes);
+        if let Some(buf_mut) = buf.get_mut() {
+            buf_mut.set_pts(gst::ClockTime::ZERO);
+            buf_mut.set_duration(gst::ClockTime::from_nseconds(duration_ns));
+        }
+
         if pipeline.set_state(gst::State::Playing).is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(duration_ms));
+            let _ = appsrc.push_buffer(buf);
+            let _ = appsrc.end_of_stream();
+            if let Some(bus) = pipeline.bus() {
+                let wait_ns = duration_ns.saturating_add(450_000_000);
+                let _ = bus.timed_pop_filtered(
+                    Some(gst::ClockTime::from_nseconds(wait_ns)),
+                    &[gst::MessageType::Eos, gst::MessageType::Error],
+                );
+            } else {
+                std::thread::sleep(std::time::Duration::from_nanos(duration_ns + 80_000_000));
+            }
         }
         drop(guard);
     });
 }
 
-/// Distinct pleasant audio cues for configurable meeting notifications.
+/// Plays a short non-blocking harmonic chime on the chosen speaker (backward-compatible helper).
+pub fn play_chime(speaker_target: Option<&str>, freq_hz: f64, duration_ms: u64, volume: f64) {
+    let notes = [ChimeNote {
+        freq_hz,
+        start_ms: 0,
+        duration_ms: duration_ms.max(120),
+        decay_ms: (duration_ms as f64 * 0.55).max(80.0),
+        gain: 1.0,
+    }];
+    let pcm = synthesize_chime_pcm(&notes, (volume * 2.4).clamp(0.25, 0.72));
+    if pcm.is_empty() {
+        return;
+    }
+    let target = speaker_target.map(ToOwned::to_owned);
+    std::thread::spawn(move || {
+        let pipeline = gst::Pipeline::new();
+        let guard = crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-chime");
+        let Ok(src_elem) = gst::ElementFactory::make("appsrc").build() else {
+            return;
+        };
+        let Ok(appsrc) = src_elem.clone().downcast::<gstreamer_app::AppSrc>() else {
+            return;
+        };
+        let caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "S16LE")
+            .field("layout", "interleaved")
+            .field("rate", CHIME_SAMPLE_RATE as i32)
+            .field("channels", 1i32)
+            .build();
+        appsrc.set_caps(Some(&caps));
+        appsrc.set_format(gst::Format::Time);
+        appsrc.set_is_live(false);
+        let Ok(conv) = gst::ElementFactory::make("audioconvert").build() else {
+            return;
+        };
+        let Ok(resamp) = gst::ElementFactory::make("audioresample").build() else {
+            return;
+        };
+        let Ok(sink) = crate::platform::make_audio_sink(target.as_deref(), true) else {
+            return;
+        };
+        if pipeline
+            .add_many([&src_elem, &conv, &resamp, &sink])
+            .is_err()
+            || gst::Element::link_many([&src_elem, &conv, &resamp, &sink]).is_err()
+        {
+            return;
+        }
+        let mut bytes = Vec::with_capacity(pcm.len() * 2);
+        for s in &pcm {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let duration_ns =
+            (pcm.len() as u64).saturating_mul(1_000_000_000) / u64::from(CHIME_SAMPLE_RATE);
+        let mut buf = gst::Buffer::from_slice(bytes);
+        if let Some(buf_mut) = buf.get_mut() {
+            buf_mut.set_pts(gst::ClockTime::ZERO);
+            buf_mut.set_duration(gst::ClockTime::from_nseconds(duration_ns));
+        }
+        if pipeline.set_state(gst::State::Playing).is_ok() {
+            let _ = appsrc.push_buffer(buf);
+            let _ = appsrc.end_of_stream();
+            if let Some(bus) = pipeline.bus() {
+                let _ = bus.timed_pop_filtered(
+                    Some(gst::ClockTime::from_nseconds(duration_ns + 400_000_000)),
+                    &[gst::MessageType::Eos, gst::MessageType::Error],
+                );
+            }
+        }
+        drop(guard);
+    });
+}
+
+/// Distinct pleasant harmonic audio cues for configurable meeting notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationSound {
     Chat,
@@ -249,25 +454,228 @@ pub enum NotificationSound {
     ConnectionAlert,
 }
 
-/// Plays a short pleasant test chime on the selected speaker.
+const TEST_CHIME_NOTES: &[ChimeNote] = &[
+    ChimeNote {
+        freq_hz: 587.33,
+        start_ms: 0,
+        duration_ms: 280,
+        decay_ms: 170.0,
+        gain: 0.85,
+    }, // D5
+    ChimeNote {
+        freq_hz: 739.99,
+        start_ms: 85,
+        duration_ms: 300,
+        decay_ms: 185.0,
+        gain: 0.90,
+    }, // F#5
+    ChimeNote {
+        freq_hz: 880.00,
+        start_ms: 170,
+        duration_ms: 340,
+        decay_ms: 210.0,
+        gain: 0.95,
+    }, // A5
+    ChimeNote {
+        freq_hz: 1174.66,
+        start_ms: 255,
+        duration_ms: 380,
+        decay_ms: 240.0,
+        gain: 1.0,
+    }, // D6
+];
+
+const CHAT_NOTES: &[ChimeNote] = &[
+    ChimeNote {
+        freq_hz: 659.25,
+        start_ms: 0,
+        duration_ms: 170,
+        decay_ms: 95.0,
+        gain: 0.92,
+    }, // E5
+    ChimeNote {
+        freq_hz: 987.77,
+        start_ms: 75,
+        duration_ms: 240,
+        decay_ms: 145.0,
+        gain: 1.0,
+    }, // B5
+];
+
+const JOIN_NOTES: &[ChimeNote] = &[
+    ChimeNote {
+        freq_hz: 523.25,
+        start_ms: 0,
+        duration_ms: 220,
+        decay_ms: 130.0,
+        gain: 0.85,
+    }, // C5
+    ChimeNote {
+        freq_hz: 659.25,
+        start_ms: 80,
+        duration_ms: 240,
+        decay_ms: 145.0,
+        gain: 0.92,
+    }, // E5
+    ChimeNote {
+        freq_hz: 783.99,
+        start_ms: 160,
+        duration_ms: 300,
+        decay_ms: 185.0,
+        gain: 1.0,
+    }, // G5
+];
+
+const LEAVE_NOTES: &[ChimeNote] = &[
+    ChimeNote {
+        freq_hz: 783.99,
+        start_ms: 0,
+        duration_ms: 190,
+        decay_ms: 115.0,
+        gain: 0.90,
+    }, // G5
+    ChimeNote {
+        freq_hz: 587.33,
+        start_ms: 95,
+        duration_ms: 260,
+        decay_ms: 160.0,
+        gain: 0.92,
+    }, // D5
+];
+
+const HAND_RAISED_NOTES: &[ChimeNote] = &[
+    ChimeNote {
+        freq_hz: 880.00,
+        start_ms: 0,
+        duration_ms: 210,
+        decay_ms: 120.0,
+        gain: 0.95,
+    }, // A5
+    ChimeNote {
+        freq_hz: 1318.51,
+        start_ms: 90,
+        duration_ms: 310,
+        decay_ms: 185.0,
+        gain: 1.0,
+    }, // E6
+];
+
+const LOBBY_ADMITTED_NOTES: &[ChimeNote] = &[
+    ChimeNote {
+        freq_hz: 739.99,
+        start_ms: 0,
+        duration_ms: 220,
+        decay_ms: 135.0,
+        gain: 0.88,
+    }, // F#5
+    ChimeNote {
+        freq_hz: 932.33,
+        start_ms: 90,
+        duration_ms: 250,
+        decay_ms: 155.0,
+        gain: 0.94,
+    }, // A#5
+    ChimeNote {
+        freq_hz: 1108.73,
+        start_ms: 180,
+        duration_ms: 340,
+        decay_ms: 210.0,
+        gain: 1.0,
+    }, // C#6
+];
+
+const CONNECTION_ALERT_NOTES: &[ChimeNote] = &[
+    ChimeNote {
+        freq_hz: 587.33,
+        start_ms: 0,
+        duration_ms: 190,
+        decay_ms: 110.0,
+        gain: 0.95,
+    }, // D5
+    ChimeNote {
+        freq_hz: 440.00,
+        start_ms: 140,
+        duration_ms: 280,
+        decay_ms: 165.0,
+        gain: 1.0,
+    }, // A4
+];
+
+/// Returns the musical motif notes and master gain for a [`NotificationSound`].
+pub fn notification_sound_notes(cue: NotificationSound) -> (&'static [ChimeNote], f64) {
+    match cue {
+        NotificationSound::Chat => (CHAT_NOTES, 0.56),
+        NotificationSound::ParticipantJoined => (JOIN_NOTES, 0.52),
+        NotificationSound::ParticipantLeft => (LEAVE_NOTES, 0.48),
+        NotificationSound::HandRaised => (HAND_RAISED_NOTES, 0.58),
+        NotificationSound::LobbyAdmitted => (LOBBY_ADMITTED_NOTES, 0.60),
+        NotificationSound::ConnectionAlert => (CONNECTION_ALERT_NOTES, 0.62),
+    }
+}
+
+/// Plays a rich, bright harmonic arpeggio test chime on the selected speaker.
 pub fn play_test_chime(speaker_target: Option<&str>) {
-    play_chime(speaker_target, 587.33, 260, 0.20);
+    play_melody(speaker_target, TEST_CHIME_NOTES, 0.62);
 }
 
-/// Plays a subtle notification chime (e.g. lobby admission or unfocused chat message).
+/// Plays a crisp, bright notification chime (e.g. lobby admission or unfocused chat message).
 pub fn play_notification_chime(speaker_target: Option<&str>) {
-    play_chime(speaker_target, 783.99, 160, 0.12);
+    play_melody(speaker_target, CHAT_NOTES, 0.56);
 }
 
-/// Plays a distinct non-intrusive audio cue for a specific meeting notification event.
+/// Plays a distinct, rich harmonic audio cue for a specific meeting notification event.
 pub fn play_sound_cue(speaker_target: Option<&str>, cue: NotificationSound) {
-    let (freq, ms, vol) = match cue {
-        NotificationSound::Chat => (783.99, 130, 0.12), // G5 crisp pop
-        NotificationSound::ParticipantJoined => (659.25, 150, 0.11), // E5 gentle rise
-        NotificationSound::ParticipantLeft => (440.00, 140, 0.10), // A4 soft fall
-        NotificationSound::HandRaised => (880.00, 170, 0.13), // A5 clear bell
-        NotificationSound::LobbyAdmitted => (740.00, 210, 0.15), // F#5 welcome chime
-        NotificationSound::ConnectionAlert => (392.00, 220, 0.14), // G4 low alert
-    };
-    play_chime(speaker_target, freq, ms, vol);
+    let (notes, gain) = notification_sound_notes(cue);
+    play_melody(speaker_target, notes, gain);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthesize_notification_chimes_produce_rich_click_free_pcm() {
+        let cues = [
+            NotificationSound::Chat,
+            NotificationSound::ParticipantJoined,
+            NotificationSound::ParticipantLeft,
+            NotificationSound::HandRaised,
+            NotificationSound::LobbyAdmitted,
+            NotificationSound::ConnectionAlert,
+        ];
+        for cue in cues {
+            let (notes, gain) = notification_sound_notes(cue);
+            let pcm = synthesize_chime_pcm(notes, gain);
+            assert!(
+                pcm.len() >= 10_000,
+                "chime {cue:?} too short ({} samples)",
+                pcm.len()
+            );
+            // Smooth attack/release guarantees near-zero boundary samples (zero click)
+            assert!(pcm[0].abs() < 64, "click at start of {cue:?}: {}", pcm[0]);
+            assert!(
+                pcm[pcm.len() - 1].abs() < 64,
+                "click at end of {cue:?}: {}",
+                pcm[pcm.len() - 1]
+            );
+            let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            let rms = (pcm
+                .iter()
+                .map(|s| f64::from(*s) * f64::from(*s))
+                .sum::<f64>()
+                / pcm.len() as f64)
+                .sqrt();
+            // Must be clearly audible (ramped-up peak & RMS) yet never hard-clip at i16::MAX
+            assert!(
+                peak > 10_000 && peak < 32_000,
+                "unexpected peak for {cue:?}: {peak}"
+            );
+            assert!(
+                rms > 2_000.0,
+                "chime {cue:?} still too quiet (rms={rms:.1})"
+            );
+        }
+        let test_pcm = synthesize_chime_pcm(TEST_CHIME_NOTES, 0.62);
+        assert!(test_pcm.len() > 25_000);
+    }
 }

@@ -3,10 +3,13 @@
 use crate::protocol::{
     BackendProbeReport, Capabilities, ConferenceChatMessage, ConferenceEvent,
     ConferenceParticipant, ConferenceRole, ConferenceState, CoreError, CoreResult, MeetingBackend,
-    MeetingProvider,
+    MeetingProvider, ModeratorController,
 };
 use async_trait::async_trait;
-use conflux_sfb::{MeetingClient, MeetingEvent, MeetingState, MeetingUrl, ParticipantRole};
+use conflux_sfb::{
+    MeetingClient, MeetingEvent, MeetingState, MeetingUrl, ParticipantRole, SfbModerationHandle,
+};
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
 pub fn sfb_capabilities() -> Capabilities {
@@ -25,7 +28,7 @@ pub fn sfb_capabilities() -> Capabilities {
         raise_hand: false,
         reactions: false,
         polls: false,
-        moderator_controls: false,
+        moderator_controls: true,
     }
 }
 
@@ -89,6 +92,48 @@ impl MeetingProvider for SfbProvider {
 
     fn create_backend(&self) -> CoreResult<Box<dyn MeetingBackend>> {
         Ok(Box::new(SfbBackend::new()?))
+    }
+}
+
+struct SfbModeratorAdapter {
+    handle: SfbModerationHandle,
+}
+
+#[async_trait]
+impl ModeratorController for SfbModeratorAdapter {
+    async fn mute_participant(&self, user_id: &str, muted: bool) -> CoreResult<()> {
+        self.handle
+            .mute_participant(user_id, muted)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn mute_all(&self, _except_presenters: bool) -> CoreResult<()> {
+        self.handle
+            .mute_all()
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn admit_guest(&self, user_id: &str, allow: bool) -> CoreResult<()> {
+        self.handle
+            .admit_lobby_guest(user_id, allow)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn kick_participant(&self, user_id: &str) -> CoreResult<()> {
+        self.handle
+            .eject_participant(user_id)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn assign_presenter(&self, user_id: &str) -> CoreResult<()> {
+        self.handle
+            .promote_participant(user_id)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
     }
 }
 
@@ -323,5 +368,11 @@ impl MeetingBackend for SfbBackend {
             .leave()
             .await
             .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    fn moderation(&self) -> Option<Arc<dyn ModeratorController>> {
+        Some(Arc::new(SfbModeratorAdapter {
+            handle: self.client.moderation_handle(),
+        }))
     }
 }

@@ -1,20 +1,24 @@
 # Conflux (Rust + GTK4)
 
-Native multi-protocol video conferencing client for Linux (with cross-platform macOS/Windows media backends) supporting **BigBlueButton 3.0+ (`bbb-webrtc-sfu`)**, **BigBlueButton 4.0+ (LiveKit)**, **Standalone LiveKit**, **Cisco Meeting Server (Web Bridge 3)**, and **Skype for Business Server 2019** (`https://meet.<domain>/...`) natively without a browser, VM, or Wine.
+Native multi-protocol video conferencing client for Linux (with cross-platform macOS/Windows media backends) supporting **BigBlueButton 3.0+ (`bbb-webrtc-sfu`)**, **BigBlueButton 4.0+ (LiveKit)**, **Standalone LiveKit**, **Cisco Meeting Server (Web Bridge 3)**, **Jitsi Meet (XMPP/Jingle/JVB)**, **MatrixRTC / Element Call**, and **Skype for Business Server 2019** (`https://meet.<domain>/...`) natively without a browser, VM, or Wine.
 
-> **Feature Support & End-to-End Test Matrix:** See [docs/TEST_MATRIX.md](docs/TEST_MATRIX.md) for the complete 5-protocol feature, live interop, and fault-resilience verification matrix (every supported feature backed by automated and/or live Docker E2E tests).
+> **Feature Support & End-to-End Test Matrix:** See [docs/TEST_MATRIX.md](docs/TEST_MATRIX.md) for the complete 7-protocol feature, quality-scaling, live interop, and fault-resilience verification matrix (every supported feature backed by automated and/or live Docker E2E tests).
 
 ## UI Overview
 
-`conflux` (`crates/conflux-ui`) is a native GTK4 desktop application styled around a dark, distraction-free meeting stage with a pre-join "Green Room", 5 switchable layouts, multi-pin spotlight, dual-monitor screen share pop-out, AI background blur & virtual backgrounds, and an icon-first control dock.
+`conflux` (`crates/conflux-ui`) is a native GTK4 desktop application styled around a dark, distraction-free meeting stage with a pre-join "Green Room", saved & recent rooms with `#tag` quick search and per-host display-name recall, SFrame AES-128-GCM end-to-end encryption, a toggleable Live Diagnostics HUD (`Ctrl+Shift+I`), 5 switchable layouts, multi-pin spotlight, dual-monitor screen share pop-out, AI background blur & virtual backgrounds, DeepFilterNet3 AI Studio audio DSP, and an icon-first control dock.
 
-### Pre-Join "Green Room" & Lobby
+### Pre-Join "Green Room", Saved Rooms & Lobby
 
-Verify your camera and microphone before entering, or wait cleanly in the lobby until admitted.
+Verify your camera (with live blur/virtual background preview) and microphone level meter before entering, pick from **Saved Rooms** (custom names + clickable `#tags`) or **Recent Rooms** via the **Quick Search** box with automatic **per-host display-name recall**, optionally set an **E2EE room passphrase**, or wait cleanly in the lobby until admitted.
 
-| Pre-Join ("Green Room") | Lobby Waiting Screen |
+| Pre-Join ("Green Room" & Rooms Browser) | Save Conference Room Dialog |
 | :---: | :---: |
-| ![Join Screen](docs/screenshots/01_join_screen.png) | ![Lobby Screen](docs/screenshots/02_lobby_screen.png) |
+| ![Join Screen](docs/screenshots/01_join_screen.png) | ![Save Room Dialog](docs/screenshots/14_save_room_dialog.png) |
+
+| Lobby Waiting Screen | Live Diagnostics HUD (`Ctrl+Shift+I`) & E2EE Padlock |
+| :---: | :---: |
+| ![Lobby Screen](docs/screenshots/02_lobby_screen.png) | ![Diagnostics HUD & E2EE](docs/screenshots/15_diagnostics_hud_e2ee.png) |
 
 ### Meeting Layouts & View Modes
 
@@ -39,17 +43,21 @@ Switch layouts at any time from the HeaderBar **View** menu (`F11` toggles fulls
 | :---: | :---: |
 | ![Focus Mode](docs/screenshots/07_meeting_focus.png) | ![People List](docs/screenshots/08_meeting_people.png) |
 
-### Settings Dialog & Virtual Backgrounds
+### Settings Dialog (Audio & Video, Virtual Backgrounds, Shortcuts & Notifications)
 
-Configure audio/video devices (with live mic meter, speaker chime, and camera preview), real-time AI background blur / virtual backgrounds, and breakout room defaults from the dedicated **Settings** dialog.
+Configure audio/video devices (with DeepFilterNet3 AI Studio noise suppression, GPU acceleration toggle, outbound camera resolution & simulcast, live mic meter, and rich harmonic speaker chime), real-time AI background blur / virtual backgrounds, breakout defaults, industry-standard configurable keyboard shortcuts, and per-event sound & desktop notifications from the dedicated **Settings** dialog.
 
 | Settings — Audio & Video | Settings — Virtual Background & Blur |
 | :---: | :---: |
 | ![Settings Audio & Video](docs/screenshots/09_settings_audio_video.png) | ![Settings Background](docs/screenshots/10_settings_background.png) |
 
-### BigBlueButton 3.0 / 4.0 Capabilities (Whiteboard, Breakouts & Live Polls)
+| Settings — Keyboard Shortcuts | Settings — Sound & Desktop Notifications |
+| :---: | :---: |
+| ![Settings Shortcuts](docs/screenshots/16_settings_shortcuts.png) | ![Settings Notifications](docs/screenshots/17_settings_notifications.png) |
 
-Capability-driven controls automatically appear for BigBlueButton meetings: read-only presentation & whiteboard slides (with zoom & hide-whiteboard option), interactive **Breakout Rooms** with live countdowns and a top-left **Return to Lobby** overlay, **Raise Hand** on the primary dock, and **Live Polls**.
+### Protocol Collaboration (Interactive Whiteboard, Breakouts, Live Polls & Moderation)
+
+Capability-driven controls automatically appear based on the connected protocol (BigBlueButton 3.0/4.0, Jitsi Meet, MatrixRTC / Element Call, LiveKit, CMS, SfB): interactive `tldraw` whiteboard presentation & drawing bar, **Breakout Rooms** with live countdowns and **Return to Lobby**, **Raise Hand** & **Quick Reactions**, **Private 1:1 Chat**, **Moderator Controls**, and **Live Polls**.
 
 | Whiteboard & Breakouts Drawer | Live Polls Drawer |
 | :---: | :---: |
@@ -57,18 +65,18 @@ Capability-driven controls automatically appear for BigBlueButton meetings: read
 
 ### Presenter Mode (Simultaneous Webcam + Screen Share & Presenter Companion)
 
-Conflux keeps your webcam live while sharing your screen across **all 5 protocols** (BBB 3.0 SFU, BBB 4.0 LiveKit, Standalone LiveKit, Cisco Meeting Server, and SfB 2019), and opens a compact dark **Presenter Companion** window (`Strip` or `Speaker` mode) showing live remote participant camera feeds alongside quick **Mic**, **Camera**, **Unread Chat**, and **Stop Sharing** controls.
+Conflux keeps your webcam live while sharing your screen across **all 7 protocols** (including dedicated or mixed **Screen Share Audio** that keeps playing even while your microphone is muted), and opens a compact dark **Presenter Companion** window (`Strip` or `Speaker` mode) showing live remote participant camera feeds alongside quick **Mic**, **Camera**, **Screen Audio**, **Unread Chat**, and **Stop Sharing** controls.
 
 ![Presenter Companion Window](docs/screenshots/13_presenter_companion.png)
 
 ### Controls & Header Bar
 
-- **HeaderBar:** Settings dialog button, **View** layout menu (shown only during active meetings), compact protocol & transport badge (e.g. `BBB v4.0.3 · LiveKit`), breakout room countdown pill (when in a breakout), and a live call duration pill (`MM:SS`) with connection/ICE diagnostics on hover.
-- **Floating Round Control Dock:** Translucent glass controls overlaid at the bottom-center of the stage (auto-hiding after 4 seconds of pointer inactivity) for **Return to Lobby** (when inside a breakout room), **Mic**, **Camera**, **Share Screen** (Wayland `xdg-desktop-portal`), **Raise Hand** (when supported), **Chat** drawer toggle (with unread count badge), **More (`⋮`)** menu (Audio mute, Presenter View, People, Breakouts, Polls), and **Leave**.
-- **Stage Overlay:** Top-right icon-only **Fullscreen** toggle (`F11`).
-- **Clean Disconnect:** Closing the window or sending `SIGINT`/`SIGTERM` cleanly leaves the conference (including LiveKit `LeaveRequest` and SFU `stop`) so no ghost participants remain.
+- **HeaderBar:** Settings dialog button, **View** layout menu (including **Network & Media Stats `Ctrl+Shift+I`**), compact protocol & transport badge (e.g. `BBB v4.0.3 · LiveKit` or `MatrixRTC · LiveKit`), emerald **`🔒 E2EE · AES-128-GCM`** padlock badge when end-to-end encryption is active, breakout room countdown pill (when in a breakout), and a live call duration pill (`MM:SS`) with connection/ICE/E2EE stats on click.
+- **Floating Round Control Dock:** Translucent glass controls overlaid at the bottom-center of the stage (auto-hiding after 4 seconds of pointer inactivity) for **Return to Lobby** (when inside a breakout room), **Mic**, **Camera**, **Share Screen** (Wayland `xdg-desktop-portal`), **Raise Hand** & **Quick Reactions** (when supported), **Chat** drawer toggle (with unread count badge), **More (`⋮`)** menu (Audio mute, Presenter View, People, Breakouts, Polls), and **Leave**.
+- **Stage Overlay:** Top-right icon-only **Fullscreen** toggle (`F11`) and toggleable top-left translucent **Diagnostics HUD** (`Ctrl+Shift+I`).
+- **Clean Disconnect:** Closing the window or sending `SIGINT`/`SIGTERM` cleanly leaves the conference (including LiveKit `LeaveRequest`, MatrixRTC `call.member` clear, Jitsi MUC leave, and SFU `stop`) so no ghost participants remain.
 
-> **Updating Screenshots:** All 13 screenshots in `docs/screenshots/` are generated deterministically by the headless GTK4 snapshot test:
+> **Updating Screenshots:** All 17 screenshots in `docs/screenshots/` are generated deterministically by the headless GTK4 snapshot test:
 > ```bash
 > CONFLUX_UI_SNAPSHOT_DIR="$PWD/docs/screenshots" cargo test -p conflux-ui --test ui_snapshots
 > ```

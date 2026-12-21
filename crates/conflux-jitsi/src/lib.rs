@@ -7,8 +7,10 @@ pub mod jingle;
 pub mod url;
 
 pub use client::{
-    JitsiChatMessage, JitsiClient, JitsiEvent, JitsiParticipant, JitsiServerConfig, JitsiState,
-    build_colibri_receiver_constraints, parse_colibri_sender_constraints, snap_jvb_height,
+    JitsiBreakoutRoom, JitsiChatMessage, JitsiClient, JitsiEvent, JitsiParticipant, JitsiPoll,
+    JitsiPollOption, JitsiServerConfig, JitsiState, apply_jitsi_poll_answer,
+    build_colibri_receiver_constraints, parse_colibri_sender_constraints,
+    parse_jitsi_breakout_rooms, parse_jitsi_new_poll, snap_jvb_height,
 };
 pub use error::{JitsiError, Result};
 pub use jingle::{
