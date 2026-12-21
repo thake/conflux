@@ -1,6 +1,64 @@
 use gtk4::gdk;
 use gtk4::prelude::*;
-use gtk4::{Box as GtkBox, Button, CssProvider, Image, Label, Orientation, Overlay};
+use gtk4::{Box as GtkBox, Button, CssProvider, Image, Label, Orientation, Overlay, Window};
+
+/// Application visual theme mode.
+///
+/// `Auto` (default — Zoom / Teams v2 industry standard) follows the desktop OS theme on Pre-Join,
+/// Lobby, and Settings while switching the entire active meeting window (HeaderBar, stage,
+/// sidebars, and popovers) into a unified dark call shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppearanceMode {
+    Auto,
+    Dark,
+    Light,
+}
+
+impl AppearanceMode {
+    pub(crate) fn from_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "light" => Self::Light,
+            "auto" | "system" => Self::Auto,
+            _ => Self::Dark,
+        }
+    }
+
+    pub(crate) fn as_key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+}
+
+fn detect_system_dark() -> bool {
+    std::env::var("GTK_THEME")
+        .map(|v| v.to_ascii_lowercase().contains("dark"))
+        .unwrap_or(false)
+}
+
+/// Applies the selected [`AppearanceMode`] globally to GTK4 and synchronizes `.conflux-dark` /
+/// `.conflux-light` classes on every top-level window.
+pub(crate) fn apply_appearance(mode: AppearanceMode, in_meeting: bool, windows: &[&Window]) {
+    let use_dark = match mode {
+        AppearanceMode::Auto => in_meeting || detect_system_dark(),
+        AppearanceMode::Dark => true,
+        AppearanceMode::Light => false,
+    };
+    if let Some(settings) = gtk4::Settings::default() {
+        settings.set_gtk_application_prefer_dark_theme(use_dark);
+    }
+    for win in windows {
+        if use_dark {
+            win.remove_css_class("conflux-light");
+            win.add_css_class("conflux-dark");
+        } else {
+            win.remove_css_class("conflux-dark");
+            win.add_css_class("conflux-light");
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DockStyle {
@@ -24,8 +82,136 @@ pub(crate) fn load_app_css() {
     provider.load_from_string(
         r#"
         .meeting-stage {
-            background-color: #18181b;
+            background-color: #14151b;
             border-radius: 10px;
+        }
+        window.conflux-dark {
+            background-color: #121318;
+            color: #f4f4f5;
+        }
+        window.conflux-dark headerbar {
+            background-image: none;
+            background-color: #1b1d24;
+            color: #f4f4f5;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+            box-shadow: none;
+        }
+        window.conflux-dark .meeting-root {
+            background-color: #121318;
+        }
+        window.conflux-dark paned > separator {
+            background-color: rgba(255, 255, 255, 0.08);
+            min-width: 1px;
+            min-height: 1px;
+        }
+        window.conflux-dark .sidebar-drawer {
+            background-color: #1b1d24;
+            border-radius: 10px;
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            padding: 10px;
+        }
+        window.conflux-dark .chat-list,
+        window.conflux-dark .participants-list,
+        window.conflux-dark listview,
+        window.conflux-dark listbox {
+            background-color: transparent;
+            color: #f4f4f5;
+        }
+        window.conflux-dark .chat-list row,
+        window.conflux-dark .participants-list row {
+            background-color: transparent;
+        }
+        window.conflux-dark .join-card {
+            background-color: #1b1d24;
+            border: 1px solid rgba(255, 255, 255, 0.09);
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+        }
+        window.conflux-dark .poll-card {
+            background-color: #232630;
+            border: 1px solid rgba(255, 255, 255, 0.09);
+        }
+        window.conflux-dark .chat-bubble-remote {
+            background-color: #252833;
+            color: #f4f4f5;
+        }
+        window.conflux-dark .chat-bubble-self {
+            background-color: rgba(37, 99, 235, 0.28);
+            border: 1px solid rgba(96, 165, 250, 0.26);
+            color: #f4f4f5;
+        }
+        window.conflux-dark .chat-input-box {
+            background-color: #232630;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+        }
+        window.conflux-dark .chat-input-box textview,
+        window.conflux-dark .chat-input-box textview text {
+            background-color: transparent;
+            color: #f4f4f5;
+        }
+        window.conflux-dark .protocol-badge {
+            background-color: rgba(59, 130, 246, 0.20);
+            border-color: rgba(96, 165, 250, 0.36);
+            color: #93c5fd;
+        }
+        window.conflux-dark .e2ee-badge {
+            background-color: rgba(22, 163, 74, 0.20);
+            color: #4ade80;
+            border-color: rgba(74, 222, 128, 0.42);
+        }
+        window.conflux-dark .e2ee-hint-active {
+            color: #4ade80;
+        }
+        window.conflux-dark .room-row {
+            background-color: #232630;
+            border: 1px solid rgba(255, 255, 255, 0.09);
+        }
+        window.conflux-dark .room-row:hover {
+            background-color: rgba(59, 130, 246, 0.16);
+            border-color: rgba(96, 165, 250, 0.42);
+        }
+        window.conflux-dark .room-tag-chip {
+            background-color: rgba(59, 130, 246, 0.20);
+            color: #93c5fd;
+            border-color: rgba(96, 165, 250, 0.34);
+        }
+        window.conflux-dark .room-tag-chip:hover {
+            background-color: rgba(59, 130, 246, 0.34);
+        }
+        window.conflux-dark .host-name-hint {
+            color: #60a5fa;
+        }
+        window.conflux-dark .status-pill {
+            background-color: rgba(255, 255, 255, 0.08);
+            color: #f4f4f5;
+        }
+        window.conflux-dark label link {
+            color: #60a5fa;
+        }
+        window.conflux-dark label link:hover {
+            color: #93c5fd;
+        }
+        window.conflux-dark .dim-label {
+            color: #a1a1aa;
+        }
+        window.conflux-dark .prejoin-mic-bar trough {
+            background-color: rgba(255, 255, 255, 0.12);
+        }
+        window.conflux-light .prejoin-controls .dock-btn {
+            background-color: #ffffff;
+            color: #1f2937;
+            border: 1px solid rgba(15, 23, 42, 0.16);
+            box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+        }
+        window.conflux-light .prejoin-controls .dock-btn:hover {
+            background-color: #f3f4f6;
+        }
+        window.conflux-light .prejoin-controls .dock-btn-danger {
+            background-color: #dc2626;
+            color: #ffffff;
+            border-color: #b91c1c;
+        }
+        window.conflux-light .prejoin-controls .dock-btn-danger:hover {
+            background-color: #b91c1c;
         }
         headerbar.compact-header {
             min-height: 28px;

@@ -209,5 +209,9 @@
   "rooms.field_tags_placeholder": "bijv. team, daily, bbb",
   "rooms.save_btn": "Ruimte opslaan",
   "rooms.cancel_btn": "Annuleren",
-  "rooms.host_name_recalled": "Weergavenaam hersteld voor {host}"
+  "rooms.host_name_recalled": "Weergavenaam hersteld voor {host}",
+  "settings.appearance": "Weergave",
+  "settings.appearance_dark": "Donker (Aanbevolen)",
+  "settings.appearance_light": "Licht",
+  "settings.appearance_system": "Systeem + Donkere gesprekken"
 }

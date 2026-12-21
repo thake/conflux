@@ -209,5 +209,9 @@
   "rooms.field_tags_placeholder": "ej. equipo, daily, bbb",
   "rooms.save_btn": "Guardar sala",
   "rooms.cancel_btn": "Cancelar",
-  "rooms.host_name_recalled": "Nombre recuperado para {host}"
+  "rooms.host_name_recalled": "Nombre recuperado para {host}",
+  "settings.appearance": "Apariencia",
+  "settings.appearance_dark": "Oscuro (Recomendado)",
+  "settings.appearance_light": "Claro",
+  "settings.appearance_system": "Sistema + Llamadas oscuras"
 }

@@ -209,5 +209,9 @@
   "rooms.field_tags_placeholder": "z. B. team, daily, bbb",
   "rooms.save_btn": "Raum speichern",
   "rooms.cancel_btn": "Abbrechen",
-  "rooms.host_name_recalled": "Anzeigename für {host} übernommen"
+  "rooms.host_name_recalled": "Anzeigename für {host} übernommen",
+  "settings.appearance": "Erscheinungsbild",
+  "settings.appearance_dark": "Dunkel (Empfohlen)",
+  "settings.appearance_light": "Hell",
+  "settings.appearance_system": "Systemdesign + Dunkle Calls"
 }

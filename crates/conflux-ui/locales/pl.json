@@ -209,5 +209,9 @@
   "rooms.field_tags_placeholder": "np. zespół, daily, bbb",
   "rooms.save_btn": "Zapisz pokój",
   "rooms.cancel_btn": "Anuluj",
-  "rooms.host_name_recalled": "Przywrócono nazwę dla {host}"
+  "rooms.host_name_recalled": "Przywrócono nazwę dla {host}",
+  "settings.appearance": "Wygląd",
+  "settings.appearance_dark": "Ciemny (Zalecany)",
+  "settings.appearance_light": "Jasny",
+  "settings.appearance_system": "System + Ciemne połączenia"
 }

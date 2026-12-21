@@ -24,8 +24,8 @@ use crate::state::{
     hot_switch_audio_devices, hot_switch_camera_device,
 };
 use crate::theme::{
-    DockStyle, StatusKind, load_app_css, set_dock_btn_state, set_header_status,
-    set_self_pip_speaking,
+    AppearanceMode, DockStyle, StatusKind, apply_appearance, load_app_css, set_dock_btn_state,
+    set_header_status, set_self_pip_speaking,
 };
 use conflux_core::{
     BreakoutController, ConferenceEvent, ConferenceState, CreateBreakoutRoomsRequest,
@@ -226,7 +226,7 @@ pub fn build_ui(
     let (camera_dropdown, camera_targets) =
         build_device_dropdown(&tr("settings.camera"), &camera_devices);
 
-    // Language selector (System Default + 8 embedded locales)
+    // Language & Appearance row (System Default + 8 locales | System + Dark Calls / Always Dark / Always Light)
     let lang_opts = language_dropdown_options();
     let lang_labels: Vec<&str> = lang_opts.iter().map(|(_, lbl)| lbl.as_str()).collect();
     let lang_codes: Vec<&'static str> = lang_opts.iter().map(|(code, _)| *code).collect();
@@ -240,6 +240,51 @@ pub fn build_ui(
         .label(tr("settings.language"))
         .xalign(0.0)
         .build();
+    let lang_col = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(4)
+        .hexpand(true)
+        .build();
+    lang_col.append(&lang_lbl);
+    lang_col.append(&lang_dropdown);
+
+    let appearance_modes = [
+        AppearanceMode::Dark,
+        AppearanceMode::Light,
+        AppearanceMode::Auto,
+    ];
+    let appearance_labels = [
+        tr("settings.appearance_dark"),
+        tr("settings.appearance_light"),
+        tr("settings.appearance_system"),
+    ];
+    let appearance_refs: Vec<&str> = appearance_labels.iter().map(String::as_str).collect();
+    let appearance_dropdown = DropDown::new(
+        Some(StringList::new(&appearance_refs)),
+        gtk4::Expression::NONE,
+    );
+    let initial_appearance = AppearanceMode::from_key(&loaded_settings.appearance);
+    let initial_appearance_idx = appearance_modes
+        .iter()
+        .position(|m| *m == initial_appearance)
+        .unwrap_or(0) as u32;
+    appearance_dropdown.set_selected(initial_appearance_idx);
+    let appearance_lbl = Label::builder()
+        .label(tr("settings.appearance"))
+        .xalign(0.0)
+        .build();
+    let appearance_col = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(4)
+        .hexpand(true)
+        .build();
+    appearance_col.append(&appearance_lbl);
+    appearance_col.append(&appearance_dropdown);
+
+    let lang_appearance_row = GtkBox::new(Orientation::Horizontal, 12);
+    lang_appearance_row.append(&lang_col);
+    lang_appearance_row.append(&appearance_col);
+
     let lang_restart_hint = Label::builder()
         .label(tr("settings.language_restart_hint"))
         .xalign(0.0)
@@ -247,8 +292,7 @@ pub fn build_ui(
         .visible(false)
         .css_classes(["dim-label", "chat-time"])
         .build();
-    devices_box.append(&lang_lbl);
-    devices_box.append(&lang_dropdown);
+    devices_box.append(&lang_appearance_row);
     devices_box.append(&lang_restart_hint);
 
     // Restore persisted device selections if still present; otherwise fall back to System Default
@@ -886,6 +930,27 @@ pub fn build_ui(
     let save_room_dialog = SaveRoomDialog::new(&window);
     let editing_room_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
+    // Apply initial Appearance mode (default Auto: OS theme on Pre-Join/Settings + Dark call shell in Meeting)
+    let active_appearance = Rc::new(RefCell::new(initial_appearance));
+    {
+        let main_w: gtk4::Window = window.clone().upcast();
+        apply_appearance(
+            initial_appearance,
+            false,
+            &[&main_w, &settings_window, &save_room_dialog.window],
+        );
+    }
+    {
+        let main_w: gtk4::Window = window.clone().upcast();
+        let sw_t = settings_window.clone();
+        let dlg_t = save_room_dialog.window.clone();
+        let app_mode = Rc::clone(&active_appearance);
+        stack.connect_visible_child_name_notify(move |s| {
+            let in_meeting = s.visible_child_name().as_deref() == Some("meeting");
+            apply_appearance(*app_mode.borrow(), in_meeting, &[&main_w, &sw_t, &dlg_t]);
+        });
+    }
+
     // --- 2. Lobby Screen ---
     let lobby = LobbyView::new();
     stack.add_named(&lobby.root, Some("lobby"));
@@ -997,6 +1062,14 @@ pub fn build_ui(
     let active_video_msis: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
     let slot_labels: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
     let vsr_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let av_neg_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let as_init_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let pending_leave_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let session_gen: Arc<std::sync::atomic::AtomicU64> =
+        Arc::new(std::sync::atomic::AtomicU64::new(0));
     let initial_layout = LayoutMode::from_key(&loaded_settings.default_layout);
     match initial_layout {
         LayoutMode::Gallery => gallery_mode_btn.set_active(true),
@@ -1410,6 +1483,37 @@ pub fn build_ui(
             });
             settings_window.add_controller(sw_ctrl);
         }
+        // UX Fix #7: Cancel active shortcut capture if user switches Settings tabs or closes Settings
+        {
+            let cap_tab = Rc::clone(&capturing_shortcut);
+            let refresh_tab = Rc::clone(&refresh_shortcut_labels);
+            settings_stack.connect_visible_child_name_notify(move |_| {
+                if cap_tab.borrow_mut().take().is_some() {
+                    refresh_tab();
+                }
+            });
+            let cap_close = Rc::clone(&capturing_shortcut);
+            let refresh_close = Rc::clone(&refresh_shortcut_labels);
+            let media_close = Rc::clone(&media);
+            let test_mic_close = test_mic_btn.clone();
+            let prejoin_test_close = prejoin_mic_test_btn.clone();
+            let mic_bar_close = mic_level_bar.clone();
+            let prejoin_bar_close = prejoin_mic_bar.clone();
+            settings_window.connect_close_request(move |_| {
+                if cap_close.borrow_mut().take().is_some() {
+                    refresh_close();
+                }
+                // UX Fix #2: Stop active MicLevelMonitor when Settings dialog closes
+                let mut m = media_close.borrow_mut();
+                if m.mic_monitor.take().is_some() {
+                    mic_bar_close.set_fraction(0.0);
+                    prejoin_bar_close.set_fraction(0.0);
+                    test_mic_close.set_label(&tr("settings.test_mic"));
+                    prejoin_test_close.set_label(&tr("prejoin.mic_test"));
+                }
+                glib::Propagation::Proceed
+            });
+        }
     }
     // Wire Settings -> Notifications toggles & Test Sound button
     {
@@ -1498,24 +1602,29 @@ pub fn build_ui(
         });
     }
 
-    // Devices popover: Test Mic level monitor & Test Speaker chime
+    // Devices popover: Test Mic level monitor & Test Speaker chime (synced with Green Room!)
     {
         let media_tm = Rc::clone(&media);
         let test_mic_c = test_mic_btn.clone();
+        let prejoin_test_c = prejoin_mic_test_btn.clone();
         let mic_bar_c = mic_level_bar.clone();
+        let prejoin_bar_c = prejoin_mic_bar.clone();
         test_mic_btn.connect_clicked(move |_| {
             let mut m = media_tm.borrow_mut();
             if m.mic_monitor.is_some() {
                 m.mic_monitor = None;
                 mic_bar_c.set_fraction(0.0);
-                test_mic_c.set_label("Test Mic");
+                prejoin_bar_c.set_fraction(0.0);
+                test_mic_c.set_label(&tr("settings.test_mic"));
+                prejoin_test_c.set_label(&tr("prejoin.mic_test"));
                 return;
             }
             match MicLevelMonitor::new_with_dsp(m.selected_mic.as_deref(), Arc::clone(&m.audio_dsp))
             {
                 Ok(mon) => {
                     m.mic_monitor = Some(mon);
-                    test_mic_c.set_label("Stop Mic Test");
+                    test_mic_c.set_label(&tr("prejoin.mic_test_stop"));
+                    prejoin_test_c.set_label(&tr("prejoin.mic_test_stop"));
                 }
                 Err(e) => error!(error = %e, "Failed to start MicLevelMonitor"),
             }
@@ -1845,8 +1954,10 @@ pub fn build_ui(
     // Live Diagnostics HUD toggle (View menu checkbox + HUD close button)
     {
         let hud_vis = diagnostics_hud.clone();
+        let layout_pop_hud = layout_popover.clone();
         diagnostics_hud_check.connect_toggled(move |chk| {
             hud_vis.set_visible(chk.is_active());
+            layout_pop_hud.popdown();
         });
         let hud_chk_close = diagnostics_hud_check.clone();
         diagnostics_hud_close_btn.connect_clicked(move |_| {
@@ -1882,7 +1993,7 @@ pub fn build_ui(
                 Ok(mon) => {
                     m.mic_monitor = Some(mon);
                     prejoin_test_c.set_label(&tr("prejoin.mic_test_stop"));
-                    settings_test_c.set_label("Stop Mic Test");
+                    settings_test_c.set_label(&tr("prejoin.mic_test_stop"));
                 }
                 Err(e) => error!(error = %e, "Failed to start Green Room MicLevelMonitor"),
             }
@@ -1939,6 +2050,33 @@ pub fn build_ui(
         });
     }
 
+    // Appearance selector live switching (System + Dark Calls | Always Dark | Always Light)
+    {
+        let media_app = Rc::clone(&media);
+        let app_mode = Rc::clone(&active_appearance);
+        let stack_app = stack.clone();
+        let main_w: gtk4::Window = window.clone().upcast();
+        let sw_app = settings_window.clone();
+        let dlg_app = save_room_dialog.window.clone();
+        appearance_dropdown.connect_selected_notify(move |dd| {
+            let idx = dd.selected() as usize;
+            let mode = appearance_modes
+                .get(idx)
+                .copied()
+                .unwrap_or(AppearanceMode::Auto);
+            *app_mode.borrow_mut() = mode;
+            {
+                let mut m = media_app.borrow_mut();
+                m.settings.appearance = mode.as_key().to_string();
+                if m.persist_settings {
+                    m.settings.save();
+                }
+            }
+            let in_meeting = stack_app.visible_child_name().as_deref() == Some("meeting");
+            apply_appearance(mode, in_meeting, &[&main_w, &sw_app, &dlg_app]);
+        });
+    }
+
     // Per-host display name auto-population whenever URL changes (typed, pasted, or clicked from Rooms)
     {
         let media_host = Rc::clone(&media);
@@ -1975,6 +2113,33 @@ pub fn build_ui(
         url_entry.connect_changed(move |e| {
             apply_host_name(&e.text());
         });
+    }
+    // UX Fix #6: Hide the "Display name recalled for <host>" badge if the user edits the name away
+    {
+        let media_nh = Rc::clone(&media);
+        let url_nh = url_entry.clone();
+        let hint_nh = host_name_hint.clone();
+        name_entry.connect_changed(move |e| {
+            if !hint_nh.is_visible() {
+                return;
+            }
+            let current = e.text();
+            let recalled = media_nh
+                .borrow()
+                .settings
+                .display_name_for_url(&url_nh.text())
+                .map(str::to_string);
+            if recalled.as_deref() != Some(current.as_str()) {
+                hint_nh.set_visible(false);
+            }
+        });
+    }
+    // UX Fix #3: Pressing Enter in Meeting Link or Display Name joins immediately
+    {
+        let join_act1 = join_btn.clone();
+        url_entry.connect_activate(move |_| join_act1.emit_clicked());
+        let join_act2 = join_btn.clone();
+        name_entry.connect_activate(move |_| join_act2.emit_clicked());
     }
 
     // Startup Conference Rooms list (Saved Rooms w/ Tags + Recent Rooms + Quick Search + Save/Edit Dialog)
@@ -2363,6 +2528,8 @@ pub fn build_ui(
         let sidebar_title_c = sidebar_title.clone();
         let chat_dock_c = sidebar_dock_btn.clone();
         let people_dock_c = people_dock_btn.clone();
+        let breakouts_dock_c = breakouts_dock_btn.clone();
+        let polls_dock_c = polls_dock_btn.clone();
         let media_c = Rc::clone(&media);
         show_sidebar_check.connect_toggled(move |b| {
             let open = b.is_active();
@@ -2391,6 +2558,32 @@ pub fn build_ui(
                 count,
                 unread,
             );
+            // UX Fix #5: Keep Breakouts & Polls dock buttons cleanly synced with active sidebar tab
+            set_dock_btn_state(
+                &breakouts_dock_c,
+                "view-grid-symbolic",
+                &tr("dock.rooms"),
+                if open && tab == "breakouts" {
+                    DockStyle::Active
+                } else {
+                    DockStyle::Normal
+                },
+            );
+            set_dock_btn_state(
+                &polls_dock_c,
+                "view-list-symbolic",
+                &tr("dock.polls"),
+                if open && tab == "polls" {
+                    DockStyle::Active
+                } else {
+                    DockStyle::Normal
+                },
+            );
+            if open && tab == "breakouts" {
+                sidebar_title_c.set_text(&tr("sidebar.breakouts_title"));
+            } else if open && tab == "polls" {
+                sidebar_title_c.set_text(&tr("sidebar.polls_title"));
+            }
         });
     }
     {
@@ -2399,6 +2592,8 @@ pub fn build_ui(
         let sidebar_title_c = sidebar_title.clone();
         let chat_dock_c = sidebar_dock_btn.clone();
         let people_dock_c = people_dock_btn.clone();
+        let breakouts_dock_c = breakouts_dock_btn.clone();
+        let polls_dock_c = polls_dock_btn.clone();
         let show_sidebar_c = show_sidebar_check.clone();
         let media_c = Rc::clone(&media);
         sidebar_dock_btn.connect_clicked(move |_| {
@@ -2430,6 +2625,18 @@ pub fn build_ui(
                         count,
                         0,
                     );
+                    set_dock_btn_state(
+                        &breakouts_dock_c,
+                        "view-grid-symbolic",
+                        &tr("dock.rooms"),
+                        DockStyle::Normal,
+                    );
+                    set_dock_btn_state(
+                        &polls_dock_c,
+                        "view-list-symbolic",
+                        &tr("dock.polls"),
+                        DockStyle::Normal,
+                    );
                 }
             }
         });
@@ -2440,6 +2647,8 @@ pub fn build_ui(
         let sidebar_title_c = sidebar_title.clone();
         let chat_dock_c = sidebar_dock_btn.clone();
         let people_dock_c = people_dock_btn.clone();
+        let breakouts_dock_c = breakouts_dock_btn.clone();
+        let polls_dock_c = polls_dock_btn.clone();
         let show_sidebar_c = show_sidebar_check.clone();
         let media_c = Rc::clone(&media);
         people_dock_btn.connect_clicked(move |_| {
@@ -2466,6 +2675,18 @@ pub fn build_ui(
                         "people",
                         count,
                         unread,
+                    );
+                    set_dock_btn_state(
+                        &breakouts_dock_c,
+                        "view-grid-symbolic",
+                        &tr("dock.rooms"),
+                        DockStyle::Normal,
+                    );
+                    set_dock_btn_state(
+                        &polls_dock_c,
+                        "view-list-symbolic",
+                        &tr("dock.polls"),
+                        DockStyle::Normal,
                     );
                 }
             }
@@ -2873,8 +3094,10 @@ pub fn build_ui(
         });
     }
     {
-        let wire_bg = |btn: &CheckButton, eff: BackgroundEffect| {
+        let prejoin_bg_sync = prejoin_bg_dropdown.clone();
+        let wire_bg = |btn: &CheckButton, eff: BackgroundEffect, dd_idx: u32| {
             let media = Rc::clone(&media);
+            let dd = prejoin_bg_sync.clone();
             btn.connect_toggled(move |b| {
                 if !b.is_active() {
                     return;
@@ -2887,22 +3110,29 @@ pub fn build_ui(
                 if m.persist_settings {
                     m.settings.save();
                 }
+                drop(m);
+                if dd.selected() != dd_idx {
+                    dd.set_selected(dd_idx);
+                }
             });
         };
-        wire_bg(&bg_off_radio, BackgroundEffect::Off);
-        wire_bg(&bg_soft_radio, BackgroundEffect::SoftBlur);
-        wire_bg(&bg_strong_radio, BackgroundEffect::StrongBlur);
+        wire_bg(&bg_off_radio, BackgroundEffect::Off, 0);
+        wire_bg(&bg_soft_radio, BackgroundEffect::SoftBlur, 1);
+        wire_bg(&bg_strong_radio, BackgroundEffect::StrongBlur, 2);
         wire_bg(
             &bg_office_radio,
             BackgroundEffect::Preset(BackgroundPreset::ModernOffice),
+            3,
         );
         wire_bg(
             &bg_studio_radio,
             BackgroundEffect::Preset(BackgroundPreset::WarmStudio),
+            4,
         );
         wire_bg(
             &bg_grad_radio,
             BackgroundEffect::Preset(BackgroundPreset::MinimalGradient),
+            5,
         );
     }
     {
@@ -3014,6 +3244,9 @@ pub fn build_ui(
         let msis_for_media = Arc::clone(&active_video_msis);
         let slot_labels_for_media = Arc::clone(&slot_labels);
         let vsr_task_for_media = Arc::clone(&vsr_task);
+        let av_neg_for_media = Arc::clone(&av_neg_task);
+        let as_init_for_media = Arc::clone(&as_init_task);
+        let session_gen_for_loop = Arc::clone(&session_gen);
         let rt_for_media = Arc::clone(&rt);
         let tx_for_media = ui_tx.clone();
         let mic_btn_for_media = mic_btn.clone();
@@ -3181,7 +3414,7 @@ pub fn build_ui(
                 );
                 rebuild_stage(stage_box, video_pic, local_prev, media, layout_b);
             };
-            let cleanup_session_on_exit = || {
+            let cleanup_session_on_exit = |disconnect_backends: bool| {
                 *raised_state_for_loop.borrow_mut() = false;
                 set_dock_btn_state(
                     &raise_hand_for_loop,
@@ -3207,6 +3440,10 @@ pub fn build_ui(
                     &tr("dock.polls"),
                     DockStyle::Normal,
                 );
+                breakouts_dock_for_loop.remove_css_class("active");
+                polls_dock_for_loop.remove_css_class("active");
+                show_sidebar_for_loop.set_active(false);
+                wb_draw_bar_for_loop.set_visible(false);
                 {
                     let mut m = media.borrow_mut();
                     m.breakout_active_name = None;
@@ -3233,6 +3470,11 @@ pub fn build_ui(
                 while let Some(child) = breakouts_list_for_loop.first_child() {
                     breakouts_list_for_loop.remove(&child);
                 }
+                if !disconnect_backends {
+                    return;
+                }
+                let expected_gen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
+                let gen_ref = Arc::clone(&session_gen_for_loop);
                 let active_slot = Arc::clone(&active_backend_for_loop);
                 let parked_slot = Arc::clone(&parked_main_for_loop);
                 let br_slot = Arc::clone(&active_breakouts_for_loop);
@@ -3243,11 +3485,26 @@ pub fn build_ui(
                 let nice_slot = Arc::clone(&nice_for_media);
                 let offer_slot = Arc::clone(&as_offer_for_media);
                 let vsr_slot = Arc::clone(&vsr_task_for_media);
+                let av_neg_slot = Arc::clone(&av_neg_for_media);
+                let as_init_slot = Arc::clone(&as_init_for_media);
                 let msis_slot = Arc::clone(&msis_for_media);
                 let labels_slot = Arc::clone(&slot_labels_for_media);
                 let client_slot = Arc::clone(&client_for_media);
                 rt_for_media.spawn(async move {
+                    if gen_ref.load(std::sync::atomic::Ordering::SeqCst) != expected_gen {
+                        return;
+                    }
                     in_br_slot.store(false, std::sync::atomic::Ordering::SeqCst);
+                    if let Ok(mut g) = av_neg_slot.lock()
+                        && let Some(h) = g.take()
+                    {
+                        h.abort();
+                    }
+                    if let Ok(mut g) = as_init_slot.lock()
+                        && let Some(h) = g.take()
+                    {
+                        h.abort();
+                    }
                     if let Some(h) = br_task_slot.lock().await.take() {
                         h.abort();
                     }
@@ -3263,13 +3520,18 @@ pub fn build_ui(
                     labels_slot.lock().await.clear();
                     *br_slot.lock().await = None;
                     *polls_slot.lock().await = None;
+                    if gen_ref.load(std::sync::atomic::Ordering::SeqCst) != expected_gen {
+                        return;
+                    }
                     if let Some(mut act) = active_slot.lock().await.take() {
                         let _ = act.leave().await;
                     }
                     if let Some(mut main_b) = parked_slot.lock().await.take() {
                         let _ = main_b.leave().await;
                     }
-                    let _ = client_slot.lock().await.leave().await;
+                    if gen_ref.load(std::sync::atomic::Ordering::SeqCst) == expected_gen {
+                        let _ = client_slot.lock().await.leave().await;
+                    }
                 });
             };
             let latest_presentation: Rc<RefCell<Option<conflux_core::PresentationSlide>>> =
@@ -3392,7 +3654,7 @@ pub fn build_ui(
                                     &local_preview_for_loop,
                                     &layout_btn_for_loop,
                                 );
-                                cleanup_session_on_exit();
+                                cleanup_session_on_exit(true);
                                 stack.set_visible_child_name("join");
                                 layout_btn_for_loop.set_visible(false);
                                 protocol_badge_for_loop.set_visible(false);
@@ -3408,29 +3670,31 @@ pub fn build_ui(
                                 );
                             }
                             ConferenceState::Left | ConferenceState::Idle => {
-                                teardown_media(
-                                    &media,
-                                    &mic_btn_for_media,
-                                    &cam_btn_for_media,
-                                    &share_btn_for_loop,
-                                    &video_picture,
-                                    &stage_container,
-                                    &local_preview_for_loop,
-                                    &layout_btn_for_loop,
-                                );
-                                cleanup_session_on_exit();
-                                stack.set_visible_child_name("join");
-                                layout_btn_for_loop.set_visible(false);
-                                protocol_badge_for_loop.set_visible(false);
-                                breakout_banner_for_loop.set_visible(false);
-                                set_header_status(
-                                    &status_pill,
-                                    &status_dot,
-                                    &status_badge,
-                                    StatusKind::Off,
-                                    "Ready",
-                                    "Left meeting",
-                                );
+                                if stack.visible_child_name().as_deref() != Some("join") {
+                                    teardown_media(
+                                        &media,
+                                        &mic_btn_for_media,
+                                        &cam_btn_for_media,
+                                        &share_btn_for_loop,
+                                        &video_picture,
+                                        &stage_container,
+                                        &local_preview_for_loop,
+                                        &layout_btn_for_loop,
+                                    );
+                                    cleanup_session_on_exit(false);
+                                    stack.set_visible_child_name("join");
+                                    layout_btn_for_loop.set_visible(false);
+                                    protocol_badge_for_loop.set_visible(false);
+                                    breakout_banner_for_loop.set_visible(false);
+                                    set_header_status(
+                                        &status_pill,
+                                        &status_dot,
+                                        &status_badge,
+                                        StatusKind::Off,
+                                        "Ready",
+                                        "Left meeting",
+                                    );
+                                }
                             }
                             ConferenceState::Failed(err) => {
                                 teardown_media(
@@ -3443,7 +3707,7 @@ pub fn build_ui(
                                     &local_preview_for_loop,
                                     &layout_btn_for_loop,
                                 );
-                                cleanup_session_on_exit();
+                                cleanup_session_on_exit(true);
                                 stack.set_visible_child_name("join");
                                 layout_btn_for_loop.set_visible(false);
                                 protocol_badge_for_loop.set_visible(false);
@@ -5424,7 +5688,8 @@ pub fn build_ui(
                                             m.local_video_srtp_key.to_sdp_inline_base64(),
                                         )
                                     };
-                                    rt_for_media.spawn(async move {
+                                    let av_neg_slot = Arc::clone(&av_neg_for_media);
+                                    let handle = rt_for_media.spawn(async move {
                                         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                                         let mras = c.lock().await.fetch_media_relay_token().await.ok();
                                         if let Some(ref tok) = mras {
@@ -5457,6 +5722,11 @@ pub fn build_ui(
                                             Err(e) => error!(error = %e, "GTK4 A/V negotiation failed"),
                                         }
                                     });
+                                    if let Ok(mut guard) = av_neg_slot.lock()
+                                        && let Some(prev) = guard.replace(handle)
+                                    {
+                                        prev.abort();
+                                    }
                                 }
                                 // Also subscribe to inbound RDP applicationSharing if available
                                 let should_start_as = {
@@ -5471,7 +5741,7 @@ pub fn build_ui(
                                 if should_start_as {
                                     let c = Arc::clone(&client_for_media);
                                     let offer_slot = Arc::clone(&as_offer_for_media);
-                                    rt_for_media.spawn(async move {
+                                    let handle = rt_for_media.spawn(async move {
                                         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                                         match c.lock().await.start_application_sharing().await {
                                             Ok(o) => {
@@ -5483,6 +5753,11 @@ pub fn build_ui(
                                             }
                                         }
                                     });
+                                    if let Ok(mut g) = as_init_for_media.lock()
+                                        && let Some(prev) = g.replace(handle)
+                                    {
+                                        prev.abort();
+                                    }
                                 }
                             }
                             MeetingState::Denied { reason } => {
@@ -5496,7 +5771,7 @@ pub fn build_ui(
                                     &local_preview_for_loop,
                                     &layout_btn_for_loop,
                                 );
-                                cleanup_session_on_exit();
+                                cleanup_session_on_exit(true);
                                 set_header_status(
                                     &status_pill,
                                     &status_dot,
@@ -5509,26 +5784,28 @@ pub fn build_ui(
                                 stack.set_visible_child_name("join");
                             }
                             MeetingState::Left => {
-                                teardown_media(
-                                    &media,
-                                    &mic_btn_for_media,
-                                    &cam_btn_for_media,
-                                    &share_btn_for_loop,
-                                    &video_picture,
-                                    &stage_container,
-                                    &local_preview_for_loop,
-                                    &layout_btn_for_loop,
-                                );
-                                cleanup_session_on_exit();
-                                set_header_status(
-                                    &status_pill,
-                                    &status_dot,
-                                    &status_badge,
-                                    StatusKind::Off,
-                                    "Ready",
-                                    "Not connected to a meeting",
-                                );
-                                stack.set_visible_child_name("join");
+                                if stack.visible_child_name().as_deref() != Some("join") {
+                                    teardown_media(
+                                        &media,
+                                        &mic_btn_for_media,
+                                        &cam_btn_for_media,
+                                        &share_btn_for_loop,
+                                        &video_picture,
+                                        &stage_container,
+                                        &local_preview_for_loop,
+                                        &layout_btn_for_loop,
+                                    );
+                                    cleanup_session_on_exit(false);
+                                    set_header_status(
+                                        &status_pill,
+                                        &status_dot,
+                                        &status_badge,
+                                        StatusKind::Off,
+                                        "Ready",
+                                        "Not connected to a meeting",
+                                    );
+                                    stack.set_visible_child_name("join");
+                                }
                             }
                             MeetingState::Disconnected => {
                                 teardown_media(
@@ -5541,7 +5818,7 @@ pub fn build_ui(
                                     &local_preview_for_loop,
                                     &layout_btn_for_loop,
                                 );
-                                cleanup_session_on_exit();
+                                cleanup_session_on_exit(true);
                                 set_header_status(
                                     &status_pill,
                                     &status_dot,
@@ -6111,17 +6388,50 @@ pub fn build_ui(
         let sidebar_stack = sidebar_stack.clone();
         let sidebar_title = sidebar_title.clone();
         let show_sidebar_check = show_sidebar_check.clone();
+        let chat_dock_c = sidebar_dock_btn.clone();
+        let people_dock_c = people_dock_btn.clone();
+        let breakouts_btn_c = breakouts_dock_btn.clone();
+        let polls_btn_c = polls_dock_btn.clone();
+        let media_c = Rc::clone(&media);
         breakouts_dock_btn.connect_clicked(move |_| {
-            let currently_open = sidebar.is_visible()
+            let currently_open = show_sidebar_check.is_active()
                 && sidebar_stack.visible_child_name().as_deref() == Some("breakouts");
             if currently_open {
-                sidebar.set_visible(false);
                 show_sidebar_check.set_active(false);
             } else {
                 sidebar_stack.set_visible_child_name("breakouts");
-                sidebar_title.set_text("Breakout Rooms");
-                sidebar.set_visible(true);
-                show_sidebar_check.set_active(true);
+                if !show_sidebar_check.is_active() {
+                    show_sidebar_check.set_active(true);
+                } else {
+                    let (count, unread) = {
+                        let m = media_c.borrow();
+                        (m.roster_participants.len(), m.unread_chat_count)
+                    };
+                    sync_drawer_ui(
+                        &sidebar,
+                        &sidebar_stack,
+                        &sidebar_title,
+                        &chat_dock_c,
+                        &people_dock_c,
+                        true,
+                        "breakouts",
+                        count,
+                        unread,
+                    );
+                    sidebar_title.set_text(&tr("sidebar.breakouts_title"));
+                    set_dock_btn_state(
+                        &breakouts_btn_c,
+                        "view-grid-symbolic",
+                        &tr("dock.rooms"),
+                        DockStyle::Active,
+                    );
+                    set_dock_btn_state(
+                        &polls_btn_c,
+                        "view-list-symbolic",
+                        &tr("dock.polls"),
+                        DockStyle::Normal,
+                    );
+                }
             }
         });
     }
@@ -6209,6 +6519,10 @@ pub fn build_ui(
                 }
             });
         });
+        let bc_btn_enter = breakout_broadcast_btn.clone();
+        breakout_broadcast_entry.connect_activate(move |_| {
+            bc_btn_enter.emit_clicked();
+        });
     }
 
     // Wire Polls dock button & moderator quick-poll controls (protocol-agnostic via PollController)
@@ -6217,30 +6531,50 @@ pub fn build_ui(
         let sidebar_stack = sidebar_stack.clone();
         let sidebar_title = sidebar_title.clone();
         let show_sidebar_check = show_sidebar_check.clone();
+        let chat_dock_c = sidebar_dock_btn.clone();
+        let people_dock_c = people_dock_btn.clone();
+        let breakouts_btn_c = breakouts_dock_btn.clone();
         let polls_btn_c = polls_dock_btn.clone();
+        let media_c = Rc::clone(&media);
         polls_dock_btn.connect_clicked(move |_| {
-            let currently_open = sidebar.is_visible()
+            let currently_open = show_sidebar_check.is_active()
                 && sidebar_stack.visible_child_name().as_deref() == Some("polls");
             if currently_open {
-                sidebar.set_visible(false);
                 show_sidebar_check.set_active(false);
-                set_dock_btn_state(
-                    &polls_btn_c,
-                    "view-list-symbolic",
-                    "Polls",
-                    DockStyle::Normal,
-                );
             } else {
                 sidebar_stack.set_visible_child_name("polls");
-                sidebar_title.set_text("Live Polls");
-                sidebar.set_visible(true);
-                show_sidebar_check.set_active(true);
-                set_dock_btn_state(
-                    &polls_btn_c,
-                    "view-list-symbolic",
-                    "Polls",
-                    DockStyle::Active,
-                );
+                if !show_sidebar_check.is_active() {
+                    show_sidebar_check.set_active(true);
+                } else {
+                    let (count, unread) = {
+                        let m = media_c.borrow();
+                        (m.roster_participants.len(), m.unread_chat_count)
+                    };
+                    sync_drawer_ui(
+                        &sidebar,
+                        &sidebar_stack,
+                        &sidebar_title,
+                        &chat_dock_c,
+                        &people_dock_c,
+                        true,
+                        "polls",
+                        count,
+                        unread,
+                    );
+                    sidebar_title.set_text(&tr("sidebar.polls_title"));
+                    set_dock_btn_state(
+                        &breakouts_btn_c,
+                        "view-grid-symbolic",
+                        &tr("dock.rooms"),
+                        DockStyle::Normal,
+                    );
+                    set_dock_btn_state(
+                        &polls_btn_c,
+                        "view-list-symbolic",
+                        &tr("dock.polls"),
+                        DockStyle::Active,
+                    );
+                }
             }
         });
     }
@@ -6266,6 +6600,10 @@ pub fn build_ui(
                     error!(error = %e, "Failed to start poll");
                 }
             });
+        });
+        let poll_start_enter = poll_start_yn_btn.clone();
+        poll_question_entry.connect_activate(move |_| {
+            poll_start_enter.emit_clicked();
         });
     }
     {
@@ -6305,9 +6643,15 @@ pub fn build_ui(
         let client = Arc::clone(&client);
         let rt = Arc::clone(&rt);
         let url_entry = url_entry.clone();
+        let join_status_p = join_status.clone();
         let tx = ui_tx.clone();
         probe_btn.connect_clicked(move |_| {
             let url = url_entry.text().to_string();
+            if url.trim().is_empty() {
+                join_status_p.set_text("Please enter a meeting link first.");
+                url_entry.grab_focus();
+                return;
+            }
             let client = Arc::clone(&client);
             let tx = tx.clone();
             rt.spawn(async move {
@@ -6358,12 +6702,17 @@ pub fn build_ui(
         let in_br_join = Arc::clone(&in_breakout_mode);
         let breakouts_slot = Arc::clone(&active_breakouts);
         let polls_slot = Arc::clone(&active_polls);
+        let av_neg_join = Arc::clone(&av_neg_task);
+        let as_init_join = Arc::clone(&as_init_task);
+        let pending_leave_join = Arc::clone(&pending_leave_task);
+        let session_gen_join = Arc::clone(&session_gen);
         let rt = Arc::clone(&rt);
         let url_entry = url_entry.clone();
         let recent_box_j = recent_box.clone();
         let recent_btn_j = recent_btn.clone();
         let recent_pop_j = recent_popover.clone();
         let name_entry = name_entry.clone();
+        let join_status_j = join_status.clone();
         let e2ee_entry_j = e2ee_entry.clone();
         let prejoin_mic_test_j = prejoin_mic_test_btn.clone();
         let prejoin_mic_bar_j = prejoin_mic_bar.clone();
@@ -6372,6 +6721,13 @@ pub fn build_ui(
         let tx = ui_tx.clone();
         join_btn.connect_clicked(move |_| {
             let url = url_entry.text().to_string();
+            if url.trim().is_empty() {
+                join_status_j.set_text("Please enter a meeting link first.");
+                url_entry.grab_focus();
+                return;
+            }
+            join_status_j.set_text(&tr("app.status.joining"));
+            session_gen_join.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let name = name_entry.text().to_string();
             let e2ee_pass = e2ee_entry_j.text();
             conflux_media::set_global_e2ee_passphrase(if e2ee_pass.trim().is_empty() {
@@ -6410,8 +6766,26 @@ pub fn build_ui(
             let in_br_flag = Arc::clone(&in_br_join);
             let breakouts_slot = Arc::clone(&breakouts_slot);
             let polls_slot = Arc::clone(&polls_slot);
+            let av_neg_slot = Arc::clone(&av_neg_join);
+            let as_init_slot = Arc::clone(&as_init_join);
+            let pending_leave_slot = Arc::clone(&pending_leave_join);
             let tx = tx.clone();
             rt.spawn(async move {
+                // Serialize any in-flight leave() before starting a new join() so Leave never races & kills Meeting #2!
+                if let Ok(mut g) = av_neg_slot.lock()
+                    && let Some(h) = g.take()
+                {
+                    h.abort();
+                }
+                if let Ok(mut g) = as_init_slot.lock()
+                    && let Some(h) = g.take()
+                {
+                    h.abort();
+                }
+                let pending_leave = pending_leave_slot.lock().ok().and_then(|mut g| g.take());
+                if let Some(leave_h) = pending_leave {
+                    let _ = leave_h.await;
+                }
                 in_br_flag.store(false, std::sync::atomic::Ordering::SeqCst);
                 if let Some(prev) = main_task_slot.lock().await.take() {
                     prev.abort();
@@ -6553,11 +6927,13 @@ pub fn build_ui(
         let send_click = send_action.clone();
         chat_send_btn.connect_clicked(move |_| send_click());
 
-        // Wire quick emoji reaction popover buttons
+        // Wire quick emoji reaction popover buttons (auto-dismiss popover after selection)
         for (emoji, btn) in reaction_buttons {
             let backend_r = Arc::clone(&active_backend);
             let rt_r = Arc::clone(&rt);
+            let reactions_pop_btn = reactions_btn.clone();
             btn.connect_clicked(move |_| {
+                reactions_pop_btn.popdown();
                 let b = Arc::clone(&backend_r);
                 let em = emoji.clone();
                 rt_r.spawn(async move {
@@ -7354,6 +7730,15 @@ pub fn build_ui(
         let poll_status_label = poll_status_label.clone();
         let poll_options_box = poll_options_box.clone();
         let polls_dock_btn = polls_dock_btn.clone();
+        let breakouts_dock_btn = breakouts_dock_btn.clone();
+        let sidebar_leave = sidebar.clone();
+        let sidebar_stack_leave = sidebar_stack.clone();
+        let sidebar_title_leave = sidebar_title.clone();
+        let sidebar_dock_leave = sidebar_dock_btn.clone();
+        let people_dock_leave = people_dock_btn.clone();
+        let show_sidebar_leave = show_sidebar_check.clone();
+        let wb_draw_bar_leave = whiteboard_draw_bar.clone();
+        let wb_draw_toggle_leave = wb_draw_toggle_btn.clone();
         let rt = Arc::clone(&rt);
         let media = Rc::clone(&media);
         let stack = stack.clone();
@@ -7369,6 +7754,10 @@ pub fn build_ui(
         let app_sharing_offer = Arc::clone(&app_sharing_offer);
         let slot_labels = Arc::clone(&slot_labels);
         let vsr_task = Arc::clone(&vsr_task);
+        let av_neg_leave = Arc::clone(&av_neg_task);
+        let as_init_leave = Arc::clone(&as_init_task);
+        let pending_leave_slot = Arc::clone(&pending_leave_task);
+        let rebuild_rooms_leave = Rc::clone(&rebuild_rooms);
         let local_preview_picture = local_preview_picture.clone();
         let local_preview_frame = local_preview_frame.clone();
         let participants_list = participants_list.clone();
@@ -7409,7 +7798,8 @@ pub fn build_ui(
                 "Camera Off",
                 DockStyle::Danger,
             );
-            test_mic_btn.set_label("Test Mic");
+            test_mic_btn.set_label(&tr("settings.test_mic"));
+            rebuild_rooms_leave();
             *current_poll_id.borrow_mut() = None;
             poll_question_label.set_text("No active poll");
             poll_status_label.set_text("Start a poll or wait for the presenter.");
@@ -7421,6 +7811,22 @@ pub fn build_ui(
                 "view-list-symbolic",
                 "Polls",
                 DockStyle::Normal,
+            );
+            breakouts_dock_btn.remove_css_class("active");
+            polls_dock_btn.remove_css_class("active");
+            show_sidebar_leave.set_active(false);
+            wb_draw_toggle_leave.set_active(false);
+            wb_draw_bar_leave.set_visible(false);
+            sync_drawer_ui(
+                &sidebar_leave,
+                &sidebar_stack_leave,
+                &sidebar_title_leave,
+                &sidebar_dock_leave,
+                &people_dock_leave,
+                false,
+                "chat",
+                0,
+                0,
             );
             set_header_status(
                 &status_pill,
@@ -7568,8 +7974,26 @@ pub fn build_ui(
             let offer_slot = Arc::clone(&app_sharing_offer);
             let labels_slot = Arc::clone(&slot_labels);
             let vsr_slot = Arc::clone(&vsr_task);
-            rt.spawn(async move {
+            let av_neg_slot = Arc::clone(&av_neg_leave);
+            let as_init_slot = Arc::clone(&as_init_leave);
+            let pending_slot = Arc::clone(&pending_leave_slot);
+            if let Ok(mut g) = av_neg_slot.lock()
+                && let Some(h) = g.take()
+            {
+                h.abort();
+            }
+            if let Ok(mut g) = as_init_slot.lock()
+                && let Some(h) = g.take()
+            {
+                h.abort();
+            }
+            let leave_handle = rt.spawn(async move {
                 in_br_slot.store(false, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(mut g) = av_neg_slot.lock()
+                    && let Some(h) = g.take()
+                {
+                    h.abort();
+                }
                 if let Some(h) = br_task_slot.lock().await.take() {
                     h.abort();
                 }
@@ -7594,6 +8018,9 @@ pub fn build_ui(
                 let mut guard = client.lock().await;
                 let _ = guard.leave().await;
             });
+            if let Ok(mut g) = pending_slot.lock() {
+                *g = Some(leave_handle);
+            }
         });
     };
     wire_leave(&leave_btn);
@@ -7736,12 +8163,15 @@ pub fn build_ui(
         let settings_stack_t = settings_stack.clone();
         let bg_off_t = bg_off_radio.clone();
         let bg_soft_t = bg_soft_radio.clone();
+        let bg_strong_t = bg_strong_radio.clone();
         let bg_office_t = bg_office_radio.clone();
+        let appearance_dd_t = appearance_dropdown.clone();
         let prejoin_bg_dd_t = prejoin_bg_dropdown.clone();
         let e2ee_entry_t = e2ee_entry.clone();
         let e2ee_hint_t = e2ee_active_hint.clone();
         let diag_hud_chk_t = diagnostics_hud_check.clone();
         let diag_hud_t = diagnostics_hud.clone();
+        let diag_hud_close_t = diagnostics_hud_close_btn.clone();
         let url_entry_t = url_entry.clone();
         let name_entry_t = name_entry.clone();
         let host_hint_t = host_name_hint.clone();
@@ -7751,9 +8181,13 @@ pub fn build_ui(
         let save_dlg_url_t = save_room_dialog.url_entry.clone();
         let save_dlg_tags_t = save_room_dialog.tags_entry.clone();
         let save_dlg_save_t = save_room_dialog.save_btn.clone();
+        let save_dlg_cancel_t = save_room_dialog.cancel_btn.clone();
         let rooms_search_t = rooms_search_entry.clone();
         let rooms_list_t = rooms_list.clone();
         let rebuild_rooms_t = Rc::clone(&rebuild_rooms);
+        let sidebar_close_t = sidebar_close_btn.clone();
+        let first_shortcut_btn_t = shortcut_buttons.first().map(|(_, b)| b.clone());
+        let cap_shortcut_t = Rc::clone(&capturing_shortcut);
         let probe_btn = probe_btn.clone();
         let join_btn = join_btn.clone();
         let gallery_btn_t = gallery_mode_btn.clone();
@@ -7822,7 +8256,15 @@ pub fn build_ui(
                 return;
             }
 
-            info!("[self-test] Step 1: Opening Settings dialog & switching tabs/effects...");
+            info!(
+                "[self-test] Step 1: Opening Settings dialog & testing Appearance, Background sync, Shortcuts, Notifications..."
+            );
+            if !window_t.has_css_class("conflux-dark")
+                || !settings_window_t.has_css_class("conflux-dark")
+                || !save_dlg_win_t.has_css_class("conflux-dark")
+            {
+                fail("Expected unified Dark theme (.conflux-dark) across all windows on startup");
+            }
             devices_btn_t.emit_clicked();
             tick().await;
             if !settings_window_t.is_visible() {
@@ -7831,6 +8273,21 @@ pub fn build_ui(
             if settings_stack_t.visible_child_name().as_deref() != Some("devices") {
                 fail("Settings dialog did not default to Audio & Video tab");
             }
+            // Live Appearance switching: Dark -> Light -> Dark across all windows
+            appearance_dd_t.set_selected(1); // Light
+            tick().await;
+            if !window_t.has_css_class("conflux-light")
+                || !settings_window_t.has_css_class("conflux-light")
+                || !save_dlg_win_t.has_css_class("conflux-light")
+            {
+                fail("Switching Appearance to Light did not apply .conflux-light to all windows");
+            }
+            appearance_dd_t.set_selected(0); // Back to Dark (Recommended)
+            tick().await;
+            if !window_t.has_css_class("conflux-dark") {
+                fail("Switching Appearance back to Dark did not restore .conflux-dark");
+            }
+
             settings_stack_t.set_visible_child_name("background");
             tick().await;
             if settings_stack_t.visible_child_name().as_deref() != Some("background") {
@@ -7838,26 +8295,35 @@ pub fn build_ui(
             }
             bg_soft_t.set_active(true);
             tick().await;
-            if *media_t.borrow().background_effect.read().unwrap() != BackgroundEffect::SoftBlur {
-                fail("Selecting Soft Blur did not update shared BackgroundEffect");
+            if *media_t.borrow().background_effect.read().unwrap() != BackgroundEffect::SoftBlur
+                || prejoin_bg_dd_t.selected() != 1
+            {
+                fail(
+                    "Selecting Soft Blur in Settings did not sync BackgroundEffect & Green Room dropdown",
+                );
             }
             bg_office_t.set_active(true);
             tick().await;
             if *media_t.borrow().background_effect.read().unwrap()
                 != BackgroundEffect::Preset(BackgroundPreset::ModernOffice)
+                || prejoin_bg_dd_t.selected() != 3
             {
-                fail("Selecting Modern Office did not update shared BackgroundEffect");
+                fail("Selecting Modern Office did not sync BackgroundEffect & Green Room dropdown");
             }
             bg_off_t.set_active(true);
             tick().await;
-            if *media_t.borrow().background_effect.read().unwrap() != BackgroundEffect::Off {
-                fail("Selecting Off did not reset shared BackgroundEffect");
+            if *media_t.borrow().background_effect.read().unwrap() != BackgroundEffect::Off
+                || prejoin_bg_dd_t.selected() != 0
+            {
+                fail("Selecting Off did not reset shared BackgroundEffect & Green Room dropdown");
             }
-            // Verify Green Room inline Background Effect dropdown & E2EE passphrase + Diagnostics HUD toggle
+            // Verify reverse sync: Green Room dropdown -> Settings radio button!
             prejoin_bg_dd_t.set_selected(2);
             tick().await;
-            if *media_t.borrow().background_effect.read().unwrap() != BackgroundEffect::StrongBlur {
-                fail("Green Room background dropdown did not update shared BackgroundEffect");
+            if *media_t.borrow().background_effect.read().unwrap() != BackgroundEffect::StrongBlur
+                || !bg_strong_t.is_active()
+            {
+                fail("Green Room background dropdown did not sync Settings radio button");
             }
             prejoin_bg_dd_t.set_selected(0);
             tick().await;
@@ -7878,15 +8344,42 @@ pub fn build_ui(
             if !diag_hud_t.is_visible() {
                 fail("Diagnostics HUD did not become visible when toggled on");
             }
-            diag_hud_chk_t.set_active(false);
+            // Click HUD × close button -> must hide HUD AND uncheck View menu toggle!
+            diag_hud_close_t.emit_clicked();
             tick().await;
-            if diag_hud_t.is_visible() {
-                fail("Diagnostics HUD did not hide when toggled off");
+            if diag_hud_t.is_visible() || diag_hud_chk_t.is_active() {
+                fail("Diagnostics HUD close button did not hide HUD & uncheck View toggle");
             }
-            // Customer Journey: Save Conference Room (custom name + tags) -> Quick Search -> Per-Host Display Name Recall
+
+            // Exhaustive Customer Journey: Empty URL guards, Save/Edit/Tag-Click/Promote/Delete Rooms & Per-Host Display Names
             {
                 let original_url = url_entry_t.text().to_string();
                 let original_name = name_entry_t.text().to_string();
+
+                // Empty URL guards (Check Link, Join Now, Save Room)
+                url_entry_t.set_text("");
+                tick().await;
+                probe_btn.emit_clicked();
+                tick().await;
+                if !join_status.text().contains("enter a meeting link") {
+                    fail("Probe with empty URL did not show friendly inline hint");
+                }
+                join_btn.emit_clicked();
+                tick().await;
+                if stack.visible_child_name().as_deref() != Some("join") {
+                    fail("Join with empty URL should remain on join screen");
+                }
+                save_room_btn_t.emit_clicked();
+                tick().await;
+                if !save_dlg_win_t.is_visible() || save_dlg_save_t.is_sensitive() {
+                    fail("Save Room button must be disabled when URL is empty");
+                }
+                save_dlg_cancel_t.emit_clicked();
+                tick().await;
+                if save_dlg_win_t.is_visible() {
+                    fail("Cancel button did not close Save Room dialog");
+                }
+
                 {
                     let mut m = media_t.borrow_mut();
                     m.settings.record_host_display_name(
@@ -7903,7 +8396,7 @@ pub fn build_ui(
                 rebuild_rooms_t();
                 tick().await;
 
-                // Click Save Room bookmark -> fill dialog -> Save
+                // Per-host display name recall + manual override hides hint
                 url_entry_t.set_text("https://bbb.journey.example/b/standup");
                 tick().await;
                 if name_entry_t.text().as_str() != "Dr. Felix (BBB)" || !host_hint_t.is_visible() {
@@ -7913,10 +8406,19 @@ pub fn build_ui(
                         host_hint_t.is_visible()
                     ));
                 }
+                name_entry_t.set_text("Felix Manual Override");
+                tick().await;
+                if host_hint_t.is_visible() {
+                    fail("Per-host recall badge did not hide after manual display name edit");
+                }
+
+                // Save room with custom name + tags
                 save_room_btn_t.emit_clicked();
                 tick().await;
-                if !save_dlg_win_t.is_visible() {
-                    fail("Save Room dialog did not open on bookmark click");
+                if !save_dlg_win_t.is_visible() || !save_dlg_save_t.is_sensitive() {
+                    fail(
+                        "Save Room dialog did not open with enabled Save button for non-empty URL",
+                    );
                 }
                 save_dlg_name_t.set_text("Weekly Platform Sync");
                 save_dlg_url_t.set_text("https://bbb.journey.example/b/standup");
@@ -7932,9 +8434,36 @@ pub fn build_ui(
                     fail("Saved room was not persisted into settings.saved_rooms");
                 }
 
-                // Quick search by #tag and verify filtering
-                rooms_search_t.set_text("#weekly");
+                // Helper to find a descendant Button matching a predicate inside `rooms_list_t`
+                fn find_button<F: Fn(&Button) -> bool>(
+                    root: &gtk4::Widget,
+                    pred: &F,
+                ) -> Option<Button> {
+                    if let Ok(btn) = root.clone().downcast::<Button>()
+                        && pred(&btn)
+                    {
+                        return Some(btn);
+                    }
+                    let mut child = root.first_child();
+                    while let Some(c) = child {
+                        if let Some(found) = find_button(&c, pred) {
+                            return Some(found);
+                        }
+                        child = c.next_sibling();
+                    }
+                    None
+                }
+
+                // Click the rendered `#weekly` tag chip directly -> filters search box!
+                let weekly_chip = find_button(rooms_list_t.upcast_ref(), &|b| {
+                    b.label().as_deref() == Some("#weekly")
+                })
+                .unwrap_or_else(|| fail("Could not find rendered #weekly tag chip in rooms list"));
+                weekly_chip.emit_clicked();
                 tick().await;
+                if rooms_search_t.text().as_str() != "#weekly" {
+                    fail("Clicking #weekly tag chip did not populate quick search box");
+                }
                 let mut matching_rows = 0usize;
                 let mut child = rooms_list_t.first_child();
                 while let Some(w) = child {
@@ -7948,6 +8477,27 @@ pub fn build_ui(
                         "Expected 1 matching saved room row for '#weekly', got {matching_rows}"
                     ));
                 }
+
+                // Click Edit button on saved room -> rename in place (no duplicate!)
+                let edit_btn = find_button(rooms_list_t.upcast_ref(), &|b| {
+                    b.icon_name().as_deref() == Some("document-edit-symbolic")
+                })
+                .unwrap_or_else(|| fail("Could not find Edit button on saved room row"));
+                edit_btn.emit_clicked();
+                tick().await;
+                if !save_dlg_win_t.is_visible() {
+                    fail("Clicking Edit button did not open Save Room dialog");
+                }
+                save_dlg_name_t.set_text("Platform Sync v2");
+                save_dlg_save_t.emit_clicked();
+                tick().await;
+                if media_t.borrow().settings.saved_rooms.len() != 1
+                    || media_t.borrow().settings.saved_rooms[0].name != "Platform Sync v2"
+                {
+                    fail("Editing saved room did not update name in place");
+                }
+
+                // Unmatched search -> 0 rows; Clear search -> Saved + Recent both visible
                 rooms_search_t.set_text("no-such-room-xyz");
                 tick().await;
                 let mut zero_rows = 0usize;
@@ -7966,15 +8516,47 @@ pub fn build_ui(
                 rooms_search_t.set_text("");
                 tick().await;
 
+                // Promote Recent Room to Saved Room by clicking its bookmark icon!
+                let promote_btn = find_button(rooms_list_t.upcast_ref(), &|b| {
+                    b.icon_name().as_deref() == Some("bookmark-new-symbolic")
+                })
+                .unwrap_or_else(|| fail("Could not find bookmark button on recent room row"));
+                promote_btn.emit_clicked();
+                tick().await;
+                if !save_dlg_win_t.is_visible() {
+                    fail("Clicking Recent Room bookmark button did not open Save Room dialog");
+                }
+                save_dlg_name_t.set_text("Friday Jitsi Coffee");
+                save_dlg_tags_t.set_text("social, jitsi");
+                save_dlg_save_t.emit_clicked();
+                tick().await;
+                if media_t.borrow().settings.saved_rooms.len() != 2 {
+                    fail("Promoting recent room did not save 2nd room");
+                }
+
                 // Switch host -> per-host display name updates automatically!
                 url_entry_t.set_text("https://meet.jitsi.example/other-room");
                 tick().await;
-                if name_entry_t.text().as_str() != "Felix (Jitsi)" {
+                if name_entry_t.text().as_str() != "Felix (Jitsi)" || !host_hint_t.is_visible() {
                     fail(&format!(
                         "Per-host display name did not switch to 'Felix (Jitsi)', got '{}'",
                         name_entry_t.text()
                     ));
                 }
+
+                // Delete saved rooms via Trash button click
+                for _ in 0..2 {
+                    if let Some(del_btn) = find_button(rooms_list_t.upcast_ref(), &|b| {
+                        b.icon_name().as_deref() == Some("user-trash-symbolic")
+                    }) {
+                        del_btn.emit_clicked();
+                        tick().await;
+                    }
+                }
+                if !media_t.borrow().settings.saved_rooms.is_empty() {
+                    fail("Deleting saved rooms via trash buttons did not empty saved_rooms");
+                }
+
                 // Restore original test URL & name for the SfB mock join step
                 url_entry_t.set_text(&original_url);
                 name_entry_t.set_text(&original_name);
@@ -7984,6 +8566,21 @@ pub fn build_ui(
             tick().await;
             if settings_stack_t.visible_child_name().as_deref() != Some("shortcuts") {
                 fail("Settings dialog failed to switch to Shortcuts tab");
+            }
+            // UX Fix #7: Start shortcut capture then switch tab -> capture must cancel cleanly!
+            if let Some(ref sb) = first_shortcut_btn_t {
+                sb.emit_clicked();
+                tick().await;
+                if cap_shortcut_t.borrow().is_none() {
+                    fail("Clicking shortcut button did not enter capture mode");
+                }
+                settings_stack_t.set_visible_child_name("notifications");
+                tick().await;
+                if cap_shortcut_t.borrow().is_some() {
+                    fail("Switching Settings tab did not cancel active shortcut capture");
+                }
+                settings_stack_t.set_visible_child_name("shortcuts");
+                tick().await;
             }
             // Verify shortcut conflict resolution + Reset to Defaults updates Call Stats hint
             {
@@ -8132,7 +8729,9 @@ pub fn build_ui(
                 }
             }
 
-            info!("[self-test] Step 5: Testing sidebar drawer hide/show & Chat/People tabs...");
+            info!(
+                "[self-test] Step 5: Testing sidebar drawer hide/show, exclusive tab highlights & × close button..."
+            );
             show_sidebar_t.set_active(false);
             tick().await;
             if sidebar_t.is_visible() {
@@ -8142,19 +8741,52 @@ pub fn build_ui(
             tick().await;
             if !sidebar_t.is_visible()
                 || sidebar_stack_t.visible_child_name().as_deref() != Some("people")
+                || !people_dock_t.has_css_class("dock-btn-active")
+                || sidebar_dock_t.has_css_class("dock-btn-active")
             {
-                fail("People dock button did not open People drawer");
+                fail("People dock button did not open People drawer with exclusive highlight");
+            }
+            // Test Breakouts & Polls exclusive highlight + sidebar × close clears ALL highlights
+            breakouts_dock_t.emit_clicked();
+            tick().await;
+            if sidebar_stack_t.visible_child_name().as_deref() != Some("breakouts")
+                || !breakouts_dock_t.has_css_class("dock-btn-active")
+                || people_dock_t.has_css_class("dock-btn-active")
+                || sidebar_dock_t.has_css_class("dock-btn-active")
+            {
+                fail("Breakouts dock button did not exclusively highlight Breakouts");
+            }
+            polls_dock_t.emit_clicked();
+            tick().await;
+            if sidebar_stack_t.visible_child_name().as_deref() != Some("polls")
+                || !polls_dock_t.has_css_class("dock-btn-active")
+                || breakouts_dock_t.has_css_class("dock-btn-active")
+            {
+                fail("Polls dock button did not exclusively highlight Polls");
+            }
+            sidebar_close_t.emit_clicked();
+            tick().await;
+            if sidebar_t.is_visible()
+                || polls_dock_t.has_css_class("dock-btn-active")
+                || breakouts_dock_t.has_css_class("dock-btn-active")
+                || people_dock_t.has_css_class("dock-btn-active")
+                || sidebar_dock_t.has_css_class("dock-btn-active")
+            {
+                fail("Sidebar × close button did not hide drawer & clear all dock highlights");
             }
             sidebar_dock_t.emit_clicked();
             tick().await;
             if !sidebar_t.is_visible()
                 || sidebar_stack_t.visible_child_name().as_deref() != Some("chat")
+                || !sidebar_dock_t.has_css_class("dock-btn-active")
             {
                 fail("Chat dock button did not switch drawer to Chat");
             }
 
-            info!("[self-test] Step 6: Sending chat message & verifying bot typing indicator...");
-            chat_buffer_test.set_text("Hello from headless GTK4 E2E!");
+            info!(
+                "[self-test] Step 6: Sending chat message (with HTML/Pango chars + link + emoji) & verifying bot typing indicator..."
+            );
+            chat_buffer_test.set_text("Hello <script>&\" https://example.com 🚀 from GTK4 E2E!");
             chat_send_btn.emit_clicked();
             let mut saw_typing_or_reply = false;
             for _ in 0..20 {
@@ -8187,7 +8819,10 @@ pub fn build_ui(
                 fail("Sent chat message / remote typing indicator did not render in SfB GTK4 UI");
             }
 
-            info!("[self-test] Step 7: Leaving meeting cleanly...");
+            info!("[self-test] Step 7: Leaving meeting cleanly (while sidebar is open)...");
+            // Leave with sidebar open to verify Leave resets drawer & all 4 dock button states
+            sidebar_dock_t.emit_clicked();
+            glib::timeout_future(std::time::Duration::from_millis(80)).await;
             leave_btn.emit_clicked();
             for _ in 0..20 {
                 glib::timeout_future(std::time::Duration::from_millis(100)).await;
@@ -8201,8 +8836,42 @@ pub fn build_ui(
                     stack.visible_child_name()
                 ));
             }
+            if sidebar_t.is_visible()
+                || show_sidebar_t.is_active()
+                || sidebar_dock_t.has_css_class("active")
+                || people_dock_t.has_css_class("active")
+                || breakouts_dock_t.has_css_class("active")
+                || polls_dock_t.has_css_class("active")
+            {
+                fail(
+                    "Leave did not cleanly close sidebar drawer & reset all 4 sidebar dock button highlights",
+                );
+            }
             info!(
-                "[self-test] All UI E2E assertions passed! Post-leave badge: {}",
+                "[self-test] Step 8: Verifying 2nd consecutive join (via Enter key in URL field) & clean leave in same app session..."
+            );
+            url_entry_t.emit_activate();
+            for _ in 0..60 {
+                glib::timeout_future(std::time::Duration::from_millis(100)).await;
+                if stack.visible_child_name().as_deref() == Some("meeting") {
+                    break;
+                }
+            }
+            if stack.visible_child_name().as_deref() != Some("meeting") {
+                fail("2nd consecutive join in same session did not reach active meeting");
+            }
+            leave_btn.emit_clicked();
+            for _ in 0..20 {
+                glib::timeout_future(std::time::Duration::from_millis(100)).await;
+                if stack.visible_child_name().as_deref() == Some("join") {
+                    break;
+                }
+            }
+            if stack.visible_child_name().as_deref() != Some("join") {
+                fail("2nd leave did not return cleanly to join screen");
+            }
+            info!(
+                "[self-test] All exhaustive UX click-path E2E assertions passed! Post-leave badge: {}",
                 status_badge.text()
             );
 
@@ -11149,6 +11818,41 @@ pub fn build_ui(
             }
             save_dlg_win_s.close();
 
+            // 9, 10, 16, 17. Settings Dialog tabs (OS theme alongside Pre-Join)
+            settings_stack_s.set_visible_child_name("devices");
+            settings_window_s.present();
+            wait_frame().await;
+            if let Err(e) = capture_window_snapshot(
+                &settings_window_s,
+                &dir.join("09_settings_audio_video.png"),
+            ) {
+                error!(error = %e, "Snapshot 09 failed");
+            }
+            settings_stack_s.set_visible_child_name("background");
+            bg_office_s.set_active(true);
+            wait_frame().await;
+            if let Err(e) =
+                capture_window_snapshot(&settings_window_s, &dir.join("10_settings_background.png"))
+            {
+                error!(error = %e, "Snapshot 10 failed");
+            }
+            settings_stack_s.set_visible_child_name("shortcuts");
+            wait_frame().await;
+            if let Err(e) =
+                capture_window_snapshot(&settings_window_s, &dir.join("16_settings_shortcuts.png"))
+            {
+                error!(error = %e, "Snapshot 16 failed");
+            }
+            settings_stack_s.set_visible_child_name("notifications");
+            wait_frame().await;
+            if let Err(e) = capture_window_snapshot(
+                &settings_window_s,
+                &dir.join("17_settings_notifications.png"),
+            ) {
+                error!(error = %e, "Snapshot 17 failed");
+            }
+            settings_window_s.close();
+
             // 2. Lobby Screen
             stack_s.set_visible_child_name("lobby");
             set_header_status(
@@ -11401,47 +12105,6 @@ pub fn build_ui(
             if let Err(e) = capture_window_snapshot(&window_s, &dir.join("08_meeting_people.png")) {
                 error!(error = %e, "Snapshot 08 failed");
             }
-
-            // 9. Settings Dialog — Audio & Video tab
-            settings_stack_s.set_visible_child_name("devices");
-            settings_window_s.present();
-            wait_frame().await;
-            if let Err(e) = capture_window_snapshot(
-                &settings_window_s,
-                &dir.join("09_settings_audio_video.png"),
-            ) {
-                error!(error = %e, "Snapshot 09 failed");
-            }
-
-            // 10. Settings Dialog — Background tab
-            settings_stack_s.set_visible_child_name("background");
-            bg_office_s.set_active(true);
-            wait_frame().await;
-            if let Err(e) =
-                capture_window_snapshot(&settings_window_s, &dir.join("10_settings_background.png"))
-            {
-                error!(error = %e, "Snapshot 10 failed");
-            }
-
-            // 16. Settings Dialog — Configurable Keyboard Shortcuts tab
-            settings_stack_s.set_visible_child_name("shortcuts");
-            wait_frame().await;
-            if let Err(e) =
-                capture_window_snapshot(&settings_window_s, &dir.join("16_settings_shortcuts.png"))
-            {
-                error!(error = %e, "Snapshot 16 failed");
-            }
-
-            // 17. Settings Dialog — Sound & Desktop Notifications tab
-            settings_stack_s.set_visible_child_name("notifications");
-            wait_frame().await;
-            if let Err(e) = capture_window_snapshot(
-                &settings_window_s,
-                &dir.join("17_settings_notifications.png"),
-            ) {
-                error!(error = %e, "Snapshot 17 failed");
-            }
-            settings_window_s.close();
 
             // 15. Active Meeting — Live Diagnostics HUD (Ctrl+Shift+I) + E2EE Padlock Badge + Quick Reactions + Private 1:1 Chat
             protocol_badge_s.set_text("MatrixRTC · LiveKit");

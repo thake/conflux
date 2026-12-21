@@ -440,7 +440,12 @@ impl MeetingClient {
         // Discover our public reflexive IP via MRAS TURN so the SfB Edge server installs a
         // firewall/TURN permission for our real public NAT address on its tcp-pass relay port!
         let public_ip = if let Ok(mras) = self.fetch_media_relay_token().await {
-            if let Ok(alloc) = crate::turn::allocate_mras_turn(&mras).await {
+            if let Ok(Ok(alloc)) = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                crate::turn::allocate_mras_turn(&mras),
+            )
+            .await
+            {
                 let pub_ip = alloc.mapped_addr.map(|a| a.ip().to_string());
                 info!(
                     ?pub_ip,
@@ -568,18 +573,32 @@ impl MeetingClient {
     }
 
     /// Leave the active meeting, delete the UCWA application, and stop event polling.
+    /// Idempotent: calling `leave()` when already disconnected/left with no active session
+    /// does not re-emit `MeetingState::Left`.
     pub async fn leave(&mut self) -> Result<()> {
-        if let Some(handle) = self.poll_task.take() {
+        let had_poll = if let Some(handle) = self.poll_task.take() {
             handle.abort();
-        }
-        if let Some(sess) = self.session.write().await.take() {
+            true
+        } else {
+            false
+        };
+        let had_session = if let Some(sess) = self.session.write().await.take() {
             let _ = self
                 .ucwa
                 .delete_application(&sess.app_self_url, &sess.access_token)
                 .await;
-        }
+            true
+        } else {
+            false
+        };
         self.participants.write().await.clear();
-        self.set_state(MeetingState::Left).await;
+        let cur_state = self.state.read().await.clone();
+        if had_poll
+            || had_session
+            || !matches!(cur_state, MeetingState::Left | MeetingState::Disconnected)
+        {
+            self.set_state(MeetingState::Left).await;
+        }
         Ok(())
     }
 

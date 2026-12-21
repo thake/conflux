@@ -209,5 +209,9 @@
   "rooms.field_tags_placeholder": "e.g. team, daily, bbb",
   "rooms.save_btn": "Save Room",
   "rooms.cancel_btn": "Cancel",
-  "rooms.host_name_recalled": "Display name recalled for {host}"
+  "rooms.host_name_recalled": "Display name recalled for {host}",
+  "settings.appearance": "Appearance",
+  "settings.appearance_dark": "Dark (Recommended)",
+  "settings.appearance_light": "Light",
+  "settings.appearance_system": "System Theme + Dark Calls"
 }

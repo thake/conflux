@@ -91,9 +91,51 @@ impl SaveRoomDialog {
         let save_btn = Button::builder()
             .label(tr("rooms.save_btn"))
             .css_classes(["suggested-action"])
+            .sensitive(false)
             .build();
         actions.append(&cancel_btn);
         actions.append(&save_btn);
+
+        // Dynamically enable/disable Save Room button based on non-empty URL
+        {
+            let save_sens = save_btn.clone();
+            url_entry.connect_changed(move |e| {
+                save_sens.set_sensitive(!e.text().trim().is_empty());
+            });
+        }
+        // Pressing Enter in any Save Room dialog field submits; Escape closes cleanly
+        {
+            let save_act = save_btn.clone();
+            name_entry.connect_activate(move |_| {
+                if save_act.is_sensitive() {
+                    save_act.emit_clicked();
+                }
+            });
+            let save_act2 = save_btn.clone();
+            url_entry.connect_activate(move |_| {
+                if save_act2.is_sensitive() {
+                    save_act2.emit_clicked();
+                }
+            });
+            let save_act3 = save_btn.clone();
+            tags_entry.connect_activate(move |_| {
+                if save_act3.is_sensitive() {
+                    save_act3.emit_clicked();
+                }
+            });
+            let win_esc = window.downgrade();
+            let esc_ctrl = gtk4::EventControllerKey::new();
+            esc_ctrl.connect_key_pressed(move |_, key, _, _| {
+                if key == gtk4::gdk::Key::Escape {
+                    if let Some(w) = win_esc.upgrade() {
+                        w.close();
+                    }
+                    return gtk4::glib::Propagation::Stop;
+                }
+                gtk4::glib::Propagation::Proceed
+            });
+            window.add_controller(esc_ctrl);
+        }
 
         body.append(&name_lbl);
         body.append(&name_entry);
@@ -490,6 +532,7 @@ impl PreJoinView {
             .orientation(Orientation::Horizontal)
             .spacing(10)
             .halign(gtk4::Align::Center)
+            .css_classes(["prejoin-controls"])
             .build();
         let prejoin_cam_btn = make_dock_button(
             "camera-disabled-symbolic",

@@ -613,7 +613,37 @@ async fn poll_events(
             Arc::clone(&rec.notify)
         };
 
-        let _ = tokio::time::timeout(Duration::from_secs(10), notify.notified()).await;
+        // Register waiter BEFORE re-checking events to eliminate any lost-wakeup window
+        // between dropping `sessions.read()` and polling `notify.notified()`.
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        {
+            let sessions = state.sessions.read().await;
+            if let Some(rec) = sessions.get(&sid)
+                && rec.events.len() > query.ack
+            {
+                let slice = rec.events[query.ack..].to_vec();
+                let next_ack = rec.events.len();
+                let batch = json!({
+                    "_links": {
+                        "self": { "href": format!("/ucwa/oauth/v1/applications/{sid}/events?ack={}", query.ack) },
+                        "next": { "href": format!("/ucwa/oauth/v1/applications/{sid}/events?ack={next_ack}") }
+                    },
+                    "sender": [
+                        {
+                            "rel": "conversation",
+                            "href": format!("/conversations/{sid}"),
+                            "events": slice
+                        }
+                    ]
+                });
+                return (StatusCode::OK, Json(batch)).into_response();
+            }
+        }
+
+        let _ = tokio::time::timeout(Duration::from_secs(10), notified).await;
     }
 
     let empty = json!({
