@@ -14,8 +14,14 @@ pub mod cms_backend;
 pub mod jitsi_backend;
 #[cfg(feature = "protocol-livekit")]
 pub mod livekit_backend;
-#[cfg(any(feature = "protocol-bbb", feature = "protocol-livekit"))]
+#[cfg(any(
+    feature = "protocol-bbb",
+    feature = "protocol-livekit",
+    feature = "protocol-matrix"
+))]
 pub mod livekit_session;
+#[cfg(feature = "protocol-matrix")]
+pub mod matrix_backend;
 pub mod protocol;
 pub mod resilience;
 #[cfg(feature = "protocol-sfb")]
@@ -44,6 +50,8 @@ pub fn default_registry() -> ProtocolRegistry {
     reg.register(Box::new(cms_backend::CmsProvider));
     #[cfg(feature = "protocol-jitsi")]
     reg.register(Box::new(jitsi_backend::JitsiProvider));
+    #[cfg(feature = "protocol-matrix")]
+    reg.register(Box::new(matrix_backend::MatrixProvider));
     reg
 }
 

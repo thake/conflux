@@ -1,0 +1,61 @@
+server_name: "matrix.local"
+public_baseurl: "https://localhost:8445/"
+pid_file: /data/homeserver.pid
+
+listeners:
+  - port: 8008
+    tls: false
+    type: http
+    x_forwarded: true
+    bind_addresses: ['0.0.0.0']
+    resources:
+      - names: [client, federation]
+        compress: false
+
+database:
+  name: sqlite3
+  args:
+    database: /data/homeserver.db
+
+media_store_path: /data/media_store
+signing_key_path: /data/matrix.local.signing.key
+
+enable_registration: true
+enable_registration_without_verification: true
+allow_guest_access: true
+registration_shared_secret: "conflux-matrix-dev-secret"
+macaroon_secret_key: "conflux-matrix-macaroon-secret"
+form_secret: "conflux-matrix-form-secret"
+report_stats: false
+suppress_key_server_warning: true
+trusted_key_servers: []
+app_service_config_files:
+  - /config/lk-appservice.yaml
+
+experimental_features:
+  msc3266_enabled: true
+  msc4140_enabled: true
+
+rc_message:
+  per_second: 100
+  burst_count: 200
+rc_registration:
+  per_second: 100
+  burst_count: 200
+rc_login:
+  address:
+    per_second: 100
+    burst_count: 200
+  account:
+    per_second: 100
+    burst_count: 200
+  failed_attempts:
+    per_second: 100
+    burst_count: 200
+rc_joins:
+  local:
+    per_second: 100
+    burst_count: 200
+  remote:
+    per_second: 100
+    burst_count: 200

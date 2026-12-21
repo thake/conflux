@@ -1,0 +1,10 @@
+port: 7880
+log_level: info
+
+rtc:
+  port_range_start: 50200
+  port_range_end: 50220
+  use_external_ip: false
+
+keys:
+  conflux_matrix_key: conflux_matrix_secret_0123456789abcdef

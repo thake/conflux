@@ -1,0 +1,35 @@
+{
+    auto_https off
+}
+
+:443, :8445 {
+    tls /certs/matrix.crt /certs/matrix.key
+
+    handle /.well-known/matrix/client {
+        header Content-Type application/json
+        header Access-Control-Allow-Origin *
+        respond `{"m.homeserver":{"base_url":"https://localhost:8445"},"org.matrix.msc4143.rtc_foci":[{"type":"livekit","livekit_service_url":"https://localhost:8445/livekit/jwt"}]}` 200
+    }
+
+    handle /.well-known/matrix/server {
+        header Content-Type application/json
+        respond `{"m.server":"matrix.local:443"}` 200
+    }
+
+    handle_path /livekit/jwt/* {
+        reverse_proxy 127.0.0.1:8080
+    }
+
+    handle_path /livekit/sfu* {
+        reverse_proxy livekit:7880
+    }
+
+    handle /_matrix/* {
+        reverse_proxy synapse:8008
+    }
+
+    handle {
+        header Content-Type text/plain
+        respond "Conflux Local MatrixRTC / Element Call Dev Stack" 200
+    }
+}

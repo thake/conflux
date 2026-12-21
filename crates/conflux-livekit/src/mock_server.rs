@@ -436,6 +436,19 @@ fn build_mock_sdp_answer(offer_sdp: &str) -> String {
         bundle_ids.join(" ")
     );
     for (kind, mid, pt, codec_lines) in mids {
+        if kind == "application" {
+            sdp.push_str(&format!(
+                "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+                 c=IN IP4 127.0.0.1\r\n\
+                 a=mid:{mid}\r\n\
+                 a=ice-ufrag:mockufrag\r\n\
+                 a=ice-pwd:mockpassword123456789012\r\n\
+                 a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
+                 a=setup:active\r\n\
+                 a=sctp-port:5000\r\n"
+            ));
+            continue;
+        }
         let rtpmap = if !codec_lines.is_empty() {
             let mut joined = codec_lines.join("\r\n");
             joined.push_str("\r\n");

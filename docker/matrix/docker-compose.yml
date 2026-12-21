@@ -1,0 +1,71 @@
+name: conflux-matrix
+
+services:
+  caddy:
+    image: docker.io/library/caddy:2-alpine
+    restart: "no"
+    ports:
+      - "8445:8445"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../certs:/certs:ro
+    depends_on:
+      - synapse
+      - livekit
+    networks:
+      matrix_net:
+        aliases:
+          - matrix.local
+
+  synapse:
+    image: ghcr.io/element-hq/synapse:latest
+    restart: "no"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ ! -f /data/matrix.local.signing.key ]; then
+          python3 -m synapse.app.homeserver --config-path /config/homeserver.yaml --generate-keys
+        fi
+        exec python3 -m synapse.app.homeserver --config-path /config/homeserver.yaml
+    volumes:
+      - ./homeserver.yaml:/config/homeserver.yaml:ro
+      - ./lk-appservice.yaml:/config/lk-appservice.yaml:ro
+      - synapse_data:/data
+    networks:
+      matrix_net:
+
+  lk-jwt:
+    image: ghcr.io/element-hq/lk-jwt-service:0.3.0
+    restart: "no"
+    network_mode: "service:caddy"
+    environment:
+      - LIVEKIT_JWT_PORT=8080
+      - LIVEKIT_URL=wss://localhost:8445/livekit/sfu
+      - LIVEKIT_KEY=conflux_matrix_key
+      - LIVEKIT_SECRET=conflux_matrix_secret_0123456789abcdef
+      - LIVEKIT_FULL_ACCESS_HOMESERVERS=matrix.local
+      - SSL_CERT_FILE=/certs/ca.crt
+    volumes:
+      - ../certs/ca.crt:/certs/ca.crt:ro
+    depends_on:
+      - caddy
+      - synapse
+      - livekit
+
+  livekit:
+    image: docker.io/alangecker/bbb-docker-livekit:v1.13.11
+    restart: "no"
+    command: ["--config", "/etc/livekit.yaml", "--node-ip", "${MATRIX_ICE_IP:-127.0.0.1}"]
+    ports:
+      - "50200-50220:50200-50220/udp"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    networks:
+      matrix_net:
+
+volumes:
+  synapse_data:
+
+networks:
+  matrix_net:

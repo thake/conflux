@@ -1,0 +1,9 @@
+id: "lk-jwt-service"
+url: "http://lk-jwt:8080"
+as_token: "conflux_lk_as_token_0123456789abcdef"
+hs_token: "conflux_lk_hs_token_0123456789abcdef"
+sender_localpart: "_lk_jwt"
+namespaces:
+  users: []
+  rooms: []
+  aliases: []
