@@ -388,6 +388,7 @@ pub struct UnifiedPlanRemoteTrack {
     pub media: String, // "audio" | "video"
     pub ssrcs: Vec<JingleSsrc>,
     pub ssrc_groups: Vec<JingleSsrcGroup>,
+    pub active: bool,
 }
 
 /// Converts a parsed Jingle `session-initiate` into an RFC 8829 Unified Plan SDP offer
@@ -401,6 +402,18 @@ pub fn jingle_to_sdp_offer(jingle: &JingleStanza) -> String {
 pub fn jingle_to_unified_plan_sdp(
     jingle: &JingleStanza,
     remote_tracks: &[UnifiedPlanRemoteTrack],
+) -> String {
+    jingle_to_unified_plan_sdp_with_simulcast(jingle, remote_tracks, &[])
+}
+
+/// Converts a parsed Jingle `session-initiate` plus any accumulated Jingle `source-add`
+/// remote tracks into an RFC 8829 Unified Plan SDP offer/re-offer for `str0m`, optionally
+/// injecting `a=rid:<r> recv` + `a=simulcast:recv <rids>` on the primary video m-line so
+/// `str0m` allocates matching multi-layer outbound simulcast SSRCs (`a=ssrc-group:SIM`).
+pub fn jingle_to_unified_plan_sdp_with_simulcast(
+    jingle: &JingleStanza,
+    remote_tracks: &[UnifiedPlanRemoteTrack],
+    simulcast_rids: &[&str],
 ) -> String {
     let mut sdp = String::with_capacity(4096);
     sdp.push_str("v=0\r\n");
@@ -517,9 +530,7 @@ pub fn jingle_to_unified_plan_sdp(
                 _ => "sendrecv",
             };
             sdp.push_str(&format!("a={dir}\r\n"));
-            if c.rtcp_mux || true {
-                sdp.push_str("a=rtcp-mux\r\n");
-            }
+            sdp.push_str("a=rtcp-mux\r\n");
             if !ufrag.is_empty() {
                 sdp.push_str(&format!("a=ice-ufrag:{ufrag}\r\n"));
             }
@@ -530,8 +541,34 @@ pub fn jingle_to_unified_plan_sdp(
                 sdp.push_str(&format!("a=fingerprint:{fp_hash} {fp_val}\r\n"));
                 sdp.push_str(&format!("a=setup:{fp_setup}\r\n"));
             }
+            let mut has_rid_ext = false;
+            let mut used_ext_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
             for ext in &c.hdrexts {
+                if ext.uri.contains("rtp-stream-id") {
+                    has_rid_ext = true;
+                }
+                if let Ok(id) = ext.id.parse::<u32>() {
+                    used_ext_ids.insert(id);
+                }
                 sdp.push_str(&format!("a=extmap:{} {}\r\n", ext.id, ext.uri));
+            }
+            if c.media == "video" && !simulcast_rids.is_empty() && !has_rid_ext {
+                let next_id = (1u32..=14)
+                    .chain(15u32..=255)
+                    .find(|id| !used_ext_ids.contains(id))
+                    .unwrap_or(15);
+                sdp.push_str(&format!(
+                    "a=extmap:{next_id} urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\n"
+                ));
+            }
+            if c.media == "video" && !simulcast_rids.is_empty() {
+                for rid in simulcast_rids {
+                    sdp.push_str(&format!("a=rid:{rid} recv\r\n"));
+                }
+                sdp.push_str(&format!(
+                    "a=simulcast:recv {}\r\n",
+                    simulcast_rids.join(";")
+                ));
             }
             for pt in &c.payload_types {
                 if let Some(ref ch) = pt.channels {
@@ -645,7 +682,11 @@ pub fn jingle_to_unified_plan_sdp(
         sdp.push_str("c=IN IP4 0.0.0.0\r\n");
         sdp.push_str("a=rtcp:9 IN IP4 0.0.0.0\r\n");
         sdp.push_str(&format!("a=mid:{}\r\n", rt.mid));
-        sdp.push_str("a=sendonly\r\n");
+        sdp.push_str(if rt.active {
+            "a=sendonly\r\n"
+        } else {
+            "a=inactive\r\n"
+        });
         sdp.push_str("a=rtcp-mux\r\n");
         if !ufrag.is_empty() {
             sdp.push_str(&format!("a=ice-ufrag:{ufrag}\r\n"));
@@ -694,7 +735,38 @@ pub fn jingle_to_unified_plan_sdp(
                 }
             }
         }
+        // When a remote Jitsi participant advertises a 3-layer `SIM` simulcast group, JVB
+        // rewrites forwarded packets onto the primary SSRC (`sim[0]`), so bind only that primary
+        // SSRC + its `FID` RTX companion on the Unified Plan receive m-section.
+        let sim_primary: Option<&str> = rt
+            .ssrc_groups
+            .iter()
+            .find(|g| g.semantics.eq_ignore_ascii_case("SIM"))
+            .and_then(|g| g.ssrcs.first().map(String::as_str));
+        let mut allowed_ssrcs: Option<std::collections::HashSet<&str>> = None;
+        if let Some(primary) = sim_primary {
+            let mut set = std::collections::HashSet::new();
+            set.insert(primary);
+            for grp in &rt.ssrc_groups {
+                if grp.semantics.eq_ignore_ascii_case("FID")
+                    && grp.ssrcs.first().map(String::as_str) == Some(primary)
+                {
+                    for s in &grp.ssrcs {
+                        set.insert(s.as_str());
+                    }
+                }
+            }
+            allowed_ssrcs = Some(set);
+        }
         for grp in &rt.ssrc_groups {
+            if let Some(ref allow) = allowed_ssrcs {
+                if grp.semantics.eq_ignore_ascii_case("SIM") {
+                    continue;
+                }
+                if !grp.ssrcs.iter().all(|s| allow.contains(s.as_str())) {
+                    continue;
+                }
+            }
             sdp.push_str(&format!(
                 "a=ssrc-group:{} {}\r\n",
                 grp.semantics,
@@ -702,6 +774,11 @@ pub fn jingle_to_unified_plan_sdp(
             ));
         }
         for s in &rt.ssrcs {
+            if let Some(ref allow) = allowed_ssrcs
+                && !allow.contains(s.ssrc.as_str())
+            {
+                continue;
+            }
             let cname = s.cname.as_deref().unwrap_or("jitsi");
             sdp.push_str(&format!("a=ssrc:{} cname:{cname}\r\n", s.ssrc));
             if let Some(ref msid) = s.msid {
@@ -745,6 +822,7 @@ pub fn sdp_answer_to_jingle_accept(
         hdrexts: Vec<(String, String)>,
         ssrcs: Vec<(String, String, Option<String>)>,
         ssrc_groups: Vec<(String, Vec<String>)>,
+        section_msid: Option<String>,
         sctp_port: Option<String>,
     }
 
@@ -774,6 +852,7 @@ pub fn sdp_answer_to_jingle_accept(
                 hdrexts: Vec::new(),
                 ssrcs: Vec::new(),
                 ssrc_groups: Vec::new(),
+                section_msid: None,
                 sctp_port: None,
             });
             continue;
@@ -807,6 +886,8 @@ pub fn sdp_answer_to_jingle_accept(
             cur.fp_setup = v.to_string();
         } else if let Some(v) = line.strip_prefix("a=sctp-port:") {
             cur.sctp_port = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("a=msid:") {
+            cur.section_msid = Some(v.trim().to_string());
         } else if let Some(v) = line.strip_prefix("a=candidate:") {
             cur.candidates
                 .push(v.split_whitespace().map(str::to_string).collect());
@@ -979,7 +1060,7 @@ pub fn sdp_answer_to_jingle_accept(
                     "<parameter name=\"cname\" value=\"{}\"/>",
                     xml_escape(cname)
                 ));
-                if let Some(ms) = msid {
+                if let Some(ms) = msid.as_ref().or(sec.section_msid.as_ref()) {
                     xml.push_str(&format!(
                         "<parameter name=\"msid\" value=\"{}\"/>",
                         xml_escape(ms)
@@ -996,6 +1077,36 @@ pub fn sdp_answer_to_jingle_accept(
                     xml.push_str(&format!("<source ssrc=\"{}\"/>", xml_escape(s)));
                 }
                 xml.push_str("</ssrc-group>");
+            }
+            // Synthesize Jitsi's Plan-B `<ssrc-group semantics="SIM">` when `str0m` answered
+            // multi-layer simulcast (`a=simulcast:send q;h;f` -> 2..3 primary video SSRCs).
+            let has_sim_group = sec
+                .ssrc_groups
+                .iter()
+                .any(|(sem, _)| sem.eq_ignore_ascii_case("SIM"));
+            if sec.media == "video" && !has_sim_group {
+                let fid_primaries: Vec<&str> = sec
+                    .ssrc_groups
+                    .iter()
+                    .filter(|(sem, list)| sem.eq_ignore_ascii_case("FID") && !list.is_empty())
+                    .map(|(_, list)| list[0].as_str())
+                    .collect();
+                let sim_ssrcs: Vec<&str> = if fid_primaries.len() >= 2 {
+                    fid_primaries
+                } else if sec.ssrc_groups.is_empty() && sec.ssrcs.len() >= 2 {
+                    sec.ssrcs.iter().map(|(s, _, _)| s.as_str()).collect()
+                } else {
+                    Vec::new()
+                };
+                if sim_ssrcs.len() >= 2 {
+                    xml.push_str(
+                        "<ssrc-group semantics=\"SIM\" xmlns=\"urn:xmpp:jingle:apps:rtp:ssma:0\">",
+                    );
+                    for s in sim_ssrcs {
+                        xml.push_str(&format!("<source ssrc=\"{}\"/>", xml_escape(s)));
+                    }
+                    xml.push_str("</ssrc-group>");
+                }
             }
             xml.push_str("<rtcp-mux/>");
             xml.push_str("</description>");
@@ -1030,8 +1141,21 @@ pub fn sdp_answer_to_jingle_accept(
                 let ip = &c[4];
                 let port = &c[5];
                 let cand_type = &c[7];
+                let mut extra = String::new();
+                let mut i = 8usize;
+                while i + 1 < c.len() {
+                    if c[i] == "raddr" {
+                        extra.push_str(&format!(" rel-addr=\"{}\"", xml_escape(&c[i + 1])));
+                        i += 2;
+                    } else if c[i] == "rport" {
+                        extra.push_str(&format!(" rel-port=\"{}\"", xml_escape(&c[i + 1])));
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
                 xml.push_str(&format!(
-                    "<candidate component=\"{}\" foundation=\"{}\" generation=\"0\" ip=\"{}\" network=\"1\" port=\"{}\" priority=\"{}\" protocol=\"{}\" type=\"{}\"/>",
+                    "<candidate component=\"{}\" foundation=\"{}\" generation=\"0\" ip=\"{}\" network=\"1\" port=\"{}\" priority=\"{}\" protocol=\"{}\" type=\"{}\"{extra}/>",
                     xml_escape(component),
                     xml_escape(foundation),
                     xml_escape(ip),
@@ -1113,5 +1237,155 @@ mod tests {
         let reparsed = parse_jingle_iq(&accept_xml).expect("reparse session-accept");
         assert_eq!(reparsed.action, "session-accept");
         assert_eq!(reparsed.contents.len(), 3);
+    }
+
+    #[test]
+    fn jingle_simulcast_offer_and_plan_b_sim_accept_roundtrip() {
+        let sample_iq = r#"
+<iq id="iq-2" from="room@muc.meet.jitsi/focus" to="me@meet.jitsi/res" type="set" xmlns="jabber:client">
+  <jingle action="session-initiate" initiator="room@muc.meet.jitsi/focus" sid="sid-sim" xmlns="urn:xmpp:jingle:1">
+    <group semantics="BUNDLE" xmlns="urn:xmpp:jingle:apps:grouping:0">
+      <content name="audio"/>
+      <content name="video"/>
+    </group>
+    <content creator="initiator" name="audio" senders="both">
+      <description media="audio" xmlns="urn:xmpp:jingle:apps:rtp:1">
+        <payload-type id="111" name="opus" clockrate="48000" channels="2"/>
+        <rtcp-mux/>
+      </description>
+      <transport ufrag="u1" pwd="p1234567890123456789012" xmlns="urn:xmpp:jingle:transports:ice-udp:1">
+        <fingerprint hash="sha-256" setup="actpass" xmlns="urn:xmpp:jingle:apps:dtls:0">AA:BB:CC</fingerprint>
+      </transport>
+    </content>
+    <content creator="initiator" name="video" senders="both">
+      <description media="video" xmlns="urn:xmpp:jingle:apps:rtp:1">
+        <payload-type id="100" name="VP8" clockrate="90000"/>
+        <payload-type id="96" name="rtx" clockrate="90000"><parameter name="apt" value="100"/></payload-type>
+        <rtcp-mux/>
+      </description>
+      <transport ufrag="u1" pwd="p1234567890123456789012" xmlns="urn:xmpp:jingle:transports:ice-udp:1">
+        <fingerprint hash="sha-256" setup="actpass" xmlns="urn:xmpp:jingle:apps:dtls:0">AA:BB:CC</fingerprint>
+      </transport>
+    </content>
+  </jingle>
+</iq>"#;
+        let offer = parse_jingle_iq(sample_iq).expect("parse offer");
+        let remote_sim_track = UnifiedPlanRemoteTrack {
+            mid: "rv-1".to_string(),
+            media: "video".to_string(),
+            ssrcs: vec![
+                JingleSsrc {
+                    ssrc: "1001".into(),
+                    cname: Some("c1".into()),
+                    msid: Some("s1 t1".into()),
+                    label: None,
+                    mslabel: None,
+                    owner: Some("peer1".into()),
+                },
+                JingleSsrc {
+                    ssrc: "1002".into(),
+                    cname: Some("c1".into()),
+                    msid: Some("s1 t1".into()),
+                    label: None,
+                    mslabel: None,
+                    owner: Some("peer1".into()),
+                },
+                JingleSsrc {
+                    ssrc: "1003".into(),
+                    cname: Some("c1".into()),
+                    msid: Some("s1 t1".into()),
+                    label: None,
+                    mslabel: None,
+                    owner: Some("peer1".into()),
+                },
+                JingleSsrc {
+                    ssrc: "2001".into(),
+                    cname: Some("c1".into()),
+                    msid: Some("s1 t1".into()),
+                    label: None,
+                    mslabel: None,
+                    owner: Some("peer1".into()),
+                },
+            ],
+            ssrc_groups: vec![
+                JingleSsrcGroup {
+                    semantics: "SIM".into(),
+                    ssrcs: vec!["1001".into(), "1002".into(), "1003".into()],
+                },
+                JingleSsrcGroup {
+                    semantics: "FID".into(),
+                    ssrcs: vec!["1001".into(), "2001".into()],
+                },
+            ],
+            active: true,
+        };
+        let rids = ["q", "h", "f"];
+        let sdp = jingle_to_unified_plan_sdp_with_simulcast(&offer, &[remote_sim_track], &rids);
+        assert!(sdp.contains("a=rid:q recv"));
+        assert!(sdp.contains("a=rid:h recv"));
+        assert!(sdp.contains("a=rid:f recv"));
+        assert!(sdp.contains("a=simulcast:recv q;h;f"));
+        assert!(sdp.contains("urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id"));
+        // Remote SIM track collapses cleanly to primary SSRC 1001 + FID RTX 2001 (no SIM in Unified Plan)
+        assert!(sdp.contains("a=ssrc:1001 cname:c1"));
+        assert!(sdp.contains("a=ssrc-group:FID 1001 2001"));
+        assert!(!sdp.contains("a=ssrc-group:SIM"));
+
+        // Simulated str0m answer SDP containing 3 FID groups for q/h/f -> Jingle session-accept
+        // must synthesize `<ssrc-group semantics="SIM">` with all 3 primary SSRCs.
+        let answer_sdp = "\
+v=0\r\n\
+o=- 0 0 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE audio video\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+c=IN IP4 127.0.0.1\r\n\
+a=mid:audio\r\n\
+a=ice-ufrag:au\r\n\
+a=ice-pwd:ap123456789012345678901\r\n\
+a=fingerprint:sha-256 11:22:33\r\n\
+a=setup:active\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+a=ssrc:5000 cname:conflux\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 100 96\r\n\
+c=IN IP4 127.0.0.1\r\n\
+a=mid:video\r\n\
+a=ice-ufrag:au\r\n\
+a=ice-pwd:ap123456789012345678901\r\n\
+a=fingerprint:sha-256 11:22:33\r\n\
+a=setup:active\r\n\
+a=rtpmap:100 VP8/90000\r\n\
+a=rtpmap:96 rtx/90000\r\n\
+a=ssrc-group:FID 6001 7001\r\n\
+a=ssrc-group:FID 6002 7002\r\n\
+a=ssrc-group:FID 6003 7003\r\n\
+a=ssrc:6001 cname:conflux\r\n\
+a=ssrc:7001 cname:conflux\r\n\
+a=ssrc:6002 cname:conflux\r\n\
+a=ssrc:7002 cname:conflux\r\n\
+a=ssrc:6003 cname:conflux\r\n\
+a=ssrc:7003 cname:conflux\r\n";
+
+        let accept_xml =
+            sdp_answer_to_jingle_accept(answer_sdp, "acc-sim", &offer, "me@meet.jitsi/res");
+        let parsed_acc = parse_jingle_iq(&accept_xml).expect("parse session-accept");
+        let vid = parsed_acc
+            .contents
+            .iter()
+            .find(|c| c.media == "video")
+            .expect("video content");
+        let sim_group = vid
+            .ssrc_groups
+            .iter()
+            .find(|g| g.semantics == "SIM")
+            .expect("synthesized SIM ssrc-group");
+        assert_eq!(sim_group.ssrcs, vec!["6001", "6002", "6003"]);
+        let fid_count = vid
+            .ssrc_groups
+            .iter()
+            .filter(|g| g.semantics == "FID")
+            .count();
+        assert_eq!(fid_count, 3);
     }
 }

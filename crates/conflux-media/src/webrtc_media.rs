@@ -717,6 +717,7 @@ pub struct WebRtcVideoSender {
     quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>>,
     sfu_subscribed_mask: Arc<std::sync::Mutex<Option<Arc<AtomicU8>>>>,
     applied_bitrate_bps: Arc<AtomicU32>,
+    applied_height: Arc<AtomicU32>,
 }
 
 impl WebRtcVideoSender {
@@ -886,9 +887,10 @@ impl WebRtcVideoSender {
         let mut rgba_caps_builder = gst::Caps::builder("video/x-raw")
             .field("width", width)
             .field("height", height);
+        let has_rgba_effect = effect.is_some();
         // Only force RGBA when the background-effects pad probe is attached; otherwise let
         // GStreamer negotiate native YUV (NV12/I420) directly to the encoder.
-        if effect.is_some() {
+        if has_rgba_effect {
             rgba_caps_builder = rgba_caps_builder.field("format", "RGBA");
         }
         if is_pipewire_screen {
@@ -930,6 +932,7 @@ impl WebRtcVideoSender {
             Arc::new(std::sync::Mutex::new(None));
         let initial_bitrate_bps: u32 = if is_screenshare { 1_200_000 } else { 550_000 };
         let applied_bitrate_bps = Arc::new(AtomicU32::new(initial_bitrate_bps));
+        let applied_height = Arc::new(AtomicU32::new(height.max(90) as u32));
 
         // Optional GTK4 paintable sink branch for live local PiP preview (webcam only, mirrored
         // horizontally for physical webcam sources while keeping outbound video un-mirrored).
@@ -1443,7 +1446,56 @@ impl WebRtcVideoSender {
             let applied_br_cb = Arc::clone(&applied_bitrate_bps);
             let enc_cb = built_enc.downgrade();
             let rate_cb = rate.downgrade();
+            let base_fps = fps;
             let frame_ms = (1000 / fps.max(1)) as u32;
+
+            // Install dynamic resolution scaling synchronously on `videoscale`'s sink pad
+            // (same streaming thread as capture!) so caps renegotiation NEVER races with
+            // an in-flight buffer (`GST_FLOW_NOT_NEGOTIATED`).
+            if !is_pipewire_screen
+                && !is_screenshare
+                && enc_cb.supports_in_place_resolution_scaling()
+                && let Some(scale_sink) = scale.static_pad("sink")
+            {
+                let q_res = Arc::clone(&quality);
+                let applied_h_res = Arc::clone(&applied_height);
+                let caps_res = rgba_filter.downgrade();
+                let enc_res = built_enc.downgrade();
+                let base_w = width;
+                let base_h = height;
+                scale_sink.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    if let Ok(guard) = q_res.try_lock()
+                        && let Some(ref q) = *guard
+                    {
+                        let max_h = q.external_max_height();
+                        let (target_w, target_h) =
+                            crate::quality::scale_dimensions_for_max_height(base_w, base_h, max_h);
+                        let cur_h = applied_h_res.load(Ordering::Relaxed);
+                        if target_h as u32 != cur_h
+                            && let Some(cf) = caps_res.upgrade()
+                        {
+                            let mut cb = gst::Caps::builder("video/x-raw")
+                                .field("width", target_w)
+                                .field("height", target_h);
+                            if has_rgba_effect {
+                                cb = cb.field("format", "RGBA");
+                            }
+                            cf.set_property("caps", cb.build());
+                            applied_h_res.store(target_h as u32, Ordering::Relaxed);
+                            let _ = enc_res.force_keyframe();
+                            tracing::info!(
+                                encoder = %enc_res.element_name,
+                                prev_height = cur_h,
+                                new_width = target_w,
+                                new_height = target_h,
+                                "WebRtcVideoSender dynamically adapted outbound resolution"
+                            );
+                        }
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+            }
+
             primary_encoder = built_enc;
             appsinks.push(appsink.clone());
 
@@ -1478,7 +1530,8 @@ impl WebRtcVideoSender {
                                     && !is_screenshare
                                     && let Some(r) = rate_cb.upgrade()
                                 {
-                                    let target_fps = q.tier().recommended_cam_fps().min(fps.max(5));
+                                    let target_fps =
+                                        q.tier().recommended_cam_fps().min(base_fps.max(5));
                                     r.set_property("max-rate", target_fps);
                                 }
                                 applied_br_cb.store(desired, Ordering::Relaxed);
@@ -1564,7 +1617,12 @@ impl WebRtcVideoSender {
             quality,
             sfu_subscribed_mask,
             applied_bitrate_bps,
+            applied_height,
         })
+    }
+
+    pub fn current_encoded_height(&self) -> u32 {
+        self.applied_height.load(Ordering::Relaxed)
     }
 
     pub fn is_simulcast(&self) -> bool {

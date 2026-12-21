@@ -816,6 +816,7 @@ impl MeetingBackend for BbbBackend {
     }
 
     async fn start_webrtc_media(&self) -> CoreResult<Option<ConferenceMediaBridge>> {
+        self.abort_media_tasks();
         let bind_addr =
             std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
         if self.client.livekit_connection_info().await.is_ok() {
@@ -1394,10 +1395,14 @@ impl BbbBackend {
                 });
             }
             let connecting_cams: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+            let shared_wanted_ids: Arc<std::sync::Mutex<HashSet<String>>> =
+                Arc::new(std::sync::Mutex::new(HashSet::new()));
             let mut latest_streams: Vec<(String, String, String)> = Vec::new();
+            let mut prev_active_ids: HashSet<String> = HashSet::new();
             let mut hidden_mids: HashSet<String> = HashSet::new();
             let mut cam_policy = bbb_client_view.camera_quality_policy().await;
             let mut is_privileged = bbb_client_view.is_presenter().await;
+            let mut last_threshold_change: Option<tokio::time::Instant> = None;
             let mut initial_iter = initial_events.into_iter();
             loop {
                 let mut reconcile_cameras = false;
@@ -1558,24 +1563,42 @@ impl BbbBackend {
                     }
                 }
                 if reconcile_cameras {
-                    // 1. Outbound BBB 3.0 `cameraQualityThresholds` step-down / restore
+                    // 1. Outbound BBB 3.0 `cameraQualityThresholds` bitrate + resolution step-down / restore
+                    //    (debounced by `cam_policy.debounce_ms` to avoid resolution thrashing).
                     let cap_bps = cam_policy
                         .resolve_bitrate_cap_bps(latest_streams.len(), is_privileged)
                         .unwrap_or(0);
-                    if cap_bps != quality_for_cam_policy.external_cap_bps() {
+                    let max_h = cam_policy
+                        .resolve_max_height(latest_streams.len(), is_privileged)
+                        .unwrap_or(0);
+                    let debounce_ok = last_threshold_change.is_none_or(|t| {
+                        t.elapsed() >= std::time::Duration::from_millis(cam_policy.debounce_ms)
+                    });
+                    if (cap_bps != quality_for_cam_policy.external_cap_bps()
+                        || max_h != quality_for_cam_policy.external_max_height())
+                        && debounce_ok
+                    {
+                        last_threshold_change = Some(tokio::time::Instant::now());
                         let applied = quality_for_cam_policy.set_external_cap_bps(cap_bps);
+                        let applied_h = quality_for_cam_policy.set_external_max_height(max_h);
                         info!(
                             active_cameras = latest_streams.len(),
                             cap_kbps = cap_bps / 1000,
                             applied_kbps = applied / 1000,
+                            max_height = applied_h,
                             is_privileged,
-                            "BBB 3.0 cameraQualityThresholds updated outbound bitrate cap"
+                            "BBB 3.0 cameraQualityThresholds updated outbound bitrate & resolution cap"
                         );
                     }
 
                     // 2. Inbound BBB 3.0 webcam pagination & Focus-mode visibility subscription
                     let all_active_ids: HashSet<String> =
                         latest_streams.iter().map(|(s, _, _)| s.clone()).collect();
+                    // Prune departed cameras from `hidden_mids` so it never grows unboundedly
+                    for gone in prev_active_ids.difference(&all_active_ids) {
+                        hidden_mids.remove(gone);
+                    }
+                    prev_active_ids = all_active_ids.clone();
                     let max_subs = if cam_policy.pagination_enabled {
                         cam_policy.max_visible_webcams.max(1)
                     } else {
@@ -1603,6 +1626,9 @@ impl BbbBackend {
                     }
                     let wanted_ids: HashSet<String> =
                         wanted_streams.iter().map(|(s, _, _)| s.clone()).collect();
+                    if let Ok(mut sw) = shared_wanted_ids.lock() {
+                        *sw = wanted_ids.clone();
+                    }
 
                     if let Ok(mut map) = remote_cams_bg.lock() {
                         let drop_ids: Vec<String> = map
@@ -1642,6 +1668,7 @@ impl BbbBackend {
                         let cams_c = Arc::clone(&remote_cams_bg);
                         let conn_c = Arc::clone(&connecting_cams);
                         let closed_c = Arc::clone(&sfu_closed_view);
+                        let wanted_c = Arc::clone(&shared_wanted_ids);
                         tokio::spawn(async move {
                             let res: Option<(BbbSfuClient, WebRtcHandle)> = async {
                                 let sfu = BbbSfuClient::connect_with_cookie(
@@ -1691,14 +1718,26 @@ impl BbbBackend {
                             .await;
                             conn_c.lock().await.remove(&stream_id);
                             if let Some((sfu, handle)) = res {
-                                if closed_c.load(std::sync::atomic::Ordering::Relaxed) {
+                                // Check `closed_c` AND `wanted_c` while holding `cams_c` so a camera
+                                // that departed/hid mid-handshake can never leak a zombie viewer.
+                                let keep = if let Ok(mut m) = cams_c.lock() {
+                                    let still_wanted =
+                                        wanted_c.lock().is_ok_and(|w| w.contains(&stream_id));
+                                    if closed_c.load(std::sync::atomic::Ordering::Relaxed)
+                                        || !still_wanted
+                                    {
+                                        false
+                                    } else {
+                                        info!(%stream_id, "Subscribed to remote BBB 3.0 SFU webcam");
+                                        m.insert(stream_id, (sfu, handle));
+                                        return;
+                                    }
+                                } else {
+                                    false
+                                };
+                                if !keep {
                                     handle.stop();
                                     sfu.close();
-                                } else {
-                                    info!(%stream_id, "Subscribed to remote BBB 3.0 SFU webcam");
-                                    if let Ok(mut m) = cams_c.lock() {
-                                        m.insert(stream_id, (sfu, handle));
-                                    }
                                 }
                             }
                         });

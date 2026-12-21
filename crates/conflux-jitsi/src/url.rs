@@ -58,8 +58,10 @@ impl JitsiMeetingUrl {
             trimmed.to_string()
         };
 
-        let parsed = Url::parse(&normalized)
-            .map_err(|e| JitsiError::InvalidUrl(format!("{trimmed}: {e}")))?;
+        let parsed = Url::parse(&normalized).map_err(|e| {
+            let safe = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+            JitsiError::InvalidUrl(format!("{safe}: {e}"))
+        })?;
         let host = parsed
             .host_str()
             .filter(|h| !h.is_empty())

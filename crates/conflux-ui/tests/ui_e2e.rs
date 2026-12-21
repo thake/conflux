@@ -1065,9 +1065,8 @@ fn headless_gtk4_ui_live_jitsi_e2e() {
         let mut rx_video_frames = 0u64;
         let mut got_gtk_chat = false;
         let mut inbound = bridge.inbound_rx;
-        let mut producer =
-            SyntheticWebRtcProducer::start(bridge.outbound_tx, true, true, 640, 480, 15)
-                .expect("start remote SyntheticWebRtcProducer");
+        let mut producer = SyntheticWebRtcProducer::start_simulcast(bridge.outbound_tx, true, 15)
+            .expect("start remote 3-layer simulcast SyntheticWebRtcProducer");
         ready_peer_bg.notify_one();
 
         let wait_stop = stop_peer_bg.notified();
@@ -1208,9 +1207,8 @@ fn headless_gtk4_ui_live_matrix_e2e() {
         let mut rx_video_frames = 0u64;
         let mut got_gtk_chat = false;
         let mut inbound = bridge.inbound_rx;
-        let mut producer =
-            SyntheticWebRtcProducer::start(bridge.outbound_tx, true, true, 640, 480, 15)
-                .expect("start remote SyntheticWebRtcProducer");
+        let mut producer = SyntheticWebRtcProducer::start_simulcast(bridge.outbound_tx, true, 15)
+            .expect("start remote 3-layer simulcast SyntheticWebRtcProducer");
         ready_peer_bg.notify_one();
 
         let wait_stop = stop_peer_bg.notified();

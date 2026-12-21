@@ -85,22 +85,18 @@ impl MatrixBackend {
                 match mrx.recv().await {
                     Ok(ev) => match ev {
                         MatrixEvent::StateChanged(st) => {
+                            // `MatrixState::Connected` is emitted before `LiveKitSession::connect`
+                            // finishes; `MatrixBackend::join` emits `ServerInfo(media_ready=true)`
+                            // + `ConferenceState::Connected` only once `self.session` is populated.
                             let mapped = match st {
-                                MatrixState::Connecting => ConferenceState::Connecting,
-                                MatrixState::Connected => {
-                                    let _ = tx.send(ConferenceEvent::CapabilitiesChanged(
-                                        matrix_capabilities(),
-                                    ));
-                                    let _ = tx.send(ConferenceEvent::ServerInfo {
-                                        detail: "MatrixRTC · Element Call (LiveKit SFU)".into(),
-                                        media_ready: true,
-                                    });
-                                    ConferenceState::Connected
-                                }
-                                MatrixState::Left => ConferenceState::Left,
-                                MatrixState::Failed(msg) => ConferenceState::Failed(msg),
+                                MatrixState::Connecting => Some(ConferenceState::Connecting),
+                                MatrixState::Connected => None,
+                                MatrixState::Left => Some(ConferenceState::Left),
+                                MatrixState::Failed(msg) => Some(ConferenceState::Failed(msg)),
                             };
-                            let _ = tx.send(ConferenceEvent::StateChanged(mapped));
+                            if let Some(m) = mapped {
+                                let _ = tx.send(ConferenceEvent::StateChanged(m));
+                            }
                         }
                         MatrixEvent::ParticipantJoined(p) => {
                             let _ = tx.send(ConferenceEvent::ParticipantJoined(map_participant(p)));
@@ -232,14 +228,30 @@ impl MeetingBackend for MatrixBackend {
 
         // Connect shared LiveKitSession using the signed SFU JWT obtained via Matrix OpenID -> lk-jwt-service
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        let lk_session =
-            Arc::new(LiveKitSession::connect(&grant.url, &grant.jwt, bind_addr).await?);
+        let lk_session = match LiveKitSession::connect(&grant.url, &grant.jwt, bind_addr).await {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                // Prevent leaving an active Matrix room + /sync loop behind on LiveKit connect error.
+                let _ = self.client.leave().await;
+                return Err(e);
+            }
+        };
         if !display_name.trim().is_empty() {
             let _ = lk_session.client.update_name(display_name.trim()).await;
         }
         if let Some(old) = self.session.lock().await.replace(lk_session) {
             old.close().await;
         }
+        let _ = self
+            .events_tx
+            .send(ConferenceEvent::CapabilitiesChanged(matrix_capabilities()));
+        let _ = self.events_tx.send(ConferenceEvent::ServerInfo {
+            detail: "MatrixRTC · Element Call (LiveKit SFU)".into(),
+            media_ready: true,
+        });
+        let _ = self
+            .events_tx
+            .send(ConferenceEvent::StateChanged(ConferenceState::Connected));
         info!(sfu = %grant.url, "MatrixRTC connected to LiveKit SFU via lk-jwt-service grant");
         Ok(())
     }
@@ -323,6 +335,7 @@ impl MeetingBackend for MatrixBackend {
         });
 
         let session_ctrl = Arc::clone(&session);
+        let session_slot_ctrl = Arc::clone(&self.session);
         let ctrl_task = tokio::spawn(async move {
             let mut sharing_active = false;
             let mut sharing_audio_active = false;
@@ -393,6 +406,7 @@ impl MeetingBackend for MatrixBackend {
                     }
                     WebRtcMediaCommand::Close => {
                         session_ctrl.close().await;
+                        *session_slot_ctrl.lock().await = None;
                         break;
                     }
                 }

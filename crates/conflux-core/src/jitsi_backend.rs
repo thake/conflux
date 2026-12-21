@@ -11,15 +11,20 @@ use crate::resilience::ResilientOutboundPump;
 use async_trait::async_trait;
 use conflux_jitsi::{
     JingleSsrc, JingleSsrcGroup, JingleStanza, JitsiClient, JitsiEvent, JitsiMeetingUrl,
-    JitsiParticipant, JitsiState, UnifiedPlanRemoteTrack, jingle_to_sdp_offer,
-    jingle_to_unified_plan_sdp, sdp_answer_to_jingle_accept,
+    JitsiParticipant, JitsiState, UnifiedPlanRemoteTrack, build_colibri_receiver_constraints,
+    jingle_to_unified_plan_sdp_with_simulcast, parse_colibri_sender_constraints,
+    sdp_answer_to_jingle_accept,
 };
 use conflux_media::hwaccel::VideoCodec;
 use conflux_media::webrtc::{WebRtcHandle, WebRtcInboundSample, WebRtcMediaKind, WebRtcPeer};
+use conflux_media::{
+    AdaptiveBitrateConfig, AdaptiveVideoQuality, SIMULCAST_MASK_ALL, SIMULCAST_MASK_F,
+    SIMULCAST_MASK_H, SIMULCAST_MASK_Q,
+};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tracing::{info, warn};
 
@@ -104,13 +109,33 @@ impl ModeratorController for JitsiModeratorAdapter {
     }
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct JitsiActivePeer {
+    handle: WebRtcHandle,
+    fwd_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for JitsiActivePeer {
+    fn drop(&mut self) {
+        self.fwd_task.abort();
+        self.handle.stop();
+    }
+}
+
 pub struct JitsiBackend {
     client: JitsiClient,
     is_moderator: Arc<AtomicBool>,
     events_tx: broadcast::Sender<ConferenceEvent>,
     bridge_task: tokio::task::JoinHandle<()>,
     media_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    active_peer: Arc<Mutex<Option<WebRtcHandle>>>,
+    active_peer: Arc<Mutex<Option<JitsiActivePeer>>>,
 }
 
 impl JitsiBackend {
@@ -245,14 +270,55 @@ struct JingleMediaCtx {
     sink_tx: tokio::sync::watch::Sender<
         Option<mpsc::Sender<conflux_media::webrtc::WebRtcOutboundSample>>,
     >,
-    active_peer: Arc<Mutex<Option<WebRtcHandle>>>,
+    active_peer: Arc<Mutex<Option<JitsiActivePeer>>>,
     mid_to_owner: Arc<Mutex<HashMap<String, String>>>,
-    colibri_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    colibri_tx: Arc<Mutex<Option<mpsc::Sender<String>>>>,
+    colibri_task: Arc<Mutex<Option<AbortOnDrop>>>,
     bridge_keyframe_flag: Arc<AtomicBool>,
+    quality: Arc<AdaptiveVideoQuality>,
+    sfu_subscribed_mask: Arc<AtomicU8>,
+    codec_tx: tokio::sync::watch::Sender<VideoCodec>,
+    sim_tx: tokio::sync::watch::Sender<Vec<String>>,
+    simulcast_rids: Vec<&'static str>,
+}
+
+/// Applies a JVB Colibri `SenderVideoConstraints` `idealHeight` cap to both
+/// `AdaptiveVideoQuality` (dynamic single-layer height + bitrate) and the simulcast layer mask.
+pub(crate) fn apply_jitsi_sender_video_constraints(
+    ideal_height: u32,
+    quality: &AdaptiveVideoQuality,
+    sfu_mask: &AtomicU8,
+) {
+    let (mask, cap_bps) = if ideal_height == 0 {
+        (SIMULCAST_MASK_Q, 150_000)
+    } else if ideal_height <= 240 {
+        (SIMULCAST_MASK_Q, 220_000)
+    } else if ideal_height <= 480 {
+        (SIMULCAST_MASK_Q | SIMULCAST_MASK_H, 600_000)
+    } else {
+        (SIMULCAST_MASK_Q | SIMULCAST_MASK_H | SIMULCAST_MASK_F, 0)
+    };
+    sfu_mask.store(mask, Ordering::Relaxed);
+    quality.set_external_cap_bps(cap_bps);
+    let max_h = if ideal_height == 0 {
+        180
+    } else if ideal_height >= 1080 {
+        0
+    } else {
+        ideal_height
+    };
+    quality.set_external_max_height(max_h);
+    info!(
+        ideal_height,
+        mask,
+        cap_kbps = cap_bps / 1000,
+        max_height = max_h,
+        "Applied Jitsi Colibri SenderVideoConstraints"
+    );
 }
 
 async fn accept_jingle_offer(ctx: &JingleMediaCtx, offer: &JingleStanza) -> CoreResult<()> {
-    let offer_sdp = jingle_to_sdp_offer(offer);
+    let offer_sdp = jingle_to_unified_plan_sdp_with_simulcast(offer, &[], &ctx.simulcast_rids);
     let content_summary: Vec<String> = offer
         .contents
         .iter()
@@ -269,12 +335,19 @@ async fn accept_jingle_offer(ctx: &JingleMediaCtx, offer: &JingleStanza) -> Core
     info!(
         sid = %offer.sid,
         offer_lines = offer_sdp.lines().count(),
+        simulcast_rids = ?ctx.simulcast_rids,
         ?content_summary,
-        "Translating Jitsi Jingle offer to Unified Plan SDP"
+        "Translating Jitsi Jingle offer to Unified Plan SDP (TWCC BWE + Simulcast)"
     );
-    let (peer, answer_sdp) = WebRtcPeer::accept_offer(&offer_sdp, ctx.bind_addr)
-        .await
-        .map_err(|e| CoreError::Media(format!("Jitsi str0m accept_offer failed: {e}")))?;
+    let (peer, answer_sdp) = WebRtcPeer::accept_offer_with_options(
+        &offer_sdp,
+        ctx.bind_addr,
+        true,
+        Some(Arc::clone(&ctx.quality)),
+        Some(Arc::clone(&ctx.sfu_subscribed_mask)),
+    )
+    .await
+    .map_err(|e| CoreError::Media(format!("Jitsi str0m accept_offer failed: {e}")))?;
 
     let our_jid = ctx.client.local_jid().await;
     let accept_id = format!("accept-{}", uuid::Uuid::new_v4().simple());
@@ -284,40 +357,48 @@ async fn accept_jingle_offer(ctx: &JingleMediaCtx, offer: &JingleStanza) -> Core
         .await
         .map_err(|e| CoreError::Protocol(e.to_string()))?;
 
-    // If JVB advertised a Colibri WebSocket URL, connect and send ReceiverVideoConstraints
-    if let Some(ws_url) = offer
+    // If JVB advertised a Colibri WebSocket URL, connect and wire dynamic Receiver/Sender constraints
+    let has_colibri_ws = if let Some(ws_url) = offer
         .contents
         .iter()
         .find_map(|c| c.colibri_ws_url.as_ref())
         .cloned()
     {
-        let h = ctx.client.spawn_colibri_ws(ws_url);
-        if let Some(old) = ctx.colibri_task.lock().await.replace(h) {
-            old.abort();
-        }
-    }
+        let (ws_tx, h) = ctx.client.spawn_colibri_ws(ws_url);
+        *ctx.colibri_tx.lock().await = Some(ws_tx);
+        *ctx.colibri_task.lock().await = Some(AbortOnDrop(h));
+        true
+    } else {
+        false
+    };
 
     let mut handle = peer.start();
     let peer_kf = handle.keyframe_flag();
+    let mut peer_codec_rx = handle.subscribe_video_codec();
+    let mut peer_sim_rx = handle.subscribe_simulcast_rids();
+    let _ = ctx.codec_tx.send(*peer_codec_rx.borrow());
+    let _ = ctx.sim_tx.send(peer_sim_rx.borrow().clone());
     let _ = ctx.sink_tx.send(Some(handle.outbound_tx.clone()));
     let mut rx = std::mem::replace(&mut handle.inbound_rx, mpsc::channel(1).1);
     let mut data_rx = std::mem::replace(&mut handle.inbound_data_rx, mpsc::channel(1).1);
 
-    // Also send ReceiverVideoConstraints over the Colibri SCTP DataChannel when SCTP is negotiated
-    let constraints_json = serde_json::json!({
-        "colibriClass": "ReceiverVideoConstraints",
-        "defaultConstraints": { "maxHeight": 720 },
-        "lastN": 12
-    })
-    .to_string()
-    .into_bytes();
-    let _ = handle.send_data("colibri", false, constraints_json).await;
+    // Send initial ReceiverVideoConstraints over Colibri SCTP DataChannel when Colibri WS is absent
+    if !has_colibri_ws {
+        let constraints_json = build_colibri_receiver_constraints(&[], 720, 12)
+            .to_string()
+            .into_bytes();
+        let _ = handle.send_data("colibri", false, constraints_json).await;
+    }
 
     let fwd_tx = ctx.inbound_tx.clone();
     let mid_map = Arc::clone(&ctx.mid_to_owner);
     let client_lbl = ctx.client.clone();
     let bridge_kf = Arc::clone(&ctx.bridge_keyframe_flag);
-    tokio::spawn(async move {
+    let quality_dc = Arc::clone(&ctx.quality);
+    let mask_dc = Arc::clone(&ctx.sfu_subscribed_mask);
+    let codec_tx_bg = ctx.codec_tx.clone();
+    let sim_tx_bg = ctx.sim_tx.clone();
+    let fwd_task = tokio::spawn(async move {
         let mut kf_iv = tokio::time::interval(std::time::Duration::from_millis(50));
         loop {
             tokio::select! {
@@ -325,6 +406,12 @@ async fn accept_jingle_offer(ctx: &JingleMediaCtx, offer: &JingleStanza) -> Core
                     if peer_kf.swap(false, Ordering::Relaxed) {
                         bridge_kf.store(true, Ordering::Relaxed);
                     }
+                }
+                Ok(()) = peer_codec_rx.changed() => {
+                    let _ = codec_tx_bg.send(*peer_codec_rx.borrow_and_update());
+                }
+                Ok(()) = peer_sim_rx.changed() => {
+                    let _ = sim_tx_bg.send(peer_sim_rx.borrow_and_update().clone());
                 }
                 maybe_sample = rx.recv() => {
                     let Some(mut sample) = maybe_sample else {
@@ -348,18 +435,22 @@ async fn accept_jingle_offer(ctx: &JingleMediaCtx, offer: &JingleStanza) -> Core
                     let _ = fwd_tx.send(sample);
                 }
                 maybe_dc = data_rx.recv() => {
-                    if maybe_dc.is_none() {
+                    let Some(dc) = maybe_dc else {
                         break;
+                    };
+                    if let Ok(txt) = std::str::from_utf8(&dc.data)
+                        && let Some(ideal_h) = parse_colibri_sender_constraints(txt)
+                    {
+                        apply_jitsi_sender_video_constraints(ideal_h, &quality_dc, &mask_dc);
                     }
                 }
             }
         }
     });
 
-    if let Some(old) = ctx.active_peer.lock().await.replace(handle) {
-        old.stop();
-    }
-    info!(sid = %offer.sid, "Accepted Jitsi Jingle session-initiate and connected str0m WebRTC peer");
+    // Replacing old `JitsiActivePeer` aborts its `fwd_task` and stops its `WebRtcHandle` via `Drop`.
+    *ctx.active_peer.lock().await = Some(JitsiActivePeer { handle, fwd_task });
+    info!(sid = %offer.sid, "Accepted Jitsi Jingle session-initiate with TWCC BWE + Simulcast");
     Ok(())
 }
 
@@ -368,7 +459,8 @@ async fn apply_jingle_source_add(
     base_offer: &Arc<Mutex<Option<JingleStanza>>>,
     remote_tracks: &Arc<Mutex<Vec<UnifiedPlanRemoteTrack>>>,
     mid_to_owner: &Arc<Mutex<HashMap<String, String>>>,
-    active_peer: &Arc<Mutex<Option<WebRtcHandle>>>,
+    active_peer: &Arc<Mutex<Option<JitsiActivePeer>>>,
+    simulcast_rids: &[&str],
 ) {
     let Some(base) = base_offer.lock().await.clone() else {
         return;
@@ -381,8 +473,9 @@ async fn apply_jingle_source_add(
         if content.ssrcs.is_empty() || (content.media != "audio" && content.media != "video") {
             continue;
         }
-        // Group SSRCs belonging to the same participant (`owner` JID resource or `msid`)
-        let mut by_key: Vec<(String, Vec<JingleSsrc>)> = Vec::new();
+        // Group SSRCs belonging to the same stream (`(owner_nick, msid_stream)` so a single
+        // participant's camera AND simultaneous screenshare produce distinct Unified Plan mids!).
+        let mut by_key: Vec<((String, String), Vec<JingleSsrc>)> = Vec::new();
         for s in &content.ssrcs {
             let owner_nick = s
                 .owner
@@ -397,21 +490,33 @@ async fn apply_jingle_source_add(
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| format!("ssrc{}", s.ssrc));
-            if let Some((_, list)) = by_key.iter_mut().find(|(k, _)| k == &owner_nick) {
+            let stream_key = s
+                .msid
+                .as_deref()
+                .and_then(|m| {
+                    m.split_whitespace()
+                        .nth(1)
+                        .or_else(|| m.split_whitespace().next())
+                })
+                .unwrap_or("")
+                .to_string();
+            let key = (owner_nick, stream_key);
+            if let Some((_, list)) = by_key.iter_mut().find(|(k, _)| k == &key) {
                 list.push(s.clone());
             } else {
-                by_key.push((owner_nick, vec![s.clone()]));
+                by_key.push((key, vec![s.clone()]));
             }
         }
 
-        for (owner_nick, ssrcs) in by_key {
+        for ((owner_nick, _stream_key), ssrcs) in by_key {
+            let primary_ssrc = ssrcs.first().map(|s| s.ssrc.as_str()).unwrap_or("0");
             let sanitized: String = owner_nick
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .take(16)
+                .take(12)
                 .collect();
-            let mid = format!("r-{}-{sanitized}", &content.media[..1]);
-            if tracks.iter().any(|t| t.mid == mid) {
+            let mid = format!("r-{}-{sanitized}-{primary_ssrc}", &content.media[..1]);
+            if tracks.iter().any(|t| t.mid == mid && t.active) {
                 continue;
             }
             let ssrc_set: std::collections::HashSet<&str> =
@@ -422,13 +527,26 @@ async fn apply_jingle_source_add(
                 .filter(|g| g.ssrcs.iter().any(|s| ssrc_set.contains(s.as_str())))
                 .cloned()
                 .collect();
-            owner_map.insert(mid.clone(), owner_nick);
-            tracks.push(UnifiedPlanRemoteTrack {
-                mid,
-                media: content.media.clone(),
-                ssrcs,
-                ssrc_groups: groups,
-            });
+            // Reuse an inactive m-section slot of the same media type if available so SDP size
+            // stays bounded across long meetings with high participant/camera churn!
+            if let Some(reusable) = tracks
+                .iter_mut()
+                .find(|t| !t.active && t.media == content.media)
+            {
+                owner_map.insert(reusable.mid.clone(), owner_nick);
+                reusable.ssrcs = ssrcs;
+                reusable.ssrc_groups = groups;
+                reusable.active = true;
+            } else {
+                owner_map.insert(mid.clone(), owner_nick);
+                tracks.push(UnifiedPlanRemoteTrack {
+                    mid,
+                    media: content.media.clone(),
+                    ssrcs,
+                    ssrc_groups: groups,
+                    active: true,
+                });
+            }
             changed = true;
         }
     }
@@ -436,13 +554,13 @@ async fn apply_jingle_source_add(
     if !changed {
         return;
     }
-    let reoffer_sdp = jingle_to_unified_plan_sdp(&base, &tracks);
-    let track_count = tracks.len();
+    let reoffer_sdp = jingle_to_unified_plan_sdp_with_simulcast(&base, &tracks, simulcast_rids);
+    let track_count = tracks.iter().filter(|t| t.active).count();
     drop(owner_map);
     drop(tracks);
 
     if let Some(peer) = active_peer.lock().await.as_ref() {
-        match peer.accept_reoffer(reoffer_sdp).await {
+        match peer.handle.accept_reoffer(reoffer_sdp).await {
             Ok(_) => {
                 info!(
                     track_count,
@@ -453,6 +571,112 @@ async fn apply_jingle_source_add(
                 warn!(error = %e, "Failed to apply Jitsi Jingle source-add re-offer");
             }
         }
+    }
+}
+
+async fn apply_jingle_source_remove(
+    src_rem: &JingleStanza,
+    base_offer: &Arc<Mutex<Option<JingleStanza>>>,
+    remote_tracks: &Arc<Mutex<Vec<UnifiedPlanRemoteTrack>>>,
+    mid_to_owner: &Arc<Mutex<HashMap<String, String>>>,
+    inbound_tx: &broadcast::Sender<WebRtcInboundSample>,
+    active_peer: &Arc<Mutex<Option<JitsiActivePeer>>>,
+    simulcast_rids: &[&str],
+) {
+    let removed_ssrcs: std::collections::HashSet<&str> = src_rem
+        .contents
+        .iter()
+        .flat_map(|c| c.ssrcs.iter().map(|s| s.ssrc.as_str()))
+        .collect();
+    if removed_ssrcs.is_empty() {
+        return;
+    }
+    let Some(base) = base_offer.lock().await.clone() else {
+        return;
+    };
+    let mut tracks = remote_tracks.lock().await;
+    let mut owner_map = mid_to_owner.lock().await;
+    let mut deactivated: Vec<(String, String)> = Vec::new();
+    for t in tracks.iter_mut() {
+        if t.active
+            && t.ssrcs
+                .iter()
+                .any(|s| removed_ssrcs.contains(s.ssrc.as_str()))
+        {
+            t.active = false;
+            t.ssrcs.clear();
+            t.ssrc_groups.clear();
+            owner_map.remove(&t.mid);
+            deactivated.push((t.mid.clone(), t.media.clone()));
+        }
+    }
+    if deactivated.is_empty() {
+        return;
+    }
+    let reoffer_sdp = jingle_to_unified_plan_sdp_with_simulcast(&base, &tracks, simulcast_rids);
+    drop(owner_map);
+    drop(tracks);
+
+    for (mid, media) in &deactivated {
+        if media == "video" {
+            let _ = inbound_tx.send(WebRtcInboundSample::video_ended(mid.clone()));
+        }
+    }
+    if let Some(peer) = active_peer.lock().await.as_ref()
+        && let Err(e) = peer.handle.accept_reoffer(reoffer_sdp).await
+    {
+        warn!(error = %e, "Failed to apply Jitsi Jingle source-remove inactive re-offer");
+    }
+}
+
+async fn deactivate_tracks_for_participant(
+    nick: &str,
+    base_offer: &Arc<Mutex<Option<JingleStanza>>>,
+    remote_tracks: &Arc<Mutex<Vec<UnifiedPlanRemoteTrack>>>,
+    mid_to_owner: &Arc<Mutex<HashMap<String, String>>>,
+    inbound_tx: &broadcast::Sender<WebRtcInboundSample>,
+    active_peer: &Arc<Mutex<Option<JitsiActivePeer>>>,
+    simulcast_rids: &[&str],
+) {
+    let mut owner_map = mid_to_owner.lock().await;
+    let gone_mids: std::collections::HashSet<String> = owner_map
+        .iter()
+        .filter(|(_, owner)| owner.as_str() == nick)
+        .map(|(m, _)| m.clone())
+        .collect();
+    if gone_mids.is_empty() {
+        return;
+    }
+    for m in &gone_mids {
+        owner_map.remove(m);
+    }
+    let mut tracks = remote_tracks.lock().await;
+    let mut ended_video_mids = Vec::new();
+    for t in tracks.iter_mut() {
+        if t.active && gone_mids.contains(&t.mid) {
+            t.active = false;
+            t.ssrcs.clear();
+            t.ssrc_groups.clear();
+            if t.media == "video" {
+                ended_video_mids.push(t.mid.clone());
+            }
+        }
+    }
+    let reoffer_sdp = base_offer
+        .lock()
+        .await
+        .as_ref()
+        .map(|base| jingle_to_unified_plan_sdp_with_simulcast(base, &tracks, simulcast_rids));
+    drop(tracks);
+    drop(owner_map);
+
+    for mid in ended_video_mids {
+        let _ = inbound_tx.send(WebRtcInboundSample::video_ended(mid));
+    }
+    if let Some(sdp) = reoffer_sdp
+        && let Some(peer) = active_peer.lock().await.as_ref()
+    {
+        let _ = peer.handle.accept_reoffer(sdp).await;
     }
 }
 
@@ -552,9 +776,8 @@ impl MeetingBackend for JitsiBackend {
 
     async fn leave(&mut self) -> CoreResult<()> {
         self.abort_media_tasks();
-        if let Some(peer) = self.active_peer.lock().await.take() {
-            peer.stop();
-        }
+        // Dropping `JitsiActivePeer` aborts its `fwd_task` and stops its `WebRtcHandle`.
+        let _ = self.active_peer.lock().await.take();
         self.client
             .leave()
             .await
@@ -563,12 +786,14 @@ impl MeetingBackend for JitsiBackend {
 
     async fn start_webrtc_media(&self) -> CoreResult<Option<ConferenceMediaBridge>> {
         self.abort_media_tasks();
+        let _ = self.active_peer.lock().await.take();
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let (inbound_tx, inbound_rx) = broadcast::channel::<WebRtcInboundSample>(256);
         let (_speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(16);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
         let (codec_tx, codec_rx) = tokio::sync::watch::channel(VideoCodec::Vp8);
-        let (_sim_tx, sim_rx) = tokio::sync::watch::channel(Vec::<String>::new());
+        let (sim_tx, sim_rx) = tokio::sync::watch::channel(Vec::<String>::new());
+        let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
         let pump = ResilientOutboundPump::spawn(None);
         let outbound_tx = pump.bridge_tx();
         let sink_tx_j = pump.sink_handle();
@@ -580,9 +805,23 @@ impl MeetingBackend for JitsiBackend {
             Arc::new(Mutex::new(Vec::new()));
         let mid_to_owner: Arc<Mutex<HashMap<String, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let colibri_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
-            Arc::new(Mutex::new(None));
+        let mid_to_owner_ctrl = Arc::clone(&mid_to_owner);
+        let colibri_tx: Arc<Mutex<Option<mpsc::Sender<String>>>> = Arc::new(Mutex::new(None));
+        let colibri_tx_ctrl = Arc::clone(&colibri_tx);
+        let colibri_task: Arc<Mutex<Option<AbortOnDrop>>> = Arc::new(Mutex::new(None));
+        let colibri_task_ctrl = Arc::clone(&colibri_task);
         let keyframe_requested = Arc::new(AtomicBool::new(false));
+        let quality = Arc::new(AdaptiveVideoQuality::new(
+            AdaptiveBitrateConfig::webrtc_camera(),
+        ));
+        let sfu_subscribed_simulcast_mask = Arc::new(AtomicU8::new(SIMULCAST_MASK_ALL));
+        // Enable resolution-adaptive Jitsi 2/3-layer simulcast (`q`/`f` for SD, `q`/`h`/`f` for HD)
+        let (_, preset_h) = conflux_media::camera_resolution_preset().dimensions();
+        let simulcast_rids: Vec<&'static str> = if preset_h >= 720 {
+            vec!["q", "h", "f"]
+        } else {
+            vec!["q", "f"]
+        };
         let media_ctx = JingleMediaCtx {
             client: self.client.clone(),
             bind_addr,
@@ -590,8 +829,14 @@ impl MeetingBackend for JitsiBackend {
             sink_tx: sink_tx_j,
             active_peer: Arc::clone(&self.active_peer),
             mid_to_owner: Arc::clone(&mid_to_owner),
+            colibri_tx: Arc::clone(&colibri_tx),
             colibri_task: Arc::clone(&colibri_task),
             bridge_keyframe_flag: Arc::clone(&keyframe_requested),
+            quality: Arc::clone(&quality),
+            sfu_subscribed_mask: Arc::clone(&sfu_subscribed_simulcast_mask),
+            codec_tx,
+            sim_tx,
+            simulcast_rids,
         };
 
         // If Jicofo already sent `session-initiate` before start_webrtc_media was invoked, accept it now!
@@ -607,6 +852,7 @@ impl MeetingBackend for JitsiBackend {
                         &remote_tracks,
                         &mid_to_owner,
                         &media_ctx.active_peer,
+                        &media_ctx.simulcast_rids,
                     )
                     .await;
                 }
@@ -614,9 +860,16 @@ impl MeetingBackend for JitsiBackend {
         }
 
         let jingle_task = tokio::spawn(async move {
-            let _codec_keep = codec_tx;
             let _pump_keep = pump;
-            while let Ok(ev) = jrx.recv().await {
+            loop {
+                let ev = tokio::select! {
+                    _ = &mut close_rx => break,
+                    res = jrx.recv() => match res {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                };
                 match ev {
                     JitsiEvent::JingleOffer(offer) => {
                         *base_offer.lock().await = Some(offer.clone());
@@ -633,29 +886,59 @@ impl MeetingBackend for JitsiBackend {
                             &remote_tracks,
                             &media_ctx.mid_to_owner,
                             &media_ctx.active_peer,
+                            &media_ctx.simulcast_rids,
                         )
                         .await;
                     }
+                    JitsiEvent::JingleSourceRemove(src_rem) => {
+                        apply_jingle_source_remove(
+                            &src_rem,
+                            &base_offer,
+                            &remote_tracks,
+                            &media_ctx.mid_to_owner,
+                            &media_ctx.inbound_tx,
+                            &media_ctx.active_peer,
+                            &media_ctx.simulcast_rids,
+                        )
+                        .await;
+                    }
+                    JitsiEvent::ParticipantLeft { nick } => {
+                        deactivate_tracks_for_participant(
+                            &nick,
+                            &base_offer,
+                            &remote_tracks,
+                            &media_ctx.mid_to_owner,
+                            &media_ctx.inbound_tx,
+                            &media_ctx.active_peer,
+                            &media_ctx.simulcast_rids,
+                        )
+                        .await;
+                    }
+                    JitsiEvent::SenderVideoConstraints { ideal_height } => {
+                        apply_jitsi_sender_video_constraints(
+                            ideal_height,
+                            &media_ctx.quality,
+                            &media_ctx.sfu_subscribed_mask,
+                        );
+                    }
                     JitsiEvent::JingleTerminated { .. } => {
                         let _ = media_ctx.sink_tx.send(None);
-                        if let Some(old) = media_ctx.colibri_task.lock().await.take() {
-                            old.abort();
-                        }
-                        if let Some(old) = media_ctx.active_peer.lock().await.take() {
-                            old.stop();
-                        }
+                        *media_ctx.colibri_tx.lock().await = None;
+                        let _ = media_ctx.colibri_task.lock().await.take();
+                        let _ = media_ctx.active_peer.lock().await.take();
                     }
                     _ => {}
                 }
             }
-            if let Some(old) = media_ctx.colibri_task.lock().await.take() {
-                old.abort();
-            }
+            *media_ctx.colibri_tx.lock().await = None;
+            let _ = media_ctx.colibri_task.lock().await.take();
         });
 
         let client_ctrl = self.client.clone();
         let active_peer_ctrl = Arc::clone(&self.active_peer);
         let ctrl_task = tokio::spawn(async move {
+            let mut close_tx = Some(close_tx);
+            let mut viewports_by_mid: HashMap<String, (u32, bool, u8)> = HashMap::new();
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     WebRtcMediaCommand::SetMicMuted(muted) => {
@@ -667,11 +950,54 @@ impl MeetingBackend for JitsiBackend {
                     WebRtcMediaCommand::SetScreenShareActive { active, .. } => {
                         let _ = client_ctrl.set_video_muted(!active).await;
                     }
-                    WebRtcMediaCommand::SetRemoteVideoViewport { .. } => {}
+                    WebRtcMediaCommand::SetRemoteVideoViewport {
+                        mid,
+                        height,
+                        visible,
+                        priority,
+                        ..
+                    } => {
+                        let owner_map = mid_to_owner_ctrl.lock().await;
+                        // Prune viewports for departed mids so the map stays bounded
+                        if !owner_map.is_empty() {
+                            viewports_by_mid.retain(|m, _| owner_map.contains_key(m));
+                        }
+                        if owner_map.is_empty() || owner_map.contains_key(&mid) {
+                            viewports_by_mid
+                                .insert(mid, (height, visible, priority.min(255) as u8));
+                        }
+                        let entries: Vec<(String, u32, bool, u8)> = viewports_by_mid
+                            .iter()
+                            .map(|(m, &(h, vis, prio))| {
+                                let nick = owner_map.get(m).cloned().unwrap_or_else(|| m.clone());
+                                (nick, h, vis, prio)
+                            })
+                            .collect();
+                        drop(owner_map);
+                        let msg_str =
+                            build_colibri_receiver_constraints(&entries, 720, 12).to_string();
+                        let sent_over_ws =
+                            if let Some(ws_tx) = colibri_tx_ctrl.lock().await.as_ref() {
+                                let _ = ws_tx.try_send(msg_str.clone());
+                                true
+                            } else {
+                                false
+                            };
+                        if !sent_over_ws && let Some(peer) = active_peer_ctrl.lock().await.as_ref()
+                        {
+                            let _ = peer
+                                .handle
+                                .send_data("colibri", false, msg_str.into_bytes())
+                                .await;
+                        }
+                    }
                     WebRtcMediaCommand::Close => {
                         let _ = sink_tx_ctrl.send(None);
-                        if let Some(old) = active_peer_ctrl.lock().await.take() {
-                            old.stop();
+                        *colibri_tx_ctrl.lock().await = None;
+                        let _ = colibri_task_ctrl.lock().await.take();
+                        let _ = active_peer_ctrl.lock().await.take();
+                        if let Some(tx) = close_tx.take() {
+                            let _ = tx.send(());
                         }
                         break;
                     }
@@ -691,15 +1017,173 @@ impl MeetingBackend for JitsiBackend {
             cmd_tx,
             keyframe_requested,
             screen_keyframe_requested: Arc::new(AtomicBool::new(false)),
-            quality: Arc::new(conflux_media::AdaptiveVideoQuality::new(
-                conflux_media::AdaptiveBitrateConfig::webrtc_camera(),
-            )),
+            quality,
             negotiated_video_codec: codec_rx,
             negotiated_simulcast_rids: sim_rx,
-            sfu_subscribed_simulcast_mask: Arc::new(std::sync::atomic::AtomicU8::new(
-                conflux_media::SIMULCAST_MASK_ALL,
-            )),
+            sfu_subscribed_simulcast_mask,
             screen_audio_mode: ScreenAudioMode::MixIntoMainAudio,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jitsi_sender_video_constraints_drive_simulcast_mask_cap_and_height() {
+        let quality = AdaptiveVideoQuality::new(AdaptiveBitrateConfig::webrtc_camera());
+        let mask = AtomicU8::new(SIMULCAST_MASK_ALL);
+
+        apply_jitsi_sender_video_constraints(180, &quality, &mask);
+        assert_eq!(mask.load(Ordering::Relaxed), SIMULCAST_MASK_Q);
+        assert_eq!(quality.external_max_height(), 180);
+
+        apply_jitsi_sender_video_constraints(360, &quality, &mask);
+        assert_eq!(
+            mask.load(Ordering::Relaxed),
+            SIMULCAST_MASK_Q | SIMULCAST_MASK_H
+        );
+        assert_eq!(quality.external_max_height(), 360);
+
+        apply_jitsi_sender_video_constraints(720, &quality, &mask);
+        assert_eq!(mask.load(Ordering::Relaxed), SIMULCAST_MASK_ALL);
+        assert_eq!(quality.external_max_height(), 720);
+
+        apply_jitsi_sender_video_constraints(1080, &quality, &mask);
+        assert_eq!(mask.load(Ordering::Relaxed), SIMULCAST_MASK_ALL);
+        assert_eq!(quality.external_max_height(), 0);
+
+        apply_jitsi_sender_video_constraints(0, &quality, &mask);
+        assert_eq!(mask.load(Ordering::Relaxed), SIMULCAST_MASK_Q);
+        assert_eq!(quality.external_max_height(), 180);
+    }
+
+    #[tokio::test]
+    async fn jitsi_source_add_remove_churn_reuses_slots_and_prevents_leaks() {
+        let base = conflux_jitsi::parse_jingle_iq(
+            r#"<iq id="i1" from="r@muc.meet.jitsi/focus" to="me@meet.jitsi/1" type="set" xmlns="jabber:client">
+              <jingle action="session-initiate" initiator="r@muc.meet.jitsi/focus" sid="s1" xmlns="urn:xmpp:jingle:1">
+                <group semantics="BUNDLE" xmlns="urn:xmpp:jingle:apps:grouping:0"><content name="video"/></group>
+                <content creator="initiator" name="video" senders="both">
+                  <description media="video" xmlns="urn:xmpp:jingle:apps:rtp:1">
+                    <payload-type id="100" name="VP8" clockrate="90000"/>
+                    <rtcp-mux/>
+                  </description>
+                  <transport ufrag="u" pwd="p123456789012345678901" xmlns="urn:xmpp:jingle:transports:ice-udp:1">
+                    <fingerprint hash="sha-256" setup="actpass" xmlns="urn:xmpp:jingle:apps:dtls:0">AA:BB</fingerprint>
+                  </transport>
+                </content>
+              </jingle>
+            </iq>"#,
+        )
+        .unwrap();
+        let base_offer = Arc::new(Mutex::new(Some(base)));
+        let remote_tracks: Arc<Mutex<Vec<UnifiedPlanRemoteTrack>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let mid_to_owner: Arc<Mutex<HashMap<String, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let active_peer: Arc<Mutex<Option<JitsiActivePeer>>> = Arc::new(Mutex::new(None));
+        let (inbound_tx, mut inbound_rx) = broadcast::channel(128);
+
+        // Simulate 50 sequential join -> remove cycles; inactive slots must be reused (bounded SDP)
+        // and `mid_to_owner` must drain to 0 with 50 `video_ended` tombstones emitted.
+        for i in 0..50u32 {
+            let ssrc = 10_000 + i;
+            let add_xml = format!(
+                r#"<iq id="a{i}" from="r@muc.meet.jitsi/focus" to="me@meet.jitsi/1" type="set" xmlns="jabber:client">
+                  <jingle action="source-add" initiator="r@muc.meet.jitsi/focus" sid="s1" xmlns="urn:xmpp:jingle:1">
+                    <content creator="initiator" name="video" senders="both">
+                      <description media="video" xmlns="urn:xmpp:jingle:apps:rtp:1">
+                        <source ssrc="{ssrc}" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0">
+                          <parameter name="cname" value="c{i}"/>
+                          <parameter name="msid" value="s{i} t{i}"/>
+                          <ssrc-info owner="r@muc.meet.jitsi/peer{i}" xmlns="http://jitsi.org/jitmeet"/>
+                        </source>
+                      </description>
+                    </content>
+                  </jingle>
+                </iq>"#
+            );
+            let add = conflux_jitsi::parse_jingle_iq(&add_xml).unwrap();
+            apply_jingle_source_add(
+                &add,
+                &base_offer,
+                &remote_tracks,
+                &mid_to_owner,
+                &active_peer,
+                &["q", "h", "f"],
+            )
+            .await;
+
+            let rem_xml = add_xml.replace("action=\"source-add\"", "action=\"source-remove\"");
+            let rem = conflux_jitsi::parse_jingle_iq(&rem_xml).unwrap();
+            apply_jingle_source_remove(
+                &rem,
+                &base_offer,
+                &remote_tracks,
+                &mid_to_owner,
+                &inbound_tx,
+                &active_peer,
+                &["q", "h", "f"],
+            )
+            .await;
+        }
+
+        assert_eq!(mid_to_owner.lock().await.len(), 0);
+        let tracks = remote_tracks.lock().await;
+        assert_eq!(
+            tracks.len(),
+            1,
+            "50 churn cycles must reuse 1 m-section slot"
+        );
+        assert!(!tracks[0].active);
+        drop(tracks);
+
+        let mut ended_count = 0usize;
+        while let Ok(sample) = inbound_rx.try_recv() {
+            if sample.ended {
+                ended_count += 1;
+            }
+        }
+        assert_eq!(ended_count, 50);
+
+        // Also verify same participant's camera + simultaneous screenshare get 2 distinct active tracks!
+        let dual_xml = r#"<iq id="dual" from="r@muc.meet.jitsi/focus" to="me@meet.jitsi/1" type="set" xmlns="jabber:client">
+          <jingle action="source-add" initiator="r@muc.meet.jitsi/focus" sid="s1" xmlns="urn:xmpp:jingle:1">
+            <content creator="initiator" name="video" senders="both">
+              <description media="video" xmlns="urn:xmpp:jingle:apps:rtp:1">
+                <source ssrc="5001" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0">
+                  <parameter name="msid" value="alice cam0"/>
+                  <ssrc-info owner="r@muc.meet.jitsi/alice" xmlns="http://jitsi.org/jitmeet"/>
+                </source>
+                <source ssrc="5002" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0">
+                  <parameter name="msid" value="alice screen0"/>
+                  <ssrc-info owner="r@muc.meet.jitsi/alice" xmlns="http://jitsi.org/jitmeet"/>
+                </source>
+              </description>
+            </content>
+          </jingle>
+        </iq>"#;
+        let dual = conflux_jitsi::parse_jingle_iq(dual_xml).unwrap();
+        apply_jingle_source_add(
+            &dual,
+            &base_offer,
+            &remote_tracks,
+            &mid_to_owner,
+            &active_peer,
+            &["q", "h", "f"],
+        )
+        .await;
+        assert_eq!(
+            remote_tracks
+                .lock()
+                .await
+                .iter()
+                .filter(|t| t.active)
+                .count(),
+            2,
+            "Simultaneous camera + screenshare from the same Jitsi participant must both be active"
+        );
     }
 }

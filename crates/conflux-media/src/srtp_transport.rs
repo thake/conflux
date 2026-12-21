@@ -545,6 +545,7 @@ pub struct SrtpVideoSender {
     preview_sink: Option<gst::Element>,
     quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>>,
     applied_bitrate_bps: Arc<AtomicU32>,
+    applied_height: Arc<AtomicU32>,
     encoder_name: String,
     is_hardware_encoder: bool,
 }
@@ -805,9 +806,69 @@ impl SrtpVideoSender {
             .property("caps", &raw_caps)
             .build()
             .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+        let tee = make("tee")?;
+        let enc_queue = make("queue")?;
         let quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>> =
             Arc::new(std::sync::Mutex::new(None));
         let applied_bitrate_bps = Arc::new(AtomicU32::new(initial_bitrate_bps));
+        let applied_height = Arc::new(AtomicU32::new(height.max(90) as u32));
+        // Install dynamic `[MS-RTP]` VSR resolution scaling synchronously on `videoscale`'s
+        // sink pad (capture streaming thread) so caps renegotiation never races in-flight frames.
+        // Note: VA-API hardware encoders (`va*enc`) cannot shrink their surface pool in-place
+        // without hitting an upstream `gst_va_buffer_importer_import` assertion, so VA-API
+        // adapts bitrate/QP dynamically while software encoders adapt both resolution and bitrate.
+        let enc_ctrl_res = built_enc.downgrade();
+        if enc_ctrl_res.supports_in_place_resolution_scaling()
+            && let Some(scale_sink) = scale.static_pad("sink")
+        {
+            let q_res = Arc::clone(&quality);
+            let applied_h_res = Arc::clone(&applied_height);
+            let raw_cf_weak = raw_capsfilter.downgrade();
+            let eff_cf_weak = effect_stage.as_ref().map(|(f, _)| f.downgrade());
+            let input_fmt = built_enc.input_format;
+            let base_w = width;
+            let base_h = height;
+            scale_sink.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if let Ok(guard) = q_res.try_lock()
+                    && let Some(ref q) = *guard
+                {
+                    let max_h = q.external_max_height();
+                    let (target_w, target_h) =
+                        crate::quality::scale_dimensions_for_max_height(base_w, base_h, max_h);
+                    let cur_h = applied_h_res.load(Ordering::Relaxed);
+                    if target_h as u32 != cur_h {
+                        if let Some(ref ef) = eff_cf_weak
+                            && let Some(ef_el) = ef.upgrade()
+                        {
+                            let new_rgba = gst::Caps::builder("video/x-raw")
+                                .field("format", "RGBA")
+                                .field("width", target_w)
+                                .field("height", target_h)
+                                .build();
+                            ef_el.set_property("caps", new_rgba);
+                        }
+                        if let Some(rcf) = raw_cf_weak.upgrade() {
+                            let new_raw = gst::Caps::builder("video/x-raw")
+                                .field("format", input_fmt)
+                                .field("width", target_w)
+                                .field("height", target_h)
+                                .build();
+                            rcf.set_property("caps", new_raw);
+                        }
+                        applied_h_res.store(target_h as u32, Ordering::Relaxed);
+                        let _ = enc_ctrl_res.force_keyframe();
+                        info!(
+                            encoder = %enc_ctrl_res.element_name,
+                            prev_height = cur_h,
+                            new_width = target_w,
+                            new_height = target_h,
+                            "SrtpVideoSender dynamically adapted H.264 resolution from [MS-RTP] VSR"
+                        );
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
         if let Some(enc_src) = enc.static_pad("src") {
             let quality_cb = Arc::clone(&quality);
             let applied_cb = Arc::clone(&applied_bitrate_bps);
@@ -886,8 +947,6 @@ impl SrtpVideoSender {
             .build()
             .map_err(|_| MediaError::MissingElement("udpsink".into()))?;
 
-        let tee = make("tee")?;
-        let enc_queue = make("queue")?;
         let mut preview_sink: Option<gst::Element> = None;
 
         if payload_type == 122 {
@@ -1209,9 +1268,14 @@ impl SrtpVideoSender {
             preview_sink,
             quality,
             applied_bitrate_bps,
+            applied_height,
             encoder_name,
             is_hardware_encoder,
         })
+    }
+
+    pub fn current_encoded_height(&self) -> u32 {
+        self.applied_height.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -2252,4 +2316,99 @@ fn make(factory: &str) -> Result<gst::Element> {
     gst::ElementFactory::make(factory)
         .build()
         .map_err(|_| MediaError::MissingElement(factory.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn srtp_video_sender_dynamically_scales_resolution_and_bitrate_on_ms_rtp_vsr() {
+        let _ = crate::init();
+        // Force software x264enc for the in-place resolution step-down/restore assertion so
+        // this test deterministically exercises live 720p -> 240p -> 720p caps renegotiation
+        // even on hosts with VA-API GPUs, then restore the global hw-accel setting on drop.
+        struct RestoreHw(bool);
+        impl Drop for RestoreHw {
+            fn drop(&mut self) {
+                crate::hwaccel::set_hw_accel_enabled(self.0);
+            }
+        }
+        let _restore = RestoreHw(crate::hwaccel::is_hw_accel_enabled());
+        crate::hwaccel::set_hw_accel_enabled(false);
+
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind dummy udp sink");
+        let port = udp.local_addr().unwrap().port();
+        let cfg = SrtpEndpointConfig {
+            local_bind_port: 0,
+            remote_host: "127.0.0.1".to_string(),
+            remote_port: port,
+            local_key: [0x11u8; 30],
+            remote_key: [0x22u8; 30],
+        };
+        let src = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .build()
+            .expect("videotestsrc");
+        let sender = SrtpVideoSender::new_inner(
+            src,
+            &cfg,
+            122,
+            false,
+            false,
+            None,
+            Some(1005),
+            1280,
+            720,
+            15,
+            1_200_000,
+        )
+        .expect("create SrtpVideoSender");
+        let quality = Arc::new(AdaptiveVideoQuality::new(
+            AdaptiveBitrateConfig::sfb_camera(),
+        ));
+        sender.set_quality_controller(Arc::clone(&quality));
+        sender.start().expect("start SrtpVideoSender");
+        assert_eq!(sender.current_encoded_height(), 720);
+
+        // Simulate inbound [MS-RTP] VSR demanding max 424x240 @ 240 kbps
+        quality.on_rtcp_feedback(crate::RtcpVideoFeedback::MsRtpVsr {
+            max_bitrate_bps: 240_000,
+            max_width: 424,
+            max_height: 240,
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline
+            && (sender.current_encoded_height() != 240 || sender.current_bitrate_bps() > 260_000)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            sender.current_encoded_height(),
+            240,
+            "SrtpVideoSender must dynamically step down resolution to 240p on [MS-RTP] VSR"
+        );
+        assert!(
+            sender.current_bitrate_bps() <= 260_000,
+            "SrtpVideoSender must dynamically cap bitrate to VSR ceiling, got {} bps",
+            sender.current_bitrate_bps()
+        );
+
+        // Lift VSR height cap -> restore full 720p cleanly without restarting pipeline
+        quality.set_external_max_height(0);
+        let restore_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < restore_deadline && sender.current_encoded_height() != 720
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            sender.current_encoded_height(),
+            720,
+            "SrtpVideoSender must restore 720p when [MS-RTP] VSR height cap is lifted"
+        );
+
+        sender.stop();
+        drop(udp);
+    }
 }

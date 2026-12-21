@@ -292,18 +292,12 @@ impl BbbCameraQualityPolicy {
                     continue;
                 };
                 let bitrate_kbps = p.get("bitrate").and_then(Value::as_u64).unwrap_or(150) as u32;
-                let width = p
-                    .pointer("/constraints/width")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(320) as u32;
-                let height = p
-                    .pointer("/constraints/height")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(240) as u32;
-                let frame_rate = p
-                    .pointer("/constraints/frameRate")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(15) as u32;
+                let width =
+                    parse_media_constraint_u32(p.pointer("/constraints/width")).unwrap_or(0);
+                let height =
+                    parse_media_constraint_u32(p.pointer("/constraints/height")).unwrap_or(0);
+                let frame_rate =
+                    parse_media_constraint_u32(p.pointer("/constraints/frameRate")).unwrap_or(15);
                 parsed_profiles.push(BbbCameraProfile {
                     id: id.to_string(),
                     bitrate_kbps,
@@ -379,6 +373,53 @@ impl BbbCameraQualityPolicy {
             });
         Some(kbps.clamp(64, 2_000) * 1_000)
     }
+
+    /// Resolves the outbound camera maximum height ceiling (in pixels) for `active_camera_count`
+    /// streams from `cameraQualityThresholds` + `cameraProfiles`. Returns `None` when uncapped.
+    pub fn resolve_max_height(
+        &self,
+        active_camera_count: usize,
+        is_privileged: bool,
+    ) -> Option<u32> {
+        if !self.enabled || (is_privileged && self.privileged_streams) {
+            return None;
+        }
+        let matched = self
+            .thresholds
+            .iter()
+            .filter(|t| active_camera_count >= t.threshold)
+            .max_by_key(|t| t.threshold)?;
+        if matched.profile.eq_ignore_ascii_case("original") {
+            return None;
+        }
+        let height = self
+            .profiles
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(&matched.profile))
+            .map(|p| p.height)
+            .filter(|&h| h > 0)
+            .unwrap_or_else(|| {
+                if matched.profile.contains("12") || matched.profile.contains("16") {
+                    180
+                } else if matched.profile.contains("low") {
+                    240
+                } else {
+                    480
+                }
+            });
+        Some(height.clamp(120, 1080))
+    }
+}
+
+/// Parses a WebRTC `MediaTrackConstraints` numeric field accepting either a bare integer (`240`)
+/// or an object constraint (`{ "ideal": 240 }` / `{ "max": 240 }` / `{ "exact": 240 }`).
+fn parse_media_constraint_u32(val: Option<&Value>) -> Option<u32> {
+    let v = val?;
+    v.as_u64()
+        .or_else(|| v.get("ideal").and_then(Value::as_u64))
+        .or_else(|| v.get("max").and_then(Value::as_u64))
+        .or_else(|| v.get("exact").and_then(Value::as_u64))
+        .map(|n| n as u32)
 }
 
 #[derive(Debug, Clone)]
@@ -3324,7 +3365,7 @@ mod tests {
                         "desktopPageSizes": [6, 12]
                     },
                     "cameraProfiles": [
-                        { "id": "low-u8", "bitrate": 140, "constraints": { "width": 320, "height": 240, "frameRate": 15 } },
+                        { "id": "low-u8", "bitrate": 140, "constraints": { "width": { "ideal": 320 }, "height": { "ideal": 240 }, "frameRate": { "max": 15 } } },
                         { "id": "low-u12", "bitrate": 90, "constraints": { "width": 160, "height": 120, "frameRate": 10 } }
                     ],
                     "cameraQualityThresholds": {
@@ -3347,5 +3388,9 @@ mod tests {
         assert_eq!(pol.resolve_bitrate_cap_bps(8, false), Some(140_000));
         assert_eq!(pol.resolve_bitrate_cap_bps(12, false), Some(90_000));
         assert_eq!(pol.resolve_bitrate_cap_bps(15, true), None);
+        assert_eq!(pol.resolve_max_height(7, false), None);
+        assert_eq!(pol.resolve_max_height(8, false), Some(240));
+        assert_eq!(pol.resolve_max_height(12, false), Some(120));
+        assert_eq!(pol.resolve_max_height(15, true), None);
     }
 }

@@ -67,6 +67,9 @@ pub enum JitsiEvent {
     JingleTerminated {
         sid: String,
     },
+    SenderVideoConstraints {
+        ideal_height: u32,
+    },
     LocalAudioMuted(bool),
     Error(String),
 }
@@ -169,39 +172,52 @@ impl JitsiClient {
         self.shared.read().await.pending_source_adds.clone()
     }
 
-    /// Connects a JVB Colibri WebSocket (`<web-socket url="..."/>` from Jingle transport)
-    /// and sends `ReceiverVideoConstraints` so JVB forwards remote participants' video streams.
-    pub fn spawn_colibri_ws(&self, ws_url: String) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
+    /// Connects a JVB Colibri WebSocket (`<web-socket url="..."/>` from Jingle transport),
+    /// sends initial `ReceiverVideoConstraints`, returns a sender channel for dynamic per-tile
+    /// constraint updates, and parses inbound `SenderVideoConstraints` (`idealHeight`) events.
+    pub fn spawn_colibri_ws(
+        &self,
+        ws_url: String,
+    ) -> (mpsc::Sender<String>, tokio::task::JoinHandle<()>) {
+        let (tx, mut rx) = mpsc::channel::<String>(32);
+        let events_tx = self.events_tx.clone();
+        let handle = tokio::spawn(async move {
+            let safe_url = redact_url_query(&ws_url);
             let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(&ws_url).await else {
-                tracing::warn!(%ws_url, "Failed to connect Jitsi Colibri WebSocket");
+                tracing::warn!(ws_url = %safe_url, "Failed to connect Jitsi Colibri WebSocket");
                 return;
             };
-            info!(%ws_url, "Connected to Jitsi JVB Colibri WebSocket");
+            info!(ws_url = %safe_url, "Connected to Jitsi JVB Colibri WebSocket");
             let (mut sink, mut stream) = ws_stream.split();
-            let constraints = serde_json::json!({
-                "colibriClass": "ReceiverVideoConstraints",
-                "defaultConstraints": { "maxHeight": 720 },
-                "lastN": 12
-            })
-            .to_string();
-            let _ = sink.send(Message::Text(constraints.into())).await;
+            let initial = build_colibri_receiver_constraints(&[], 720, 12).to_string();
+            let _ = sink.send(Message::Text(initial.into())).await;
             let mut iv = tokio::time::interval(std::time::Duration::from_secs(15));
             iv.tick().await;
             loop {
                 tokio::select! {
+                    maybe_payload = rx.recv() => {
+                        let Some(payload) = maybe_payload else {
+                            let _ = sink.send(Message::Close(None)).await;
+                            break;
+                        };
+                        if sink.send(Message::Text(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
                     _ = iv.tick() => {
-                        let ping = serde_json::json!({
-                            "colibriClass": "ReceiverVideoConstraints",
-                            "defaultConstraints": { "maxHeight": 720 },
-                            "lastN": 12
-                        }).to_string();
-                        if sink.send(Message::Text(ping.into())).await.is_err() {
+                        if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
                             break;
                         }
                     }
                     msg = stream.next() => {
                         match msg {
+                            Some(Ok(Message::Text(t))) => {
+                                if let Some(ideal_h) = parse_colibri_sender_constraints(&t) {
+                                    let _ = events_tx.send(JitsiEvent::SenderVideoConstraints {
+                                        ideal_height: ideal_h,
+                                    });
+                                }
+                            }
                             Some(Ok(Message::Ping(p))) => {
                                 let _ = sink.send(Message::Pong(p)).await;
                             }
@@ -211,7 +227,8 @@ impl JitsiClient {
                     }
                 }
             }
-        })
+        });
+        (tx, handle)
     }
 
     /// Probes `https://<host>/config.js` to extract XMPP `hosts.domain`, `hosts.muc`, and
@@ -316,11 +333,12 @@ impl JitsiClient {
         req.headers_mut()
             .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("xmpp"));
 
+        let safe_ws = redact_url_query(&cfg.ws_url);
         let (ws_stream, _) = tokio_tungstenite::connect_async(req)
             .await
-            .map_err(|e| JitsiError::WebSocket(format!("connect {}: {e}", cfg.ws_url)))?;
+            .map_err(|e| JitsiError::WebSocket(format!("connect {safe_ws}: {e}")))?;
 
-        info!(ws = %cfg.ws_url, room = %room_jid, nick = %local_nick, "Connected to Jitsi XMPP WebSocket");
+        info!(ws = %safe_ws, room = %room_jid, nick = %local_nick, "Connected to Jitsi XMPP WebSocket");
 
         let (mut sink, mut stream) = ws_stream.split();
         let (ws_tx, mut ws_rx) = mpsc::channel::<String>(128);
@@ -423,11 +441,9 @@ impl JitsiClient {
                                         info!(local_jid = %jid.trim(), "Jitsi XMPP resource bound");
                                     }
                                     bound = true;
-                                    // Send Jicofo conference allocation IQ (starts focus for room)
-                                    let (rjid, dname, lnick) = {
-                                        let s = shared.read().await;
-                                        (s.room_jid.clone(), s.display_name.clone(), s.local_nick.clone())
-                                    };
+                                    // Send Jicofo conference allocation IQ first (matching lib-jitsi-meet);
+                                    // MUC presence is sent once Jicofo replies `<iq id='conf-1' type='result'>`.
+                                    let rjid = shared.read().await.room_jid.clone();
                                     let conf_iq = format!(
                                         "<iq id='conf-1' to='focus.{}' type='set' xmlns='jabber:client'>\
                                          <conference xmlns='http://jitsi.org/protocol/focus' room='{}'/></iq>",
@@ -435,11 +451,32 @@ impl JitsiClient {
                                         xml_esc(&rjid)
                                     );
                                     let _ = ws_tx_bg.send(conf_iq).await;
+                                    continue;
+                                }
 
-                                    // Join XEP-0045 MUC immediately as well
+                                // 1a. Jicofo confirmed conference allocation -> join XEP-0045 MUC now
+                                if iq_type == "result" && iq_id == "conf-1" && !joined_muc {
+                                    let (rjid, dname, lnick) = {
+                                        let s = shared.read().await;
+                                        (s.room_jid.clone(), s.display_name.clone(), s.local_nick.clone())
+                                    };
                                     let pres = build_muc_presence(&rjid, &lnick, &dname, true, true, None);
                                     let _ = ws_tx_bg.send(pres).await;
                                     joined_muc = true;
+                                    continue;
+                                }
+
+                                // 1b. Surface Jicofo conference focus errors (auth / lobby required)
+                                if iq_type == "error" && iq_id == "conf-1" {
+                                    let err_msg = format!(
+                                        "Jitsi conference focus rejected room join ({})",
+                                        iq_from
+                                    );
+                                    tracing::warn!("{err_msg}");
+                                    let _ = events_tx.send(JitsiEvent::Error(err_msg.clone()));
+                                    let _ = events_tx.send(JitsiEvent::StateChanged(
+                                        JitsiState::Failed(err_msg),
+                                    ));
                                     continue;
                                 }
 
@@ -537,6 +574,22 @@ impl JitsiClient {
                                             let _ = events_tx.send(JitsiEvent::JingleSourceAdd(jingle));
                                         }
                                         "source-remove" => {
+                                            // Prune removed SSRCs from pending_source_adds so it never grows unboundedly
+                                            let removed_ssrcs: std::collections::HashSet<String> = jingle
+                                                .contents
+                                                .iter()
+                                                .flat_map(|c| c.ssrcs.iter().map(|s| s.ssrc.clone()))
+                                                .collect();
+                                            if !removed_ssrcs.is_empty() {
+                                                let mut s = shared.write().await;
+                                                for sa in &mut s.pending_source_adds {
+                                                    for c in &mut sa.contents {
+                                                        c.ssrcs.retain(|src| !removed_ssrcs.contains(&src.ssrc));
+                                                    }
+                                                    sa.contents.retain(|c| !c.ssrcs.is_empty());
+                                                }
+                                                s.pending_source_adds.retain(|sa| !sa.contents.is_empty());
+                                            }
                                             let _ = events_tx.send(JitsiEvent::JingleSourceRemove(jingle));
                                         }
                                         "session-terminate" => {
@@ -888,7 +941,12 @@ impl JitsiClient {
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             drop(conn);
         }
-        self.shared.write().await.participants.clear();
+        {
+            let mut s = self.shared.write().await;
+            s.participants.clear();
+            s.last_jingle_offer = None;
+            s.pending_source_adds.clear();
+        }
         let _ = self
             .events_tx
             .send(JitsiEvent::StateChanged(JitsiState::Left));
@@ -951,6 +1009,10 @@ fn extract_js_string(js: &str, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn redact_url_query(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
 fn xml_esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -959,4 +1021,157 @@ fn xml_esc(s: &str) -> String {
 
 fn xml_escape_attr(s: &str) -> String {
     xml_esc(s).replace('\'', "&apos;").replace('"', "&quot;")
+}
+
+/// Snaps a requested UI tile height in pixels to a standard JVB simulcast/constraint rung.
+pub fn snap_jvb_height(height: u32, visible: bool) -> u32 {
+    if !visible || height == 0 {
+        0
+    } else if height <= 200 {
+        180
+    } else if height <= 420 {
+        360
+    } else if height <= 800 {
+        720
+    } else {
+        1080
+    }
+}
+
+/// Builds a JVB Colibri `ReceiverVideoConstraints` JSON message from per-participant viewport
+/// tuples `(endpoint_nick, height_px, visible, priority)`.
+pub fn build_colibri_receiver_constraints(
+    viewports: &[(String, u32, bool, u8)],
+    default_max_height: u32,
+    default_last_n: usize,
+) -> serde_json::Value {
+    let mut constraints = serde_json::Map::new();
+    let mut on_stage: Vec<serde_json::Value> = Vec::new();
+    let mut visible_count = 0usize;
+
+    for (nick, height, visible, priority) in viewports {
+        let source_name = format!("{nick}-v0");
+        let max_h = snap_jvb_height(*height, *visible);
+        constraints.insert(
+            source_name.clone(),
+            serde_json::json!({ "maxHeight": max_h }),
+        );
+        if *visible && max_h > 0 {
+            visible_count += 1;
+            if *priority > 0 {
+                on_stage.push(serde_json::Value::String(source_name));
+            }
+        }
+    }
+
+    let last_n = if viewports.is_empty() {
+        default_last_n
+    } else {
+        visible_count.min(25)
+    };
+
+    let mut obj = serde_json::json!({
+        "colibriClass": "ReceiverVideoConstraints",
+        "defaultConstraints": { "maxHeight": default_max_height },
+        "lastN": last_n,
+    });
+    if !constraints.is_empty() {
+        obj["constraints"] = serde_json::Value::Object(constraints);
+    }
+    if !on_stage.is_empty() {
+        obj["onStageSources"] = serde_json::Value::Array(on_stage.clone());
+        obj["selectedSources"] = serde_json::Value::Array(on_stage);
+    }
+    obj
+}
+
+/// Parses a JVB Colibri `SenderVideoConstraints` message and returns its `idealHeight` ceiling.
+pub fn parse_colibri_sender_constraints(raw_json: &str) -> Option<u32> {
+    let v: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    if v.get("colibriClass").and_then(serde_json::Value::as_str) != Some("SenderVideoConstraints") {
+        return None;
+    }
+    v.pointer("/videoConstraints/idealHeight")
+        .and_then(serde_json::Value::as_u64)
+        .map(|h| h as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snaps_jvb_heights_and_builds_receiver_video_constraints() {
+        assert_eq!(snap_jvb_height(720, false), 0);
+        assert_eq!(snap_jvb_height(0, true), 0);
+        assert_eq!(snap_jvb_height(160, true), 180);
+        assert_eq!(snap_jvb_height(360, true), 360);
+        assert_eq!(snap_jvb_height(720, true), 720);
+        assert_eq!(snap_jvb_height(1080, true), 1080);
+
+        let msg = build_colibri_receiver_constraints(
+            &[
+                ("alice".to_string(), 720, true, 1),
+                ("bob".to_string(), 180, true, 0),
+                ("carol".to_string(), 720, false, 0),
+            ],
+            360,
+            12,
+        );
+        assert_eq!(msg["colibriClass"], "ReceiverVideoConstraints");
+        assert_eq!(msg["lastN"], 2);
+        assert_eq!(msg["constraints"]["alice-v0"]["maxHeight"], 720);
+        assert_eq!(msg["constraints"]["bob-v0"]["maxHeight"], 180);
+        assert_eq!(msg["constraints"]["carol-v0"]["maxHeight"], 0);
+        assert_eq!(msg["onStageSources"], serde_json::json!(["alice-v0"]));
+        assert_eq!(msg["selectedSources"], serde_json::json!(["alice-v0"]));
+    }
+
+    #[test]
+    fn parses_colibri_sender_video_constraints() {
+        let json =
+            r#"{"colibriClass":"SenderVideoConstraints","videoConstraints":{"idealHeight":360}}"#;
+        assert_eq!(parse_colibri_sender_constraints(json), Some(360));
+        let zero =
+            r#"{"colibriClass":"SenderVideoConstraints","videoConstraints":{"idealHeight":0}}"#;
+        assert_eq!(parse_colibri_sender_constraints(zero), Some(0));
+        let other = r#"{"colibriClass":"DominantSpeakerEndpointChangeEvent","dominantSpeakerEndpoint":"alice"}"#;
+        assert_eq!(parse_colibri_sender_constraints(other), None);
+    }
+
+    #[tokio::test]
+    async fn dropping_colibri_ws_sender_shuts_down_task_and_closes_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(msg) = ws.next().await {
+                if matches!(msg, Ok(Message::Close(_)) | Err(_)) {
+                    break;
+                }
+            }
+            let _ = closed_tx.send(());
+        });
+
+        let client = JitsiClient::new().unwrap();
+        let (ws_tx, handle) =
+            client.spawn_colibri_ws(format!("ws://127.0.0.1:{port}/colibri-ws?pwd=secret"));
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        // Drop sender WITHOUT aborting handle -> task must exit and close WS promptly!
+        drop(ws_tx);
+        tokio::time::timeout(std::time::Duration::from_millis(500), handle)
+            .await
+            .expect("spawn_colibri_ws leaked after ws_tx drop")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(500), closed_rx)
+            .await
+            .expect("mock Colibri WS server did not observe clean close")
+            .unwrap();
+    }
 }

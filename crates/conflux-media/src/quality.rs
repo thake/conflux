@@ -219,6 +219,7 @@ pub struct AdaptiveVideoQuality {
     config: AdaptiveBitrateConfig,
     target_bps: AtomicU32,
     vsr_cap_bps: AtomicU32,
+    external_max_height: AtomicU32,
     last_loss_pct_x10: AtomicU32,
     adaptations: AtomicU64,
     keyframe_pending: AtomicBool,
@@ -231,6 +232,7 @@ impl AdaptiveVideoQuality {
             config,
             target_bps: AtomicU32::new(clamped_start),
             vsr_cap_bps: AtomicU32::new(0),
+            external_max_height: AtomicU32::new(0),
             last_loss_pct_x10: AtomicU32::new(0),
             adaptations: AtomicU64::new(0),
             keyframe_pending: AtomicBool::new(false),
@@ -304,7 +306,13 @@ impl AdaptiveVideoQuality {
         let prev_cap = self.vsr_cap_bps.swap(cap_bps, Ordering::Relaxed);
         let cur = self.target_bps();
         if cap_bps > 0 {
-            self.apply_target(cur.min(cap_bps))
+            if prev_cap > 0 && cap_bps > prev_cap && cur <= prev_cap {
+                // Cap was raised (e.g. Jitsi 180p -> 360p or SfB VSR 240p -> 720p):
+                // restore bitrate toward `min(start_bps, cap_bps)` instead of staying stuck low.
+                self.apply_target(self.config.start_bps.min(cap_bps).max(cur))
+            } else {
+                self.apply_target(cur.min(cap_bps))
+            }
         } else if prev_cap > 0 && cur <= prev_cap {
             self.apply_target(self.config.start_bps.max(cur))
         } else {
@@ -315,6 +323,28 @@ impl AdaptiveVideoQuality {
     /// Returns the currently active external bitrate cap (`0` if uncapped).
     pub fn external_cap_bps(&self) -> u32 {
         self.vsr_cap_bps.load(Ordering::Relaxed)
+    }
+
+    /// Sets or clears an external upper video height ceiling (e.g. BBB 3.0
+    /// `cameraQualityThresholds`, Jitsi Colibri `SenderVideoConstraints.idealHeight`, or SfB 2019
+    /// `[MS-RTP]` VSR `max_height`). Pass `0` to lift the cap and restore the preset height.
+    pub fn set_external_max_height(&self, max_height: u32) -> u32 {
+        let normalized = if max_height > 0 {
+            max_height.clamp(90, 2160)
+        } else {
+            0
+        };
+        let prev = self.external_max_height.swap(normalized, Ordering::Relaxed);
+        if prev != normalized {
+            self.adaptations.fetch_add(1, Ordering::Relaxed);
+            self.request_keyframe();
+        }
+        normalized
+    }
+
+    /// Returns the currently active external video height ceiling (`0` if uncapped).
+    pub fn external_max_height(&self) -> u32 {
+        self.external_max_height.load(Ordering::Relaxed)
     }
 
     fn apply_target(&self, next: u32) -> u32 {
@@ -357,12 +387,15 @@ impl AdaptiveVideoQuality {
             }
             RtcpVideoFeedback::Remb { bitrate_bps } => self.on_bwe_estimate(bitrate_bps),
             RtcpVideoFeedback::MsRtpVsr {
-                max_bitrate_bps, ..
+                max_bitrate_bps,
+                max_height,
+                ..
             } => {
+                if max_height > 0 {
+                    self.set_external_max_height(u32::from(max_height));
+                }
                 if max_bitrate_bps > 0 {
-                    self.vsr_cap_bps.store(max_bitrate_bps, Ordering::Relaxed);
-                    let cur = self.target_bps();
-                    self.apply_target(cur.min(max_bitrate_bps))
+                    self.set_external_cap_bps(max_bitrate_bps)
                 } else {
                     self.target_bps()
                 }
@@ -386,6 +419,21 @@ impl AdaptiveVideoQuality {
             }
         }
     }
+}
+
+/// Computes aspect-preserving even `(width, height)` clamped to `max_height` (no-op if
+/// `max_height == 0` or `max_height >= base_h`). Used for live resolution scaling on BBB 3.0
+/// `cameraQualityThresholds`, Jitsi `SenderVideoConstraints`, and SfB 2019 `[MS-RTP]` VSR.
+pub fn scale_dimensions_for_max_height(base_w: i32, base_h: i32, max_height: u32) -> (i32, i32) {
+    let bw = base_w.max(160);
+    let bh = base_h.max(90);
+    if max_height == 0 || max_height as i32 >= bh {
+        return (bw, bh);
+    }
+    let th = ((max_height as i32).max(90) / 2) * 2;
+    let raw_w = ((bw as i64 * th as i64) / bh as i64) as i32;
+    let tw = ((raw_w.max(160) + 4) / 8) * 8;
+    (tw, th)
 }
 
 /// Parses a decrypted RFC 3550 compound RTCP packet for video quality feedback:
@@ -461,6 +509,9 @@ pub fn parse_rtcp_video_feedback(compound_rtcp: &[u8]) -> Vec<RtcpVideoFeedback>
                         out.push(RtcpVideoFeedback::KeyframeRequest);
                     }
                     let num_entries = (sub[26] as usize).max(1);
+                    let mut agg_bitrate: u32 = 0;
+                    let mut agg_width: u16 = 0;
+                    let mut agg_height: u16 = 0;
                     for ei in 0..num_entries {
                         let e_off = 32 + ei * 68;
                         if e_off + 68 > sub.len() {
@@ -486,13 +537,16 @@ pub fn parse_rtcp_video_feedback(compound_rtcp: &[u8]) -> Vec<RtcpVideoFeedback>
                             }
                             _ => bpl.max(min_bitrate),
                         };
-                        if max_bitrate_bps > 0 {
-                            out.push(RtcpVideoFeedback::MsRtpVsr {
-                                max_bitrate_bps,
-                                max_width,
-                                max_height,
-                            });
-                        }
+                        agg_bitrate = agg_bitrate.max(max_bitrate_bps);
+                        agg_width = agg_width.max(max_width);
+                        agg_height = agg_height.max(max_height);
+                    }
+                    if agg_bitrate > 0 {
+                        out.push(RtcpVideoFeedback::MsRtpVsr {
+                            max_bitrate_bps: agg_bitrate,
+                            max_width: agg_width,
+                            max_height: agg_height,
+                        });
                     }
                 }
             }
@@ -696,6 +750,66 @@ mod tests {
         assert!(
             CameraResolutionPreset::P1080.bitrate_config().max_bps
                 > CameraResolutionPreset::P720.bitrate_config().max_bps
+        );
+    }
+
+    #[test]
+    fn raising_external_cap_restores_bitrate_and_multi_entry_vsr_takes_max() {
+        let q = AdaptiveVideoQuality::new(AdaptiveBitrateConfig::webrtc_camera());
+        let cap_low = q.set_external_cap_bps(150_000);
+        assert_eq!(cap_low, 150_000);
+        // Step up cap 150k -> 600k: target must rebound instead of staying stuck at 150k
+        let cap_mid = q.set_external_cap_bps(600_000);
+        assert!(
+            cap_mid >= 500_000,
+            "raising external cap 150k->600k must rebound target_bps, got {cap_mid}"
+        );
+
+        // Multi-entry [MS-RTP] VSR (entry 0: 720p @ 1.25 Mbps, entry 1: 180p @ 150 kbps)
+        // must aggregate to maximum across entries instead of last-entry-wins.
+        let mut pkt = Vec::new();
+        pkt.push(0x8F); // V=2, FMT=15
+        pkt.push(206); // PSFB
+        let total_words = (32 + 2 * 68) / 4 - 1;
+        pkt.extend_from_slice(&(total_words as u16).to_be_bytes());
+        pkt.extend_from_slice(&1u32.to_be_bytes());
+        pkt.extend_from_slice(&2u32.to_be_bytes());
+        // 20-byte VSR header
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // AFB=1
+        pkt.extend_from_slice(&((20 + 2 * 68) as u16).to_be_bytes());
+        pkt.extend_from_slice(&0xFFFF_FFFEu32.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.push(0); // ver
+        pkt.push(0); // flags
+        pkt.push(2); // 2 entries
+        pkt.push(68); // entry len
+        pkt.extend_from_slice(&0u32.to_be_bytes());
+        // Entry 0: 1280x720, min=50k, bpl=200k, bin 5 => 1.25 Mbps
+        let mut e0 = [0u8; 68];
+        e0[4..6].copy_from_slice(&1280u16.to_be_bytes());
+        e0[6..8].copy_from_slice(&720u16.to_be_bytes());
+        e0[8..12].copy_from_slice(&50_000u32.to_be_bytes());
+        e0[16..20].copy_from_slice(&200_000u32.to_be_bytes());
+        e0[30..32].copy_from_slice(&1u16.to_be_bytes()); // bin 5
+        pkt.extend_from_slice(&e0);
+        // Entry 1: 320x180, min=50k, bpl=100k, bin 0 => 150 kbps
+        let mut e1 = [0u8; 68];
+        e1[4..6].copy_from_slice(&320u16.to_be_bytes());
+        e1[6..8].copy_from_slice(&180u16.to_be_bytes());
+        e1[8..12].copy_from_slice(&50_000u32.to_be_bytes());
+        e1[16..20].copy_from_slice(&100_000u32.to_be_bytes());
+        e1[20..22].copy_from_slice(&1u16.to_be_bytes()); // bin 0
+        pkt.extend_from_slice(&e1);
+
+        let parsed = parse_rtcp_video_feedback(&pkt);
+        assert_eq!(
+            parsed,
+            vec![RtcpVideoFeedback::MsRtpVsr {
+                max_bitrate_bps: 1_250_000,
+                max_width: 1280,
+                max_height: 720,
+            }]
         );
     }
 }

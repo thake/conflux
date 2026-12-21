@@ -94,12 +94,20 @@ struct SharedMatrixState {
     participants: HashMap<String, MatrixParticipant>,
 }
 
+struct ActiveMatrixSync(tokio::task::JoinHandle<()>);
+
+impl Drop for ActiveMatrixSync {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Clone)]
 pub struct MatrixClient {
     http: Client,
     events_tx: broadcast::Sender<MatrixEvent>,
     shared: Arc<RwLock<SharedMatrixState>>,
-    sync_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    sync_task: Arc<Mutex<Option<ActiveMatrixSync>>>,
 }
 
 impl MatrixClient {
@@ -378,32 +386,50 @@ impl MatrixClient {
             s.participants.clear();
         }
 
-        // 5. Perform initial sync to populate current members & `since` token, then spawn long-poll loop
-        let initial_since = self.sync_once(None, 0).await.unwrap_or(None);
+        // 5. Perform initial sync to populate current members & `since` token, then spawn long-poll loop.
+        //    Pass only `(http, events_tx, shared)` (NOT `self`) so there is NO `Arc` cycle back to `sync_task`.
+        let initial_since = sync_once_inner(&self.http, &self.events_tx, &self.shared, None, 0)
+            .await
+            .unwrap_or(None);
         let _ = self
             .events_tx
             .send(MatrixEvent::StateChanged(MatrixState::Connected));
 
-        let me = self.clone();
+        let http_bg = self.http.clone();
+        let events_bg = self.events_tx.clone();
+        let shared_bg = Arc::clone(&self.shared);
         let sync_handle = tokio::spawn(async move {
             let mut since = initial_since;
+            let mut backoff_ms: u64 = 600;
             loop {
-                match me.sync_once(since.as_deref(), 15_000).await {
+                match sync_once_inner(&http_bg, &events_bg, &shared_bg, since.as_deref(), 15_000)
+                    .await
+                {
                     Ok(next) => {
+                        backoff_ms = 600;
                         if next.is_some() {
                             since = next;
                         }
                     }
+                    Err(MatrixError::NotConnected) => break,
+                    Err(MatrixError::Http(e))
+                        if matches!(e.status().map(|s| s.as_u16()), Some(401) | Some(403)) =>
+                    {
+                        let msg = format!("Matrix /sync authentication failed: {e}");
+                        warn!("{msg}");
+                        let _ = events_bg.send(MatrixEvent::StateChanged(MatrixState::Failed(msg)));
+                        break;
+                    }
                     Err(e) => {
-                        debug!(error = %e, "Matrix /sync poll error; retrying");
-                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                        debug!(error = %e, backoff_ms, "Matrix /sync poll error; retrying");
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(5_000);
                     }
                 }
             }
         });
-        if let Some(old) = self.sync_task.lock().await.replace(sync_handle) {
-            old.abort();
-        }
+        // Replacing old `ActiveMatrixSync` aborts it immediately via `Drop`.
+        *self.sync_task.lock().await = Some(ActiveMatrixSync(sync_handle));
 
         Ok(grant)
     }
@@ -590,213 +616,6 @@ impl MatrixClient {
         )))
     }
 
-    async fn sync_once(&self, since: Option<&str>, timeout_ms: u64) -> Result<Option<String>> {
-        let (hs, token, target_room, my_uid) = {
-            let s = self.shared.read().await;
-            (
-                s.homeserver_url.clone(),
-                s.access_token.clone(),
-                s.room_id.clone(),
-                s.user_id.clone(),
-            )
-        };
-        if token.is_empty() || target_room.is_empty() {
-            return Err(MatrixError::NotConnected);
-        }
-
-        let mut url = format!("{hs}/_matrix/client/v3/sync?timeout={timeout_ms}");
-        if let Some(tok) = since {
-            url.push_str(&format!("&since={}", percent_encode(tok)));
-        }
-
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&token)
-            .send()
-            .await?
-            .error_for_status()?;
-        let body: Value = resp.json().await?;
-        let next_batch = body
-            .get("next_batch")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-
-        let Some(room_obj) = body
-            .pointer("/rooms/join")
-            .and_then(Value::as_object)
-            .and_then(|m| m.get(&target_room))
-        else {
-            return Ok(next_batch);
-        };
-
-        let is_initial = since.is_none();
-        let state_events = room_obj
-            .pointer("/state/events")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let timeline_events = room_obj
-            .pointer("/timeline/events")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
-        for ev in state_events.iter().chain(timeline_events.iter()) {
-            let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
-            let sender = ev.get("sender").and_then(Value::as_str).unwrap_or("");
-            let ev_id = ev
-                .get("event_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if !ev_id.is_empty() {
-                self.shared.write().await.last_event_id = Some(ev_id.clone());
-            }
-
-            match ev_type {
-                "m.room.member" => {
-                    let uid = ev
-                        .get("state_key")
-                        .and_then(Value::as_str)
-                        .unwrap_or(sender);
-                    if uid.is_empty() || uid == my_uid {
-                        continue;
-                    }
-                    let membership = ev
-                        .pointer("/content/membership")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if membership == "join" {
-                        let dname = ev
-                            .pointer("/content/displayname")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(uid)
-                            .to_string();
-                        let mut s = self.shared.write().await;
-                        let in_rtc = s.participants.get(uid).is_some_and(|p| p.in_rtc_call);
-                        let p = MatrixParticipant {
-                            user_id: uid.to_string(),
-                            display_name: dname,
-                            in_rtc_call: in_rtc,
-                        };
-                        let prev = s.participants.insert(uid.to_string(), p.clone());
-                        drop(s);
-                        match prev {
-                            None => {
-                                let _ = self.events_tx.send(MatrixEvent::ParticipantJoined(p));
-                            }
-                            Some(old) if old != p => {
-                                let _ = self.events_tx.send(MatrixEvent::ParticipantUpdated(p));
-                            }
-                            _ => {}
-                        }
-                    } else if matches!(membership, "leave" | "ban") {
-                        let removed = self.shared.write().await.participants.remove(uid);
-                        if removed.is_some() {
-                            let _ = self.events_tx.send(MatrixEvent::ParticipantLeft {
-                                user_id: uid.to_string(),
-                            });
-                        }
-                    }
-                }
-                "org.matrix.msc3401.call.member" | "m.call.member" => {
-                    if sender.is_empty() || sender == my_uid {
-                        continue;
-                    }
-                    let active = ev
-                        .pointer("/content/application")
-                        .and_then(Value::as_str)
-                        .is_some();
-                    let mut s = self.shared.write().await;
-                    if let Some(p) = s.participants.get_mut(sender) {
-                        if p.in_rtc_call != active {
-                            p.in_rtc_call = active;
-                            let updated = p.clone();
-                            drop(s);
-                            let _ = self
-                                .events_tx
-                                .send(MatrixEvent::ParticipantUpdated(updated));
-                        }
-                    } else if active {
-                        let p = MatrixParticipant {
-                            user_id: sender.to_string(),
-                            display_name: sender.to_string(),
-                            in_rtc_call: true,
-                        };
-                        s.participants.insert(sender.to_string(), p.clone());
-                        drop(s);
-                        let _ = self.events_tx.send(MatrixEvent::ParticipantJoined(p));
-                    }
-                }
-                "m.room.message" if !is_initial => {
-                    let body_txt = ev
-                        .pointer("/content/body")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    if body_txt.is_empty() {
-                        continue;
-                    }
-                    let is_self = sender == my_uid;
-                    let sender_name = {
-                        let s = self.shared.read().await;
-                        if is_self {
-                            s.display_name.clone()
-                        } else {
-                            s.participants
-                                .get(sender)
-                                .map(|p| p.display_name.clone())
-                                .unwrap_or_else(|| sender.to_string())
-                        }
-                    };
-                    let _ = self
-                        .events_tx
-                        .send(MatrixEvent::ChatReceived(MatrixChatMessage {
-                            id: if ev_id.is_empty() {
-                                Uuid::new_v4().to_string()
-                            } else {
-                                ev_id
-                            },
-                            sender_id: sender.to_string(),
-                            sender_name,
-                            text: body_txt.to_string(),
-                            timestamp: Utc::now(),
-                            is_self,
-                        }));
-                }
-                "m.reaction" if !is_initial => {
-                    if let Some(emoji) = ev
-                        .pointer("/content/m.relates_to/key")
-                        .and_then(Value::as_str)
-                        .filter(|e| !e.is_empty())
-                    {
-                        let sender_name = {
-                            let s = self.shared.read().await;
-                            if sender == my_uid {
-                                s.display_name.clone()
-                            } else {
-                                s.participants
-                                    .get(sender)
-                                    .map(|p| p.display_name.clone())
-                                    .unwrap_or_else(|| sender.to_string())
-                            }
-                        };
-                        let _ = self.events_tx.send(MatrixEvent::ReactionReceived {
-                            sender_id: sender.to_string(),
-                            sender_name,
-                            emoji: emoji.to_string(),
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        Ok(next_batch)
-    }
-
     pub async fn send_chat(&self, text: &str) -> Result<()> {
         let (hs, token, room_id) = {
             let s = self.shared.read().await;
@@ -845,7 +664,11 @@ impl MatrixClient {
         if token.is_empty() || room_id.is_empty() {
             return Err(MatrixError::NotConnected);
         }
-        let target_ev = rel_ev.unwrap_or_else(|| "$call".to_string());
+        let Some(target_ev) = rel_ev else {
+            return Err(MatrixError::Protocol(
+                "No Matrix room event available to attach reaction".into(),
+            ));
+        };
         let txn = Uuid::new_v4().simple().to_string();
         self.http
             .put(format!(
@@ -867,9 +690,8 @@ impl MatrixClient {
     }
 
     pub async fn leave(&self) -> Result<()> {
-        if let Some(h) = self.sync_task.lock().await.take() {
-            h.abort();
-        }
+        // Dropping `ActiveMatrixSync` aborts the background `/sync` task immediately.
+        let _ = self.sync_task.lock().await.take();
         let (hs, token, room_id, uid, did) = {
             let s = self.shared.read().await;
             (
@@ -906,6 +728,9 @@ impl MatrixClient {
                 .await;
         }
         let mut s = self.shared.write().await;
+        s.access_token.clear();
+        s.room_id.clear();
+        s.last_event_id = None;
         s.participants.clear();
         s.livekit_grant = None;
         drop(s);
@@ -914,6 +739,218 @@ impl MatrixClient {
             .send(MatrixEvent::StateChanged(MatrixState::Left));
         Ok(())
     }
+}
+
+async fn sync_once_inner(
+    http: &Client,
+    events_tx: &broadcast::Sender<MatrixEvent>,
+    shared: &Arc<RwLock<SharedMatrixState>>,
+    since: Option<&str>,
+    timeout_ms: u64,
+) -> Result<Option<String>> {
+    let (hs, token, target_room, my_uid) = {
+        let s = shared.read().await;
+        (
+            s.homeserver_url.clone(),
+            s.access_token.clone(),
+            s.room_id.clone(),
+            s.user_id.clone(),
+        )
+    };
+    if token.is_empty() || target_room.is_empty() {
+        return Err(MatrixError::NotConnected);
+    }
+
+    let mut url = format!("{hs}/_matrix/client/v3/sync?timeout={timeout_ms}");
+    if let Some(tok) = since {
+        url.push_str(&format!("&since={}", percent_encode(tok)));
+    }
+
+    let resp = http
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await?
+        .error_for_status()?;
+    let body: Value = resp.json().await?;
+    let next_batch = body
+        .get("next_batch")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let Some(room_obj) = body
+        .pointer("/rooms/join")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(&target_room))
+    else {
+        return Ok(next_batch);
+    };
+
+    let is_initial = since.is_none();
+    let state_events = room_obj
+        .pointer("/state/events")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let timeline_events = room_obj
+        .pointer("/timeline/events")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    for (is_timeline, ev) in state_events
+        .iter()
+        .map(|e| (false, e))
+        .chain(timeline_events.iter().map(|e| (true, e)))
+    {
+        let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+        let sender = ev.get("sender").and_then(Value::as_str).unwrap_or("");
+        let ev_id = ev
+            .get("event_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if is_timeline && ev_type == "m.room.message" && !ev_id.is_empty() {
+            shared.write().await.last_event_id = Some(ev_id.clone());
+        }
+
+        match ev_type {
+            "m.room.member" => {
+                let uid = ev
+                    .get("state_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or(sender);
+                if uid.is_empty() || uid == my_uid {
+                    continue;
+                }
+                let membership = ev
+                    .pointer("/content/membership")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if membership == "join" {
+                    let dname = ev
+                        .pointer("/content/displayname")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(uid)
+                        .to_string();
+                    let mut s = shared.write().await;
+                    let in_rtc = s.participants.get(uid).is_some_and(|p| p.in_rtc_call);
+                    let p = MatrixParticipant {
+                        user_id: uid.to_string(),
+                        display_name: dname,
+                        in_rtc_call: in_rtc,
+                    };
+                    let existed = s.participants.insert(uid.to_string(), p.clone()).is_some();
+                    drop(s);
+                    let _ = events_tx.send(if existed {
+                        MatrixEvent::ParticipantUpdated(p)
+                    } else {
+                        MatrixEvent::ParticipantJoined(p)
+                    });
+                } else if matches!(membership, "leave" | "ban")
+                    && shared.write().await.participants.remove(uid).is_some()
+                {
+                    let _ = events_tx.send(MatrixEvent::ParticipantLeft {
+                        user_id: uid.to_string(),
+                    });
+                }
+            }
+            "org.matrix.msc3401.call.member" => {
+                if sender.is_empty() || sender == my_uid {
+                    continue;
+                }
+                let content = ev.get("content").and_then(Value::as_object);
+                let active = content.is_some_and(|obj| {
+                    obj.get("application").and_then(Value::as_str).is_some()
+                        || obj
+                            .get("memberships")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| !a.is_empty())
+                });
+                let mut s = shared.write().await;
+                let entry =
+                    s.participants
+                        .entry(sender.to_string())
+                        .or_insert_with(|| MatrixParticipant {
+                            user_id: sender.to_string(),
+                            display_name: sender.to_string(),
+                            in_rtc_call: active,
+                        });
+                entry.in_rtc_call = active;
+                let p = entry.clone();
+                drop(s);
+                let _ = events_tx.send(MatrixEvent::ParticipantUpdated(p));
+            }
+            "m.room.message" => {
+                if is_initial {
+                    continue;
+                }
+                let body_text = ev
+                    .pointer("/content/body")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if body_text.is_empty() {
+                    continue;
+                }
+                let sender_name = {
+                    let s = shared.read().await;
+                    if sender == my_uid {
+                        s.display_name.clone()
+                    } else {
+                        s.participants
+                            .get(sender)
+                            .map(|p| p.display_name.clone())
+                            .unwrap_or_else(|| sender.to_string())
+                    }
+                };
+                let ts = ev
+                    .get("origin_server_ts")
+                    .and_then(Value::as_i64)
+                    .and_then(DateTime::from_timestamp_millis)
+                    .unwrap_or_else(Utc::now);
+                let _ = events_tx.send(MatrixEvent::ChatReceived(MatrixChatMessage {
+                    id: if ev_id.is_empty() {
+                        Uuid::new_v4().to_string()
+                    } else {
+                        ev_id
+                    },
+                    sender_id: sender.to_string(),
+                    sender_name,
+                    text: body_text,
+                    timestamp: ts,
+                    is_self: sender == my_uid,
+                }));
+            }
+            "m.reaction" => {
+                if is_initial {
+                    continue;
+                }
+                if let Some(emoji) = ev
+                    .pointer("/content/m.relates_to/key")
+                    .and_then(Value::as_str)
+                    .filter(|k| !k.is_empty())
+                {
+                    let sender_name = {
+                        let s = shared.read().await;
+                        s.participants
+                            .get(sender)
+                            .map(|p| p.display_name.clone())
+                            .unwrap_or_else(|| sender.to_string())
+                    };
+                    let _ = events_tx.send(MatrixEvent::ReactionReceived {
+                        sender_id: sender.to_string(),
+                        sender_name,
+                        emoji: emoji.to_string(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(next_batch)
 }
 
 fn percent_encode(input: &str) -> String {
@@ -926,4 +963,87 @@ fn percent_encode(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn dropping_matrix_client_without_leave_aborts_sync_task_and_drops_state() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sync_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&sync_hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("/_matrix/client/v3/sync") {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        r#"{"next_batch":"s1","rooms":{"join":{}}}"#.to_string()
+                    } else if first_line.contains("/.well-known/matrix/client") {
+                        format!(
+                            r#"{{"m.homeserver":{{"base_url":"http://127.0.0.1:{port}"}},"org.matrix.msc4143.rtc_foci":[{{"type":"livekit","livekit_service_url":"http://127.0.0.1:{port}"}}]}}"#
+                        )
+                    } else if first_line.contains("/_matrix/client/v3/register") {
+                        r#"{"user_id":"@u:local","access_token":"tok","device_id":"DEV1"}"#
+                            .to_string()
+                    } else if first_line.contains("/_matrix/client/v3/join/") {
+                        r#"{"room_id":"!r1:local"}"#.to_string()
+                    } else if first_line.contains("/openid/request_token") {
+                        r#"{"access_token":"oid","expires_in":3600,"matrix_server_name":"local","token_type":"Bearer"}"#.to_string()
+                    } else if first_line.contains("/sfu/get") {
+                        r#"{"url":"ws://127.0.0.1:7880","jwt":"jwt123"}"#.to_string()
+                    } else {
+                        r#"{"event_id":"$ev1"}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = MatrixClient::new().unwrap();
+        let weak_shared = Arc::downgrade(&client.shared);
+        let url = format!("http://127.0.0.1:{port}/room/leak-test");
+        client
+            .join(&url, "LeakCheck")
+            .await
+            .expect("join mock matrix");
+        assert!(sync_hits.load(Ordering::Relaxed) >= 1);
+
+        // Drop `MatrixClient` WITHOUT calling `leave()` — `ActiveMatrixSync::drop` must abort
+        // `/sync` immediately and break any `Arc` cycle so `SharedMatrixState` is freed!
+        drop(client);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        while tokio::time::Instant::now() < deadline && weak_shared.upgrade().is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            weak_shared.upgrade().is_none(),
+            "MatrixClient::shared leaked after drop (Arc reference cycle or orphaned sync_task)"
+        );
+        let hits_after_drop = sync_hits.load(Ordering::Relaxed);
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert_eq!(
+            sync_hits.load(Ordering::Relaxed),
+            hits_after_drop,
+            "Orphaned Matrix /sync task continued polling after MatrixClient drop"
+        );
+        server.abort();
+    }
 }

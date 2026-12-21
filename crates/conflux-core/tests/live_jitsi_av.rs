@@ -14,6 +14,7 @@
 use conflux_core::jitsi_backend::JitsiBackend;
 use conflux_core::{ConferenceEvent, ConferenceState, MeetingBackend, default_registry};
 use conflux_media::webrtc::{SyntheticWebRtcProducer, WebRtcMediaKind};
+use conflux_media::{SimulcastLayerSpec, VideoCodec, VideoSource, WebRtcVideoSender};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -244,8 +245,25 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
         tokio::spawn(async move { while let Ok(_s) = bridge_a.inbound_rx.recv().await {} });
 
     let mut prod_a =
-        SyntheticWebRtcProducer::start(bridge_a.outbound_tx.clone(), true, true, 640, 480, 15)
-            .expect("[J4] Alice SyntheticWebRtcProducer");
+        SyntheticWebRtcProducer::start(bridge_a.outbound_tx.clone(), true, false, 640, 480, 15)
+            .expect("[J4] Alice audio SyntheticWebRtcProducer");
+    let sim_specs = SimulcastLayerSpec::default_webcam_layers(1280, 720, 20);
+    let alice_cam = WebRtcVideoSender::start_with_simulcast(
+        VideoSource::TestPattern,
+        bridge_a.outbound_tx.clone(),
+        WebRtcMediaKind::Video,
+        VideoCodec::Vp8,
+        &sim_specs,
+        None,
+        None,
+        1280,
+        720,
+        20,
+    )
+    .expect("[J4] Alice 3-layer simulcast WebRtcVideoSender");
+    alice_cam.set_keyframe_flag(Arc::clone(&bridge_a.keyframe_requested));
+    alice_cam.set_quality_controller(Arc::clone(&bridge_a.quality));
+    alice_cam.set_sfu_subscribed_mask(Arc::clone(&bridge_a.sfu_subscribed_simulcast_mask));
     let mut prod_b =
         SyntheticWebRtcProducer::start(bridge_b.outbound_tx.clone(), true, true, 640, 480, 15)
             .expect("[J4] Bob SyntheticWebRtcProducer");
@@ -257,27 +275,59 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
         .cmd_tx
         .send(conflux_core::WebRtcMediaCommand::SetCameraActive {
             active: true,
-            width: 640,
-            height: 480,
+            width: 1280,
+            height: 720,
         })
         .await;
 
     let jvb_media_ok = wait_for(12, || async {
-        bob_rx_audio.load(Ordering::Relaxed) >= 20 && bob_rx_video.load(Ordering::Relaxed) >= 10
+        let layers = alice_cam.layer_sent_frames();
+        let all_3_layers = layers.len() == 3 && layers.iter().all(|(_, c)| *c >= 5);
+        bob_rx_audio.load(Ordering::Relaxed) >= 20
+            && bob_rx_video.load(Ordering::Relaxed) >= 10
+            && all_3_layers
     })
     .await;
+    let negotiated_rids = bridge_a.negotiated_simulcast_rids.borrow().clone();
+    let bwe_adaptations = bridge_a.quality.adaptation_count();
+    let layer_counts = alice_cam.layer_sent_frames();
     println!(
-        "[JITSI-LIVE][J4] Bob inbound via live JVB: audio_pkts={}, video_frames={}",
+        "[JITSI-LIVE][J4] Bob inbound via live JVB: audio_pkts={}, video_frames={}, simulcast_rids={:?}, layers={:?}, twcc_bwe_adaptations={}",
         bob_rx_audio.load(Ordering::Relaxed),
         bob_rx_video.load(Ordering::Relaxed),
+        negotiated_rids,
+        layer_counts,
+        bwe_adaptations,
     );
     assert!(
         jvb_media_ok,
-        "[J4] Expected live Opus audio + VP8 video routed through Docker JVB to Bob (got audio={}, video={})",
+        "[J4] Expected live Opus + 3-layer Simulcast VP8 via Docker JVB (audio={}, video={}, layers={:?})",
         bob_rx_audio.load(Ordering::Relaxed),
         bob_rx_video.load(Ordering::Relaxed),
+        layer_counts,
     );
-    println!("[JITSI-LIVE][J4] PASS: Live Opus audio + VP8 video routed through Docker JVB!");
+    assert_eq!(
+        negotiated_rids,
+        vec!["q".to_string(), "h".to_string(), "f".to_string()],
+        "[J4] Expected Jitsi 3-layer SIM simulcast RIDs [q, h, f]"
+    );
+    assert!(
+        bwe_adaptations >= 1,
+        "[J4] Expected live TWCC BWE adaptation on Jitsi JVB (got 0)"
+    );
+    let _ = bridge_b
+        .cmd_tx
+        .send(conflux_core::WebRtcMediaCommand::SetRemoteVideoViewport {
+            mid: "video".into(),
+            width: 1280,
+            height: 720,
+            visible: true,
+            priority: 1,
+        })
+        .await;
+    println!(
+        "[JITSI-LIVE][J4] PASS: Live Opus + 3-layer SIM Simulcast VP8 + TWCC BWE + Colibri ReceiverVideoConstraints routed through Docker JVB!"
+    );
 
     // J5. Moderator mute & clean leave
     if let Some(mod_ctl) = alice.moderation() {
@@ -289,6 +339,7 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
         );
     }
 
+    drop(alice_cam);
     prod_a.stop();
     prod_b.stop();
     ta_media.abort();

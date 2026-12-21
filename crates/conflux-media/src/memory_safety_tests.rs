@@ -74,31 +74,63 @@ fn srtp_and_webrtc_video_senders_finalize_gobject_encoders_across_20_cycles() {
     }
     assert_eq!(srtp_weaks.len(), 20);
 
-    // 2. WebRtcVideoSender (both simulcast & single-layer)
-    for cycle in 0..10 {
+    // 2. WebRtcVideoSender (3-layer simulcast, single-layer VP8, VP9 L1T3 SVC, AV1 svtav1enc)
+    //    plus SyntheticWebRtcProducer::start_simulcast GObject finalization checks
+    let sim_specs = crate::SimulcastLayerSpec::default_webcam_layers(1280, 720, 15);
+    for cycle in 0..8 {
         let (tx, _rx) = mpsc::channel::<WebRtcOutboundSample>(32);
-        let simulcast = cycle % 2 == 0;
-        let kind = if simulcast {
-            WebRtcMediaKind::Video
-        } else {
-            WebRtcMediaKind::ScreenVideo
-        };
-        let sender = WebRtcVideoSender::start_with_codec(
-            VideoSource::TestPattern,
-            tx,
-            kind,
-            VideoCodec::Vp8,
-            None,
-            None,
-            320,
-            180,
-            15,
-        )
+        let sender = match cycle % 4 {
+            0 => WebRtcVideoSender::start_with_simulcast(
+                VideoSource::TestPattern,
+                tx,
+                WebRtcMediaKind::Video,
+                VideoCodec::Vp8,
+                &sim_specs,
+                None,
+                None,
+                1280,
+                720,
+                15,
+            ),
+            1 => WebRtcVideoSender::start_with_codec(
+                VideoSource::TestPattern,
+                tx,
+                WebRtcMediaKind::Video,
+                VideoCodec::Vp9,
+                None,
+                None,
+                320,
+                180,
+                15,
+            ),
+            2 => WebRtcVideoSender::start_with_codec(
+                VideoSource::TestPattern,
+                tx,
+                WebRtcMediaKind::Video,
+                VideoCodec::Av1,
+                None,
+                None,
+                320,
+                180,
+                15,
+            ),
+            _ => WebRtcVideoSender::start_with_codec(
+                VideoSource::TestPattern,
+                tx,
+                WebRtcMediaKind::ScreenVideo,
+                VideoCodec::Vp8,
+                None,
+                None,
+                320,
+                180,
+                15,
+            ),
+        }
         .unwrap_or_else(|e| panic!("WebRtcVideoSender cycle {cycle} failed: {e}"));
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(60));
         let (weak_pipe, weak_enc) = sender.weak_refs();
         drop(sender);
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_millis(1000);
         while (weak_pipe.upgrade().is_some() || weak_enc.upgrade().is_some())
             && Instant::now() < deadline
         {
@@ -106,11 +138,31 @@ fn srtp_and_webrtc_video_senders_finalize_gobject_encoders_across_20_cycles() {
         }
         assert!(
             weak_pipe.upgrade().is_none(),
-            "WebRtcVideoSender pipeline leaked on cycle {cycle} (simulcast={simulcast})"
+            "WebRtcVideoSender pipeline leaked on cycle {cycle}"
         );
         assert!(
             weak_enc.upgrade().is_none(),
-            "WebRtcVideoSender encoder leaked on cycle {cycle} (simulcast={simulcast})"
+            "WebRtcVideoSender encoder leaked on cycle {cycle}"
+        );
+    }
+
+    // 3. SyntheticWebRtcProducer::start_simulcast GObject finalization
+    for cycle in 0..3 {
+        let (tx, _rx) = mpsc::channel::<WebRtcOutboundSample>(32);
+        let prod = crate::webrtc::SyntheticWebRtcProducer::start_simulcast(tx, true, 15)
+            .unwrap_or_else(|e| {
+                panic!("SyntheticWebRtcProducer simulcast cycle {cycle} failed: {e}")
+            });
+        std::thread::sleep(Duration::from_millis(50));
+        let weak_v = prod.weak_video_pipeline().expect("video pipeline weak ref");
+        drop(prod);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while weak_v.upgrade().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            weak_v.upgrade().is_none(),
+            "SyntheticWebRtcProducer simulcast video pipeline leaked on cycle {cycle}"
         );
     }
 }

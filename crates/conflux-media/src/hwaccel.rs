@@ -107,6 +107,7 @@ impl HwAccelCapabilities {
             .or(self.h264_dec.as_deref())
             .or(self.vp8_enc.as_deref())
             .or(self.vp8_dec.as_deref())
+            .or(self.vp9_enc.as_deref())
             .or(self.vp9_dec.as_deref())
             .or(self.av1_dec.as_deref());
         match first {
@@ -167,20 +168,7 @@ pub struct BuiltVideoEncoder {
 impl BuiltVideoEncoder {
     /// Updates live encoder target bitrate (called from BWE / RTCP adaptive-quality loops).
     pub fn set_bitrate_bps(&self, bps: u32) {
-        match self.bitrate_ctrl {
-            BitrateControl::KbpsU32(prop) => {
-                let kbps = (bps / 1000).clamp(64, 12_000);
-                self.element.set_property(prop, kbps);
-            }
-            BitrateControl::BpsI32(prop) => {
-                let clamped = bps.clamp(64_000, 12_000_000) as i32;
-                self.element.set_property(prop, clamped);
-            }
-            BitrateControl::BpsU32(prop) => {
-                let clamped = bps.clamp(64_000, 12_000_000);
-                self.element.set_property(prop, clamped);
-            }
-        }
+        apply_encoder_bitrate(&self.element, &self.element_name, self.bitrate_ctrl, bps);
     }
 
     /// Requests an immediate keyframe (IDR / VP8 keyframe) via upstream `GstForceKeyUnit`.
@@ -227,25 +215,53 @@ pub struct WeakVideoEncoder {
     pub bitrate_ctrl: BitrateControl,
 }
 
+fn apply_vp9_svc_bitrates(element: &gst::Element, total_bps: u32) {
+    if !has_prop(element, "temporal-scalability-target-bitrate") {
+        return;
+    }
+    let total = total_bps.clamp(90_000, 12_000_000) as i32;
+    let t0 = ((total as i64 * 45) / 100).max(40_000) as i32;
+    let t1 = ((total as i64 * 70) / 100).max(t0 as i64 + 10_000) as i32;
+    let t2 = total.max(t1 + 10_000);
+    let arr = gst::glib::ValueArray::new([t0.to_value(), t1.to_value(), t2.to_value()]);
+    element.set_property("temporal-scalability-target-bitrate", arr);
+}
+
+fn apply_encoder_bitrate(
+    element: &gst::Element,
+    element_name: &str,
+    bitrate_ctrl: BitrateControl,
+    bps: u32,
+) {
+    let effective_bps = if element_name == "vp9enc" {
+        let min_svc = bps.max(90_000);
+        apply_vp9_svc_bitrates(element, min_svc);
+        min_svc
+    } else {
+        bps
+    };
+    match bitrate_ctrl {
+        BitrateControl::KbpsU32(prop) => {
+            let kbps = (effective_bps / 1000).clamp(64, 12_000);
+            element.set_property(prop, kbps);
+        }
+        BitrateControl::BpsI32(prop) => {
+            let clamped = effective_bps.clamp(64_000, 12_000_000) as i32;
+            element.set_property(prop, clamped);
+        }
+        BitrateControl::BpsU32(prop) => {
+            let clamped = effective_bps.clamp(64_000, 12_000_000);
+            element.set_property(prop, clamped);
+        }
+    }
+}
+
 impl WeakVideoEncoder {
     pub fn set_bitrate_bps(&self, bps: u32) {
         let Some(element) = self.element.upgrade() else {
             return;
         };
-        match self.bitrate_ctrl {
-            BitrateControl::KbpsU32(prop) => {
-                let kbps = (bps / 1000).clamp(64, 12_000);
-                element.set_property(prop, kbps);
-            }
-            BitrateControl::BpsI32(prop) => {
-                let clamped = bps.clamp(64_000, 12_000_000) as i32;
-                element.set_property(prop, clamped);
-            }
-            BitrateControl::BpsU32(prop) => {
-                let clamped = bps.clamp(64_000, 12_000_000);
-                element.set_property(prop, clamped);
-            }
-        }
+        apply_encoder_bitrate(&element, &self.element_name, self.bitrate_ctrl, bps);
     }
 
     pub fn force_keyframe(&self) -> bool {
@@ -267,6 +283,17 @@ impl WeakVideoEncoder {
     pub fn display_label(&self) -> String {
         let mode = if self.is_hardware { "GPU" } else { "CPU" };
         format!("{} ({}, {})", self.codec.as_str(), self.element_name, mode)
+    }
+
+    /// Returns `true` when this encoder supports live in-place mid-stream resolution changes
+    /// via upstream `videoscale ! capsfilter` renegotiation.
+    ///
+    /// Software encoders (`x264enc`, `vp8enc`, `vp9enc`, `openh264enc`, `svtav1enc`) and non-VA
+    /// encoders support in-place resolution changes cleanly. GStreamer's `va*enc` (`vah264enc`,
+    /// `vavp8enc`, `vavp9enc`) fails `gst_va_buffer_importer_import` (`dinfo->width <= sinfo->width`)
+    /// when input resolution shrinks in-place without destroying the VA surface pool.
+    pub fn supports_in_place_resolution_scaling(&self) -> bool {
+        !self.element_name.starts_with("va")
     }
 }
 
@@ -336,6 +363,15 @@ pub fn is_hw_accel_enabled() -> bool {
 /// Used by WebRTC backends to prefer H.264 (with VP8 fallback) over software VP8.
 pub fn should_prefer_h264_encode() -> bool {
     is_hw_accel_enabled() && probe_capabilities().h264_enc.is_some()
+}
+
+/// Returns `true` when at least one local GStreamer AV1 encoder or decoder plugin is available
+/// so WebRTC SDP offers only advertise AV1 when the host can actually encode/decode it.
+pub fn has_av1_support() -> bool {
+    gst::ElementFactory::find("svtav1enc").is_some()
+        || gst::ElementFactory::find("av1enc").is_some()
+        || gst::ElementFactory::find("dav1ddec").is_some()
+        || gst::ElementFactory::find("av1dec").is_some()
 }
 
 /// Returns a display summary of the active acceleration state without probing GPU drivers when
@@ -756,13 +792,26 @@ pub fn build_video_encoder(
             keyframe_interval,
             false,
         ),
-        VideoCodec::Av1 => make_configured_encoder(
-            "av1enc",
-            VideoCodec::Av1,
-            initial_bitrate_bps,
-            keyframe_interval,
-            false,
-        ),
+        VideoCodec::Av1 => {
+            // Prefer `av1enc` (libaom `usage-profile=realtime, lag-in-frames=0`) for zero-lag
+            // interactive WebRTC AV1, falling back to `svtav1enc` (capped CRF).
+            if let Ok(built) = make_configured_encoder(
+                "av1enc",
+                VideoCodec::Av1,
+                initial_bitrate_bps,
+                keyframe_interval,
+                false,
+            ) {
+                return Ok(built);
+            }
+            make_configured_encoder(
+                "svtav1enc",
+                VideoCodec::Av1,
+                initial_bitrate_bps,
+                keyframe_interval,
+                false,
+            )
+        }
     }
 }
 
@@ -793,6 +842,12 @@ fn make_configured_encoder(
             elem.set_property("threads", 1u32);
             elem.set_property("sliced-threads", false);
             elem.set_property("aud", false);
+            if has_prop(&elem, "bframes") {
+                elem.set_property("bframes", 0u32);
+            }
+            if has_prop(&elem, "option-string") {
+                elem.set_property("option-string", "ref=1:rc-lookahead=0:b-pyramid=none");
+            }
             ("I420", BitrateControl::KbpsU32("bitrate"))
         }
         "openh264enc" => {
@@ -809,16 +864,97 @@ fn make_configured_encoder(
         }
         "vp8enc" | "vp9enc" => {
             elem.set_property("deadline", 1i64);
-            elem.set_property("cpu-used", 4i32);
+            elem.set_property("cpu-used", if name == "vp9enc" { 6i32 } else { 4i32 });
             elem.set_property("keyframe-max-dist", keyframe_interval.max(15));
-            elem.set_property(
-                "target-bitrate",
-                initial_bitrate_bps.clamp(64_000, 12_000_000) as i32,
-            );
+            let init_vpx_bps = if name == "vp9enc" {
+                initial_bitrate_bps.clamp(90_000, 12_000_000) as i32
+            } else {
+                initial_bitrate_bps.clamp(64_000, 12_000_000) as i32
+            };
+            elem.set_property("target-bitrate", init_vpx_bps);
             if has_prop(&elem, "error-resilient") {
                 elem.set_property_from_str("error-resilient", "default");
             }
+            // Enable 3-layer Temporal Scalability (L1T3 SVC) on VP9 with strict per-frame
+            // reference/update flags so SFUs can drop T2/T1 frames cleanly without corrupting T0.
+            if name == "vp9enc" && has_prop(&elem, "temporal-scalability-number-layers") {
+                elem.set_property("temporal-scalability-number-layers", 3i32);
+                if has_prop(&elem, "temporal-scalability-periodicity") {
+                    elem.set_property("temporal-scalability-periodicity", 4i32);
+                }
+                if has_prop(&elem, "temporal-scalability-rate-decimator") {
+                    let dec = gst::glib::ValueArray::new([
+                        4i32.to_value(),
+                        2i32.to_value(),
+                        1i32.to_value(),
+                    ]);
+                    elem.set_property("temporal-scalability-rate-decimator", dec);
+                }
+                if has_prop(&elem, "temporal-scalability-layer-id") {
+                    let lids = gst::glib::ValueArray::new([
+                        0i32.to_value(),
+                        2i32.to_value(),
+                        1i32.to_value(),
+                        2i32.to_value(),
+                    ]);
+                    elem.set_property("temporal-scalability-layer-id", lids);
+                }
+                if let Some(pspec) = elem.find_property("temporal-scalability-layer-flags") {
+                    let flags_str = "<(GstVPXEncTsLayerFlags)no-ref-golden+no-ref-alt+no-upd-golden+no-upd-alt,(GstVPXEncTsLayerFlags)no-ref-golden+no-ref-alt+no-upd-last+no-upd-golden+no-upd-alt+no-upd-entropy,(GstVPXEncTsLayerFlags)no-ref-golden+no-ref-alt+no-upd-last+no-upd-alt,(GstVPXEncTsLayerFlags)no-ref-alt+no-upd-last+no-upd-golden+no-upd-alt+no-upd-entropy>";
+                    if let Ok(val) = gst::glib::Value::deserialize(flags_str, pspec.value_type()) {
+                        elem.set_property_from_value("temporal-scalability-layer-flags", &val);
+                    }
+                }
+                if has_prop(&elem, "temporal-scalability-layer-sync-flags") {
+                    let syncs = gst::Array::new([true, true, true, false]);
+                    elem.set_property("temporal-scalability-layer-sync-flags", syncs);
+                }
+                apply_vp9_svc_bitrates(&elem, initial_bitrate_bps);
+            }
             ("I420", BitrateControl::BpsI32("target-bitrate"))
+        }
+        "svtav1enc" => {
+            if has_prop(&elem, "preset") {
+                elem.set_property("preset", 10u32);
+            }
+            if has_prop(&elem, "intra-period-length") {
+                elem.set_property("intra-period-length", gop as i32);
+            }
+            // Capped CRF (`crf=30` + `max-bitrate`) avoids `pred-struct=1` live-source stalls in
+            // SVT-AV1 2.3 while supporting `GST_PARAM_MUTABLE_PLAYING` live BWE `max-bitrate`.
+            if has_prop(&elem, "max-bitrate") {
+                if has_prop(&elem, "crf") {
+                    elem.set_property("crf", 30i32);
+                }
+                elem.set_property("max-bitrate", kbps);
+                ("I420", BitrateControl::KbpsU32("max-bitrate"))
+            } else {
+                if has_prop(&elem, "target-bitrate") {
+                    elem.set_property("target-bitrate", kbps);
+                }
+                ("I420", BitrateControl::KbpsU32("target-bitrate"))
+            }
+        }
+        "av1enc" => {
+            if has_prop(&elem, "usage-profile") {
+                elem.set_property_from_str("usage-profile", "realtime");
+            }
+            if has_prop(&elem, "cpu-used") {
+                elem.set_property("cpu-used", 8i32);
+            }
+            if has_prop(&elem, "end-usage") {
+                elem.set_property_from_str("end-usage", "cbr");
+            }
+            if has_prop(&elem, "lag-in-frames") {
+                elem.set_property("lag-in-frames", 0u32);
+            }
+            if has_prop(&elem, "keyframe-max-dist") {
+                elem.set_property("keyframe-max-dist", gop as i32);
+            }
+            if has_prop(&elem, "target-bitrate") {
+                elem.set_property("target-bitrate", kbps);
+            }
+            ("I420", BitrateControl::KbpsU32("target-bitrate"))
         }
         "vah264enc" | "vaapih264enc" | "qsvh264enc" => {
             if has_prop(&elem, "rate-control") {

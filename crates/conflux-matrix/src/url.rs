@@ -66,8 +66,10 @@ impl MatrixCallUrl {
             trimmed.to_string()
         };
 
-        let url = Url::parse(&normalized)
-            .map_err(|e| MatrixError::InvalidUrl(format!("{trimmed}: {e}")))?;
+        let url = Url::parse(&normalized).map_err(|e| {
+            let safe = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+            MatrixError::InvalidUrl(format!("{safe}: {e}"))
+        })?;
         let host = url
             .host_str()
             .filter(|h| !h.is_empty())
