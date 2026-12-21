@@ -43,12 +43,16 @@ pub fn cms_capabilities() -> Capabilities {
         screenshare: true,
         share_screen_audio: true,
         chat: true,
+        private_chat: false,
         typing_indicator: false,
         breakout_rooms: false,
         breakout_control: false,
         presentation_view: false,
+        whiteboard_draw: false,
         raise_hand: true,
+        reactions: false,
         polls: false,
+        moderator_controls: false,
     }
 }
 
@@ -174,6 +178,7 @@ fn map_cms_participant(p: &CmsParticipant) -> ConferenceParticipant {
         video_active: !p.audio_only && !p.video_blocked,
         screen_sharing: p.sharing,
         hand_raised: p.hand_raised(),
+        reaction_emoji: None,
     }
 }
 
@@ -845,6 +850,8 @@ impl MeetingBackend for CmsBackend {
                             text: msg.body,
                             timestamp: msg.timestamp,
                             is_self,
+                            recipient_id: None,
+                            recipient_name: None,
                         }));
                     }
                     CmsEvent::RemoteMediaBlocked {

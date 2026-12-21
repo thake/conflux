@@ -23,11 +23,22 @@ pub(crate) struct MeetingView {
     pub(crate) sidebar_close_btn: Button,
     pub(crate) chat_list: ListBox,
     pub(crate) chat_scroll: ScrolledWindow,
+    pub(crate) chat_recipient_row: GtkBox,
+    pub(crate) chat_recipient_dropdown: gtk4::DropDown,
     pub(crate) chat_view: TextView,
     pub(crate) chat_buffer: TextBuffer,
     pub(crate) chat_send_btn: Button,
     pub(crate) typing_label: Label,
+    pub(crate) mod_controls_bar: GtkBox,
+    pub(crate) mod_mute_all_btn: Button,
     pub(crate) participants_list: ListBox,
+    pub(crate) reaction_toast_label: Label,
+    pub(crate) reactions_btn: MenuButton,
+    pub(crate) reaction_buttons: Vec<(String, Button)>,
+    pub(crate) whiteboard_draw_bar: GtkBox,
+    pub(crate) wb_draw_toggle_btn: gtk4::ToggleButton,
+    pub(crate) wb_color_btn: Button,
+    pub(crate) wb_clear_btn: Button,
     pub(crate) breakouts_list: ListBox,
     pub(crate) breakout_controls_box: GtkBox,
     pub(crate) breakout_active_banner: GtkBox,
@@ -232,6 +243,46 @@ impl MeetingView {
         fullscreen_overlay_btn.set_margin_end(14);
         fullscreen_overlay_btn.set_margin_top(14);
 
+        let reaction_toast_label = Label::builder()
+            .label("")
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::Start)
+            .margin_top(14)
+            .visible(false)
+            .css_classes(["protocol-badge"])
+            .build();
+
+        let whiteboard_draw_bar = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(4)
+            .halign(gtk4::Align::Start)
+            .valign(gtk4::Align::Start)
+            .margin_start(14)
+            .margin_top(14)
+            .visible(false)
+            .css_classes(["control-dock"])
+            .build();
+        let wb_draw_toggle_btn = gtk4::ToggleButton::builder()
+            .icon_name("document-edit-symbolic")
+            .tooltip_text("Draw on Whiteboard")
+            .focus_on_click(false)
+            .build();
+        let wb_color_btn = Button::builder()
+            .label("● Red")
+            .tooltip_text("Cycle pen color")
+            .focus_on_click(false)
+            .css_classes(["flat"])
+            .build();
+        let wb_clear_btn = Button::builder()
+            .icon_name("edit-clear-symbolic")
+            .tooltip_text("Clear whiteboard annotations")
+            .focus_on_click(false)
+            .css_classes(["flat"])
+            .build();
+        whiteboard_draw_bar.append(&wb_draw_toggle_btn);
+        whiteboard_draw_bar.append(&wb_color_btn);
+        whiteboard_draw_bar.append(&wb_clear_btn);
+
         let stage_overlay = Overlay::builder()
             .hexpand(true)
             .vexpand(true)
@@ -245,6 +296,8 @@ impl MeetingView {
         stage_overlay.set_child(Some(&stage_container));
         stage_overlay.add_overlay(&local_preview_frame);
         stage_overlay.add_overlay(&fullscreen_overlay_btn);
+        stage_overlay.add_overlay(&reaction_toast_label);
+        stage_overlay.add_overlay(&whiteboard_draw_bar);
         paned.set_start_child(Some(&stage_overlay));
 
         // Tabbed Sidebar Drawer: Chat | People
@@ -373,11 +426,43 @@ impl MeetingView {
             .css_classes(["dim-label", "typing-indicator"])
             .build();
 
+        let chat_recipient_row = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(6)
+            .visible(false)
+            .build();
+        let to_lbl = Label::builder()
+            .label("To:")
+            .css_classes(["dim-label", "chat-time"])
+            .build();
+        let chat_recipient_dropdown = gtk4::DropDown::from_strings(&["Everyone (Public)"]);
+        chat_recipient_dropdown.set_hexpand(true);
+        chat_recipient_row.append(&to_lbl);
+        chat_recipient_row.append(&chat_recipient_dropdown);
+
         chat_tab.append(&chat_scroll);
         chat_tab.append(&typing_label);
+        chat_tab.append(&chat_recipient_row);
         chat_tab.append(&chat_input_row);
 
-        // People tab
+        // People tab (with optional Moderator controls header)
+        let people_tab = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(6)
+            .vexpand(true)
+            .build();
+        let mod_controls_bar = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(6)
+            .visible(false)
+            .build();
+        let mod_mute_all_btn = Button::builder()
+            .label("Mute All")
+            .icon_name("microphone-disabled-symbolic")
+            .tooltip_text("Mute all participants (except presenters)")
+            .hexpand(true)
+            .build();
+        mod_controls_bar.append(&mod_mute_all_btn);
         let participants_list = ListBox::builder()
             .selection_mode(gtk4::SelectionMode::None)
             .css_classes(["participants-list"])
@@ -386,6 +471,8 @@ impl MeetingView {
             .vexpand(true)
             .child(&participants_list)
             .build();
+        people_tab.append(&mod_controls_bar);
+        people_tab.append(&participants_scroll);
 
         // Breakouts tab (capability-driven: shown only when backend advertises `breakout_rooms`)
         let breakouts_tab = GtkBox::builder()
@@ -508,7 +595,7 @@ impl MeetingView {
         polls_tab.append(&polls_scroll);
 
         sidebar_stack.add_titled(&chat_tab, Some("chat"), "Chat");
-        sidebar_stack.add_titled(&participants_scroll, Some("people"), "People");
+        sidebar_stack.add_titled(&people_tab, Some("people"), "People");
         sidebar_stack.add_titled(&breakouts_tab, Some("breakouts"), "Breakouts");
         sidebar_stack.add_titled(&polls_tab, Some("polls"), "Polls");
 
@@ -678,6 +765,41 @@ impl MeetingView {
             .css_classes(["dock-more-btn"])
             .build();
 
+        let reactions_popover = gtk4::Popover::builder()
+            .position(gtk4::PositionType::Top)
+            .autohide(true)
+            .css_classes(["dark-popover"])
+            .build();
+        let reactions_row = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(4)
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(6)
+            .margin_end(6)
+            .build();
+        let mut reaction_buttons: Vec<(String, Button)> = Vec::new();
+        for emoji in ["👍", "👏", "❤️", "🎉", "😂", "☕"] {
+            let b = Button::builder()
+                .label(emoji)
+                .focus_on_click(false)
+                .css_classes(["flat"])
+                .build();
+            let pop = reactions_popover.clone();
+            b.connect_clicked(move |_| pop.popdown());
+            reactions_row.append(&b);
+            reaction_buttons.push((emoji.to_string(), b));
+        }
+        reactions_popover.set_child(Some(&reactions_row));
+        let reactions_btn = MenuButton::builder()
+            .icon_name("face-smile-symbolic")
+            .popover(&reactions_popover)
+            .tooltip_text("Send Reaction")
+            .focus_on_click(false)
+            .visible(false)
+            .css_classes(["dock-more-btn"])
+            .build();
+
         // Keep only the core always-needed call controls on the floating stage bar
         // so it never overflows or gets cut off on narrower windows.
         controls.append(&breakout_active_banner);
@@ -685,6 +807,7 @@ impl MeetingView {
         controls.append(&cam_btn);
         controls.append(&share_btn);
         controls.append(&raise_hand_btn);
+        controls.append(&reactions_btn);
         controls.append(&Separator::new(Orientation::Vertical));
         controls.append(&sidebar_dock_btn);
         controls.append(&more_btn);
@@ -779,11 +902,22 @@ impl MeetingView {
             sidebar_close_btn,
             chat_list,
             chat_scroll,
+            chat_recipient_row,
+            chat_recipient_dropdown,
             chat_view,
             chat_buffer,
             chat_send_btn,
             typing_label,
+            mod_controls_bar,
+            mod_mute_all_btn,
             participants_list,
+            reaction_toast_label,
+            reactions_btn,
+            reaction_buttons,
+            whiteboard_draw_bar,
+            wb_draw_toggle_btn,
+            wb_color_btn,
+            wb_clear_btn,
             breakouts_list,
             breakout_controls_box,
             breakout_active_banner,

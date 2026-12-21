@@ -139,7 +139,7 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
         cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
         cr.set_font_size(18.0);
         let header = format!(
-            "{}  ·  Slide {} / {}  (Read-Only Whiteboard)",
+            "{}  ·  Slide {} / {}",
             slide.presentation_name, slide.page_num, slide.total_pages
         );
         let tx = cr

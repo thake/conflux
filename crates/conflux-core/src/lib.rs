@@ -23,9 +23,10 @@ pub use protocol::{
     BackendProbeReport, BreakoutController, BreakoutJoinTarget, BreakoutParticipant, BreakoutRoom,
     Capabilities, ConferenceChatMessage, ConferenceEvent, ConferenceMediaBridge,
     ConferenceParticipant, ConferencePoll, ConferenceRole, ConferenceState, CoreError, CoreResult,
-    CreateBreakoutRoomsRequest, MeetingBackend, MeetingProvider, PollController, PollOption,
-    PresentationSlide, PresentationViewer, ProtocolRegistry, ScreenAudioMode, SlideImageBytes,
-    WebRtcMediaCommand, WhiteboardColor, WhiteboardShape, WhiteboardShapeKind,
+    CreateBreakoutRoomsRequest, MeetingBackend, MeetingProvider, ModeratorController,
+    PollController, PollOption, PresentationSlide, PresentationViewer, ProtocolRegistry,
+    ScreenAudioMode, SlideImageBytes, WebRtcMediaCommand, WhiteboardColor, WhiteboardController,
+    WhiteboardShape, WhiteboardShapeKind,
 };
 
 /// Creates a [`ProtocolRegistry`] populated with all compiled-in conferencing protocol providers.

@@ -48,12 +48,16 @@ pub struct Capabilities {
     pub screenshare: bool,
     pub share_screen_audio: bool,
     pub chat: bool,
+    pub private_chat: bool,
     pub typing_indicator: bool,
     pub breakout_rooms: bool,
     pub breakout_control: bool,
     pub presentation_view: bool,
+    pub whiteboard_draw: bool,
     pub raise_hand: bool,
+    pub reactions: bool,
     pub polls: bool,
+    pub moderator_controls: bool,
 }
 
 /// How a WebRTC backend transports desktop / system audio during screen sharing.
@@ -97,6 +101,8 @@ pub struct ConferenceParticipant {
     pub video_active: bool,
     pub screen_sharing: bool,
     pub hand_raised: bool,
+    #[serde(default)]
+    pub reaction_emoji: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +113,11 @@ pub struct ConferenceChatMessage {
     pub text: String,
     pub timestamp: DateTime<Utc>,
     pub is_self: bool,
+    /// When `Some`, this message is a private / direct 1:1 message rather than public room chat.
+    #[serde(default)]
+    pub recipient_id: Option<String>,
+    #[serde(default)]
+    pub recipient_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +272,8 @@ mod opt_slide_bytes {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PresentationSlide {
     pub presentation_id: String,
+    #[serde(default)]
+    pub page_id: String,
     pub presentation_name: String,
     pub page_num: u32,
     pub total_pages: u32,
@@ -276,6 +289,28 @@ pub struct PresentationSlide {
 #[async_trait]
 pub trait PresentationViewer: Send + Sync {
     async fn current_slide(&self) -> CoreResult<Option<PresentationSlide>>;
+}
+
+/// Optional sub-trait for presenter interactive whiteboard drawing & annotation removal.
+#[async_trait]
+pub trait WhiteboardController: Send + Sync {
+    async fn submit_annotation(&self, page_id: &str, shape: WhiteboardShape) -> CoreResult<()>;
+    async fn delete_annotations(
+        &self,
+        page_id: &str,
+        annotation_ids: Vec<String>,
+    ) -> CoreResult<()>;
+}
+
+/// Optional sub-trait for moderator / host room controls (mute, mute-all, admit/deny lobby guests,
+/// kick participant, and assign presenter).
+#[async_trait]
+pub trait ModeratorController: Send + Sync {
+    async fn mute_participant(&self, user_id: &str, muted: bool) -> CoreResult<()>;
+    async fn mute_all(&self, except_presenters: bool) -> CoreResult<()>;
+    async fn admit_guest(&self, user_id: &str, allow: bool) -> CoreResult<()>;
+    async fn kick_participant(&self, user_id: &str) -> CoreResult<()>;
+    async fn assign_presenter(&self, user_id: &str) -> CoreResult<()>;
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +356,11 @@ pub enum ConferenceEvent {
         id: String,
     },
     ChatReceived(ConferenceChatMessage),
+    ReactionReceived {
+        participant_id: String,
+        participant_name: String,
+        emoji: String,
+    },
     TypingStatus {
         participant_name: String,
         is_typing: bool,
@@ -422,6 +462,12 @@ pub trait MeetingBackend: Send + Sync {
     async fn probe(&self, url: &str) -> CoreResult<BackendProbeReport>;
     async fn join(&mut self, url: &str, display_name: &str) -> CoreResult<()>;
     async fn send_chat(&self, text: &str) -> CoreResult<()>;
+    async fn send_private_chat(&self, _recipient_id: &str, _text: &str) -> CoreResult<()> {
+        Err(CoreError::UnsupportedCapability {
+            backend: self.protocol_id(),
+            capability: "private_chat",
+        })
+    }
     async fn send_typing(&self) -> CoreResult<()>;
     async fn leave(&mut self) -> CoreResult<()>;
 
@@ -432,11 +478,26 @@ pub trait MeetingBackend: Send + Sync {
         })
     }
 
+    async fn send_reaction(&self, _emoji: &str) -> CoreResult<()> {
+        Err(CoreError::UnsupportedCapability {
+            backend: self.protocol_id(),
+            capability: "reactions",
+        })
+    }
+
     fn breakouts(&self) -> Option<Arc<dyn BreakoutController>> {
         None
     }
 
     fn presentation(&self) -> Option<Arc<dyn PresentationViewer>> {
+        None
+    }
+
+    fn whiteboard(&self) -> Option<Arc<dyn WhiteboardController>> {
+        None
+    }
+
+    fn moderation(&self) -> Option<Arc<dyn ModeratorController>> {
         None
     }
 

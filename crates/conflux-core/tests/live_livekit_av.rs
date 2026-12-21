@@ -1130,6 +1130,76 @@ async fn live_standalone_livekit_multiparty_simulcast_and_screenshare_suite() {
     println!("[LK-LIVE][L5b] PASS: LiveKit WebRTC DataChannel chat delivered to both Bob & Carol!");
 
     // -------------------------------------------------------------------------
+    // L5c. Live Standalone LiveKit Private 1:1 DM + Quick Emoji Reaction over DataChannel
+    // -------------------------------------------------------------------------
+    let bob_dm_ev = bob.subscribe();
+    let carol_dm_ev = carol.subscribe();
+    let bob_sid = alice
+        .participants()
+        .await
+        .into_iter()
+        .find(|p| p.display_name == "Bob LK")
+        .map(|p| p.id)
+        .expect("[L5c] Alice must see Bob in roster");
+    let dm_text = "Private 1:1 DM for Bob only!";
+    alice
+        .send_private_chat(&bob_sid, dm_text)
+        .await
+        .expect("[L5c] Alice send_private_chat");
+    alice
+        .send_reaction("👍")
+        .await
+        .expect("[L5c] Alice send_reaction");
+
+    let wait_dm_and_react = |mut rx: tokio::sync::broadcast::Receiver<
+        conflux_core::protocol::ConferenceEvent,
+    >,
+                             expect_dm: bool| async move {
+        let mut saw_dm = false;
+        let mut saw_react = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                match ev {
+                    conflux_core::protocol::ConferenceEvent::ChatReceived(m)
+                        if m.text == dm_text && m.recipient_id.is_some() && !m.is_self =>
+                    {
+                        saw_dm = true;
+                    }
+                    conflux_core::protocol::ConferenceEvent::ReactionReceived {
+                        participant_name,
+                        emoji,
+                        ..
+                    } if participant_name == "Alice LK" && emoji == "👍" => {
+                        saw_react = true;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_react && (!expect_dm || saw_dm) {
+                break;
+            }
+        }
+        (saw_dm, saw_react)
+    };
+    let ((bob_dm, bob_react), (carol_dm, carol_react)) = tokio::join!(
+        wait_dm_and_react(bob_dm_ev, true),
+        wait_dm_and_react(carol_dm_ev, false),
+    );
+    assert!(bob_dm, "[L5c] Bob did not receive Alice's private 1:1 DM");
+    assert!(
+        !carol_dm,
+        "[L5c] Carol must NOT receive Alice's private DM addressed only to Bob"
+    );
+    assert!(
+        bob_react && carol_react,
+        "[L5c] Both Bob ({bob_react}) & Carol ({carol_react}) must receive Alice's 👍 reaction"
+    );
+    println!(
+        "[LK-LIVE][L5c] PASS: LiveKit Private 1:1 DM (Bob-only) + Emoji Reaction (👍) verified live!"
+    );
+
+    // -------------------------------------------------------------------------
     // L6. Clean Multi-Peer Leave & Roster Removal
     // -------------------------------------------------------------------------
     drop(alice_cam);

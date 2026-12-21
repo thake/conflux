@@ -30,4 +30,6 @@ pub use mock_server::{
 pub use sfu::{BbbSfuClient, SfuEvent, SfuMediaType, SfuRole, SfuScreenshareParams};
 pub use url::BbbMeetingUrl;
 pub use version::{BbbGeneration, BbbMediaBridge, BbbMediaBridges, BbbServerVersion};
-pub use whiteboard::{BbbColor, BbbWhiteboardShape, BbbWhiteboardShapeKind};
+pub use whiteboard::{
+    BbbColor, BbbWhiteboardShape, BbbWhiteboardShapeKind, encode_tldraw_annotation,
+};

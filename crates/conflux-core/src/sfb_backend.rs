@@ -16,12 +16,16 @@ pub fn sfb_capabilities() -> Capabilities {
         screenshare: true,
         share_screen_audio: true,
         chat: true,
+        private_chat: false,
         typing_indicator: true,
         breakout_rooms: false,
         breakout_control: false,
         presentation_view: false,
+        whiteboard_draw: false,
         raise_hand: false,
+        reactions: false,
         polls: false,
+        moderator_controls: false,
     }
 }
 
@@ -162,6 +166,7 @@ fn map_sfb_event(ev: MeetingEvent) -> Option<ConferenceEvent> {
                 video_active: p.video_active,
                 screen_sharing: p.screen_sharing,
                 hand_raised: false,
+                reaction_emoji: None,
             }))
         }
         MeetingEvent::ParticipantUpdated(p) => {
@@ -179,6 +184,7 @@ fn map_sfb_event(ev: MeetingEvent) -> Option<ConferenceEvent> {
                 video_active: p.video_active,
                 screen_sharing: p.screen_sharing,
                 hand_raised: false,
+                reaction_emoji: None,
             }))
         }
         MeetingEvent::ParticipantLeft { participant_id } => {
@@ -192,6 +198,8 @@ fn map_sfb_event(ev: MeetingEvent) -> Option<ConferenceEvent> {
                 text: m.text,
                 timestamp: m.timestamp,
                 is_self: m.is_self,
+                recipient_id: None,
+                recipient_name: None,
             }))
         }
         MeetingEvent::TypingStatus {
@@ -305,6 +313,7 @@ impl MeetingBackend for SfbBackend {
                 video_active: p.video_active,
                 screen_sharing: p.screen_sharing,
                 hand_raised: false,
+                reaction_emoji: None,
             })
             .collect()
     }

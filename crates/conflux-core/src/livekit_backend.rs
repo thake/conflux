@@ -26,12 +26,16 @@ pub fn livekit_capabilities() -> Capabilities {
         screenshare: true,
         share_screen_audio: true,
         chat: true,
+        private_chat: true,
         typing_indicator: false,
         breakout_rooms: false,
         breakout_control: false,
         presentation_view: false,
+        whiteboard_draw: false,
         raise_hand: false,
+        reactions: true,
         polls: false,
+        moderator_controls: false,
     }
 }
 
@@ -62,6 +66,7 @@ impl MeetingProvider for LiveKitProvider {
 pub struct LiveKitBackend {
     session: Arc<Mutex<Option<Arc<LiveKitSession>>>>,
     participants: Arc<Mutex<HashMap<String, ConferenceParticipant>>>,
+    sid_to_identity: Arc<Mutex<HashMap<String, String>>>,
     events_tx: broadcast::Sender<ConferenceEvent>,
     event_task: Option<tokio::task::JoinHandle<()>>,
     media_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -79,6 +84,7 @@ impl LiveKitBackend {
         Self {
             session: Arc::new(Mutex::new(None)),
             participants: Arc::new(Mutex::new(HashMap::new())),
+            sid_to_identity: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             event_task: None,
             media_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -133,6 +139,7 @@ fn map_lk_participant(p: &LiveKitParticipant) -> ConferenceParticipant {
         video_active,
         screen_sharing,
         hand_raised: false,
+        reaction_emoji: None,
     }
 }
 
@@ -222,6 +229,14 @@ impl MeetingBackend for LiveKitBackend {
         let mut lk_data_rx = session.subscribe_data();
         let tx = self.events_tx.clone();
         let roster_bg = Arc::clone(&self.participants);
+        let sid_to_ident_bg = Arc::clone(&self.sid_to_identity);
+        {
+            let mut s2i = sid_to_ident_bg.lock().await;
+            s2i.clear();
+            for p in &session.join_info.other_participants {
+                s2i.insert(p.sid.clone(), p.identity.clone());
+            }
+        }
         let identity_names: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new({
             let mut m = HashMap::new();
             for p in &session.join_info.other_participants {
@@ -259,6 +274,10 @@ impl MeetingBackend for LiveKitBackend {
                                     continue;
                                 }
                                 let mapped = map_lk_participant(&p);
+                                sid_to_ident_bg
+                                    .lock()
+                                    .await
+                                    .insert(p.sid.clone(), p.identity.clone());
                                 identity_names
                                     .lock()
                                     .await
@@ -276,6 +295,7 @@ impl MeetingBackend for LiveKitBackend {
                             }
                             LiveKitEvent::ParticipantLeft { sid } => {
                                 roster_bg.lock().await.remove(&sid);
+                                sid_to_ident_bg.lock().await.remove(&sid);
                                 let _ = tx.send(ConferenceEvent::ParticipantLeft { id: sid });
                             }
                             LiveKitEvent::Reconnecting { attempt } => {
@@ -329,10 +349,82 @@ impl MeetingBackend for LiveKitBackend {
                                         text,
                                         timestamp: ts,
                                         is_self: false,
+                                        recipient_id: None,
+                                        recipient_name: None,
                                     },
                                 ));
                             }
-                            Ok(_) => {}
+                            Ok(conflux_livekit::LiveKitDataMessage::User {
+                                sender_identity,
+                                topic,
+                                payload,
+                            }) => {
+                                if !local_identity_bg.is_empty()
+                                    && sender_identity == local_identity_bg
+                                {
+                                    continue;
+                                }
+                                let sender_name = identity_names
+                                    .lock()
+                                    .await
+                                    .get(&sender_identity)
+                                    .cloned()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| {
+                                        if sender_identity.is_empty() {
+                                            "Participant".to_string()
+                                        } else {
+                                            sender_identity.clone()
+                                        }
+                                    });
+                                match topic.as_deref() {
+                                    Some("lk.chat.dm") => {
+                                        if let Ok(v) =
+                                            serde_json::from_slice::<serde_json::Value>(&payload)
+                                            && let Some(msg) =
+                                                v.get("message").and_then(serde_json::Value::as_str)
+                                        {
+                                            let id = v
+                                                .get("id")
+                                                .and_then(serde_json::Value::as_str)
+                                                .unwrap_or("")
+                                                .to_string();
+                                            let ts = v
+                                                .get("timestamp")
+                                                .and_then(serde_json::Value::as_i64)
+                                                .and_then(chrono::DateTime::from_timestamp_millis)
+                                                .unwrap_or_else(chrono::Utc::now);
+                                            let _ = tx.send(ConferenceEvent::ChatReceived(
+                                                crate::protocol::ConferenceChatMessage {
+                                                    id,
+                                                    sender_id: sender_identity,
+                                                    sender_name,
+                                                    text: msg.to_string(),
+                                                    timestamp: ts,
+                                                    is_self: false,
+                                                    recipient_id: Some(local_identity_bg.clone()),
+                                                    recipient_name: Some("You".to_string()),
+                                                },
+                                            ));
+                                        }
+                                    }
+                                    Some("lk.reaction") => {
+                                        if let Ok(v) =
+                                            serde_json::from_slice::<serde_json::Value>(&payload)
+                                            && let Some(emoji) =
+                                                v.get("emoji").and_then(serde_json::Value::as_str)
+                                            && !emoji.trim().is_empty()
+                                        {
+                                            let _ = tx.send(ConferenceEvent::ReactionReceived {
+                                                participant_id: sender_identity,
+                                                participant_name: sender_name,
+                                                emoji: emoji.trim().to_string(),
+                                            });
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                                 tracing::warn!(skipped, "LiveKit data-channel receiver lagged");
                             }
@@ -382,8 +474,94 @@ impl MeetingBackend for LiveKitBackend {
                 text: trimmed.to_string(),
                 timestamp: chrono::Utc::now(),
                 is_self: true,
+                recipient_id: None,
+                recipient_name: None,
             },
         ));
+        Ok(())
+    }
+
+    async fn send_private_chat(&self, recipient_id: &str, text: &str) -> CoreResult<()> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let session = self
+            .session
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| CoreError::Media("Not connected to a LiveKit room".into()))?;
+        // Resolve participant SID -> LiveKit identity so `destination_identities` routes accurately.
+        let (dest_identity, recipient_name) = {
+            let roster = self.participants.lock().await;
+            let s2i = self.sid_to_identity.lock().await;
+            if let Some(p) = roster.get(recipient_id) {
+                let ident = s2i.get(&p.id).cloned().unwrap_or_else(|| p.id.clone());
+                (ident, p.display_name.clone())
+            } else {
+                (recipient_id.to_string(), recipient_id.to_string())
+            }
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let payload = serde_json::json!({
+            "id": id,
+            "timestamp": now_ms,
+            "message": trimmed,
+        })
+        .to_string()
+        .into_bytes();
+        session
+            .send_user_data("lk.chat.dm", payload, vec![dest_identity.clone()])
+            .await?;
+        let self_name = if !session.join_info.local_name.trim().is_empty() {
+            session.join_info.local_name.clone()
+        } else {
+            "You".to_string()
+        };
+        let _ = self.events_tx.send(ConferenceEvent::ChatReceived(
+            crate::protocol::ConferenceChatMessage {
+                id,
+                sender_id: session.join_info.local_identity.clone(),
+                sender_name: self_name,
+                text: trimmed.to_string(),
+                timestamp: chrono::Utc::now(),
+                is_self: true,
+                recipient_id: Some(dest_identity),
+                recipient_name: Some(recipient_name),
+            },
+        ));
+        Ok(())
+    }
+
+    async fn send_reaction(&self, emoji: &str) -> CoreResult<()> {
+        let trimmed = emoji.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let session = self
+            .session
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| CoreError::Media("Not connected to a LiveKit room".into()))?;
+        let payload = serde_json::json!({ "emoji": trimmed })
+            .to_string()
+            .into_bytes();
+        session
+            .send_user_data("lk.reaction", payload, Vec::new())
+            .await?;
+        let self_name = if !session.join_info.local_name.trim().is_empty() {
+            session.join_info.local_name.clone()
+        } else {
+            "You".to_string()
+        };
+        let _ = self.events_tx.send(ConferenceEvent::ReactionReceived {
+            participant_id: session.join_info.local_identity.clone(),
+            participant_name: self_name,
+            emoji: trimmed.to_string(),
+        });
         Ok(())
     }
 

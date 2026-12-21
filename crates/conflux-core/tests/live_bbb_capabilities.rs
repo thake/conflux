@@ -23,12 +23,15 @@ use tokio::sync::Mutex;
 #[derive(Default)]
 struct EventLog {
     chats: Vec<(String, String)>,
+    private_chats: Vec<(String, String)>,
+    reactions: Vec<(String, String)>,
     typing: Vec<(String, bool)>,
     hand_updates: Vec<(String, bool)>,
     latest_poll: Option<ConferencePoll>,
     saw_published_poll: bool,
     breakout_counts: Vec<usize>,
     slide_byte_sizes: Vec<usize>,
+    latest_annotation_ids: Vec<String>,
     left_ids: Vec<String>,
 }
 
@@ -49,7 +52,23 @@ async fn connect_client(url: &str, name: &str) -> (BbbBackend, Arc<Mutex<EventLo
                     }
                 }
                 ConferenceEvent::ChatReceived(msg) => {
-                    log_bg.lock().await.chats.push((msg.sender_name, msg.text));
+                    let mut g = log_bg.lock().await;
+                    if msg.recipient_id.is_some() {
+                        g.private_chats.push((msg.sender_name, msg.text));
+                    } else {
+                        g.chats.push((msg.sender_name, msg.text));
+                    }
+                }
+                ConferenceEvent::ReactionReceived {
+                    participant_name,
+                    emoji,
+                    ..
+                } => {
+                    log_bg
+                        .lock()
+                        .await
+                        .reactions
+                        .push((participant_name, emoji));
                 }
                 ConferenceEvent::TypingStatus {
                     participant_name,
@@ -81,9 +100,12 @@ async fn connect_client(url: &str, name: &str) -> (BbbBackend, Arc<Mutex<EventLo
                     log_bg.lock().await.breakout_counts.push(rooms.len());
                 }
                 ConferenceEvent::PresentationUpdated(slide) => {
+                    let mut g = log_bg.lock().await;
                     if let Some(bytes) = slide.image_bytes {
-                        log_bg.lock().await.slide_byte_sizes.push(bytes.len());
+                        g.slide_byte_sizes.push(bytes.len());
                     }
+                    g.latest_annotation_ids =
+                        slide.annotations.iter().map(|a| a.id.clone()).collect();
                 }
                 ConferenceEvent::ParticipantLeft { id } => {
                     log_bg.lock().await.left_ids.push(id);
@@ -456,6 +478,128 @@ async fn live_bbb_capabilities_suite() {
         "[C6] Breakout rooms did not clear after close_all_rooms"
     );
     println!("[CAP][C6] PASS: Breakout Rooms full lifecycle succeeded!");
+
+    // -------------------------------------------------------------------------
+    // C6b. Private 1:1 Chat, Quick Emoji Reactions, Interactive Whiteboard Drawing & Moderator Controls
+    // -------------------------------------------------------------------------
+    let bob_uid = alice
+        .participants()
+        .await
+        .into_iter()
+        .find(|p| p.display_name == "Bob Viewer")
+        .map(|p| p.id)
+        .expect("[C6b] Alice must see Bob Viewer in roster");
+
+    // 1. Private 1:1 Chat: Alice -> Bob
+    let dm_text = "Private 1:1 BBB DM! 🔒";
+    alice
+        .send_private_chat(&bob_uid, dm_text)
+        .await
+        .expect("[C6b] Alice send_private_chat failed");
+    let bob_got_dm = wait_for(10, || async {
+        bob_log
+            .lock()
+            .await
+            .private_chats
+            .iter()
+            .any(|(s, t)| s == "Alice Mod" && t == dm_text)
+    })
+    .await;
+    assert!(
+        bob_got_dm,
+        "[C6b] Bob did not receive Alice's private 1:1 DM"
+    );
+
+    // 2. Quick Emoji Reaction (`userSetReactionEmoji`): Alice -> Bob
+    alice
+        .send_reaction("👍")
+        .await
+        .expect("[C6b] Alice send_reaction failed");
+    let bob_got_reaction = wait_for(10, || async {
+        bob_log
+            .lock()
+            .await
+            .reactions
+            .iter()
+            .any(|(s, e)| s == "Alice Mod" && e == "👍")
+    })
+    .await;
+    assert!(
+        bob_got_reaction,
+        "[C6b] Bob did not receive Alice's 👍 emoji reaction"
+    );
+
+    // 3. Interactive Whiteboard Drawing (`presAnnotationSubmit` -> `pres_annotation_curr` on Bob!)
+    let alice_wb = alice
+        .whiteboard()
+        .expect("[C6b] Alice whiteboard controller");
+    let slide_now = alice
+        .presentation()
+        .expect("presentation viewer")
+        .current_slide()
+        .await
+        .expect("current_slide")
+        .expect("[C6b] Expected active default.pdf presentation slide");
+    let shape_id = "shape:conflux-live-draw-1".to_string();
+    alice_wb
+        .submit_annotation(
+            &slide_now.page_id,
+            conflux_core::WhiteboardShape {
+                id: shape_id.clone(),
+                color: conflux_core::WhiteboardColor::RED,
+                stroke_width: 3.5,
+                kind: conflux_core::WhiteboardShapeKind::Polyline {
+                    points: vec![(0.15, 0.25), (0.45, 0.55), (0.75, 0.35)],
+                },
+            },
+        )
+        .await
+        .expect("[C6b] Alice submit_annotation failed");
+    let bob_saw_stroke = wait_for(10, || async {
+        bob_log
+            .lock()
+            .await
+            .latest_annotation_ids
+            .iter()
+            .any(|id| id == &shape_id)
+    })
+    .await;
+    assert!(
+        bob_saw_stroke,
+        "[C6b] Bob did not receive Alice's interactive whiteboard stroke via pres_annotation_curr"
+    );
+    alice_wb
+        .delete_annotations(&slide_now.page_id, vec![shape_id.clone()])
+        .await
+        .expect("[C6b] Alice delete_annotations failed");
+
+    // 4. Moderator Controls (`mute_all` + `assign_presenter` -> Bob becomes Presenter!)
+    let alice_mod = alice
+        .moderation()
+        .expect("[C6b] Alice moderator controller");
+    alice_mod
+        .mute_all(true)
+        .await
+        .expect("[C6b] Alice mute_all failed");
+    alice_mod
+        .assign_presenter(&bob_uid)
+        .await
+        .expect("[C6b] Alice assign_presenter(Bob) failed");
+    let bob_is_presenter = wait_for(10, || async {
+        alice
+            .participants()
+            .await
+            .iter()
+            .any(|p| p.id == bob_uid && p.role == conflux_core::ConferenceRole::Presenter)
+    })
+    .await;
+    assert!(
+        bob_is_presenter,
+        "[C6b] Bob did not become Presenter after Alice moderator assign_presenter"
+    );
+    println!(
+        "[CAP][C6b] PASS: Private 1:1 DM, Emoji Reaction (👍), Interactive Whiteboard Draw/Delete & Moderator Controls verified live!"
+    );
 
     // -------------------------------------------------------------------------
     // C7. Clean Leave

@@ -158,6 +158,7 @@ pub(crate) fn run_gtk4_memory_safety_suite(app: &Application) {
         let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"100\"><rect width=\"200\" height=\"100\" fill=\"#225588\"/></svg>";
         let slide = PresentationSlide {
             presentation_id: "p-mem".into(),
+            page_id: "page-1".into(),
             presentation_name: "MemDeck".into(),
             page_num: 1,
             total_pages: 1,

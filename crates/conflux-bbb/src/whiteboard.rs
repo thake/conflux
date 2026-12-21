@@ -221,6 +221,172 @@ pub fn parse_tldraw_annotation(
     })
 }
 
+fn tldraw_color_name(c: BbbColor) -> &'static str {
+    if c.r > 0.7 && c.g < 0.35 && c.b < 0.35 {
+        "red"
+    } else if c.b > 0.7 && c.r < 0.35 {
+        "blue"
+    } else if c.g > 0.5 && c.r < 0.35 {
+        "green"
+    } else if c.r > 0.7 && c.g > 0.45 && c.b < 0.35 {
+        "orange"
+    } else if c.r > 0.45 && c.b > 0.65 {
+        "violet"
+    } else if c.r > 0.9 && c.g > 0.9 && c.b > 0.9 {
+        "white"
+    } else {
+        "black"
+    }
+}
+
+fn tldraw_size_name(stroke_width: f64) -> &'static str {
+    if stroke_width <= 2.5 {
+        "s"
+    } else if stroke_width >= 7.0 {
+        "xl"
+    } else if stroke_width >= 4.5 {
+        "l"
+    } else {
+        "m"
+    }
+}
+
+/// Encodes a normalized [`BbbWhiteboardShape`] into a BBB 3.0/4.0 `tldraw` v2 `annotationInfo`
+/// JSON object ready for GraphQL `presAnnotationSubmit`.
+pub fn encode_tldraw_annotation(shape: &BbbWhiteboardShape, slide_w: f64, slide_h: f64) -> Value {
+    let sw = slide_w.max(1.0);
+    let sh = slide_h.max(1.0);
+    let color = tldraw_color_name(shape.color);
+    let size = tldraw_size_name(shape.stroke_width);
+    let id = if shape.id.starts_with("shape:") {
+        shape.id.clone()
+    } else {
+        format!("shape:{}", shape.id)
+    };
+    match &shape.kind {
+        BbbWhiteboardShapeKind::Polyline { points } => {
+            let (min_x, min_y) = points
+                .iter()
+                .fold((f64::INFINITY, f64::INFINITY), |(mx, my), &(px, py)| {
+                    (mx.min(px * sw), my.min(py * sh))
+                });
+            let ox = if min_x.is_finite() { min_x } else { 0.0 };
+            let oy = if min_y.is_finite() { min_y } else { 0.0 };
+            let rel_pts: Vec<Value> = points
+                .iter()
+                .map(|&(px, py)| {
+                    serde_json::json!({
+                        "x": (px * sw) - ox,
+                        "y": (py * sh) - oy,
+                        "z": 0.5
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "id": id,
+                "typeName": "shape",
+                "type": "draw",
+                "x": ox,
+                "y": oy,
+                "rotation": 0,
+                "isLocked": false,
+                "opacity": 1,
+                "meta": {},
+                "props": {
+                    "color": color,
+                    "fill": "none",
+                    "dash": "draw",
+                    "size": size,
+                    "isComplete": true,
+                    "isClosed": false,
+                    "isPen": false,
+                    "segments": [{
+                        "type": "free",
+                        "points": rel_pts
+                    }]
+                }
+            })
+        }
+        BbbWhiteboardShapeKind::Line { x1, y1, x2, y2 } => {
+            let ox = x1 * sw;
+            let oy = y1 * sh;
+            serde_json::json!({
+                "id": id,
+                "typeName": "shape",
+                "type": "arrow",
+                "x": ox,
+                "y": oy,
+                "rotation": 0,
+                "isLocked": false,
+                "opacity": 1,
+                "meta": {},
+                "props": {
+                    "color": color,
+                    "size": size,
+                    "start": { "x": 0.0, "y": 0.0 },
+                    "end": { "x": (x2 - x1) * sw, "y": (y2 - y1) * sh }
+                }
+            })
+        }
+        BbbWhiteboardShapeKind::Rectangle { x, y, w, h } => serde_json::json!({
+            "id": id,
+            "typeName": "shape",
+            "type": "geo",
+            "x": x * sw,
+            "y": y * sh,
+            "rotation": 0,
+            "isLocked": false,
+            "opacity": 1,
+            "meta": {},
+            "props": {
+                "geo": "rectangle",
+                "w": w * sw,
+                "h": h * sh,
+                "color": color,
+                "fill": "none",
+                "dash": "draw",
+                "size": size
+            }
+        }),
+        BbbWhiteboardShapeKind::Ellipse { cx, cy, rx, ry } => serde_json::json!({
+            "id": id,
+            "typeName": "shape",
+            "type": "geo",
+            "x": (cx - rx) * sw,
+            "y": (cy - ry) * sh,
+            "rotation": 0,
+            "isLocked": false,
+            "opacity": 1,
+            "meta": {},
+            "props": {
+                "geo": "ellipse",
+                "w": rx * 2.0 * sw,
+                "h": ry * 2.0 * sh,
+                "color": color,
+                "fill": "none",
+                "dash": "draw",
+                "size": size
+            }
+        }),
+        BbbWhiteboardShapeKind::Text { x, y, text } => serde_json::json!({
+            "id": id,
+            "typeName": "shape",
+            "type": "text",
+            "x": x * sw,
+            "y": y * sh,
+            "rotation": 0,
+            "isLocked": false,
+            "opacity": 1,
+            "meta": {},
+            "props": {
+                "color": color,
+                "size": size,
+                "text": text
+            }
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +406,27 @@ mod tests {
             500.0,
         )
         .unwrap();
+        // Verify encode_tldraw_annotation round-trips back through parse_tldraw_annotation cleanly!
+        let stroke = BbbWhiteboardShape {
+            id: "shape:conflux-rt".into(),
+            color: BbbColor {
+                r: 0.88,
+                g: 0.19,
+                b: 0.19,
+                a: 1.0,
+            },
+            stroke_width: 3.5,
+            kind: BbbWhiteboardShapeKind::Polyline {
+                points: vec![(0.1, 0.2), (0.3, 0.4), (0.5, 0.6)],
+            },
+        };
+        let encoded = encode_tldraw_annotation(&stroke, 1000.0, 500.0);
+        let decoded = parse_tldraw_annotation(&stroke.id, &encoded, 1000.0, 500.0)
+            .expect("round-trip decode encoded draw shape");
+        assert!(matches!(
+            decoded.kind,
+            BbbWhiteboardShapeKind::Polyline { ref points } if points.len() == 3
+        ));
         assert_eq!(rect.stroke_width, 5.0);
         assert!(matches!(
             rect.kind,

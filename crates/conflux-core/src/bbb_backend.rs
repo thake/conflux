@@ -6,15 +6,16 @@ use crate::protocol::{
     BackendProbeReport, BreakoutController, BreakoutJoinTarget, BreakoutParticipant, BreakoutRoom,
     Capabilities, ConferenceChatMessage, ConferenceEvent, ConferenceMediaBridge,
     ConferenceParticipant, ConferencePoll, ConferenceRole, ConferenceState, CoreError, CoreResult,
-    CreateBreakoutRoomsRequest, MeetingBackend, MeetingProvider, PollController, PollOption,
-    PresentationSlide, PresentationViewer, ScreenAudioMode, WebRtcMediaCommand, WhiteboardColor,
-    WhiteboardShape, WhiteboardShapeKind,
+    CreateBreakoutRoomsRequest, MeetingBackend, MeetingProvider, ModeratorController,
+    PollController, PollOption, PresentationSlide, PresentationViewer, ScreenAudioMode,
+    WebRtcMediaCommand, WhiteboardColor, WhiteboardController, WhiteboardShape,
+    WhiteboardShapeKind,
 };
 use async_trait::async_trait;
 use conflux_bbb::{
-    BbbBreakoutRoom, BbbClient, BbbCreateBreakoutRoomsRequest, BbbEvent, BbbMeetingUrl, BbbPoll,
-    BbbPresentationSlide, BbbRole, BbbSfuClient, BbbState, BbbWhiteboardShapeKind, LiveKitEvent,
-    SfuEvent, SfuMediaType, SfuRole, SfuScreenshareParams,
+    BbbBreakoutRoom, BbbClient, BbbColor, BbbCreateBreakoutRoomsRequest, BbbEvent, BbbMeetingUrl,
+    BbbPoll, BbbPresentationSlide, BbbRole, BbbSfuClient, BbbState, BbbWhiteboardShape,
+    BbbWhiteboardShapeKind, LiveKitEvent, SfuEvent, SfuMediaType, SfuRole, SfuScreenshareParams,
 };
 use conflux_media::webrtc::{
     WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcMediaKind, WebRtcOutboundSample,
@@ -29,18 +30,26 @@ use tracing::{info, warn};
 pub use crate::livekit_session::LiveKitSession as BbbLiveKitSession;
 
 pub fn bbb_capabilities(is_moderator: bool) -> Capabilities {
+    bbb_capabilities_for_roles(is_moderator, is_moderator)
+}
+
+pub fn bbb_capabilities_for_roles(is_moderator: bool, is_presenter: bool) -> Capabilities {
     Capabilities {
         audio: true,
         video: true,
         screenshare: true,
         share_screen_audio: true,
         chat: true,
+        private_chat: true,
         typing_indicator: true,
         breakout_rooms: true,
         breakout_control: is_moderator,
         presentation_view: true,
+        whiteboard_draw: is_presenter,
         raise_hand: true,
+        reactions: true,
         polls: true,
+        moderator_controls: is_moderator,
     }
 }
 
@@ -71,6 +80,7 @@ impl MeetingProvider for BbbProvider {
 pub struct BbbBackend {
     client: BbbClient,
     is_moderator: Arc<std::sync::atomic::AtomicBool>,
+    is_presenter: Arc<std::sync::atomic::AtomicBool>,
     events_tx: broadcast::Sender<ConferenceEvent>,
     bridge_task: tokio::task::JoinHandle<()>,
     media_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -91,17 +101,21 @@ impl BbbBackend {
         let mut bbb_rx = client.subscribe();
         let (events_tx, _) = broadcast::channel(256);
         let is_moderator = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let is_presenter = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let is_mod_bg = Arc::clone(&is_moderator);
+        let is_pres_bg = Arc::clone(&is_presenter);
         let tx = events_tx.clone();
         let bridge_task = tokio::spawn(async move {
             loop {
                 match bbb_rx.recv().await {
                     Ok(ev) => {
                         if let BbbEvent::SelfRoleUpdated {
-                            is_moderator: m, ..
+                            is_moderator: m,
+                            is_presenter: p,
                         } = &ev
                         {
                             is_mod_bg.store(*m, std::sync::atomic::Ordering::Relaxed);
+                            is_pres_bg.store(*p, std::sync::atomic::Ordering::Relaxed);
                         }
                         if let Some(mapped) = map_bbb_event(ev) {
                             let _ = tx.send(mapped);
@@ -117,6 +131,7 @@ impl BbbBackend {
         Ok(Self {
             client,
             is_moderator,
+            is_presenter,
             events_tx,
             bridge_task,
             media_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -256,6 +271,7 @@ fn map_breakout_room(r: BbbBreakoutRoom) -> BreakoutRoom {
 fn map_slide(s: BbbPresentationSlide) -> PresentationSlide {
     PresentationSlide {
         presentation_id: s.presentation_id,
+        page_id: s.page_id,
         presentation_name: s.presentation_name,
         page_num: s.page_num,
         total_pages: s.total_pages,
@@ -341,6 +357,7 @@ fn map_bbb_event(ev: BbbEvent) -> Option<ConferenceEvent> {
                 video_active: p.video_active,
                 screen_sharing: false,
                 hand_raised: p.hand_raised,
+                reaction_emoji: p.reaction_emoji,
             })
         }
         BbbEvent::ParticipantUpdated(p) => {
@@ -357,6 +374,7 @@ fn map_bbb_event(ev: BbbEvent) -> Option<ConferenceEvent> {
                 video_active: p.video_active,
                 screen_sharing: false,
                 hand_raised: p.hand_raised,
+                reaction_emoji: p.reaction_emoji,
             })
         }
         BbbEvent::ParticipantLeft { id } => ConferenceEvent::ParticipantLeft { id },
@@ -367,7 +385,18 @@ fn map_bbb_event(ev: BbbEvent) -> Option<ConferenceEvent> {
             text: m.text,
             timestamp: m.timestamp,
             is_self: m.is_self,
+            recipient_id: m.recipient_id,
+            recipient_name: m.recipient_name,
         }),
+        BbbEvent::ReactionReceived {
+            participant_id,
+            participant_name,
+            emoji,
+        } => ConferenceEvent::ReactionReceived {
+            participant_id,
+            participant_name,
+            emoji,
+        },
         BbbEvent::TypingStatus {
             participant_name,
             is_typing,
@@ -398,9 +427,13 @@ fn map_bbb_event(ev: BbbEvent) -> Option<ConferenceEvent> {
         BbbEvent::CameraStreamsUpdated(_) | BbbEvent::CameraQualityPolicyUpdated(_) => {
             return None;
         }
-        BbbEvent::SelfRoleUpdated { is_moderator, .. } => {
-            ConferenceEvent::CapabilitiesChanged(bbb_capabilities(is_moderator))
-        }
+        BbbEvent::SelfRoleUpdated {
+            is_moderator,
+            is_presenter,
+        } => ConferenceEvent::CapabilitiesChanged(bbb_capabilities_for_roles(
+            is_moderator,
+            is_presenter,
+        )),
         BbbEvent::SelfForceMuted(muted) => ConferenceEvent::LocalAudioMuted(muted),
         BbbEvent::ServerInfo {
             version,
@@ -540,6 +573,100 @@ impl PollController for BbbPollAdapter {
     }
 }
 
+struct BbbWhiteboardAdapter {
+    client: BbbClient,
+}
+
+#[async_trait]
+impl WhiteboardController for BbbWhiteboardAdapter {
+    async fn submit_annotation(&self, page_id: &str, shape: WhiteboardShape) -> CoreResult<()> {
+        let bbb_shape = BbbWhiteboardShape {
+            id: shape.id,
+            color: BbbColor {
+                r: shape.color.r,
+                g: shape.color.g,
+                b: shape.color.b,
+                a: shape.color.a,
+            },
+            stroke_width: shape.stroke_width,
+            kind: match shape.kind {
+                WhiteboardShapeKind::Line { x1, y1, x2, y2 } => {
+                    BbbWhiteboardShapeKind::Line { x1, y1, x2, y2 }
+                }
+                WhiteboardShapeKind::Rectangle { x, y, w, h } => {
+                    BbbWhiteboardShapeKind::Rectangle { x, y, w, h }
+                }
+                WhiteboardShapeKind::Ellipse { cx, cy, rx, ry } => {
+                    BbbWhiteboardShapeKind::Ellipse { cx, cy, rx, ry }
+                }
+                WhiteboardShapeKind::Polyline { points } => {
+                    BbbWhiteboardShapeKind::Polyline { points }
+                }
+                WhiteboardShapeKind::Text { x, y, text } => {
+                    BbbWhiteboardShapeKind::Text { x, y, text }
+                }
+            },
+        };
+        self.client
+            .submit_whiteboard_annotation(page_id, &bbb_shape)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn delete_annotations(
+        &self,
+        page_id: &str,
+        annotation_ids: Vec<String>,
+    ) -> CoreResult<()> {
+        self.client
+            .delete_whiteboard_annotations(page_id, annotation_ids)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+}
+
+struct BbbModeratorAdapter {
+    client: BbbClient,
+}
+
+#[async_trait]
+impl ModeratorController for BbbModeratorAdapter {
+    async fn mute_participant(&self, user_id: &str, muted: bool) -> CoreResult<()> {
+        self.client
+            .mute_participant(user_id, muted)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn mute_all(&self, except_presenters: bool) -> CoreResult<()> {
+        self.client
+            .mute_all(except_presenters)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn admit_guest(&self, user_id: &str, allow: bool) -> CoreResult<()> {
+        self.client
+            .admit_guest(user_id, allow)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn kick_participant(&self, user_id: &str) -> CoreResult<()> {
+        self.client
+            .kick_participant(user_id, false)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn assign_presenter(&self, user_id: &str) -> CoreResult<()> {
+        self.client
+            .set_presenter(user_id)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+}
+
 #[async_trait]
 impl MeetingBackend for BbbBackend {
     fn protocol_id(&self) -> &'static str {
@@ -551,7 +678,10 @@ impl MeetingBackend for BbbBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        bbb_capabilities(self.is_moderator.load(std::sync::atomic::Ordering::Relaxed))
+        bbb_capabilities_for_roles(
+            self.is_moderator.load(std::sync::atomic::Ordering::Relaxed),
+            self.is_presenter.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     fn subscribe(&self) -> broadcast::Receiver<ConferenceEvent> {
@@ -596,6 +726,13 @@ impl MeetingBackend for BbbBackend {
             .map_err(|e| CoreError::Protocol(e.to_string()))
     }
 
+    async fn send_private_chat(&self, recipient_id: &str, text: &str) -> CoreResult<()> {
+        self.client
+            .send_private_chat(recipient_id, text)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
     async fn send_typing(&self) -> CoreResult<()> {
         self.client
             .send_typing()
@@ -618,6 +755,13 @@ impl MeetingBackend for BbbBackend {
             .map_err(|e| CoreError::Protocol(e.to_string()))
     }
 
+    async fn send_reaction(&self, emoji: &str) -> CoreResult<()> {
+        self.client
+            .send_reaction(emoji)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
     fn breakouts(&self) -> Option<Arc<dyn BreakoutController>> {
         Some(Arc::new(BbbBreakoutAdapter {
             client: self.client.clone(),
@@ -626,6 +770,18 @@ impl MeetingBackend for BbbBackend {
 
     fn presentation(&self) -> Option<Arc<dyn PresentationViewer>> {
         Some(Arc::new(BbbPresentationAdapter {
+            client: self.client.clone(),
+        }))
+    }
+
+    fn whiteboard(&self) -> Option<Arc<dyn WhiteboardController>> {
+        Some(Arc::new(BbbWhiteboardAdapter {
+            client: self.client.clone(),
+        }))
+    }
+
+    fn moderation(&self) -> Option<Arc<dyn ModeratorController>> {
+        Some(Arc::new(BbbModeratorAdapter {
             client: self.client.clone(),
         }))
     }
@@ -654,6 +810,7 @@ impl MeetingBackend for BbbBackend {
                 video_active: p.video_active,
                 screen_sharing: false,
                 hand_raised: p.hand_raised,
+                reaction_emoji: p.reaction_emoji,
             })
             .collect()
     }

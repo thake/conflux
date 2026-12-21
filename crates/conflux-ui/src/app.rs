@@ -876,11 +876,22 @@ pub fn build_ui(
         sidebar_close_btn,
         chat_list,
         chat_scroll,
+        chat_recipient_row,
+        chat_recipient_dropdown,
         chat_view,
         chat_buffer,
         chat_send_btn,
         typing_label,
+        mod_controls_bar,
+        mod_mute_all_btn,
         participants_list,
+        reaction_toast_label,
+        reactions_btn,
+        reaction_buttons,
+        whiteboard_draw_bar,
+        wb_draw_toggle_btn,
+        wb_color_btn,
+        wb_clear_btn,
         breakouts_list,
         breakout_controls_box,
         breakout_active_banner,
@@ -933,6 +944,14 @@ pub fn build_ui(
         Arc::new(Mutex::new(None));
     let active_polls: Arc<Mutex<Option<Arc<dyn PollController>>>> = Arc::new(Mutex::new(None));
     let current_poll_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let chat_recipients: ChatRecipientList =
+        Rc::new(RefCell::new(vec![(None, "Everyone (Public)".into())]));
+    let can_moderate: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
+    let can_whiteboard_draw: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
+    let active_slide_for_draw: Rc<RefCell<Option<conflux_core::PresentationSlide>>> =
+        Rc::new(RefCell::new(None));
+    let wb_color_idx: Rc<std::cell::Cell<usize>> = Rc::new(std::cell::Cell::new(0));
+    let reaction_toast_gen: Rc<std::cell::Cell<u64>> = Rc::new(std::cell::Cell::new(0));
     let nice_ice: Arc<Mutex<Option<NiceIceSession>>> = Arc::new(Mutex::new(None));
     let app_sharing_offer: Arc<Mutex<Option<AppSharingOffer>>> = Arc::new(Mutex::new(None));
     type SharerFrameSlot = Arc<Mutex<Option<(tokio::sync::mpsc::Receiver<RdpFrame>, u16, u16)>>>;
@@ -2570,6 +2589,17 @@ pub fn build_ui(
         let sidebar_dock_for_loop = sidebar_dock_btn.clone();
         let people_dock_for_loop = people_dock_btn.clone();
         let raise_hand_for_loop = raise_hand_btn.clone();
+        let chat_recipient_row_for_loop = chat_recipient_row.clone();
+        let chat_recipient_dd_for_loop = chat_recipient_dropdown.clone();
+        let chat_recipients_for_loop = Rc::clone(&chat_recipients);
+        let mod_controls_bar_for_loop = mod_controls_bar.clone();
+        let can_moderate_for_loop = Rc::clone(&can_moderate);
+        let can_wb_draw_for_loop = Rc::clone(&can_whiteboard_draw);
+        let wb_draw_bar_for_loop = whiteboard_draw_bar.clone();
+        let active_slide_for_loop = Rc::clone(&active_slide_for_draw);
+        let reactions_btn_for_loop = reactions_btn.clone();
+        let reaction_toast_for_loop = reaction_toast_label.clone();
+        let reaction_gen_for_loop = Rc::clone(&reaction_toast_gen);
         let breakouts_dock_for_loop = breakouts_dock_btn.clone();
         let breakouts_list_for_loop = breakouts_list.clone();
         let breakout_controls_for_loop = breakout_controls_box.clone();
@@ -2830,6 +2860,14 @@ pub fn build_ui(
                         {
                             sidebar_stack_for_loop.set_visible_child_name("people");
                         }
+                        chat_recipient_row_for_loop.set_visible(caps.private_chat);
+                        mod_controls_bar_for_loop.set_visible(caps.moderator_controls);
+                        can_moderate_for_loop.set(caps.moderator_controls);
+                        can_wb_draw_for_loop.set(caps.whiteboard_draw);
+                        wb_draw_bar_for_loop.set_visible(
+                            caps.whiteboard_draw && active_slide_for_loop.borrow().is_some(),
+                        );
+                        reactions_btn_for_loop.set_visible(caps.reactions);
                         hide_wb_check_for_loop.set_visible(caps.presentation_view);
                         breakouts_dock_for_loop.set_visible(caps.breakout_rooms);
                         breakout_controls_for_loop.set_visible(caps.breakout_control);
@@ -3011,13 +3049,28 @@ pub fn build_ui(
                                         "",
                                     );
                                 }
+                                let row_widget = make_participant_row(&p.display_name, &status_lbl);
+                                if can_moderate_for_loop.get() {
+                                    attach_moderator_menu(
+                                        &row_widget,
+                                        &p.id,
+                                        p.in_lobby,
+                                        &active_backend_for_loop,
+                                        &rt_for_media,
+                                    );
+                                }
                                 let row = gtk4::ListBoxRow::builder()
                                     .name(&p.id)
                                     .selectable(false)
                                     .activatable(false)
-                                    .child(&make_participant_row(&p.display_name, &status_lbl))
+                                    .child(&row_widget)
                                     .build();
                                 participants_list.append(&row);
+                                sync_chat_recipient_dropdown(
+                                    &chat_recipient_dd_for_loop,
+                                    &chat_recipients_for_loop,
+                                    &media.borrow().roster_participants,
+                                );
                                 let tab = sidebar_stack_for_loop
                                     .visible_child_name()
                                     .map(|s| s.to_string())
@@ -3155,6 +3208,11 @@ pub fn build_ui(
                                 }
                                 child = next;
                             }
+                            sync_chat_recipient_dropdown(
+                                &chat_recipient_dd_for_loop,
+                                &chat_recipients_for_loop,
+                                &media.borrow().roster_participants,
+                            );
                             let tab = sidebar_stack_for_loop
                                 .visible_child_name()
                                 .map(|s| s.to_string())
@@ -3226,14 +3284,16 @@ pub fn build_ui(
                         }
                         ConferenceEvent::ChatReceived(chat) => {
                             let time = chat.timestamp.format("%H:%M").to_string();
+                            let display_sender = match &chat.recipient_name {
+                                Some(rec) if chat.is_self => {
+                                    format!("{} (Private → {})", chat.sender_name, rec)
+                                }
+                                Some(_) => format!("{} (Private)", chat.sender_name),
+                                None => chat.sender_name.clone(),
+                            };
                             append_chat_row_capped(
                                 &chat_list,
-                                &make_chat_bubble(
-                                    &chat.sender_name,
-                                    &chat.text,
-                                    &time,
-                                    chat.is_self,
-                                ),
+                                &make_chat_bubble(&display_sender, &chat.text, &time, chat.is_self),
                                 MAX_CHAT_ROWS,
                             );
                             let scroll_c = chat_scroll_for_loop.clone();
@@ -3285,6 +3345,26 @@ pub fn build_ui(
                                 );
                             }
                         }
+                        ConferenceEvent::ReactionReceived {
+                            participant_name,
+                            emoji,
+                            ..
+                        } => {
+                            let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
+                            reaction_gen_for_loop.set(toast_gen);
+                            reaction_toast_for_loop
+                                .set_text(&format!("{participant_name}  {emoji}"));
+                            reaction_toast_for_loop.set_visible(true);
+                            let toast_w = reaction_toast_for_loop.downgrade();
+                            let gen_ref = Rc::clone(&reaction_gen_for_loop);
+                            glib::timeout_add_seconds_local_once(4, move || {
+                                if gen_ref.get() == toast_gen
+                                    && let Some(lbl) = toast_w.upgrade()
+                                {
+                                    lbl.set_visible(false);
+                                }
+                            });
+                        }
                         ConferenceEvent::TypingStatus {
                             participant_name,
                             is_typing,
@@ -3302,6 +3382,8 @@ pub fn build_ui(
                             }
                         }
                         ConferenceEvent::PresentationUpdated(slide) => {
+                            *active_slide_for_loop.borrow_mut() = Some(slide.clone());
+                            wb_draw_bar_for_loop.set_visible(can_wb_draw_for_loop.get());
                             // Latest-only coalescing so rapid whiteboard drag strokes never pile up
                             // redundant 3.68 MB Cairo rasterizations on the GTK main thread.
                             *latest_presentation.borrow_mut() = Some(slide);
@@ -3345,6 +3427,8 @@ pub fn build_ui(
                             }
                         }
                         ConferenceEvent::PresentationCleared => {
+                            *active_slide_for_loop.borrow_mut() = None;
+                            wb_draw_bar_for_loop.set_visible(false);
                             *latest_presentation.borrow_mut() = None;
                             clear_slide_pixbuf_cache();
                             video_picture.set_paintable(None::<&gdk::Paintable>);
@@ -3582,6 +3666,14 @@ pub fn build_ui(
                             {
                                 sidebar_stack_for_loop.set_visible_child_name("people");
                             }
+                            chat_recipient_row_for_loop.set_visible(caps.private_chat);
+                            mod_controls_bar_for_loop.set_visible(caps.moderator_controls);
+                            can_moderate_for_loop.set(caps.moderator_controls);
+                            can_wb_draw_for_loop.set(caps.whiteboard_draw);
+                            wb_draw_bar_for_loop.set_visible(
+                                caps.whiteboard_draw && active_slide_for_loop.borrow().is_some(),
+                            );
+                            reactions_btn_for_loop.set_visible(caps.reactions);
                             hide_wb_check_for_loop.set_visible(caps.presentation_view);
                             breakouts_dock_for_loop.set_visible(caps.breakout_rooms);
                             breakout_controls_for_loop.set_visible(caps.breakout_control);
@@ -5964,8 +6056,10 @@ pub fn build_ui(
     {
         let client = Arc::clone(&client);
         let backend_slot = Arc::clone(&active_backend);
-        let rt = Arc::clone(&rt);
+        let rt_chat = Arc::clone(&rt);
         let chat_buf_for_send = chat_buffer.clone();
+        let chat_dd_for_send = chat_recipient_dropdown.clone();
+        let chat_recips_for_send = Rc::clone(&chat_recipients);
         let send_action = move || {
             let text = chat_buf_for_send
                 .text(
@@ -5978,11 +6072,23 @@ pub fn build_ui(
                 return;
             }
             chat_buf_for_send.set_text("");
+            let selected_recipient_id = {
+                let idx = chat_dd_for_send.selected() as usize;
+                chat_recips_for_send
+                    .borrow()
+                    .get(idx)
+                    .and_then(|(id, _)| id.clone())
+            };
             let client = Arc::clone(&client);
             let backend_slot = Arc::clone(&backend_slot);
-            rt.spawn(async move {
+            rt_chat.spawn(async move {
                 if let Some(backend) = backend_slot.lock().await.as_ref() {
-                    if let Err(e) = backend.send_chat(&text).await {
+                    let res = if let Some(ref rec_id) = selected_recipient_id {
+                        backend.send_private_chat(rec_id, &text).await
+                    } else {
+                        backend.send_chat(&text).await
+                    };
+                    if let Err(e) = res {
                         error!(error = %e, "Failed to send chat via backend");
                     }
                     return;
@@ -5995,6 +6101,162 @@ pub fn build_ui(
         };
         let send_click = send_action.clone();
         chat_send_btn.connect_clicked(move |_| send_click());
+
+        // Wire quick emoji reaction popover buttons
+        for (emoji, btn) in reaction_buttons {
+            let backend_r = Arc::clone(&active_backend);
+            let rt_r = Arc::clone(&rt);
+            btn.connect_clicked(move |_| {
+                let b = Arc::clone(&backend_r);
+                let em = emoji.clone();
+                rt_r.spawn(async move {
+                    if let Some(backend) = b.lock().await.as_ref()
+                        && let Err(e) = backend.send_reaction(&em).await
+                    {
+                        error!(error = %e, "Failed to send reaction");
+                    }
+                });
+            });
+        }
+
+        // Wire Moderator "Mute All" button
+        {
+            let backend_m = Arc::clone(&active_backend);
+            let rt_m = Arc::clone(&rt);
+            mod_mute_all_btn.connect_clicked(move |_| {
+                let b = Arc::clone(&backend_m);
+                rt_m.spawn(async move {
+                    if let Some(backend) = b.lock().await.as_ref()
+                        && let Some(mod_ctl) = backend.moderation()
+                        && let Err(e) = mod_ctl.mute_all(true).await
+                    {
+                        error!(error = %e, "Moderator mute_all failed");
+                    }
+                });
+            });
+        }
+
+        // Wire Presenter Interactive Whiteboard Drawing toolbar & drag gesture
+        {
+            let wb_colors = [
+                ("● Red", conflux_core::WhiteboardColor::RED),
+                ("● Blue", conflux_core::WhiteboardColor::BLUE),
+                ("● Black", conflux_core::WhiteboardColor::BLACK),
+            ];
+            let color_idx_btn = Rc::clone(&wb_color_idx);
+            wb_color_btn.connect_clicked(move |btn| {
+                let next = (color_idx_btn.get() + 1) % wb_colors.len();
+                color_idx_btn.set(next);
+                btn.set_label(wb_colors[next].0);
+            });
+
+            let slide_for_clear = Rc::clone(&active_slide_for_draw);
+            let backend_clear = Arc::clone(&active_backend);
+            let rt_clear = Arc::clone(&rt);
+            wb_clear_btn.connect_clicked(move |_| {
+                let info = slide_for_clear.borrow().as_ref().map(|sl| {
+                    let ids: Vec<String> = sl.annotations.iter().map(|a| a.id.clone()).collect();
+                    (sl.page_id.clone(), ids)
+                });
+                if let Some((page_id, ids)) = info
+                    && !ids.is_empty()
+                {
+                    let b = Arc::clone(&backend_clear);
+                    rt_clear.spawn(async move {
+                        if let Some(backend) = b.lock().await.as_ref()
+                            && let Some(wb) = backend.whiteboard()
+                            && let Err(e) = wb.delete_annotations(&page_id, ids).await
+                        {
+                            error!(error = %e, "Failed to clear whiteboard annotations");
+                        }
+                    });
+                }
+            });
+
+            let drag = gtk4::GestureDrag::new();
+            let stroke_pts: Rc<RefCell<Vec<(f64, f64)>>> = Rc::new(RefCell::new(Vec::new()));
+            let stroke_origin: Rc<RefCell<(f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0)));
+            let draw_toggle_b = wb_draw_toggle_btn.clone();
+            let vid_pic_b = video_picture.clone();
+            let pts_begin = Rc::clone(&stroke_pts);
+            let orig_begin = Rc::clone(&stroke_origin);
+            drag.connect_drag_begin(move |_, sx, sy| {
+                pts_begin.borrow_mut().clear();
+                if !draw_toggle_b.is_active() {
+                    return;
+                }
+                let w = vid_pic_b.width().max(1) as f64;
+                let h = vid_pic_b.height().max(1) as f64;
+                *orig_begin.borrow_mut() = (sx, sy);
+                pts_begin
+                    .borrow_mut()
+                    .push(((sx / w).clamp(0.0, 1.0), (sy / h).clamp(0.0, 1.0)));
+            });
+            let draw_toggle_u = wb_draw_toggle_btn.clone();
+            let vid_pic_u = video_picture.clone();
+            let pts_upd = Rc::clone(&stroke_pts);
+            let orig_upd = Rc::clone(&stroke_origin);
+            drag.connect_drag_update(move |_, ox, oy| {
+                if !draw_toggle_u.is_active() {
+                    return;
+                }
+                let (sx, sy) = *orig_upd.borrow();
+                let w = vid_pic_u.width().max(1) as f64;
+                let h = vid_pic_u.height().max(1) as f64;
+                let mut pts = pts_upd.borrow_mut();
+                if pts.len() < 512 {
+                    pts.push((
+                        ((sx + ox) / w).clamp(0.0, 1.0),
+                        ((sy + oy) / h).clamp(0.0, 1.0),
+                    ));
+                }
+            });
+            let draw_toggle_e = wb_draw_toggle_btn.clone();
+            let slide_end = Rc::clone(&active_slide_for_draw);
+            let pts_end = Rc::clone(&stroke_pts);
+            let color_idx_end = Rc::clone(&wb_color_idx);
+            let backend_draw = Arc::clone(&active_backend);
+            let rt_draw = Arc::clone(&rt);
+            drag.connect_drag_end(move |_, _, _| {
+                if !draw_toggle_e.is_active() {
+                    return;
+                }
+                let points = std::mem::take(&mut *pts_end.borrow_mut());
+                if points.len() < 2 {
+                    return;
+                }
+                let Some(page_id) = slide_end.borrow().as_ref().map(|s| s.page_id.clone()) else {
+                    return;
+                };
+                let color = match color_idx_end.get() % 3 {
+                    1 => conflux_core::WhiteboardColor::BLUE,
+                    2 => conflux_core::WhiteboardColor::BLACK,
+                    _ => conflux_core::WhiteboardColor::RED,
+                };
+                static WB_STROKE_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let stroke_seq = WB_STROKE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let shape = conflux_core::WhiteboardShape {
+                    id: format!(
+                        "shape:conflux-{}-{stroke_seq}",
+                        chrono::Utc::now().timestamp_millis()
+                    ),
+                    color,
+                    stroke_width: 3.5,
+                    kind: conflux_core::WhiteboardShapeKind::Polyline { points },
+                };
+                let b = Arc::clone(&backend_draw);
+                rt_draw.spawn(async move {
+                    if let Some(backend) = b.lock().await.as_ref()
+                        && let Some(wb) = backend.whiteboard()
+                        && let Err(e) = wb.submit_annotation(&page_id, shape).await
+                    {
+                        error!(error = %e, "Failed to submit whiteboard drawing stroke");
+                    }
+                });
+            });
+            video_picture.add_controller(drag);
+        }
 
         // Enter sends immediately; Shift+Enter inserts a newline in the multi-line composer.
         let chat_key = EventControllerKey::new();
@@ -10389,7 +10651,128 @@ fn format_participant_status_label(p: &conflux_core::ConferenceParticipant) -> S
     if p.hand_raised {
         parts.push("✋ Hand".to_string());
     }
+    if let Some(ref emoji) = p.reaction_emoji {
+        parts.push(emoji.clone());
+    }
     parts.join(" · ")
+}
+
+type ChatRecipientList = Rc<RefCell<Vec<(Option<String>, String)>>>;
+
+fn sync_chat_recipient_dropdown(
+    dd: &gtk4::DropDown,
+    recipients_slot: &ChatRecipientList,
+    roster: &[(String, String)],
+) {
+    let prev_id = {
+        let idx = dd.selected() as usize;
+        recipients_slot
+            .borrow()
+            .get(idx)
+            .and_then(|(id, _)| id.clone())
+    };
+    let mut entries: Vec<(Option<String>, String)> = vec![(None, "Everyone (Public)".to_string())];
+    for (id, name) in roster {
+        entries.push((Some(id.clone()), name.clone()));
+    }
+    let labels: Vec<&str> = entries.iter().map(|(_, n)| n.as_str()).collect();
+    dd.set_model(Some(&gtk4::StringList::new(&labels)));
+    let next_idx = prev_id
+        .as_deref()
+        .and_then(|pid| {
+            entries
+                .iter()
+                .position(|(id, _)| id.as_deref() == Some(pid))
+        })
+        .unwrap_or(0);
+    *recipients_slot.borrow_mut() = entries;
+    dd.set_selected(next_idx as u32);
+}
+
+fn attach_moderator_menu(
+    row_widget: &GtkBox,
+    user_id: &str,
+    in_lobby: bool,
+    backend_slot: &Arc<Mutex<Option<Box<dyn MeetingBackend>>>>,
+    rt: &Arc<tokio::runtime::Runtime>,
+) {
+    let pop = gtk4::Popover::builder()
+        .position(gtk4::PositionType::Left)
+        .autohide(true)
+        .build();
+    let vbox = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(4)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
+
+    if in_lobby {
+        for (label, allow) in [("Admit", true), ("Deny", false)] {
+            let b = Button::with_label(label);
+            let bs = Arc::clone(backend_slot);
+            let rt_c = Arc::clone(rt);
+            let uid = user_id.to_string();
+            let pop_c = pop.clone();
+            b.connect_clicked(move |_| {
+                pop_c.popdown();
+                let bs2 = Arc::clone(&bs);
+                let uid2 = uid.clone();
+                rt_c.spawn(async move {
+                    if let Some(backend) = bs2.lock().await.as_ref()
+                        && let Some(m) = backend.moderation()
+                    {
+                        let _ = m.admit_guest(&uid2, allow).await;
+                    }
+                });
+            });
+            vbox.append(&b);
+        }
+    } else {
+        for (label, action) in [
+            ("Mute", 0u8),
+            ("Make Presenter", 1u8),
+            ("Remove from Meeting", 2u8),
+        ] {
+            let b = Button::with_label(label);
+            if action == 2 {
+                b.add_css_class("destructive-action");
+            }
+            let bs = Arc::clone(backend_slot);
+            let rt_c = Arc::clone(rt);
+            let uid = user_id.to_string();
+            let pop_c = pop.clone();
+            b.connect_clicked(move |_| {
+                pop_c.popdown();
+                let bs2 = Arc::clone(&bs);
+                let uid2 = uid.clone();
+                rt_c.spawn(async move {
+                    if let Some(backend) = bs2.lock().await.as_ref()
+                        && let Some(m) = backend.moderation()
+                    {
+                        let _ = match action {
+                            0 => m.mute_participant(&uid2, true).await,
+                            1 => m.assign_presenter(&uid2).await,
+                            _ => m.kick_participant(&uid2).await,
+                        };
+                    }
+                });
+            });
+            vbox.append(&b);
+        }
+    }
+
+    pop.set_child(Some(&vbox));
+    let btn = MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .popover(&pop)
+        .tooltip_text("Moderator actions")
+        .valign(gtk4::Align::Center)
+        .css_classes(["flat"])
+        .build();
+    row_widget.append(&btn);
 }
 
 /// Formats verbose `ConferenceEvent::ServerInfo` detail strings into a compact header badge

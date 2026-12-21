@@ -227,6 +227,7 @@ fn bbb_50_slide_flip_releases_old_slide_bytes_and_caps_whiteboard_geometry() {
 
         let slide = BbbPresentationSlide {
             presentation_id: "deck-1".into(),
+            page_id: format!("deck-1/{page}"),
             presentation_name: "Deck".into(),
             page_num: page,
             total_pages: 50,

@@ -13,7 +13,7 @@
 use crate::error::{BbbError, Result};
 use crate::url::BbbMeetingUrl;
 use crate::version::{BbbGeneration, BbbMediaBridge, BbbMediaBridges, BbbServerVersion};
-use crate::whiteboard::{BbbWhiteboardShape, parse_tldraw_annotation};
+use crate::whiteboard::{BbbWhiteboardShape, encode_tldraw_annotation, parse_tldraw_annotation};
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
@@ -55,6 +55,7 @@ pub struct BbbParticipant {
     pub audio_muted: bool,
     pub video_active: bool,
     pub hand_raised: bool,
+    pub reaction_emoji: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +66,8 @@ pub struct BbbChatMessage {
     pub text: String,
     pub timestamp: DateTime<Utc>,
     pub is_self: bool,
+    pub recipient_id: Option<String>,
+    pub recipient_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +153,7 @@ impl SlideImageBytes {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BbbPresentationSlide {
     pub presentation_id: String,
+    pub page_id: String,
     pub presentation_name: String,
     pub page_num: u32,
     pub total_pages: u32,
@@ -386,6 +390,11 @@ pub enum BbbEvent {
         id: String,
     },
     ChatReceived(BbbChatMessage),
+    ReactionReceived {
+        participant_id: String,
+        participant_name: String,
+        emoji: String,
+    },
     TypingStatus {
         participant_name: String,
         is_typing: bool,
@@ -480,6 +489,8 @@ struct SharedBbbState {
     last_self_muted: Option<bool>,
     seen_chat_ids: std::collections::HashSet<String>,
     seen_chat_order: std::collections::VecDeque<String>,
+    private_chats_by_user: HashMap<String, String>,
+    private_chat_peers: HashMap<String, (String, String)>,
     active_typers: HashMap<String, String>,
     seen_screenshare: bool,
     screenshare_has_audio: bool,
@@ -1064,6 +1075,195 @@ impl BbbClient {
             json!({
                 "chatId": "MAIN-PUBLIC-GROUP-CHAT",
                 "chatMessageInMarkdownFormat": text,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Creates (if needed) a BBB 3.0/4.0 private 1:1 chat with `recipient_user_id` and sends `text`.
+    pub async fn send_private_chat(&self, recipient_user_id: &str, text: &str) -> Result<()> {
+        let mut chat_id = self
+            .shared
+            .read()
+            .await
+            .private_chats_by_user
+            .get(recipient_user_id)
+            .cloned();
+        if chat_id.is_none() {
+            let _ = self
+                .execute_mutation(
+                    "mutation ChatCreateWithUser($userId: String!) { chatCreateWithUser(userId: $userId) }",
+                    json!({ "userId": recipient_user_id }),
+                )
+                .await?;
+            // Wait briefly for Hasura `chat` subscription to populate the new private `chatId`.
+            for _ in 0..20 {
+                if let Some(id) = self
+                    .shared
+                    .read()
+                    .await
+                    .private_chats_by_user
+                    .get(recipient_user_id)
+                    .cloned()
+                {
+                    chat_id = Some(id);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        let Some(cid) = chat_id else {
+            return Err(BbbError::GraphQl(format!(
+                "Private chat with user '{recipient_user_id}' was not created by server"
+            )));
+        };
+        self.execute_mutation(
+            "mutation ChatSendMessage($chatId: String!, $chatMessageInMarkdownFormat: String!) { chatSendMessage(chatId: $chatId, chatMessageInMarkdownFormat: $chatMessageInMarkdownFormat) }",
+            json!({
+                "chatId": cid,
+                "chatMessageInMarkdownFormat": text,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Sets a quick reaction emoji (`👍`, `👏`, `❤️`, etc., or `"none"` to clear) via BBB GraphQL.
+    pub async fn send_reaction(&self, emoji: &str) -> Result<()> {
+        let val = if emoji.trim().is_empty() {
+            "none"
+        } else {
+            emoji.trim()
+        };
+        self.execute_mutation(
+            "mutation UserSetReactionEmoji($reactionEmoji: String!) { userSetReactionEmoji(reactionEmoji: $reactionEmoji) }",
+            json!({ "reactionEmoji": val }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Moderator action: mute or unmute another participant's microphone.
+    pub async fn mute_participant(&self, user_id: &str, muted: bool) -> Result<()> {
+        self.execute_mutation(
+            "mutation UserSetMuted($userId: String!, $muted: Boolean!) { userSetMuted(userId: $userId, muted: $muted) }",
+            json!({ "userId": user_id, "muted": muted }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Moderator action: mute all participants in the meeting (optionally sparing the presenter).
+    pub async fn mute_all(&self, except_presenter: bool) -> Result<()> {
+        self.execute_mutation(
+            "mutation MeetingSetMuted($muted: Boolean!, $exceptPresenter: Boolean!) { meetingSetMuted(muted: $muted, exceptPresenter: $exceptPresenter) }",
+            json!({ "muted": true, "exceptPresenter": except_presenter }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Moderator action: admit (`ALLOW`) or deny (`DENY`) a waiting-room guest user.
+    pub async fn admit_guest(&self, user_id: &str, allow: bool) -> Result<()> {
+        let status = if allow { "ALLOW" } else { "DENY" };
+        self.execute_mutation(
+            "mutation GuestUsersSubmitApprovalStatus($guests: [GuestUserApprovalStatusInput!]!) { guestUsersSubmitApprovalStatus(guests: $guests) }",
+            json!({ "guests": [{ "guest": user_id, "status": status }] }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Moderator action: remove a participant from the meeting.
+    pub async fn kick_participant(&self, user_id: &str, ban_user: bool) -> Result<()> {
+        self.execute_mutation(
+            "mutation UserEjectFromMeeting($userId: String!, $banUser: Boolean!) { userEjectFromMeeting(userId: $userId, banUser: $banUser) }",
+            json!({ "userId": user_id, "banUser": ban_user }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Presenter action: submits a whiteboard `tldraw` v2 annotation onto `page_id`.
+    pub async fn submit_whiteboard_annotation(
+        &self,
+        page_id: &str,
+        shape: &BbbWhiteboardShape,
+    ) -> Result<()> {
+        let (sw, sh, resolved_page_id, self_uid, is_mod) = {
+            let s = self.shared.read().await;
+            let slide = s.current_slide.as_ref();
+            let pid = if !page_id.is_empty() {
+                page_id.to_string()
+            } else {
+                slide.map(|sl| sl.page_id.clone()).unwrap_or_default()
+            };
+            let w = slide.map(|sl| sl.width).unwrap_or(1280.0);
+            let h = slide.map(|sl| sl.height).unwrap_or(720.0);
+            (
+                w,
+                h,
+                pid,
+                s.self_user_id.clone().unwrap_or_default(),
+                s.is_moderator,
+            )
+        };
+        if resolved_page_id.is_empty() {
+            return Err(BbbError::GraphQl(
+                "No active presentation pageId for whiteboard drawing".into(),
+            ));
+        }
+        let ann_id = if shape.id.starts_with("shape:") {
+            shape.id.clone()
+        } else {
+            format!("shape:{}", shape.id)
+        };
+        let mut info = encode_tldraw_annotation(shape, sw, sh);
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert("isModerator".into(), json!(is_mod));
+        }
+        self.execute_mutation(
+            "mutation PresAnnotationSubmit($pageId: String!, $annotations: json!) { presAnnotationSubmit(pageId: $pageId, annotations: $annotations) }",
+            json!({
+                "pageId": resolved_page_id,
+                "annotations": [{
+                    "id": ann_id,
+                    "annotationInfo": info,
+                    "wbId": resolved_page_id,
+                    "userId": self_uid,
+                }],
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Presenter action: deletes whiteboard annotations from `page_id`.
+    pub async fn delete_whiteboard_annotations(
+        &self,
+        page_id: &str,
+        annotation_ids: Vec<String>,
+    ) -> Result<()> {
+        let resolved_page_id = if !page_id.is_empty() {
+            page_id.to_string()
+        } else {
+            self.shared
+                .read()
+                .await
+                .current_slide
+                .as_ref()
+                .map(|sl| sl.page_id.clone())
+                .unwrap_or_default()
+        };
+        if resolved_page_id.is_empty() || annotation_ids.is_empty() {
+            return Ok(());
+        }
+        self.execute_mutation(
+            "mutation PresAnnotationDelete($pageId: String!, $annotationsIds: [String!]!) { presAnnotationDelete(pageId: $pageId, annotationsIds: $annotationsIds) }",
+            json!({
+                "pageId": resolved_page_id,
+                "annotationsIds": annotation_ids,
             }),
         )
         .await?;
@@ -1803,7 +2003,7 @@ async fn handle_graphql_frame(
                 for (op_name, query, vars) in [
                     (
                         "UserListSubscription",
-                        "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter raiseHand voice { joined listenOnly deafened muted } cameras { streamId } } }",
+                        "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter raiseHand reactionEmoji voice { joined listenOnly deafened muted } cameras { streamId } } }",
                         json!({}),
                     ),
                     (
@@ -1812,19 +2012,34 @@ async fn handle_graphql_frame(
                         json!({ "limit": 50, "offset": 0 }),
                     ),
                     (
+                        "PrivateChatsSubscription",
+                        "subscription PrivateChatsSubscription { chat(where: { public: { _eq: false } }) { chatId participant { userId name } } }",
+                        json!({}),
+                    ),
+                    (
+                        "PrivateChatMessagesSubscription",
+                        "subscription PrivateChatMessagesSubscription { chat_message_private(limit: 100, order_by: [{createdAt: asc}]) { messageId chatId message senderId senderName createdAt user { userId name } } }",
+                        json!({}),
+                    ),
+                    (
                         "IsTyping",
                         "subscription IsTyping { user_typing_public(order_by: {startedTypingAt: asc}, limit: 4) { chatId userId user { name } } }",
                         json!({}),
                     ),
                     (
                         "CurrentPresentationPagesSubscription",
-                        "subscription CurrentPresentationPagesSubscription { pres_page_curr { presentationId presentationName num totalPages svgUrl: urlsJson(path: \"$.svg\") width height } }",
+                        "subscription CurrentPresentationPagesSubscription { pres_page_curr { pageId presentationId presentationName num totalPages svgUrl: urlsJson(path: \"$.svg\") width height } }",
                         json!({}),
                     ),
                     (
                         "CurrentPageAnnotationsQuery",
                         "subscription CurrentPageAnnotationsQuery { pres_annotation_curr { annotationId annotationInfo } }",
                         json!({}),
+                    ),
+                    (
+                        "CurrentPageAnnotationsStream",
+                        "subscription CurrentPageAnnotationsStream($updatedAt: timestamptz!) { pres_annotation_history_curr_stream(batch_size: 1000, cursor: {initial_value: {updatedAt: $updatedAt}, ordering: ASC}) { annotationId annotationInfo pageId } }",
+                        json!({ "updatedAt": "1970-01-01T00:00:00Z" }),
                     ),
                     (
                         "getBreakouts",
@@ -1929,6 +2144,12 @@ async fn handle_graphql_frame(
                 .and_then(Value::as_array)
                 .is_some_and(|c| !c.is_empty());
             let hand_raised = u.get("raiseHand").and_then(Value::as_bool).unwrap_or(false);
+            let reaction_emoji = u
+                .get("reactionEmoji")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                .map(str::to_string);
             new_map.insert(
                 uid.to_string(),
                 BbbParticipant {
@@ -1938,6 +2159,7 @@ async fn handle_graphql_frame(
                     audio_muted,
                     video_active,
                     hand_raised,
+                    reaction_emoji,
                 },
             );
         }
@@ -1962,8 +2184,27 @@ async fn handle_graphql_frame(
                     s.last_self_muted = Some(p.audio_muted);
                 }
                 match s.participants.get(uid) {
-                    None => events_to_send.push(BbbEvent::ParticipantJoined(p.clone())),
+                    None => {
+                        events_to_send.push(BbbEvent::ParticipantJoined(p.clone()));
+                        if let Some(ref emoji) = p.reaction_emoji {
+                            events_to_send.push(BbbEvent::ReactionReceived {
+                                participant_id: p.id.clone(),
+                                participant_name: p.display_name.clone(),
+                                emoji: emoji.clone(),
+                            });
+                        }
+                    }
                     Some(prev) if prev != p => {
+                        if p.reaction_emoji.is_some()
+                            && p.reaction_emoji != prev.reaction_emoji
+                            && let Some(ref emoji) = p.reaction_emoji
+                        {
+                            events_to_send.push(BbbEvent::ReactionReceived {
+                                participant_id: p.id.clone(),
+                                participant_name: p.display_name.clone(),
+                                emoji: emoji.clone(),
+                            });
+                        }
                         events_to_send.push(BbbEvent::ParticipantUpdated(p.clone()));
                     }
                     _ => {}
@@ -2066,6 +2307,106 @@ async fn handle_graphql_frame(
                     text,
                     timestamp: ts,
                     is_self,
+                    recipient_id: None,
+                    recipient_name: None,
+                });
+            }
+        }
+        for chat in to_emit {
+            let _ = events_tx.send(BbbEvent::ChatReceived(chat));
+        }
+    }
+
+    // 3b. `chat` -> Private 1:1 chat ID index (`chatId` <-> peer `(userId, name)`)
+    if let Some(chats) = data.get("chat").and_then(Value::as_array) {
+        let mut s = shared.write().await;
+        for c in chats {
+            let Some(cid) = c.get("chatId").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(uid) = c.pointer("/participant/userId").and_then(Value::as_str) {
+                let name = c
+                    .pointer("/participant/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Participant")
+                    .to_string();
+                s.private_chats_by_user
+                    .insert(uid.to_string(), cid.to_string());
+                s.private_chat_peers
+                    .insert(cid.to_string(), (uid.to_string(), name));
+            }
+        }
+    }
+
+    // 3c. `chat_message_private` -> Direct 1:1 chat messages
+    if let Some(msgs) = data.get("chat_message_private").and_then(Value::as_array) {
+        let mut to_emit = Vec::new();
+        {
+            let mut s = shared.write().await;
+            let self_uid = s.self_user_id.clone();
+            let self_name = s.self_display_name.clone();
+            for m in msgs {
+                let Some(mid) = m.get("messageId").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !s.seen_chat_ids.insert(mid.to_string()) {
+                    continue;
+                }
+                s.seen_chat_order.push_back(mid.to_string());
+                while s.seen_chat_order.len() > MAX_SEEN_CHAT_IDS {
+                    if let Some(old) = s.seen_chat_order.pop_front() {
+                        s.seen_chat_ids.remove(&old);
+                    }
+                }
+                let text = m
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let chat_id = m.get("chatId").and_then(Value::as_str).unwrap_or("");
+                let sender_id = m
+                    .get("senderId")
+                    .or_else(|| m.pointer("/user/userId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let sender_name = m
+                    .get("senderName")
+                    .or_else(|| m.pointer("/user/name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Participant")
+                    .to_string();
+                let is_self = self_uid.as_deref() == Some(sender_id.as_str());
+                let (recipient_id, recipient_name) = if is_self {
+                    s.private_chat_peers
+                        .get(chat_id)
+                        .cloned()
+                        .map(|(uid, nm)| (Some(uid), Some(nm)))
+                        .unwrap_or((Some(chat_id.to_string()), Some("Direct".to_string())))
+                } else {
+                    (
+                        self_uid.clone().or_else(|| Some("self".to_string())),
+                        self_name.clone().or_else(|| Some("You".to_string())),
+                    )
+                };
+                let ts = m
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(Utc::now);
+                to_emit.push(BbbChatMessage {
+                    id: mid.to_string(),
+                    sender_id,
+                    sender_name,
+                    text,
+                    timestamp: ts,
+                    is_self,
+                    recipient_id,
+                    recipient_name,
                 });
             }
         }
@@ -2136,6 +2477,11 @@ async fn handle_graphql_frame(
                 .and_then(Value::as_str)
                 .unwrap_or("pres-1")
                 .to_string();
+            let page_id = p
+                .get("pageId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let pres_name = p
                 .get("presentationName")
                 .and_then(Value::as_str)
@@ -2180,6 +2526,7 @@ async fn handle_graphql_frame(
                 let need_fetch = raw_url.is_some() && prev_bytes.is_none();
                 let sl = BbbPresentationSlide {
                     presentation_id: pres_id.clone(),
+                    page_id,
                     presentation_name: pres_name,
                     page_num,
                     total_pages,
@@ -2284,7 +2631,7 @@ async fn handle_graphql_frame(
         }
     }
 
-    // 6. `pres_annotation_curr` (Read-only tldraw v2 Whiteboard Annotations)
+    // 6. `pres_annotation_curr` (snapshot) & `pres_annotation_history_curr_stream` (live BBB 3.0/4.0 delta stream)
     if let Some(anns) = data.get("pres_annotation_curr").and_then(Value::as_array) {
         let updated_slide = {
             let mut s = shared.write().await;
@@ -2294,14 +2641,83 @@ async fn handle_graphql_frame(
                 let mut shapes = Vec::with_capacity(anns.len().min(MAX_WHITEBOARD_SHAPES));
                 for a in anns.iter().take(MAX_WHITEBOARD_SHAPES) {
                     let aid = a.get("annotationId").and_then(Value::as_str).unwrap_or("");
-                    if let Some(info) = a.get("annotationInfo")
-                        && let Some(shape) = parse_tldraw_annotation(aid, info, sw, sh)
-                    {
-                        shapes.push(shape);
+                    if let Some(raw_info) = a.get("annotationInfo") {
+                        let parsed_str;
+                        let info = if let Some(s) = raw_info.as_str() {
+                            match serde_json::from_str::<Value>(s) {
+                                Ok(v) => {
+                                    parsed_str = v;
+                                    &parsed_str
+                                }
+                                Err(_) => raw_info,
+                            }
+                        } else {
+                            raw_info
+                        };
+                        if let Some(shape) = parse_tldraw_annotation(aid, info, sw, sh) {
+                            shapes.push(shape);
+                        }
                     }
                 }
                 sl.annotations = shapes;
                 Some(sl.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(sl) = updated_slide {
+            let _ = events_tx.send(BbbEvent::PresentationUpdated(sl));
+        }
+    }
+    if let Some(deltas) = data
+        .get("pres_annotation_history_curr_stream")
+        .and_then(Value::as_array)
+        && !deltas.is_empty()
+    {
+        let updated_slide = {
+            let mut s = shared.write().await;
+            if let Some(sl) = s.current_slide.as_mut() {
+                let sw = sl.width;
+                let sh = sl.height;
+                let mut changed = false;
+                for a in deltas {
+                    let aid = a.get("annotationId").and_then(Value::as_str).unwrap_or("");
+                    if aid.is_empty() {
+                        continue;
+                    }
+                    let raw_info = a.get("annotationInfo");
+                    if raw_info.is_none() || raw_info.is_some_and(Value::is_null) {
+                        let before = sl.annotations.len();
+                        sl.annotations.retain(|sh_item| sh_item.id != aid);
+                        if sl.annotations.len() != before {
+                            changed = true;
+                        }
+                    } else if let Some(raw) = raw_info {
+                        let parsed_str;
+                        let info = if let Some(st) = raw.as_str() {
+                            match serde_json::from_str::<Value>(st) {
+                                Ok(v) => {
+                                    parsed_str = v;
+                                    &parsed_str
+                                }
+                                Err(_) => raw,
+                            }
+                        } else {
+                            raw
+                        };
+                        if let Some(shape) = parse_tldraw_annotation(aid, info, sw, sh) {
+                            if let Some(existing) =
+                                sl.annotations.iter_mut().find(|x| x.id == shape.id)
+                            {
+                                *existing = shape;
+                            } else if sl.annotations.len() < MAX_WHITEBOARD_SHAPES {
+                                sl.annotations.push(shape);
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+                changed.then(|| sl.clone())
             } else {
                 None
             }
