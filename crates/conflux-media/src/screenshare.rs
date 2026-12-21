@@ -59,6 +59,31 @@ impl ScreenCastSession {
             -1
         }
     }
+
+    /// Creates a lightweight synthetic `ScreenCastSession` (backed by `/dev/null`, no portal call)
+    /// for headless UI regression tests.
+    pub fn synthetic_for_test(width: u16, height: u16) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let file = std::fs::File::open("/dev/null").ok()?;
+            Some(Self {
+                pipewire_fd: OwnedFd::from(file),
+                portal_session: None,
+                rt_handle: None,
+                node_id: 0,
+                width,
+                height,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Some(Self {
+                node_id: 0,
+                width,
+                height,
+            })
+        }
+    }
 }
 
 /// Computes an RDP-friendly target `(width, height)` from a portal-reported monitor/window

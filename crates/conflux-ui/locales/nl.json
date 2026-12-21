@@ -111,6 +111,7 @@
   "settings.tab_breakouts": "Kamers",
   "settings.language": "Taal",
   "settings.language_auto": "Systeemstandaard",
+  "settings.device_default": "Systeemstandaard",
   "settings.language_restart_hint": "Herstart Conflux om de gekozen taal overal toe te passen.",
   "settings.noise_suppression": "Ruisonderdrukking",
   "settings.ns_ai_studio": "AI — Studio (DeepFilterNet3)",

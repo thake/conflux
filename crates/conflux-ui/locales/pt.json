@@ -111,6 +111,7 @@
   "settings.tab_breakouts": "Salas",
   "settings.language": "Idioma",
   "settings.language_auto": "Padrão do sistema",
+  "settings.device_default": "Padrão do sistema",
   "settings.language_restart_hint": "Reinicie o Conflux para aplicar o idioma selecionado em toda a interface.",
   "settings.noise_suppression": "Supressão de ruído",
   "settings.ns_ai_studio": "IA — Estúdio (DeepFilterNet3)",

@@ -57,7 +57,11 @@ pub struct Capabilities {
     pub raise_hand: bool,
     pub reactions: bool,
     pub polls: bool,
+    pub poll_control: bool,
+    pub poll_publish: bool,
+    pub poll_cancel: bool,
     pub moderator_controls: bool,
+    pub assign_presenter: bool,
 }
 
 /// How a WebRTC backend transports desktop / system audio during screen sharing.

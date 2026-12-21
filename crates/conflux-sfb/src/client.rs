@@ -648,9 +648,17 @@ impl MeetingClient {
                             );
                             consecutive_errors = 0;
                             let current = state.read().await.clone();
-                            if matches!(current, MeetingState::Connected) {
-                                let _ = events_tx
-                                    .send(MeetingEvent::StateChanged(MeetingState::Connected));
+                            match current {
+                                MeetingState::Connected => {
+                                    let _ = events_tx
+                                        .send(MeetingEvent::StateChanged(MeetingState::Connected));
+                                }
+                                MeetingState::InLobby { message } => {
+                                    let _ = events_tx.send(MeetingEvent::StateChanged(
+                                        MeetingState::InLobby { message },
+                                    ));
+                                }
+                                _ => {}
                             }
                         }
                         next_url = batch.next_events_url;

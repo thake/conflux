@@ -99,8 +99,13 @@ pub(crate) enum UiMsg {
         join_url: String,
     },
     ReturnToMainRoom,
-    WebRtcMediaReady(conflux_core::ConferenceMediaBridge),
-    WebRtcMediaFailed,
+    WebRtcMediaReady {
+        start_gen: u64,
+        bridge: conflux_core::ConferenceMediaBridge,
+    },
+    WebRtcMediaFailed {
+        start_gen: u64,
+    },
     WebRtcVideoCodecChanged(conflux_media::VideoCodec),
     WebRtcSimulcastChanged(Vec<String>),
     WebRtcSpeakers(Vec<String>),
@@ -109,6 +114,27 @@ pub(crate) enum UiMsg {
         pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
     RdpScreenStopped,
+    ChatSendFailed {
+        text: String,
+        error: String,
+    },
+    RaiseHandFailed {
+        reverted_to: bool,
+        error: String,
+    },
+    ActionErrorToast(String),
+    BreakoutBroadcastFailed {
+        text: String,
+        error: String,
+    },
+    PollCreateFailed {
+        question: String,
+        error: String,
+    },
+    SessionScoped {
+        session_gen: u64,
+        msg: Box<UiMsg>,
+    },
     Quit,
 }
 
@@ -136,6 +162,11 @@ pub(crate) struct MediaState {
     pub(crate) srtp_video_rx: Option<MultiStreamVideoReceiver>,
     pub(crate) remote_tiles: Vec<RemoteTileData>,
     pub(crate) roster_participants: Vec<(String, String)>,
+    pub(crate) participant_meta: HashMap<String, (String, String, bool)>,
+    pub(crate) self_participant_id: Option<String>,
+    pub(crate) local_display_name: String,
+    pub(crate) has_unread_poll: bool,
+    pub(crate) webrtc_mic_wanted_muted: bool,
     pub(crate) layout_mode: LayoutMode,
     pub(crate) pinned_ssrcs: Vec<u32>,
     pub(crate) hide_self_view: bool,
@@ -208,6 +239,7 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_rx_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) webrtc_speakers_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) webrtc_media_started: bool,
+    pub(crate) webrtc_media_pending: bool,
     pub(crate) stage_is_whiteboard: bool,
     pub(crate) breakout_timers: Vec<BreakoutTimerEntry>,
     pub(crate) breakout_active_name: Option<String>,
@@ -216,6 +248,8 @@ pub(crate) struct MediaState {
     pub(crate) settings_test_video: Option<VideoPipeline>,
     /// True while signaling or media is actively reconnecting (pauses timer overwrites & notification spam).
     pub(crate) is_reconnecting: bool,
+    /// Preserves a server-sent disconnect reason (e.g., CMS `removedByHost`) across an immediate `Left`.
+    pub(crate) last_disconnect_error: Option<String>,
     /// Prevents repeating the E2EE passphrase-mismatch banner every second.
     pub(crate) e2ee_mismatch_warned: bool,
     /// Active desktop session screen-sleep / suspend inhibition cookie (`gtk4::Application::inhibit`).
@@ -232,6 +266,11 @@ impl MediaState {
             srtp_video_rx: None,
             remote_tiles: Vec::new(),
             roster_participants: Vec::new(),
+            participant_meta: HashMap::new(),
+            self_participant_id: None,
+            local_display_name: String::new(),
+            has_unread_poll: false,
+            webrtc_mic_wanted_muted: true,
             layout_mode: LayoutMode::Gallery,
             pinned_ssrcs: Vec::new(),
             hide_self_view: false,
@@ -307,12 +346,14 @@ impl MediaState {
             webrtc_rx_task: None,
             webrtc_speakers_task: None,
             webrtc_media_started: false,
+            webrtc_media_pending: false,
             stage_is_whiteboard: false,
             breakout_timers: Vec::new(),
             breakout_active_name: None,
             breakout_active_deadline: None,
             settings_test_video: None,
             is_reconnecting: false,
+            last_disconnect_error: None,
             e2ee_mismatch_warned: false,
             inhibit_cookie: None,
             inhibit_active: false,
@@ -534,16 +575,30 @@ impl MediaState {
 }
 
 /// Hot-switches the active SRTP or WebRTC/LiveKit audio pipeline to the newly chosen
-/// PipeWire mic/speaker without dropping the call or losing mute state.
-pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
-    // 1. WebRTC / LiveKit audio hot-switch (mic & speaker)
-    if let Some(ref tx) = m.webrtc_speaker_dev_tx {
+/// PipeWire mic/speaker without dropping the call, causing cross-device dropouts, or losing
+/// recovery ability if a chosen device fails to open.
+pub(crate) fn hot_switch_audio_devices_selective(
+    m: &mut MediaState,
+    switch_mic: bool,
+    switch_speaker: bool,
+) -> bool {
+    let mut ok = true;
+    // 1. WebRTC / LiveKit speaker hot-switch (never interrupts outbound mic)
+    if switch_speaker && let Some(ref tx) = m.webrtc_speaker_dev_tx {
         let _ = tx.send(m.selected_speaker.clone());
         info!(speaker = ?m.selected_speaker, "Hot-switched WebRTC speaker device mid-call");
     }
-    if let Some(old_mic) = m.webrtc_mic.take() {
-        let was_muted = old_mic.is_muted();
-        drop(old_mic);
+    // 2. WebRTC / LiveKit mic hot-switch (never interrupts remote speaker playback, and still
+    //    recovers even if a prior switch failed and left `webrtc_mic == None`!)
+    if switch_mic && m.webrtc_outbound_tx.is_some() {
+        let was_muted = if let Some(old_mic) = m.webrtc_mic.take() {
+            let mu = old_mic.is_muted();
+            drop(old_mic);
+            m.webrtc_mic_wanted_muted = mu;
+            mu
+        } else {
+            m.webrtc_mic_wanted_muted
+        };
         if let Some(outbound_tx) = m.webrtc_outbound_tx.clone() {
             match WebRtcMicSender::start_with_dsp(
                 outbound_tx,
@@ -565,21 +620,27 @@ pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
                     }
                     m.webrtc_mic = Some(new_mic);
                 }
-                Err(e) => error!(error = %e, "Failed to restart WebRTC mic on new device"),
+                Err(e) => {
+                    error!(error = %e, "Failed to restart WebRTC mic on new device");
+                    ok = false;
+                }
             }
         }
     }
 
-    // 2. SfB SRTP audio hot-switch
+    // 3. SfB SRTP audio hot-switch (still recovers if `srtp_audio` previously failed to open)
     let Some((local_rx_port, remote_tx_port, remote_key)) = m.audio_endpoint else {
-        return;
+        return ok;
     };
-    let Some(old) = m.srtp_audio.take() else {
-        return;
+    let (mic_muted, spk_muted) = if let Some(old) = m.srtp_audio.take() {
+        let mm = old.is_muted();
+        let sm = old.is_speaker_muted();
+        drop(old);
+        m.webrtc_mic_wanted_muted = mm;
+        (mm, sm)
+    } else {
+        (m.webrtc_mic_wanted_muted, false)
     };
-    let mic_muted = old.is_muted();
-    let spk_muted = old.is_speaker_muted();
-    drop(old);
 
     let cfg = SrtpEndpointConfig {
         local_bind_port: local_rx_port,
@@ -600,6 +661,7 @@ pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
             transport.set_speaker_muted(spk_muted);
             if let Err(e) = transport.start() {
                 error!(error = %e, "Failed to restart SRTP audio on new device");
+                ok = false;
             } else {
                 info!(
                     mic = ?m.selected_mic,
@@ -617,8 +679,16 @@ pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
                 m.srtp_audio = Some(transport);
             }
         }
-        Err(e) => error!(error = %e, "Failed to re-init SRTP audio on new device"),
+        Err(e) => {
+            error!(error = %e, "Failed to re-init SRTP audio on new device");
+            ok = false;
+        }
     }
+    ok
+}
+
+pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
+    let _ = hot_switch_audio_devices_selective(m, true, true);
 }
 
 /// Hot-switches the active live webcam sender (SRTP or WebRTC/LiveKit) to the newly chosen

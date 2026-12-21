@@ -70,6 +70,9 @@ pub struct MockCmsConfig {
     pub turn_servers: Vec<Value>,
     /// If `true`, mark the joining participant as a non-guest CMS host with full moderation rights.
     pub join_as_host: bool,
+    /// If `Some(ms)`, move an already-connected participant into the lobby (`awaitingActivation: true`)
+    /// and re-admit them (`awaitingActivation: false`) 250 ms later while media is active.
+    pub mid_call_lobby_after_ms: Option<u64>,
     /// Optional custom WebRTC SDP offer -> answer handler (for real `str0m` loopback).
     pub offer_handler: Option<OfferAnswerHandler>,
 }
@@ -542,6 +545,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
         });
     }
 
+    let mut lobby_cycle_spawned = false;
     loop {
         tokio::select! {
             Some((path, data)) = timer_rx.recv() => {
@@ -631,6 +635,37 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
                             }),
                         )
                         .await;
+
+                        if let Some(lobby_ms) = state.cfg.mid_call_lobby_after_ms
+                            && !lobby_cycle_spawned
+                        {
+                            lobby_cycle_spawned = true;
+                            let tx = timer_tx.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(lobby_ms)).await;
+                                let _ = tx
+                                    .send((
+                                        "/api/call/participation/status",
+                                        json!({
+                                            "audioRemotelyBlocked": false,
+                                            "videoRemotelyBlocked": false,
+                                            "awaitingActivation": true
+                                        }),
+                                    ))
+                                    .await;
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                let _ = tx
+                                    .send((
+                                        "/api/call/participation/status",
+                                        json!({
+                                            "audioRemotelyBlocked": false,
+                                            "videoRemotelyBlocked": false,
+                                            "awaitingActivation": false
+                                        }),
+                                    ))
+                                    .await;
+                            });
+                        }
                     }
                     ("POST", "/api/call/streams/selection") => {
                         if let Some(d) = data {

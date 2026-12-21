@@ -32,6 +32,21 @@ pub struct LiveKitMockConfig {
     /// Optional timed sequence of `SubscribedQualityUpdate` frames emitted for the published
     /// camera track once its Publisher SDP Offer is received.
     pub subscribed_quality_script: Vec<(Duration, Vec<(crate::LiveKitVideoQuality, bool)>)>,
+    /// Optional Subscriber SDP offer pushed immediately after `JoinResponse` on connection #0.
+    pub initial_subscriber_offer_sdp: Option<String>,
+    /// When true, rejects `?reconnect=1` resume attempts with HTTP 410 so the client falls back
+    /// to a fresh full rejoin (`LiveKitEvent::Reconnected { full_rejoin: true }`).
+    pub reject_reconnect_resume: bool,
+    /// Optional replacement `other_participants` advertised in `JoinResponse` on reconnect (`conn_num > 0`).
+    pub post_rejoin_participants: Option<Vec<(String, String)>>,
+    /// When true, sends a WebSocket `Ping` frame before `JoinResponse` on reconnect (`conn_num > 0`).
+    pub send_ping_before_rejoin: bool,
+    /// When true, sends terminal `SignalResponse::Leave(can_reconnect=false)` + closes WS without
+    /// sending `JoinResponse` on reconnect (`conn_num > 0`).
+    pub leave_before_rejoin_join: bool,
+    /// When true, returns a malformed SDP answer to Publisher Offers on reconnect (`conn_num > 0`)
+    /// so `rebuild_publisher_media()` fails deterministically.
+    pub fail_publisher_offer_after_rejoin: bool,
 }
 
 impl Default for LiveKitMockConfig {
@@ -45,6 +60,12 @@ impl Default for LiveKitMockConfig {
             turn_servers: Vec::new(),
             interrupt_screenshare_and_mute_after: None,
             subscribed_quality_script: Vec::new(),
+            initial_subscriber_offer_sdp: None,
+            reject_reconnect_resume: false,
+            post_rejoin_participants: None,
+            send_ping_before_rejoin: false,
+            leave_before_rejoin_join: false,
+            fail_publisher_offer_after_rejoin: false,
         }
     }
 }
@@ -135,18 +156,30 @@ pub async fn start_livekit_mock_server(
 
 async fn livekit_rtc_ws(
     ws: WebSocketUpgrade,
+    uri: axum::http::Uri,
     State(shared): State<Arc<MockShared>>,
 ) -> impl IntoResponse {
+    if shared.cfg.reject_reconnect_resume && uri.query().is_some_and(|q| q.contains("reconnect=1"))
+    {
+        return axum::http::StatusCode::GONE.into_response();
+    }
     let conn_num = shared.connections.fetch_add(1, Ordering::Relaxed);
     ws.on_upgrade(move |socket| handle_livekit_socket(socket, shared, conn_num))
+        .into_response()
 }
 
 async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_num: usize) {
     let cfg = &shared.cfg;
     let (mut sink, mut stream) = socket.split();
 
-    let other_participants: Vec<lk::ParticipantInfo> = cfg
-        .remote_participants
+    let active_roster = if conn_num > 0 {
+        cfg.post_rejoin_participants
+            .as_ref()
+            .unwrap_or(&cfg.remote_participants)
+    } else {
+        &cfg.remote_participants
+    };
+    let other_participants: Vec<lk::ParticipantInfo> = active_roster
         .iter()
         .map(|(sid, name)| lk::ParticipantInfo {
             sid: sid.clone(),
@@ -190,20 +223,7 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
             ..Default::default()
         })),
     };
-    let _ = sink
-        .send(WsMessage::Binary(join_resp.encode_to_vec().into()))
-        .await;
-
-    if conn_num == 0
-        && let Some(delay) = cfg.drop_first_connection_after
-    {
-        tokio::time::sleep(delay).await;
-        let _ = sink.close().await;
-        return;
-    }
-
-    if let Some(delay) = cfg.server_kick_after {
-        tokio::time::sleep(delay).await;
+    if conn_num > 0 && cfg.leave_before_rejoin_join {
         let leave = lk::SignalResponse {
             message: Some(lk::signal_response::Message::Leave(lk::LeaveRequest {
                 can_reconnect: false,
@@ -219,11 +239,87 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
         return;
     }
 
+    if conn_num > 0 && cfg.send_ping_before_rejoin {
+        let _ = sink.send(WsMessage::Ping(vec![1, 2, 3].into())).await;
+    }
+
+    let _ = sink
+        .send(WsMessage::Binary(join_resp.encode_to_vec().into()))
+        .await;
+
+    if conn_num == 0
+        && let Some(ref sdp) = cfg.initial_subscriber_offer_sdp
+    {
+        let offer_resp = lk::SignalResponse {
+            message: Some(lk::signal_response::Message::Offer(
+                lk::SessionDescription {
+                    r#type: "offer".into(),
+                    sdp: sdp.clone(),
+                    id: 1,
+                    mid_to_track_id: Default::default(),
+                },
+            )),
+        };
+        let _ = sink
+            .send(WsMessage::Binary(offer_resp.encode_to_vec().into()))
+            .await;
+    }
+
+    let drop_sleep = if conn_num == 0 {
+        cfg.drop_first_connection_after
+            .map(|d| Box::pin(tokio::time::sleep(d)))
+    } else {
+        None
+    };
+    let mut drop_sleep = drop_sleep;
+
+    let kick_sleep = cfg
+        .server_kick_after
+        .map(|d| Box::pin(tokio::time::sleep(d)));
+    let mut kick_sleep = kick_sleep;
+
     let mut track_seq = 0u32;
     let mut audio_sid: Option<String> = None;
     let mut cam_sid: Option<String> = None;
     let mut pending_ss_sid: Option<String> = None;
-    while let Some(Ok(msg)) = stream.next().await {
+    loop {
+        let next_msg = tokio::select! {
+            msg = stream.next() => msg,
+            _ = async {
+                if let Some(ref mut s) = drop_sleep {
+                    s.as_mut().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let _ = sink.close().await;
+                return;
+            }
+            _ = async {
+                if let Some(ref mut s) = kick_sleep {
+                    s.as_mut().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let leave = lk::SignalResponse {
+                    message: Some(lk::signal_response::Message::Leave(lk::LeaveRequest {
+                        can_reconnect: false,
+                        reason: lk::DisconnectReason::ParticipantRemoved as i32,
+                        action: lk::leave_request::Action::Disconnect as i32,
+                        regions: None,
+                    })),
+                };
+                let _ = sink
+                    .send(WsMessage::Binary(leave.encode_to_vec().into()))
+                    .await;
+                let _ = sink.close().await;
+                return;
+            }
+        };
+        let Some(Ok(msg)) = next_msg else {
+            break;
+        };
         let WsMessage::Binary(bin) = msg else {
             continue;
         };
@@ -278,7 +374,11 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
             }
             lk::signal_request::Message::Offer(offer) => {
                 shared.received_offers.lock().await.push(offer.sdp.clone());
-                let answer_sdp = build_mock_sdp_answer(&offer.sdp);
+                let answer_sdp = if conn_num > 0 && cfg.fail_publisher_offer_after_rejoin {
+                    "v=0\r\ninvalid".to_string()
+                } else {
+                    build_mock_sdp_answer(&offer.sdp)
+                };
                 let resp = lk::SignalResponse {
                     message: Some(lk::signal_response::Message::Answer(
                         lk::SessionDescription {

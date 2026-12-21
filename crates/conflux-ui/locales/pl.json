@@ -111,6 +111,7 @@
   "settings.tab_breakouts": "Pokoje",
   "settings.language": "Język",
   "settings.language_auto": "Domyślny systemowy",
+  "settings.device_default": "Domyślne systemowe",
   "settings.language_restart_hint": "Uruchom ponownie Conflux, aby zastosować język w całej aplikacji.",
   "settings.noise_suppression": "Tłumienie szumów",
   "settings.ns_ai_studio": "AI — Studio (DeepFilterNet3)",

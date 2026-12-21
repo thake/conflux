@@ -102,6 +102,7 @@ pub(crate) fn sync_chat_recipient_dropdown(
     dd: &gtk4::DropDown,
     recipients_slot: &ChatRecipientList,
     roster: &[(String, String)],
+    preserve_departed: bool,
 ) {
     let prev_sel = {
         let idx = dd.selected() as usize;
@@ -118,9 +119,9 @@ pub(crate) fn sync_chat_recipient_dropdown(
             .position(|(id, _)| id.as_deref() == Some(pid))
         {
             pos
-        } else if !roster.is_empty() && pid != DEPARTED_RECIPIENT_SENTINEL {
+        } else if preserve_departed && pid != DEPARTED_RECIPIENT_SENTINEL {
             // Privacy guard: never silently switch a private DM back to "Everyone (Public)"
-            // when the recipient disconnects! Insert an explicit "(left)" sentinel instead.
+            // when the recipient disconnects (even in a 1-on-1 meeting)!
             let prev_name = prev_sel
                 .as_ref()
                 .map(|(_, n)| n.as_str())
@@ -130,7 +131,7 @@ pub(crate) fn sync_chat_recipient_dropdown(
                 format!("{prev_name} (left — choose recipient)"),
             ));
             entries.len() - 1
-        } else if pid == DEPARTED_RECIPIENT_SENTINEL && !roster.is_empty() {
+        } else if preserve_departed && pid == DEPARTED_RECIPIENT_SENTINEL {
             if let Some((_, prev_lbl)) = prev_sel {
                 entries.push((Some(DEPARTED_RECIPIENT_SENTINEL.to_string()), prev_lbl));
                 entries.len() - 1
@@ -153,8 +154,10 @@ pub(crate) fn attach_moderator_menu(
     row_widget: &GtkBox,
     user_id: &str,
     in_lobby: bool,
+    can_assign_presenter: bool,
     backend_slot: &Arc<Mutex<Option<Box<dyn MeetingBackend>>>>,
     rt: &Arc<tokio::runtime::Runtime>,
+    ui_tx: &async_channel::Sender<crate::state::UiMsg>,
 ) {
     let pop = gtk4::Popover::builder()
         .position(gtk4::PositionType::Left)
@@ -176,26 +179,34 @@ pub(crate) fn attach_moderator_menu(
             let rt_c = Arc::clone(rt);
             let uid = user_id.to_string();
             let pop_c = pop.clone();
+            let tx_c = ui_tx.clone();
             b.connect_clicked(move |_| {
                 pop_c.popdown();
                 let bs2 = Arc::clone(&bs);
                 let uid2 = uid.clone();
+                let tx2 = tx_c.clone();
                 rt_c.spawn(async move {
                     if let Some(backend) = bs2.lock().await.as_ref()
                         && let Some(m) = backend.moderation()
+                        && let Err(e) = m.admit_guest(&uid2, allow).await
                     {
-                        let _ = m.admit_guest(&uid2, allow).await;
+                        let _ = tx2
+                            .send(crate::state::UiMsg::ActionErrorToast(format!(
+                                "{label} failed: {e}"
+                            )))
+                            .await;
                     }
                 });
             });
             vbox.append(&b);
         }
     } else {
-        for (label, action) in [
-            ("Mute", 0u8),
-            ("Make Presenter", 1u8),
-            ("Remove from Meeting", 2u8),
-        ] {
+        let mut actions: Vec<(&str, u8)> = vec![("Mute", 0u8)];
+        if can_assign_presenter {
+            actions.push(("Make Presenter", 1u8));
+        }
+        actions.push(("Remove from Meeting", 2u8));
+        for (label, action) in actions {
             let b = Button::with_label(label);
             if action == 2 {
                 b.add_css_class("destructive-action");
@@ -204,19 +215,28 @@ pub(crate) fn attach_moderator_menu(
             let rt_c = Arc::clone(rt);
             let uid = user_id.to_string();
             let pop_c = pop.clone();
+            let tx_c = ui_tx.clone();
             b.connect_clicked(move |_| {
                 pop_c.popdown();
                 let bs2 = Arc::clone(&bs);
                 let uid2 = uid.clone();
+                let tx2 = tx_c.clone();
                 rt_c.spawn(async move {
                     if let Some(backend) = bs2.lock().await.as_ref()
                         && let Some(m) = backend.moderation()
                     {
-                        let _ = match action {
+                        let res = match action {
                             0 => m.mute_participant(&uid2, true).await,
                             1 => m.assign_presenter(&uid2).await,
                             _ => m.kick_participant(&uid2).await,
                         };
+                        if let Err(e) = res {
+                            let _ = tx2
+                                .send(crate::state::UiMsg::ActionErrorToast(format!(
+                                    "{label} failed: {e}"
+                                )))
+                                .await;
+                        }
                     }
                 });
             });

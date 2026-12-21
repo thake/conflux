@@ -111,6 +111,7 @@
   "settings.tab_breakouts": "Gruppenräume",
   "settings.language": "Sprache",
   "settings.language_auto": "Systemstandard",
+  "settings.device_default": "Systemstandard",
   "settings.language_restart_hint": "Starten Sie Conflux neu, um die gewählte Sprache überall anzuwenden.",
   "settings.noise_suppression": "Rauschunterdrückung",
   "settings.ns_ai_studio": "KI — Studio (DeepFilterNet3)",

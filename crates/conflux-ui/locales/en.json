@@ -111,6 +111,7 @@
   "settings.tab_breakouts": "Breakouts",
   "settings.language": "Language",
   "settings.language_auto": "System Default",
+  "settings.device_default": "System Default",
   "settings.language_restart_hint": "Restart Conflux to apply the selected language everywhere.",
   "settings.noise_suppression": "Noise Suppression",
   "settings.ns_ai_studio": "AI — Studio (DeepFilterNet3)",

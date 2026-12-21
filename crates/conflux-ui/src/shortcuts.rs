@@ -195,17 +195,21 @@ pub fn format_binding(key: gdk::Key, mods: gdk::ModifierType) -> Option<String> 
     Some(parts.join("+"))
 }
 
+fn normalize_event_key(key: gdk::Key) -> gdk::Key {
+    match key {
+        gdk::Key::ISO_Left_Tab => gdk::Key::Tab,
+        gdk::Key::KP_Enter => gdk::Key::Return,
+        other => other.to_lower(),
+    }
+}
+
 /// Matches a GTK key event `(key, mods)` against a configured binding string.
 pub fn matches_binding(binding_str: &str, key: gdk::Key, mods: gdk::ModifierType) -> bool {
     let Some(expected) = parse_binding(binding_str) else {
         return false;
     };
     let actual_mods = normalize_mods(mods);
-    let actual_key = if key == gdk::Key::ISO_Left_Tab {
-        gdk::Key::Tab
-    } else {
-        key.to_lower()
-    };
+    let actual_key = normalize_event_key(key);
     actual_mods == expected.mods && actual_key == expected.key
 }
 
@@ -215,7 +219,7 @@ pub fn matches_key_only(binding_str: &str, key: gdk::Key) -> bool {
     let Some(expected) = parse_binding(binding_str) else {
         return false;
     };
-    key.to_lower() == expected.key
+    normalize_event_key(key) == expected.key
 }
 
 /// Assigns `new_binding` to `action`, clearing any conflicting action that previously held the
@@ -302,5 +306,20 @@ mod tests {
         assert_eq!(conflict, Some(ShortcutAction::ToggleMic));
         assert_eq!(cfg.toggle_camera, "Ctrl+D");
         assert!(cfg.toggle_mic.is_empty());
+    }
+
+    #[test]
+    fn kp_enter_matches_enter_binding_and_key_only() {
+        let formatted = format_binding(gdk::Key::KP_Enter, gdk::ModifierType::empty())
+            .expect("format KP_Enter");
+        assert_eq!(formatted, "Enter");
+        assert!(
+            matches_binding(&formatted, gdk::Key::KP_Enter, gdk::ModifierType::empty()),
+            "R3.8: KP_Enter formatted as 'Enter' must match matches_binding"
+        );
+        assert!(
+            matches_key_only(&formatted, gdk::Key::KP_Enter),
+            "R3.8: KP_Enter formatted as 'Enter' must match matches_key_only for PTT release"
+        );
     }
 }

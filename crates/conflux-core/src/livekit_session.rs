@@ -61,6 +61,7 @@ pub struct LiveKitSession {
     pending_pub_candidates: Arc<Mutex<Vec<String>>>,
     pending_sub_candidates: Arc<Mutex<Vec<String>>>,
     track_labels: Arc<RwLock<HashMap<String, String>>>,
+    participant_labels: Arc<RwLock<HashMap<String, String>>>,
     mid_labels: Arc<RwLock<HashMap<String, String>>>,
     track_to_mid: Arc<Mutex<HashMap<String, String>>>,
     mid_to_track_sid: Arc<Mutex<HashMap<String, String>>>,
@@ -101,6 +102,8 @@ impl LiveKitSession {
         let (inbound_data_tx, _) = broadcast::channel::<LiveKitDataMessage>(128);
         let track_labels: Arc<RwLock<HashMap<String, String>>> =
             Arc::new(RwLock::new(HashMap::new()));
+        let participant_labels: Arc<RwLock<HashMap<String, String>>> =
+            Arc::new(RwLock::new(HashMap::new()));
         let mid_labels: Arc<RwLock<HashMap<String, String>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let track_to_mid: Arc<Mutex<HashMap<String, String>>> =
@@ -122,16 +125,19 @@ impl LiveKitSession {
         let active_audio_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         {
             let mut tl = track_labels.write().await;
+            let mut pl = participant_labels.write().await;
             let mut pvt = participant_video_tracks.lock().await;
             let mut pat = participant_audio_tracks.lock().await;
             for p in &join_info.other_participants {
+                let display_lbl = effective_participant_label(&p.name, &p.identity, &p.sid);
+                pl.insert(p.sid.clone(), display_lbl.clone());
                 let v_entry = pvt.entry(p.sid.clone()).or_default();
                 let a_entry = pat.entry(p.sid.clone()).or_default();
                 for t in &p.tracks {
                     let lbl = if t.source == LiveKitTrackSource::ScreenShare {
-                        format!("{} (Screen Share)", p.name)
+                        format!("{display_lbl} (Screen Share)")
                     } else {
-                        p.name.clone()
+                        display_lbl.clone()
                     };
                     tl.insert(t.sid.clone(), lbl);
                     match t.kind {
@@ -156,6 +162,7 @@ impl LiveKitSession {
         let inbound_tx_bg = inbound_media_tx.clone();
         let inbound_data_bg = inbound_data_tx.clone();
         let track_labels_bg = Arc::clone(&track_labels);
+        let participant_labels_bg = Arc::clone(&participant_labels);
         let mid_labels_bg = Arc::clone(&mid_labels);
         let track_to_mid_bg = Arc::clone(&track_to_mid);
         let mid_to_track_bg = Arc::clone(&mid_to_track_sid);
@@ -183,6 +190,7 @@ impl LiveKitSession {
                         let mut audio_ended_to_emit: Vec<String> = Vec::new();
                         {
                             let mut tl = track_labels_bg.write().await;
+                            let mut pl = participant_labels_bg.write().await;
                             let mut ml = mid_labels_bg.write().await;
                             let mut t2m = track_to_mid_bg.lock().await;
                             let mut m2t = mid_to_track_bg.lock().await;
@@ -194,11 +202,14 @@ impl LiveKitSession {
                             let mut active_a = active_audio_bg.lock().await;
                             let mut current_video_sids = HashSet::new();
                             let mut current_audio_sids = HashSet::new();
+                            let display_lbl =
+                                effective_participant_label(&p.name, &p.identity, &p.sid);
+                            pl.insert(p.sid.clone(), display_lbl.clone());
                             for t in &p.tracks {
                                 let lbl = if t.source == LiveKitTrackSource::ScreenShare {
-                                    format!("{} (Screen Share)", p.name)
+                                    format!("{display_lbl} (Screen Share)")
                                 } else {
-                                    p.name.clone()
+                                    display_lbl.clone()
                                 };
                                 tl.insert(t.sid.clone(), lbl.clone());
                                 if let Some(mid) = t2m.get(&t.sid) {
@@ -309,6 +320,10 @@ impl LiveKitSession {
                         // Parse active & inactive video AND audio mids from LiveKit's Subscriber SDP offer
                         let (parsed_video, inactive_video, parsed_audio, inactive_audio) =
                             parse_livekit_mids(&sdp);
+                        let parsed_v_mids: std::collections::HashSet<String> =
+                            parsed_video.iter().map(|(m, _)| m.clone()).collect();
+                        let parsed_a_mids: std::collections::HashSet<String> =
+                            parsed_audio.iter().map(|(m, _)| m.clone()).collect();
                         let mut newly_added_tracks: Vec<(String, String)> = Vec::new();
                         {
                             let tl = track_labels_bg.read().await;
@@ -320,6 +335,18 @@ impl LiveKitSession {
                             let mut active_v = active_mids_bg.lock().await;
                             let mut active_a = active_audio_bg.lock().await;
                             for (mid, track_id) in parsed_video {
+                                // If an existing mid is reassigned to a different track_id, emit
+                                // `video_ended` first so the UI recreates the tile with the new label.
+                                if let Some(prev_tid) = m2t.get(&mid)
+                                    && prev_tid != &track_id
+                                    && active_v.contains(&mid)
+                                {
+                                    ml.remove(&mid);
+                                    dvp.remove(&mid);
+                                    muted_mids.remove(&mid);
+                                    let _ = inbound_tx_bg
+                                        .send(WebRtcInboundSample::video_ended(mid.clone()));
+                                }
                                 let is_new = active_v.insert(mid.clone());
                                 t2m.insert(track_id.clone(), mid.clone());
                                 m2t.insert(mid.clone(), track_id.clone());
@@ -331,6 +358,14 @@ impl LiveKitSession {
                                 }
                             }
                             for (mid, track_id) in parsed_audio {
+                                if let Some(prev_tid) = m2t.get(&mid)
+                                    && prev_tid != &track_id
+                                    && active_a.contains(&mid)
+                                {
+                                    ml.remove(&mid);
+                                    let _ = inbound_tx_bg
+                                        .send(WebRtcInboundSample::audio_ended(mid.clone()));
+                                }
                                 active_a.insert(mid.clone());
                                 t2m.insert(track_id.clone(), mid.clone());
                                 m2t.insert(mid.clone(), track_id.clone());
@@ -361,6 +396,7 @@ impl LiveKitSession {
                         }
 
                         let mut guard = sub_bg.lock().await;
+                        let mut recreated_sub = false;
                         let reoffer_attempt = if let Some(existing) = guard.as_ref() {
                             match existing.accept_reoffer(&sdp).await {
                                 Ok(ans) => Some(Ok(ans)),
@@ -372,12 +408,49 @@ impl LiveKitSession {
                                     if let Some(old) = guard.take() {
                                         old.stop();
                                     }
+                                    recreated_sub = true;
                                     None
                                 }
                             }
                         } else {
                             None
                         };
+                        if recreated_sub {
+                            // Emit ended tombstones for any stale mids absent from the fresh Subscriber offer.
+                            let mut ml = mid_labels_bg.write().await;
+                            let mut t2m = track_to_mid_bg.lock().await;
+                            let mut m2t = mid_to_track_bg.lock().await;
+                            let mut dvp = desired_vp_bg.lock().await;
+                            let mut muted_mids = muted_mids_bg.lock().await;
+                            let mut active_v = active_mids_bg.lock().await;
+                            let mut active_a = active_audio_bg.lock().await;
+                            let stale_v: Vec<String> = active_v
+                                .iter()
+                                .filter(|m| !parsed_v_mids.contains(*m))
+                                .cloned()
+                                .collect();
+                            for mid in stale_v {
+                                active_v.remove(&mid);
+                                ml.remove(&mid);
+                                m2t.remove(&mid);
+                                dvp.remove(&mid);
+                                muted_mids.remove(&mid);
+                                t2m.retain(|_, m| m != &mid);
+                                let _ = inbound_tx_bg.send(WebRtcInboundSample::video_ended(mid));
+                            }
+                            let stale_a: Vec<String> = active_a
+                                .iter()
+                                .filter(|m| !parsed_a_mids.contains(*m))
+                                .cloned()
+                                .collect();
+                            for mid in stale_a {
+                                active_a.remove(&mid);
+                                ml.remove(&mid);
+                                m2t.remove(&mid);
+                                t2m.retain(|_, m| m != &mid);
+                                let _ = inbound_tx_bg.send(WebRtcInboundSample::audio_ended(mid));
+                            }
+                        }
                         let answer_res = if let Some(res) = reoffer_attempt {
                             res
                         } else {
@@ -547,6 +620,29 @@ impl LiveKitSession {
                             }
                         }
                     }
+                    LiveKitEvent::Reconnected { full_rejoin } => {
+                        if full_rejoin {
+                            if let Some(old_sub) = sub_bg.lock().await.take() {
+                                old_sub.stop();
+                            }
+                            pending_sub_bg.lock().await.clear();
+                            let stale_v: Vec<String> =
+                                active_mids_bg.lock().await.drain().collect();
+                            let stale_a: Vec<String> =
+                                active_audio_bg.lock().await.drain().collect();
+                            mid_labels_bg.write().await.clear();
+                            track_to_mid_bg.lock().await.clear();
+                            mid_to_track_bg.lock().await.clear();
+                            desired_vp_bg.lock().await.clear();
+                            muted_mids_bg.lock().await.clear();
+                            for mid in stale_v {
+                                let _ = inbound_tx_bg.send(WebRtcInboundSample::video_ended(mid));
+                            }
+                            for mid in stale_a {
+                                let _ = inbound_tx_bg.send(WebRtcInboundSample::audio_ended(mid));
+                            }
+                        }
+                    }
                     LiveKitEvent::Disconnected { reason } => {
                         debug!(%reason, "LiveKit session disconnected");
                         pending_pub_bg.lock().await.clear();
@@ -579,6 +675,7 @@ impl LiveKitSession {
             pending_pub_candidates,
             pending_sub_candidates,
             track_labels,
+            participant_labels,
             mid_labels,
             track_to_mid,
             mid_to_track_sid,
@@ -605,11 +702,28 @@ impl LiveKitSession {
         })
     }
 
+    /// Resolves a LiveKit participant SID (from `SpeakersChanged`) to the display name or identity
+    /// so UI active-speaker highlighting matches BBB 4.0 and MatrixRTC roster entries.
+    pub async fn resolve_speaker_key(&self, sid: &str) -> String {
+        self.participant_labels
+            .read()
+            .await
+            .get(sid)
+            .cloned()
+            .unwrap_or_else(|| sid.to_string())
+    }
+
     /// Evaluates the Publisher PeerConnection's ICE/UDP health using the shared protocol-independent
     /// watchdog so LiveKit & BBB 4.0 recover from ICE drops / UDP blackouts automatically.
     pub async fn publisher_health_decision(&self) -> MediaHealthDecision {
         let pub_guard = self.publisher.lock().await;
         let Some(handle) = pub_guard.as_ref() else {
+            drop(pub_guard);
+            if self.last_publish_params.lock().await.is_some() {
+                return MediaHealthDecision::NeedRebuild {
+                    reason: "LiveKit publisher offline after previous reconnect failure",
+                };
+            }
             return MediaHealthDecision::Healthy;
         };
         let mut since = self.pub_ice_disc_since.lock().await;
@@ -1578,4 +1692,144 @@ fn parse_livekit_mids(
         &mut inactive_audio,
     );
     (active_video, inactive_video, active_audio, inactive_audio)
+}
+
+fn effective_participant_label(name: &str, identity: &str, sid: &str) -> String {
+    let n = name.trim();
+    if !n.is_empty() {
+        return n.to_string();
+    }
+    let id = identity.trim();
+    if !id.is_empty() {
+        return id.to_string();
+    }
+    sid.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn livekit_track_label_falls_back_to_identity_when_name_empty() {
+        assert_eq!(
+            effective_participant_label("Ada Lovelace", "@ada:matrix.org", "PA_1"),
+            "Ada Lovelace"
+        );
+        assert_eq!(
+            effective_participant_label("  ", "@ada:matrix.org", "PA_1"),
+            "@ada:matrix.org"
+        );
+        assert_eq!(effective_participant_label("", "", "PA_1"), "PA_1");
+    }
+
+    #[tokio::test]
+    async fn livekit_full_rejoin_emits_video_ended_for_stale_subscriber_mids() {
+        use conflux_livekit::{LiveKitMockConfig, start_livekit_mock_server};
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::time::Duration;
+
+        let sub_offer_sdp = "\
+v=0\r\n\
+o=- 1 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=rtcp:9 IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:lksub1\r\n\
+a=ice-pwd:lksubpassword1234567890\r\n\
+a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:96 VP8/90000\r\n\
+a=msid:PA_alice TR_V_alice\r\n\
+a=ssrc:12345 cname:alice\r\n\
+a=candidate:1 1 udp 2130706431 127.0.0.1 12345 typ host\r\n";
+
+        let server = start_livekit_mock_server(
+            "127.0.0.1:0".parse().unwrap(),
+            LiveKitMockConfig {
+                initial_subscriber_offer_sdp: Some(sub_offer_sdp.into()),
+                drop_first_connection_after: Some(Duration::from_millis(250)),
+                reject_reconnect_resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start LiveKit mock server");
+
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let session = LiveKitSession::connect(
+            &server.ws_url(),
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsay1yMTE0In0.sig",
+            bind_addr,
+        )
+        .await
+        .expect("connect LiveKitSession");
+        let mut media_rx = session.subscribe_inbound_media();
+
+        // Wait for connection #0 drop -> full_rejoin reconnect on connection #1
+        let mut saw_ended = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(sample)) =
+                tokio::time::timeout(Duration::from_millis(120), media_rx.recv()).await
+                && sample.mid == "0"
+                && sample.ended
+            {
+                saw_ended = true;
+                break;
+            }
+        }
+        assert!(
+            saw_ended,
+            "R11.4: LiveKit full_rejoin must emit video_ended('0') for stale Subscriber PC mids"
+        );
+
+        session.close().await;
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn publisher_health_decision_requests_rebuild_when_publisher_none_with_publish_params() {
+        use conflux_livekit::{LiveKitMockConfig, start_livekit_mock_server};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let server =
+            start_livekit_mock_server("127.0.0.1:0".parse().unwrap(), LiveKitMockConfig::default())
+                .await
+                .expect("start LiveKit mock server");
+
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let session = LiveKitSession::connect(
+            &server.ws_url(),
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsay1yMTUxIn0.sig",
+            bind_addr,
+        )
+        .await
+        .expect("connect LiveKitSession");
+
+        session
+            .publish_audio_and_video("cam", 640, 480, bind_addr)
+            .await
+            .expect("initial publish");
+        // Simulate a transient failed `rebuild_publisher_media`: publisher detached/taken while
+        // `last_publish_params` remains `Some(...)`.
+        if let Some(old) = session.publisher.lock().await.take() {
+            old.stop();
+        }
+
+        let decision = session.publisher_health_decision().await;
+        assert!(
+            matches!(decision, MediaHealthDecision::NeedRebuild { .. }),
+            "R15.1: publisher_health_decision must return NeedRebuild when publisher is None but last_publish_params is Some (got {decision:?})"
+        );
+
+        session.close().await;
+        server.shutdown();
+    }
 }

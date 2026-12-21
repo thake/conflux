@@ -1127,18 +1127,20 @@ impl WebRtcPeer {
         // (supports RFC 8853 dual-direction lines such as `a=simulcast:recv r1 send q;h;f`).
         let mut initial_simulcast_rids: Vec<String> = Vec::new();
         let mut initial_video_mid: Option<Mid> = None;
+        let mut initial_screen_video_mid: Option<Mid> = None;
         let mut in_video_section = false;
         for l in answer_sdp.lines() {
             let t = l.trim();
             if let Some(m) = t.strip_prefix("m=") {
                 in_video_section = m.starts_with("video ");
-            } else if in_video_section
-                && initial_video_mid.is_none()
-                && let Some(mid_str) = t.strip_prefix("a=mid:")
-            {
+            } else if in_video_section && let Some(mid_str) = t.strip_prefix("a=mid:") {
                 let trimmed = mid_str.trim();
                 if !trimmed.is_empty() {
-                    initial_video_mid = Some(Mid::from(trimmed));
+                    if initial_video_mid.is_none() {
+                        initial_video_mid = Some(Mid::from(trimmed));
+                    } else if initial_screen_video_mid.is_none() {
+                        initial_screen_video_mid = Some(Mid::from(trimmed));
+                    }
                 }
             } else if let Some(rest) = t.strip_prefix("a=simulcast:") {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
@@ -1167,7 +1169,7 @@ impl WebRtcPeer {
             audio_mid: None,
             screen_audio_mid: None,
             video_mid: initial_video_mid,
-            screen_video_mid: None,
+            screen_video_mid: initial_screen_video_mid,
             keyframe_flag: Arc::new(AtomicBool::new(false)),
             screen_keyframe_flag: Arc::new(AtomicBool::new(false)),
             bwe_enabled,

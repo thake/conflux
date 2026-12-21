@@ -100,6 +100,9 @@ pub enum JitsiEvent {
     PollUpdated(Option<JitsiPoll>),
     BreakoutRoomsUpdated(Vec<JitsiBreakoutRoom>),
     LocalAudioMuted(bool),
+    RoleChanged {
+        is_moderator: bool,
+    },
     Error(String),
 }
 
@@ -114,11 +117,14 @@ pub struct JitsiServerConfig {
 
 struct ActiveJitsiConn {
     ws_tx: mpsc::Sender<String>,
+    leaving: Arc<std::sync::atomic::AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for ActiveJitsiConn {
     fn drop(&mut self) {
+        self.leaving
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.task.abort();
     }
 }
@@ -414,6 +420,8 @@ impl JitsiClient {
 
         let (mut sink, mut stream) = ws_stream.split();
         let (ws_tx, mut ws_rx) = mpsc::channel::<String>(128);
+        let leaving = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let leaving_bg = Arc::clone(&leaving);
 
         let domain = cfg.domain.clone();
         let events_tx = self.events_tx.clone();
@@ -431,6 +439,9 @@ impl JitsiClient {
             let mut authed = false;
             let mut bound = false;
             let mut joined_muc = false;
+            let mut connected_emitted = false;
+            let mut last_is_moderator: Option<bool> = None;
+            let mut terminal_state_sent = false;
             let mut ping_iv = tokio::time::interval(std::time::Duration::from_secs(20));
             ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ping_iv.tick().await;
@@ -504,6 +515,7 @@ impl JitsiClient {
                             "failure" => {
                                 let _ = events_tx.send(JitsiEvent::Error("Jitsi XMPP SASL authentication failed".into()));
                                 let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Failed("SASL auth failed".into())));
+                                terminal_state_sent = true;
                                 break;
                             }
                             "iq" => {
@@ -537,11 +549,24 @@ impl JitsiClient {
 
                                 // 1a. Jicofo confirmed conference allocation -> join XEP-0045 MUC now
                                 if iq_type == "result" && iq_id == "conf-1" && !joined_muc {
-                                    let (rjid, dname, lnick) = {
+                                    let (rjid, dname, lnick, room_pw) = {
                                         let s = shared.read().await;
-                                        (s.room_jid.clone(), s.display_name.clone(), s.local_nick.clone())
+                                        (
+                                            s.room_jid.clone(),
+                                            s.display_name.clone(),
+                                            s.local_nick.clone(),
+                                            s.url.as_ref().and_then(|u| u.password.clone()),
+                                        )
                                     };
-                                    let pres = build_muc_presence(&rjid, &lnick, &dname, true, true, None);
+                                    let pres = build_muc_presence_with_password(
+                                        &rjid,
+                                        &lnick,
+                                        &dname,
+                                        true,
+                                        true,
+                                        None,
+                                        room_pw.as_deref(),
+                                    );
                                     let _ = ws_tx_bg.send(pres).await;
                                     joined_muc = true;
                                     continue;
@@ -558,7 +583,8 @@ impl JitsiClient {
                                     let _ = events_tx.send(JitsiEvent::StateChanged(
                                         JitsiState::Failed(err_msg),
                                     ));
-                                    continue;
+                                    terminal_state_sent = true;
+                                    break;
                                 }
 
                                 // 2. Respond to server ping IQs
@@ -718,13 +744,25 @@ impl JitsiClient {
                                             s.display_name.clone()
                                         };
                                         info!(lobby = %ljid, "Jitsi Prosody Lobby required; entering waiting room");
+                                        connected_emitted = false;
                                         let pres = build_muc_presence(&ljid, &lnick, &dname, true, true, None);
                                         let _ = ws_tx_bg.send(pres).await;
                                         let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::InLobby));
                                     } else {
+                                        let needs_password = root.descendants().any(|n| {
+                                            n.is_element()
+                                                && n.tag_name().name() == "not-authorized"
+                                        });
+                                        let reason = if needs_password {
+                                            "Room password required (not-authorized)".into()
+                                        } else {
+                                            "Entry rejected by Jitsi room".into()
+                                        };
                                         let _ = events_tx.send(JitsiEvent::StateChanged(
-                                            JitsiState::Denied("Entry rejected by Jitsi room".into()),
+                                            JitsiState::Denied(reason),
                                         ));
+                                        terminal_state_sent = true;
+                                        break;
                                     }
                                     continue;
                                 }
@@ -751,6 +789,7 @@ impl JitsiClient {
                                                         .into(),
                                                 ),
                                             ));
+                                            terminal_state_sent = true;
                                             break;
                                         }
                                     }
@@ -768,8 +807,16 @@ impl JitsiClient {
                                     let mut s = shared.write().await;
                                     s.is_moderator = is_mod;
                                     drop(s);
-                                    if joined_muc {
-                                        let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Connected));
+                                    if joined_muc && !connected_emitted {
+                                        connected_emitted = true;
+                                        last_is_moderator = Some(is_mod);
+                                        let _ = events_tx
+                                            .send(JitsiEvent::StateChanged(JitsiState::Connected));
+                                    } else if last_is_moderator != Some(is_mod) {
+                                        last_is_moderator = Some(is_mod);
+                                        let _ = events_tx.send(JitsiEvent::RoleChanged {
+                                            is_moderator: is_mod,
+                                        });
                                     }
                                     continue;
                                 }
@@ -885,7 +932,8 @@ impl JitsiClient {
                                         let _ = events_tx.send(JitsiEvent::StateChanged(
                                             JitsiState::Denied("Host denied entry from Jitsi Lobby".into()),
                                         ));
-                                        continue;
+                                        terminal_state_sent = true;
+                                        break;
                                     }
                                 }
 
@@ -919,8 +967,17 @@ impl JitsiClient {
                                         }
                                         "new-poll" => {
                                             if let Some(poll) = parse_jitsi_new_poll(&v) {
-                                                shared.write().await.active_poll = Some(poll.clone());
-                                                let _ = events_tx.send(JitsiEvent::PollUpdated(Some(poll)));
+                                                let mut s = shared.write().await;
+                                                if s.active_poll
+                                                    .as_ref()
+                                                    .map(|p| p.id.as_str())
+                                                    != Some(poll.id.as_str())
+                                                {
+                                                    s.active_poll = Some(poll.clone());
+                                                    drop(s);
+                                                    let _ = events_tx
+                                                        .send(JitsiEvent::PollUpdated(Some(poll)));
+                                                }
                                             }
                                             continue;
                                         }
@@ -981,16 +1038,21 @@ impl JitsiClient {
                     }
                 }
             }
-            if joined_muc {
-                let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Failed(
-                    "Connection to Jitsi server lost. Please rejoin.".into(),
-                )));
-            } else {
-                let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Left));
+            if !terminal_state_sent && !leaving_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                let msg = if joined_muc {
+                    "Connection to Jitsi server lost. Please rejoin."
+                } else {
+                    "Disconnected from Jitsi server before joining the room."
+                };
+                let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Failed(msg.into())));
             }
         });
 
-        *self.conn.lock().await = Some(ActiveJitsiConn { ws_tx, task });
+        *self.conn.lock().await = Some(ActiveJitsiConn {
+            ws_tx,
+            leaving,
+            task,
+        });
         Ok(())
     }
 
@@ -1283,6 +1345,8 @@ impl JitsiClient {
 
     pub async fn leave(&self) -> Result<()> {
         if let Some(conn) = self.conn.lock().await.take() {
+            conn.leaving
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let (rjid, lnick) = {
                 let s = self.shared.read().await;
                 (s.room_jid.clone(), s.local_nick.clone())

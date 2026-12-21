@@ -250,3 +250,59 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
         .into(),
     )
 }
+
+pub(crate) const WHITEBOARD_TEX_W: f64 = 1280.0;
+pub(crate) const WHITEBOARD_TEX_H: f64 = 720.0;
+pub(crate) const WHITEBOARD_HEADER_H: f64 = 46.0;
+
+/// Maps a pointer coordinate `(px, py)` inside a `ContentFit::Contain` `gtk4::Picture` of size
+/// `(widget_w, widget_h)` displaying the rendered 1280×720 whiteboard texture (with its 46px top
+/// header bar) into normalized `[0.0, 1.0]` whiteboard canvas coordinates.
+pub(crate) fn map_widget_point_to_whiteboard(
+    px: f64,
+    py: f64,
+    widget_w: f64,
+    widget_h: f64,
+) -> (f64, f64) {
+    if widget_w <= 1.0 || widget_h <= 1.0 {
+        return (0.0, 0.0);
+    }
+    let scale = (widget_w / WHITEBOARD_TEX_W).min(widget_h / WHITEBOARD_TEX_H);
+    if scale <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let drawn_w = WHITEBOARD_TEX_W * scale;
+    let drawn_h = WHITEBOARD_TEX_H * scale;
+    let off_x = (widget_w - drawn_w) * 0.5;
+    let off_y = (widget_h - drawn_h) * 0.5;
+    let tex_x = (px - off_x) / scale;
+    let tex_y = (py - off_y) / scale;
+    let content_h = WHITEBOARD_TEX_H - WHITEBOARD_HEADER_H;
+    let nx = (tex_x / WHITEBOARD_TEX_W).clamp(0.0, 1.0);
+    let ny = ((tex_y - WHITEBOARD_HEADER_H) / content_h).clamp(0.0, 1.0);
+    (nx, ny)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whiteboard_pointer_mapping_accounts_for_contain_letterbox_and_header() {
+        let (nx, ny) = map_widget_point_to_whiteboard(640.0, 46.0, 1280.0, 720.0);
+        assert!((nx - 0.5).abs() < 1e-6);
+        assert!(ny.abs() < 1e-6, "y=46 must map to ny=0.0, got {ny}");
+
+        let (nx2, ny2) = map_widget_point_to_whiteboard(320.0, 203.0, 640.0, 720.0);
+        assert!((nx2 - 0.5).abs() < 1e-6);
+        assert!(
+            ny2.abs() < 1e-6,
+            "letterboxed top edge must map to 0.0, got {ny2}"
+        );
+        let (_, ny3) = map_widget_point_to_whiteboard(320.0, 540.0, 640.0, 720.0);
+        assert!(
+            (ny3 - 1.0).abs() < 1e-6,
+            "letterboxed bottom edge must map to 1.0, got {ny3}"
+        );
+    }
+}

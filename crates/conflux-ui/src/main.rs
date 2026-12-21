@@ -69,6 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let media_e2e_test = args.iter().any(|a| a == "--media-e2e-test");
     let bbb_e2e_test = args.iter().any(|a| a == "--bbb-e2e-test");
     let memory_safety_test = args.iter().any(|a| a == "--memory-safety-test");
+    let ux_regression_test = args.iter().any(|a| a == "--ux-regression-test");
     let snapshot_dir = args
         .windows(2)
         .find(|w| w[0] == "--snapshot-dir")
@@ -91,7 +92,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut app_builder = Application::builder().application_id("org.thake.Conflux");
-    if self_test || media_e2e_test || bbb_e2e_test || memory_safety_test || snapshot_dir.is_some() {
+    if self_test
+        || media_e2e_test
+        || bbb_e2e_test
+        || memory_safety_test
+        || ux_regression_test
+        || snapshot_dir.is_some()
+    {
         app_builder = app_builder.flags(gtk4::gio::ApplicationFlags::NON_UNIQUE);
     }
     let gtk_app = app_builder.build();
@@ -105,6 +112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !self_test
             && !media_e2e_test
             && !bbb_e2e_test
+            && !ux_regression_test
             && snapshot_dir.is_none()
             && let Some(win) = application.active_window()
         {
@@ -118,6 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             self_test,
             media_e2e_test,
             bbb_e2e_test,
+            ux_regression_test,
             snapshot_dir.clone(),
         );
     });

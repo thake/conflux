@@ -32,15 +32,51 @@ impl AppearanceMode {
     }
 }
 
+static INITIAL_GTK_PREFER_DARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn initial_gtk_prefer_dark() -> bool {
+    *INITIAL_GTK_PREFER_DARK.get_or_init(|| {
+        gtk4::Settings::default().is_some_and(|s| {
+            s.is_gtk_application_prefer_dark_theme()
+                || s.gtk_theme_name()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("dark"))
+        })
+    })
+}
+
 fn detect_system_dark() -> bool {
-    std::env::var("GTK_THEME")
-        .map(|v| v.to_ascii_lowercase().contains("dark"))
-        .unwrap_or(false)
+    let gtk_init_dark = initial_gtk_prefer_dark();
+    if let Ok(theme) = std::env::var("GTK_THEME") {
+        let lower = theme.to_ascii_lowercase();
+        if lower.contains("dark") {
+            return true;
+        }
+        if !lower.trim().is_empty() {
+            return false;
+        }
+    }
+    // Check freedesktop / GNOME desktop color-scheme preference (GNOME 42+, KDE 5.24+/6, Cosmic)
+    if let Ok(out) = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+        .output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        if s.contains("prefer-dark") {
+            return true;
+        }
+        if s.contains("prefer-light") || s.contains("default") {
+            return false;
+        }
+    }
+    gtk_init_dark
 }
 
 /// Applies the selected [`AppearanceMode`] globally to GTK4 and synchronizes `.conflux-dark` /
 /// `.conflux-light` classes on every top-level window.
 pub(crate) fn apply_appearance(mode: AppearanceMode, in_meeting: bool, windows: &[&Window]) {
+    // Capture the OS GTK dark-mode preference once BEFORE Conflux ever mutates it.
+    let _ = initial_gtk_prefer_dark();
     let use_dark = match mode {
         AppearanceMode::Auto => in_meeting || detect_system_dark(),
         AppearanceMode::Dark => true,

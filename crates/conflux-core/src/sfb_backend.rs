@@ -28,7 +28,11 @@ pub fn sfb_capabilities() -> Capabilities {
         raise_hand: false,
         reactions: false,
         polls: false,
+        poll_control: false,
+        poll_publish: false,
+        poll_cancel: false,
         moderator_controls: false,
+        assign_presenter: false,
     }
 }
 

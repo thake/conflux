@@ -429,12 +429,28 @@ impl LiveKitClient {
         let ping_secs = join_info.ping_interval_secs.clamp(5, 60);
         let intentional_leave = Arc::new(AtomicBool::new(false));
         let intentional_bg = Arc::clone(&intentional_leave);
-        let reconnect_url =
+        let mut reconnect_url =
             Self::build_reconnect_url(livekit_url, token, true, &join_info.local_sid)
                 .unwrap_or_else(|_| rtc_url.clone());
+        let livekit_url_owned = livekit_url.to_string();
+        let token_owned = token.to_string();
         let fresh_rtc_url = rtc_url.clone();
+        let mut known_participant_sids: std::collections::HashSet<String> = join_info
+            .other_participants
+            .iter()
+            .map(|p| p.sid.clone())
+            .collect();
 
         for ev in buffered_events {
+            match &ev {
+                LiveKitEvent::ParticipantUpdated(p) => {
+                    known_participant_sids.insert(p.sid.clone());
+                }
+                LiveKitEvent::ParticipantLeft { sid } => {
+                    known_participant_sids.remove(sid);
+                }
+                _ => {}
+            }
             let _ = events_tx.send(ev);
         }
 
@@ -517,8 +533,17 @@ impl LiveKitClient {
                                                 }
                                                 let evs = map_signal_events(msg, Some(&pending_bg)).await;
                                                 for ev in evs {
-                                                    if matches!(ev, LiveKitEvent::Disconnected { .. }) {
-                                                        server_requested_leave = true;
+                                                    match &ev {
+                                                        LiveKitEvent::ParticipantUpdated(p) => {
+                                                            known_participant_sids.insert(p.sid.clone());
+                                                        }
+                                                        LiveKitEvent::ParticipantLeft { sid } => {
+                                                            known_participant_sids.remove(sid);
+                                                        }
+                                                        LiveKitEvent::Disconnected { .. } => {
+                                                            server_requested_leave = true;
+                                                        }
+                                                        _ => {}
                                                     }
                                                     let _ = events_bg.send(ev);
                                                 }
@@ -585,27 +610,70 @@ impl LiveKitClient {
                             }
                         };
                     if let Ok((new_stream, _)) = conn {
-                        let (new_sink, mut new_source) = new_stream.split();
+                        let (mut new_sink, mut new_source) = new_stream.split();
+                        let mut fresh_join_info: Option<LiveKitJoinInfo> = None;
+                        let mut post_join_events: Vec<LiveKitEvent> = Vec::new();
                         if used_fresh_join {
                             // Consume the new session's initial `SignalResponse::Join` so subsequent
-                            // offers/trickle frames remain synchronized (`M3`).
+                            // offers/trickle frames remain synchronized (`M3`), and retain its fresh
+                            // participant roster & new local SID for full-rejoin reconciliation.
                             let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                                while let Some(Ok(Message::Binary(bin))) = new_source.next().await {
-                                    if let Ok(sig) = lk::SignalResponse::decode(bin.as_ref())
-                                        && let Some(msg) = sig.message
-                                    {
-                                        match msg {
-                                            lk::signal_response::Message::Join(_) => break,
-                                            other => {
-                                                for ev in map_signal_events(other, None).await {
-                                                    let _ = events_bg.send(ev);
+                                while let Some(item) = new_source.next().await {
+                                    match item {
+                                        Ok(Message::Binary(bin)) => {
+                                            if let Ok(sig) =
+                                                lk::SignalResponse::decode(bin.as_ref())
+                                                && let Some(msg) = sig.message
+                                            {
+                                                match msg {
+                                                    lk::signal_response::Message::Join(j) => {
+                                                        fresh_join_info =
+                                                            Some(parse_join_response(&j));
+                                                        break;
+                                                    }
+                                                    other => {
+                                                        for ev in
+                                                            map_signal_events(other, None).await
+                                                        {
+                                                            post_join_events.push(ev);
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
+                                        Ok(Message::Ping(p)) => {
+                                            let _ = new_sink.send(Message::Pong(p)).await;
+                                        }
+                                        Ok(Message::Close(_)) | Err(_) => break,
+                                        _ => {}
                                     }
                                 }
                             })
                             .await;
+                        }
+                        if used_fresh_join && fresh_join_info.is_none() {
+                            if let Some(term) = post_join_events
+                                .into_iter()
+                                .find(|ev| matches!(ev, LiveKitEvent::Disconnected { .. }))
+                            {
+                                let _ = events_bg.send(term);
+                                break 'session;
+                            }
+                            warn!(
+                                attempt,
+                                "LiveKit fresh-join reconnect closed before JoinResponse; continuing backoff"
+                            );
+                            continue;
+                        }
+                        if let Some(ref fj) = fresh_join_info
+                            && let Ok(updated_url) = Self::build_reconnect_url(
+                                &livekit_url_owned,
+                                &token_owned,
+                                true,
+                                &fj.local_sid,
+                            )
+                        {
+                            reconnect_url = updated_url;
                         }
                         ws_sink = new_sink;
                         ws_source = new_source;
@@ -616,6 +684,34 @@ impl LiveKitClient {
                         let _ = events_bg.send(LiveKitEvent::Reconnected {
                             full_rejoin: used_fresh_join,
                         });
+                        if let Some(fj) = fresh_join_info {
+                            let fresh_sids: std::collections::HashSet<String> = fj
+                                .other_participants
+                                .iter()
+                                .map(|p| p.sid.clone())
+                                .collect();
+                            for departed_sid in known_participant_sids.difference(&fresh_sids) {
+                                let _ = events_bg.send(LiveKitEvent::ParticipantLeft {
+                                    sid: departed_sid.clone(),
+                                });
+                            }
+                            for p in fj.other_participants {
+                                let _ = events_bg.send(LiveKitEvent::ParticipantUpdated(p));
+                            }
+                            known_participant_sids = fresh_sids;
+                        }
+                        for ev in post_join_events {
+                            match &ev {
+                                LiveKitEvent::ParticipantUpdated(p) => {
+                                    known_participant_sids.insert(p.sid.clone());
+                                }
+                                LiveKitEvent::ParticipantLeft { sid } => {
+                                    known_participant_sids.remove(sid);
+                                }
+                                _ => {}
+                            }
+                            let _ = events_bg.send(ev);
+                        }
                         reconnected = true;
                         break;
                     }
@@ -1462,5 +1558,46 @@ mod tests {
                 payload: r#"{"emoji":"👍"}"#.as_bytes().to_vec(),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn livekit_fresh_rejoin_terminal_leave_does_not_emit_false_reconnected() {
+        let server = crate::start_livekit_mock_server(
+            "127.0.0.1:0".parse().unwrap(),
+            crate::LiveKitMockConfig {
+                drop_first_connection_after: Some(Duration::from_millis(120)),
+                reject_reconnect_resume: true,
+                leave_before_rejoin_join: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start LiveKit mock server");
+
+        let (client, _join, mut rx) = LiveKitClient::connect_with_events(
+            &server.ws_url(),
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsay1yMTQxIn0.sig",
+        )
+        .await
+        .expect("connect LiveKitClient");
+
+        let mut saw_reconnected = false;
+        let mut saw_disconnected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !saw_disconnected {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(120), rx.recv()).await {
+                match ev {
+                    LiveKitEvent::Reconnected { .. } => saw_reconnected = true,
+                    LiveKitEvent::Disconnected { .. } => saw_disconnected = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            !saw_reconnected && saw_disconnected,
+            "R14.1: fresh-join terminal Leave before JoinResponse must emit Disconnected and NEVER false Reconnected (reconnected={saw_reconnected}, disconnected={saw_disconnected})"
+        );
+        let _ = client.leave().await;
+        server.shutdown();
     }
 }

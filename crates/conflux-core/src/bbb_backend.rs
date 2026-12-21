@@ -49,7 +49,11 @@ pub fn bbb_capabilities_for_roles(is_moderator: bool, is_presenter: bool) -> Cap
         raise_hand: true,
         reactions: true,
         polls: true,
+        poll_control: is_moderator || is_presenter,
+        poll_publish: is_moderator || is_presenter,
+        poll_cancel: is_moderator || is_presenter,
         moderator_controls: is_moderator,
+        assign_presenter: is_moderator,
     }
 }
 
@@ -839,6 +843,7 @@ impl BbbBackend {
         bind_addr: SocketAddr,
     ) -> CoreResult<ConferenceMediaBridge> {
         let session = self.connect_livekit(bind_addr).await?;
+        let mut lk_events = session.client.subscribe();
         let self_uid = self
             .client
             .self_user_id()
@@ -867,11 +872,9 @@ impl BbbBackend {
         let sfu_subscribed_simulcast_mask = session.sfu_subscribed_mask();
         let e2ee = session.e2ee();
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
-        let mut lk_events = session.client.subscribe();
         let lk_events_tx = self.events_tx.clone();
         // Weak refs break any cycle if ConferenceMediaBridge is dropped without Close
         let lk_cmd_tx = cmd_tx.downgrade();
-        let lk_self_uid = self_uid.clone();
         let session_for_lk = Arc::downgrade(&session);
         let lk_ev_task = tokio::spawn(async move {
             loop {
@@ -885,7 +888,16 @@ impl BbbBackend {
                 };
                 match ev {
                     LiveKitEvent::SpeakersChanged(s) => {
-                        let _ = speakers_tx.send(s);
+                        let resolved = if let Some(sess) = session_for_lk.upgrade() {
+                            let mut out = Vec::with_capacity(s.len());
+                            for (sid, lvl) in s {
+                                out.push((sess.resolve_speaker_key(&sid).await, lvl));
+                            }
+                            out
+                        } else {
+                            s
+                        };
+                        let _ = speakers_tx.send(resolved);
                     }
                     LiveKitEvent::TrackMuted { sid, muted } => {
                         if let Some(sess) = session_for_lk.upgrade() {
@@ -904,7 +916,7 @@ impl BbbBackend {
                                         .await;
                                 }
                                 let _ = lk_events_tx.send(ConferenceEvent::ScreenShareStopped {
-                                    presenter_id: lk_self_uid.clone(),
+                                    presenter_id: String::new(),
                                 });
                             }
                         }
@@ -926,7 +938,7 @@ impl BbbBackend {
                                     .await;
                             }
                             let _ = lk_events_tx.send(ConferenceEvent::ScreenShareStopped {
-                                presenter_id: lk_self_uid.clone(),
+                                presenter_id: String::new(),
                             });
                         }
                     }
@@ -943,15 +955,35 @@ impl BbbBackend {
                                 let _ = lk_events_tx.send(ConferenceEvent::Error(
                                     "Connection dropped — reconnecting LiveKit media…".into(),
                                 ));
-                                let _ = sess
+                                match sess
                                     .rebuild_publisher_media("BBB 4.0 LiveKit WS reconnected")
-                                    .await;
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        let _ = lk_events_tx.send(ConferenceEvent::StateChanged(
+                                            ConferenceState::Connected,
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        warn!(
+                                            error = %e,
+                                            "BBB 4.0 LiveKit publisher rebuild failed; watchdog will retry"
+                                        );
+                                        let _ = lk_events_tx.send(ConferenceEvent::Error(format!(
+                                            "Reconnecting LiveKit media failed ({e}) — retrying…"
+                                        )));
+                                    }
+                                }
                             } else {
                                 sess.request_keyframes().await;
+                                let _ = lk_events_tx.send(ConferenceEvent::StateChanged(
+                                    ConferenceState::Connected,
+                                ));
                             }
+                        } else {
+                            let _ = lk_events_tx
+                                .send(ConferenceEvent::StateChanged(ConferenceState::Connected));
                         }
-                        let _ = lk_events_tx
-                            .send(ConferenceEvent::StateChanged(ConferenceState::Connected));
                     }
                     LiveKitEvent::Disconnected { reason } => {
                         let _ = lk_events_tx.send(ConferenceEvent::Error(format!(
@@ -1191,7 +1223,7 @@ impl BbbBackend {
                                         )
                                         .await
                                     {
-                                        Ok(()) => {
+                                        Ok(_) => {
                                             info!(
                                                 "Connected classic BBB 3.0 bbb-webrtc-sfu fullaudio (server-offered sendrecv)"
                                             );
@@ -1609,9 +1641,20 @@ impl BbbBackend {
                     // 2. Inbound BBB 3.0 webcam pagination & Focus-mode visibility subscription
                     let all_active_ids: HashSet<String> =
                         latest_streams.iter().map(|(s, _, _)| s.clone()).collect();
-                    // Prune departed cameras from `hidden_mids` so it never grows unboundedly
+                    // Prune departed cameras from `hidden_mids` so it never grows unboundedly,
+                    // and emit `video_ended` for any remote camera that stopped while paused
+                    // off-screen (already absent from `remote_cams_bg`) so no frozen zombie tile
+                    // lingers on stage.
                     for gone in prev_active_ids.difference(&all_active_ids) {
                         hidden_mids.remove(gone);
+                        let is_self_cam = *gone == self_uid_view
+                            || gone.starts_with(&format!("{self_uid_view}_"));
+                        if !is_self_cam
+                            && !remote_cams_bg.lock().is_ok_and(|m| m.contains_key(gone))
+                        {
+                            let _ =
+                                inbound_tx_cam.send(WebRtcInboundSample::video_ended(gone.clone()));
+                        }
                     }
                     prev_active_ids = all_active_ids.clone();
                     let max_subs = if cam_policy.pagination_enabled {
@@ -2169,7 +2212,7 @@ impl BbbBackend {
                                                             .unwrap_or("0"),
                                                     );
                                                     match peer.apply_answer(&normalized_ans) {
-                                                        Ok(()) => {
+                                                        Ok(_) => {
                                                             let _ = codec_tx.send(
                                                                 peer.negotiated_video_codec(),
                                                             );
@@ -2178,6 +2221,11 @@ impl BbbBackend {
                                                                 handle.outbound_tx.clone(),
                                                             ));
                                                             sfu_backoff.record_success();
+                                                            let _ = events_tx_sfu.send(
+                                                                ConferenceEvent::StateChanged(
+                                                                    ConferenceState::Connected,
+                                                                ),
+                                                            );
                                                             let cam_connected =
                                                                 handle.connected_flag();
                                                             let cam_tx_frames =
@@ -2243,7 +2291,7 @@ impl BbbBackend {
                                                                         )
                                                                         .await
                                                                     {
-                                                                        Ok(()) => {
+                                                                        Ok(_) => {
                                                                             info!(%stream_ann, "BBB 3.0 cameraBroadcastStart acknowledged");
                                                                         }
                                                                         Err(e) => {
@@ -2434,7 +2482,7 @@ impl BbbBackend {
                                             first_mid.as_deref().unwrap_or("0"),
                                         );
                                         match peer.apply_answer(&normalized_ans) {
-                                            Ok(()) => {
+                                            Ok(_) => {
                                                 let _ =
                                                     codec_tx.send(peer.negotiated_video_codec());
                                                 let handle = peer.start();
@@ -2442,6 +2490,11 @@ impl BbbBackend {
                                                 let _ = screen_out_tx
                                                     .send(Some(handle.outbound_tx.clone()));
                                                 sfu_backoff.record_success();
+                                                let _ = events_tx_sfu.send(
+                                                    ConferenceEvent::StateChanged(
+                                                        ConferenceState::Connected,
+                                                    ),
+                                                );
                                                 local_sharing_screen.store(
                                                     true,
                                                     std::sync::atomic::Ordering::Relaxed,
@@ -2958,6 +3011,79 @@ mod tests {
             .unwrap();
         let _ = bridge2.cmd_tx.send(WebRtcMediaCommand::Close).await;
         drop(sender);
+        backend.leave().await.unwrap();
+        v3.shutdown();
+    }
+
+    #[tokio::test]
+    async fn bbb3_paused_remote_camera_emits_video_ended_when_remote_stops() {
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let v3 = start_bbb_mock_server(
+            loopback,
+            BbbMockConfig {
+                lobby_delay: Duration::from_millis(20),
+                deny_lobby: false,
+                moderator: true,
+                include_initial_slide: false,
+                mode: BbbMockServerMode::V3Sfu,
+                stop_remote_camera_after: Some(Duration::from_millis(600)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut backend = BbbBackend::new().unwrap();
+        let mut ev = backend.subscribe();
+        backend.join(&v3.greenlight_url(), "Tester").await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ConferenceEvent::ServerInfo {
+                media_ready: true, ..
+            })) = tokio::time::timeout(Duration::from_millis(200), ev.recv()).await
+            {
+                break;
+            }
+        }
+
+        let mut bridge = backend
+            .start_webrtc_media()
+            .await
+            .expect("start_webrtc_media")
+            .expect("BBB 3.0 SFU bridge");
+
+        // Wait briefly for initial `cam-1` subscription, then pause it via Focus mode viewport
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        bridge
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetRemoteVideoViewport {
+                mid: "cam-1".into(),
+                width: 0,
+                height: 0,
+                visible: false,
+                priority: 0,
+            })
+            .await
+            .unwrap();
+
+        // Wait for `stop_remote_camera_after` (600ms) to stop `cam-1` while it is paused off-screen
+        let mut saw_ended = false;
+        let rx_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < rx_deadline {
+            if let Ok(Ok(sample)) =
+                tokio::time::timeout(Duration::from_millis(120), bridge.inbound_rx.recv()).await
+                && sample.mid == "cam-1"
+                && sample.ended
+            {
+                saw_ended = true;
+                break;
+            }
+        }
+        assert!(
+            saw_ended,
+            "R10.1: BBB 3.0 SFU must emit video_ended('cam-1') when a paused remote camera stops"
+        );
+
+        let _ = bridge.cmd_tx.send(WebRtcMediaCommand::Close).await;
         backend.leave().await.unwrap();
         v3.shutdown();
     }

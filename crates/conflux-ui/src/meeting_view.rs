@@ -290,7 +290,7 @@ impl MeetingView {
             .halign(gtk4::Align::Start)
             .valign(gtk4::Align::Start)
             .margin_start(14)
-            .margin_top(14)
+            .margin_top(64)
             .visible(false)
             .css_classes(["diagnostics-hud"])
             .build();
@@ -596,9 +596,13 @@ impl MeetingView {
             .css_classes(["suggested-action"])
             .hexpand(true)
             .build();
-        let poll_publish_btn = Button::with_label(&tr("polls.publish"));
+        let poll_publish_btn = Button::builder()
+            .label(tr("polls.publish"))
+            .sensitive(false)
+            .build();
         let poll_cancel_btn = Button::builder()
             .label(tr("polls.end"))
+            .sensitive(false)
             .css_classes(["destructive-action"])
             .build();
         poll_btn_row.append(&poll_start_yn_btn);
@@ -925,6 +929,21 @@ impl MeetingView {
                 controls_wrap.connect_visible_notify(move |w| {
                     if w.property::<bool>("visible") {
                         *lm_vis.borrow_mut() = std::time::Instant::now();
+                    }
+                });
+            }
+
+            {
+                let lm_stack = Rc::clone(&last_motion);
+                let h_stack = Rc::clone(&dock_hovered);
+                let dock_stack = controls_wrap.downgrade();
+                stack.connect_visible_child_name_notify(move |s| {
+                    if s.visible_child_name().as_deref() == Some("meeting") {
+                        *lm_stack.borrow_mut() = std::time::Instant::now();
+                        *h_stack.borrow_mut() = false;
+                        if let Some(dock) = dock_stack.upgrade() {
+                            dock.set_visible(true);
+                        }
                     }
                 });
             }

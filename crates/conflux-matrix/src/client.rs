@@ -1140,6 +1140,66 @@ async fn sync_once_inner(
         .and_then(Value::as_object)
         .and_then(|m| m.get(&target_room))
     else {
+        if let Some(leave_obj) = body
+            .pointer("/rooms/leave")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(&target_room))
+        {
+            let timeline_ev = leave_obj
+                .pointer("/timeline/events")
+                .and_then(Value::as_array);
+            let state_ev = leave_obj.pointer("/state/events").and_then(Value::as_array);
+            let self_member = timeline_ev
+                .into_iter()
+                .flatten()
+                .rev()
+                .chain(state_ev.into_iter().flatten().rev())
+                .find(|ev| {
+                    ev.get("type").and_then(Value::as_str) == Some("m.room.member")
+                        && ev.get("state_key").and_then(Value::as_str) == Some(my_uid.as_str())
+                        && matches!(
+                            ev.pointer("/content/membership").and_then(Value::as_str),
+                            Some("leave" | "ban")
+                        )
+                });
+            {
+                let mut s = shared.write().await;
+                s.room_id.clear();
+            }
+            if let Some(ev) = self_member {
+                let membership = ev
+                    .pointer("/content/membership")
+                    .and_then(Value::as_str)
+                    .unwrap_or("leave");
+                let sender = ev
+                    .get("sender")
+                    .and_then(Value::as_str)
+                    .unwrap_or("moderator");
+                let reason_suffix = ev
+                    .pointer("/content/reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .map(|r| format!(": {r}"))
+                    .unwrap_or_default();
+                if membership == "ban" {
+                    let _ = events_tx.send(MatrixEvent::StateChanged(MatrixState::Failed(
+                        format!("Banned from Matrix room by {sender}{reason_suffix}"),
+                    )));
+                } else if sender != my_uid {
+                    let _ = events_tx.send(MatrixEvent::StateChanged(MatrixState::Failed(
+                        format!("Removed from Matrix room by {sender}{reason_suffix}"),
+                    )));
+                } else {
+                    let _ = events_tx.send(MatrixEvent::StateChanged(MatrixState::Left));
+                }
+            } else {
+                let _ = events_tx.send(MatrixEvent::StateChanged(MatrixState::Failed(
+                    "Removed from Matrix room".into(),
+                )));
+            }
+            return Err(MatrixError::NotConnected);
+        }
         return Ok(next_batch);
     };
 
@@ -1331,8 +1391,12 @@ async fn sync_once_inner(
                     && !ev_id.is_empty()
                     && let Some(poll) = parse_matrix_poll_start(&ev_id, content)
                 {
-                    shared.write().await.polls.insert(ev_id, poll.clone());
-                    let _ = events_tx.send(MatrixEvent::PollUpdated(Some(poll)));
+                    let mut s = shared.write().await;
+                    if let std::collections::hash_map::Entry::Vacant(e) = s.polls.entry(ev_id) {
+                        e.insert(poll.clone());
+                        drop(s);
+                        let _ = events_tx.send(MatrixEvent::PollUpdated(Some(poll)));
+                    }
                 }
             }
             "m.poll.response" | "org.matrix.msc3381.poll.response" => {
@@ -1440,10 +1504,14 @@ async fn sync_once_inner(
                 {
                     let sender_name = {
                         let s = shared.read().await;
-                        s.participants
-                            .get(sender)
-                            .map(|p| p.display_name.clone())
-                            .unwrap_or_else(|| sender.to_string())
+                        if sender == my_uid && !s.display_name.trim().is_empty() {
+                            s.display_name.clone()
+                        } else {
+                            s.participants
+                                .get(sender)
+                                .map(|p| p.display_name.clone())
+                                .unwrap_or_else(|| sender.to_string())
+                        }
                     };
                     let _ = events_tx.send(MatrixEvent::ReactionReceived {
                         sender_id: sender.to_string(),
@@ -1641,5 +1709,260 @@ mod tests {
         apply_matrix_poll_response(&mut poll, &mut voters, "@bob:local", &["a0".into()]);
         assert_eq!(poll.options[0].votes, 2);
         assert_eq!(poll.options[1].votes, 0);
+    }
+
+    #[tokio::test]
+    async fn matrix_sync_room_leave_kick_emits_terminal_state_and_stops_polling() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sync_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&sync_hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("/_matrix/client/v3/sync") {
+                        let hit = hits.fetch_add(1, Ordering::Relaxed);
+                        if hit == 0 {
+                            r#"{"next_batch":"s1","rooms":{"join":{"!r1:local":{"state":{"events":[]},"timeline":{"events":[]}}}}}"#.to_string()
+                        } else {
+                            r#"{"next_batch":"s2","rooms":{"leave":{"!r1:local":{"timeline":{"events":[{"type":"m.room.member","state_key":"@u:local","sender":"@mod:local","content":{"membership":"leave","reason":"Removed by moderator"}}]}}}}} "#.trim().to_string()
+                        }
+                    } else if first_line.contains("/.well-known/matrix/client") {
+                        format!(
+                            r#"{{"m.homeserver":{{"base_url":"http://127.0.0.1:{port}"}},"org.matrix.msc4143.rtc_foci":[{{"type":"livekit","livekit_service_url":"http://127.0.0.1:{port}"}}]}}"#
+                        )
+                    } else if first_line.contains("/_matrix/client/v3/register") {
+                        r#"{"user_id":"@u:local","access_token":"tok","device_id":"DEV1"}"#
+                            .to_string()
+                    } else if first_line.contains("/_matrix/client/v3/join/") {
+                        r#"{"room_id":"!r1:local"}"#.to_string()
+                    } else if first_line.contains("/openid/request_token") {
+                        r#"{"access_token":"oid","expires_in":3600,"matrix_server_name":"local","token_type":"Bearer"}"#.to_string()
+                    } else if first_line.contains("/sfu/get") {
+                        r#"{"url":"ws://127.0.0.1:7880","jwt":"jwt123"}"#.to_string()
+                    } else {
+                        r#"{"event_id":"$ev1"}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = MatrixClient::new().unwrap();
+        let mut events = client.subscribe();
+        let url = format!("http://127.0.0.1:{port}/room/kick-test");
+        client
+            .join(&url, "KickVictim")
+            .await
+            .expect("join mock matrix");
+
+        let mut terminal_err: Option<String> = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && terminal_err.is_none() {
+            if let Ok(Ok(MatrixEvent::StateChanged(MatrixState::Failed(reason)))) =
+                tokio::time::timeout(std::time::Duration::from_millis(120), events.recv()).await
+            {
+                terminal_err = Some(reason);
+            }
+        }
+        assert!(
+            terminal_err
+                .as_deref()
+                .is_some_and(|r| r.contains("Removed by moderator")),
+            "R7.4: Matrix /sync /rooms/leave kick must emit MatrixState::Failed with reason (got {terminal_err:?})"
+        );
+
+        // Sync task must stop polling after room removal
+        let hits_after = sync_hits.load(Ordering::Relaxed);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            sync_hits.load(Ordering::Relaxed),
+            hits_after,
+            "R7.4: Matrix /sync task must stop polling after user is removed from room"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn matrix_self_reaction_uses_display_name_instead_of_mxid() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sync_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&sync_hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("/_matrix/client/v3/sync") {
+                        let hit = hits.fetch_add(1, Ordering::Relaxed);
+                        if hit == 0 {
+                            r#"{"next_batch":"s1","rooms":{"join":{"!r1:local":{"state":{"events":[]},"timeline":{"events":[]}}}}}"#.to_string()
+                        } else if hit == 1 {
+                            r#"{"next_batch":"s2","rooms":{"join":{"!r1:local":{"timeline":{"events":[{"type":"m.reaction","event_id":"$react1","sender":"@u:local","content":{"m.relates_to":{"rel_type":"m.annotation","event_id":"$m1","key":"👍"}}}]}}}}}"#.to_string()
+                        } else {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            r#"{"next_batch":"s3","rooms":{"join":{}}}"#.to_string()
+                        }
+                    } else if first_line.contains("/.well-known/matrix/client") {
+                        format!(
+                            r#"{{"m.homeserver":{{"base_url":"http://127.0.0.1:{port}"}},"org.matrix.msc4143.rtc_foci":[{{"type":"livekit","livekit_service_url":"http://127.0.0.1:{port}"}}]}}"#
+                        )
+                    } else if first_line.contains("/_matrix/client/v3/register") {
+                        r#"{"user_id":"@u:local","access_token":"tok","device_id":"DEV1"}"#
+                            .to_string()
+                    } else if first_line.contains("/_matrix/client/v3/join/") {
+                        r#"{"room_id":"!r1:local"}"#.to_string()
+                    } else if first_line.contains("/openid/request_token") {
+                        r#"{"access_token":"oid","expires_in":3600,"matrix_server_name":"local","token_type":"Bearer"}"#.to_string()
+                    } else if first_line.contains("/sfu/get") {
+                        r#"{"url":"ws://127.0.0.1:7880","jwt":"jwt123"}"#.to_string()
+                    } else {
+                        r#"{"event_id":"$ev1"}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = MatrixClient::new().unwrap();
+        let mut events = client.subscribe();
+        let url = format!("http://127.0.0.1:{port}/room/react-test");
+        client.join(&url, "Alice").await.expect("join mock matrix");
+
+        let mut reaction_sender: Option<String> = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && reaction_sender.is_none() {
+            if let Ok(Ok(MatrixEvent::ReactionReceived { sender_name, .. })) =
+                tokio::time::timeout(std::time::Duration::from_millis(120), events.recv()).await
+            {
+                reaction_sender = Some(sender_name);
+            }
+        }
+        assert_eq!(
+            reaction_sender.as_deref(),
+            Some("Alice"),
+            "R14.3: Matrix self-reaction must use display name 'Alice', not raw MXID"
+        );
+        let _ = client.leave().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn matrix_poll_start_echo_preserves_votes_and_ended_state() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let echo_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let echo_flag = Arc::clone(&echo_ready);
+        let sync_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&sync_hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_bg);
+                let flag = Arc::clone(&echo_flag);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("/_matrix/client/v3/sync") {
+                        let hit = hits.fetch_add(1, Ordering::Relaxed);
+                        if hit == 0 {
+                            r#"{"next_batch":"s1","rooms":{"join":{"!r1:local":{"state":{"events":[]},"timeline":{"events":[]}}}}}"#.to_string()
+                        } else if flag.swap(false, Ordering::SeqCst) {
+                            r#"{"next_batch":"s2","rooms":{"join":{"!r1:local":{"timeline":{"events":[{"type":"org.matrix.msc3381.poll.start","event_id":"$poll1","sender":"@u:local","content":{"org.matrix.msc3381.poll.start":{"question":{"org.matrix.msc1767.text":"Lunch?"},"answers":[{"id":"a0","org.matrix.msc1767.text":"Pizza"},{"id":"a1","org.matrix.msc1767.text":"Sushi"}]}}}]}}}}}"#.to_string()
+                        } else {
+                            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                            r#"{"next_batch":"s3","rooms":{"join":{}}}"#.to_string()
+                        }
+                    } else if first_line.contains("/.well-known/matrix/client") {
+                        format!(
+                            r#"{{"m.homeserver":{{"base_url":"http://127.0.0.1:{port}"}},"org.matrix.msc4143.rtc_foci":[{{"type":"livekit","livekit_service_url":"http://127.0.0.1:{port}"}}]}}"#
+                        )
+                    } else if first_line.contains("/_matrix/client/v3/register") {
+                        r#"{"user_id":"@u:local","access_token":"tok","device_id":"DEV1"}"#
+                            .to_string()
+                    } else if first_line.contains("/_matrix/client/v3/join/") {
+                        r#"{"room_id":"!r1:local"}"#.to_string()
+                    } else if first_line.contains("/openid/request_token") {
+                        r#"{"access_token":"oid","expires_in":3600,"matrix_server_name":"local","token_type":"Bearer"}"#.to_string()
+                    } else if first_line.contains("/sfu/get") {
+                        r#"{"url":"ws://127.0.0.1:7880","jwt":"jwt123"}"#.to_string()
+                    } else if first_line.contains("poll.start") {
+                        r#"{"event_id":"$poll1"}"#.to_string()
+                    } else {
+                        r#"{"event_id":"$ev2"}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = MatrixClient::new().unwrap();
+        let url = format!("http://127.0.0.1:{port}/room/poll-echo");
+        client.join(&url, "Alice").await.expect("join mock matrix");
+
+        let poll_id = client
+            .create_poll("Lunch?", &["Pizza".into(), "Sushi".into()])
+            .await
+            .expect("create_poll");
+        client.vote_poll(&poll_id, &[0]).await.expect("vote_poll");
+        client.end_poll(&poll_id).await.expect("end_poll");
+
+        // Trigger the delayed /sync echo of `$poll1`'s `poll.start` event
+        echo_ready.store(true, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+        let current = client
+            .shared
+            .read()
+            .await
+            .polls
+            .get(&poll_id)
+            .cloned()
+            .expect("poll present");
+        assert_eq!(
+            current.options[0].votes, 1,
+            "R15.2: Matrix /sync echo of poll.start must not wipe cast votes (poll={current:?})"
+        );
+        assert!(
+            current.ended,
+            "R15.2: Matrix /sync echo of poll.start must not resurrect an ended poll"
+        );
+
+        let _ = client.leave().await;
+        server.abort();
     }
 }

@@ -9,6 +9,7 @@ pub struct JitsiMeetingUrl {
     pub host: String,
     pub room: String,
     pub jwt: Option<String>,
+    pub password: Option<String>,
     pub explicit_ws_url: Option<String>,
 }
 
@@ -19,6 +20,7 @@ impl std::fmt::Debug for JitsiMeetingUrl {
             .field("host", &self.host)
             .field("room", &self.room)
             .field("has_jwt", &self.jwt.is_some())
+            .field("has_password", &self.password.is_some())
             .field("has_explicit_ws_url", &self.explicit_ws_url.is_some())
             .finish()
     }
@@ -86,6 +88,12 @@ impl JitsiMeetingUrl {
             .map(|(_, v)| v.into_owned())
             .filter(|v| !v.is_empty());
 
+        let password = parsed
+            .query_pairs()
+            .find(|(k, _)| k.eq_ignore_ascii_case("passcode") || k.eq_ignore_ascii_case("password"))
+            .map(|(_, v)| v.into_owned())
+            .filter(|v| !v.is_empty());
+
         let is_ws = matches!(parsed.scheme(), "ws" | "wss");
         let explicit_ws_url = if is_ws {
             Some(parsed.as_str().to_string())
@@ -124,6 +132,7 @@ impl JitsiMeetingUrl {
             host,
             room,
             jwt,
+            password,
             explicit_ws_url,
         })
     }
@@ -180,5 +189,10 @@ mod tests {
         assert_eq!(u.jwt.as_deref(), Some("secret.jwt.val"));
         assert!(!u.redacted_url().contains("secret.jwt.val"));
         assert_eq!(u.redacted_url(), "https://meet.jit.si/myroom");
+
+        let p = JitsiMeetingUrl::parse("https://meet.jit.si/LockedRoom?passcode=s3cr3t").unwrap();
+        assert_eq!(p.password.as_deref(), Some("s3cr3t"));
+        assert!(!p.redacted_url().contains("s3cr3t"));
+        assert!(!format!("{p:?}").contains("s3cr3t"));
     }
 }

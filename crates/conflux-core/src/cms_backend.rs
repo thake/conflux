@@ -53,7 +53,11 @@ pub fn cms_capabilities(is_moderator: bool) -> Capabilities {
         raise_hand: true,
         reactions: false,
         polls: false,
+        poll_control: false,
+        poll_publish: false,
+        poll_cancel: false,
         moderator_controls: is_moderator,
+        assign_presenter: is_moderator,
     }
 }
 
@@ -100,8 +104,16 @@ impl ModeratorController for CmsModeratorAdapter {
             })
             .map(|p| p.id.clone())
             .collect();
+        let mut first_err: Option<CoreError> = None;
         for guid in targets {
-            let _ = client.mute_participant(&guid, true).await;
+            if let Err(e) = client.mute_participant(&guid, true).await
+                && first_err.is_none()
+            {
+                first_err = Some(map_cms_error(e));
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -202,6 +214,7 @@ pub struct CmsBackend {
     events_tx: broadcast::Sender<ConferenceEvent>,
     event_task: Option<tokio::task::JoinHandle<()>>,
     media_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    media_active: Arc<AtomicBool>,
 }
 
 impl Default for CmsBackend {
@@ -221,10 +234,12 @@ impl CmsBackend {
             events_tx,
             event_task: None,
             media_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            media_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
     fn abort_media_tasks(&self) {
+        self.media_active.store(false, Ordering::Relaxed);
         if let Ok(mut tasks) = self.media_tasks.lock() {
             for t in tasks.drain(..) {
                 t.abort();
@@ -767,12 +782,13 @@ async fn establish_cms_webrtc_peer(
     let screen_mid_for_in = screen_mid.clone();
     let inbound_task = tokio::spawn(async move {
         while let Some(mut sample) = raw_in_rx.recv().await {
-            if sample.kind != conflux_media::webrtc::WebRtcMediaKind::Audio
-                && sample.label.is_none()
-            {
+            if sample.kind != conflux_media::webrtc::WebRtcMediaKind::Audio {
                 if screen_mid_for_in.as_deref() == Some(sample.mid.as_str()) {
-                    sample.label = Some("Presentation".to_string());
-                } else {
+                    sample.kind = conflux_media::webrtc::WebRtcMediaKind::ScreenVideo;
+                    if sample.label.is_none() {
+                        sample.label = Some("Presentation".to_string());
+                    }
+                } else if sample.label.is_none() {
                     sample.label = Some("Cisco Meeting Video".to_string());
                 }
             }
@@ -870,7 +886,8 @@ impl MeetingBackend for CmsBackend {
             .await
             .map_err(map_cms_error)?;
         let client = Arc::new(client);
-        let self_guid = client.self_participant_guid().await;
+        let mut self_guid = client.self_participant_guid().await;
+        let client_ev = Arc::clone(&client);
         let meeting_label = client.url().meeting_label().to_string();
 
         *self.client.lock().await = Some(Arc::clone(&client));
@@ -882,8 +899,11 @@ impl MeetingBackend for CmsBackend {
         let tx = self.events_tx.clone();
         let roster_bg = Arc::clone(&self.participants);
         let is_mod_bg = Arc::clone(&self.is_moderator);
+        let media_active_bg = Arc::clone(&self.media_active);
+        media_active_bg.store(false, Ordering::Relaxed);
         is_mod_bg.store(false, Ordering::Relaxed);
         self.event_task = Some(tokio::spawn(async move {
+            let mut awaiting_reconnect_connected = false;
             loop {
                 let ev = match cms_rx.recv().await {
                     Ok(ev) => ev,
@@ -900,14 +920,25 @@ impl MeetingBackend for CmsBackend {
                                 tx.send(ConferenceEvent::StateChanged(ConferenceState::Connecting));
                         }
                         CmsSessionState::InLobby => {
+                            awaiting_reconnect_connected = false;
                             let _ =
                                 tx.send(ConferenceEvent::StateChanged(ConferenceState::InLobby));
                         }
                         CmsSessionState::Connected => {
-                            let _ =
-                                tx.send(ConferenceEvent::StateChanged(ConferenceState::Connected));
+                            // Suppress ONLY post-reconnect `Connected` while WebRTC media is active
+                            // so `ctrl_and_recovery_task` emits `Connected` after media recovery
+                            // succeeds; initial connect and lobby admission always pass through.
+                            let suppress_reconnect = awaiting_reconnect_connected
+                                && media_active_bg.load(Ordering::Relaxed);
+                            awaiting_reconnect_connected = false;
+                            if !suppress_reconnect {
+                                let _ = tx.send(ConferenceEvent::StateChanged(
+                                    ConferenceState::Connected,
+                                ));
+                            }
                         }
                         CmsSessionState::Reconnecting => {
+                            awaiting_reconnect_connected = true;
                             let _ = tx.send(ConferenceEvent::Error(
                                 "Reconnecting Cisco Meeting Server…".into(),
                             ));
@@ -998,8 +1029,19 @@ impl MeetingBackend for CmsBackend {
                     } => {
                         if !extended_video_active {
                             let _ = tx.send(ConferenceEvent::ScreenShareStopped {
-                                presenter_id: self_guid.clone(),
+                                presenter_id: String::new(),
                             });
+                        }
+                    }
+                    CmsEvent::Reconnected {
+                        call_moved,
+                        rejoined,
+                    } => {
+                        if call_moved || rejoined {
+                            let refreshed = client_ev.self_participant_guid().await;
+                            if !refreshed.is_empty() {
+                                self_guid = refreshed;
+                            }
                         }
                     }
                     CmsEvent::SessionEnded { reason } => {
@@ -1029,9 +1071,9 @@ impl MeetingBackend for CmsBackend {
             }
         }));
 
-        let _ = self
-            .events_tx
-            .send(ConferenceEvent::StateChanged(ConferenceState::Connected));
+        // `CmsClient::join` already enqueued `CmsSessionState::Connected` on `cms_rx` before any
+        // server-pushed `InLobby` status; letting `event_task` forward it in FIFO order avoids a
+        // duplicate `Connected` racing with `InLobby`.
         let _ = self.events_tx.send(ConferenceEvent::ServerInfo {
             detail: format!(
                 "Cisco Meeting Server · Meeting {}",
@@ -1110,6 +1152,10 @@ impl MeetingBackend for CmsBackend {
             old_peer.stop();
         }
 
+        // Subscribe BEFORE `establish_cms_webrtc_peer` so `/api/call/streams/advertisement`,
+        // `ParticipantUpsert`, and `Reconnected` events pushed right after the SDP answer are
+        // never missed between `establish_cms_webrtc_peer` returning and spawning `ctrl_and_recovery_task`.
+        let mut cms_media_rx = client.subscribe();
         let initial_peer = establish_cms_webrtc_peer(
             &client,
             &keyframe_requested,
@@ -1140,8 +1186,9 @@ impl MeetingBackend for CmsBackend {
         let skf_for_ctrl = Arc::clone(&screen_keyframe_requested);
         let quality_for_ctrl = Arc::clone(&quality);
         let events_tx_for_ctrl = self.events_tx.clone();
-        let mut cms_media_rx = client.subscribe();
 
+        self.media_active.store(true, Ordering::Relaxed);
+        let media_active_ctrl = Arc::clone(&self.media_active);
         let ctrl_and_recovery_task = tokio::spawn(async move {
             let sink_for_ctrl = pump_for_ctrl.sink_handle();
             let mut audio_muted = false;
@@ -1400,12 +1447,30 @@ impl MeetingBackend for CmsBackend {
                                         }
                                     }
                                     Err(e) => {
-                                        warn!(error = %e, "CMS set_media_direction failed");
+                                        warn!(error = %e, active, "CMS set_media_direction failed; rebuilding peer");
+                                        sharing_active = active;
+                                        let _ = rebuild_cms_media(
+                                            "CMS screen share direction reset",
+                                            &client_for_ctrl,
+                                            &peer_for_ctrl,
+                                            &sink_for_ctrl,
+                                            &codec_tx_for_ctrl,
+                                            &inbound_tx_for_ctrl,
+                                            &kf_for_ctrl,
+                                            &skf_for_ctrl,
+                                            &quality_for_ctrl,
+                                            &events_tx_for_ctrl,
+                                            sharing_active,
+                                            audio_muted,
+                                            video_muted,
+                                        )
+                                        .await;
                                     }
                                 }
                             }
                             WebRtcMediaCommand::SetRemoteVideoViewport { .. } => {}
                             WebRtcMediaCommand::Close => {
+                                media_active_ctrl.store(false, Ordering::Relaxed);
                                 break;
                             }
                         }
@@ -1518,6 +1583,93 @@ impl MeetingBackend for CmsBackend {
                                         p.handle.request_remote_keyframes().await;
                                     }
                                     kf_for_ctrl.store(true, Ordering::Relaxed);
+                                    let _ = events_tx_for_ctrl.send(ConferenceEvent::StateChanged(
+                                        ConferenceState::Connected,
+                                    ));
+                                }
+                            }
+                            Ok(CmsEvent::ServerStreamSelection {
+                                extended_video_active,
+                            }) => {
+                                if !extended_video_active && !sharing_active {
+                                    remote_extended_active = false;
+                                    if let Some(sm) = peer_for_ctrl
+                                        .lock()
+                                        .await
+                                        .as_ref()
+                                        .and_then(|p| p.screen_mid.clone())
+                                    {
+                                        let _ = inbound_tx_for_ctrl
+                                            .send(WebRtcInboundSample::video_ended(sm));
+                                    }
+                                } else if !extended_video_active && sharing_active {
+                                    info!(
+                                        "CMS server preempted Extended stream; resetting local sharing_active and returning screen_mid to RecvOnly"
+                                    );
+                                    sharing_active = false;
+                                    // Return `screen_mid` to RecvOnly so we can both receive another
+                                    // presenter's Extended stream and cleanly re-offer SendOnly later.
+                                    let stop_reoffer = {
+                                        let mut guard = peer_for_ctrl.lock().await;
+                                        match guard.as_mut() {
+                                            Some(p) => match p.screen_mid.clone() {
+                                                Some(sm) => p
+                                                    .handle
+                                                    .set_media_direction(&sm, WebRtcDirection::RecvOnly)
+                                                    .await
+                                                    .ok()
+                                                    .map(|raw_sdp| {
+                                                        p.offer_version = p.offer_version.saturating_add(1);
+                                                        (
+                                                            sm,
+                                                            raw_sdp,
+                                                            p.offer_version,
+                                                            p.audio_mid.clone(),
+                                                            p.video_mid.clone(),
+                                                        )
+                                                    }),
+                                                None => None,
+                                            },
+                                            None => None,
+                                        }
+                                    };
+                                    if let Some((sm, raw_reoffer_sdp, ver, am, vm)) = stop_reoffer {
+                                        let reoffer_sdp = prepare_cms_sdp_offer(&raw_reoffer_sdp, ver);
+                                        let reoffer_cands = extract_cms_candidates(
+                                            &reoffer_sdp,
+                                            &[am.as_deref(), vm.as_deref(), Some(sm.as_str())],
+                                        );
+                                        let streams = vec![CmsOfferStream {
+                                            purpose: CmsStreamPurpose::Main,
+                                            audio_stream_identifier: am,
+                                            video_stream_identifier: vm,
+                                        }];
+                                        let mut ans_rx = client_for_ctrl.subscribe();
+                                        if client_for_ctrl
+                                            .send_offer(&reoffer_sdp, &reoffer_cands, &streams)
+                                            .await
+                                            .is_ok()
+                                            && let Some(raw_ans) = tokio::time::timeout(
+                                                Duration::from_secs(5),
+                                                async {
+                                                    while let Ok(ev) = ans_rx.recv().await {
+                                                        if let CmsEvent::RemoteSdpAnswer { sdp } = ev {
+                                                            return Some(sdp);
+                                                        }
+                                                    }
+                                                    None
+                                                },
+                                            )
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                        {
+                                            let norm = normalize_cms_sdp_answer(&raw_ans);
+                                            if let Some(p) = peer_for_ctrl.lock().await.as_ref() {
+                                                let _ = p.handle.apply_reoffer_answer(&norm).await;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Ok(CmsEvent::SessionEnded { .. }) => {
@@ -1978,5 +2130,532 @@ a=mid:s2\r\n";
         );
 
         backend.leave().await.expect("host leave CMS");
+    }
+
+    #[tokio::test]
+    async fn cms_can_reshare_after_server_preempts_extended_stream() {
+        let server_peer_holder: Arc<Mutex<Option<WebRtcHandle>>> = Arc::new(Mutex::new(None));
+        let holder_cb = Arc::clone(&server_peer_holder);
+        let offer_handler = Arc::new(move |offer_sdp: String| {
+            let holder = Arc::clone(&holder_cb);
+            Box::pin(async move {
+                let mut guard = holder.lock().await;
+                if let Some(existing) = guard.as_ref() {
+                    return existing.accept_reoffer(&offer_sdp).await.ok();
+                }
+                let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let (peer, answer_sdp) = WebRtcPeer::accept_offer(&offer_sdp, bind).await.ok()?;
+                let handle = peer.start();
+                *guard = Some(handle);
+                Some(answer_sdp)
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        });
+
+        let mock = MockCmsServer::start(MockCmsConfig {
+            expected_numeric_id: Some("5543327".into()),
+            expected_passcode: Some("9850559056".into()),
+            offer_handler: Some(offer_handler),
+            stop_screenshare_after_ms: Some(900),
+            ..Default::default()
+        })
+        .await;
+
+        let url = mock.locale_meeting_url("en-US", "5543327", "9850559056");
+        let reg = default_registry();
+        let mut backend = reg.create_backend_for_url(&url).unwrap();
+        let mut events = backend.subscribe();
+        backend.join(&url, "CMS Presenter").await.expect("join CMS");
+
+        let bridge = backend
+            .start_webrtc_media()
+            .await
+            .expect("start CMS media")
+            .expect("CMS media bridge");
+
+        // Wait for initial SDP offer (offer #1)
+        let d1 = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < d1 && mock.received_offer_count().await < 1 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(mock.received_offer_count().await, 1);
+
+        // Start screen share -> triggers re-offer #2
+        bridge
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetScreenShareActive {
+                active: true,
+                width: 1280,
+                height: 720,
+                has_audio: false,
+            })
+            .await
+            .unwrap();
+        let d2 = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < d2 && mock.received_offer_count().await < 2 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            mock.received_offer_count().await,
+            2,
+            "initial screen share must send re-offer #2"
+        );
+
+        // Wait for mock server to preempt our Extended stream via ServerStreamSelection(false)
+        let mut saw_stopped = false;
+        let d3 = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < d3 && !saw_stopped {
+            if let Ok(Ok(ConferenceEvent::ScreenShareStopped { .. })) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+            {
+                saw_stopped = true;
+            }
+        }
+        assert!(
+            saw_stopped,
+            "expected ServerStreamSelection(extended=false) to emit ScreenShareStopped"
+        );
+
+        // Wait briefly for ServerStreamSelection(false) RecvOnly sync to settle before re-sharing
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let offers_before_reshare = mock.received_offer_count().await;
+
+        // Now user clicks Share again -> must send a fresh SendOnly re-offer (not silently dropped!)
+        bridge
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetScreenShareActive {
+                active: true,
+                width: 1280,
+                height: 720,
+                has_audio: false,
+            })
+            .await
+            .unwrap();
+        let d4 = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < d4
+            && mock.received_offer_count().await <= offers_before_reshare
+        {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let all_offers = mock.received_offers().await;
+        assert!(
+            all_offers.len() > offers_before_reshare
+                && all_offers
+                    .last()
+                    .is_some_and(|sdp| sdp.contains("a=sendonly")),
+            "R2.13: re-sharing after CMS ServerStreamSelection(extended=false) must send a fresh a=sendonly re-offer (before={offers_before_reshare}, total={})",
+            all_offers.len()
+        );
+
+        backend.leave().await.expect("leave CMS");
+    }
+
+    #[tokio::test]
+    async fn cms_join_with_lobby_emits_single_connected_and_stays_in_lobby() {
+        let mock = MockCmsServer::start(MockCmsConfig {
+            expected_numeric_id: Some("5543327".into()),
+            expected_passcode: Some("9850559056".into()),
+            lobby_delay_ms: Some(1200),
+            ..Default::default()
+        })
+        .await;
+
+        let url = mock.locale_meeting_url("en-US", "5543327", "9850559056");
+        let reg = default_registry();
+        let mut backend = reg.create_backend_for_url(&url).unwrap();
+        let mut events = backend.subscribe();
+        backend
+            .join(&url, "CMS Lobby Guest")
+            .await
+            .expect("join CMS");
+
+        let mut states = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ConferenceEvent::StateChanged(st))) =
+                tokio::time::timeout(Duration::from_millis(40), events.recv()).await
+            {
+                states.push(st);
+            }
+        }
+        let connected_count = states
+            .iter()
+            .filter(|s| matches!(s, ConferenceState::Connected))
+            .count();
+        assert_eq!(
+            connected_count, 1,
+            "R6.5: CmsBackend::join must not emit duplicate ConferenceState::Connected that can race with InLobby (states={states:?})"
+        );
+        assert_eq!(
+            states.last(),
+            Some(&ConferenceState::InLobby),
+            "R6.5: Lobby guest must remain in ConferenceState::InLobby while awaitingActivation (states={states:?})"
+        );
+
+        backend.leave().await.expect("leave CMS");
+    }
+
+    #[tokio::test]
+    async fn cms_extended_presentation_stream_is_tagged_as_screen_video() {
+        let server_peer_holder: Arc<Mutex<Option<WebRtcHandle>>> = Arc::new(Mutex::new(None));
+        let holder_cb = Arc::clone(&server_peer_holder);
+        let offer_handler = Arc::new(move |offer_sdp: String| {
+            let holder = Arc::clone(&holder_cb);
+            Box::pin(async move {
+                let mut guard = holder.lock().await;
+                if let Some(existing) = guard.as_ref() {
+                    return existing.accept_reoffer(&offer_sdp).await.ok();
+                }
+                let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let (peer, answer_sdp) = WebRtcPeer::accept_offer(&offer_sdp, bind).await.ok()?;
+                let handle = peer.start();
+                *guard = Some(handle);
+                Some(answer_sdp)
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        });
+
+        let mock = MockCmsServer::start(MockCmsConfig {
+            expected_numeric_id: Some("5543327".into()),
+            expected_passcode: Some("9850559056".into()),
+            offer_handler: Some(offer_handler),
+            ..Default::default()
+        })
+        .await;
+
+        let url = mock.locale_meeting_url("en-US", "5543327", "9850559056");
+        let reg = default_registry();
+        let mut backend = reg.create_backend_for_url(&url).unwrap();
+        backend.join(&url, "CMS Viewer").await.expect("join CMS");
+
+        let mut bridge = backend
+            .start_webrtc_media()
+            .await
+            .expect("start CMS media")
+            .expect("CMS media bridge");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut connected = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Some(sp) = server_peer_holder.lock().await.as_ref()
+                && sp.is_connected()
+            {
+                connected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(connected, "CMS str0m peer did not connect");
+
+        // Server sends a presentation video frame on the Extended screen_mid transceiver.
+        let neg_codec = *bridge.negotiated_video_codec.borrow();
+        let sample_video = if neg_codec == conflux_media::VideoCodec::H264 {
+            vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xa0, 0x00]
+        } else {
+            vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00]
+        };
+        if let Some(sp) = server_peer_holder.lock().await.as_ref() {
+            let tx = sp.outbound_tx.clone();
+            for _ in 0..8 {
+                let _ = tx
+                    .send(WebRtcOutboundSample::video(
+                        WebRtcMediaKind::ScreenVideo,
+                        neg_codec,
+                        sample_video.clone(),
+                        33,
+                    ))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        let mut pres_sample = None;
+        let rx_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < rx_deadline {
+            if let Ok(Ok(sample)) =
+                tokio::time::timeout(Duration::from_millis(120), bridge.inbound_rx.recv()).await
+                && sample.label.as_deref() == Some("Presentation")
+            {
+                pres_sample = Some(sample);
+                break;
+            }
+        }
+        let sample = pres_sample.expect("Expected inbound CMS Presentation frame");
+        assert_eq!(
+            sample.kind,
+            WebRtcMediaKind::ScreenVideo,
+            "R8.1: CMS Extended presentation stream must be tagged as WebRtcMediaKind::ScreenVideo"
+        );
+
+        backend.leave().await.expect("leave CMS");
+    }
+
+    #[tokio::test]
+    async fn cms_moderator_mute_all_surfaces_rpc_error_when_disconnected() {
+        let mock = MockCmsServer::start(MockCmsConfig {
+            expected_numeric_id: Some("5543327".into()),
+            expected_passcode: Some("9850559056".into()),
+            join_as_host: true,
+            ..Default::default()
+        })
+        .await;
+        let url = mock.locale_meeting_url("en-US", "5543327", "9850559056");
+        let mut backend = CmsBackend::new();
+        backend.join(&url, "CMS Host").await.expect("join CMS host");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && backend.participants().await.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            backend.participants().await.len() >= 2,
+            "expected self + remote participant"
+        );
+        let mod_ctl = backend.moderation().expect("CMS host ModeratorController");
+        // Close the underlying CMS client transport while keeping `participants` populated
+        // so `CmsModeratorAdapter::mute_all` attempts the RPC and hits a transport failure.
+        let inner_client = backend
+            .client
+            .lock()
+            .await
+            .clone()
+            .expect("inner CmsClient");
+        let _ = inner_client.leave().await;
+
+        let res = tokio::time::timeout(Duration::from_secs(6), mod_ctl.mute_all(false))
+            .await
+            .expect("mute_all must not hang");
+        assert!(
+            res.is_err(),
+            "R8.4: CmsModeratorAdapter::mute_all must surface RPC error instead of returning Ok(())"
+        );
+        let _ = backend.leave().await;
+    }
+
+    #[tokio::test]
+    async fn cms_remote_screen_share_stop_selection_emits_video_ended_for_screen_mid() {
+        let server_peer_holder: Arc<Mutex<Option<WebRtcHandle>>> = Arc::new(Mutex::new(None));
+        let holder_cb = Arc::clone(&server_peer_holder);
+        let offer_handler = Arc::new(move |offer_sdp: String| {
+            let holder = Arc::clone(&holder_cb);
+            Box::pin(async move {
+                let mut guard = holder.lock().await;
+                if let Some(existing) = guard.as_ref() {
+                    return existing.accept_reoffer(&offer_sdp).await.ok();
+                }
+                let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let (peer, answer_sdp) = WebRtcPeer::accept_offer(&offer_sdp, bind).await.ok()?;
+                let handle = peer.start();
+                *guard = Some(handle);
+                Some(answer_sdp)
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        });
+
+        let mock = MockCmsServer::start(MockCmsConfig {
+            expected_numeric_id: Some("5543327".into()),
+            expected_passcode: Some("9850559056".into()),
+            offer_handler: Some(offer_handler),
+            stop_screenshare_after_ms: Some(900),
+            ..Default::default()
+        })
+        .await;
+
+        let url = mock.locale_meeting_url("en-US", "5543327", "9850559056");
+        let mut backend = CmsBackend::new();
+        backend.join(&url, "CMS Viewer").await.expect("join CMS");
+        // Local user is NOT sharing (`sharing_active == false`); server stops a remote Extended share.
+        let mut bridge = backend
+            .start_webrtc_media()
+            .await
+            .expect("start CMS media")
+            .expect("CMS media bridge");
+
+        let mut saw_ended = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(sample)) =
+                tokio::time::timeout(Duration::from_millis(120), bridge.inbound_rx.recv()).await
+                && sample.ended
+            {
+                saw_ended = true;
+                break;
+            }
+        }
+        assert!(
+            saw_ended,
+            "R12.2: CMS ServerStreamSelection(extended_video_active=false) while viewing must emit video_ended(screen_mid)"
+        );
+
+        let _ = backend.leave().await;
+    }
+
+    #[tokio::test]
+    async fn cms_backend_withholds_connected_when_rejoin_media_rebuild_fails() {
+        let offer_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let offer_count_cb = Arc::clone(&offer_count);
+        let server_peers: Arc<Mutex<Vec<conflux_media::webrtc::WebRtcHandle>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let peers_cb = Arc::clone(&server_peers);
+        let offer_handler = Arc::new(move |offer_sdp: String| {
+            let cnt = offer_count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let peers_c = Arc::clone(&peers_cb);
+            Box::pin(async move {
+                if cnt > 0 {
+                    // Fail post-rejoin rebuild_cms_media() deterministically
+                    return Some("v=0\r\ninvalid".to_string());
+                }
+                let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let (peer, answer_sdp) = WebRtcPeer::accept_offer(&offer_sdp, bind).await.ok()?;
+                peers_c.lock().await.push(peer.start());
+                Some(answer_sdp)
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        });
+
+        let mock = MockCmsServer::start(MockCmsConfig {
+            expected_numeric_id: Some("5543327".into()),
+            expected_passcode: Some("9850559056".into()),
+            offer_handler: Some(offer_handler),
+            drop_ws_after_ms: Some(1600),
+            expire_jwt_on_drop: true,
+            ..Default::default()
+        })
+        .await;
+
+        let url = mock.locale_meeting_url("en-US", "5543327", "9850559056");
+        let mut backend = CmsBackend::new();
+        let mut events = backend.subscribe();
+        backend.join(&url, "CMS Reconnect").await.expect("join CMS");
+        let _bridge = backend
+            .start_webrtc_media()
+            .await
+            .expect("start CMS media")
+            .expect("CMS media bridge");
+
+        let mut saw_reconnecting = false;
+        let mut saw_false_connected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(3200);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(100), events.recv()).await
+            {
+                match ev {
+                    ConferenceEvent::Error(msg) if msg.contains("Reconnecting Cisco Meeting") => {
+                        saw_reconnecting = true;
+                    }
+                    ConferenceEvent::StateChanged(ConferenceState::Connected)
+                        if saw_reconnecting =>
+                    {
+                        saw_false_connected = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_reconnecting,
+            "expected CMS WS drop + Reconnecting error event"
+        );
+        assert!(
+            !saw_false_connected,
+            "R16.2: CmsBackend must NOT emit false-green Connected when rejoin media rebuild fails"
+        );
+
+        let _ = backend.leave().await;
+    }
+
+    #[tokio::test]
+    async fn cms_lobby_admission_reaches_connected_even_after_start_webrtc_media() {
+        let server_peers: Arc<Mutex<Vec<conflux_media::webrtc::WebRtcHandle>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let peers_cb = Arc::clone(&server_peers);
+        let offer_handler = Arc::new(move |offer_sdp: String| {
+            let peers_c = Arc::clone(&peers_cb);
+            Box::pin(async move {
+                let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let (peer, answer_sdp) = WebRtcPeer::accept_offer(&offer_sdp, bind).await.ok()?;
+                peers_c.lock().await.push(peer.start());
+                Some(answer_sdp)
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        });
+        let mock = MockCmsServer::start(MockCmsConfig {
+            expected_numeric_id: Some("5543327".into()),
+            expected_passcode: Some("9850559056".into()),
+            mid_call_lobby_after_ms: Some(300),
+            offer_handler: Some(offer_handler),
+            ..Default::default()
+        })
+        .await;
+
+        let url = mock.locale_meeting_url("en-US", "5543327", "9850559056");
+        let mut backend = CmsBackend::new();
+        let mut events = backend.subscribe();
+        backend.join(&url, "Lobby Guest").await.expect("join CMS");
+        let _bridge = backend
+            .start_webrtc_media()
+            .await
+            .expect("start CMS media")
+            .expect("CMS media bridge");
+
+        let mut saw_lobby = false;
+        let mut saw_admitted_connected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1600);
+        while tokio::time::Instant::now() < deadline && !saw_admitted_connected {
+            if let Ok(Ok(ConferenceEvent::StateChanged(st))) =
+                tokio::time::timeout(Duration::from_millis(100), events.recv()).await
+            {
+                match st {
+                    ConferenceState::InLobby => saw_lobby = true,
+                    ConferenceState::Connected if saw_lobby => {
+                        saw_admitted_connected = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_lobby, "expected CMS guest to enter InLobby");
+        assert!(
+            saw_admitted_connected,
+            "R17.1: CMS lobby admission must deliver ConferenceState::Connected even after start_webrtc_media() set media_active"
+        );
+
+        let _ = backend.leave().await;
+    }
+
+    #[tokio::test]
+    async fn cms_initial_start_webrtc_media_sends_stream_selection_on_advertisement() {
+        let mock = MockCmsServer::start(MockCmsConfig {
+            expected_numeric_id: Some("5543327".into()),
+            expected_passcode: Some("9850559056".into()),
+            ..Default::default()
+        })
+        .await;
+
+        let url = mock.locale_meeting_url("en-US", "5543327", "9850559056");
+        let mut backend = CmsBackend::new();
+        backend.join(&url, "Stream Sub").await.expect("join CMS");
+        let _bridge = backend
+            .start_webrtc_media()
+            .await
+            .expect("start CMS media")
+            .expect("CMS media bridge");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+        let mut count = 0;
+        while tokio::time::Instant::now() < deadline {
+            count = mock.received_selection_count().await;
+            if count >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(
+            count >= 1,
+            "R17.2: CMS initial start_webrtc_media() must receive /api/call/streams/advertisement and send /api/call/streams/selection (count={count})"
+        );
+
+        let _ = backend.leave().await;
     }
 }

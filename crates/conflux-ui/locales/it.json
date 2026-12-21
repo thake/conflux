@@ -111,6 +111,7 @@
   "settings.tab_breakouts": "Gruppi",
   "settings.language": "Lingua",
   "settings.language_auto": "Predefinita di sistema",
+  "settings.device_default": "Predefinito di sistema",
   "settings.language_restart_hint": "Riavvia Conflux per applicare la lingua scelta ovunque.",
   "settings.noise_suppression": "Riduzione del rumore",
   "settings.ns_ai_studio": "IA — Studio (DeepFilterNet3)",

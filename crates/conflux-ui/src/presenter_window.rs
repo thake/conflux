@@ -331,6 +331,10 @@ impl PresenterWindow {
         self.rendered_tile_count.get()
     }
 
+    pub(crate) fn tiles_box(&self) -> &GtkBox {
+        &self.tiles_box
+    }
+
     pub(crate) fn set_speaker_only(&self, speaker_only: bool, m: &MediaState) {
         self.speaker_only.set(speaker_only);
         self.mode_btn.set_label(&tr(if speaker_only {
@@ -471,9 +475,14 @@ impl PresenterWindow {
             .cloned()
             .collect();
 
+        let is_speaking_name = |name: &str| -> bool {
+            m.active_speaker_name
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        };
+
         // Keep the active speaker at the very top of the companion strip
-        if let Some(ref spk) = m.active_speaker_name
-            && let Some(pos) = cam_tiles.iter().position(|t| &t.label == spk)
+        if let Some(pos) = cam_tiles.iter().position(|t| is_speaking_name(&t.label))
             && pos > 0
         {
             let tile = cam_tiles.remove(pos);
@@ -491,13 +500,19 @@ impl PresenterWindow {
         };
         let mut count = 0usize;
 
-        // Audio-only roster participants
-        let audio_only: Vec<String> = m
+        // Audio-only roster participants (deduplicated case-insensitively, active speaker first)
+        let mut audio_only: Vec<String> = m
             .roster_participants
             .iter()
-            .filter(|(_, name)| !cam_tiles.iter().any(|t| &t.label == name))
+            .filter(|(_, name)| !cam_tiles.iter().any(|t| t.label.eq_ignore_ascii_case(name)))
             .map(|(_, name)| name.clone())
             .collect();
+        if let Some(pos) = audio_only.iter().position(|n| is_speaking_name(n))
+            && pos > 0
+        {
+            let name = audio_only.remove(pos);
+            audio_only.insert(0, name);
+        }
 
         if expanded {
             // 2nd-Monitor Expanded Mode: spacious multi-column gallery grid of all remote cameras + avatar cards
@@ -521,13 +536,13 @@ impl PresenterWindow {
                 .margin_end(6)
                 .build();
             for tile in cam_tiles.iter().take(max_video_tiles) {
-                let is_speaking = m.active_speaker_name.as_deref() == Some(tile.label.as_str());
+                let is_speaking = is_speaking_name(&tile.label);
                 let card = make_presenter_video_card(tile, is_speaking, false, true);
                 gallery.insert(&card, -1);
                 count += 1;
             }
             for name in audio_only.iter().take(16usize.saturating_sub(count)) {
-                let spk = m.active_speaker_name.as_deref() == Some(name.as_str());
+                let spk = is_speaking_name(name);
                 gallery.insert(&make_presenter_avatar_card(name, spk, true), -1);
                 count += 1;
             }
@@ -536,7 +551,7 @@ impl PresenterWindow {
             }
         } else {
             for tile in cam_tiles.iter().take(max_video_tiles) {
-                let is_speaking = m.active_speaker_name.as_deref() == Some(tile.label.as_str());
+                let is_speaking = is_speaking_name(&tile.label);
                 let card = make_presenter_video_card(tile, is_speaking, speaker_only, false);
                 self.tiles_box.append(&card);
                 count += 1;
@@ -544,20 +559,20 @@ impl PresenterWindow {
 
             if count == 0 && !audio_only.is_empty() {
                 let first = &audio_only[0];
-                let is_speaking = m.active_speaker_name.as_deref() == Some(first.as_str());
+                let is_speaking = is_speaking_name(first);
                 self.tiles_box
                     .append(&make_presenter_avatar_card(first, is_speaking, false));
                 count += 1;
                 if !speaker_only {
                     for name in audio_only.iter().skip(1).take(3) {
-                        let spk = m.active_speaker_name.as_deref() == Some(name.as_str());
+                        let spk = is_speaking_name(name);
                         self.tiles_box.append(&make_presenter_audio_chip(name, spk));
                         count += 1;
                     }
                 }
             } else if !speaker_only && !audio_only.is_empty() {
                 for name in audio_only.iter().take(3) {
-                    let spk = m.active_speaker_name.as_deref() == Some(name.as_str());
+                    let spk = is_speaking_name(name);
                     self.tiles_box.append(&make_presenter_audio_chip(name, spk));
                     count += 1;
                 }
@@ -725,9 +740,13 @@ pub(crate) fn show_presenter_window_deferred(media: &Rc<RefCell<MediaState>>, fo
     glib::idle_add_local_once(move || {
         let (pw, allow) = {
             let m = media_c.borrow();
+            let still_sharing = m.webrtc_screen_tx.is_some()
+                || m.screen_capture.is_some()
+                || m.screencast.is_some()
+                || m.fake_screen_sharing;
             (
                 m.presenter_window.clone(),
-                force || m.settings.presenter_window_on_share,
+                still_sharing && (force || m.settings.presenter_window_on_share),
             )
         };
         if allow && let Some(pw) = pw {

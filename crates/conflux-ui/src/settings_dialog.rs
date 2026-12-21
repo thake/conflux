@@ -216,7 +216,7 @@ impl SettingsDialog {
             .collect();
 
         let make_device_dropdown = |devs: &[conflux_media::MediaDeviceInfo]| {
-            let mut names = vec![tr("settings.language_auto")];
+            let mut names = vec![tr("settings.device_default")];
             let mut targets: Vec<Option<String>> = vec![None];
             for d in devs {
                 names.push(d.display_name.clone());

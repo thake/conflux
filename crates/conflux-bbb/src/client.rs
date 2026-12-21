@@ -1096,8 +1096,16 @@ impl BbbClient {
                                 continue;
                             }
                             info!(attempt, "Reconnected to BigBlueButton GraphQL WebSocket");
-                            if matches!(shared.read().await.state, Some(BbbState::Connected)) {
-                                let _ = events_tx.send(BbbEvent::StateChanged(BbbState::Connected));
+                            match shared.read().await.state {
+                                Some(BbbState::Connected) => {
+                                    let _ =
+                                        events_tx.send(BbbEvent::StateChanged(BbbState::Connected));
+                                }
+                                Some(BbbState::InLobby) => {
+                                    let _ =
+                                        events_tx.send(BbbEvent::StateChanged(BbbState::InLobby));
+                                }
+                                _ => {}
                             }
                             reconnected = true;
                             break;

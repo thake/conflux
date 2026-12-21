@@ -17,6 +17,7 @@ use conflux_livekit::{
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, broadcast, mpsc};
 
 pub fn livekit_capabilities() -> Capabilities {
@@ -35,7 +36,11 @@ pub fn livekit_capabilities() -> Capabilities {
         raise_hand: false,
         reactions: true,
         polls: false,
+        poll_control: false,
+        poll_publish: false,
+        poll_cancel: false,
         moderator_controls: false,
+        assign_presenter: false,
     }
 }
 
@@ -70,6 +75,7 @@ pub struct LiveKitBackend {
     events_tx: broadcast::Sender<ConferenceEvent>,
     event_task: Option<tokio::task::JoinHandle<()>>,
     media_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    media_active: Arc<AtomicBool>,
 }
 
 impl Default for LiveKitBackend {
@@ -88,10 +94,12 @@ impl LiveKitBackend {
             events_tx,
             event_task: None,
             media_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            media_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
     fn abort_media_tasks(&self) {
+        self.media_active.store(false, Ordering::Relaxed);
         if let Ok(mut tasks) = self.media_tasks.lock() {
             for t in tasks.drain(..) {
                 t.abort();
@@ -230,6 +238,8 @@ impl MeetingBackend for LiveKitBackend {
         let tx = self.events_tx.clone();
         let roster_bg = Arc::clone(&self.participants);
         let sid_to_ident_bg = Arc::clone(&self.sid_to_identity);
+        let media_active_bg = Arc::clone(&self.media_active);
+        media_active_bg.store(false, Ordering::Relaxed);
         {
             let mut s2i = sid_to_ident_bg.lock().await;
             s2i.clear();
@@ -304,7 +314,13 @@ impl MeetingBackend for LiveKitBackend {
                                 )));
                             }
                             LiveKitEvent::Reconnected { .. } => {
-                                let _ = tx.send(ConferenceEvent::StateChanged(ConferenceState::Connected));
+                                // When media is active, `cmd_task` owns emitting `Connected` only
+                                // once `rebuild_publisher_media()` succeeds (or UDP stayed healthy).
+                                if !media_active_bg.load(Ordering::Relaxed) {
+                                    let _ = tx.send(ConferenceEvent::StateChanged(
+                                        ConferenceState::Connected,
+                                    ));
+                                }
                             }
                             LiveKitEvent::Disconnected { reason } => {
                                 let clean = reason.trim().is_empty()
@@ -609,11 +625,9 @@ impl MeetingBackend for LiveKitBackend {
         let Some(session) = self.session.lock().await.clone() else {
             return Ok(None);
         };
-        if let Ok(mut tasks) = self.media_tasks.lock() {
-            for t in tasks.drain(..) {
-                t.abort();
-            }
-        }
+        self.abort_media_tasks();
+        let mut lk_events = session.client.subscribe();
+        let mut lk_health_events = session.client.subscribe();
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
         let _ = session
@@ -634,11 +648,9 @@ impl MeetingBackend for LiveKitBackend {
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
 
-        let mut lk_events = session.client.subscribe();
         let lk_events_tx = self.events_tx.clone();
         let lk_cmd_tx = cmd_tx.downgrade();
         let session_for_ev = Arc::downgrade(&session);
-        let self_sid = session.join_info.local_sid.clone();
         let speakers_task = tokio::spawn(async move {
             loop {
                 match lk_events.recv().await {
@@ -661,7 +673,7 @@ impl MeetingBackend for LiveKitBackend {
                                         .await;
                                 }
                                 let _ = lk_events_tx.send(ConferenceEvent::ScreenShareStopped {
-                                    presenter_id: self_sid.clone(),
+                                    presenter_id: String::new(),
                                 });
                             }
                         }
@@ -682,7 +694,7 @@ impl MeetingBackend for LiveKitBackend {
                                     .await;
                             }
                             let _ = lk_events_tx.send(ConferenceEvent::ScreenShareStopped {
-                                presenter_id: self_sid.clone(),
+                                presenter_id: String::new(),
                             });
                         }
                     }
@@ -697,8 +709,9 @@ impl MeetingBackend for LiveKitBackend {
 
         let mut sharing_active = false;
         let mut sharing_audio_active = false;
-        let mut lk_health_events = session.client.subscribe();
         let events_for_recovery = self.events_tx.clone();
+        self.media_active.store(true, Ordering::Relaxed);
+        let media_active_ctrl = Arc::clone(&self.media_active);
         let cmd_task = tokio::spawn(async move {
             let mut backoff = crate::resilience::ReconnectBackoff::new(1, 6);
             let mut watchdog = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -777,6 +790,7 @@ impl MeetingBackend for LiveKitBackend {
                                     .await;
                             }
                             WebRtcMediaCommand::Close => {
+                                media_active_ctrl.store(false, Ordering::Relaxed);
                                 break;
                             }
                         }
@@ -795,6 +809,8 @@ impl MeetingBackend for LiveKitBackend {
                                 }
                             } else {
                                 session.request_keyframes().await;
+                                let _ = events_for_recovery
+                                    .send(ConferenceEvent::StateChanged(ConferenceState::Connected));
                             }
                         }
                     }
@@ -1112,6 +1128,178 @@ mod tests {
         );
 
         backend.leave().await.expect("leave mock LiveKit room");
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn livekit_full_rejoin_reconciles_roster_and_removes_ghost_participants() {
+        let server = start_livekit_mock_server(
+            "127.0.0.1:0".parse().unwrap(),
+            LiveKitMockConfig {
+                remote_participants: vec![("PA_alice".into(), "Alice".into())],
+                post_rejoin_participants: Some(vec![("PA_bob".into(), "Bob".into())]),
+                drop_first_connection_after: Some(Duration::from_millis(200)),
+                reject_reconnect_resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start LiveKit mock server");
+
+        let url = format!(
+            "{}?token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsay1yMTIzIn0.sig",
+            server.ws_url()
+        );
+        let mut backend = LiveKitBackend::new();
+        let mut events = backend.subscribe();
+        backend.join(&url, "Tester").await.expect("join LiveKit");
+
+        let initial = backend.participants().await;
+        assert!(
+            initial.iter().any(|p| p.id == "PA_alice"),
+            "initial roster must contain Alice"
+        );
+
+        let mut saw_alice_left = false;
+        let mut saw_bob_joined = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && !(saw_alice_left && saw_bob_joined) {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(120), events.recv()).await
+            {
+                match ev {
+                    ConferenceEvent::ParticipantLeft { id } if id == "PA_alice" => {
+                        saw_alice_left = true;
+                    }
+                    ConferenceEvent::ParticipantJoined(p) if p.id == "PA_bob" => {
+                        saw_bob_joined = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let after = backend.participants().await;
+        assert!(
+            saw_alice_left && saw_bob_joined,
+            "R12.3: LiveKit full_rejoin must emit ParticipantLeft(PA_alice) & ParticipantJoined(PA_bob) (left={saw_alice_left}, joined={saw_bob_joined}, roster={after:?})"
+        );
+        assert!(
+            after.iter().any(|p| p.id == "PA_bob") && !after.iter().any(|p| p.id == "PA_alice"),
+            "R12.3: roster after full_rejoin must contain only Bob (got {after:?})"
+        );
+
+        let _ = backend.leave().await;
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn livekit_full_rejoin_handles_ws_ping_before_join_response() {
+        let server = start_livekit_mock_server(
+            "127.0.0.1:0".parse().unwrap(),
+            LiveKitMockConfig {
+                remote_participants: vec![("PA_alice".into(), "Alice".into())],
+                post_rejoin_participants: Some(vec![("PA_bob".into(), "Bob".into())]),
+                drop_first_connection_after: Some(Duration::from_millis(200)),
+                reject_reconnect_resume: true,
+                send_ping_before_rejoin: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start LiveKit mock server");
+
+        let url = format!(
+            "{}?token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsay1yMTMyIn0.sig",
+            server.ws_url()
+        );
+        let mut backend = LiveKitBackend::new();
+        let mut events = backend.subscribe();
+        backend.join(&url, "Tester").await.expect("join LiveKit");
+
+        let mut saw_alice_left = false;
+        let mut saw_bob_joined = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && !(saw_alice_left && saw_bob_joined) {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(120), events.recv()).await
+            {
+                match ev {
+                    ConferenceEvent::ParticipantLeft { id } if id == "PA_alice" => {
+                        saw_alice_left = true;
+                    }
+                    ConferenceEvent::ParticipantJoined(p) if p.id == "PA_bob" => {
+                        saw_bob_joined = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_alice_left && saw_bob_joined,
+            "R13.2: WS Ping before SignalResponse::Join on full_rejoin broke roster sync (left={saw_alice_left}, joined={saw_bob_joined})"
+        );
+
+        let _ = backend.leave().await;
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn livekit_backend_withholds_connected_when_rejoin_publisher_rebuild_fails() {
+        let server = start_livekit_mock_server(
+            "127.0.0.1:0".parse().unwrap(),
+            LiveKitMockConfig {
+                drop_first_connection_after: Some(Duration::from_millis(800)),
+                reject_reconnect_resume: true,
+                fail_publisher_offer_after_rejoin: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start LiveKit mock server");
+
+        let url = format!(
+            "{}?token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsay1yMTYxIn0.sig",
+            server.ws_url()
+        );
+        let mut backend = LiveKitBackend::new();
+        let mut events = backend.subscribe();
+        backend.join(&url, "Tester").await.expect("join LiveKit");
+        let _bridge = backend
+            .start_webrtc_media()
+            .await
+            .expect("start_webrtc_media")
+            .expect("LiveKit media bridge");
+
+        let mut saw_reconnecting = false;
+        let mut saw_false_connected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2600);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(100), events.recv()).await
+            {
+                match ev {
+                    ConferenceEvent::Error(msg) if msg.contains("Reconnecting LiveKit") => {
+                        saw_reconnecting = true;
+                    }
+                    ConferenceEvent::StateChanged(ConferenceState::Connected)
+                        if saw_reconnecting =>
+                    {
+                        saw_false_connected = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_reconnecting,
+            "expected LiveKit WS drop + Reconnecting error event"
+        );
+        assert!(
+            !saw_false_connected,
+            "R16.1: LiveKitBackend must NOT emit false-green Connected when rejoin publisher rebuild fails"
+        );
+
+        let _ = backend.leave().await;
         server.shutdown();
     }
 }

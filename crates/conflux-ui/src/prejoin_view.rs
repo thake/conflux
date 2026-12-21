@@ -96,11 +96,20 @@ impl SaveRoomDialog {
         actions.append(&cancel_btn);
         actions.append(&save_btn);
 
-        // Dynamically enable/disable Save Room button based on non-empty URL
+        // Dynamically enable/disable Save Room button based on valid meeting URL with a host
         {
             let save_sens = save_btn.clone();
             url_entry.connect_changed(move |e| {
-                save_sens.set_sensitive(!e.text().trim().is_empty());
+                let raw = e.text();
+                let trimmed = raw.trim();
+                let valid = !trimmed.is_empty()
+                    && crate::config::extract_host_key(&normalize_meeting_url(trimmed)).is_some();
+                save_sens.set_sensitive(valid);
+                if !trimmed.is_empty() && !valid {
+                    e.add_css_class("error");
+                } else {
+                    e.remove_css_class("error");
+                }
             });
         }
         // Pressing Enter in any Save Room dialog field submits; Escape closes cleanly
@@ -293,6 +302,7 @@ pub(crate) fn append_passcode_to_url(raw_url: &str, passcode: &str) -> String {
                 let k = kv.split('=').next().unwrap_or("");
                 !k.is_empty()
                     && !k.eq_ignore_ascii_case("passcode")
+                    && !k.eq_ignore_ascii_case("password")
                     && !k.eq_ignore_ascii_case("access_code")
                     && !k.eq_ignore_ascii_case("secret")
             })
@@ -755,19 +765,28 @@ impl PreJoinView {
             tr("settings.bg_office"),
             tr("settings.bg_studio"),
             tr("settings.bg_gradient"),
+            tr("settings.bg_custom"),
         ];
         let bg_refs: Vec<&str> = bg_labels.iter().map(String::as_str).collect();
         let prejoin_bg_dropdown =
             DropDown::new(Some(StringList::new(&bg_refs)), gtk4::Expression::NONE);
         prejoin_bg_dropdown.set_hexpand(true);
-        let initial_bg_idx = match loaded_settings.background_effect.as_str() {
-            "soft_blur" => 1,
-            "strong_blur" => 2,
-            "preset:office" => 3,
-            "preset:studio" => 4,
-            "preset:gradient" => 5,
-            _ => 0,
-        };
+        let initial_bg_idx =
+            match conflux_media::BackgroundEffect::from_key(&loaded_settings.background_effect) {
+                conflux_media::BackgroundEffect::Off => 0,
+                conflux_media::BackgroundEffect::SoftBlur => 1,
+                conflux_media::BackgroundEffect::StrongBlur => 2,
+                conflux_media::BackgroundEffect::Preset(
+                    conflux_media::BackgroundPreset::ModernOffice,
+                ) => 3,
+                conflux_media::BackgroundEffect::Preset(
+                    conflux_media::BackgroundPreset::WarmStudio,
+                ) => 4,
+                conflux_media::BackgroundEffect::Preset(
+                    conflux_media::BackgroundPreset::MinimalGradient,
+                ) => 5,
+                conflux_media::BackgroundEffect::Image(_) => 6,
+            };
         prejoin_bg_dropdown.set_selected(initial_bg_idx);
         let prejoin_devices_btn = Button::builder()
             .icon_name("preferences-system-symbolic")
@@ -1119,6 +1138,11 @@ mod tests {
         assert_eq!(
             append_passcode_to_url("https://cms.example.com/en-US/meeting/5543327 ", "1234"),
             "https://cms.example.com/en-US/meeting/5543327?passcode=1234"
+        );
+        // R4.14: Must also strip stale `?password=` so Jitsi password retry replaces wrong password
+        assert_eq!(
+            append_passcode_to_url("https://meet.jit.si/LockedRoom?password=wrong", "correct"),
+            "https://meet.jit.si/LockedRoom?passcode=correct"
         );
 
         // Inline #e2ee=<secret> extraction

@@ -70,6 +70,8 @@ pub struct BbbMockConfig {
     /// Optional TURN relay servers `(url, username, password)` advertised via `/bigbluebutton/api/stuns`
     /// (BBB 3.0 SFU) and `JoinResponse::ice_servers` (BBB 4.0 LiveKit).
     pub turn_servers: Vec<(String, String, String)>,
+    /// When set, stops remote moderator `mod-1`'s webcam (`cam-1`) after this delay via `sub-users`.
+    pub stop_remote_camera_after: Option<Duration>,
 }
 
 impl Default for BbbMockConfig {
@@ -87,6 +89,7 @@ impl Default for BbbMockConfig {
             drop_first_livekit_after: None,
             interrupt_livekit_screenshare_after: None,
             turn_servers: Vec::new(),
+            stop_remote_camera_after: None,
         }
     }
 }
@@ -727,7 +730,18 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
         let _ = admit_tx.send(());
     });
 
+    let (stop_cam_tx, mut stop_cam_rx) = tokio::sync::oneshot::channel::<()>();
+    if let Some(delay) = cfg.stop_remote_camera_after {
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = stop_cam_tx.send(());
+        });
+    } else {
+        std::mem::forget(stop_cam_tx);
+    }
+
     let mut admitted = false;
+    let mut cam_stopped = false;
 
     loop {
         tokio::select! {
@@ -790,6 +804,21 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                             }
                         }
                     }).to_string().into())).await;
+                    if cfg.stop_remote_camera_after.is_some() {
+                        let _ = sink.send(Message::Text(json!({
+                            "id": "sub-cameras",
+                            "type": "next",
+                            "payload": {
+                                "data": {
+                                    "user_camera": [{
+                                        "streamId": "cam-1",
+                                        "userId": "mod-1",
+                                        "user": { "name": "Prof. Ada Lovelace" }
+                                    }]
+                                }
+                            }
+                        }).to_string().into())).await;
+                    }
 
                     // Push initial read-only presentation slide + tldraw v2 annotations
                     if cfg.include_initial_slide {
@@ -840,6 +869,18 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                         }).to_string().into())).await;
                     }
                 }
+            }
+            Ok(()) = &mut stop_cam_rx, if admitted && !cam_stopped => {
+                cam_stopped = true;
+                let _ = sink.send(Message::Text(json!({
+                    "id": "sub-cameras",
+                    "type": "next",
+                    "payload": {
+                        "data": {
+                            "user_camera": []
+                        }
+                    }
+                }).to_string().into())).await;
             }
             Ok(()) = change_rx.recv() => {
                 let (msgs, rooms, poll) = {

@@ -46,7 +46,11 @@ pub fn jitsi_capabilities(is_moderator: bool) -> Capabilities {
         raise_hand: true,
         reactions: true,
         polls: true,
+        poll_control: true,
+        poll_publish: false,
+        poll_cancel: false,
         moderator_controls: is_moderator,
+        assign_presenter: false,
     }
 }
 
@@ -87,10 +91,22 @@ impl ModeratorController for JitsiModeratorAdapter {
             .map_err(|e| CoreError::Protocol(e.to_string()))
     }
 
-    async fn mute_all(&self, _except_presenters: bool) -> CoreResult<()> {
+    async fn mute_all(&self, except_presenters: bool) -> CoreResult<()> {
+        let local_nick = self.client.local_nick().await;
         let participants = self.client.participants().await;
+        let mut first_err: Option<CoreError> = None;
         for p in participants {
-            let _ = self.client.mute_participant(&p.nick, true).await;
+            if p.nick == local_nick || (except_presenters && p.is_moderator) {
+                continue;
+            }
+            if let Err(e) = self.client.mute_participant(&p.nick, true).await
+                && first_err.is_none()
+            {
+                first_err = Some(CoreError::Protocol(e.to_string()));
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -210,10 +226,17 @@ impl BreakoutController for JitsiBreakoutAdapter {
     }
 
     async fn close_all_rooms(&self) -> CoreResult<()> {
+        let mut first_err: Option<CoreError> = None;
         for r in self.client.breakout_rooms().await {
-            if !r.is_main {
-                let _ = self.client.remove_breakout_room(&r.jid).await;
+            if !r.is_main
+                && let Err(e) = self.client.remove_breakout_room(&r.jid).await
+                && first_err.is_none()
+            {
+                first_err = Some(CoreError::Protocol(e.to_string()));
             }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -239,7 +262,7 @@ fn map_jitsi_poll(p: JitsiPoll) -> ConferencePoll {
         question: p.question,
         multiple_response: false,
         ended: p.ended,
-        published: true,
+        published: p.ended,
         options: p
             .options
             .into_iter()
@@ -371,6 +394,12 @@ impl JitsiBackend {
                         }
                         JitsiEvent::LocalAudioMuted(muted) => {
                             let _ = tx.send(ConferenceEvent::LocalAudioMuted(muted));
+                        }
+                        JitsiEvent::RoleChanged { is_moderator } => {
+                            is_mod_bg.store(is_moderator, Ordering::Relaxed);
+                            let _ = tx.send(ConferenceEvent::CapabilitiesChanged(
+                                jitsi_capabilities(is_moderator),
+                            ));
                         }
                         JitsiEvent::PollUpdated(poll) => {
                             let _ = tx.send(ConferenceEvent::PollUpdated(poll.map(map_jitsi_poll)));
@@ -839,6 +868,8 @@ async fn apply_jingle_source_remove(
     for (mid, media) in &deactivated {
         if media == "video" {
             let _ = inbound_tx.send(WebRtcInboundSample::video_ended(mid.clone()));
+        } else if media == "audio" {
+            let _ = inbound_tx.send(WebRtcInboundSample::audio_ended(mid.clone()));
         }
     }
     if let Some(peer) = active_peer.lock().await.as_ref()
@@ -873,6 +904,7 @@ async fn deactivate_tracks_for_participant(
     }
     let mut tracks = remote_tracks.lock().await;
     let mut ended_video_mids = Vec::new();
+    let mut ended_audio_mids = Vec::new();
     for t in tracks.iter_mut() {
         if t.active && gone_mids.contains(&t.mid) {
             t.active = false;
@@ -880,6 +912,8 @@ async fn deactivate_tracks_for_participant(
             t.ssrc_groups.clear();
             if t.media == "video" {
                 ended_video_mids.push(t.mid.clone());
+            } else if t.media == "audio" {
+                ended_audio_mids.push(t.mid.clone());
             }
         }
     }
@@ -892,6 +926,9 @@ async fn deactivate_tracks_for_participant(
 
     for mid in ended_video_mids {
         let _ = inbound_tx.send(WebRtcInboundSample::video_ended(mid));
+    }
+    for mid in ended_audio_mids {
+        let _ = inbound_tx.send(WebRtcInboundSample::audio_ended(mid));
     }
     if let Some(sdp) = reoffer_sdp
         && let Some(peer) = active_peer.lock().await.as_ref()
@@ -1123,7 +1160,22 @@ impl MeetingBackend for JitsiBackend {
                 match ev {
                     JitsiEvent::JingleOffer(offer) => {
                         *base_offer.lock().await = Some(offer.clone());
-                        remote_tracks.lock().await.clear();
+                        {
+                            let mut tracks = remote_tracks.lock().await;
+                            for t in tracks.drain(..) {
+                                if t.active {
+                                    if t.media == "video" {
+                                        let _ = media_ctx
+                                            .inbound_tx
+                                            .send(WebRtcInboundSample::video_ended(t.mid));
+                                    } else if t.media == "audio" {
+                                        let _ = media_ctx
+                                            .inbound_tx
+                                            .send(WebRtcInboundSample::audio_ended(t.mid));
+                                    }
+                                }
+                            }
+                        }
                         *local_screen_slot.lock().await = None;
                         media_ctx.mid_to_owner.lock().await.clear();
                         if let Err(e) = accept_jingle_offer(&media_ctx, &offer, Some(false)).await {
@@ -1201,6 +1253,23 @@ impl MeetingBackend for JitsiBackend {
                         *media_ctx.colibri_tx.lock().await = None;
                         let _ = media_ctx.colibri_task.lock().await.take();
                         let _ = media_ctx.active_peer.lock().await.take();
+                        {
+                            let mut tracks = remote_tracks.lock().await;
+                            for t in tracks.drain(..) {
+                                if t.active {
+                                    if t.media == "video" {
+                                        let _ = media_ctx
+                                            .inbound_tx
+                                            .send(WebRtcInboundSample::video_ended(t.mid));
+                                    } else if t.media == "audio" {
+                                        let _ = media_ctx
+                                            .inbound_tx
+                                            .send(WebRtcInboundSample::audio_ended(t.mid));
+                                    }
+                                }
+                            }
+                        }
+                        media_ctx.mid_to_owner.lock().await.clear();
                     }
                     _ => {}
                 }
@@ -1596,6 +1665,1007 @@ mod tests {
                 .count(),
             2,
             "Simultaneous camera + screenshare from the same Jitsi participant must both be active"
+        );
+    }
+
+    #[test]
+    fn jitsi_live_poll_is_not_marked_published() {
+        let live = JitsiPoll {
+            id: "p1".into(),
+            question: "Lunch?".into(),
+            options: vec![conflux_jitsi::JitsiPollOption {
+                id: 0,
+                label: "Pizza".into(),
+                votes: 1,
+            }],
+            voters: HashMap::new(),
+            ended: false,
+        };
+        let mapped = map_jitsi_poll(live);
+        assert!(
+            !mapped.published,
+            "R2.12: live Jitsi poll (ended=false) must not show as 'Results published'"
+        );
+    }
+
+    #[tokio::test]
+    async fn jitsi_mute_all_respects_except_presenters_and_surfaces_disconnect_errors() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let muted_targets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let muted_bg = Arc::clone(&muted_targets);
+        let (close_ws_tx, close_ws_rx) = tokio::sync::oneshot::channel::<()>();
+        let close_rx_holder = Arc::new(Mutex::new(Some(close_ws_rx)));
+
+        // Minimal mock Jitsi HTTP config.js + XMPP WebSocket server on a single TCP port
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut peek = [0u8; 512];
+                let n = stream.peek(&mut peek).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&peek[..n]);
+                if head.contains("Upgrade: websocket") || head.contains("upgrade: websocket") {
+                    let muted_c = Arc::clone(&muted_bg);
+                    let close_holder = Arc::clone(&close_rx_holder);
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
+                            stream,
+                            |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                             mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                                resp.headers_mut().insert(
+                                    "Sec-WebSocket-Protocol",
+                                    tokio_tungstenite::tungstenite::http::HeaderValue::from_static("xmpp"),
+                                );
+                                Ok(resp)
+                            },
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        let mut close_rx = close_holder.lock().await.take();
+                        let mut open_count = 0u32;
+                        loop {
+                            let next_msg = if let Some(ref mut rx) = close_rx {
+                                tokio::select! {
+                                    _ = rx => {
+                                        let _ = ws.close(None).await;
+                                        break;
+                                    }
+                                    m = ws.next() => m,
+                                }
+                            } else {
+                                ws.next().await
+                            };
+                            let Some(Ok(WsMsg::Text(txt))) = next_msg else {
+                                break;
+                            };
+                            let s = txt.as_str();
+                            if s.starts_with("<open") {
+                                open_count += 1;
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' from='meet.jitsi' id='s1' version='1.0'/>".into(),
+                                    ))
+                                    .await;
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        if open_count == 1 {
+                                            "<features xmlns='http://etherx.jabber.org/streams'><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>ANONYMOUS</mechanism></mechanisms></features>".into()
+                                        } else {
+                                            "<features xmlns='http://etherx.jabber.org/streams'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></features>".into()
+                                        },
+                                    ))
+                                    .await;
+                            } else if s.starts_with("<auth") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>"
+                                            .into(),
+                                    ))
+                                    .await;
+                            } else if s.contains("id='bind-1'") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<iq id='bind-1' type='result' xmlns='jabber:client'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><jid>me@meet.jitsi/1</jid></bind></iq>".into(),
+                                    ))
+                                    .await;
+                            } else if s.contains("id='conf-1'") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<iq id='conf-1' type='result' xmlns='jabber:client'/>"
+                                            .into(),
+                                    ))
+                                    .await;
+                            } else if s.starts_with("<presence") {
+                                // Send self moderator presence, remote moderator, remote attendee, and a breakout room
+                                let stanzas = [
+                                    "<presence from='r84@conference.meet.jitsi/local' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><item affiliation='owner' role='moderator'/><status code='110'/></x></presence>",
+                                    "<presence from='r84@conference.meet.jitsi/comod' xmlns='jabber:client'><nick xmlns='http://jabber.org/protocol/nick'>CoMod</nick><x xmlns='http://jabber.org/protocol/muc#user'><item affiliation='owner' role='moderator'/></x></presence>",
+                                    "<presence from='r84@conference.meet.jitsi/guest1' xmlns='jabber:client'><nick xmlns='http://jabber.org/protocol/nick'>Guest One</nick><x xmlns='http://jabber.org/protocol/muc#user'><item affiliation='none' role='participant'/></x></presence>",
+                                    "<message from='r84@conference.meet.jitsi' type='groupchat' xmlns='jabber:client'><json-message xmlns='http://jitsi.org/jitmeet'>{\"type\":\"breakout-rooms\",\"event\":\"update\",\"rooms\":{\"br1@breakout.meet.jitsi\":{\"id\":\"br1\",\"name\":\"Room 1\",\"isMainRoom\":false,\"participants\":{}}}}</json-message></message>",
+                                ];
+                                for st in stanzas {
+                                    let _ = ws.send(WsMsg::Text(st.into())).await;
+                                }
+                            } else if s.contains("<mute xmlns='http://jitsi.org/protocol/audio'>")
+                                && let Some(to_start) = s.find("to='")
+                            {
+                                let rest = &s[to_start + 4..];
+                                if let Some(to_end) = rest.find('\'') {
+                                    muted_c.lock().await.push(rest[..to_end].to_string());
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf).await;
+                        let body = format!(
+                            "var config = {{ hosts: {{ domain: 'meet.jitsi', muc: 'conference.meet.jitsi' }}, websocket: 'ws://127.0.0.1:{port}/xmpp-websocket' }};"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+
+        let client = JitsiClient::new().unwrap();
+        client
+            .join(&format!("http://127.0.0.1:{port}/r84"), "Host")
+            .await
+            .expect("join mock jitsi");
+
+        // Wait until remote moderator, attendee, and breakout room are registered
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if client.participants().await.len() >= 2 && !client.breakout_rooms().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        assert!(client.participants().await.len() >= 2);
+
+        let mod_adapter = JitsiModeratorAdapter {
+            client: client.clone(),
+        };
+        let br_adapter = JitsiBreakoutAdapter {
+            client: client.clone(),
+        };
+
+        // 1. Connected mute_all(except_presenters=true) must mute guest1 but NOT comod!
+        mod_adapter
+            .mute_all(true)
+            .await
+            .expect("connected mute_all(true)");
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let muted = muted_targets.lock().await.clone();
+        assert!(
+            muted.iter().any(|t| t.ends_with("/guest1")),
+            "expected guest1 to be muted, got {muted:?}"
+        );
+        assert!(
+            !muted.iter().any(|t| t.ends_with("/comod")),
+            "R8.4: JitsiModeratorAdapter::mute_all(true) must skip co-moderators (got {muted:?})"
+        );
+
+        // 2. Disconnect WS -> both mute_all(true) and close_all_rooms() must return Err(...)!
+        let _ = close_ws_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+
+        assert!(
+            mod_adapter.mute_all(true).await.is_err(),
+            "R8.4: JitsiModeratorAdapter::mute_all must return Err when XMPP WS is disconnected"
+        );
+        assert!(
+            br_adapter.close_all_rooms().await.is_err(),
+            "R8.4: JitsiBreakoutAdapter::close_all_rooms must return Err when XMPP WS is disconnected"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn jitsi_jingle_terminated_emits_video_ended_for_active_tracks() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let (term_tx, term_rx) = tokio::sync::oneshot::channel::<()>();
+        let term_holder = Arc::new(Mutex::new(Some(term_rx)));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut peek = [0u8; 512];
+                let n = stream.peek(&mut peek).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&peek[..n]);
+                if head.contains("Upgrade: websocket") || head.contains("upgrade: websocket") {
+                    let th = Arc::clone(&term_holder);
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
+                            stream,
+                            |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                             mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                                resp.headers_mut().insert(
+                                    "Sec-WebSocket-Protocol",
+                                    tokio_tungstenite::tungstenite::http::HeaderValue::from_static("xmpp"),
+                                );
+                                Ok(resp)
+                            },
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        let mut term_rx = th.lock().await.take();
+                        let mut open_count = 0u32;
+                        loop {
+                            let next_msg = if let Some(ref mut rx) = term_rx {
+                                tokio::select! {
+                                    _ = rx => {
+                                        let _ = ws.send(WsMsg::Text(
+                                            "<iq id='term-1' from='r113@conference.meet.jitsi/focus' to='me@meet.jitsi/1' type='set' xmlns='jabber:client'><jingle action='session-terminate' sid='s113' xmlns='urn:xmpp:jingle:1'/></iq>".into()
+                                        )).await;
+                                        term_rx = None;
+                                        continue;
+                                    }
+                                    m = ws.next() => m,
+                                }
+                            } else {
+                                ws.next().await
+                            };
+                            let Some(Ok(WsMsg::Text(txt))) = next_msg else {
+                                break;
+                            };
+                            let s = txt.as_str();
+                            if s.starts_with("<open") {
+                                open_count += 1;
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' from='meet.jitsi' id='s1' version='1.0'/>".into(),
+                                    ))
+                                    .await;
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        if open_count == 1 {
+                                            "<features xmlns='http://etherx.jabber.org/streams'><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>ANONYMOUS</mechanism></mechanisms></features>".into()
+                                        } else {
+                                            "<features xmlns='http://etherx.jabber.org/streams'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></features>".into()
+                                        },
+                                    ))
+                                    .await;
+                            } else if s.starts_with("<auth") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>"
+                                            .into(),
+                                    ))
+                                    .await;
+                            } else if s.contains("id='bind-1'") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<iq id='bind-1' type='result' xmlns='jabber:client'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><jid>me@meet.jitsi/1</jid></bind></iq>".into(),
+                                    ))
+                                    .await;
+                            } else if s.contains("id='conf-1'") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<iq id='conf-1' type='result' xmlns='jabber:client'/>"
+                                            .into(),
+                                    ))
+                                    .await;
+                            } else if s.starts_with("<presence") {
+                                let stanzas = [
+                                    "<presence from='r113@conference.meet.jitsi/local' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><item affiliation='none' role='participant'/><status code='110'/></x></presence>",
+                                    "<presence from='r113@conference.meet.jitsi/alice' xmlns='jabber:client'><nick xmlns='http://jabber.org/protocol/nick'>Alice</nick><x xmlns='http://jabber.org/protocol/muc#user'><item affiliation='none' role='participant'/></x></presence>",
+                                    // Initial Jingle offer + source-add for Alice's camera
+                                    "<iq id='j1' from='r113@conference.meet.jitsi/focus' to='me@meet.jitsi/1' type='set' xmlns='jabber:client'>\
+                                      <jingle action='session-initiate' initiator='r113@conference.meet.jitsi/focus' sid='s113' xmlns='urn:xmpp:jingle:1'>\
+                                        <group semantics='BUNDLE' xmlns='urn:xmpp:jingle:apps:grouping:0'><content name='audio'/><content name='video'/></group>\
+                                        <content creator='initiator' name='audio' senders='both'>\
+                                          <description media='audio' xmlns='urn:xmpp:jingle:apps:rtp:1'><payload-type id='111' name='opus' clockrate='48000' channels='2'/><rtcp-mux/></description>\
+                                          <transport ufrag='u113' pwd='p113password1234567890' xmlns='urn:xmpp:jingle:transports:ice-udp:1'>\
+                                            <fingerprint hash='sha-256' setup='actpass' xmlns='urn:xmpp:jingle:apps:dtls:0'>00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF</fingerprint>\
+                                            <candidate component='1' foundation='1' generation='0' id='c1' ip='127.0.0.1' port='12345' priority='2130706431' protocol='udp' type='host'/>\
+                                          </transport>\
+                                        </content>\
+                                        <content creator='initiator' name='video' senders='both'>\
+                                          <description media='video' xmlns='urn:xmpp:jingle:apps:rtp:1'><payload-type id='96' name='VP8' clockrate='90000'/><rtcp-mux/></description>\
+                                          <transport ufrag='u113' pwd='p113password1234567890' xmlns='urn:xmpp:jingle:transports:ice-udp:1'>\
+                                            <fingerprint hash='sha-256' setup='actpass' xmlns='urn:xmpp:jingle:apps:dtls:0'>00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF</fingerprint>\
+                                            <candidate component='1' foundation='1' generation='0' id='c2' ip='127.0.0.1' port='12345' priority='2130706431' protocol='udp' type='host'/>\
+                                          </transport>\
+                                        </content>\
+                                      </jingle>\
+                                    </iq>",
+                                    "<iq id='sa1' from='r113@conference.meet.jitsi/focus' to='me@meet.jitsi/1' type='set' xmlns='jabber:client'>\
+                                      <jingle action='source-add' initiator='r113@conference.meet.jitsi/focus' sid='s113' xmlns='urn:xmpp:jingle:1'>\
+                                        <content creator='initiator' name='video' senders='both'>\
+                                          <description media='video' xmlns='urn:xmpp:jingle:apps:rtp:1'>\
+                                            <source ssrc='5001' xmlns='urn:xmpp:jingle:apps:rtp:ssma:0'>\
+                                              <parameter name='msid' value='alice cam0'/>\
+                                              <ssrc-info owner='r113@conference.meet.jitsi/alice' xmlns='http://jitsi.org/jitmeet'/>\
+                                            </source>\
+                                          </description>\
+                                        </content>\
+                                      </jingle>\
+                                    </iq>",
+                                ];
+                                for st in stanzas {
+                                    let _ = ws.send(WsMsg::Text(st.into())).await;
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf).await;
+                        let body = format!(
+                            "var config = {{ hosts: {{ domain: 'meet.jitsi', muc: 'conference.meet.jitsi' }}, websocket: 'ws://127.0.0.1:{port}/xmpp-websocket' }};"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+
+        let mut backend = JitsiBackend::new().expect("new JitsiBackend");
+        backend
+            .join(&format!("http://127.0.0.1:{port}/r113"), "Viewer")
+            .await
+            .expect("join mock jitsi");
+        let mut bridge = backend
+            .start_webrtc_media()
+            .await
+            .expect("start_webrtc_media")
+            .expect("Jitsi media bridge");
+
+        // Allow Jingle session-initiate + source-add to register Alice's video track
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Now send Jingle session-terminate (e.g. P2P<->JVB transition or bridge failover)
+        let _ = term_tx.send(());
+
+        let mut saw_ended = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(sample)) =
+                tokio::time::timeout(Duration::from_millis(120), bridge.inbound_rx.recv()).await
+                && sample.ended
+                && sample.mid.contains("5001")
+            {
+                saw_ended = true;
+                break;
+            }
+        }
+        assert!(
+            saw_ended,
+            "R11.3: Jitsi JingleTerminated must emit video_ended for previously active remote tracks"
+        );
+
+        let _ = backend.leave().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn jitsi_self_presence_echo_on_mute_does_not_emit_duplicate_connected() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut peek = [0u8; 512];
+                let n = stream.peek(&mut peek).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&peek[..n]);
+                if head.contains("Upgrade: websocket") || head.contains("upgrade: websocket") {
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
+                            stream,
+                            |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                             mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                                resp.headers_mut().insert(
+                                    "Sec-WebSocket-Protocol",
+                                    tokio_tungstenite::tungstenite::http::HeaderValue::from_static("xmpp"),
+                                );
+                                Ok(resp)
+                            },
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        let mut open_count = 0u32;
+                        while let Some(Ok(WsMsg::Text(txt))) = ws.next().await {
+                            let s = txt.as_str();
+                            if s.starts_with("<open") {
+                                open_count += 1;
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' from='meet.jitsi' id='s1' version='1.0'/>".into(),
+                                    ))
+                                    .await;
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        if open_count == 1 {
+                                            "<features xmlns='http://etherx.jabber.org/streams'><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>ANONYMOUS</mechanism></mechanisms></features>".into()
+                                        } else {
+                                            "<features xmlns='http://etherx.jabber.org/streams'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></features>".into()
+                                        },
+                                    ))
+                                    .await;
+                            } else if s.starts_with("<auth") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>"
+                                            .into(),
+                                    ))
+                                    .await;
+                            } else if s.contains("id='bind-1'") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<iq id='bind-1' type='result' xmlns='jabber:client'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><jid>me@meet.jitsi/1</jid></bind></iq>".into(),
+                                    ))
+                                    .await;
+                            } else if s.contains("id='conf-1'") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<iq id='conf-1' type='result' xmlns='jabber:client'/>"
+                                            .into(),
+                                    ))
+                                    .await;
+                            } else if s.starts_with("<presence") {
+                                // Echo self MUC presence on every client presence update (standard XEP-0045)
+                                let to_attr = s
+                                    .find("to='")
+                                    .and_then(|i| s[i + 4..].split('\'').next())
+                                    .unwrap_or("r133@conference.meet.jitsi/local");
+                                let echo = format!(
+                                    "<presence from='{to_attr}' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><item affiliation='none' role='participant'/><status code='110'/></x></presence>"
+                                );
+                                let _ = ws.send(WsMsg::Text(echo.into())).await;
+                            }
+                        }
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf).await;
+                        let body = format!(
+                            "var config = {{ hosts: {{ domain: 'meet.jitsi', muc: 'conference.meet.jitsi' }}, websocket: 'ws://127.0.0.1:{port}/xmpp-websocket' }};"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+
+        let client = JitsiClient::new().unwrap();
+        let mut events = client.subscribe();
+        client
+            .join(&format!("http://127.0.0.1:{port}/r133"), "Tester")
+            .await
+            .expect("join mock jitsi");
+
+        // Consume initial Connected
+        let mut initial_connected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && !initial_connected {
+            if let Ok(Ok(JitsiEvent::StateChanged(conflux_jitsi::JitsiState::Connected))) =
+                tokio::time::timeout(Duration::from_millis(120), events.recv()).await
+            {
+                initial_connected = true;
+            }
+        }
+        assert!(initial_connected, "expected initial JitsiState::Connected");
+
+        // Now toggle mute & raise hand -> Prosody echoes self-presence, must NOT emit duplicate Connected!
+        client.set_audio_muted(false).await.unwrap();
+        client.set_raise_hand(true).await.unwrap();
+        let mut spurious_connected = 0usize;
+        let wait_until = tokio::time::Instant::now() + Duration::from_millis(300);
+        while tokio::time::Instant::now() < wait_until {
+            if let Ok(Ok(JitsiEvent::StateChanged(conflux_jitsi::JitsiState::Connected))) =
+                tokio::time::timeout(Duration::from_millis(60), events.recv()).await
+            {
+                spurious_connected += 1;
+            }
+        }
+        assert_eq!(
+            spurious_connected, 0,
+            "R13.3: Jitsi self-presence echo on mute/hand-raise must not emit spurious duplicate JitsiState::Connected"
+        );
+
+        let _ = client.leave().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn jitsi_source_remove_and_participant_left_emit_audio_ended() {
+        let base_xml = r#"<iq id="init" from="r@muc.meet.jitsi/focus" to="me@meet.jitsi/1" type="set" xmlns="jabber:client">
+          <jingle action="session-initiate" initiator="r@muc.meet.jitsi/focus" sid="s1" xmlns="urn:xmpp:jingle:1">
+            <content creator="initiator" name="audio" senders="both">
+              <description media="audio" xmlns="urn:xmpp:jingle:apps:rtp:1"><payload-type id="111" name="opus" clockrate="48000" channels="2"/><rtcp-mux/></description>
+              <transport ufrag="u1" pwd="p1" xmlns="urn:xmpp:jingle:transports:ice-udp:1"/>
+            </content>
+            <content creator="initiator" name="video" senders="both">
+              <description media="video" xmlns="urn:xmpp:jingle:apps:rtp:1"><payload-type id="96" name="VP8" clockrate="90000"/><rtcp-mux/></description>
+              <transport ufrag="u1" pwd="p1" xmlns="urn:xmpp:jingle:transports:ice-udp:1"/>
+            </content>
+          </jingle>
+        </iq>"#;
+        let base_offer = Arc::new(Mutex::new(Some(
+            conflux_jitsi::parse_jingle_iq(base_xml).unwrap(),
+        )));
+        let remote_tracks: Arc<Mutex<Vec<UnifiedPlanRemoteTrack>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let mid_to_owner: Arc<Mutex<HashMap<String, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let active_peer: Arc<Mutex<Option<JitsiActivePeer>>> = Arc::new(Mutex::new(None));
+        let (inbound_tx, mut inbound_rx) = broadcast::channel(32);
+
+        let add_xml = r#"<iq id="add1" from="r@muc.meet.jitsi/focus" to="me@meet.jitsi/1" type="set" xmlns="jabber:client">
+          <jingle action="source-add" initiator="r@muc.meet.jitsi/focus" sid="s1" xmlns="urn:xmpp:jingle:1">
+            <content creator="initiator" name="audio" senders="both">
+              <description media="audio" xmlns="urn:xmpp:jingle:apps:rtp:1">
+                <source ssrc="6001" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0">
+                  <parameter name="msid" value="alice a0"/>
+                  <ssrc-info owner="r@muc.meet.jitsi/alice" xmlns="http://jitsi.org/jitmeet"/>
+                </source>
+                <source ssrc="6002" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0">
+                  <parameter name="msid" value="bob a0"/>
+                  <ssrc-info owner="r@muc.meet.jitsi/bob" xmlns="http://jitsi.org/jitmeet"/>
+                </source>
+              </description>
+            </content>
+          </jingle>
+        </iq>"#;
+        let add = conflux_jitsi::parse_jingle_iq(add_xml).unwrap();
+        apply_jingle_source_add(
+            &add,
+            &base_offer,
+            &remote_tracks,
+            &mid_to_owner,
+            &active_peer,
+            &["q", "f"],
+            None,
+        )
+        .await;
+
+        let rem_xml = r#"<iq id="rem1" from="r@muc.meet.jitsi/focus" to="me@meet.jitsi/1" type="set" xmlns="jabber:client">
+          <jingle action="source-remove" initiator="r@muc.meet.jitsi/focus" sid="s1" xmlns="urn:xmpp:jingle:1">
+            <content creator="initiator" name="audio" senders="both">
+              <description media="audio" xmlns="urn:xmpp:jingle:apps:rtp:1">
+                <source ssrc="6001" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0"/>
+              </description>
+            </content>
+          </jingle>
+        </iq>"#;
+        let rem = conflux_jitsi::parse_jingle_iq(rem_xml).unwrap();
+        apply_jingle_source_remove(
+            &rem,
+            &base_offer,
+            &remote_tracks,
+            &mid_to_owner,
+            &inbound_tx,
+            &active_peer,
+            &["q", "f"],
+            None,
+        )
+        .await;
+        deactivate_tracks_for_participant(
+            "bob",
+            &base_offer,
+            &remote_tracks,
+            &mid_to_owner,
+            &inbound_tx,
+            &active_peer,
+            &["q", "f"],
+            None,
+        )
+        .await;
+
+        let mut ended_audio = Vec::new();
+        while let Ok(sample) = inbound_rx.try_recv() {
+            if sample.ended && sample.kind == WebRtcMediaKind::Audio {
+                ended_audio.push(sample.mid);
+            }
+        }
+        assert_eq!(
+            ended_audio.len(),
+            2,
+            "R13.4: apply_jingle_source_remove & deactivate_tracks_for_participant must emit audio_ended for deactivated audio tracks (got {ended_audio:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn jitsi_new_poll_muc_echo_preserves_cast_votes() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut peek = [0u8; 512];
+                let n = stream.peek(&mut peek).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&peek[..n]);
+                if head.contains("Upgrade: websocket") || head.contains("upgrade: websocket") {
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
+                            stream,
+                            |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                             mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                                resp.headers_mut().insert(
+                                    "Sec-WebSocket-Protocol",
+                                    tokio_tungstenite::tungstenite::http::HeaderValue::from_static("xmpp"),
+                                );
+                                Ok(resp)
+                            },
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        let mut open_count = 0u32;
+                        let mut pending_new_poll: Option<String> = None;
+                        while let Some(Ok(WsMsg::Text(txt))) = ws.next().await {
+                            let s = txt.as_str();
+                            if s.starts_with("<open") {
+                                open_count += 1;
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' from='meet.jitsi' id='s1' version='1.0'/>".into(),
+                                    ))
+                                    .await;
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        if open_count == 1 {
+                                            "<features xmlns='http://etherx.jabber.org/streams'><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>ANONYMOUS</mechanism></mechanisms></features>".into()
+                                        } else {
+                                            "<features xmlns='http://etherx.jabber.org/streams'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></features>".into()
+                                        },
+                                    ))
+                                    .await;
+                            } else if s.starts_with("<auth") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>"
+                                            .into(),
+                                    ))
+                                    .await;
+                            } else if s.contains("id='bind-1'") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<iq id='bind-1' type='result' xmlns='jabber:client'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><jid>me@meet.jitsi/1</jid></bind></iq>".into(),
+                                    ))
+                                    .await;
+                            } else if s.contains("id='conf-1'") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<iq id='conf-1' type='result' xmlns='jabber:client'/>"
+                                            .into(),
+                                    ))
+                                    .await;
+                            } else if s.starts_with("<presence") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<presence from='r152@conference.meet.jitsi/local' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><item affiliation='owner' role='moderator'/><status code='110'/></x></presence>".into(),
+                                    ))
+                                    .await;
+                            } else if s.contains("new-poll") {
+                                // Hold the MUC echo until after the client votes (simulating network RTT)
+                                let echo = s.replace(
+                                    "to='r152@conference.meet.jitsi'",
+                                    "from='r152@conference.meet.jitsi/local'",
+                                );
+                                pending_new_poll = Some(echo);
+                            } else if s.contains("answer-poll") {
+                                // Deliver the delayed MUC echo of `new-poll` AFTER the vote!
+                                if let Some(echo) = pending_new_poll.take() {
+                                    let _ = ws.send(WsMsg::Text(echo.into())).await;
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf).await;
+                        let body = format!(
+                            "var config = {{ hosts: {{ domain: 'meet.jitsi', muc: 'conference.meet.jitsi' }}, websocket: 'ws://127.0.0.1:{port}/xmpp-websocket' }};"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+
+        let client = JitsiClient::new().unwrap();
+        client
+            .join(&format!("http://127.0.0.1:{port}/r152"), "Host")
+            .await
+            .expect("join mock jitsi");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let poll = client
+            .create_poll("Lunch?", &["Pizza".into(), "Sushi".into()])
+            .await
+            .expect("create_poll");
+        client.vote_poll(&poll.id, &[0]).await.expect("vote_poll");
+        tokio::time::sleep(Duration::from_millis(180)).await;
+
+        let active = client.active_poll().await.expect("active poll");
+        assert_eq!(
+            active.options[0].votes, 1,
+            "R15.2: Jitsi MUC echo of new-poll must not wipe cast votes (poll={active:?})"
+        );
+
+        let _ = client.leave().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn jitsi_pre_muc_drop_emits_failed_and_clean_leave_does_not_emit_failed() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        // Part A: WS drops immediately upon `<open/>` BEFORE MUC join -> must emit JitsiState::Failed (not Left)
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        let server_a = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener_a.accept().await else {
+                    break;
+                };
+                let mut peek = [0u8; 512];
+                let n = stream.peek(&mut peek).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&peek[..n]);
+                if head.contains("Upgrade: websocket") || head.contains("upgrade: websocket") {
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
+                            stream,
+                            |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                             mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                                resp.headers_mut().insert(
+                                    "Sec-WebSocket-Protocol",
+                                    tokio_tungstenite::tungstenite::http::HeaderValue::from_static("xmpp"),
+                                );
+                                Ok(resp)
+                            },
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        let _ = ws.next().await; // read <open/>
+                        let _ = ws.close(None).await;
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf).await;
+                        let body = format!(
+                            "var config = {{ hosts: {{ domain: 'meet.jitsi', muc: 'conference.meet.jitsi' }}, websocket: 'ws://127.0.0.1:{port_a}/xmpp-websocket' }};"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+
+        let client_a = JitsiClient::new().unwrap();
+        let mut rx_a = client_a.subscribe();
+        client_a
+            .join(&format!("http://127.0.0.1:{port_a}/r173a"), "Tester")
+            .await
+            .expect("join mock jitsi A");
+        let mut saw_failed_a = false;
+        let mut saw_left_a = false;
+        let deadline_a = tokio::time::Instant::now() + Duration::from_millis(800);
+        while tokio::time::Instant::now() < deadline_a {
+            if let Ok(Ok(conflux_jitsi::JitsiEvent::StateChanged(st))) =
+                tokio::time::timeout(Duration::from_millis(80), rx_a.recv()).await
+            {
+                match st {
+                    conflux_jitsi::JitsiState::Failed(_) => saw_failed_a = true,
+                    conflux_jitsi::JitsiState::Left => saw_left_a = true,
+                    _ => {}
+                }
+            }
+        }
+        server_a.abort();
+        assert!(
+            saw_failed_a && !saw_left_a,
+            "R17.3a: Jitsi pre-MUC WS disconnect must emit Failed (not silent Left); failed={saw_failed_a}, left={saw_left_a}"
+        );
+
+        // Part B: Compliant XMPP server closes WS immediately on `<close/>` during clean leave() -> must NOT emit Failed
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+        let server_b = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener_b.accept().await else {
+                    break;
+                };
+                let mut peek = [0u8; 512];
+                let n = stream.peek(&mut peek).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&peek[..n]);
+                if head.contains("Upgrade: websocket") || head.contains("upgrade: websocket") {
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
+                            stream,
+                            |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                             mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                                resp.headers_mut().insert(
+                                    "Sec-WebSocket-Protocol",
+                                    tokio_tungstenite::tungstenite::http::HeaderValue::from_static("xmpp"),
+                                );
+                                Ok(resp)
+                            },
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        let mut open_count = 0u32;
+                        while let Some(Ok(WsMsg::Text(txt))) = ws.next().await {
+                            let s = txt.as_str();
+                            if s.starts_with("<open") {
+                                open_count += 1;
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' from='meet.jitsi' id='s1' version='1.0'/>".into(),
+                                    ))
+                                    .await;
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        if open_count == 1 {
+                                            "<features xmlns='http://etherx.jabber.org/streams'><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>ANONYMOUS</mechanism></mechanisms></features>".into()
+                                        } else {
+                                            "<features xmlns='http://etherx.jabber.org/streams'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></features>".into()
+                                        },
+                                    ))
+                                    .await;
+                            } else if s.starts_with("<auth") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>"
+                                            .into(),
+                                    ))
+                                    .await;
+                            } else if s.contains("id='bind-1'") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<iq id='bind-1' type='result' xmlns='jabber:client'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><jid>me@meet.jitsi/1</jid></bind></iq>".into(),
+                                    ))
+                                    .await;
+                            } else if s.contains("id='conf-1'") {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        "<iq id='conf-1' type='result' xmlns='jabber:client'/>"
+                                            .into(),
+                                    ))
+                                    .await;
+                            } else if s.starts_with("<presence") && !s.contains("unavailable") {
+                                let to_attr = s
+                                    .find("to='")
+                                    .and_then(|i| s[i + 4..].split('\'').next())
+                                    .unwrap_or("r173b@conference.meet.jitsi/local");
+                                let echo = format!(
+                                    "<presence from='{to_attr}' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><item affiliation='member' role='participant'/><status code='110'/></x></presence>"
+                                );
+                                let _ = ws.send(WsMsg::Text(echo.into())).await;
+                            } else if s.starts_with("<close") {
+                                // Compliant XMPP server closes WS immediately on <close/>
+                                let _ = ws.close(None).await;
+                                break;
+                            }
+                        }
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf).await;
+                        let body = format!(
+                            "var config = {{ hosts: {{ domain: 'meet.jitsi', muc: 'conference.meet.jitsi' }}, websocket: 'ws://127.0.0.1:{port_b}/xmpp-websocket' }};"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+
+        let client_b = JitsiClient::new().unwrap();
+        let mut rx_b = client_b.subscribe();
+        client_b
+            .join(&format!("http://127.0.0.1:{port_b}/r173b"), "Tester")
+            .await
+            .expect("join mock jitsi B");
+        // Wait for Connected
+        let deadline_c = tokio::time::Instant::now() + Duration::from_millis(800);
+        let mut connected_b = false;
+        while tokio::time::Instant::now() < deadline_c && !connected_b {
+            if let Ok(Ok(conflux_jitsi::JitsiEvent::StateChanged(
+                conflux_jitsi::JitsiState::Connected,
+            ))) = tokio::time::timeout(Duration::from_millis(80), rx_b.recv()).await
+            {
+                connected_b = true;
+            }
+        }
+        assert!(connected_b, "expected mock Jitsi B to reach Connected");
+
+        client_b.leave().await.expect("clean leave");
+        let mut saw_spurious_failed = false;
+        let deadline_b = tokio::time::Instant::now() + Duration::from_millis(300);
+        while tokio::time::Instant::now() < deadline_b {
+            if let Ok(Ok(conflux_jitsi::JitsiEvent::StateChanged(
+                conflux_jitsi::JitsiState::Failed(_),
+            ))) = tokio::time::timeout(Duration::from_millis(50), rx_b.recv()).await
+            {
+                saw_spurious_failed = true;
+            }
+        }
+        server_b.abort();
+        assert!(
+            !saw_spurious_failed,
+            "R17.3b: clean JitsiClient::leave() must NOT emit spurious JitsiState::Failed when server closes WS promptly on <close/>"
         );
     }
 }

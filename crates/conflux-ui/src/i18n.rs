@@ -127,10 +127,10 @@ pub fn detect_system_language() -> Language {
     Language::En
 }
 
-/// Initializes the active language from `CONFLUX_LANG` (if set) or the saved `UserSettings.language`
-/// (`"auto"` -> system locale, otherwise explicit ISO 639-1 code).
-pub fn init_from_setting(setting: &str) -> Language {
-    let lang = if let Ok(env_lang) = std::env::var("CONFLUX_LANG")
+/// Resolves a `UserSettings.language` setting (`"auto"` or ISO 639-1 code) without mutating
+/// the live `ACTIVE_LANG` atomic (used when changing the language preference mid-session).
+pub fn resolve_from_setting(setting: &str) -> Language {
+    if let Ok(env_lang) = std::env::var("CONFLUX_LANG")
         && let Some(parsed) = Language::from_code(&env_lang)
     {
         parsed
@@ -138,7 +138,13 @@ pub fn init_from_setting(setting: &str) -> Language {
         detect_system_language()
     } else {
         Language::from_code(setting).unwrap_or_else(detect_system_language)
-    };
+    }
+}
+
+/// Initializes the active language from `CONFLUX_LANG` (if set) or the saved `UserSettings.language`
+/// (`"auto"` -> system locale, otherwise explicit ISO 639-1 code).
+pub fn init_from_setting(setting: &str) -> Language {
+    let lang = resolve_from_setting(setting);
     set_language(lang);
     lang
 }

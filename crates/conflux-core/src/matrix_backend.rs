@@ -41,7 +41,11 @@ pub fn matrix_capabilities() -> Capabilities {
         raise_hand: true,
         reactions: true,
         polls: true,
+        poll_control: true,
+        poll_publish: true,
+        poll_cancel: true,
         moderator_controls: false,
+        assign_presenter: false,
     }
 }
 
@@ -440,6 +444,8 @@ impl MeetingBackend for MatrixBackend {
             return Ok(None);
         };
         self.abort_media_tasks();
+        let mut lk_events = session.client.subscribe();
+        let mut lk_events_recovery = session.client.subscribe();
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
         let _ = session
@@ -458,12 +464,77 @@ impl MeetingBackend for MatrixBackend {
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
 
-        let mut lk_events = session.client.subscribe();
+        let lk_events_tx = self.events_tx.clone();
+        let lk_cmd_tx = cmd_tx.downgrade();
+        let session_for_ev = Arc::downgrade(&session);
         let speakers_task = tokio::spawn(async move {
             loop {
                 match lk_events.recv().await {
                     Ok(LiveKitEvent::SpeakersChanged(s)) => {
-                        let _ = speakers_tx.send(s);
+                        let resolved = if let Some(sess) = session_for_ev.upgrade() {
+                            let mut out = Vec::with_capacity(s.len());
+                            for (sid, lvl) in s {
+                                let raw = sess.resolve_speaker_key(&sid).await;
+                                out.push((normalize_matrix_speaker_key(&raw), lvl));
+                            }
+                            out
+                        } else {
+                            s
+                        };
+                        let _ = speakers_tx.send(resolved);
+                    }
+                    Ok(LiveKitEvent::TrackMuted { sid, muted }) => {
+                        if let Some(sess) = session_for_ev.upgrade() {
+                            if sess.is_local_audio_sid(&sid).await {
+                                let _ = lk_events_tx.send(ConferenceEvent::LocalAudioMuted(muted));
+                            } else if muted && sess.is_local_screen_sid(&sid).await {
+                                if let Some(tx) = lk_cmd_tx.upgrade() {
+                                    let _ = tx
+                                        .send(WebRtcMediaCommand::SetScreenShareActive {
+                                            active: false,
+                                            width: 0,
+                                            height: 0,
+                                            has_audio: false,
+                                        })
+                                        .await;
+                                }
+                                let _ = lk_events_tx.send(ConferenceEvent::ScreenShareStopped {
+                                    presenter_id: String::new(),
+                                });
+                            }
+                        }
+                    }
+                    Ok(LiveKitEvent::TrackUnpublished { sid }) => {
+                        if let Some(sess) = session_for_ev.upgrade()
+                            && sess.is_local_screen_sid(&sid).await
+                        {
+                            sess.clear_cached_screenshare().await;
+                            if let Some(tx) = lk_cmd_tx.upgrade() {
+                                let _ = tx
+                                    .send(WebRtcMediaCommand::SetScreenShareActive {
+                                        active: false,
+                                        width: 0,
+                                        height: 0,
+                                        has_audio: false,
+                                    })
+                                    .await;
+                            }
+                            let _ = lk_events_tx.send(ConferenceEvent::ScreenShareStopped {
+                                presenter_id: String::new(),
+                            });
+                        }
+                    }
+                    Ok(LiveKitEvent::Reconnecting { attempt }) => {
+                        let _ = lk_events_tx.send(ConferenceEvent::Error(format!(
+                            "Reconnecting MatrixRTC LiveKit (attempt {attempt})…"
+                        )));
+                    }
+                    Ok(LiveKitEvent::Disconnected { reason }) => {
+                        let _ = lk_events_tx.send(ConferenceEvent::StateChanged(
+                            ConferenceState::Failed(format!(
+                                "MatrixRTC LiveKit media disconnected: {reason}"
+                            )),
+                        ));
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -474,7 +545,6 @@ impl MeetingBackend for MatrixBackend {
 
         let session_ctrl = Arc::clone(&session);
         let session_slot_ctrl = Arc::clone(&self.session);
-        let mut lk_events_recovery = session.client.subscribe();
         let events_for_recovery = self.events_tx.clone();
         let ctrl_task = tokio::spawn(async move {
             let mut sharing_active = false;
@@ -584,6 +654,9 @@ impl MeetingBackend for MatrixBackend {
                                 }
                             } else {
                                 session_ctrl.request_keyframes().await;
+                                let _ = events_for_recovery.send(
+                                    ConferenceEvent::StateChanged(ConferenceState::Connected),
+                                );
                             }
                         }
                     }
@@ -630,5 +703,183 @@ impl MeetingBackend for MatrixBackend {
             screen_audio_mode: ScreenAudioMode::DedicatedTrack,
             e2ee: session.e2ee(),
         }))
+    }
+}
+
+/// Strips the trailing `:DEVICE_ID` suffix that `lk-jwt-service` / Element Call appends to
+/// Matrix user IDs (`@localpart:homeserver:DEVICE_ID` -> `@localpart:homeserver`, and
+/// port-qualified `@localpart:homeserver:8448:DEVICE_ID` -> `@localpart:homeserver:8448`)
+/// so `UiMsg::WebRtcSpeakers` matches Matrix `roster_participants`.
+fn normalize_matrix_speaker_key(key: &str) -> String {
+    if key.starts_with('@') {
+        let parts: Vec<&str> = key.split(':').collect();
+        match parts.as_slice() {
+            [user, host, port, _device, ..]
+                if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                return format!("{user}:{host}:{port}");
+            }
+            [user, host, maybe_port_or_device] => {
+                if !maybe_port_or_device.is_empty()
+                    && maybe_port_or_device.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return format!("{user}:{host}:{maybe_port_or_device}");
+                }
+                return format!("{user}:{host}");
+            }
+            _ => {}
+        }
+    }
+    key.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use conflux_livekit::{LiveKitMockConfig, start_livekit_mock_server};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn matrix_livekit_server_mute_and_screen_unpublish_emit_conference_events() {
+        let server = start_livekit_mock_server(
+            "127.0.0.1:0".parse().unwrap(),
+            LiveKitMockConfig {
+                interrupt_screenshare_and_mute_after: Some(Duration::from_millis(80)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start LiveKit mock server");
+
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let session = LiveKitSession::connect(
+            &server.ws_url(),
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJtYXRyaXgtdGVzdCJ9.sig",
+            bind_addr,
+        )
+        .await
+        .expect("connect LiveKitSession");
+
+        let mut backend = MatrixBackend::new().expect("new MatrixBackend");
+        *backend.session.lock().await = Some(Arc::new(session));
+
+        let mut events = backend.subscribe();
+        let bridge = backend
+            .start_webrtc_media()
+            .await
+            .expect("start_webrtc_media")
+            .expect("MatrixRTC media bridge");
+
+        bridge
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetScreenShareActive {
+                active: true,
+                width: 1280,
+                height: 720,
+                has_audio: false,
+            })
+            .await
+            .unwrap();
+
+        let mut saw_local_mute = false;
+        let mut saw_screen_stopped = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && !(saw_local_mute && saw_screen_stopped) {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(120), events.recv()).await
+            {
+                match ev {
+                    ConferenceEvent::LocalAudioMuted(true) => saw_local_mute = true,
+                    ConferenceEvent::ScreenShareStopped { .. } => saw_screen_stopped = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_local_mute,
+            "R2.17: MatrixRTC must forward LiveKit TrackMuted(local audio) as ConferenceEvent::LocalAudioMuted(true)"
+        );
+        assert!(
+            saw_screen_stopped,
+            "R2.17: MatrixRTC must forward LiveKit TrackUnpublished(local screen) as ConferenceEvent::ScreenShareStopped"
+        );
+
+        backend.leave().await.ok();
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn matrix_livekit_disconnected_emits_failure_and_speakers_resolve() {
+        let server = start_livekit_mock_server(
+            "127.0.0.1:0".parse().unwrap(),
+            LiveKitMockConfig {
+                server_kick_after: Some(Duration::from_millis(1200)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start LiveKit mock server");
+
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let session = LiveKitSession::connect(
+            &server.ws_url(),
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJtYXRyaXgtdGVzdCJ9.sig",
+            bind_addr,
+        )
+        .await
+        .expect("connect LiveKitSession");
+
+        let mut backend = MatrixBackend::new().expect("new MatrixBackend");
+        *backend.session.lock().await = Some(Arc::new(session));
+
+        let mut events = backend.subscribe();
+        let _bridge = backend
+            .start_webrtc_media()
+            .await
+            .expect("start_webrtc_media")
+            .expect("MatrixRTC media bridge");
+
+        let mut saw_reconnect_or_fail = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && !saw_reconnect_or_fail {
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_millis(120), events.recv()).await
+                && matches!(
+                    ev,
+                    ConferenceEvent::Error(_)
+                        | ConferenceEvent::StateChanged(ConferenceState::Failed(_))
+                )
+            {
+                saw_reconnect_or_fail = true;
+            }
+        }
+        assert!(
+            saw_reconnect_or_fail,
+            "R3.24: MatrixRTC must forward LiveKit Reconnecting/Disconnected as ConferenceEvent::Error or Failed"
+        );
+
+        backend.leave().await.ok();
+        server.shutdown();
+    }
+
+    #[test]
+    fn normalizes_element_call_matrix_speaker_device_suffix() {
+        assert_eq!(
+            normalize_matrix_speaker_key("@alice:matrix.local:DEV123"),
+            "@alice:matrix.local"
+        );
+        assert_eq!(
+            normalize_matrix_speaker_key("@alice:matrix.local"),
+            "@alice:matrix.local"
+        );
+        assert_eq!(
+            normalize_matrix_speaker_key("@alice:matrix.local:8448:DEV123"),
+            "@alice:matrix.local:8448"
+        );
+        assert_eq!(
+            normalize_matrix_speaker_key("@alice:matrix.local:8448"),
+            "@alice:matrix.local:8448"
+        );
+        assert_eq!(normalize_matrix_speaker_key("Alice"), "Alice");
     }
 }

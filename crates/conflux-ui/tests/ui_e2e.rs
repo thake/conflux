@@ -1671,3 +1671,28 @@ fn headless_gtk4_ui_memory_safety_and_cycle_leak_regression() {
         );
     }
 }
+
+/// Real headless GTK4 UI UX & failure-path regression suite (`--ux-regression-test`):
+/// Confirms UX state transitions, persistence roundtrips, dialog validation, E2EE/passcode
+/// flows, moderation/whiteboard/poll/breakout sync, and error feedback on real GTK4 widgets.
+#[test]
+fn headless_gtk4_ui_ux_regression_suite() {
+    let Some(headless) = common::HeadlessDisplay::start() else {
+        eprintln!("Skipping GTK4 UI UX regression suite: no headless display available");
+        return;
+    };
+    let bin = env!("CARGO_BIN_EXE_conflux");
+    let output = headless
+        .command(bin, &["--ux-regression-test"])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .output()
+        .expect("failed to launch conflux --ux-regression-test");
+    if !output.status.success() {
+        panic!(
+            "GTK4 UI UX regression suite failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
