@@ -1,7 +1,6 @@
 #![allow(unused_imports)]
 use super::context::{
-    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, disarm_sfb_if_owner,
-    format_shortcut_hint,
+    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, format_shortcut_hint,
 };
 use crate::chat::{
     MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_participant_row,
@@ -37,8 +36,8 @@ use crate::ui_helpers::{
 };
 use conflux_core::{
     ConferenceEvent, ConferenceState, CreateBreakoutRoomsRequest, SharerFrameSource,
-    activate_av_bridges, default_registry, renegotiate_av_video, run_appsharing_session,
-    start_av_negotiation,
+    activate_av_bridges, default_registry, renegotiate_av_video_rw, run_appsharing_session,
+    start_av_negotiation_rw,
 };
 use conflux_media::{
     AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor, MultiStreamVideoReceiver,
@@ -396,6 +395,100 @@ pub(crate) fn handle_conference_event(ctx: &Rc<AppContext>, ev: ConferenceEvent)
                             "You have been admitted from the lobby.",
                         );
                     }
+                    // When connected via SfB 2019 (`SfbBackend`), start UCWA ICE/SRTP A/V
+                    // negotiation and viewer application-sharing subscription.
+                    if let Some(sfb_c) = ctx.active_sfb_client() {
+                        let should_start_av = {
+                            let mut m = media.borrow_mut();
+                            if m.av_started {
+                                false
+                            } else {
+                                m.av_started = true;
+                                true
+                            }
+                        };
+                        if should_start_av {
+                            let c = Arc::clone(&sfb_c);
+                            let nice_slot = Arc::clone(&ctx.nice_ice);
+                            let tx = tx_for_media.clone();
+                            let (local_key_b64, local_vkey_b64) = {
+                                let m = media.borrow();
+                                (
+                                    m.local_srtp_key.to_sdp_inline_base64(),
+                                    m.local_video_srtp_key.to_sdp_inline_base64(),
+                                )
+                            };
+                            let av_neg_slot = Arc::clone(&ctx.av_neg_task);
+                            let handle = rt_for_media.spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                                let mras = c.read().await.fetch_media_relay_token().await.ok();
+                                if let Some(ref tok) = mras {
+                                    let relay_summary = tok
+                                        .relays
+                                        .first()
+                                        .map(|r| r.host_name.clone())
+                                        .unwrap_or_else(|| "direct".into());
+                                    info!(relay = %relay_summary, "GTK4 session acquired MRAS TURN token");
+                                    let _ = tx
+                                        .send(UiMsg::MediaStatus(format!(
+                                            "Connected (ICE / {relay_summary})"
+                                        )))
+                                        .await;
+                                }
+                                match start_av_negotiation_rw(
+                                    &c,
+                                    mras.as_ref(),
+                                    &local_key_b64,
+                                    Some(&local_vkey_b64),
+                                    true,
+                                    false,
+                                    false,
+                                )
+                                .await
+                                {
+                                    Ok(nice) => {
+                                        *nice_slot.lock().await = Some(nice);
+                                    }
+                                    Err(e) => error!(error = %e, "GTK4 A/V negotiation failed"),
+                                }
+                            });
+                            if let Ok(mut guard) = av_neg_slot.lock()
+                                && let Some(prev) = guard.replace(handle)
+                            {
+                                prev.abort();
+                            }
+                        }
+                        let should_start_as = {
+                            let mut m = media.borrow_mut();
+                            if !m.app_sharing_started {
+                                m.app_sharing_started = true;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_start_as {
+                            let c = Arc::clone(&sfb_c);
+                            let offer_slot = Arc::clone(&ctx.app_sharing_offer);
+                            let handle = rt_for_media.spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                                match c.read().await.start_application_sharing().await {
+                                    Ok(o) => {
+                                        info!("GTK4 sent addApplicationSharing viewer offer");
+                                        *offer_slot.lock().await = Some(o);
+                                    }
+                                    Err(e) => {
+                                        info!(error = %e, "addApplicationSharing not started on initial connect (will retry on ScreenShareStarted)");
+                                    }
+                                }
+                            });
+                            if let Ok(mut g) = ctx.as_init_task.lock()
+                                && let Some(prev) = g.replace(handle)
+                            {
+                                prev.abort();
+                            }
+                        }
+                    }
                 }
                 ConferenceState::Denied { reason } => {
                     ctx.teardown_media();
@@ -455,7 +548,12 @@ pub(crate) fn handle_conference_event(ctx: &Rc<AppContext>, ev: ConferenceEvent)
                             "Ready",
                             "Left meeting",
                         );
-                    } else if was_in_flight || status_badge.text().as_str() == "Connecting…" {
+                    } else if was_in_flight
+                        || matches!(
+                            status_badge.text().as_str(),
+                            "Connecting…" | "Joining..." | "Resolving..."
+                        )
+                    {
                         protocol_badge_for_loop.set_visible(false);
                         set_header_status(
                             &status_pill,
@@ -829,8 +927,83 @@ pub(crate) fn handle_conference_event(ctx: &Rc<AppContext>, ev: ConferenceEvent)
         ConferenceEvent::ScreenShareStarted { presenter_name, .. } => {
             status_pill
                 .set_tooltip_text(Some(&format!("{presenter_name} is sharing their screen")));
+            let local_name = {
+                let raw = name_entry_for_media.text().trim().to_string();
+                if !raw.is_empty() {
+                    raw
+                } else {
+                    let m = media.borrow();
+                    let n = m.local_display_name.trim();
+                    if n.is_empty() {
+                        UserSettings::default().display_name
+                    } else {
+                        n.to_string()
+                    }
+                }
+            };
+            let remote_takeover = {
+                let m = media.borrow();
+                (m.screencast.is_some() || m.screen_capture.is_some() || m.fake_screen_sharing)
+                    && !presenter_name.trim().eq_ignore_ascii_case(&local_name)
+                    && presenter_name != "Presenter"
+            };
+            if remote_takeover {
+                info!(%presenter_name, "Another participant took over screen sharing — stopping local share and switching to viewer");
+                let pw_to_hide = {
+                    let mut m = media.borrow_mut();
+                    if let Some(h) = m.rdp_task.take() {
+                        h.abort();
+                    }
+                    m.stop_screen_audio();
+                    m.fake_screen_sharing = false;
+                    m.screen_capture = None;
+                    m.screencast = None;
+                    m.rdp_active = false;
+                    m.presenter_window.clone()
+                };
+                if let Some(pw) = pw_to_hide {
+                    pw.hide();
+                }
+                presenter_dock_for_loop.set_visible(false);
+                set_dock_btn_state(
+                    &share_btn_for_loop,
+                    "screen-shared-symbolic",
+                    "Share",
+                    DockStyle::Normal,
+                );
+                status_pill.set_tooltip_text(Some(&format!("Viewing {presenter_name}'s screen")));
+            }
+            if let Some(sfb_c) = ctx.active_sfb_client() {
+                let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
+                append_chat_row_capped(
+                    &chat_list,
+                    &make_system_divider(&format!("{presenter_name} started sharing"), &now_hhmm),
+                    MAX_CHAT_ROWS,
+                );
+                let offer_slot = Arc::clone(&ctx.app_sharing_offer);
+                rt_for_media.spawn(async move {
+                    if remote_takeover {
+                        *offer_slot.lock().await = None;
+                    }
+                    if offer_slot.lock().await.is_none()
+                        && let Ok(o) = sfb_c.read().await.start_application_sharing().await
+                    {
+                        info!("GTK4 sent addApplicationSharing viewer offer on ScreenShareStarted");
+                        *offer_slot.lock().await = Some(o);
+                    }
+                });
+            }
         }
         ConferenceEvent::ScreenShareStopped { presenter_id } => {
+            if ctx.active_sfb_client().is_some() {
+                let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
+                append_chat_row_capped(
+                    &chat_list,
+                    &make_system_divider("Screen sharing stopped", &now_hhmm),
+                    MAX_CHAT_ROWS,
+                );
+                let _ = tx_for_media.try_send(UiMsg::RdpScreenStopped);
+            }
             let stopped_local = {
                 let mut m = media.borrow_mut();
                 let is_local_presenter = presenter_id.is_empty()
@@ -1494,8 +1667,191 @@ pub(crate) fn handle_conference_event(ctx: &Rc<AppContext>, ev: ConferenceEvent)
                 }
             }
         }
+        ConferenceEvent::ParticipantVideoChanged {
+            participant_id,
+            display_name,
+            video_msi,
+            active,
+        } => {
+            let local_name = {
+                let raw = name_entry_for_media.text().trim().to_string();
+                if !raw.is_empty() {
+                    raw
+                } else {
+                    let m = media.borrow();
+                    let n = m.local_display_name.trim();
+                    if n.is_empty() {
+                        UserSettings::default().display_name
+                    } else {
+                        n.to_string()
+                    }
+                }
+            };
+            info!(%participant_id, ?display_name, ?video_msi, active, "UCWA ParticipantVideoChanged");
+            if let Some(msi) = video_msi {
+                let name = display_name.unwrap_or_else(|| format!("Participant {msi}"));
+                if name.eq_ignore_ascii_case(&local_name) {
+                    return;
+                }
+                let tiles_changed = {
+                    let mut m = media.borrow_mut();
+                    if !active {
+                        let before = m.remote_tiles.len();
+                        m.remote_tiles.retain(|t| t.ssrc != msi);
+                        m.pinned_ssrcs.retain(|&s| s != msi);
+                        m.remote_tiles.len() != before
+                    } else if let Some(tile) = m.remote_tiles.iter_mut().find(|t| t.ssrc == msi) {
+                        if tile.label != name {
+                            tile.label = name.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if tiles_changed {
+                    ctx.rebuild_stage();
+                }
+                let msis = Arc::clone(&ctx.active_video_msis);
+                rt_for_media.spawn(async move {
+                    let mut guard = msis.lock().await;
+                    if active {
+                        guard.insert(msi, name);
+                    } else {
+                        guard.remove(&msi);
+                    }
+                });
+            }
+        }
+        ConferenceEvent::AudioVideoNegotiated { sdp_answer } => {
+            if media.borrow().srtp_audio.is_some() {
+                info!("Ignoring mid-call renegotiation SDP answer (active SRTP bridges preserved)");
+                return;
+            }
+            let nice_slot = Arc::clone(&ctx.nice_ice);
+            let tx = tx_for_media.clone();
+            let fallback_port = media.borrow().local_audio_port;
+            let local_vkey_raw = media.borrow().local_video_srtp_key.raw;
+            let msis_for_av = Arc::clone(&ctx.active_video_msis);
+            let slot_labels_for_av = Arc::clone(&ctx.slot_labels);
+            let vsr_slot = Arc::clone(&ctx.vsr_task);
+            let srtp_gen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
+            rt_for_media.spawn(async move {
+                let mut guard = nice_slot.lock().await;
+                if let Some(nice) = guard.as_mut()
+                    && let Some(res) = activate_av_bridges(
+                        nice,
+                        &sdp_answer,
+                        local_vkey_raw,
+                        fallback_port,
+                        msis_for_av,
+                        slot_labels_for_av,
+                    )
+                    .await
+                {
+                    if let Some(prev) = std::mem::replace(&mut *vsr_slot.lock().await, res.vsr_task)
+                    {
+                        prev.abort();
+                    }
+                    if let Some(a) = res.audio {
+                        let _ = tx
+                            .send(UiMsg::SessionScoped {
+                                session_gen: srtp_gen,
+                                msg: Box::new(UiMsg::SrtpAudioReady {
+                                    local_rx_port: a.local_rx_port,
+                                    remote_tx_port: a.remote_tx_port,
+                                    remote_key: a.remote_key,
+                                }),
+                            })
+                            .await;
+                    }
+                    if let Some(v) = res.video {
+                        let _ = tx
+                            .send(UiMsg::SessionScoped {
+                                session_gen: srtp_gen,
+                                msg: Box::new(UiMsg::SrtpVideoReady {
+                                    local_rx_port: v.local_rx_port,
+                                    remote_tx_port: v.remote_tx_port,
+                                    remote_key: v.remote_key,
+                                    payload_type: v.payload_type,
+                                    video_quality: res.video_quality,
+                                }),
+                            })
+                            .await;
+                    }
+                }
+            });
+        }
+        ConferenceEvent::ApplicationSharingNegotiated { sdp_answer } => {
+            if media.borrow().rdp_task.is_some() {
+                info!("Ignoring duplicate/renegotiation ApplicationSharing SDP answer");
+                return;
+            }
+            let Some(sfb_c) = ctx.active_sfb_client() else {
+                return;
+            };
+            let offer_slot = Arc::clone(&ctx.app_sharing_offer);
+            let rx_slot = Arc::clone(&ctx.sharer_frame_rx);
+            let tx = tx_for_media.clone();
+            let handle = rt_for_media.spawn(async move {
+                let Some(offer) = offer_slot.lock().await.clone() else {
+                    error!("ApplicationSharingNegotiated without local offer");
+                    return;
+                };
+                let sharer_src = if offer.role == AppSharingRole::Sharer {
+                    rx_slot
+                        .lock()
+                        .await
+                        .take()
+                        .map(|(frame_rx, width, height)| SharerFrameSource {
+                            frame_rx,
+                            width,
+                            height,
+                        })
+                } else {
+                    None
+                };
+                let (viewer_tx, mut viewer_rx) = tokio::sync::mpsc::channel::<RdpFrame>(8);
+                let tx_fwd = tx.clone();
+                let latest_slot: Arc<std::sync::Mutex<Option<RdpFrame>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+                let pending_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let fwd = tokio::spawn(async move {
+                    while let Some(frame) = viewer_rx.recv().await {
+                        if let Ok(mut g) = latest_slot.lock() {
+                            *g = Some(frame);
+                        }
+                        if !pending_flag.swap(true, std::sync::atomic::Ordering::AcqRel)
+                            && tx_fwd
+                                .send(UiMsg::RdpScreenFrameReady {
+                                    slot: Arc::clone(&latest_slot),
+                                    pending: Arc::clone(&pending_flag),
+                                })
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                if let Err(e) =
+                    run_appsharing_session(sfb_c, offer, &sdp_answer, sharer_src, Some(viewer_tx))
+                        .await
+                {
+                    error!(error = %e, "ApplicationSharing session failed");
+                }
+                fwd.abort();
+                let _ = tx.send(UiMsg::RdpScreenStopped).await;
+            });
+            media.borrow_mut().rdp_task = Some(handle);
+        }
         ConferenceEvent::Error(err) => {
             error!(%err, "Conference backend error");
+            if stack.visible_child_name().as_deref() == Some("join") {
+                return;
+            }
             let lower = err.to_ascii_lowercase();
             if err.starts_with("Reconnecting") || lower.contains("reconnecting") {
                 let was_reconnecting = {

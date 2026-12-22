@@ -1,7 +1,6 @@
 #![allow(unused_imports)]
 use super::context::{
-    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, disarm_sfb_if_owner,
-    format_shortcut_hint,
+    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, format_shortcut_hint,
 };
 use crate::chat::{
     MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_participant_row,
@@ -37,8 +36,8 @@ use crate::ui_helpers::{
 };
 use conflux_core::{
     ConferenceEvent, ConferenceState, CreateBreakoutRoomsRequest, SharerFrameSource,
-    activate_av_bridges, default_registry, renegotiate_av_video, run_appsharing_session,
-    start_av_negotiation,
+    activate_av_bridges, default_registry, renegotiate_av_video_rw, run_appsharing_session,
+    start_av_negotiation_rw,
 };
 use conflux_media::{
     AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor, MultiStreamVideoReceiver,
@@ -69,7 +68,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
     let av_neg_task = Arc::clone(&ctx.av_neg_task);
     let breakout_event_task = Arc::clone(&ctx.breakout_event_task);
     let cam_btn = ctx.meeting.cam_btn.clone();
-    let client = Arc::clone(&ctx.client);
+    let sfb_client_slot = Arc::clone(&ctx.sfb_client);
     let e2ee_entry = ctx.prejoin.e2ee_entry.clone();
     let in_breakout_mode = Arc::clone(&ctx.in_breakout_mode);
     let join_btn = ctx.prejoin.join_btn.clone();
@@ -96,7 +95,6 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
     let save_room_dialog = &ctx.save_room;
     let session_gen = Arc::clone(&ctx.session_gen);
     let settings_window = ctx.settings.window.clone();
-    let sfb_active_gen = Arc::clone(&ctx.sfb_active_gen);
     let share_btn = ctx.meeting.share_btn.clone();
     let sharer_frame_rx = Arc::clone(&ctx.sharer_frame_rx);
     let speaker_btn = ctx.meeting.speaker_btn.clone();
@@ -111,7 +109,6 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
     let window = ctx.window.clone();
 
     {
-        let client = Arc::clone(&client);
         let rt = Arc::clone(&rt);
         let url_entry = url_entry.clone();
         let join_status_p = join_status.clone();
@@ -125,26 +122,10 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 return;
             }
             let url = normalize_meeting_url(&raw_url);
-            let client = Arc::clone(&client);
             let tx = tx.clone();
             rt.spawn(async move {
                 let registry = default_registry();
-                let detected_provider = registry.detect(&url);
-                if let Some(provider) = detected_provider
-                    && provider.protocol_id() != "sfb"
-                {
-                    let res = match provider.create_backend() {
-                        Ok(backend) => backend
-                            .probe(&url)
-                            .await
-                            .map(|r| r.summary)
-                            .map_err(|e| e.to_string()),
-                        Err(e) => Err(e.to_string()),
-                    };
-                    let _ = tx.send(UiMsg::ProbeResult(res)).await;
-                    return;
-                }
-                if detected_provider.is_none() {
+                let Some(provider) = registry.detect(&url) else {
                     let _ = tx
                         .send(UiMsg::ProbeResult(Err(
                             "Unsupported meeting link. Open Settings → Meeting Links to see supported URL formats."
@@ -152,34 +133,22 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                         )))
                         .await;
                     return;
-                }
-                let guard = client.lock().await;
-                let res = guard.probe(&url).await.map(|report| {
-                    let info = &report.launcher;
-                    let parsed = &report.meeting_url;
-                    let oauth = report
-                        .oauth_challenge
-                        .as_ref()
-                        .map(|o| format!(" | OAuth={}", o.grant_type))
-                        .unwrap_or_default();
-                    format!(
-                        "Server: {} ({}) | valid={} | LWA={} | organizer={}{oauth}",
-                        info.server_fqdn.as_deref().unwrap_or("unknown"),
-                        info.server_build.as_deref().unwrap_or("unknown"),
-                        info.valid_meeting,
-                        info.is_lwa_enabled,
-                        parsed.organizer
-                    )
-                });
-                let _ = tx
-                    .send(UiMsg::ProbeResult(res.map_err(|e| e.to_string())))
-                    .await;
+                };
+                let res = match provider.create_backend() {
+                    Ok(backend) => backend
+                        .probe(&url)
+                        .await
+                        .map(|r| r.summary)
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = tx.send(UiMsg::ProbeResult(res)).await;
             });
         });
     }
 
     {
-        let client = Arc::clone(&client);
+        let sfb_slot_join = Arc::clone(&sfb_client_slot);
         let backend_slot = Arc::clone(&active_backend);
         let main_task_join = Arc::clone(&main_event_task);
         let in_br_join = Arc::clone(&in_breakout_mode);
@@ -189,7 +158,6 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
         let as_init_join = Arc::clone(&as_init_task);
         let pending_leave_join = Arc::clone(&pending_leave_task);
         let session_gen_join = Arc::clone(&session_gen);
-        let sfb_gen_join = Arc::clone(&sfb_active_gen);
         let rt = Arc::clone(&rt);
         let url_entry = url_entry.clone();
         let recent_box_j = recent_box.clone();
@@ -298,7 +266,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 );
             }
             ctx_rb.rebuild_rooms();
-            let client = Arc::clone(&client);
+            let sfb_slot_ref = Arc::clone(&sfb_slot_join);
             let backend_slot = Arc::clone(&backend_slot);
             let main_task_slot = Arc::clone(&main_task_join);
             let in_br_flag = Arc::clone(&in_br_join);
@@ -308,8 +276,6 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
             let as_init_slot = Arc::clone(&as_init_join);
             let pending_leave_slot = Arc::clone(&pending_leave_join);
             let gen_join_ref = Arc::clone(&session_gen_join);
-            let sfb_gen_ref = Arc::clone(&sfb_gen_join);
-            sfb_gen_ref.store(0, std::sync::atomic::Ordering::SeqCst);
             let tx = tx.clone();
             rt.spawn(async move {
                 // Serialize any in-flight leave() before starting a new join() so Leave never races & kills Meeting #2!
@@ -337,148 +303,14 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 if let Some(mut prev_b) = backend_slot.lock().await.take() {
                     let _ = prev_b.leave().await;
                 }
+                if let Ok(mut g) = sfb_slot_ref.lock() {
+                    *g = None;
+                }
                 if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
                     return;
                 }
                 let registry = default_registry();
-                let detected_provider = registry.detect(&url);
-                if let Some(provider) = detected_provider
-                    && provider.protocol_id() != "sfb"
-                {
-                    let safe_url = redact_url_secrets(&url);
-                    info!(protocol = provider.protocol_id(), url = %safe_url, "Joining via detected conference backend");
-                    match provider.create_backend() {
-                        Ok(mut backend) => {
-                            let caps = backend.capabilities();
-                            let _ = tx
-                                .send(UiMsg::SessionScoped {
-                                    session_gen: my_gen,
-                                    msg: Box::new(UiMsg::CapabilitiesUpdated(caps)),
-                                })
-                                .await;
-                            let _ = tx
-                                .send(UiMsg::SessionScoped {
-                                    session_gen: my_gen,
-                                    msg: Box::new(UiMsg::ProtocolBadge(
-                                        provider.display_name().to_string(),
-                                    )),
-                                })
-                                .await;
-                            let mut rx = backend.subscribe();
-                            let tx_ev = tx.clone();
-                            let in_br_ev = Arc::clone(&in_br_flag);
-                            let gen_fwd = Arc::clone(&gen_join_ref);
-                            let fwd_handle = tokio::spawn(async move {
-                                loop {
-                                    let ev = match rx.recv().await {
-                                        Ok(ev) => ev,
-                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                                            tracing::warn!(skipped, "Conference backend event forwarder lagged");
-                                            continue;
-                                        }
-                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                                    };
-                                    if gen_fwd.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
-                                        break;
-                                    }
-                                    if in_br_ev.load(std::sync::atomic::Ordering::SeqCst) {
-                                        match ev {
-                                            ConferenceEvent::BreakoutRoomsUpdated(rooms) => {
-                                                let empty = rooms.is_empty();
-                                                if tx_ev
-                                                    .send(UiMsg::SessionScoped {
-                                                        session_gen: my_gen,
-                                                        msg: Box::new(UiMsg::Conference(
-                                                            ConferenceEvent::BreakoutRoomsUpdated(
-                                                                rooms,
-                                                            ),
-                                                        )),
-                                                    })
-                                                    .await
-                                                    .is_err()
-                                                {
-                                                    break;
-                                                }
-                                                if empty {
-                                                    let _ = tx_ev
-                                                        .send(UiMsg::SessionScoped {
-                                                            session_gen: my_gen,
-                                                            msg: Box::new(UiMsg::ReturnToMainRoom),
-                                                        })
-                                                        .await;
-                                                }
-                                            }
-                                            ConferenceEvent::BreakoutRoomLeft => {
-                                                let _ = tx_ev
-                                                    .send(UiMsg::SessionScoped {
-                                                        session_gen: my_gen,
-                                                        msg: Box::new(UiMsg::ReturnToMainRoom),
-                                                    })
-                                                    .await;
-                                            }
-                                            _ => {}
-                                        }
-                                        continue;
-                                    }
-                                    if tx_ev
-                                        .send(UiMsg::SessionScoped {
-                                            session_gen: my_gen,
-                                            msg: Box::new(UiMsg::Conference(ev)),
-                                        })
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                            });
-                            let fwd_abort = fwd_handle.abort_handle();
-                            if let Some(prev) = main_task_slot.lock().await.replace(fwd_handle) {
-                                prev.abort();
-                            }
-                            if let Err(e) = backend.join(&url, &name).await {
-                                cleanup_failed_join_forwarder(
-                                    &fwd_abort,
-                                    &main_task_slot,
-                                    &gen_join_ref,
-                                    my_gen,
-                                )
-                                .await;
-                                if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) == my_gen
-                                {
-                                    error!(error = %e, "Conference backend join failed");
-                                    let _ = tx
-                                        .send(UiMsg::SessionScoped {
-                                            session_gen: my_gen,
-                                            msg: Box::new(UiMsg::JoinError(e.to_string())),
-                                        })
-                                        .await;
-                                }
-                                return;
-                            }
-                            if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
-                                let _ = backend.leave().await;
-                                return;
-                            }
-                            *breakouts_slot.lock().await = backend.breakouts();
-                            *polls_slot.lock().await = backend.polls();
-                            *backend_slot.lock().await = Some(backend);
-                        }
-                        Err(e) => {
-                            if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
-                                error!(error = %e, "Conference backend creation failed");
-                                let _ = tx
-                                    .send(UiMsg::SessionScoped {
-                                        session_gen: my_gen,
-                                        msg: Box::new(UiMsg::JoinError(e.to_string())),
-                                    })
-                                    .await;
-                            }
-                        }
-                    }
-                    return;
-                }
-                if detected_provider.is_none() {
+                let Some(provider) = registry.detect(&url) else {
                     let _ = tx
                         .send(UiMsg::SessionScoped {
                             session_gen: my_gen,
@@ -489,39 +321,137 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                         })
                         .await;
                     return;
-                }
-                *backend_slot.lock().await = None;
-                *breakouts_slot.lock().await = None;
-                *polls_slot.lock().await = None;
-                let _ = tx
-                    .send(UiMsg::SessionScoped {
-                        session_gen: my_gen,
-                        msg: Box::new(UiMsg::ProtocolBadge("SfB 2019 · SRTP".to_string())),
-                    })
-                    .await;
-                let _ = tx
-                    .send(UiMsg::SessionScoped {
-                        session_gen: my_gen,
-                        msg: Box::new(UiMsg::CapabilitiesUpdated(
-                            conflux_core::sfb_backend::sfb_capabilities(),
-                        )),
-                    })
-                    .await;
-                let mut guard = client.lock().await;
-                if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
-                    return;
-                }
-                sfb_gen_ref.store(my_gen, std::sync::atomic::Ordering::SeqCst);
-                match guard.join(&url, &name).await {
-                    Ok(_) => {
-                        if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
-                            disarm_sfb_if_owner(&sfb_gen_ref, my_gen);
-                            let _ = guard.leave().await;
+                };
+                let safe_url = redact_url_secrets(&url);
+                info!(protocol = provider.protocol_id(), url = %safe_url, "Joining via unified conference backend");
+                match provider.create_backend() {
+                    Ok(mut backend) => {
+                        let caps = backend.capabilities();
+                        let badge = if provider.protocol_id() == "sfb" {
+                            "SfB 2019 · SRTP".to_string()
+                        } else {
+                            provider.display_name().to_string()
+                        };
+                        if let Ok(mut g) = sfb_slot_ref.lock() {
+                            *g = backend.sfb_client();
                         }
+                        let _ = tx
+                            .send(UiMsg::SessionScoped {
+                                session_gen: my_gen,
+                                msg: Box::new(UiMsg::CapabilitiesUpdated(caps)),
+                            })
+                            .await;
+                        let _ = tx
+                            .send(UiMsg::SessionScoped {
+                                session_gen: my_gen,
+                                msg: Box::new(UiMsg::ProtocolBadge(badge)),
+                            })
+                            .await;
+                        let mut rx = backend.subscribe();
+                        let tx_ev = tx.clone();
+                        let in_br_ev = Arc::clone(&in_br_flag);
+                        let gen_fwd = Arc::clone(&gen_join_ref);
+                        let fwd_handle = tokio::spawn(async move {
+                            loop {
+                                let ev = match rx.recv().await {
+                                    Ok(ev) => ev,
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                        tracing::warn!(skipped, "Conference backend event forwarder lagged");
+                                        continue;
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                };
+                                if gen_fwd.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+                                    break;
+                                }
+                                if in_br_ev.load(std::sync::atomic::Ordering::SeqCst) {
+                                    match ev {
+                                        ConferenceEvent::BreakoutRoomsUpdated(rooms) => {
+                                            let empty = rooms.is_empty();
+                                            if tx_ev
+                                                .send(UiMsg::SessionScoped {
+                                                    session_gen: my_gen,
+                                                    msg: Box::new(UiMsg::Conference(
+                                                        ConferenceEvent::BreakoutRoomsUpdated(
+                                                            rooms,
+                                                        ),
+                                                    )),
+                                                })
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                            if empty {
+                                                let _ = tx_ev
+                                                    .send(UiMsg::SessionScoped {
+                                                        session_gen: my_gen,
+                                                        msg: Box::new(UiMsg::ReturnToMainRoom),
+                                                    })
+                                                    .await;
+                                            }
+                                        }
+                                        ConferenceEvent::BreakoutRoomLeft => {
+                                            let _ = tx_ev
+                                                .send(UiMsg::SessionScoped {
+                                                    session_gen: my_gen,
+                                                    msg: Box::new(UiMsg::ReturnToMainRoom),
+                                                })
+                                                .await;
+                                        }
+                                        _ => {}
+                                    }
+                                    continue;
+                                }
+                                if tx_ev
+                                    .send(UiMsg::SessionScoped {
+                                        session_gen: my_gen,
+                                        msg: Box::new(UiMsg::Conference(ev)),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                        let fwd_abort = fwd_handle.abort_handle();
+                        if let Some(prev) = main_task_slot.lock().await.replace(fwd_handle) {
+                            prev.abort();
+                        }
+                        if let Err(e) = backend.join(&url, &name).await {
+                            cleanup_failed_join_forwarder(
+                                &fwd_abort,
+                                &main_task_slot,
+                                &gen_join_ref,
+                                my_gen,
+                            )
+                            .await;
+                            if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+                                if let Ok(mut g) = sfb_slot_ref.lock() {
+                                    *g = None;
+                                }
+                                error!(error = %e, "Conference backend join failed");
+                                let _ = tx
+                                    .send(UiMsg::SessionScoped {
+                                        session_gen: my_gen,
+                                        msg: Box::new(UiMsg::JoinError(e.to_string())),
+                                    })
+                                    .await;
+                            }
+                            return;
+                        }
+                        if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+                            let _ = backend.leave().await;
+                            return;
+                        }
+                        *breakouts_slot.lock().await = backend.breakouts();
+                        *polls_slot.lock().await = backend.polls();
+                        *backend_slot.lock().await = Some(backend);
                     }
                     Err(e) => {
-                        disarm_sfb_if_owner(&sfb_gen_ref, my_gen);
                         if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+                            error!(error = %e, "Conference backend creation failed");
                             let _ = tx
                                 .send(UiMsg::SessionScoped {
                                     session_gen: my_gen,
@@ -539,6 +469,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
         let media = Rc::clone(&media);
         let mic_btn_clone = mic_btn.clone();
         let active_backend_mic = Arc::clone(&active_backend);
+        let sfb_mic = Arc::clone(&sfb_client_slot);
         let tx_mic_err = ui_tx.clone();
         mic_btn.connect_clicked(move |_| {
             let mut m = media.borrow_mut();
@@ -567,10 +498,11 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 }
                 return;
             }
-            if active_backend_mic
-                .try_lock()
-                .ok()
-                .is_some_and(|g| g.is_some())
+            if sfb_mic.lock().ok().is_none_or(|g| g.is_none())
+                && active_backend_mic
+                    .try_lock()
+                    .ok()
+                    .is_some_and(|g| g.is_some())
             {
                 let _ = tx_mic_err.try_send(UiMsg::ActionErrorToast(
                     "Microphone unavailable — audio media is not connected".into(),
@@ -634,7 +566,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
 
     {
         let media = Rc::clone(&media);
-        let client = Arc::clone(&client);
+        let sfb_cam = Arc::clone(&sfb_client_slot);
         let nice_ice = Arc::clone(&nice_ice);
         let rt = Arc::clone(&rt);
         let video_picture = video_picture.clone();
@@ -735,7 +667,12 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 info!("WebRTC media bridge still connecting; queued webcam activation");
                 return;
             }
-            if active_backend_cam.try_lock().ok().is_some_and(|g| g.is_some()) {
+            if sfb_cam.lock().ok().is_none_or(|g| g.is_none())
+                && active_backend_cam
+                    .try_lock()
+                    .ok()
+                    .is_some_and(|g| g.is_some())
+            {
                 let _ = tx_cam_err.try_send(UiMsg::ActionErrorToast(
                     "Camera unavailable — video media is not connected".into(),
                 ));
@@ -763,17 +700,20 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                     let ver = m.sdp_version;
                     let ak = m.local_srtp_key.to_sdp_inline_base64();
                     let vk = m.local_video_srtp_key.to_sdp_inline_base64();
-                    let client = Arc::clone(&client);
+                    let sfb_opt = sfb_cam.lock().ok().and_then(|g| g.clone());
                     let nice_ice = Arc::clone(&nice_ice);
-                    rt.spawn(async move {
-                        let guard = nice_ice.lock().await;
-                        if let Some(n) = guard.as_ref()
-                            && let Err(e) =
-                                renegotiate_av_video(&client, n, &ak, Some(&vk), ver, true).await
+                    if let Some(client) = sfb_opt {
+                        rt.spawn(async move {
+                            let guard = nice_ice.lock().await;
+                            if let Some(n) = guard.as_ref()
+                                && let Err(e) =
+                                    renegotiate_av_video_rw(&client, n, &ak, Some(&vk), ver, true)
+                                        .await
                             {
                                 error!(error = %e, "Camera-off UCWA renegotiation failed");
                             }
-                    });
+                        });
+                    }
                 }
                 return;
             }
@@ -822,24 +762,26 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                                 let ver = m.sdp_version;
                                 let ak = m.local_srtp_key.to_sdp_inline_base64();
                                 let vk = m.local_video_srtp_key.to_sdp_inline_base64();
-                                let client = Arc::clone(&client);
+                                let sfb_opt = sfb_cam.lock().ok().and_then(|g| g.clone());
                                 let nice_ice = Arc::clone(&nice_ice);
-                                rt.spawn(async move {
-                                    let guard = nice_ice.lock().await;
-                                    if let Some(n) = guard.as_ref()
-                                        && let Err(e) = renegotiate_av_video(
-                                            &client,
-                                            n,
-                                            &ak,
-                                            Some(&vk),
-                                            ver,
-                                            false,
-                                        )
-                                        .await
+                                if let Some(client) = sfb_opt {
+                                    rt.spawn(async move {
+                                        let guard = nice_ice.lock().await;
+                                        if let Some(n) = guard.as_ref()
+                                            && let Err(e) = renegotiate_av_video_rw(
+                                                &client,
+                                                n,
+                                                &ak,
+                                                Some(&vk),
+                                                ver,
+                                                false,
+                                            )
+                                            .await
                                         {
                                             error!(error = %e, "Camera-on UCWA renegotiation failed");
                                         }
-                                });
+                                    });
+                                }
                             }
                             return;
                         }
@@ -960,7 +902,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
         let tx = ui_tx.clone();
         let sc_gen_share = Arc::clone(&session_gen);
         let media = Rc::clone(&media);
-        let client = Arc::clone(&client);
+        let sfb_share = Arc::clone(&sfb_client_slot);
         let offer_slot = Arc::clone(&app_sharing_offer);
         let share_btn_clone = share_btn.clone();
         let presenter_dock_share = presenter_dock_btn.clone();
@@ -1015,14 +957,15 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                     if was_webrtc {
                         return;
                     }
-                    let client = Arc::clone(&client);
-                    let offer_slot = Arc::clone(&offer_slot);
-                    rt.spawn(async move {
-                        *offer_slot.lock().await = None;
-                        if let Err(e) = client.lock().await.stop_application_sharing().await {
-                            error!(error = %e, "Stop RDP screen sharing failed");
-                        }
-                    });
+                    if let Some(client) = sfb_share.lock().ok().and_then(|g| g.clone()) {
+                        let offer_slot = Arc::clone(&offer_slot);
+                        rt.spawn(async move {
+                            *offer_slot.lock().await = None;
+                            if let Err(e) = client.read().await.stop_application_sharing().await {
+                                error!(error = %e, "Stop RDP screen sharing failed");
+                            }
+                        });
+                    }
                     return;
                 }
                 // Headless/synthetic test mode (`CONFLUX_FAKE_MEDIA=1`): drive the exact same
@@ -1078,17 +1021,19 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                         }
                         return;
                     }
-                    if active_backend_share
-                        .try_lock()
-                        .ok()
-                        .is_some_and(|g| g.is_some())
+                    let is_sfb = sfb_share.lock().ok().is_some_and(|g| g.is_some());
+                    if !is_sfb
+                        && active_backend_share
+                            .try_lock()
+                            .ok()
+                            .is_some_and(|g| g.is_some())
                     {
                         let _ = tx.try_send(UiMsg::ActionErrorToast(
                             "Screen sharing unavailable — media is not connected".into(),
                         ));
                         return;
                     }
-                    // SfB 2019 synthetic outbound screen share alongside active SRTP webcam
+                    // SfB 2019 (or synthetic test) outbound screen share alongside active SRTP webcam
                     if let Ok((cap, frame_rx)) =
                         ScreenCaptureSource::new_test_pattern("smpte", 640, 360)
                     {
@@ -1105,28 +1050,30 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                         status_pill_share.set_tooltip_text(Some("Sharing screen (640x360)"));
                         drop(m);
                         crate::presenter_window::show_presenter_window_deferred(&media, false);
-                        let c = Arc::clone(&client);
-                        let offer_slot = Arc::clone(&offer_slot);
-                        let rx_slot = Arc::clone(&sharer_rx_share);
-                        rt.spawn(async move {
-                            *rx_slot.lock().await = Some((frame_rx, 640, 360));
-                            if let Ok(offer) = c
-                                .lock()
-                                .await
-                                .start_application_sharing_with_role(AppSharingRole::Sharer)
-                                .await
-                            {
-                                *offer_slot.lock().await = Some(offer);
-                            }
-                        });
+                        if let Some(c) = sfb_share.lock().ok().and_then(|g| g.clone()) {
+                            let offer_slot = Arc::clone(&offer_slot);
+                            let rx_slot = Arc::clone(&sharer_rx_share);
+                            rt.spawn(async move {
+                                *rx_slot.lock().await = Some((frame_rx, 640, 360));
+                                if let Ok(offer) = c
+                                    .read()
+                                    .await
+                                    .start_application_sharing_with_role(AppSharingRole::Sharer)
+                                    .await
+                                {
+                                    *offer_slot.lock().await = Some(offer);
+                                }
+                            });
+                        }
                         return;
                     }
                 }
             }
-            if active_backend_share
-                .try_lock()
-                .ok()
-                .is_some_and(|g| g.is_some())
+            if sfb_share.lock().ok().is_none_or(|g| g.is_none())
+                && active_backend_share
+                    .try_lock()
+                    .ok()
+                    .is_some_and(|g| g.is_some())
                 && media.borrow().webrtc_outbound_tx.is_none()
             {
                 let _ = tx.try_send(UiMsg::ActionErrorToast(
@@ -1159,7 +1106,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
 
     // Cleanly disconnect from the meeting if the window is closed or the process receives SIGTERM/SIGINT.
     {
-        let client = Arc::clone(&client);
+        let sfb_close = Arc::clone(&sfb_client_slot);
         let backend_slot = Arc::clone(&active_backend);
         let parked_slot = Arc::clone(&parked_main_backend);
         let main_task_close = Arc::clone(&main_event_task);
@@ -1234,7 +1181,9 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
             {
                 h.abort();
             }
-            let c = Arc::clone(&client);
+            if let Ok(mut g) = sfb_close.lock() {
+                *g = None;
+            }
             let b = Arc::clone(&backend_slot);
             let p = Arc::clone(&parked_slot);
             let mt = Arc::clone(&main_task_close);
@@ -1259,7 +1208,6 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                     if let Some(mut main_b) = p.lock().await.take() {
                         let _ = main_b.leave().await;
                     }
-                    let _ = c.lock().await.leave().await;
                 })
                 .await;
             });
@@ -1267,7 +1215,6 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
         });
     }
     {
-        let client = Arc::clone(&client);
         let backend_slot = Arc::clone(&active_backend);
         let parked_slot = Arc::clone(&parked_main_backend);
         let tx = ui_tx.clone();
@@ -1299,7 +1246,6 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 if let Some(mut main_b) = parked_slot.lock().await.take() {
                     let _ = main_b.leave().await;
                 }
-                let _ = client.lock().await.leave().await;
             })
             .await;
             let _ = tx.send(UiMsg::Quit).await;

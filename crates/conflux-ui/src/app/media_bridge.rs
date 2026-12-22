@@ -1,7 +1,6 @@
 #![allow(unused_imports)]
 use super::context::{
-    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, disarm_sfb_if_owner,
-    format_shortcut_hint,
+    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, format_shortcut_hint,
 };
 use crate::chat::{
     MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_participant_row,
@@ -63,7 +62,6 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
     let active_backend_for_loop = Arc::clone(&ctx.active_backend);
     let as_offer_for_media = Arc::clone(&ctx.app_sharing_offer);
     let cam_btn_for_media = ctx.meeting.cam_btn.clone();
-    let client_for_media = Arc::clone(&ctx.client);
     let e2ee_badge_for_loop = ctx.header.e2ee_badge.clone();
     let gallery_btn_for_loop = ctx.header.gallery_mode_btn.clone();
     let layout_btn_for_loop = ctx.header.layout_btn.clone();
@@ -1008,10 +1006,11 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                 }
                 return;
             }
-            if active_backend_for_loop
-                .try_lock()
-                .ok()
-                .is_some_and(|g| g.is_some())
+            if ctx.active_sfb_client().is_none()
+                && active_backend_for_loop
+                    .try_lock()
+                    .ok()
+                    .is_some_and(|g| g.is_some())
             {
                 drop(sc);
                 let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
@@ -1052,16 +1051,18 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     status_pill
                         .set_tooltip_text(Some(&format!("Sharing screen ({share_w}x{share_h})")));
                     crate::presenter_window::show_presenter_window_deferred(&media, false);
-                    let c = Arc::clone(&client_for_media);
+                    let Some(c) = ctx.active_sfb_client() else {
+                        return;
+                    };
                     let offer_slot = Arc::clone(&as_offer_for_media);
                     let rx_slot = Arc::clone(&sharer_rx_for_media);
                     let tx = tx_for_media.clone();
                     rt_for_media.spawn(async move {
-                        let _ = c.lock().await.stop_application_sharing().await;
+                        let _ = c.read().await.stop_application_sharing().await;
                         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                         *rx_slot.lock().await = Some((frame_rx, share_w, share_h));
                         match c
-                            .lock()
+                            .read()
                             .await
                             .start_application_sharing_with_role(AppSharingRole::Sharer)
                             .await

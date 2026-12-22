@@ -6,7 +6,7 @@ use conflux_media::{
     SharedAudioProcessing, SharedBackgroundEffect, SrtpAudioTransport, SrtpEndpointConfig,
     SrtpVideoSender, VideoPipeline, WebRtcMicSender, WebRtcScreenAudioSender, WebRtcVideoSender,
 };
-use conflux_sfb::{MeetingEvent, SrtpKeyMaterial};
+use conflux_sfb::SrtpKeyMaterial;
 use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{Overlay, Picture, Window};
@@ -69,7 +69,6 @@ pub(crate) struct RemoteTileData {
 pub(crate) enum UiMsg {
     ProbeResult(Result<String, String>),
     JoinError(String),
-    Meeting(MeetingEvent),
     Conference(conflux_core::ConferenceEvent),
     CapabilitiesUpdated(conflux_core::Capabilities),
     ProtocolBadge(String),

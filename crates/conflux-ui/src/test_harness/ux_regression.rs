@@ -8,7 +8,6 @@ use crate::theme::{DockStyle, set_dock_btn_state};
 use crate::ui_helpers::DEPARTED_RECIPIENT_SENTINEL;
 use conflux_core::{ConferenceEvent, ConferenceState, default_registry};
 use conflux_media::BackgroundEffect;
-use conflux_sfb::{MeetingEvent, MeetingState};
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 use std::rc::Rc;
@@ -1212,20 +1211,21 @@ pub(crate) fn spawn_ux_regression_test(h: TestHarnessHandles) {
             }
         }
 
-        // R3.22: MeetingEvent::Error must set is_reconnecting=true so 1s timer won't clobber 'Reconnecting…'
+        // R3.22: ConferenceEvent::Error("Reconnecting...") must set is_reconnecting=true so 1s timer won't clobber 'Reconnecting…'
         if super::ux_should_run("R3.22") {
             ran_cases += 1;
             stack_u.set_visible_child_name("meeting");
             media_u.borrow_mut().is_reconnecting = false;
             let _ = ui_tx_u
-                .send(UiMsg::Meeting(MeetingEvent::Error(
-                    "UCWA poll timeout".into(),
+                .send(UiMsg::Conference(ConferenceEvent::Error(
+                    "Reconnecting after UCWA poll timeout".into(),
                 )))
                 .await;
             tick().await;
             tick().await;
             if !media_u.borrow().is_reconnecting {
-                failures.push("R3.22: MeetingEvent::Error did not set is_reconnecting=true".into());
+                failures
+                    .push("R3.22: ConferenceEvent::Error did not set is_reconnecting=true".into());
             }
             media_u.borrow_mut().is_reconnecting = false;
         }
@@ -1604,7 +1604,7 @@ pub(crate) fn spawn_ux_regression_test(h: TestHarnessHandles) {
                 m.fake_screen_sharing = true;
             }
             let _ = ui_tx_u
-                .send(UiMsg::Meeting(MeetingEvent::ScreenShareStarted {
+                .send(UiMsg::Conference(ConferenceEvent::ScreenShareStarted {
                     presenter_id: "self-sfb".into(),
                     presenter_name: "Alice SfB".into(),
                 }))
@@ -1655,14 +1655,16 @@ pub(crate) fn spawn_ux_regression_test(h: TestHarnessHandles) {
             stack_u.set_visible_child_name("lobby");
             tick().await;
             let _ = ui_tx_u
-                .send(UiMsg::Meeting(MeetingEvent::ChatReceived(
-                    conflux_sfb::ChatMessage {
+                .send(UiMsg::Conference(ConferenceEvent::ChatReceived(
+                    conflux_core::ConferenceChatMessage {
                         id: "msg-r5".into(),
                         sender_id: "sip:bob@contoso.com".into(),
                         sender_name: "Bob SfB".into(),
                         text: "Hello from lobby".into(),
                         timestamp: chrono::Utc::now(),
                         is_self: false,
+                        recipient_id: None,
+                        recipient_name: None,
                     },
                 )))
                 .await;
@@ -2636,8 +2638,8 @@ pub(crate) fn spawn_ux_regression_test(h: TestHarnessHandles) {
             mic_level_bar_u.set_fraction(0.65);
             media_u.borrow_mut().av_started = true; // avoid spawning SfB ICE gather during synthetic state check
             let _ = ui_tx_u
-                .send(UiMsg::Meeting(MeetingEvent::StateChanged(
-                    MeetingState::Connected,
+                .send(UiMsg::Conference(ConferenceEvent::StateChanged(
+                    ConferenceState::Connected,
                 )))
                 .await;
             tick().await;
@@ -3407,27 +3409,23 @@ pub(crate) fn spawn_ux_regression_test(h: TestHarnessHandles) {
                 .await;
             tick().await;
             let _ = ui_tx_u
-                .send(UiMsg::Meeting(MeetingEvent::StateChanged(
-                    MeetingState::Resolving,
-                )))
-                .await;
-            let _ = ui_tx_u
-                .send(UiMsg::Meeting(MeetingEvent::StateChanged(
-                    MeetingState::Joining,
+                .send(UiMsg::Conference(ConferenceEvent::StateChanged(
+                    ConferenceState::Connecting,
                 )))
                 .await;
             tick().await;
             let sfb_pill = status_badge_u.text().to_string();
-            if sfb_pill == "Resolving..." || sfb_pill == "Joining..." {
+            if sfb_pill == "Resolving..." || sfb_pill == "Joining..." || sfb_pill == "Connecting…"
+            {
                 failures.push(format!(
-                    "R18.2a: stale SfB MeetingState::Resolving/Joining overwrote Error pill on Join screen (pill={sfb_pill:?})"
+                    "R18.2a: stale Connecting overwrote Error pill on Join screen (pill={sfb_pill:?})"
                 ));
             }
 
             status_badge_u.set_text("Joining...");
             let _ = ui_tx_u
-                .send(UiMsg::Meeting(MeetingEvent::StateChanged(
-                    MeetingState::Left,
+                .send(UiMsg::Conference(ConferenceEvent::StateChanged(
+                    ConferenceState::Left,
                 )))
                 .await;
             tick().await;
@@ -3607,8 +3605,8 @@ pub(crate) fn spawn_ux_regression_test(h: TestHarnessHandles) {
             stack_u.set_visible_child_name("join");
             tick().await;
             let _ = ui_tx_u
-                .send(UiMsg::Meeting(MeetingEvent::Error(
-                    "UCWA poll failed".into(),
+                .send(UiMsg::Conference(ConferenceEvent::Error(
+                    "Reconnecting after UCWA poll failed".into(),
                 )))
                 .await;
             tick().await;

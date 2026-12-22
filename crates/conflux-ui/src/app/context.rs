@@ -333,7 +333,7 @@ pub(crate) struct AppContext {
     pub(crate) capturing_shortcut: Rc<RefCell<Option<ShortcutAction>>>,
     pub(crate) rebuild_rooms_fn: RefCell<Option<Rc<dyn Fn()>>>,
 
-    pub(crate) client: Arc<Mutex<MeetingClient>>,
+    pub(crate) sfb_client: Arc<std::sync::Mutex<Option<Arc<tokio::sync::RwLock<MeetingClient>>>>>,
     pub(crate) active_backend: Arc<Mutex<Option<Box<dyn MeetingBackend>>>>,
     pub(crate) parked_main_backend: Arc<Mutex<Option<Box<dyn MeetingBackend>>>>,
     pub(crate) in_breakout_mode: Arc<AtomicBool>,
@@ -363,7 +363,6 @@ pub(crate) struct AppContext {
     pub(crate) webrtc_start_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) webrtc_start_gen: Arc<AtomicU64>,
     pub(crate) session_gen: Arc<AtomicU64>,
-    pub(crate) sfb_active_gen: Arc<AtomicU64>,
     pub(crate) breakout_gen: Arc<AtomicU64>,
     pub(crate) session_sm: RefCell<SessionMachine>,
     pub(crate) latest_presentation: Rc<RefCell<Option<conflux_core::PresentationSlide>>>,
@@ -371,6 +370,16 @@ pub(crate) struct AppContext {
 }
 
 impl AppContext {
+    pub(crate) fn active_sfb_client(&self) -> Option<Arc<tokio::sync::RwLock<MeetingClient>>> {
+        self.sfb_client.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) fn set_sfb_client(&self, client: Option<Arc<tokio::sync::RwLock<MeetingClient>>>) {
+        if let Ok(mut g) = self.sfb_client.lock() {
+            *g = client;
+        }
+    }
+
     pub(crate) fn drive_session(&self, input: SessionInput) -> Vec<SessionEffect> {
         let mut sm = self.session_sm.borrow_mut();
         sm.sync_generations(
@@ -780,7 +789,7 @@ impl AppContext {
             conflux_media::set_global_e2ee_passphrase(None);
             self.prejoin.e2ee_entry.set_text("");
         }
-        self.sfb_active_gen.store(0, Ordering::SeqCst);
+        self.set_sfb_client(None);
         self.breakout_gen.fetch_add(1, Ordering::SeqCst);
         let restored_layout = {
             let mut m = self.media.borrow_mut();
@@ -844,7 +853,6 @@ impl AppContext {
         let as_init_slot = Arc::clone(&self.as_init_task);
         let msis_slot = Arc::clone(&self.active_video_msis);
         let labels_slot = Arc::clone(&self.slot_labels);
-        let client_slot = Arc::clone(&self.client);
         self.rt.spawn(async move {
             if !abort_and_clear_session_slots(
                 &gen_ref,
@@ -888,10 +896,6 @@ impl AppContext {
             if let Some(mut main_b) = main_to_leave {
                 let _ = main_b.leave().await;
             }
-            let mut client_guard = client_slot.lock().await;
-            if gen_ref.load(Ordering::SeqCst) == expected_gen {
-                let _ = client_guard.leave().await;
-            }
         });
     }
 
@@ -926,7 +930,6 @@ impl AppContext {
 
         // Spawn backend disconnect tracked in `pending_leave_task` so an immediate Join
         // can await the old session's leave() before reconnecting.
-        let client = Arc::clone(&self.client);
         let backend_slot = Arc::clone(&self.active_backend);
         let parked_slot = Arc::clone(&self.parked_main_backend);
         self.in_breakout_mode.store(false, Ordering::SeqCst);
@@ -980,8 +983,6 @@ impl AppContext {
             if let Some(mut main_b) = parked_slot.lock().await.take() {
                 let _ = main_b.leave().await;
             }
-            let mut guard = client.lock().await;
-            let _ = guard.leave().await;
         });
         if let Ok(mut g) = self.pending_leave_task.lock() {
             *g = Some(leave_handle);
@@ -1233,14 +1234,6 @@ pub(crate) async fn cleanup_failed_join_forwarder(
     }
 }
 
-pub(crate) fn should_forward_sfb_event(
-    sfb_active_gen: &AtomicU64,
-    session_gen: &AtomicU64,
-) -> bool {
-    let active = sfb_active_gen.load(Ordering::SeqCst);
-    active != 0 && active == session_gen.load(Ordering::SeqCst)
-}
-
 pub(crate) fn can_commit_breakout_transition(
     session_gen: &AtomicU64,
     expected_session_gen: u64,
@@ -1361,15 +1354,11 @@ pub(crate) async fn abort_and_clear_session_slots(
     still_owner()
 }
 
-pub(crate) fn disarm_sfb_if_owner(sfb_active_gen: &AtomicU64, my_gen: u64) {
-    let _ = sfb_active_gen.compare_exchange(my_gen, 0, Ordering::SeqCst, Ordering::SeqCst);
-}
-
 #[cfg(test)]
 mod r18_tests {
     use super::{
         abort_and_clear_session_slots, can_commit_breakout_transition,
-        cleanup_failed_join_forwarder, disarm_sfb_if_owner, should_forward_sfb_event,
+        cleanup_failed_join_forwarder,
     };
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -1408,26 +1397,6 @@ mod r18_tests {
     }
 
     #[test]
-    fn r19_2_sfb_forwarder_drops_stale_events_after_leave_or_new_join() {
-        let session_gen = AtomicU64::new(2);
-        let sfb_active_gen = AtomicU64::new(0);
-        assert!(
-            !should_forward_sfb_event(&sfb_active_gen, &session_gen),
-            "R19.2b: SfB forwarder must drop events when no SfB session is active (sfb_active_gen=0)"
-        );
-        sfb_active_gen.store(1, Ordering::SeqCst);
-        assert!(
-            !should_forward_sfb_event(&sfb_active_gen, &session_gen),
-            "R19.2b: SfB forwarder must drop stale events from superseded SfB generation (1 != 2)"
-        );
-        sfb_active_gen.store(2, Ordering::SeqCst);
-        assert!(
-            should_forward_sfb_event(&sfb_active_gen, &session_gen),
-            "R19.2b: SfB forwarder must allow events for active SfB generation (2 == 2)"
-        );
-    }
-
-    #[test]
     fn r19_3_stale_breakout_join_must_not_commit_after_return_to_main_room() {
         let session_gen = AtomicU64::new(1);
         let breakout_gen = AtomicU64::new(1);
@@ -1441,22 +1410,6 @@ mod r18_tests {
         assert!(
             !can_commit_breakout_transition(&session_gen, 1, &breakout_gen, 1),
             "R19.3: abandoned SwitchToBreakoutRoom(br_gen=1) must NOT commit over ReturnToMainRoom(br_gen=2)"
-        );
-    }
-
-    #[test]
-    fn r20_3_superseded_sfb_disarm_must_not_zero_newer_session() {
-        let session_gen = AtomicU64::new(2);
-        let sfb_active_gen = AtomicU64::new(2);
-        disarm_sfb_if_owner(&sfb_active_gen, 1);
-        assert!(
-            should_forward_sfb_event(&sfb_active_gen, &session_gen),
-            "R20.3: superseded Session #1 disarming sfb_active_gen must NOT zero Session #2's active generation"
-        );
-        disarm_sfb_if_owner(&sfb_active_gen, 2);
-        assert!(
-            !should_forward_sfb_event(&sfb_active_gen, &session_gen),
-            "R20.3: owning Session #2 disarming sfb_active_gen must clear it"
         );
     }
 

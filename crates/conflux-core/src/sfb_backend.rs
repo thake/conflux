@@ -142,7 +142,8 @@ impl ModeratorController for SfbModeratorAdapter {
 }
 
 pub struct SfbBackend {
-    client: MeetingClient,
+    client: Arc<tokio::sync::RwLock<MeetingClient>>,
+    moderation_handle: SfbModerationHandle,
     events_tx: broadcast::Sender<ConferenceEvent>,
     bridge_task: tokio::task::JoinHandle<()>,
 }
@@ -151,6 +152,7 @@ impl SfbBackend {
     pub fn new() -> CoreResult<Self> {
         let client = MeetingClient::new().map_err(|e| CoreError::Protocol(e.to_string()))?;
         let mut sfb_rx = client.subscribe();
+        let moderation_handle = client.moderation_handle();
         let (events_tx, _) = broadcast::channel(256);
         let tx = events_tx.clone();
         let bridge_task = tokio::spawn(async move {
@@ -169,18 +171,11 @@ impl SfbBackend {
             }
         });
         Ok(Self {
-            client,
+            client: Arc::new(tokio::sync::RwLock::new(client)),
+            moderation_handle,
             events_tx,
             bridge_task,
         })
-    }
-
-    pub fn inner(&self) -> &MeetingClient {
-        &self.client
-    }
-
-    pub fn inner_mut(&mut self) -> &mut MeetingClient {
-        &mut self.client
     }
 }
 
@@ -268,6 +263,23 @@ fn map_sfb_event(ev: MeetingEvent) -> Option<ConferenceEvent> {
         MeetingEvent::ScreenShareStopped { presenter_id } => {
             Some(ConferenceEvent::ScreenShareStopped { presenter_id })
         }
+        MeetingEvent::ParticipantVideoChanged {
+            participant_id,
+            display_name,
+            video_msi,
+            active,
+        } => Some(ConferenceEvent::ParticipantVideoChanged {
+            participant_id,
+            display_name,
+            video_msi,
+            active,
+        }),
+        MeetingEvent::AudioVideoNegotiated { sdp_answer } => {
+            Some(ConferenceEvent::AudioVideoNegotiated { sdp_answer })
+        }
+        MeetingEvent::ApplicationSharingNegotiated { sdp_answer } => {
+            Some(ConferenceEvent::ApplicationSharingNegotiated { sdp_answer })
+        }
         MeetingEvent::Error(e) => Some(ConferenceEvent::Error(e)),
         _ => None,
     }
@@ -294,6 +306,8 @@ impl MeetingBackend for SfbBackend {
     async fn probe(&self, url: &str) -> CoreResult<BackendProbeReport> {
         let report = self
             .client
+            .read()
+            .await
             .probe(url)
             .await
             .map_err(|e| CoreError::Protocol(e.to_string()))?;
@@ -303,8 +317,13 @@ impl MeetingBackend for SfbBackend {
             .clone()
             .unwrap_or_else(|| report.meeting_url.host.clone());
         let build = report.launcher.server_build.as_deref().unwrap_or("unknown");
+        let oauth = report
+            .oauth_challenge
+            .as_ref()
+            .map(|o| format!(" | OAuth={}", o.grant_type))
+            .unwrap_or_default();
         let summary = format!(
-            "SfB 2019 {} ({}) | valid={} | LWA={} | organizer={}",
+            "SfB 2019 {} ({}) | valid={} | LWA={} | organizer={}{oauth}",
             host,
             build,
             report.launcher.valid_meeting,
@@ -323,6 +342,8 @@ impl MeetingBackend for SfbBackend {
 
     async fn join(&mut self, url: &str, display_name: &str) -> CoreResult<()> {
         self.client
+            .write()
+            .await
             .join(url, display_name)
             .await
             .map_err(|e| CoreError::Auth(e.to_string()))?;
@@ -331,6 +352,8 @@ impl MeetingBackend for SfbBackend {
 
     async fn send_chat(&self, text: &str) -> CoreResult<()> {
         self.client
+            .read()
+            .await
             .send_chat(text)
             .await
             .map_err(|e| CoreError::Protocol(e.to_string()))
@@ -338,6 +361,8 @@ impl MeetingBackend for SfbBackend {
 
     async fn send_typing(&self) -> CoreResult<()> {
         self.client
+            .read()
+            .await
             .send_typing_indicator()
             .await
             .map_err(|e| CoreError::Protocol(e.to_string()))
@@ -345,6 +370,8 @@ impl MeetingBackend for SfbBackend {
 
     async fn participants(&self) -> Vec<ConferenceParticipant> {
         self.client
+            .read()
+            .await
             .participants()
             .await
             .into_iter()
@@ -369,6 +396,8 @@ impl MeetingBackend for SfbBackend {
 
     async fn leave(&mut self) -> CoreResult<()> {
         self.client
+            .write()
+            .await
             .leave()
             .await
             .map_err(|e| CoreError::Protocol(e.to_string()))
@@ -376,7 +405,11 @@ impl MeetingBackend for SfbBackend {
 
     fn moderation(&self) -> Option<Arc<dyn ModeratorController>> {
         Some(Arc::new(SfbModeratorAdapter {
-            handle: self.client.moderation_handle(),
+            handle: self.moderation_handle.clone(),
         }))
+    }
+
+    fn sfb_client(&self) -> Option<Arc<tokio::sync::RwLock<MeetingClient>>> {
+        Some(Arc::clone(&self.client))
     }
 }

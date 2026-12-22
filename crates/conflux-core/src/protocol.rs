@@ -407,6 +407,21 @@ pub enum ConferenceEvent {
         detail: String,
         media_ready: bool,
     },
+    /// SfB / UCWA participant video MSI availability change (drives gallery VSR subscriptions).
+    ParticipantVideoChanged {
+        participant_id: String,
+        display_name: Option<String>,
+        video_msi: Option<u32>,
+        active: bool,
+    },
+    /// SfB / UCWA audio/video SDP answer negotiated (activates SRTP audio/video bridges).
+    AudioVideoNegotiated {
+        sdp_answer: String,
+    },
+    /// SfB / UCWA application sharing SDP answer negotiated (starts RDP screen-sharing bridge).
+    ApplicationSharingNegotiated {
+        sdp_answer: String,
+    },
     Error(String),
 }
 
@@ -537,6 +552,13 @@ pub trait MeetingBackend: Send + Sync {
     /// webcam, and screen sharing inside the UI. Backends without WebRTC media return `Ok(None)`.
     async fn start_webrtc_media(&self) -> CoreResult<Option<ConferenceMediaBridge>> {
         Ok(None)
+    }
+
+    /// Exposes the underlying SfB `MeetingClient` for SRTP A/V & RDP media bridges when
+    /// running against Skype for Business Server 2019.
+    #[cfg(feature = "protocol-sfb")]
+    fn sfb_client(&self) -> Option<Arc<tokio::sync::RwLock<conflux_sfb::MeetingClient>>> {
+        None
     }
 }
 

@@ -1,7 +1,6 @@
 #![allow(unused_imports)]
 use super::context::{
-    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, disarm_sfb_if_owner,
-    format_shortcut_hint,
+    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, format_shortcut_hint,
 };
 use crate::chat::{
     MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_participant_row,
@@ -63,7 +62,6 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
     let breakout_active_label = ctx.meeting.breakout_active_label.clone();
     let chat_buffer = ctx.meeting.chat_buffer.clone();
     let chat_recipient_dropdown = ctx.meeting.chat_recipient_dropdown.clone();
-    let client = Arc::clone(&ctx.client);
     let diagnostics_hud = ctx.meeting.diagnostics_hud.clone();
     let diagnostics_hud_body = ctx.meeting.diagnostics_hud_body.clone();
     let e2ee_badge = ctx.header.e2ee_badge.clone();
@@ -153,9 +151,8 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
     }
 
     // Outbound typing indicator (throttled to once every 3s while typing in chat;
-    // routes through active unified backend when supported, falling back to SfB UCWA)
+    // routes through active unified MeetingBackend when supported)
     {
-        let client_t = Arc::clone(&client);
         let backend_t = Arc::clone(&active_backend);
         let rt_t = Arc::clone(&rt);
         let media_t = Rc::clone(&media);
@@ -185,14 +182,11 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
             };
             if should_send {
                 let b_slot = Arc::clone(&backend_t);
-                let c = Arc::clone(&client_t);
                 rt_t.spawn(async move {
-                    if let Some(b) = b_slot.lock().await.as_ref() {
-                        if b.capabilities().typing_indicator {
-                            let _ = b.send_typing().await;
-                        }
-                    } else {
-                        let _ = c.lock().await.send_typing_indicator().await;
+                    if let Some(b) = b_slot.lock().await.as_ref()
+                        && b.capabilities().typing_indicator
+                    {
+                        let _ = b.send_typing().await;
                     }
                 });
             }

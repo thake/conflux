@@ -1,7 +1,6 @@
 #![allow(unused_imports)]
 use super::context::{
-    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, disarm_sfb_if_owner,
-    format_shortcut_hint,
+    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, format_shortcut_hint,
 };
 use crate::chat::{
     MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_participant_row,
@@ -77,7 +76,6 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
     let chat_recipients = Rc::clone(&ctx.chat_recipients);
     let chat_send_btn = ctx.meeting.chat_send_btn.clone();
     let chat_view = ctx.meeting.chat_view.clone();
-    let client = Arc::clone(&ctx.client);
     let current_poll_id = Rc::clone(&ctx.current_poll_id);
     let in_breakout_mode = Arc::clone(&ctx.in_breakout_mode);
     let media = Rc::clone(&ctx.media);
@@ -466,7 +464,6 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
     }
 
     {
-        let client = Arc::clone(&client);
         let backend_slot = Arc::clone(&active_backend);
         let rt_chat = Arc::clone(&rt);
         let chat_buf_for_send = chat_buffer.clone();
@@ -506,7 +503,6 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                 return;
             }
             chat_buf_for_send.set_text("");
-            let client = Arc::clone(&client);
             let backend_slot = Arc::clone(&backend_slot);
             let tx_chat = tx_for_chat.clone();
             rt_chat.spawn(async move {
@@ -525,17 +521,6 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                             })
                             .await;
                     }
-                    return;
-                }
-                let guard = client.lock().await;
-                if let Err(e) = guard.send_chat(&text).await {
-                    error!(error = %e, "Failed to send chat");
-                    let _ = tx_chat
-                        .send(UiMsg::ChatSendFailed {
-                            text,
-                            error: e.to_string(),
-                        })
-                        .await;
                 }
             });
         };

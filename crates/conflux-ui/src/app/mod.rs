@@ -8,7 +8,6 @@ mod polling;
 mod prejoin_wiring;
 mod session_actions;
 mod settings_wiring;
-mod sfb_events;
 
 use crate::chat::{MAX_CHAT_ROWS, append_chat_row_capped, make_system_divider};
 use crate::config::UserSettings;
@@ -27,8 +26,8 @@ use crate::theme::{
     set_header_status,
 };
 use conflux_media::{new_shared_audio_processing, new_shared_background_effect};
-use conflux_sfb::{MeetingClient, SrtpKeyMaterial};
-use context::{AppContext, HeaderWidgets, should_forward_sfb_event};
+use conflux_sfb::SrtpKeyMaterial;
+use context::{AppContext, HeaderWidgets};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{Application, ApplicationWindow, HeaderBar, Stack, StackTransitionType};
@@ -297,9 +296,6 @@ pub fn build_ui(
     }
 
     let (ui_tx, ui_rx) = async_channel::bounded::<UiMsg>(512);
-    let client = Arc::new(Mutex::new(
-        MeetingClient::new().expect("failed to initialize HTTP client"),
-    ));
 
     let ctx = Rc::new(AppContext {
         app: app.clone(),
@@ -320,7 +316,7 @@ pub fn build_ui(
         editing_room_id: Rc::new(RefCell::new(None)),
         capturing_shortcut: Rc::new(RefCell::new(None)),
         rebuild_rooms_fn: RefCell::new(None),
-        client,
+        sfb_client: Arc::new(std::sync::Mutex::new(None)),
         active_backend: Arc::new(Mutex::new(None)),
         parked_main_backend: Arc::new(Mutex::new(None)),
         in_breakout_mode: Arc::new(AtomicBool::new(false)),
@@ -350,7 +346,6 @@ pub fn build_ui(
         webrtc_start_task: Arc::new(std::sync::Mutex::new(None)),
         webrtc_start_gen: Arc::new(AtomicU64::new(0)),
         session_gen: Arc::new(AtomicU64::new(0)),
-        sfb_active_gen: Arc::new(AtomicU64::new(0)),
         breakout_gen: Arc::new(AtomicU64::new(0)),
         session_sm: RefCell::new(SessionMachine::new()),
         latest_presentation: Rc::new(RefCell::new(None)),
@@ -364,41 +359,6 @@ pub fn build_ui(
     layout_shortcuts::wire_layout_and_shortcuts(&ctx);
     meeting_controls::wire_meeting_controls(&ctx);
     session_actions::wire_session_actions(&ctx);
-
-    // Forward MeetingClient broadcast events into GTK main loop
-    {
-        let client_guard = ctx.rt.block_on(ctx.client.lock());
-        let mut rx = client_guard.subscribe();
-        let tx = ctx.ui_tx.clone();
-        let sfb_gen_fwd = Arc::clone(&ctx.sfb_active_gen);
-        let sess_gen_fwd = Arc::clone(&ctx.session_gen);
-        ctx.rt.spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        if !should_forward_sfb_event(&sfb_gen_fwd, &sess_gen_fwd) {
-                            continue;
-                        }
-                        let cur_gen = sess_gen_fwd.load(Ordering::SeqCst);
-                        if tx
-                            .send(UiMsg::SessionScoped {
-                                session_gen: cur_gen,
-                                msg: Box::new(UiMsg::Meeting(ev)),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped, "SfB UI event forwarder lagged");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
-    }
 
     // Main GTK event loop dispatcher
     {
@@ -609,9 +569,6 @@ pub fn build_ui(
                             ctx.meeting.poll_question_entry.set_text(&question);
                         }
                         ctx.show_toast(&format!("Failed to start poll: {error}"), 4);
-                    }
-                    UiMsg::Meeting(ev) => {
-                        sfb_events::handle_sfb_event(&ctx, ev);
                     }
                 }
             }

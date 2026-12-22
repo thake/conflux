@@ -173,6 +173,29 @@ mod sfb_media_bridge {
         Ok(nice)
     }
 
+    /// Concurrent `RwLock`-backed variant of [`start_av_negotiation`] used by `SfbBackend`
+    /// so long-running MRAS/ICE media setup never blocks concurrent chat or typing calls.
+    pub async fn start_av_negotiation_rw(
+        client: &Arc<tokio::sync::RwLock<MeetingClient>>,
+        mras: Option<&MediaRelayAccessToken>,
+        local_audio_key_b64: &str,
+        local_video_key_b64: Option<&str>,
+        include_video: bool,
+        vbss: bool,
+        video_recvonly: bool,
+    ) -> Result<NiceIceSession> {
+        let nice = NiceIceSession::gather_av(mras, include_video).await?;
+        let offer = nice.build_av_sdp_offer_with_dir(
+            "1001",
+            local_audio_key_b64,
+            local_video_key_b64,
+            vbss,
+            video_recvonly,
+        )?;
+        client.read().await.add_audio_video(&offer).await?;
+        Ok(nice)
+    }
+
     /// Sends a versioned mid-call A/V SDP renegotiation offer (e.g. toggling camera `sendrecv`/`recvonly`).
     pub async fn renegotiate_av_video(
         client: &Arc<Mutex<MeetingClient>>,
@@ -191,6 +214,26 @@ mod sfb_media_bridge {
             video_recvonly,
         )?;
         client.lock().await.renegotiate_audio_video(&offer).await
+    }
+
+    /// Concurrent `RwLock`-backed variant of [`renegotiate_av_video`] used by `SfbBackend`.
+    pub async fn renegotiate_av_video_rw(
+        client: &Arc<tokio::sync::RwLock<MeetingClient>>,
+        nice: &NiceIceSession,
+        local_audio_key_b64: &str,
+        local_video_key_b64: Option<&str>,
+        sdp_version: u32,
+        video_recvonly: bool,
+    ) -> Result<()> {
+        let offer = nice.build_av_sdp_offer_versioned(
+            "1001",
+            sdp_version,
+            local_audio_key_b64,
+            local_video_key_b64,
+            false,
+            video_recvonly,
+        )?;
+        client.read().await.renegotiate_audio_video(&offer).await
     }
 
     /// Activates `libnice` audio + video + video-RTCP loopback bridges for a negotiated SDP answer
@@ -354,7 +397,7 @@ mod sfb_media_bridge {
     /// parses the SDP answer, connects SRTP `x-data`, performs STUN + UCWA renegotiation, and
     /// launches either the outbound `ironrdp` server (`Sharer`) or inbound viewer (`Viewer`).
     pub async fn run_appsharing_session(
-        client: Arc<Mutex<MeetingClient>>,
+        client: Arc<tokio::sync::RwLock<MeetingClient>>,
         offer: AppSharingOffer,
         sdp_answer: &str,
         sharer_source: Option<SharerFrameSource>,
@@ -409,7 +452,7 @@ mod sfb_media_bridge {
 
         let prflx = tr.prflx_addr.lock().ok().and_then(|g| *g);
         let _ = client
-            .lock()
+            .read()
             .await
             .renegotiate_application_sharing(&offer, &rip, rport, prflx, tr.local_addr.port())
             .await;
@@ -457,7 +500,8 @@ mod sfb_media_bridge {
 pub use sfb_media_bridge::{
     AudioBridgeEndpoint, AvBridgeResult, ParsedAvAnswerMedia, ParsedVideoAnswerMedia,
     SharerFrameSource, VideoBridgeEndpoint, activate_av_bridges, parse_av_answer_media,
-    renegotiate_av_video, run_appsharing_session, start_av_negotiation,
+    renegotiate_av_video, renegotiate_av_video_rw, run_appsharing_session, start_av_negotiation,
+    start_av_negotiation_rw,
 };
 
 #[cfg(all(test, feature = "protocol-sfb"))]

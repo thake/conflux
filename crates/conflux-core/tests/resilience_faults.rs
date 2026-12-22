@@ -1617,7 +1617,10 @@ async fn corporate_firewall_turn_udp_tcp_and_tls_traversal_across_all_protocols(
             "SfbBackend::participants() must expose live UCWA roster"
         );
         let neg = sfb
-            .inner()
+            .sfb_client()
+            .expect("SfbBackend::sfb_client")
+            .read()
+            .await
             .negotiate_media(
                 conflux_sfb::media_negotiation::MediaModality::Audio,
                 "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 50000 RTP/SAVP 9\r\n"
