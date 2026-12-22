@@ -6,6 +6,7 @@ disableRecordingDefault=true
 bigbluebutton.web.serverURL=https://{{ .Env.DOMAIN }}
 
 securitySalt={{ .Env.SHARED_SECRET }}
+pageTokenSecret={{ default .Env.SHARED_SECRET .Env.PAGE_TOKEN_SECRET }}
 
 redisHost=redis
 

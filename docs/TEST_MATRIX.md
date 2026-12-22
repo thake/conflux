@@ -11,7 +11,7 @@ Authoritative feature support and end-to-end test proof across all **7 conferenc
 | **🚫 Not in protocol** | **Not possible / not supported by the underlying protocol** (`Capabilities::<flag> == false`; UI controls are automatically hidden and verified hidden in UI E2E tests). |
 
 **Proof Tiers:**
-- **🐳 Live** — Proven against a **real running server**: local Docker BBB 3.0 (`v3.0.39` + `bbb-webrtc-sfu` + Official Chrome HTML5 Webclient), local Docker BBB 4.0 (`v4.0.3` + `livekit:v1.13.11` + Official Chrome HTML5 Webclient), local Docker Standalone LiveKit (`livekit:v1.13.11`), local Docker Jitsi Meet (`Prosody` + `Jicofo` + `JVB` + `Web`), local Docker MatrixRTC / Element Call (`Synapse` + `lk-jwt-service` + `livekit:v1.13.11`), or live CMS Web Bridge 3 (`live_cms_av`).
+- **🐳 Live** — Proven against a **real running server**: local Docker BBB 3.0 (`v3.0.44` via `thake/bbb-docker-*` + `bbb-webrtc-sfu` + Official Chrome HTML5 Webclient), local Docker BBB 4.0 (`v4.0.3` + `livekit:v1.13.11` + Official Chrome HTML5 Webclient), local Docker Standalone LiveKit (`livekit:v1.13.11`), local Docker Jitsi Meet (`Prosody` + `Jicofo` + `JVB` + `Web`), local Docker MatrixRTC / Element Call (`Synapse` + `lk-jwt-service` + `livekit:v1.13.11`), or live CMS Web Bridge 3 (`live_cms_av`).
 - **🖥️ UI** — Proven through the **real headless GTK4 desktop binary (`conflux`)** under an isolated headless display server & D-Bus session (`ui_e2e.rs`, `atspi_smoke.rs`, `verify-conflux-ui-live.mjs`).
 - **✅ Core** — Proven via automated Rust protocol & media integration tests (`cargo test --workspace`).
 

@@ -1,12 +1,12 @@
 # Local Minimal BigBlueButton 3.0 & 4.0 Docker Test Stacks
 
-Minimal, rootless-Podman & Docker Compose installations of **BigBlueButton 3.0 (`v3.0.39`)** and **BigBlueButton 4.0 (`v4.0.3`)** designed for local Conflux integration testing.
+Minimal, rootless-Podman & Docker Compose installations of **BigBlueButton 3.0 (`v3.0.44` via `thake/bbb-docker-*`; `v3.0.40`–`v3.0.44` selectable via `BBB3_TAG`/`BBB3_FS_TAG`)** and **BigBlueButton 4.0 (`v4.0.3`)** designed for local Conflux integration testing.
 
 Both stacks can run **simultaneously** on isolated subnets and unprivileged ports:
 
 | Stack | BBB Version | Media Stack | HTTPS Endpoint | Subnet | Media UDP Range | Typical RAM |
 |-------|-------------|-------------|----------------|--------|-----------------|-------------|
-| `bbb3` | `v3.0.39` | FreeSWITCH + `bbb-webrtc-sfu` (1 mediasoup worker) | `https://localhost:8443` | `10.7.7.0/24` | `24577-24636/udp` | ~2.0 GiB |
+| `bbb3` | `v3.0.44` | FreeSWITCH `v1.11.5` + `bbb-webrtc-sfu` (1 mediasoup worker) | `https://localhost:8443` | `10.7.7.0/24` | `24577-24636/udp` | ~2.0 GiB |
 | `bbb4` | `v4.0.3` | LiveKit `v1.13.11` + `bbb-webrtc-sfu` (LiveKit-only) | `https://localhost:9443` | `10.7.4.0/24` | `25000-25059/udp` | ~1.8 GiB |
 
 ## Resource Minimization
