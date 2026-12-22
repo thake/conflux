@@ -1,0 +1,124 @@
+use super::*;
+
+#[test]
+fn livekit_track_label_falls_back_to_identity_when_name_empty() {
+    assert_eq!(
+        effective_participant_label("Ada Lovelace", "@ada:matrix.org", "PA_1"),
+        "Ada Lovelace"
+    );
+    assert_eq!(
+        effective_participant_label("  ", "@ada:matrix.org", "PA_1"),
+        "@ada:matrix.org"
+    );
+    assert_eq!(effective_participant_label("", "", "PA_1"), "PA_1");
+}
+
+#[tokio::test]
+async fn livekit_full_rejoin_emits_video_ended_for_stale_subscriber_mids() {
+    use conflux_livekit::{LiveKitMockConfig, start_livekit_mock_server};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Duration;
+
+    let sub_offer_sdp = "\
+v=0\r\n\
+o=- 1 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=rtcp:9 IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:lksub1\r\n\
+a=ice-pwd:lksubpassword1234567890\r\n\
+a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:96 VP8/90000\r\n\
+a=msid:PA_alice TR_V_alice\r\n\
+a=ssrc:12345 cname:alice\r\n\
+a=candidate:1 1 udp 2130706431 127.0.0.1 12345 typ host\r\n";
+
+    let server = start_livekit_mock_server(
+        "127.0.0.1:0".parse().unwrap(),
+        LiveKitMockConfig {
+            initial_subscriber_offer_sdp: Some(sub_offer_sdp.into()),
+            drop_first_connection_after: Some(Duration::from_millis(250)),
+            reject_reconnect_resume: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start LiveKit mock server");
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let session = LiveKitSession::connect(
+        &server.ws_url(),
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsay1yMTE0In0.sig",
+        bind_addr,
+    )
+    .await
+    .expect("connect LiveKitSession");
+    let mut media_rx = session.subscribe_inbound_media();
+
+    // Wait for connection #0 drop -> full_rejoin reconnect on connection #1
+    let mut saw_ended = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(sample)) =
+            tokio::time::timeout(Duration::from_millis(120), media_rx.recv()).await
+            && sample.mid == "0"
+            && sample.ended
+        {
+            saw_ended = true;
+            break;
+        }
+    }
+    assert!(
+        saw_ended,
+        "R11.4: LiveKit full_rejoin must emit video_ended('0') for stale Subscriber PC mids"
+    );
+
+    session.close().await;
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn publisher_health_decision_requests_rebuild_when_publisher_none_with_publish_params() {
+    use conflux_livekit::{LiveKitMockConfig, start_livekit_mock_server};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let server =
+        start_livekit_mock_server("127.0.0.1:0".parse().unwrap(), LiveKitMockConfig::default())
+            .await
+            .expect("start LiveKit mock server");
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let session = LiveKitSession::connect(
+        &server.ws_url(),
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsay1yMTUxIn0.sig",
+        bind_addr,
+    )
+    .await
+    .expect("connect LiveKitSession");
+
+    session
+        .publish_audio_and_video("cam", 640, 480, bind_addr)
+        .await
+        .expect("initial publish");
+    // Simulate a transient failed `rebuild_publisher_media`: publisher detached/taken while
+    // `last_publish_params` remains `Some(...)`.
+    if let Some(old) = session.publisher.lock().await.take() {
+        old.stop();
+    }
+
+    let decision = session.publisher_health_decision().await;
+    assert!(
+        matches!(decision, MediaHealthDecision::NeedRebuild { .. }),
+        "R15.1: publisher_health_decision must return NeedRebuild when publisher is None but last_publish_params is Some (got {decision:?})"
+    );
+
+    session.close().await;
+    server.shutdown();
+}

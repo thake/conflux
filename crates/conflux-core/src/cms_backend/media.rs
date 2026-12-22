@@ -1,0 +1,301 @@
+use super::*;
+
+pub(super) fn extract_cms_candidates(sdp: &str, mids: &[Option<&str>]) -> Vec<CmsIceCandidate> {
+    let mut raw_cands: Vec<String> = Vec::new();
+    for line in sdp.lines() {
+        let trimmed = line.trim();
+        if let Some(cand) = trimmed.strip_prefix("a=candidate:") {
+            let formatted = format!("candidate:{cand}");
+            if !raw_cands.contains(&formatted) {
+                raw_cands.push(formatted);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for cand in &raw_cands {
+        for (idx, maybe_mid) in mids.iter().enumerate() {
+            if let Some(mid) = maybe_mid {
+                out.push(CmsIceCandidate {
+                    candidate: cand.clone(),
+                    sdp_mid: Some((*mid).to_string()),
+                    sdp_mline_index: Some(idx as u16),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Establishes a fresh Unified Plan WebRTC DTLS-SRTP peer against Cisco Meeting Server.
+///
+/// Used both on initial `start_webrtc_media()` and during transparent in-place media recovery
+/// after network drops, ICE blackouts, server `session/move`, or long-outage JWT rejoins.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn establish_cms_webrtc_peer(
+    client: &Arc<CmsClient>,
+    keyframe_requested: &Arc<AtomicBool>,
+    screen_keyframe_requested: &Arc<AtomicBool>,
+    quality: &Arc<AdaptiveVideoQuality>,
+    inbound_tx: &broadcast::Sender<WebRtcInboundSample>,
+    sharing_active: bool,
+    audio_muted: bool,
+    video_muted: bool,
+) -> CoreResult<CmsActivePeer> {
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+    // Resolve CMS-provided TURN/STUN server endpoints so we gather both a public `srflx`
+    // candidate AND a `typ relay` candidate (TURN-UDP with TURN-TLS/TCP fallback for corporate
+    // firewalls and symmetric NATs).
+    let mut stun_servers: Vec<SocketAddr> = Vec::new();
+    let mut turn_servers: Vec<conflux_media::TurnServerConfig> = Vec::new();
+    for ts in client.turn_servers().await {
+        info!(
+            turn_addr = %ts.address,
+            udp_port = ?ts.udp_port,
+            tcp_port = ?ts.tcp_port,
+            "CMS advertised TURN/STUN server"
+        );
+        if let Some(port) = ts.udp_port {
+            let target = format!("{}:{port}", ts.address);
+            if let Ok(addrs) = tokio::net::lookup_host(&target).await {
+                for a in addrs {
+                    if a.is_ipv4() && !stun_servers.contains(&a) {
+                        stun_servers.push(a);
+                    }
+                }
+            }
+            if !ts.username.is_empty() && !ts.password.is_empty() {
+                turn_servers.push(conflux_media::TurnServerConfig {
+                    transport: conflux_media::TurnTransport::Udp,
+                    host: ts.address.clone(),
+                    port,
+                    username: ts.username.clone(),
+                    credential: ts.password.clone(),
+                });
+            }
+        }
+        if let Some(tcp_port) = ts.tcp_port
+            && !ts.username.is_empty()
+            && !ts.password.is_empty()
+        {
+            let transport = if ts.tls == Some(true) || tcp_port == 443 || tcp_port == 5349 {
+                conflux_media::TurnTransport::Tls
+            } else {
+                conflux_media::TurnTransport::Tcp
+            };
+            turn_servers.push(conflux_media::TurnServerConfig {
+                transport,
+                host: ts.address.clone(),
+                port: tcp_port,
+                username: ts.username.clone(),
+                credential: ts.password.clone(),
+            });
+        }
+        if let Some(tls_port) = ts.tls_port
+            && !ts.username.is_empty()
+            && !ts.password.is_empty()
+        {
+            turn_servers.push(conflux_media::TurnServerConfig {
+                transport: conflux_media::TurnTransport::Tls,
+                host: ts.address.clone(),
+                port: tls_port,
+                username: ts.username.clone(),
+                credential: ts.password.clone(),
+            });
+        }
+    }
+    if !stun_servers.is_empty()
+        && let Ok(addrs) = tokio::net::lookup_host("stun.cloudflare.com:3478").await
+    {
+        for a in addrs {
+            if a.is_ipv4() && !stun_servers.contains(&a) {
+                stun_servers.push(a);
+            }
+        }
+    }
+
+    let screen_dir = if sharing_active {
+        WebRtcDirection::SendOnly
+    } else {
+        WebRtcDirection::RecvOnly
+    };
+    let (mut peer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+        audio: true,
+        screen_audio: false,
+        video: true,
+        screen_video: true,
+        screen_video_direction: Some(screen_dir),
+        direction: WebRtcDirection::SendRecv,
+        bind_addr,
+        audio_stream_id: Some("conflux-main-stream".into()),
+        audio_track_id: Some("conflux-main-audio".into()),
+        video_stream_id: Some("conflux-main-stream".into()),
+        video_track_id: Some("conflux-main-video".into()),
+        opus_vp8_only: false,
+        video_codec_policy: conflux_media::webrtc::WebRtcVideoCodecPolicy::Auto,
+        simulcast_rids: Vec::new(),
+        verify_fingerprint: true,
+        keyframe_flag: Some(Arc::clone(keyframe_requested)),
+        screen_keyframe_flag: Some(Arc::clone(screen_keyframe_requested)),
+        enable_bwe: true,
+        extended_vp8_descriptor: false,
+        quality: Some(Arc::clone(quality)),
+        sfu_subscribed_mask: None,
+        stun_servers,
+        turn_servers,
+        e2ee: None,
+        data_channels: Vec::new(),
+    })
+    .await
+    .map_err(|e| CoreError::Media(format!("CMS WebRTC offerer failed: {e}")))?;
+
+    let audio_mid = peer.audio_mid_str();
+    let video_mid = peer.video_mid_str();
+    let screen_mid = peer.screen_video_mid_str();
+
+    // Match CMS Web Bridge 3 Chrome client: list Extended first when sharing, then Main.
+    let mut offer_streams = Vec::new();
+    if sharing_active && let Some(sm) = &screen_mid {
+        offer_streams.push(CmsOfferStream {
+            purpose: CmsStreamPurpose::Extended,
+            audio_stream_identifier: None,
+            video_stream_identifier: Some(sm.clone()),
+        });
+    }
+    offer_streams.push(CmsOfferStream {
+        purpose: CmsStreamPurpose::Main,
+        audio_stream_identifier: audio_mid.clone(),
+        video_stream_identifier: video_mid.clone(),
+    });
+
+    let offer_sdp = prepare_cms_sdp_offer(&offer_sdp, 2);
+    let candidates = extract_cms_candidates(
+        &offer_sdp,
+        &[
+            audio_mid.as_deref(),
+            video_mid.as_deref(),
+            screen_mid.as_deref(),
+        ],
+    );
+
+    let _ = client
+        .set_media_status(audio_muted, video_muted, !sharing_active)
+        .await;
+    let mut cms_rx = client.subscribe();
+    info!(
+        audio_mid = ?audio_mid,
+        video_mid = ?video_mid,
+        screen_mid = ?screen_mid,
+        sharing_active,
+        candidates = candidates.len(),
+        "Sending Unified Plan SDP offer to Cisco Meeting Server"
+    );
+    client
+        .send_offer(&offer_sdp, &candidates, &offer_streams)
+        .await
+        .map_err(map_cms_error)?;
+
+    // Wait for `POST /api/call/description/answer` while buffering any early stream advertisement.
+    let mut early_advertised = None;
+    let answer_sdp = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            match cms_rx.recv().await {
+                Ok(CmsEvent::RemoteSdpAnswer { sdp }) => return Ok(sdp),
+                Ok(CmsEvent::StreamsAdvertised { streams }) => {
+                    early_advertised = Some(streams);
+                }
+                Ok(CmsEvent::SessionEnded { reason }) => {
+                    return Err(CoreError::Media(format!(
+                        "CMS session ended before SDP answer: {}",
+                        reason.unwrap_or_else(|| "unknown".into())
+                    )));
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(CoreError::Media(
+                        "CMS signaling closed before SDP answer".into(),
+                    ));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| CoreError::Media("Timed out waiting for CMS SDP Answer".into()))??;
+
+    let redact_sdp = |s: &str| -> String {
+        s.lines()
+            .map(|l| {
+                if l.trim_start().starts_with("a=ice-pwd:") {
+                    "a=ice-pwd:[REDACTED]"
+                } else {
+                    l
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    };
+    let normalized_answer = normalize_cms_sdp_answer(&answer_sdp);
+    tracing::debug!(offer = %redact_sdp(&offer_sdp), "CMS local SDP offer");
+    tracing::debug!(answer = %redact_sdp(&normalized_answer), "CMS normalized SDP answer");
+    if let Err(e) = peer.apply_answer(&normalized_answer) {
+        tracing::warn!(
+            answer_len = normalized_answer.len(),
+            answer_preview = %redact_sdp(&normalized_answer).chars().take(1500).collect::<String>(),
+            "CMS WebRTC apply_answer failed"
+        );
+        return Err(CoreError::Media(format!(
+            "CMS WebRTC apply_answer failed: {e}"
+        )));
+    }
+
+    let mut handle = peer.start();
+    let mut raw_in_rx = std::mem::replace(&mut handle.inbound_rx, mpsc::channel(1).1);
+
+    // Reply immediately if CMS already advertised streams before/with the SDP answer.
+    if let Some(streams) = early_advertised {
+        let selection = build_default_stream_selection(&streams, true, true, true);
+        if !selection.is_empty() {
+            match client.send_stream_selection(&selection).await {
+                Ok(()) => info!(
+                    count = selection.len(),
+                    "Sent CMS /api/call/streams/selection"
+                ),
+                Err(e) => warn!(error = %e, "CMS /api/call/streams/selection failed"),
+            }
+        }
+    }
+
+    let inbound_tx_bg = inbound_tx.clone();
+    let screen_mid_for_in = screen_mid.clone();
+    let inbound_task = tokio::spawn(async move {
+        while let Some(mut sample) = raw_in_rx.recv().await {
+            if sample.kind != conflux_media::webrtc::WebRtcMediaKind::Audio {
+                if screen_mid_for_in.as_deref() == Some(sample.mid.as_str()) {
+                    sample.kind = conflux_media::webrtc::WebRtcMediaKind::ScreenVideo;
+                    if sample.label.is_none() {
+                        sample.label = Some("Presentation".to_string());
+                    }
+                } else if sample.label.is_none() {
+                    sample.label = Some("Cisco Meeting Video".to_string());
+                }
+            }
+            let _ = inbound_tx_bg.send(sample);
+        }
+    });
+
+    keyframe_requested.store(true, Ordering::Relaxed);
+    let _ = client
+        .set_media_status(audio_muted, video_muted, true)
+        .await;
+
+    Ok(CmsActivePeer {
+        handle,
+        audio_mid,
+        video_mid,
+        screen_mid,
+        offer_version: 2,
+        inbound_task,
+        ice_disconnected_since: None,
+    })
+}

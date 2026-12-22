@@ -1,0 +1,646 @@
+use super::*;
+
+fn discover_local_ip(bind_addr: SocketAddr) -> IpAddr {
+    if !bind_addr.ip().is_unspecified() {
+        return bind_addr.ip();
+    }
+    if let Ok(s) = StdUdpSocket::bind("0.0.0.0:0")
+        && s.connect("8.8.8.8:80").is_ok()
+        && let Ok(local) = s.local_addr()
+    {
+        return local.ip();
+    }
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+/// Sends an RFC 5389 STUN Binding Request from `socket` to each STUN/TURN server address
+/// until a `XOR-MAPPED-ADDRESS` (or `MAPPED-ADDRESS`) public IPv4/IPv6 socket address is returned.
+async fn gather_srflx_candidate(
+    socket: &UdpSocket,
+    stun_servers: &[SocketAddr],
+) -> Option<SocketAddr> {
+    const MAGIC_COOKIE: u32 = 0x2112_A442;
+    if stun_servers.is_empty() {
+        return None;
+    }
+    let txn_id = crate::turn::gen_txn_id(0);
+
+    let mut req = [0u8; 20];
+    req[0..2].copy_from_slice(&0x0001_u16.to_be_bytes()); // Binding Request
+    req[2..4].copy_from_slice(&0x0000_u16.to_be_bytes()); // Length = 0
+    req[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
+    req[8..20].copy_from_slice(&txn_id);
+
+    for &srv in stun_servers {
+        let _ = socket.send_to(&req, srv).await;
+    }
+
+    let mut buf = [0u8; 512];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1200);
+    while tokio::time::Instant::now() < deadline {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Ok((n, _from))) = tokio::time::timeout(remain, socket.recv_from(&mut buf)).await
+        else {
+            break;
+        };
+        if n < 20 {
+            continue;
+        }
+        let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
+        let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        if msg_type != 0x0101 || cookie != MAGIC_COOKIE || buf[8..20] != txn_id {
+            continue;
+        }
+        let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+        let end = (20 + msg_len).min(n);
+        let mut pos = 20;
+        let mut mapped_fallback = None;
+        while pos + 4 <= end {
+            let attr_type = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+            let attr_len = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+            pos += 4;
+            if pos + attr_len > end {
+                break;
+            }
+            let val = &buf[pos..pos + attr_len];
+            // 0x0020 = XOR-MAPPED-ADDRESS, 0x0001 = MAPPED-ADDRESS
+            if attr_type == 0x0020 && attr_len >= 8 && val[1] == 0x01 {
+                let xport = u16::from_be_bytes([val[2], val[3]]) ^ ((MAGIC_COOKIE >> 16) as u16);
+                let xip = u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ MAGIC_COOKIE;
+                return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(xip)), xport));
+            } else if attr_type == 0x0001 && attr_len >= 8 && val[1] == 0x01 {
+                let port = u16::from_be_bytes([val[2], val[3]]);
+                let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
+                mapped_fallback = Some(SocketAddr::new(IpAddr::V4(ip), port));
+            }
+            // Attributes are padded to 4-byte boundaries.
+            pos += (attr_len + 3) & !3;
+        }
+        if mapped_fallback.is_some() {
+            return mapped_fallback;
+        }
+    }
+    None
+}
+
+impl WebRtcPeer {
+    /// Creates an offering WebRTC peer and generates its initial SDP offer.
+    pub async fn new_offerer(cfg: WebRtcSessionConfig) -> Result<(Self, String)> {
+        let socket = UdpSocket::bind(cfg.bind_addr)
+            .await
+            .map_err(|e| MediaError::Pipeline(format!("WebRTC UDP bind failed: {e}")))?;
+        let raw_local = socket
+            .local_addr()
+            .map_err(|e| MediaError::Pipeline(format!("WebRTC local_addr failed: {e}")))?;
+        let local_ip = discover_local_ip(cfg.bind_addr);
+        let local_addr = SocketAddr::new(local_ip, raw_local.port());
+
+        let bwe_enabled = cfg.enable_bwe && cfg.video && cfg.direction != WebRtcDirection::RecvOnly;
+        let quality = cfg.quality.unwrap_or_else(|| {
+            Arc::new(AdaptiveVideoQuality::new(
+                AdaptiveBitrateConfig::webrtc_camera(),
+            ))
+        });
+        let mut builder = Rtc::builder().set_fingerprint_verification(cfg.verify_fingerprint);
+        if bwe_enabled {
+            builder = builder.enable_bwe(Some(Bitrate::bps(u64::from(
+                quality
+                    .config()
+                    .start_bps
+                    .saturating_add(quality.config().audio_reserve_bps),
+            ))));
+        }
+        let env_codec_policy = std::env::var("CONFLUX_VIDEO_CODEC").ok().and_then(|v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "vp9" | "vp9-svc" => Some(WebRtcVideoCodecPolicy::PreferVp9),
+                "av1" => Some(WebRtcVideoCodecPolicy::PreferAv1),
+                "h264" => Some(WebRtcVideoCodecPolicy::PreferH264),
+                "vp8" => Some(WebRtcVideoCodecPolicy::PreferVp8),
+                _ => None,
+            }
+        });
+        let (prefer_h264, av1_ok) = tokio::task::spawn_blocking(|| {
+            (
+                hwaccel::should_prefer_h264_encode(),
+                hwaccel::has_av1_support(),
+            )
+        })
+        .await
+        .unwrap_or((false, false));
+        let effective_policy = if cfg.video_codec_policy != WebRtcVideoCodecPolicy::Auto {
+            cfg.video_codec_policy
+        } else if cfg.opus_vp8_only {
+            WebRtcVideoCodecPolicy::Vp8Only
+        } else if let Some(p) = env_codec_policy {
+            p
+        } else if prefer_h264 {
+            WebRtcVideoCodecPolicy::PreferH264
+        } else {
+            WebRtcVideoCodecPolicy::PreferVp8
+        };
+        let initial_codec = match effective_policy {
+            WebRtcVideoCodecPolicy::PreferH264 => VideoCodec::H264,
+            WebRtcVideoCodecPolicy::PreferVp9 => VideoCodec::Vp9,
+            WebRtcVideoCodecPolicy::PreferAv1 if av1_ok => VideoCodec::Av1,
+            WebRtcVideoCodecPolicy::PreferAv1 => VideoCodec::Vp9,
+            _ => VideoCodec::Vp8,
+        };
+        match effective_policy {
+            WebRtcVideoCodecPolicy::Vp8Only => {
+                builder = builder
+                    .clear_codecs()
+                    .enable_opus(true, false)
+                    .enable_vp8(true);
+            }
+            WebRtcVideoCodecPolicy::PreferH264 => {
+                builder = builder.clear_codecs().enable_opus(true, false);
+                // Constrained Baseline H.264 (packetization-mode=1) first for GPU encode + CMS/LiveKit interop
+                builder
+                    .codec_config()
+                    .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
+                builder
+                    .codec_config()
+                    .add_h264(127.into(), Some(121.into()), true, 0x42001f);
+                builder = builder.enable_vp8(true).enable_vp9(true);
+                if av1_ok {
+                    builder = builder.enable_av1(true);
+                }
+            }
+            WebRtcVideoCodecPolicy::PreferVp9 => {
+                builder = builder
+                    .clear_codecs()
+                    .enable_opus(true, false)
+                    .enable_vp9(true);
+                builder
+                    .codec_config()
+                    .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
+                builder = builder.enable_vp8(true);
+                if av1_ok {
+                    builder = builder.enable_av1(true);
+                }
+            }
+            WebRtcVideoCodecPolicy::PreferAv1 => {
+                builder = builder.clear_codecs().enable_opus(true, false);
+                if av1_ok {
+                    builder = builder.enable_av1(true);
+                }
+                builder = builder.enable_vp9(true);
+                builder
+                    .codec_config()
+                    .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
+                builder = builder.enable_vp8(true);
+            }
+            WebRtcVideoCodecPolicy::PreferVp8 | WebRtcVideoCodecPolicy::Auto => {
+                builder = builder
+                    .clear_codecs()
+                    .enable_opus(true, false)
+                    .enable_vp8(true);
+                builder
+                    .codec_config()
+                    .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
+                builder
+                    .codec_config()
+                    .add_h264(127.into(), Some(121.into()), true, 0x42001f);
+                builder = builder.enable_vp9(true);
+                if av1_ok {
+                    builder = builder.enable_av1(true);
+                }
+            }
+        }
+        let mut rtc = builder.build(Instant::now());
+        let cand = Candidate::host(local_addr, "udp")
+            .map_err(|e| MediaError::Pipeline(format!("WebRTC host candidate failed: {e}")))?;
+        rtc.add_local_candidate(cand);
+        let mut gathered_srflx = false;
+        if let Some(srflx_addr) = gather_srflx_candidate(&socket, &cfg.stun_servers).await
+            && srflx_addr != local_addr
+            && let Ok(srflx) = Candidate::server_reflexive(srflx_addr, local_addr, "udp")
+        {
+            info!(
+                %srflx_addr,
+                %local_addr,
+                "Gathered STUN server-reflexive (srflx) ICE candidate"
+            );
+            rtc.add_local_candidate(srflx);
+            gathered_srflx = true;
+        }
+        let turn_relay = if !cfg.turn_servers.is_empty() {
+            let alloc = TurnAllocation::allocate_first(&cfg.turn_servers).await;
+            if let Some(ref a) = alloc {
+                if !gathered_srflx
+                    && let Some(mapped) = a.mapped_addr()
+                    && mapped != local_addr
+                    && let Ok(srflx) = Candidate::server_reflexive(mapped, local_addr, "udp")
+                {
+                    rtc.add_local_candidate(srflx);
+                }
+                if let Ok(relayed) = Candidate::relayed(a.relayed_addr(), local_addr, "udp") {
+                    info!(
+                        relayed = %a.relayed_addr(),
+                        transport = a.transport().as_str(),
+                        "Added TURN relayed ICE candidate"
+                    );
+                    rtc.add_local_candidate(relayed);
+                }
+            }
+            alloc
+        } else {
+            None
+        };
+
+        let mut change = rtc.sdp_api();
+        let dir = cfg.direction.to_str0m();
+        let audio_mid = if cfg.audio {
+            Some(change.add_media(
+                MediaKind::Audio,
+                dir,
+                cfg.audio_stream_id.clone(),
+                cfg.audio_track_id.clone(),
+                None,
+            ))
+        } else {
+            None
+        };
+        let screen_audio_mid = if cfg.screen_audio {
+            Some(change.add_media(
+                MediaKind::Audio,
+                dir,
+                Some("conflux-screen-stream".to_string()),
+                Some("conflux-screen-audio-track".to_string()),
+                None,
+            ))
+        } else {
+            None
+        };
+        let video_simulcast = if !cfg.simulcast_rids.is_empty() {
+            let mut sim = Simulcast::new();
+            for rid in &cfg.simulcast_rids {
+                sim.add_send_layer(SimulcastLayer::new(rid));
+            }
+            Some(sim)
+        } else {
+            None
+        };
+        let video_mid = if cfg.video {
+            Some(change.add_media(
+                MediaKind::Video,
+                dir,
+                cfg.video_stream_id.clone(),
+                cfg.video_track_id.clone(),
+                video_simulcast,
+            ))
+        } else {
+            None
+        };
+        let screen_video_mid = if cfg.screen_video {
+            let sdir = cfg
+                .screen_video_direction
+                .unwrap_or(cfg.direction)
+                .to_str0m();
+            Some(change.add_media(
+                MediaKind::Video,
+                sdir,
+                Some("conflux-screen-stream".to_string()),
+                Some("conflux-screen-track".to_string()),
+                None,
+            ))
+        } else {
+            None
+        };
+        for dc_label in &cfg.data_channels {
+            change.add_channel(dc_label.clone());
+        }
+        let (offer, pending) = change
+            .apply()
+            .ok_or_else(|| MediaError::Pipeline("WebRTC SDP offer had no media lines".into()))?;
+        let offer_sdp = offer.to_sdp_string();
+        let (negotiated_codec_tx, _) = tokio::sync::watch::channel(initial_codec);
+        let (negotiated_simulcast_tx, _) = tokio::sync::watch::channel(cfg.simulcast_rids.clone());
+
+        Ok((
+            Self {
+                rtc,
+                socket,
+                local_addr,
+                turn_relay,
+                pending_offer: Some(pending),
+                audio_mid,
+                screen_audio_mid,
+                video_mid,
+                screen_video_mid,
+                keyframe_flag: cfg
+                    .keyframe_flag
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
+                screen_keyframe_flag: cfg
+                    .screen_keyframe_flag
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
+                bwe_enabled,
+                extended_vp8_descriptor: cfg.extended_vp8_descriptor,
+                quality,
+                sfu_subscribed_mask: cfg.sfu_subscribed_mask,
+                negotiated_video_codec: Arc::new(AtomicU8::new(initial_codec as u8)),
+                negotiated_codec_tx,
+                negotiated_simulcast_tx,
+                e2ee: cfg.e2ee,
+            },
+            offer_sdp,
+        ))
+    }
+
+    /// Creates an answering WebRTC peer from a remote SDP offer and returns `(peer, answer_sdp)`.
+    pub async fn accept_offer(offer_sdp: &str, bind_addr: SocketAddr) -> Result<(Self, String)> {
+        Self::accept_offer_with_options(offer_sdp, bind_addr, false, None, None).await
+    }
+
+    /// Creates an answering WebRTC peer with optional TWCC/REMB BWE (`bwe_enabled`), shared
+    /// [`AdaptiveVideoQuality`], and SFU simulcast subscription mask.
+    pub async fn accept_offer_with_options(
+        offer_sdp: &str,
+        bind_addr: SocketAddr,
+        bwe_enabled: bool,
+        quality: Option<Arc<AdaptiveVideoQuality>>,
+        sfu_subscribed_mask: Option<Arc<AtomicU8>>,
+    ) -> Result<(Self, String)> {
+        Self::accept_offer_with_ice_and_e2ee(
+            offer_sdp,
+            bind_addr,
+            bwe_enabled,
+            quality,
+            sfu_subscribed_mask,
+            &[],
+            &[],
+            None,
+        )
+        .await
+    }
+
+    /// Full answering peer constructor supporting TWCC/REMB BWE, simulcast subscription mask,
+    /// STUN/TURN corporate-firewall traversal, and frame-level SFrame/Insertable-Streams E2EE.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_offer_with_ice_and_e2ee(
+        offer_sdp: &str,
+        bind_addr: SocketAddr,
+        bwe_enabled: bool,
+        quality: Option<Arc<AdaptiveVideoQuality>>,
+        sfu_subscribed_mask: Option<Arc<AtomicU8>>,
+        stun_servers: &[SocketAddr],
+        turn_servers: &[TurnServerConfig],
+        e2ee: Option<crate::e2ee::SharedFrameCryptor>,
+    ) -> Result<(Self, String)> {
+        let socket = UdpSocket::bind(bind_addr)
+            .await
+            .map_err(|e| MediaError::Pipeline(format!("WebRTC UDP bind failed: {e}")))?;
+        let raw_local = socket
+            .local_addr()
+            .map_err(|e| MediaError::Pipeline(format!("WebRTC local_addr failed: {e}")))?;
+        let local_ip = discover_local_ip(bind_addr);
+        let local_addr = SocketAddr::new(local_ip, raw_local.port());
+
+        let quality = quality.unwrap_or_else(|| {
+            Arc::new(AdaptiveVideoQuality::new(
+                AdaptiveBitrateConfig::webrtc_camera(),
+            ))
+        });
+
+        // `str0m` 0.26 only verifies `sha-256` DTLS fingerprints; mediasoup (`bbb-webrtc-sfu`)
+        // randomly picks from sha-1/sha-224/sha-256/sha-384/sha-512 per worker restart, so
+        // bypass fingerprint hash verification whenever a remote offer uses any non-sha-256 hash.
+        let has_unsupported_hash = offer_sdp.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with("a=fingerprint:")
+                && !t.to_ascii_lowercase().starts_with("a=fingerprint:sha-256 ")
+        });
+        let mut builder = Rtc::builder().set_fingerprint_verification(!has_unsupported_hash);
+        if bwe_enabled {
+            builder = builder.enable_bwe(Some(Bitrate::bps(u64::from(
+                quality
+                    .config()
+                    .start_bps
+                    .saturating_add(quality.config().audio_reserve_bps),
+            ))));
+        }
+        let mut rtc = builder.build(Instant::now());
+        let cand = Candidate::host(local_addr, "udp")
+            .map_err(|e| MediaError::Pipeline(format!("WebRTC host candidate failed: {e}")))?;
+        rtc.add_local_candidate(cand);
+
+        if !stun_servers.is_empty()
+            && let Some(srflx_addr) = gather_srflx_candidate(&socket, stun_servers).await
+            && srflx_addr != local_addr
+            && let Ok(srflx) = Candidate::server_reflexive(srflx_addr, local_addr, "udp")
+        {
+            info!(
+                %srflx_addr,
+                %local_addr,
+                "Gathered answering-peer STUN server-reflexive (srflx) ICE candidate"
+            );
+            rtc.add_local_candidate(srflx);
+        }
+
+        let mut turn_relay: Option<TurnAllocation> = None;
+        for turn_cfg in turn_servers {
+            match TurnAllocation::allocate(turn_cfg).await {
+                Ok(alloc) => {
+                    let relayed = alloc.relayed_addr();
+                    if let Ok(relay_cand) = Candidate::relayed(relayed, local_addr, "udp") {
+                        info!(
+                            server = %turn_cfg.host,
+                            %relayed,
+                            transport = ?turn_cfg.transport,
+                            "Gathered answering-peer TURN relayed ICE candidate"
+                        );
+                        rtc.add_local_candidate(relay_cand);
+                        turn_relay = Some(alloc);
+                        break;
+                    }
+                }
+                Err(e) => {
+                    warn!(server = %turn_cfg.host, error = %e, "Answering-peer TURN allocation failed");
+                }
+            }
+        }
+
+        let offer = SdpOffer::from_sdp_string(offer_sdp)
+            .map_err(|e| MediaError::Pipeline(format!("Invalid WebRTC SDP offer: {e}")))?;
+        let answer = rtc
+            .sdp_api()
+            .accept_offer(offer)
+            .map_err(|e| MediaError::Pipeline(format!("WebRTC accept_offer failed: {e}")))?;
+        let answer_sdp = answer.to_sdp_string();
+
+        // Parse initial outbound simulcast RIDs and primary video mid straight from the SDP answer
+        // (supports RFC 8853 dual-direction lines such as `a=simulcast:recv r1 send q;h;f`).
+        let mut initial_simulcast_rids: Vec<String> = Vec::new();
+        let mut initial_video_mid: Option<Mid> = None;
+        let mut initial_screen_video_mid: Option<Mid> = None;
+        let mut in_video_section = false;
+        for l in answer_sdp.lines() {
+            let t = l.trim();
+            if let Some(m) = t.strip_prefix("m=") {
+                in_video_section = m.starts_with("video ");
+            } else if in_video_section && let Some(mid_str) = t.strip_prefix("a=mid:") {
+                let trimmed = mid_str.trim();
+                if !trimmed.is_empty() {
+                    if initial_video_mid.is_none() {
+                        initial_video_mid = Some(Mid::from(trimmed));
+                    } else if initial_screen_video_mid.is_none() {
+                        initial_screen_video_mid = Some(Mid::from(trimmed));
+                    }
+                }
+            } else if let Some(rest) = t.strip_prefix("a=simulcast:") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let mut i = 0usize;
+                while i + 1 < parts.len() {
+                    if parts[i].eq_ignore_ascii_case("send") {
+                        for tok in parts[i + 1].split([';', ',']) {
+                            let clean = tok.trim().trim_start_matches('~');
+                            if !clean.is_empty() {
+                                initial_simulcast_rids.push(clean.to_string());
+                            }
+                        }
+                    }
+                    i += 2;
+                }
+            }
+        }
+        let (negotiated_codec_tx, _) = tokio::sync::watch::channel(VideoCodec::Vp8);
+        let (negotiated_simulcast_tx, _) = tokio::sync::watch::channel(initial_simulcast_rids);
+        let mut peer = Self {
+            rtc,
+            socket,
+            local_addr,
+            turn_relay,
+            pending_offer: None,
+            audio_mid: None,
+            screen_audio_mid: None,
+            video_mid: initial_video_mid,
+            screen_video_mid: initial_screen_video_mid,
+            keyframe_flag: Arc::new(AtomicBool::new(false)),
+            screen_keyframe_flag: Arc::new(AtomicBool::new(false)),
+            bwe_enabled,
+            extended_vp8_descriptor: true,
+            quality,
+            sfu_subscribed_mask,
+            negotiated_video_codec: Arc::new(AtomicU8::new(VideoCodec::Vp8 as u8)),
+            negotiated_codec_tx,
+            negotiated_simulcast_tx,
+            e2ee,
+        };
+        peer.refresh_negotiated_video_codec();
+        Ok((peer, answer_sdp))
+    }
+
+    fn detect_video_codec_for_mid(&mut self, mid: Mid) -> Option<VideoCodec> {
+        let writer = self.rtc.writer(mid)?;
+        for params in writer.payload_params() {
+            match params.spec().codec {
+                str0m::format::Codec::H264 => return Some(VideoCodec::H264),
+                str0m::format::Codec::Vp8 => return Some(VideoCodec::Vp8),
+                str0m::format::Codec::Vp9 => return Some(VideoCodec::Vp9),
+                str0m::format::Codec::Av1 => return Some(VideoCodec::Av1),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn detect_simulcast_rids_for_mid(&self, mid: Mid) -> Vec<String> {
+        match self.rtc.media(mid).map(|m| m.rids_tx()) {
+            Some(Rids::Specific(v)) => v.iter().map(ToString::to_string).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn refresh_negotiated_video_codec(&mut self) -> VideoCodec {
+        if let Some(vmid) = self.video_mid {
+            let rids = self.detect_simulcast_rids_for_mid(vmid);
+            self.negotiated_simulcast_tx.send_replace(rids);
+        }
+        let detected = self
+            .video_mid
+            .and_then(|m| self.detect_video_codec_for_mid(m))
+            .or_else(|| {
+                self.screen_video_mid
+                    .and_then(|m| self.detect_video_codec_for_mid(m))
+            });
+        if let Some(codec) = detected {
+            let prev = VideoCodec::from_u8(
+                self.negotiated_video_codec
+                    .swap(codec as u8, Ordering::Relaxed),
+            );
+            if prev != codec {
+                info!(
+                    prev = prev.as_str(),
+                    negotiated = codec.as_str(),
+                    "WebRTC negotiated outbound video codec"
+                );
+            }
+            self.negotiated_codec_tx.send_replace(codec);
+            codec
+        } else {
+            VideoCodec::from_u8(self.negotiated_video_codec.load(Ordering::Relaxed))
+        }
+    }
+
+    /// Returns the currently negotiated outbound video codec for this peer.
+    pub fn negotiated_video_codec(&self) -> VideoCodec {
+        VideoCodec::from_u8(self.negotiated_video_codec.load(Ordering::Relaxed))
+    }
+
+    /// Returns the simulcast send RIDs accepted by the remote peer/SFU on `video_mid`.
+    pub fn negotiated_simulcast_rids(&self) -> Vec<String> {
+        self.negotiated_simulcast_tx.borrow().clone()
+    }
+
+    /// Applies the remote SDP answer to an offering peer.
+    pub fn apply_answer(&mut self, answer_sdp: &str) -> Result<()> {
+        let pending = self
+            .pending_offer
+            .take()
+            .ok_or_else(|| MediaError::Pipeline("WebRTC peer has no pending offer".into()))?;
+        let answer = SdpAnswer::from_sdp_string(answer_sdp)
+            .map_err(|e| MediaError::Pipeline(format!("Invalid WebRTC SDP answer: {e}")))?;
+        self.rtc
+            .sdp_api()
+            .accept_answer(pending, answer)
+            .map_err(|e| MediaError::Pipeline(format!("WebRTC accept_answer failed: {e}")))?;
+        let negotiated = self.refresh_negotiated_video_codec();
+        info!(
+            codec = negotiated.as_str(),
+            "Applied remote SDP answer and resolved negotiated video codec"
+        );
+        Ok(())
+    }
+
+    /// Adds a Trickle ICE candidate (`candidate:...` or `a=candidate:...`).
+    pub fn add_remote_candidate(&mut self, candidate_sdp: &str) -> Result<()> {
+        let trimmed = candidate_sdp
+            .trim()
+            .strip_prefix("a=")
+            .unwrap_or(candidate_sdp.trim());
+        let cand = Candidate::from_sdp_string(trimmed)
+            .map_err(|e| MediaError::Pipeline(format!("Invalid ICE candidate: {e}")))?;
+        self.rtc.add_remote_candidate(cand);
+        Ok(())
+    }
+
+    pub fn audio_mid_str(&self) -> Option<String> {
+        self.audio_mid.map(|m| m.to_string())
+    }
+
+    pub fn screen_audio_mid_str(&self) -> Option<String> {
+        self.screen_audio_mid.map(|m| m.to_string())
+    }
+
+    pub fn video_mid_str(&self) -> Option<String> {
+        self.video_mid.map(|m| m.to_string())
+    }
+
+    pub fn screen_video_mid_str(&self) -> Option<String> {
+        self.screen_video_mid.map(|m| m.to_string())
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+}
