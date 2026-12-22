@@ -365,7 +365,7 @@ async fn create_ucwa_application(
 
     let app_json = json!({
         "culture": "en-US",
-        "userAgent": "SkypeForBusinessLinux/0.1.0",
+        "userAgent": "LyncWebApp/16.0.0.0",
         "_links": {
             "self": { "href": format!("/ucwa/oauth/v1/applications/{sid}") },
             "events": { "href": format!("/ucwa/oauth/v1/applications/{sid}/events?ack=0") }

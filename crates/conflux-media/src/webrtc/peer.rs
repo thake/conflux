@@ -314,7 +314,7 @@ impl WebRtcPeer {
         let (offer, pending) = change
             .apply()
             .ok_or_else(|| MediaError::Pipeline("WebRTC SDP offer had no media lines".into()))?;
-        let offer_sdp = offer.to_sdp_string();
+        let offer_sdp = normalize_outbound_sdp_origin(&offer.to_sdp_string());
         let (negotiated_codec_tx, _) = tokio::sync::watch::channel(initial_codec);
         let (negotiated_simulcast_tx, _) = tokio::sync::watch::channel(cfg.simulcast_rids.clone());
 
@@ -467,7 +467,7 @@ impl WebRtcPeer {
             .sdp_api()
             .accept_offer(offer)
             .map_err(|e| MediaError::Pipeline(format!("WebRTC accept_offer failed: {e}")))?;
-        let answer_sdp = answer.to_sdp_string();
+        let answer_sdp = normalize_outbound_sdp_origin(&answer.to_sdp_string());
 
         // Parse initial outbound simulcast RIDs and primary video mid straight from the SDP answer
         // (supports RFC 8853 dual-direction lines such as `a=simulcast:recv r1 send q;h;f`).
@@ -643,5 +643,44 @@ impl WebRtcPeer {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+}
+
+/// Rewrites `str0m`'s `o=str0m-<ver> <sessid> <ver> IN IP4 0.0.0.0` SDP origin line to match
+/// Chrome's RFC 8829 origin (`o=- <sessid> <ver> IN IP4 127.0.0.1`) so WebRTC signaling never
+/// advertises the internal Rust engine name/version on the wire.
+pub fn normalize_outbound_sdp_origin(sdp: &str) -> String {
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let ending = &line[trimmed.len()..];
+        if let Some(rest) = trimmed.strip_prefix("o=") {
+            let mut parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 6 && parts[0].starts_with("str0m") {
+                parts[0] = "-";
+                if parts[5] == "0.0.0.0" {
+                    parts[5] = "127.0.0.1";
+                }
+                out.push_str("o=");
+                out.push_str(&parts.join(" "));
+                out.push_str(ending);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::normalize_outbound_sdp_origin;
+
+    #[test]
+    fn rewrites_str0m_origin_and_unspecified_ip_to_chrome_rfc8829_origin() {
+        let raw = "v=0\r\no=str0m-0.26.0 4294967295 2 IN IP4 0.0.0.0\r\ns=-\r\n";
+        let norm = normalize_outbound_sdp_origin(raw);
+        assert_eq!(norm, "v=0\r\no=- 4294967295 2 IN IP4 127.0.0.1\r\ns=-\r\n");
+        assert!(!norm.contains("str0m"));
     }
 }

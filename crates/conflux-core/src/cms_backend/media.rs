@@ -119,6 +119,9 @@ pub(super) async fn establish_cms_webrtc_peer(
     } else {
         WebRtcDirection::RecvOnly
     };
+    let main_stream_id = uuid::Uuid::new_v4().to_string();
+    let main_audio_track_id = uuid::Uuid::new_v4().to_string();
+    let main_video_track_id = uuid::Uuid::new_v4().to_string();
     let (mut peer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
         audio: true,
         screen_audio: false,
@@ -127,10 +130,10 @@ pub(super) async fn establish_cms_webrtc_peer(
         screen_video_direction: Some(screen_dir),
         direction: WebRtcDirection::SendRecv,
         bind_addr,
-        audio_stream_id: Some("conflux-main-stream".into()),
-        audio_track_id: Some("conflux-main-audio".into()),
-        video_stream_id: Some("conflux-main-stream".into()),
-        video_track_id: Some("conflux-main-video".into()),
+        audio_stream_id: Some(main_stream_id.clone()),
+        audio_track_id: Some(main_audio_track_id),
+        video_stream_id: Some(main_stream_id),
+        video_track_id: Some(main_video_track_id),
         opus_vp8_only: false,
         video_codec_policy: conflux_media::webrtc::WebRtcVideoCodecPolicy::Auto,
         simulcast_rids: Vec::new(),

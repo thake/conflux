@@ -403,7 +403,7 @@ impl MeetingBackend for JitsiBackend {
                                                 "src-add-{}",
                                                 uuid::Uuid::new_v4().simple()
                                             );
-                                            let msid = format!("conflux-screen-{ep_id} screen0");
+                                            let msid = format!("{ep_id}-screen screen0");
                                             let xml = build_jingle_source_stanza(
                                                 "source-add",
                                                 &iq_id,
@@ -462,7 +462,7 @@ impl MeetingBackend for JitsiBackend {
                                     let source_name = format!("{ep_id}-v1");
                                     let iq_id =
                                         format!("src-rem-{}", uuid::Uuid::new_v4().simple());
-                                    let msid = format!("conflux-screen-{ep_id} screen0");
+                                    let msid = format!("{ep_id}-screen screen0");
                                     let xml = build_jingle_source_stanza(
                                         "source-remove",
                                         &iq_id,

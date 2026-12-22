@@ -1,0 +1,565 @@
+use super::*;
+
+pub(super) type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+pub(super) fn build_http_client() -> Result<reqwest::Client> {
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    default_headers.insert(
+        reqwest::header::ACCEPT_LANGUAGE,
+        reqwest::header::HeaderValue::from_static(conflux_common::BROWSER_ACCEPT_LANGUAGE),
+    );
+    default_headers.insert(
+        reqwest::header::ACCEPT_ENCODING,
+        reqwest::header::HeaderValue::from_static(conflux_common::BROWSER_ACCEPT_ENCODING),
+    );
+    default_headers.insert(
+        "sec-ch-ua",
+        reqwest::header::HeaderValue::from_static(conflux_common::BROWSER_SEC_CH_UA),
+    );
+    default_headers.insert(
+        "sec-ch-ua-mobile",
+        reqwest::header::HeaderValue::from_static(conflux_common::BROWSER_SEC_CH_UA_MOBILE),
+    );
+    default_headers.insert(
+        "sec-ch-ua-platform",
+        reqwest::header::HeaderValue::from_static(conflux_common::BROWSER_SEC_CH_UA_PLATFORM_LINUX),
+    );
+    reqwest::Client::builder()
+        .cookie_store(true)
+        .default_headers(default_headers)
+        .user_agent(conflux_common::BROWSER_USER_AGENT)
+        .build()
+        .map_err(|e| CmsError::Http(format!("failed to build HTTP client: {e}")))
+}
+
+pub(super) async fn prime_landing_cookie(http: &reqwest::Client, origin: &str) -> Option<String> {
+    let landing = http
+        .get(format!("{origin}/"))
+        .header(reqwest::header::ACCEPT, conflux_common::BROWSER_ACCEPT_HTML)
+        .header("Upgrade-Insecure-Requests", "1")
+        .header("Sec-Fetch-Site", "none")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-User", "?1")
+        .header("Sec-Fetch-Dest", "document")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
+    let cookies: Vec<String> = landing
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if cookies.is_empty() {
+        None
+    } else {
+        Some(cookies.join("; "))
+    }
+}
+
+pub(super) fn decode_configuration(raw: &str) -> Option<CmsConfiguration> {
+    let trimmed = raw.trim();
+    if let Ok(cfg) = serde_json::from_str::<CmsConfiguration>(trimmed) {
+        return Some(cfg);
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .ok()?;
+    serde_json::from_slice::<CmsConfiguration>(&decoded).ok()
+}
+
+fn extract_error_detail(body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(body)
+        && let Some(err) = v
+            .get("error")
+            .or_else(|| v.get("message"))
+            .and_then(Value::as_str)
+    {
+        return err.to_string();
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        "request rejected by server".to_string()
+    } else {
+        trimmed.chars().take(200).collect()
+    }
+}
+
+pub(super) async fn connect_ws(
+    ws_url: &str,
+    origin: &str,
+    cookie: Option<&str>,
+) -> Result<WsStream> {
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| CmsError::WebSocket(format!("invalid WS request {ws_url}: {e}")))?;
+    let headers = req.headers_mut();
+    headers.insert("Pragma", HeaderValue::from_static("no-cache"));
+    headers.insert("Cache-Control", HeaderValue::from_static("no-cache"));
+    headers.insert(
+        "User-Agent",
+        HeaderValue::from_static(conflux_common::BROWSER_USER_AGENT),
+    );
+    if let Ok(val) = HeaderValue::from_str(origin) {
+        headers.insert("Origin", val);
+    }
+    headers.insert(
+        "Accept-Encoding",
+        HeaderValue::from_static(conflux_common::BROWSER_ACCEPT_ENCODING),
+    );
+    headers.insert(
+        "Accept-Language",
+        HeaderValue::from_static(conflux_common::BROWSER_ACCEPT_LANGUAGE),
+    );
+    if let Some(c) = cookie
+        && let Ok(val) = HeaderValue::from_str(c)
+    {
+        headers.insert("Cookie", val);
+    }
+    let (stream, _resp) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async_with_config(req, None, true),
+    )
+    .await
+    .map_err(|_| CmsError::WebSocket(format!("WebSocket connect timeout ({ws_url})")))?
+    .map_err(|e| CmsError::WebSocket(format!("WebSocket connect failed ({ws_url}): {e}")))?;
+    Ok(stream)
+}
+
+pub(super) async fn authenticate_ws(ws: &mut WsStream, jwt: &str, request_id: u64) -> Result<()> {
+    let auth_msg = serde_json::to_string(&CmsWsRequest {
+        request_id,
+        http_method: "POST",
+        path: "/api/call/authentication",
+        data: Some(json!({ "jwt": jwt })),
+    })
+    .map_err(|e| CmsError::Protocol(format!("serializing WS auth failed: {e}")))?;
+    ws.send(WsMessage::Text(auth_msg.into()))
+        .await
+        .map_err(|e| CmsError::WebSocket(format!("sending WS auth failed: {e}")))?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            return Err(CmsError::WebSocket(
+                "CMS WebSocket authentication timed out".into(),
+            ));
+        }
+        let next = tokio::time::timeout(remain, ws.next())
+            .await
+            .map_err(|_| CmsError::WebSocket("CMS WebSocket authentication timed out".into()))?;
+        let Some(frame) = next else {
+            return Err(CmsError::WebSocket(
+                "CMS WebSocket closed before authentication completed".into(),
+            ));
+        };
+        let msg = frame.map_err(|e| CmsError::WebSocket(format!("WS read error: {e}")))?;
+        match msg {
+            WsMessage::Text(txt) => {
+                let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                if val.get("requestId").and_then(Value::as_u64) == Some(request_id)
+                    && let Some(status) = val.get("status").and_then(Value::as_u64)
+                {
+                    if (200..300).contains(&status) {
+                        return Ok(());
+                    }
+                    let msg_str = val.get("data").map(ToString::to_string).unwrap_or_default();
+                    return Err(match status {
+                        401 => CmsError::Unauthorized(msg_str),
+                        403 => CmsError::Forbidden(msg_str),
+                        404 => CmsError::NotFound(msg_str),
+                        _ => CmsError::Signaling {
+                            status: status as u16,
+                            message: msg_str,
+                        },
+                    });
+                }
+            }
+            WsMessage::Ping(p) => {
+                let _ = ws.send(WsMessage::Pong(p)).await;
+            }
+            WsMessage::Close(_) => {
+                return Err(CmsError::WebSocket(
+                    "CMS WebSocket closed during authentication".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) async fn perform_http_join(
+    http: &reqwest::Client,
+    parsed: &CmsMeetingUrl,
+    effective_name: &str,
+) -> Result<(CmsJoinResponse, Option<String>)> {
+    // Step 1: Prime session cookie (`CMSINITIAL`) from landing page with browser navigation headers.
+    let mut cookie_header = prime_landing_cookie(http, &parsed.origin).await;
+
+    // Step 2: Build exact CMS Web Bridge 3 `POST /api/join` payload in browser field order.
+    let join_body = CmsJoinRequest {
+        numeric_id: parsed.numeric_id.as_deref(),
+        uri: if parsed.numeric_id.is_none() {
+            parsed.uri.as_deref()
+        } else {
+            None
+        },
+        secret: parsed.secret.as_deref(),
+        passcode: if parsed.secret.is_none() {
+            parsed.passcode.as_deref()
+        } else {
+            None
+        },
+        display_name: effective_name,
+        trace: false,
+        user_agent: "Chrome",
+    };
+
+    let join_url = format!("{}/api/join", parsed.origin);
+    let referer = format!("{}/", parsed.origin);
+    info!(
+        target = %parsed.redacted_summary(),
+        "Joining Cisco Meeting Server via POST /api/join"
+    );
+    let join_resp = http
+        .post(&join_url)
+        .header(reqwest::header::ORIGIN, &parsed.origin)
+        .header(reqwest::header::REFERER, &referer)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
+        .timeout(Duration::from_secs(12))
+        .json(&join_body)
+        .send()
+        .await
+        .map_err(|e| CmsError::Http(format!("POST /api/join failed: {e}")))?;
+
+    let status = join_resp.status();
+    let extra_cookies: Vec<String> = join_resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if !extra_cookies.is_empty() {
+        cookie_header = Some(match cookie_header {
+            Some(existing) => format!("{existing}; {}", extra_cookies.join("; ")),
+            None => extra_cookies.join("; "),
+        });
+    }
+
+    if !status.is_success() {
+        let err_body = join_resp.text().await.unwrap_or_default();
+        let detail = extract_error_detail(&err_body);
+        return Err(match status.as_u16() {
+            401 => CmsError::Unauthorized(detail),
+            403 => CmsError::Forbidden(detail),
+            404 => CmsError::NotFound(detail),
+            code => CmsError::Http(format!("POST /api/join returned HTTP {code}: {detail}")),
+        });
+    }
+
+    let join_data: CmsJoinResponse = join_resp
+        .json()
+        .await
+        .map_err(|e| CmsError::Protocol(format!("invalid /api/join JSON response: {e}")))?;
+
+    if join_data.jwt.trim().is_empty() {
+        return Err(CmsError::Protocol(
+            "POST /api/join returned an empty call JWT".into(),
+        ));
+    }
+
+    Ok((join_data, cookie_header))
+}
+
+pub(super) struct WsSessionParams {
+    pub(super) ws: WsStream,
+    pub(super) ws_url: String,
+    pub(super) parsed_url: CmsMeetingUrl,
+    pub(super) display_name: String,
+    pub(super) http: reqwest::Client,
+    pub(super) cookie_header: Option<String>,
+    pub(super) initial_jwt: String,
+    pub(super) claims: Arc<RwLock<CmsJwtClaims>>,
+    pub(super) turn_servers: Arc<RwLock<Vec<CmsTurnServer>>>,
+    pub(super) outbound_rx: mpsc::Receiver<OutboundCmd>,
+    pub(super) events_tx: broadcast::Sender<CmsEvent>,
+    pub(super) locally_closed: Arc<AtomicBool>,
+}
+
+pub(super) async fn run_ws_session(params: WsSessionParams) {
+    let WsSessionParams {
+        mut ws,
+        ws_url,
+        parsed_url,
+        display_name,
+        http,
+        mut cookie_header,
+        initial_jwt: mut current_jwt,
+        claims,
+        turn_servers,
+        mut outbound_rx,
+        events_tx,
+        locally_closed,
+    } = params;
+    let origin = parsed_url.origin.clone();
+    let mut in_lobby = false;
+    let mut reconnect_attempt: u32 = 0;
+
+    const MAX_RECONNECT_ATTEMPTS: u32 = 15;
+    const PING_INTERVAL: Duration = Duration::from_secs(15);
+    const LIVENESS_TIMEOUT: Duration = Duration::from_secs(35);
+
+    'outer: loop {
+        let mut pending: HashMap<u64, oneshot::Sender<Result<RpcResponse>>> = HashMap::new();
+        let mut server_ended = false;
+        let mut move_jwt: Option<String> = None;
+        let mut last_rx_at = tokio::time::Instant::now();
+        let mut ping_ticker = tokio::time::interval(PING_INTERVAL);
+        ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_ticker.tick().await; // consume initial immediate tick
+
+        loop {
+            tokio::select! {
+                _ = ping_ticker.tick() => {
+                    // Evict timed-out RPC callers whose oneshot receivers have already dropped.
+                    pending.retain(|_, tx| !tx.is_closed());
+                    if last_rx_at.elapsed() >= LIVENESS_TIMEOUT {
+                        warn!(
+                            idle_secs = last_rx_at.elapsed().as_secs(),
+                            "CMS WebSocket heartbeat timed out (half-open connection); forcing reconnect"
+                        );
+                        break;
+                    }
+                    if let Err(e) = ws.send(WsMessage::Ping(Vec::new().into())).await {
+                        warn!(error = %e, "CMS WebSocket keepalive ping failed; reconnecting");
+                        break;
+                    }
+                }
+                maybe_out = outbound_rx.recv() => {
+                    let Some(cmd) = maybe_out else {
+                        break 'outer;
+                    };
+                    match cmd {
+                        OutboundCmd::Rpc { request_id, payload, reply } => {
+                            if let Err(e) = ws.send(WsMessage::Text(payload.into())).await {
+                                let _ = reply.send(Err(CmsError::WebSocket(format!("WS send failed: {e}"))));
+                                break;
+                            }
+                            pending.insert(request_id, reply);
+                        }
+                        OutboundCmd::Close(done_tx) => {
+                            let _ = ws
+                                .send(WsMessage::Close(Some(CloseFrame {
+                                    code: CloseCode::Normal,
+                                    reason: "".into(),
+                                })))
+                                .await;
+                            let _ = ws.flush().await;
+                            let _ = done_tx.send(());
+                            break 'outer;
+                        }
+                    }
+                }
+                maybe_in = ws.next() => {
+                    let Some(frame) = maybe_in else {
+                        debug!("CMS WebSocket stream ended");
+                        break;
+                    };
+                    let msg = match frame {
+                        Ok(m) => m,
+                        Err(e) => {
+                            warn!(error = %e, "CMS WebSocket read error");
+                            break;
+                        }
+                    };
+                    last_rx_at = tokio::time::Instant::now();
+                    match msg {
+                        WsMessage::Text(txt) => {
+                            let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                                debug!("Ignoring non-JSON CMS WS text frame");
+                                continue;
+                            };
+                            if let (Some(method), Some(path)) = (
+                                val.get("http-method").and_then(Value::as_str),
+                                val.get("path").and_then(Value::as_str),
+                            ) {
+                                // Server push: always acknowledge with 200 OK as CMS expects.
+                                if let Some(req_id) = val.get("requestId").and_then(Value::as_u64) {
+                                    let ack = format!(r#"{{"requestId":{req_id},"status":200}}"#);
+                                    let _ = ws.send(WsMessage::Text(ack.into())).await;
+                                }
+                                let action = handle_server_push(
+                                    method,
+                                    path,
+                                    val.get("data"),
+                                    &events_tx,
+                                    &mut in_lobby,
+                                );
+                                match action {
+                                    PushAction::Continue => {}
+                                    PushAction::SessionEnded => {
+                                        server_ended = true;
+                                        break;
+                                    }
+                                    PushAction::CallMove(new_jwt) => {
+                                        move_jwt = Some(new_jwt);
+                                        break;
+                                    }
+                                }
+                            } else if let Some(req_id) = val.get("requestId").and_then(Value::as_u64) {
+                                let status = val.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
+                                let data = val.get("data").cloned().unwrap_or(Value::Null);
+                                if let Some(tx) = pending.remove(&req_id) {
+                                    let _ = tx.send(Ok(RpcResponse { status, data }));
+                                }
+                            }
+                        }
+                        WsMessage::Ping(p) => {
+                            let _ = ws.send(WsMessage::Pong(p)).await;
+                        }
+                        WsMessage::Pong(_) => {}
+                        WsMessage::Close(frame) => {
+                            let code = frame.as_ref().map(|f| u16::from(f.code));
+                            debug!(?code, "CMS WebSocket closed by peer");
+                            if code == Some(4000) {
+                                server_ended = true;
+                                let _ = events_tx.send(CmsEvent::SessionEnded {
+                                    reason: Some("Session superseded by another connection".into()),
+                                });
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Fail any in-flight RPCs on the broken socket.
+        for (_id, tx) in pending.drain() {
+            let _ = tx.send(Err(CmsError::WebSocket(
+                "CMS WebSocket disconnected before RPC completed".into(),
+            )));
+        }
+
+        if locally_closed.load(Ordering::SeqCst) || server_ended {
+            let _ = events_tx.send(CmsEvent::StateChanged(CmsSessionState::Disconnected {
+                reason: None,
+            }));
+            break;
+        }
+
+        let call_moved = move_jwt.is_some();
+        if let Some(new_jwt) = move_jwt.take() {
+            let new_claims = CmsJwtClaims::decode_unverified(&new_jwt);
+            *claims.write().await = new_claims;
+            current_jwt = new_jwt;
+            reconnect_attempt = 0;
+        }
+
+        let _ = events_tx.send(CmsEvent::StateChanged(CmsSessionState::Reconnecting));
+        let mut reconnected = None;
+        let mut rejoined = false;
+        while reconnect_attempt < MAX_RECONNECT_ATTEMPTS && !locally_closed.load(Ordering::SeqCst) {
+            reconnect_attempt += 1;
+            let delay_ms = 250_u64
+                .saturating_mul(1_u64 << (reconnect_attempt - 1).min(4))
+                .min(5_000);
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            match connect_ws(&ws_url, &origin, cookie_header.as_deref()).await {
+                Ok(mut new_ws) => match authenticate_ws(&mut new_ws, &current_jwt, 1).await {
+                    Ok(()) => {
+                        info!(
+                            attempt = reconnect_attempt,
+                            call_moved, rejoined, "CMS WebSocket reconnected"
+                        );
+                        reconnected = Some(new_ws);
+                        break;
+                    }
+                    Err(CmsError::Unauthorized(_))
+                    | Err(CmsError::NotFound(_))
+                    | Err(CmsError::Signaling {
+                        status: 401 | 404, ..
+                    }) => {
+                        // Server expired our call leg during a long network drop — mint a fresh
+                        // JWT via POST /api/join so the meeting seamlessly recovers!
+                        warn!(
+                            attempt = reconnect_attempt,
+                            "CMS JWT rejected after drop; refreshing session via POST /api/join"
+                        );
+                        match perform_http_join(&http, &parsed_url, &display_name).await {
+                            Ok((fresh_join, fresh_cookie)) => {
+                                let fresh_claims = CmsJwtClaims::decode_unverified(&fresh_join.jwt);
+                                *claims.write().await = fresh_claims;
+                                *turn_servers.write().await = fresh_join.turn_servers;
+                                current_jwt = fresh_join.jwt;
+                                cookie_header = fresh_cookie;
+                                rejoined = true;
+                                if let Ok(mut rejoin_ws) =
+                                    connect_ws(&ws_url, &origin, cookie_header.as_deref()).await
+                                    && authenticate_ws(&mut rejoin_ws, &current_jwt, 1)
+                                        .await
+                                        .is_ok()
+                                {
+                                    info!(
+                                        attempt = reconnect_attempt,
+                                        "CMS WebSocket recovered via fresh /api/join JWT"
+                                    );
+                                    reconnected = Some(rejoin_ws);
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                warn!(
+                                    attempt = reconnect_attempt,
+                                    error = %e,
+                                    "CMS /api/join refresh failed"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(attempt = reconnect_attempt, error = %e, "CMS WS re-auth failed");
+                    }
+                },
+                Err(e) => {
+                    warn!(attempt = reconnect_attempt, error = %e, "CMS WS reconnect failed");
+                }
+            }
+        }
+
+        if let Some(new_ws) = reconnected {
+            ws = new_ws;
+            reconnect_attempt = 0;
+            let _ = events_tx.send(CmsEvent::Reconnected {
+                call_moved,
+                rejoined,
+            });
+            let _ = events_tx.send(CmsEvent::StateChanged(if in_lobby {
+                CmsSessionState::InLobby
+            } else {
+                CmsSessionState::Connected
+            }));
+        } else {
+            let _ = events_tx.send(CmsEvent::StateChanged(CmsSessionState::Disconnected {
+                reason: Some("Lost connection to Cisco Meeting Server".into()),
+            }));
+            break;
+        }
+    }
+}

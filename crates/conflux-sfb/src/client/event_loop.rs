@@ -1,0 +1,328 @@
+use super::*;
+
+impl MeetingClient {
+    pub(super) fn start_event_loop(
+        &mut self,
+        origin: String,
+        mut next_url: String,
+        token: String,
+        display_name: String,
+    ) {
+        if let Some(handle) = self.poll_task.take() {
+            handle.abort();
+        }
+        let ucwa = self.ucwa.clone();
+        let events_tx = self.events_tx.clone();
+        let state = Arc::clone(&self.state);
+        let session = Arc::clone(&self.session);
+        let participants = Arc::clone(&self.participants);
+
+        self.poll_task = Some(tokio::spawn(async move {
+            let mut messaging_requested = false;
+            let mut consecutive_errors: u32 = 0;
+            loop {
+                match ucwa
+                    .poll_events(&origin, &next_url, &token, &display_name)
+                    .await
+                {
+                    Ok(batch) => {
+                        if consecutive_errors > 0 {
+                            info!(
+                                prior_errors = consecutive_errors,
+                                "UCWA event stream recovered"
+                            );
+                            consecutive_errors = 0;
+                            let current = state.read().await.clone();
+                            match current {
+                                MeetingState::Connected => {
+                                    let _ = events_tx
+                                        .send(MeetingEvent::StateChanged(MeetingState::Connected));
+                                }
+                                MeetingState::InLobby { message } => {
+                                    let _ = events_tx.send(MeetingEvent::StateChanged(
+                                        MeetingState::InLobby { message },
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        next_url = batch.next_events_url;
+
+                        if let Some(avs_url) = batch.discovered_audio_video_session_url
+                            && let Ok(avs_json) = ucwa.fetch_resource(&avs_url, &token).await
+                        {
+                            info!(
+                                state =
+                                    avs_json.get("state").and_then(|v| v.as_str()).unwrap_or(""),
+                                "Fetched UCWA audioVideoSession resource"
+                            );
+                            if let Some(href) = avs_json
+                                .pointer("/_links/renegotiations/href")
+                                .and_then(|v| v.as_str())
+                                && let Some(full) = crate::ucwa::resolve_href(&origin, href)
+                            {
+                                let mut guard = session.write().await;
+                                if let Some(sess) = guard.as_mut() {
+                                    sess.renegotiations_url = Some(full.clone());
+                                    info!(renegotiations_url = %full, "Conference renegotiations endpoint ready");
+                                }
+                            }
+                        }
+
+                        if let Some(add_msg_url) = batch.discovered_add_messaging_url
+                            && !messaging_requested
+                        {
+                            messaging_requested = true;
+                            if let Err(e) = ucwa.add_messaging(&add_msg_url, &token).await {
+                                warn!(error = %e, "addMessaging request failed");
+                            }
+                        }
+
+                        if let Some(as_url) = batch.discovered_application_sharing_url {
+                            let need_fetch = {
+                                let guard = session.read().await;
+                                guard
+                                    .as_ref()
+                                    .map(|s| s.add_application_sharing_url.is_none())
+                                    .unwrap_or(false)
+                            };
+                            if need_fetch
+                                && let Ok(as_json) = ucwa.fetch_resource(&as_url, &token).await
+                                && let Some(href) = as_json
+                                    .pointer("/_links/addScreenViewing/href")
+                                    .or_else(|| {
+                                        as_json.pointer("/_links/addApplicationSharing/href")
+                                    })
+                                    .and_then(|v| v.as_str())
+                                && let Some(full) = crate::ucwa::resolve_href(&origin, href)
+                            {
+                                let mut guard = session.write().await;
+                                if let Some(sess) = guard.as_mut() {
+                                    sess.add_application_sharing_url = Some(full.clone());
+                                    info!(add_application_sharing_url = %full, "Conference addApplicationSharing endpoint ready");
+                                }
+                            }
+                        }
+
+                        if let Some(ass_url) = batch.discovered_application_sharing_session_url
+                            && let Ok(ass_json) = ucwa.fetch_resource(&ass_url, &token).await
+                        {
+                            info!(
+                                state =
+                                    ass_json.get("state").and_then(|v| v.as_str()).unwrap_or(""),
+                                "Fetched UCWA applicationSharingSession resource"
+                            );
+                            if let Some(href) = ass_json
+                                .pointer("/_links/renegotiations/href")
+                                .and_then(|v| v.as_str())
+                                && let Some(full) = crate::ucwa::resolve_href(&origin, href)
+                            {
+                                let mut guard = session.write().await;
+                                if let Some(sess) = guard.as_mut() {
+                                    sess.app_sharing_renegotiations_url = Some(full.clone());
+                                    info!(app_sharing_renegotiations_url = %full, "Conference applicationSharing renegotiations endpoint ready");
+                                }
+                            }
+                        }
+
+                        if batch.discovered_send_message_url.is_some()
+                            || batch.discovered_set_is_typing_url.is_some()
+                            || batch.discovered_media_url.is_some()
+                            || batch.discovered_add_audio_video_url.is_some()
+                            || batch.discovered_add_application_sharing_url.is_some()
+                            || batch.discovered_stop_application_sharing_url.is_some()
+                        {
+                            let mut s = session.write().await;
+                            if let Some(active) = s.as_mut() {
+                                if let Some(sm) = batch.discovered_send_message_url {
+                                    info!(send_message_url = %sm, "Meeting chat sendMessage endpoint ready");
+                                    active.send_message_url = Some(sm);
+                                }
+                                if let Some(sit) = batch.discovered_set_is_typing_url {
+                                    active.set_is_typing_url = Some(sit);
+                                }
+                                if let Some(mu) = batch.discovered_media_url {
+                                    active.media_url = Some(mu);
+                                }
+                                if let Some(aav) = batch.discovered_add_audio_video_url {
+                                    info!(add_audio_video_url = %aav, "Conference addAudioVideo endpoint ready");
+                                    active.add_audio_video_url = Some(aav);
+                                }
+                                if let Some(aas) = batch.discovered_add_application_sharing_url {
+                                    info!(add_application_sharing_url = %aas, "Conference addApplicationSharing endpoint ready");
+                                    active.add_application_sharing_url = Some(aas);
+                                }
+                                if let Some(stop_as) = batch.discovered_stop_application_sharing_url
+                                {
+                                    active.stop_application_sharing_url = Some(stop_as);
+                                }
+                            }
+                        }
+
+                        for ev in batch.events {
+                            match &ev {
+                                MeetingEvent::StateChanged(st) => {
+                                    *state.write().await = st.clone();
+                                    let is_denied = matches!(st, MeetingState::Denied { .. });
+                                    let _ = events_tx.send(ev);
+                                    if is_denied {
+                                        return;
+                                    }
+                                }
+                                MeetingEvent::ParticipantJoined(p) => {
+                                    let mut guard = participants.write().await;
+                                    if !guard.iter().any(|x| x.id == p.id) {
+                                        guard.push(p.clone());
+                                    }
+                                    let _ = events_tx.send(ev);
+                                }
+                                MeetingEvent::ParticipantUpdated(p) => {
+                                    let mut guard = participants.write().await;
+                                    if let Some(existing) = guard.iter_mut().find(|x| x.id == p.id)
+                                    {
+                                        *existing = p.clone();
+                                    } else {
+                                        guard.push(p.clone());
+                                    }
+                                    let _ = events_tx.send(ev);
+                                }
+                                MeetingEvent::ParticipantVideoChanged {
+                                    participant_id,
+                                    display_name,
+                                    video_msi,
+                                    active,
+                                } => {
+                                    let pid = participant_id.clone();
+                                    let existing_name = {
+                                        let mut guard = participants.write().await;
+                                        if let Some(existing) =
+                                            guard.iter_mut().find(|x| x.id == pid)
+                                        {
+                                            existing.video_active = *active;
+                                            if video_msi.is_some() {
+                                                existing.video_msi = *video_msi;
+                                            }
+                                            Some(existing.display_name.clone())
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if video_msi.is_none() && pid.starts_with('/') {
+                                        let href = if pid.ends_with("/video") {
+                                            pid.clone()
+                                        } else {
+                                            format!("{pid}/video")
+                                        };
+                                        if let Some(url) = crate::ucwa::resolve_href(&origin, &href)
+                                        {
+                                            let ucwa_c = ucwa.clone();
+                                            let tok = token.clone();
+                                            let tx_c = events_tx.clone();
+                                            let parts_c = Arc::clone(&participants);
+                                            let fallback_name =
+                                                display_name.clone().or(existing_name);
+                                            tokio::spawn(async move {
+                                                if let Ok(v) =
+                                                    ucwa_c.fetch_resource(&url, &tok).await
+                                                {
+                                                    let msi = v
+                                                        .get("sourceId")
+                                                        .or_else(|| v.get("videoSourceId"))
+                                                        .and_then(|s| {
+                                                            s.as_u64()
+                                                                .and_then(|n| u32::try_from(n).ok())
+                                                                .or_else(|| {
+                                                                    s.as_str().and_then(|t| {
+                                                                        t.parse::<u32>().ok()
+                                                                    })
+                                                                })
+                                                        });
+                                                    let dir = v
+                                                        .get("videoDirection")
+                                                        .or_else(|| v.get("direction"))
+                                                        .and_then(|s| s.as_str())
+                                                        .unwrap_or("");
+                                                    let is_active = dir
+                                                        .eq_ignore_ascii_case("SendOnly")
+                                                        || dir.eq_ignore_ascii_case("SendReceive")
+                                                        || (dir.is_empty() && msi.is_some());
+                                                    let title = v
+                                                        .pointer("/_links/participant/title")
+                                                        .and_then(|s| s.as_str())
+                                                        .map(str::to_string)
+                                                        .or(fallback_name);
+                                                    info!(%url, ?msi, %dir, ?title, body = %v, "Fetched UCWA participantVideo resource");
+                                                    if let Some(msi_val) = msi {
+                                                        if let Some(p) = parts_c
+                                                            .write()
+                                                            .await
+                                                            .iter_mut()
+                                                            .find(|x| x.id == pid)
+                                                        {
+                                                            p.video_msi = Some(msi_val);
+                                                            p.video_active = is_active;
+                                                        }
+                                                        let _ = tx_c.send(
+                                                            MeetingEvent::ParticipantVideoChanged {
+                                                                participant_id: pid,
+                                                                display_name: title,
+                                                                video_msi: Some(msi_val),
+                                                                active: is_active,
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                    let _ = events_tx.send(ev);
+                                }
+                                MeetingEvent::ParticipantLeft { participant_id } => {
+                                    participants
+                                        .write()
+                                        .await
+                                        .retain(|p| p.id != *participant_id);
+                                    let _ = events_tx.send(ev);
+                                }
+                                _ => {
+                                    let _ = events_tx.send(ev);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        let msg = e.to_string();
+                        let fatal_session = msg.contains("401") || msg.contains("404");
+                        warn!(
+                            error = %msg,
+                            attempt = consecutive_errors,
+                            fatal_session,
+                            "UCWA event poll error"
+                        );
+                        const MAX_UCWA_POLL_RETRIES: u32 = 15;
+                        if fatal_session || consecutive_errors >= MAX_UCWA_POLL_RETRIES {
+                            *state.write().await = MeetingState::Disconnected;
+                            let _ = events_tx
+                                .send(MeetingEvent::Error(format!("Connection lost: {msg}")));
+                            let _ = events_tx
+                                .send(MeetingEvent::StateChanged(MeetingState::Disconnected));
+                            break;
+                        }
+                        let _ = events_tx.send(MeetingEvent::Error(format!(
+                            "Reconnecting ({consecutive_errors}/{MAX_UCWA_POLL_RETRIES}): {msg}"
+                        )));
+                        let backoff_secs = match consecutive_errors {
+                            1 => 1,
+                            2 => 2,
+                            3 => 3,
+                            4 => 4,
+                            _ => 5,
+                        };
+                        tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                    }
+                }
+            }
+        }));
+    }
+}

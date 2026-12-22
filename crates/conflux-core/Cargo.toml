@@ -74,5 +74,9 @@ required-features = ["protocol-jitsi"]
 name = "live_matrix_av"
 required-features = ["protocol-matrix"]
 
+[[test]]
+name = "wiretap_audit"
+required-features = ["protocol-cms", "protocol-sfb"]
+
 [lints]
 workspace = true

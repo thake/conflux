@@ -33,6 +33,7 @@ test-fast:
 
 test-parity:
 	cargo test -p conflux-common --lib
+	cargo test -p conflux-media --lib rewrites_str0m_origin_and_unspecified_ip_to_chrome_rfc8829_origin
 	cargo test -p conflux-bbb --lib bbb_join_subscribes_conn_status_tracelog_and_initial_chat_last_seen
 	cargo test -p conflux-bbb --lib connection_alive_tracelog_is_never_null_and_parses_real_app_rtt
 	cargo test -p conflux-jitsi --lib jitsi_presence_and_disco_align_with_jitsi_meet_without_conflux_identifiers
@@ -40,7 +41,10 @@ test-parity:
 	cargo test -p conflux-jitsi --lib parse_jingle_iq_decodes_jicofo_json_encoded_sources_and_data_content
 	cargo test -p conflux-livekit --lib livekit_ws_upgrade_uses_browser_headers_and_js_sdk_params_and_audio_features
 	cargo test -p conflux-matrix --lib matrix_client_aligns_guest_identity_headers_call_member_schema_and_sync_with_element_call
+	cargo test -p conflux-cms --lib cms_client_aligns_http_ws_headers_key_order_cookie_priming_and_close_frame_with_chrome
+	cargo test -p conflux-sfb --lib sfb_client_aligns_launcher_and_ucwa_headers_caches_probe_and_avoids_brand_leaks
 	cargo test -p conflux-core --lib livekit_simulcast_publish_offers_vp8_first_matching_add_track_codec
+	cargo test -p conflux-core --lib prepares_cms_sdp_offer_single_ssrc_and_reoffer_version
 
 test-core:
 	cargo test -p conflux-core --lib -- --test-threads=4

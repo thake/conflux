@@ -10,6 +10,25 @@ pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKi
 /// Standard `Accept-Language` header matching a desktop English Chromium client.
 pub const BROWSER_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
+/// Standard spaced `Accept-Encoding` header matching Chrome (supported by `reqwest` gzip/deflate/brotli).
+pub const BROWSER_ACCEPT_ENCODING: &str = "gzip, deflate, br";
+
+/// Standard Chrome HTML document-navigation `Accept` header.
+pub const BROWSER_ACCEPT_HTML: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
+
+/// Chrome 136 Client Hints brand list matching [`BROWSER_USER_AGENT`].
+pub const BROWSER_SEC_CH_UA: &str =
+    "\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\"";
+
+/// Desktop non-mobile Client Hint (`?0`).
+pub const BROWSER_SEC_CH_UA_MOBILE: &str = "?0";
+
+/// Linux desktop Client Hint platform matching [`BROWSER_USER_AGENT`].
+pub const BROWSER_SEC_CH_UA_PLATFORM_LINUX: &str = "\"Linux\"";
+
+/// Windows desktop Client Hint platform for protocols requiring Windows Chrome UA (e.g. SfB 2019).
+pub const BROWSER_SEC_CH_UA_PLATFORM_WINDOWS: &str = "\"Windows\"";
+
 /// Derives the HTTP(S) `Origin` header value (`scheme://host[:port]`) from an HTTP(S) or WS(S) URL.
 ///
 /// Maps `wss` → `https` and `ws` → `http`, preserves explicit non-default ports, and returns
@@ -45,6 +64,9 @@ mod tests {
         assert!(!BROWSER_USER_AGENT.to_ascii_lowercase().contains("conflux"));
         assert!(!BROWSER_USER_AGENT.to_ascii_lowercase().contains("reqwest"));
         assert_eq!(BROWSER_ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        assert_eq!(BROWSER_ACCEPT_ENCODING, "gzip, deflate, br");
+        assert!(BROWSER_SEC_CH_UA.contains("136"));
+        assert!(BROWSER_ACCEPT_HTML.starts_with("text/html,"));
     }
 
     #[test]

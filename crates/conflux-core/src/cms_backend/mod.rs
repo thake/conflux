@@ -290,12 +290,21 @@ fn map_cms_participant(p: &CmsParticipant) -> ConferenceParticipant {
 }
 
 /// Adapts a `str0m` Unified Plan SDP offer for Cisco Meeting Server (Acano) Web Bridge 3:
-/// - Sets the `o=` session version (`2` for initial offer, `3`, `4`, ... for mid-call re-offers)
-///   per RFC 3264 §8 so Acano recognizes renegotiations (e.g. Extended screen share).
+/// - Scrubs `o=str0m-... 0.0.0.0` to Chrome's `o=- <sessid> <ver> IN IP4 127.0.0.1` and sets the
+///   `o=` session version (`2` for initial offer, `3`, `4`, ... for mid-call re-offers) per
+///   RFC 3264 §8 so Acano recognizes renegotiations (e.g. Extended screen share).
+/// - Unifies `a=ssrc:<id> cname:<val>` across all sending tracks to a single shared 16-char
+///   alphanumeric CNAME (matching Chrome's synchronized A/V CNAME).
 /// - Removes `a=ssrc-group:FID` and the secondary RTX `a=ssrc:` lines so Acano's single-SSRC
-///   video demuxer binds directly to the primary media SSRC (matching Chrome's Unified Plan offer).
-/// - Omits `a=ssrc:` lines from `a=recvonly` / `a=inactive` m-sections.
+///   video demuxer binds directly to the primary media SSRC.
+/// - Omits `a=ssrc:` and `a=msid:` lines from `a=recvonly` / `a=inactive` m-sections.
 pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32) -> String {
+    let shared_cname: String = uuid::Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(16)
+        .collect();
     let lines: Vec<&str> = raw
         .lines()
         .map(str::trim)
@@ -312,7 +321,13 @@ pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32) -> String {
         } else if let Some(rest) = line.strip_prefix("o=") {
             let mut parts: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
             if parts.len() >= 3 {
+                if parts[0].starts_with("str0m") {
+                    parts[0] = "-".to_string();
+                }
                 parts[2] = session_version.to_string();
+                if parts.len() >= 6 && parts[5] == "0.0.0.0" {
+                    parts[5] = "127.0.0.1".to_string();
+                }
                 session_lines.push(format!("o={}", parts.join(" ")));
             } else {
                 session_lines.push((*line).to_string());
@@ -354,6 +369,9 @@ pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32) -> String {
             if l.starts_with("a=ssrc-group:FID ") {
                 continue;
             }
+            if is_recv_or_inactive && l.starts_with("a=msid:") {
+                continue;
+            }
             if let Some(rest) = l.strip_prefix("a=ssrc:") {
                 if is_recv_or_inactive {
                     continue;
@@ -361,6 +379,12 @@ pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32) -> String {
                 if let Some(ssrc) = rest.split_whitespace().next()
                     && rtx_ssrcs.contains(ssrc)
                 {
+                    continue;
+                }
+                if let Some((ssrc, attr)) = rest.split_once(' ')
+                    && attr.starts_with("cname:")
+                {
+                    out.push_str(&format!("a=ssrc:{ssrc} cname:{shared_cname}\r\n"));
                     continue;
                 }
             }

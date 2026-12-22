@@ -5,8 +5,8 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
-/// Windows Edge User-Agent so SfB Server 2019 serves the full Join Launcher & ReachClient metadata.
-pub const WINDOWS_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+/// Windows Chrome User-Agent so SfB Server 2019 serves the full Join Launcher & ReachClient metadata.
+pub const WINDOWS_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
 /// Parsed metadata from a Skype for Business Server Join Launcher HTML page.
 #[derive(Clone, Serialize, Deserialize)]
@@ -62,6 +62,26 @@ pub async fn fetch_join_launcher(
     let resp = client
         .get(&url)
         .header(reqwest::header::USER_AGENT, WINDOWS_BROWSER_UA)
+        .header(reqwest::header::ACCEPT, conflux_common::BROWSER_ACCEPT_HTML)
+        .header(
+            reqwest::header::ACCEPT_LANGUAGE,
+            conflux_common::BROWSER_ACCEPT_LANGUAGE,
+        )
+        .header(
+            reqwest::header::ACCEPT_ENCODING,
+            conflux_common::BROWSER_ACCEPT_ENCODING,
+        )
+        .header("Upgrade-Insecure-Requests", "1")
+        .header("Sec-Fetch-Site", "none")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-User", "?1")
+        .header("Sec-Fetch-Dest", "document")
+        .header("sec-ch-ua", conflux_common::BROWSER_SEC_CH_UA)
+        .header("sec-ch-ua-mobile", conflux_common::BROWSER_SEC_CH_UA_MOBILE)
+        .header(
+            "sec-ch-ua-platform",
+            conflux_common::BROWSER_SEC_CH_UA_PLATFORM_WINDOWS,
+        )
         .send()
         .await?;
 

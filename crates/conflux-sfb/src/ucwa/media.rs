@@ -55,7 +55,6 @@ impl UcwaClient {
             .post(&url)
             .bearer_auth(token)
             .header(reqwest::header::ACCEPT, "application/json")
-            .header("X-MS-Namespace", "internal")
             .header(reqwest::header::CONTENT_TYPE, "application/sdp")
             .body(sdp_offer.to_string())
             .send()
@@ -94,7 +93,6 @@ impl UcwaClient {
             .post(add_as_url)
             .bearer_auth(token)
             .header(reqwest::header::ACCEPT, "application/json")
-            .header("X-MS-Namespace", "internal")
             .json(&payload)
             .send()
             .await?;
@@ -128,7 +126,6 @@ impl UcwaClient {
             .post(&url)
             .bearer_auth(token)
             .header(reqwest::header::ACCEPT, "application/json")
-            .header("X-MS-Namespace", "internal")
             .header(reqwest::header::CONTENT_TYPE, "application/sdp")
             .body(sdp_offer.to_string())
             .send()
@@ -151,7 +148,6 @@ impl UcwaClient {
             .post(stop_url)
             .bearer_auth(token)
             .header(reqwest::header::ACCEPT, "application/json")
-            .header("X-MS-Namespace", "internal")
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -197,7 +193,6 @@ impl UcwaClient {
             .get(url)
             .bearer_auth(token)
             .header(reqwest::header::ACCEPT, "application/json")
-            .header("X-MS-Namespace", "internal")
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -240,7 +235,7 @@ impl UcwaClient {
             .http
             .post(set_is_typing_url)
             .bearer_auth(token)
-            .header(reqwest::header::CONTENT_LENGTH, "0")
+            .body(Vec::new())
             .send()
             .await?;
         if !resp.status().is_success() {

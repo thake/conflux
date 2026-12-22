@@ -24,15 +24,23 @@ a=ssrc-group:FID 2222 3333\r\n\
 m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n\
 c=IN IP4 0.0.0.0\r\n\
 a=recvonly\r\n\
+a=msid:recv-stream recv-track\r\n\
 a=ssrc:4444 cname:screen\r\n\
 a=ssrc:5555 cname:screen\r\n\
 a=ssrc-group:FID 4444 5555\r\n";
 
     let prepared = prepare_cms_sdp_offer(raw_offer, 3);
-    assert!(prepared.contains("o=str0m-0.26.0 12345 3 IN IP4 0.0.0.0"));
+    assert!(prepared.contains("o=- 12345 3 IN IP4 127.0.0.1"));
+    assert!(!prepared.contains("str0m"));
     assert!(!prepared.contains("a=ssrc-group:FID"));
-    assert!(prepared.contains("a=ssrc:1111 cname:audio"));
-    assert!(prepared.contains("a=ssrc:2222 cname:video"));
+    assert!(!prepared.contains("a=msid:recv-stream"));
+    let cnames: Vec<&str> = prepared
+        .lines()
+        .filter_map(|l| l.split_once(" cname:").map(|(_, c)| c))
+        .collect();
+    assert_eq!(cnames.len(), 2);
+    assert_eq!(cnames[0], cnames[1], "audio and video must share one CNAME");
+    assert_eq!(cnames[0].len(), 16);
     assert!(!prepared.contains("a=ssrc:3333"));
     assert!(!prepared.contains("a=ssrc:4444"));
     assert!(!prepared.contains("a=ssrc:5555"));

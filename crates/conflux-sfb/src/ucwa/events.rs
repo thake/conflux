@@ -13,7 +13,8 @@ impl UcwaClient {
             .get(events_url)
             .bearer_auth(token)
             .header(reqwest::header::ACCEPT, "application/json")
-            .header("X-MS-Namespace", "internal")
+            .header(reqwest::header::ORIGIN, origin)
+            .header("X-Ms-Origin", origin)
             .send()
             .await?;
 

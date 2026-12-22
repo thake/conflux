@@ -29,11 +29,9 @@ LEGACY_CAPS: dict[str, int] = {
     "crates/conflux-cli/src/main.rs": 1185,
     "crates/conflux-ui/src/prejoin_view.rs": 1185,
     "crates/conflux-ui/src/app/media_bridge.rs": 1145,
-    "crates/conflux-cms/src/client.rs": 1140,
     "crates/conflux-ui/src/theme.rs": 1110,
     "crates/conflux-sfb-mock/src/lib.rs": 1095,
     "crates/conflux-ui/src/meeting_view.rs": 1060,
-    "crates/conflux-sfb/src/client.rs": 1055,
     "crates/conflux-ui/src/app/settings_wiring.rs": 985,
 }
 
