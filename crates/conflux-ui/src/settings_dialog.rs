@@ -17,7 +17,6 @@ use gtk4::{
 pub(crate) struct SettingsDialog {
     pub(crate) window: Window,
     pub(crate) stack: Stack,
-    pub(crate) sidebar_list: ListBox,
     pub(crate) mic_dropdown: DropDown,
     pub(crate) mic_targets: Vec<Option<String>>,
     pub(crate) speaker_dropdown: DropDown,
@@ -806,7 +805,6 @@ impl SettingsDialog {
         Self {
             window,
             stack,
-            sidebar_list,
             mic_dropdown,
             mic_targets,
             speaker_dropdown,
