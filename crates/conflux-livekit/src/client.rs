@@ -253,6 +253,7 @@ pub struct LiveKitJoinInfo {
     pub local_sid: String,
     pub local_identity: String,
     pub local_name: String,
+    pub can_update_own_metadata: bool,
     pub server_version: String,
     pub subscriber_primary: bool,
     pub ping_interval_secs: u64,
@@ -973,6 +974,7 @@ impl LiveKitClient {
                 height,
                 muted: false,
                 disable_dtx,
+                disable_red: kind == LiveKitTrackKind::Video,
                 source: source.to_proto(),
                 layers,
                 simulcast_codecs,
@@ -1151,6 +1153,9 @@ fn parse_join_response(j: &lk::JoinResponse) -> LiveKitJoinInfo {
         local_sid: local.map(|p| p.sid.clone()).unwrap_or_default(),
         local_identity: local.map(|p| p.identity.clone()).unwrap_or_default(),
         local_name: local.map(|p| p.name.clone()).unwrap_or_default(),
+        can_update_own_metadata: local
+            .and_then(|p| p.permission.as_ref())
+            .is_some_and(|perm| perm.can_update_metadata),
         server_version,
         subscriber_primary: j.subscriber_primary,
         ping_interval_secs: if j.ping_interval > 0 {

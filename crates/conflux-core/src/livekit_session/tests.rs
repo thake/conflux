@@ -174,3 +174,53 @@ async fn livekit_publish_uses_uuidv4_track_cids_without_conflux_prefix() {
     session.close().await;
     server.shutdown();
 }
+
+#[tokio::test]
+async fn livekit_simulcast_publish_offers_vp8_first_matching_add_track_codec() {
+    use conflux_livekit::{LiveKitMockConfig, start_livekit_mock_server};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let server = start_livekit_mock_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        LiveKitMockConfig::default(),
+    )
+    .await
+    .expect("start LiveKit mock server");
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let session = LiveKitSession::connect(
+        &server.ws_url(),
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsay12cDgifQ.sig",
+        bind_addr,
+    )
+    .await
+    .expect("connect LiveKitSession");
+
+    let _ = session
+        .publish_audio_and_video("", 1280, 720, bind_addr)
+        .await
+        .expect("publish audio and video");
+
+    let offers = server.received_offers().await;
+    let offer = offers.first().expect("captured publisher offer");
+    let video_mline = offer
+        .lines()
+        .find(|l| l.starts_with("m=video "))
+        .expect("video m-line in offer");
+    let first_pt = video_mline
+        .split_whitespace()
+        .nth(3)
+        .expect("first video payload type");
+    let rtpmap_prefix = format!("a=rtpmap:{first_pt} ");
+    let first_codec_line = offer
+        .lines()
+        .find(|l| l.starts_with(&rtpmap_prefix))
+        .expect("rtpmap for first video PT");
+    assert!(
+        first_codec_line.to_ascii_uppercase().contains("VP8/"),
+        "LiveKit simulcast AddTrack declares codec='vp8', so Publisher SDP offer must negotiate VP8 first (not H264); got m-line='{video_mline}' first='{first_codec_line}'"
+    );
+
+    session.close().await;
+    server.shutdown();
+}

@@ -357,9 +357,8 @@ impl MeetingBackend for MatrixBackend {
                 return Err(e);
             }
         };
-        if !display_name.trim().is_empty() {
-            let _ = lk_session.client.update_name(display_name.trim()).await;
-        }
+        // MatrixRTC `lk-jwt-service` intentionally omits `CanUpdateOwnMetadata` (display names
+        // are carried via Matrix `m.room.member`), so do not issue `UpdateParticipantMetadata`.
         if let Some(old) = self.session.lock().await.replace(lk_session) {
             old.close().await;
         }
@@ -449,7 +448,7 @@ impl MeetingBackend for MatrixBackend {
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
         let _ = session
-            .publish_audio_and_video("camera", cam_w as u32, cam_h as u32, bind_addr)
+            .publish_audio_and_video("", cam_w as u32, cam_h as u32, bind_addr)
             .await?;
         let outbound_tx = session.publisher_outbound_tx().await.ok_or_else(|| {
             CoreError::Media("MatrixRTC LiveKit publisher outbound_tx missing".into())

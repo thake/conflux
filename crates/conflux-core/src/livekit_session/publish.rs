@@ -107,7 +107,13 @@ impl LiveKitSession {
             video_stream_id: Some(av_stream_id),
             video_track_id: Some(video_cid.clone()),
             opus_vp8_only: false,
-            video_codec_policy: WebRtcVideoCodecPolicy::Auto,
+            // Match `AddTrackRequest`'s `SimulcastCodec { codec: "vp8" }` declaration so
+            // `str0m` never advertises VP8 while transmitting H.264 RTP packets on the wire.
+            video_codec_policy: if want_simulcast {
+                WebRtcVideoCodecPolicy::PreferVp8
+            } else {
+                WebRtcVideoCodecPolicy::Auto
+            },
             simulcast_rids,
             verify_fingerprint: true,
             keyframe_flag: Some(Arc::clone(&self.keyframe_requested)),

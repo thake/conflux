@@ -206,7 +206,10 @@ impl MeetingBackend for LiveKitBackend {
         let session =
             Arc::new(LiveKitSession::connect(&parsed.ws_base_url, &token, bind_addr).await?);
 
-        if !display_name.trim().is_empty() {
+        if session.join_info.can_update_own_metadata
+            && !display_name.trim().is_empty()
+            && display_name.trim() != session.join_info.local_name.trim()
+        {
             let _ = session.client.update_name(display_name.trim()).await;
         }
 
@@ -631,7 +634,7 @@ impl MeetingBackend for LiveKitBackend {
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
         let _ = session
-            .publish_audio_and_video("camera", cam_w as u32, cam_h as u32, bind_addr)
+            .publish_audio_and_video("", cam_w as u32, cam_h as u32, bind_addr)
             .await?;
         let outbound_tx = session
             .publisher_outbound_tx()
@@ -1297,6 +1300,34 @@ mod tests {
         assert!(
             !saw_false_connected,
             "R16.1: LiveKitBackend must NOT emit false-green Connected when rejoin publisher rebuild fails"
+        );
+
+        let _ = backend.leave().await;
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn livekit_backend_skips_update_name_when_jwt_forbids_metadata_update() {
+        let server =
+            start_livekit_mock_server("127.0.0.1:0".parse().unwrap(), LiveKitMockConfig::default())
+                .await
+                .expect("start LiveKit mock server");
+
+        let url = format!(
+            "{}?token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsay1ub21ldGEifQ.sig",
+            server.ws_url()
+        );
+        let mut backend = LiveKitBackend::new();
+        backend
+            .join(&url, "Morgan Hayes")
+            .await
+            .expect("join LiveKit");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let updates = server.recorded_metadata_updates().await;
+        assert!(
+            updates.is_empty(),
+            "LiveKitBackend must not send UpdateParticipantMetadata when JoinResponse.participant.permission.can_update_metadata is false (got: {updates:?})"
         );
 
         let _ = backend.leave().await;

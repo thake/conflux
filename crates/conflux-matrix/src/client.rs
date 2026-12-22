@@ -136,9 +136,63 @@ pub struct MatrixClient {
     sync_task: Arc<Mutex<Option<ActiveMatrixSync>>>,
 }
 
+const MATRIX_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
+static TXN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_txn_id() -> String {
+    let ms = Utc::now().timestamp_millis().max(0);
+    let seq = TXN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("m{ms}.{seq}")
+}
+
+fn generate_guest_username() -> String {
+    const COLORS: &[&str] = &[
+        "amber", "azure", "cedar", "cobalt", "coral", "crimson", "emerald", "golden", "indigo",
+        "ivory", "jade", "ochre", "olive", "russet", "saffron", "silver", "slate", "teal",
+    ];
+    const ADJS: &[&str] = &[
+        "bright", "brisk", "calm", "clever", "crisp", "eager", "gentle", "keen", "lively",
+        "nimble", "quiet", "rapid", "steady", "swift", "vivid", "warm",
+    ];
+    const ANIMALS: &[&str] = &[
+        "badger", "crane", "dolphin", "falcon", "ferret", "finch", "fox", "heron", "lynx",
+        "marten", "osprey", "otter", "plover", "puffin", "robin", "sparrow",
+    ];
+    let bytes = *Uuid::new_v4().as_bytes();
+    let c = COLORS[(bytes[0] as usize) % COLORS.len()];
+    let a = ADJS[(bytes[1] as usize) % ADJS.len()];
+    let n = ANIMALS[(bytes[2] as usize) % ANIMALS.len()];
+    format!("{c}-{a}-{n}")
+}
+
+fn generate_device_id() -> String {
+    let bytes = *Uuid::new_v4().as_bytes();
+    bytes[..10]
+        .iter()
+        .map(|b| (b'A' + (b % 26)) as char)
+        .collect()
+}
+
+fn origin_from_url(raw: &str) -> Option<String> {
+    let u = url::Url::parse(raw).ok()?;
+    let host = u.host_str()?;
+    match u.port() {
+        Some(p) => Some(format!("{}://{host}:{p}", u.scheme())),
+        None => Some(format!("{}://{host}", u.scheme())),
+    }
+}
+
 impl MatrixClient {
     pub fn new() -> Result<Self> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::ACCEPT_LANGUAGE,
+            reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
+        );
         let http = Client::builder()
+            .user_agent(MATRIX_BROWSER_USER_AGENT)
+            .default_headers(headers)
             .connect_timeout(std::time::Duration::from_secs(12))
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
@@ -256,7 +310,7 @@ impl MatrixClient {
 
         let hs = cfg.homeserver_url.clone();
         let name_clean = if display_name.trim().is_empty() {
-            "Conflux".to_string()
+            "Guest".to_string()
         } else {
             display_name.trim().to_string()
         };
@@ -283,12 +337,10 @@ impl MatrixClient {
                 .get("device_id")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .unwrap_or_else(|| {
-                    format!("CONFLUX_{}", &Uuid::new_v4().simple().to_string()[..8])
-                });
+                .unwrap_or_else(generate_device_id);
             (tok, uid, did)
         } else {
-            self.register_ephemeral_user(&hs, &name_clean).await?
+            self.register_ephemeral_user(&hs).await?
         };
 
         // Best-effort set display name on Matrix profile
@@ -314,23 +366,111 @@ impl MatrixClient {
             .await?;
         info!(%user_id, %device_id, %room_id, "Joined Matrix room");
 
-        // 3. Publish MSC3401/MSC4143 MatrixRTC `org.matrix.msc3401.call.member` state event
         let lk_svc = cfg.livekit_service_url.clone().ok_or_else(|| {
             MatrixError::Protocol(
                 "Homeserver .well-known/matrix/client does not advertise org.matrix.msc4143.rtc_foci (livekit)"
                     .into(),
             )
         })?;
+
+        // Reject plaintext HTTP for non-loopback endpoints before transmitting Bearer/OpenID credentials
+        let is_secure_or_loopback = |raw_u: &str| -> bool {
+            url::Url::parse(raw_u).ok().is_some_and(|u| {
+                u.scheme() == "https"
+                    || (u.scheme() == "http"
+                        && u.host_str().is_some_and(|h| {
+                            let h = h.trim_matches(['[', ']']);
+                            h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+                        }))
+            })
+        };
+        if !is_secure_or_loopback(&hs) {
+            return Err(MatrixError::Auth(
+                "Refusing to send Matrix credentials over plaintext http:// to a non-loopback homeserver"
+                    .into(),
+            ));
+        }
+        if !is_secure_or_loopback(&lk_svc) {
+            return Err(MatrixError::Auth(
+                "Refusing to send Matrix OpenID token over plaintext http:// to a non-loopback LiveKit JWT service"
+                    .into(),
+            ));
+        }
+
+        // Populate room/auth state so initial /sync can populate room members and active foci
+        // before requesting LiveKit SFU JWT (matching Element Call join ordering).
+        {
+            let mut s = self.shared.write().await;
+            s.homeserver_url = hs.clone();
+            s.access_token = access_token.clone();
+            s.user_id = user_id.clone();
+            s.device_id = device_id.clone();
+            s.display_name = name_clean.clone();
+            s.room_id = room_id.clone();
+            s.last_event_id = None;
+            s.livekit_grant = None;
+            s.participants.clear();
+        }
+
+        // 3. Initial /sync + best-effort MSC4143 /_matrix/client/v1/rtc/transports discovery
+        let initial_since = sync_once_inner(&self.http, &self.events_tx, &self.shared, None, 0)
+            .await
+            .unwrap_or(None);
+        let _ = self
+            .http
+            .get(format!("{hs}/_matrix/client/v1/rtc/transports"))
+            .bearer_auth(&access_token)
+            .send()
+            .await;
+
+        // 4. Request Matrix OpenID token & exchange it at lk-jwt-service (`POST /sfu/get`)
+        let openid: OpenIdToken = self
+            .http
+            .post(format!(
+                "{hs}/_matrix/client/v3/user/{}/openid/request_token",
+                percent_encode(&user_id)
+            ))
+            .bearer_auth(&access_token)
+            .json(&json!({}))
+            .send()
+            .await?
+            .error_for_status()
+            .map_err(|e| MatrixError::Auth(format!("OpenID token request failed: {e}")))?
+            .json()
+            .await?;
+
+        let mut sfu_req = self.http.post(format!("{lk_svc}/sfu/get")).json(&json!({
+            "room": room_id,
+            "openid_token": openid,
+            "device_id": device_id,
+        }));
+        if let Some(origin) = origin_from_url(&hs) {
+            sfu_req = sfu_req.header(reqwest::header::ORIGIN, origin);
+        }
+        let sfu_resp = sfu_req.send().await?;
+        if !sfu_resp.status().is_success() {
+            let st = sfu_resp.status();
+            let body = sfu_resp.text().await.unwrap_or_default();
+            return Err(MatrixError::Auth(format!(
+                "lk-jwt-service /sfu/get failed ({st}): {body}"
+            )));
+        }
+        let grant: LiveKitSfuGrant = sfu_resp.json().await?;
+        info!(sfu_url = %grant.url, %room_id, "Obtained MatrixRTC LiveKit SFU JWT from lk-jwt-service");
+
+        // 5. Publish MSC3401/MSC4143 MatrixRTC `org.matrix.msc3401.call.member` state event
+        //    matching Element Call (`membershipID` + `focus_selection: "multi_sfu"`).
         let state_key = format!("_{user_id}_{device_id}_m.call");
         let call_member_body = json!({
             "application": "m.call",
             "call_id": "",
             "scope": "m.room",
             "device_id": device_id,
+            "membershipID": format!("{user_id}:{device_id}"),
             "expires": 14_400_000,
             "focus_active": {
                 "type": "livekit",
-                "focus_selection": "oldest_membership"
+                "focus_selection": "multi_sfu"
             },
             "foci_preferred": [{
                 "type": "livekit",
@@ -363,88 +503,18 @@ impl MatrixClient {
             warn!(%status, body = %txt, "Publishing org.matrix.msc3401.call.member returned non-2xx");
         }
 
-        // Reject plaintext HTTP for non-loopback endpoints before transmitting Bearer/OpenID credentials
-        let is_secure_or_loopback = |raw_u: &str| -> bool {
-            url::Url::parse(raw_u).ok().is_some_and(|u| {
-                u.scheme() == "https"
-                    || (u.scheme() == "http"
-                        && u.host_str().is_some_and(|h| {
-                            let h = h.trim_matches(['[', ']']);
-                            h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
-                        }))
-            })
-        };
-        if !is_secure_or_loopback(&hs) {
-            return Err(MatrixError::Auth(
-                "Refusing to send Matrix credentials over plaintext http:// to a non-loopback homeserver"
-                    .into(),
-            ));
-        }
-        if !is_secure_or_loopback(&lk_svc) {
-            return Err(MatrixError::Auth(
-                "Refusing to send Matrix OpenID token over plaintext http:// to a non-loopback LiveKit JWT service"
-                    .into(),
-            ));
-        }
-
-        // 4. Request Matrix OpenID token & exchange it at lk-jwt-service (`POST /sfu/get`)
-        let openid: OpenIdToken = self
-            .http
-            .post(format!(
-                "{hs}/_matrix/client/v3/user/{}/openid/request_token",
-                percent_encode(&user_id)
-            ))
-            .bearer_auth(&access_token)
-            .json(&json!({}))
-            .send()
-            .await?
-            .error_for_status()
-            .map_err(|e| MatrixError::Auth(format!("OpenID token request failed: {e}")))?
-            .json()
-            .await?;
-
-        let sfu_resp = self
-            .http
-            .post(format!("{lk_svc}/sfu/get"))
-            .json(&json!({
-                "room": room_id,
-                "openid_token": openid,
-                "device_id": device_id,
-            }))
-            .send()
-            .await?;
-        if !sfu_resp.status().is_success() {
-            let st = sfu_resp.status();
-            let body = sfu_resp.text().await.unwrap_or_default();
-            return Err(MatrixError::Auth(format!(
-                "lk-jwt-service /sfu/get failed ({st}): {body}"
-            )));
-        }
-        let grant: LiveKitSfuGrant = sfu_resp.json().await?;
-        info!(sfu_url = %grant.url, %room_id, "Obtained MatrixRTC LiveKit SFU JWT from lk-jwt-service");
-
         {
             let mut s = self.shared.write().await;
-            s.homeserver_url = hs.clone();
-            s.access_token = access_token.clone();
-            s.user_id = user_id.clone();
-            s.device_id = device_id.clone();
-            s.display_name = name_clean;
-            s.room_id = room_id.clone();
             s.last_event_id = last_event_id;
             s.livekit_grant = Some(grant.clone());
-            s.participants.clear();
         }
 
-        // 5. Perform initial sync to populate current members & `since` token, then spawn long-poll loop.
-        //    Pass only `(http, events_tx, shared)` (NOT `self`) so there is NO `Arc` cycle back to `sync_task`.
-        let initial_since = sync_once_inner(&self.http, &self.events_tx, &self.shared, None, 0)
-            .await
-            .unwrap_or(None);
         let _ = self
             .events_tx
             .send(MatrixEvent::StateChanged(MatrixState::Connected));
 
+        // 6. Spawn /sync long-poll loop (30 s timeout matching matrix-js-sdk).
+        //    Pass only `(http, events_tx, shared)` (NOT `self`) so there is NO `Arc` cycle back to `sync_task`.
         let http_bg = self.http.clone();
         let events_bg = self.events_tx.clone();
         let shared_bg = Arc::clone(&self.shared);
@@ -452,7 +522,7 @@ impl MatrixClient {
             let mut since = initial_since;
             let mut backoff_ms: u64 = 600;
             loop {
-                match sync_once_inner(&http_bg, &events_bg, &shared_bg, since.as_deref(), 15_000)
+                match sync_once_inner(&http_bg, &events_bg, &shared_bg, since.as_deref(), 30_000)
                     .await
                 {
                     Ok(next) => {
@@ -484,21 +554,15 @@ impl MatrixClient {
         Ok(grant)
     }
 
-    async fn register_ephemeral_user(
-        &self,
-        hs: &str,
-        display_name: &str,
-    ) -> Result<(String, String, String)> {
-        let suffix = &Uuid::new_v4().simple().to_string()[..10];
-        let username = format!("conflux_{suffix}");
-        let password = format!("cfx_{}", Uuid::new_v4().simple());
+    async fn register_ephemeral_user(&self, hs: &str) -> Result<(String, String, String)> {
+        let username = generate_guest_username();
+        let password = Uuid::new_v4().simple().to_string();
         let resp = self
             .http
             .post(format!("{hs}/_matrix/client/v3/register"))
             .json(&json!({
                 "username": username,
                 "password": password,
-                "initial_device_display_name": format!("Conflux ({display_name})"),
                 "auth": { "type": "m.login.dummy" }
             }))
             .send()
@@ -519,8 +583,8 @@ impl MatrixClient {
             let did = v
                 .get("device_id")
                 .and_then(Value::as_str)
-                .unwrap_or("CONFLUX")
-                .to_string();
+                .map(str::to_string)
+                .unwrap_or_else(generate_device_id);
             return Ok((tok, uid, did));
         }
 
@@ -559,8 +623,8 @@ impl MatrixClient {
         let did = v
             .get("device_id")
             .and_then(Value::as_str)
-            .unwrap_or("CONFLUX_GUEST")
-            .to_string();
+            .map(str::to_string)
+            .unwrap_or_else(generate_device_id);
         Ok((tok, uid, did))
     }
 
@@ -593,7 +657,8 @@ impl MatrixClient {
             )));
         }
 
-        // Bare slug: try joining `#<slug>:<server_name>` first; if absent, create public call room
+        // Bare slug: resolve alias via `/directory/room/` first (matching Element Call),
+        // then join by room ID with `?server_name=...&via=...`, falling back to direct alias join/create.
         let slug: String = room_ref
             .chars()
             .map(|c| {
@@ -605,6 +670,38 @@ impl MatrixClient {
             })
             .collect();
         let alias = format!("#{slug}:{server_name}");
+
+        if let Ok(dir_resp) = self
+            .http
+            .get(format!(
+                "{hs}/_matrix/client/v3/directory/room/{}",
+                percent_encode(&alias)
+            ))
+            .bearer_auth(token)
+            .send()
+            .await
+            && dir_resp.status().is_success()
+            && let Ok(v) = dir_resp.json::<Value>().await
+            && let Some(resolved_id) = v.get("room_id").and_then(Value::as_str)
+        {
+            let enc_srv = percent_encode(server_name);
+            let join_resp = self
+                .http
+                .post(format!(
+                    "{hs}/_matrix/client/v3/join/{}?server_name={enc_srv}&via={enc_srv}",
+                    percent_encode(resolved_id)
+                ))
+                .bearer_auth(token)
+                .json(&json!({}))
+                .send()
+                .await?;
+            if join_resp.status().is_success() {
+                let jv: Value = join_resp.json().await?;
+                if let Some(id) = jv.get("room_id").and_then(Value::as_str) {
+                    return Ok(id.to_string());
+                }
+            }
+        }
 
         let join_resp = self
             .http
@@ -685,7 +782,7 @@ impl MatrixClient {
         if token.is_empty() || room_id.is_empty() {
             return Err(MatrixError::NotConnected);
         }
-        let txn = Uuid::new_v4().simple().to_string();
+        let txn = next_txn_id();
         let resp = self
             .http
             .put(format!(
@@ -726,7 +823,7 @@ impl MatrixClient {
                 "No Matrix room event available to attach reaction".into(),
             ));
         };
-        let txn = Uuid::new_v4().simple().to_string();
+        let txn = next_txn_id();
         self.http
             .put(format!(
                 "{hs}/_matrix/client/v3/rooms/{}/send/m.reaction/{txn}",
@@ -1057,9 +1154,10 @@ impl MatrixClient {
             )
         };
         if !token.is_empty() && !room_id.is_empty() {
-            // Clear our MSC3401 MatrixRTC membership state event
+            // Clear our MSC3401 MatrixRTC membership state event and drain response bodies
+            // so Synapse never logs premature client disconnects (`0B 200!`).
             let state_key = format!("_{uid}_{did}_m.call");
-            let _ = self
+            if let Ok(r) = self
                 .http
                 .put(format!(
                     "{hs}/_matrix/client/v3/rooms/{}/state/org.matrix.msc3401.call.member/{}",
@@ -1069,8 +1167,11 @@ impl MatrixClient {
                 .bearer_auth(&token)
                 .json(&json!({}))
                 .send()
-                .await;
-            let _ = self
+                .await
+            {
+                let _ = r.bytes().await;
+            }
+            if let Ok(r) = self
                 .http
                 .post(format!(
                     "{hs}/_matrix/client/v3/rooms/{}/leave",
@@ -1079,7 +1180,10 @@ impl MatrixClient {
                 .bearer_auth(&token)
                 .json(&json!({}))
                 .send()
-                .await;
+                .await
+            {
+                let _ = r.bytes().await;
+            }
         }
         let mut s = self.shared.write().await;
         s.access_token.clear();
@@ -1118,9 +1222,11 @@ async fn sync_once_inner(
         return Err(MatrixError::NotConnected);
     }
 
-    let mut url = format!("{hs}/_matrix/client/v3/sync?timeout={timeout_ms}");
+    let mut url = format!("{hs}/_matrix/client/v3/sync?timeout={timeout_ms}&use_state_after=true");
     if let Some(tok) = since {
         url.push_str(&format!("&since={}", percent_encode(tok)));
+    } else {
+        url.push_str(&format!("&_cacheBuster={}", Utc::now().timestamp_millis()));
     }
 
     let resp = http
@@ -1593,7 +1699,9 @@ pub fn apply_matrix_poll_response(
 fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+        // Match JS `encodeURIComponent` unescaped set (`A-Za-z0-9-_.!~*'()`) so Matrix room IDs
+        // keep `!` unencoded (`!room%3Amatrix.local`) like `matrix-js-sdk`.
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~') {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
@@ -1964,5 +2072,202 @@ mod tests {
 
         let _ = client.leave().await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn matrix_client_aligns_guest_identity_headers_call_member_schema_and_sync_with_element_call()
+     {
+        // 1. Verify JS encodeURIComponent parity (`!` stays unencoded in room IDs)
+        assert_eq!(
+            percent_encode("!room123:matrix.local"),
+            "!room123%3Amatrix.local",
+            "Matrix room IDs must keep '!' unencoded to match matrix-js-sdk encodeURIComponent"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(tokio::sync::Mutex::new(
+            Vec::<(String, String, String)>::new(),
+        ));
+        let cap_bg = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = Arc::clone(&cap_bg);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    let (hdrs, req_body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+                    cap.lock().await.push((
+                        first_line.clone(),
+                        hdrs.to_string(),
+                        req_body.to_string(),
+                    ));
+                    let body = if first_line.contains("/.well-known/matrix/client") {
+                        format!(
+                            r#"{{"m.homeserver":{{"base_url":"http://127.0.0.1:{port}"}},"org.matrix.msc4143.rtc_foci":[{{"type":"livekit","livekit_service_url":"http://127.0.0.1:{port}"}}]}}"#
+                        )
+                    } else if first_line.contains("/_matrix/client/versions") {
+                        r#"{"versions":["v1.11"]}"#.to_string()
+                    } else if first_line.contains("/_matrix/client/v3/register") {
+                        r#"{"user_id":"@amber-calm-otter:matrix.local","access_token":"tok1","device_id":"ABCDEFGHIJ"}"#
+                            .to_string()
+                    } else if first_line.contains("/_matrix/client/v3/directory/room/") {
+                        r#"{"room_id":"!room123:matrix.local","servers":["matrix.local"]}"#
+                            .to_string()
+                    } else if first_line.contains("/_matrix/client/v3/join/") {
+                        r#"{"room_id":"!room123:matrix.local"}"#.to_string()
+                    } else if first_line.contains("/_matrix/client/v1/rtc/transports") {
+                        r#"{"rtc_transports":[]}"#.to_string()
+                    } else if first_line.contains("/openid/request_token") {
+                        r#"{"access_token":"oid","expires_in":3600,"matrix_server_name":"matrix.local","token_type":"Bearer"}"#
+                            .to_string()
+                    } else if first_line.contains("/sfu/get") {
+                        r#"{"url":"ws://127.0.0.1:7880","jwt":"jwt123"}"#.to_string()
+                    } else if first_line.contains("/_matrix/client/v3/sync") {
+                        r#"{"next_batch":"s1","rooms":{"join":{"!room123:matrix.local":{"state":{"events":[]},"timeline":{"events":[]}}}}}"#
+                            .to_string()
+                    } else {
+                        r#"{"event_id":"$ev1"}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = MatrixClient::new().unwrap();
+        let url = format!("http://127.0.0.1:{port}/room/team-sync");
+        client
+            .join(&url, "Morgan Hayes")
+            .await
+            .expect("join mock matrix");
+        client.send_chat("hello").await.expect("send_chat");
+        client.leave().await.expect("leave");
+        server.abort();
+
+        let reqs = captured.lock().await;
+        // 2. Every request must send a browser User-Agent header (never empty)
+        for (line, hdrs, _) in reqs.iter() {
+            let has_ua = hdrs.lines().any(|l| {
+                l.to_ascii_lowercase()
+                    .starts_with("user-agent: mozilla/5.0")
+            });
+            assert!(
+                has_ua,
+                "Matrix request '{line}' must send Chrome User-Agent (hdrs: {hdrs})"
+            );
+        }
+
+        // 3. /register must never leak 'conflux' or 'initial_device_display_name'
+        let (_, _, reg_body) = reqs
+            .iter()
+            .find(|(l, _, _)| l.contains("/_matrix/client/v3/register"))
+            .expect("saw /register");
+        assert!(
+            !reg_body.to_ascii_lowercase().contains("conflux"),
+            "/register body must never contain 'conflux' (got: {reg_body})"
+        );
+        assert!(
+            !reg_body.contains("initial_device_display_name"),
+            "/register body should match Element Call guest registration without initial_device_display_name (got: {reg_body})"
+        );
+        let reg_json: Value = serde_json::from_str(reg_body).unwrap();
+        let uname = reg_json["username"].as_str().unwrap_or("");
+        assert_eq!(
+            uname.split('-').count(),
+            3,
+            "Guest username must use Element Call 3-word hyphenated format (got: {uname})"
+        );
+
+        // 4. Bare room slug resolves via /directory/room/ then joins room ID with unencoded '!'
+        assert!(
+            reqs.iter()
+                .any(|(l, _, _)| l.contains("GET /_matrix/client/v3/directory/room/%23team-sync")),
+            "Must resolve bare room alias via /directory/room/ first"
+        );
+        assert!(
+            reqs.iter()
+                .any(|(l, _, _)| l.contains("POST /_matrix/client/v3/join/!room123%3Amatrix.local")),
+            "Must join resolved room ID with unencoded '!'"
+        );
+
+        // 5. Must query /_matrix/client/v1/rtc/transports and send Origin on /sfu/get
+        assert!(
+            reqs.iter()
+                .any(|(l, _, _)| l.contains("GET /_matrix/client/v1/rtc/transports")),
+            "Must query /_matrix/client/v1/rtc/transports like Element Call"
+        );
+        let (_, sfu_hdrs, _) = reqs
+            .iter()
+            .find(|(l, _, _)| l.contains("POST /sfu/get"))
+            .expect("saw /sfu/get");
+        assert!(
+            sfu_hdrs.lines().any(|l| l
+                .to_ascii_lowercase()
+                .starts_with("origin: http://127.0.0.1:")),
+            "lk-jwt /sfu/get must include non-empty Origin header (hdrs: {sfu_hdrs})"
+        );
+
+        // 6. org.matrix.msc3401.call.member must include membershipID + focus_selection: multi_sfu
+        let (_, _, cm_body) = reqs
+            .iter()
+            .find(|(l, _, b)| l.contains("org.matrix.msc3401.call.member") && !b.trim().eq("{}"))
+            .expect("saw non-empty call.member PUT");
+        let cm: Value = serde_json::from_str(cm_body).unwrap();
+        assert_eq!(
+            cm.get("membershipID").and_then(Value::as_str),
+            Some("@amber-calm-otter:matrix.local:ABCDEFGHIJ"),
+            "call.member must include membershipID (<user_id>:<device_id>), got: {cm_body}"
+        );
+        assert_eq!(
+            cm.pointer("/focus_active/focus_selection")
+                .and_then(Value::as_str),
+            Some("multi_sfu"),
+            "call.member focus_active.focus_selection must be 'multi_sfu', got: {cm_body}"
+        );
+
+        // 7. Initial /sync must include use_state_after=true and run before /sfu/get
+        let sync_idx = reqs
+            .iter()
+            .position(|(l, _, _)| l.contains("/_matrix/client/v3/sync"))
+            .expect("saw /sync");
+        let sfu_idx = reqs
+            .iter()
+            .position(|(l, _, _)| l.contains("/sfu/get"))
+            .expect("saw /sfu/get");
+        assert!(
+            sync_idx < sfu_idx,
+            "Initial /sync ({sync_idx}) must run before lk-jwt /sfu/get ({sfu_idx})"
+        );
+        assert!(
+            reqs[sync_idx].0.contains("use_state_after=true"),
+            "/sync must pass use_state_after=true (got: {})",
+            reqs[sync_idx].0
+        );
+
+        // 8. Chat txnId must match matrix-js-sdk `m<epoch_ms>.<seq>` format
+        let (chat_line, _, _) = reqs
+            .iter()
+            .find(|(l, _, _)| l.contains("/send/m.room.message/"))
+            .expect("saw m.room.message PUT");
+        let txn = chat_line
+            .split("/send/m.room.message/")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .unwrap_or("");
+        assert!(
+            txn.starts_with('m') && txn.contains('.'),
+            "Chat txnId must match matrix-js-sdk m<ms>.<seq> format (got: {txn})"
+        );
     }
 }
