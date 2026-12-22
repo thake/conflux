@@ -5,18 +5,23 @@ CARGO_BUILD_JOBS ?= 2
 export CARGO_BUILD_JOBS
 FILTER ?=
 
-.PHONY: help check fmt test-fast test-core test-ux test-ui test-all install privacy-scan
+.PHONY: help check size-check fmt test-fast test-parity test-core test-ux test-ui test-all install privacy-scan
 
 help:
-	@echo "Targets: check, fmt, test-fast, test-core, test-ux [FILTER=R22.3], test-ui, test-all, install, privacy-scan"
+	@echo "Targets: check, size-check, fmt, test-fast, test-parity, test-core, test-ux [FILTER=R22.3], test-ui, test-all, install, privacy-scan"
 
-check:
+size-check:
+	python3 scripts/check_file_sizes.py
+
+check: size-check
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo check -p conflux-core --all-targets --no-default-features --features protocol-sfb
 	cargo check -p conflux-core --all-targets --no-default-features --features protocol-bbb
 	cargo check -p conflux-core --all-targets --no-default-features --features protocol-livekit
 	cargo check -p conflux-core --all-targets --no-default-features --features protocol-cms
+	cargo check -p conflux-core --all-targets --no-default-features --features protocol-jitsi
+	cargo check -p conflux-core --all-targets --no-default-features --features protocol-matrix
 
 fmt:
 	cargo fmt --all
@@ -24,6 +29,17 @@ fmt:
 test-fast:
 	cargo test -p conflux-ui --lib
 	cargo test --lib -- --test-threads=2
+
+test-parity:
+	cargo test -p conflux-common --lib
+	cargo test -p conflux-bbb --lib bbb_join_subscribes_conn_status_tracelog_and_initial_chat_last_seen
+	cargo test -p conflux-bbb --lib connection_alive_tracelog_is_never_null_and_parses_real_app_rtt
+	cargo test -p conflux-jitsi --lib jitsi_presence_and_disco_align_with_jitsi_meet_without_conflux_identifiers
+	cargo test -p conflux-jitsi --lib jingle_offer_forces_active_dtls_answer_and_uses_muc_endpoint_id_for_sources
+	cargo test -p conflux-jitsi --lib parse_jingle_iq_decodes_jicofo_json_encoded_sources_and_data_content
+	cargo test -p conflux-livekit --lib livekit_ws_upgrade_uses_browser_headers_and_js_sdk_params_and_audio_features
+	cargo test -p conflux-matrix --lib matrix_client_aligns_guest_identity_headers_call_member_schema_and_sync_with_element_call
+	cargo test -p conflux-core --lib livekit_simulcast_publish_offers_vp8_first_matching_add_track_codec
 
 test-core:
 	cargo test -p conflux-core --lib -- --test-threads=4
@@ -53,8 +69,8 @@ install:
 	ls -lh ~/.local/bin/conflux
 
 privacy-scan:
-	@if git diff | grep -iE "justice\.nsw\.gov|video\.nrw\.de|989890001|Tla\.N04VLX3odSANhwXrSA|dc2plvcse|dc1plvcse|45pjXWHLm|150\.5\.28|93\.184\.139|local.?record|record_meeting|start_recording"; then \
-		echo "ERROR: Forbidden pattern found in git diff!"; exit 1; \
+	@if git diff HEAD -- . ':!Makefile' ':!justfile' | grep -iE "justice\.nsw\.gov|video\.nrw\.de|989890001|Tla\.N04VLX3odSANhwXrSA|dc2plvcse|dc1plvcse|45pjXWHLm|150\.5\.28|93\.184\.139|local.?record|record_meeting|start_recording"; then \
+		echo "ERROR: Forbidden pattern found in git diff HEAD!"; exit 1; \
 	else \
 		echo "PRIVACY_AND_RECORDER_SCAN_CLEAN"; \
 	fi

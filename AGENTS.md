@@ -13,14 +13,15 @@ Conflux is a native Linux GTK4 + Rust multi-protocol video conferencing client s
 2. **No third-party/government CMS domains, room IDs, IPs, or secrets** in code, tests, logs, or docs. Always redact tokens/passcodes/secrets in logs and persisted settings (`redact_url_secrets`).
 3. **Headless UI testing only** — never launch visible desktop windows from automated tests. All GTK4 tests run under Xvfb/headless harness (`tests/ui_e2e.rs`, `tests/ui_snapshots.rs`, `tests/atspi_smoke.rs`).
 4. **Hardware acceleration must remain disableable** (`--no-hw-accel` / Settings toggle).
-5. **Preserve protocol feature isolation** in `conflux-core`: `--no-default-features --features protocol-{sfb,bbb,livekit,cms}` must always compile cleanly (checked in CI).
-6. **Keep files AI-sized (~400–800 lines target):** Split new features or large test suites into focused sibling modules instead of growing monoliths.
+5. **Preserve protocol feature isolation** in `conflux-core`: `--no-default-features --features protocol-{sfb,bbb,livekit,cms,jitsi,matrix}` must always compile cleanly (checked in CI).
+6. **Keep files AI-sized (~400–800 lines target, 950 LOC hard cap for new files):** Enforced by `make size-check` (`scripts/check_file_sizes.py`). Split new features or large test suites into focused sibling modules instead of growing monoliths.
 7. **Deterministic tests:** Prefer event-driven triggers (e.g., firing after SDP answer or via `tokio::sync::Notify`) over tight wall-clock `sleep(ms)` timers that can flake under debug-mode DTLS cert generation.
 
 ## Workspace Layout
 
 | Crate | Purpose |
 |---|---|
+| `crates/conflux-common` | Shared browser UA, `Accept-Language`, `derive_http_origin`, and URL query redaction |
 | `crates/conflux-sfb` | UCWA 2.0 / SfB 2019 signaling, auth, chat, roster, RDP application sharing |
 | `crates/conflux-sfb-mock` | Deterministic mock SfB server for offline E2E tests |
 | `crates/conflux-bbb` | BigBlueButton 3.0/4.0 GraphQL WS, SFU, whiteboard, polls, breakouts, mock server |
@@ -49,8 +50,10 @@ Use `make <target>` (or `just <target>` if `just` is installed). Default `CARGO_
 
 | Command | Purpose |
 |---|---|
-| `make check` | `cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings`, protocol feature-flag isolation checks |
+| `make check` | `size-check`, `cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings`, all 6 protocol feature-flag isolation checks |
+| `make size-check` | Enforce 950-LOC cap for new Rust files + one-way legacy size ratchet (`scripts/check_file_sizes.py`) |
 | `make test-fast` | Fast pure-Rust unit tests (`conflux-ui --lib` + pure protocol crates) |
+| `make test-parity` | Wire-parity & anti-leak unit tests across `conflux-{common,bbb,jitsi,livekit,matrix,core}` |
 | `make test-core` | `conflux-core --lib` + `resilience_faults` (`--test-threads=2`) |
 | `make test-ux FILTER=R22.3` | Run a single filtered UX regression case (or all if `FILTER` omitted) |
 | `make test-ui` | Full headless GTK4 `ui_e2e` + `atspi_smoke` + `ui_snapshots` (`--test-threads=1`) |
