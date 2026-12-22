@@ -68,6 +68,7 @@ pub enum SfuEvent {
     },
     PlayStart {
         media_type: String,
+        camera_id: Option<String>,
     },
     PlayStop {
         media_type: String,
@@ -115,6 +116,7 @@ pub struct BbbSfuClient {
     pending_start: PendingStart,
     events_tx: broadcast::Sender<SfuEvent>,
     closed_intentionally: Arc<AtomicBool>,
+    disconnected: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -141,6 +143,36 @@ impl BbbSfuClient {
             .into_client_request()
             .map_err(|e| BbbError::WebSocket(format!("Invalid SFU WS URL: {e}")))?;
         req.headers_mut().insert(
+            "User-Agent",
+            HeaderValue::from_static(crate::client::BBB_BROWSER_USER_AGENT),
+        );
+        req.headers_mut().insert(
+            "Accept-Language",
+            HeaderValue::from_static(crate::client::BBB_ACCEPT_LANGUAGE),
+        );
+        req.headers_mut()
+            .insert("Cache-Control", HeaderValue::from_static("no-cache"));
+        req.headers_mut()
+            .insert("Pragma", HeaderValue::from_static("no-cache"));
+        if let Ok(parsed_ws) = url::Url::parse(&full_url)
+            && let Some(host) = parsed_ws.host_str()
+        {
+            let http_scheme = if parsed_ws.scheme() == "wss" {
+                "https"
+            } else {
+                "http"
+            };
+            let port_part = parsed_ws
+                .port()
+                .map(|p| format!(":{p}"))
+                .unwrap_or_default();
+            if let Ok(orig_hv) =
+                HeaderValue::from_str(&format!("{http_scheme}://{host}{port_part}"))
+            {
+                req.headers_mut().insert("Origin", orig_hv);
+            }
+        }
+        req.headers_mut().insert(
             "X-Session-Token",
             HeaderValue::from_str(session_token)
                 .map_err(|e| BbbError::WebSocket(format!("Invalid SFU token header: {e}")))?,
@@ -164,6 +196,8 @@ impl BbbSfuClient {
         let events_bg = events_tx.clone();
         let closed_intentionally = Arc::new(AtomicBool::new(false));
         let closed_bg = Arc::clone(&closed_intentionally);
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let disconnected_bg = Arc::clone(&disconnected);
 
         let redacted_sfu_url = ws_sfu_url.split('?').next().unwrap_or(ws_sfu_url);
         info!(
@@ -236,6 +270,7 @@ impl BbbSfuClient {
                                             info!(%media_type, ?camera_id, "bbb-webrtc-sfu playStart received");
                                             let _ = events_bg.send(SfuEvent::PlayStart {
                                                 media_type,
+                                                camera_id,
                                             });
                                         }
                                         "playStop" => {
@@ -283,6 +318,7 @@ impl BbbSfuClient {
                     }
                 }
             };
+            disconnected_bg.store(true, Ordering::Relaxed);
             if !closed_bg.load(Ordering::Relaxed) {
                 if let Some(tx) = pending_bg.lock().await.take() {
                     let _ = tx.send(Err(BbbError::WebSocket(disconnect_reason.clone())));
@@ -299,8 +335,15 @@ impl BbbSfuClient {
             pending_start,
             events_tx,
             closed_intentionally,
+            disconnected,
             task,
         })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed_intentionally.load(Ordering::Relaxed)
+            || self.disconnected.load(Ordering::Relaxed)
+            || self.task.is_finished()
     }
 
     async fn send_text(&self, payload: String) -> Result<()> {

@@ -1245,22 +1245,28 @@ pub(crate) fn spawn_bbb_e2e_test(h: TestHarnessHandles) {
         }
 
         let is_interop = std::env::var("CONFLUX_BBB_UI_INTEROP_DIR").is_ok();
-        info!("[bbb-e2e] Step 1: Probing meeting URL...");
-        probe_btn_b.emit_clicked();
-        for _ in 0..50 {
-            tick().await;
-            let t = join_status_b.text();
-            if t.contains("BigBlueButton") || (is_interop && t.contains("Cisco Meeting Server")) {
-                break;
+        let skip_probe = std::env::var("CONFLUX_SKIP_PROBE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if !skip_probe {
+            info!("[bbb-e2e] Step 1: Probing meeting URL...");
+            probe_btn_b.emit_clicked();
+            for _ in 0..50 {
+                tick().await;
+                let t = join_status_b.text();
+                if t.contains("BigBlueButton") || (is_interop && t.contains("Cisco Meeting Server"))
+                {
+                    break;
+                }
             }
-        }
-        let probe_txt = join_status_b.text();
-        if !(probe_txt.contains("BigBlueButton")
-            || (is_interop && probe_txt.contains("Cisco Meeting Server")))
-        {
-            fail(&format!(
-                "Expected BigBlueButton or Cisco Meeting Server probe summary, got '{probe_txt}'"
-            ));
+            let probe_txt = join_status_b.text();
+            if !(probe_txt.contains("BigBlueButton")
+                || (is_interop && probe_txt.contains("Cisco Meeting Server")))
+            {
+                fail(&format!(
+                    "Expected BigBlueButton or Cisco Meeting Server probe summary, got '{probe_txt}'"
+                ));
+            }
         }
 
         info!("[bbb-e2e] Step 2: Joining BBB meeting...");

@@ -378,6 +378,11 @@ enum WebRtcControl {
         binary: bool,
         data: Vec<u8>,
     },
+    /// Triggers `str0m` graceful teardown (`rtc.disconnect()`), draining queued RTCP BYE and
+    /// DTLS `close_notify` UDP packets before exiting the pump loop.
+    Disconnect {
+        reply: oneshot::Sender<()>,
+    },
 }
 
 pub struct WebRtcHandle {
@@ -642,6 +647,20 @@ impl WebRtcHandle {
         rx.await.map_err(|_| {
             MediaError::Pipeline("WebRTC peer closed before updating direction".into())
         })?
+    }
+
+    /// Gracefully shuts down the WebRTC peer by sending RTCP BYE and a DTLS `close_notify`
+    /// alert (matching Chrome/BoringSSL teardown) before stopping the pump task.
+    pub async fn stop_graceful(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .control_tx
+            .try_send(WebRtcControl::Disconnect { reply: tx })
+            .is_ok()
+        {
+            let _ = tokio::time::timeout(Duration::from_millis(80), rx).await;
+        }
+        self.task.abort();
     }
 
     pub fn stop(&self) {

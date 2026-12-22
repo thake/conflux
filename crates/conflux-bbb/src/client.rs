@@ -494,9 +494,14 @@ impl Drop for ActiveConnection {
     }
 }
 
+/// Standard desktop Chrome User-Agent & Accept-Language headers aligned with BBB HTML5 clients.
+pub(crate) const BBB_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+pub(crate) const BBB_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
+
 #[derive(Default)]
 struct SharedBbbState {
     origin: String,
+    client_session_uuid: String,
     self_user_id: Option<String>,
     self_display_name: Option<String>,
     is_moderator: bool,
@@ -562,7 +567,15 @@ pub struct BbbClient {
 impl BbbClient {
     pub fn new() -> Result<Self> {
         let cookie_jar = Arc::new(reqwest::cookie::Jar::default());
+        let mut default_headers = reqwest::header::HeaderMap::new();
+        default_headers.insert(
+            reqwest::header::ACCEPT_LANGUAGE,
+            reqwest::header::HeaderValue::from_static(BBB_ACCEPT_LANGUAGE),
+        );
         let http = Client::builder()
+            .user_agent(BBB_BROWSER_USER_AGENT)
+            .default_headers(default_headers)
+            .referer(false)
             .cookie_provider(Arc::clone(&cookie_jar))
             .redirect(reqwest::redirect::Policy::limited(10))
             .connect_timeout(std::time::Duration::from_secs(15))
@@ -621,7 +634,7 @@ impl BbbClient {
             s.self_user_id.clone()?,
             s.self_display_name
                 .clone()
-                .unwrap_or_else(|| "Conflux User".into()),
+                .unwrap_or_else(|| "Participant".into()),
         ))
     }
 
@@ -647,14 +660,26 @@ impl BbbClient {
         self.shared.read().await.self_user_id.clone()
     }
 
+    pub async fn client_session_uuid(&self) -> String {
+        let uuid = self.shared.read().await.client_session_uuid.clone();
+        if uuid.is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            uuid
+        }
+    }
+
     pub async fn probe(&self, raw_url: &str) -> Result<BbbProbeInfo> {
         let parsed = BbbMeetingUrl::parse(raw_url)?;
-        if parsed.session_token.is_some() {
+        // Never execute a mutating `/bigbluebutton/api/join` GET during a read-only probe,
+        // as bbb-web immediately registers a new user & sessionToken on every `/api/join` hit.
+        if parsed.session_token.is_some() || parsed.raw.contains("/bigbluebutton/api/join") {
             let server_version = detect_server_version(&self.http, &parsed.origin).await;
             return Ok(BbbProbeInfo {
                 resolved_session_token: parsed.session_token.clone(),
                 url: parsed,
-                server_reachable: true,
+                server_reachable: server_version.generation != BbbGeneration::Unknown
+                    || server_version.api_version.is_some(),
                 server_version,
             });
         }
@@ -868,6 +893,35 @@ impl BbbClient {
             "Detected BigBlueButton server version"
         );
 
+        // Bootstrap REST calls matching the official BBB 3.0 HTML5 client (`meetingStaticData` + `userMetadata`).
+        // Non-fatal if the server does not expose REST endpoints (e.g. lightweight unit mocks).
+        let html5_referer = format!("{}/html5client/", parsed.origin.trim_end_matches('/'));
+        let rest_base = server_version
+            .graphql_api_url
+            .clone()
+            .unwrap_or_else(|| format!("{}/api/rest", parsed.origin.trim_end_matches('/')));
+        let safe_rest_base = url::Url::parse(&rest_base)
+            .ok()
+            .zip(url::Url::parse(&parsed.origin).ok())
+            .filter(|(r, o)| r.host_str() == o.host_str() && r.scheme() == o.scheme())
+            .map(|_| rest_base.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| format!("{}/api/rest", parsed.origin.trim_end_matches('/')));
+        for endpoint in ["meetingStaticData", "userMetadata"] {
+            let url = format!("{safe_rest_base}/{endpoint}");
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.http
+                    .get(&url)
+                    .header("x-session-token", &session_token)
+                    .header("Referer", &html5_referer)
+                    .header("Sec-Fetch-Site", "same-origin")
+                    .header("Sec-Fetch-Mode", "cors")
+                    .header("Sec-Fetch-Dest", "empty")
+                    .send(),
+            )
+            .await;
+        }
+
         // Extract all cookies (including JSESSIONID set on intermediate 302 hops) for the BBB node
         if let Ok(origin_url) = ::url::Url::parse(&parsed.origin)
             && let Some(jar_cookie) = self.cookie_jar.cookies(&origin_url)
@@ -877,10 +931,12 @@ impl BbbClient {
             ws_cookie = Some(s.to_string());
         }
 
+        let client_session_uuid = Uuid::new_v4().to_string();
         let (mut ws_sink, mut ws_source) = connect_graphql_ws(
             &parsed.ws_graphql_url,
             &parsed.origin,
             &session_token,
+            &client_session_uuid,
             ws_cookie.as_deref(),
         )
         .await?;
@@ -891,6 +947,7 @@ impl BbbClient {
             let mut s = self.shared.write().await;
             *s = SharedBbbState::default();
             s.origin = parsed.origin.clone();
+            s.client_session_uuid = client_session_uuid.clone();
             s.session_token = Some(session_token.clone());
             s.ws_cookie = ws_cookie.clone();
             s.ws_sfu_url = Some(parsed.ws_sfu_url.clone());
@@ -932,11 +989,19 @@ impl BbbClient {
         let ws_graphql_url = parsed.ws_graphql_url.clone();
         let ws_session_token = session_token.clone();
         let ws_cookie_bg = ws_cookie.clone();
+        let client_session_uuid_bg = client_session_uuid.clone();
 
         let task = tokio::spawn(async move {
             let mut ping_tick = tokio::time::interval(std::time::Duration::from_secs(15));
             ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ping_tick.tick().await;
+            // Official BBB 3.0 HTML5 connection-status worker runs `/bigbluebutton/rtt-check` +
+            // `userSetConnectionAlive` every 10 seconds (first check ~7 s after join).
+            let mut rtt_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(7),
+                std::time::Duration::from_secs(10),
+            );
+            rtt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             const DEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
             'outer: loop {
                 let mut channel_closed = false;
@@ -955,11 +1020,95 @@ impl BbbClient {
                                 break;
                             }
                         }
+                        _ = rtt_tick.tick() => {
+                            let (uid_opt, mid_opt, is_connected) = {
+                                let s = shared.read().await;
+                                (
+                                    s.self_user_id.clone(),
+                                    s.meeting_id.clone(),
+                                    s.state == Some(BbbState::Connected),
+                                )
+                            };
+                            if is_connected
+                                && let (Some(uid), Some(mid)) = (uid_opt, mid_opt)
+                            {
+                                let rtt_url = format!(
+                                    "{}/bigbluebutton/rtt-check?session={}&user={}&meeting={}",
+                                    origin.trim_end_matches('/'),
+                                    client_session_uuid_bg,
+                                    uid,
+                                    mid
+                                );
+                                let referer = format!("{}/html5client/", origin.trim_end_matches('/'));
+                                let started = std::time::Instant::now();
+                                if let Ok(Ok(resp)) = tokio::time::timeout(
+                                    std::time::Duration::from_secs(4),
+                                    http.get(&rtt_url)
+                                        .header("Referer", &referer)
+                                        .header("Sec-Fetch-Site", "same-origin")
+                                        .header("Sec-Fetch-Mode", "cors")
+                                        .header("Sec-Fetch-Dest", "empty")
+                                        .send(),
+                                )
+                                .await
+                                    && resp.status().is_success()
+                                {
+                                    let net_rtt_ms = started.elapsed().as_millis().max(1) as f64;
+                                    let req_id = resp
+                                        .headers()
+                                        .get("X-Request-Id")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                                    let trace_log = if net_rtt_ms >= 2000.0 {
+                                        json!(format!("traceLog@client|rtt={net_rtt_ms}"))
+                                    } else {
+                                        Value::Null
+                                    };
+                                    let alive_mut = json!({
+                                        "id": Uuid::new_v4().to_string(),
+                                        "type": "subscribe",
+                                        "payload": {
+                                            "operationName": "UpdateConnectionAliveAt",
+                                            "query": "mutation UpdateConnectionAliveAt($serverRequestId: String!, $clientSessionUUID: String!, $networkRttInMs: Float!, $applicationRttInMs: Float, $traceLog: String) { userSetConnectionAlive(serverRequestId: $serverRequestId, clientSessionUUID: $clientSessionUUID, networkRttInMs: $networkRttInMs, applicationRttInMs: $applicationRttInMs, traceLog: $traceLog) }",
+                                            "variables": {
+                                                "serverRequestId": req_id,
+                                                "clientSessionUUID": client_session_uuid_bg,
+                                                "networkRttInMs": net_rtt_ms,
+                                                "applicationRttInMs": net_rtt_ms,
+                                                "traceLog": trace_log,
+                                            },
+                                            "extensions": {}
+                                        }
+                                    });
+                                    if ws_sink
+                                        .send(Message::Text(alive_mut.to_string().into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         outgoing = ws_rx.recv() => {
                             let Some(outgoing) = outgoing else {
                                 channel_closed = true;
                                 break;
                             };
+                            if outgoing.is_empty() {
+                                channel_closed = true;
+                                let _ = ws_sink
+                                    .send(Message::Close(Some(
+                                        tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away,
+                                            reason: "".into(),
+                                        },
+                                    )))
+                                    .await;
+                                let _ = ws_sink.flush().await;
+                                break;
+                            }
                             debug!(frame = %outgoing, "BBB GraphQL tx frame");
                             if ws_sink.send(Message::Text(outgoing.into())).await.is_err() {
                                 break;
@@ -1065,6 +1214,7 @@ impl BbbClient {
                         &ws_graphql_url,
                         &origin,
                         &ws_session_token,
+                        &client_session_uuid_bg,
                         ws_cookie_bg.as_deref(),
                     )
                     .await
@@ -1404,10 +1554,43 @@ impl BbbClient {
     }
 
     /// Mutes or unmutes the local user's voice state in BBB 3.0/4.0 GraphQL (`userSetMuted`).
+    /// Deduplicates against the last acknowledged local voice mute state to avoid redundant no-op mutations.
     pub async fn set_audio_muted(&self, muted: bool) -> Result<()> {
+        {
+            let mut s = self.shared.write().await;
+            if s.last_self_muted == Some(muted) {
+                return Ok(());
+            }
+            s.last_self_muted = Some(muted);
+        }
+        let res = self
+            .execute_mutation(
+                "mutation UserSetMuted($muted: Boolean!) { userSetMuted(muted: $muted) }",
+                json!({ "muted": muted }),
+            )
+            .await;
+        if res.is_err() {
+            // Roll back optimistic cache so a subsequent retry is not suppressed.
+            self.shared.write().await.last_self_muted = None;
+        }
+        res?;
+        Ok(())
+    }
+
+    /// Notifies BBB 3.0/4.0 GraphQL whether the user is using a listen-only audio input device
+    /// (`userSetListenOnlyInput`), matching the official BBB HTML5 audio lifecycle.
+    pub async fn set_listen_only_input(&self, listen_only_input: bool) -> Result<()> {
+        if !listen_only_input {
+            // Fullaudio joins unmuted on FreeSWITCH (`muted: false`); seed `last_self_muted`
+            // if unset so an immediate UI mic sync does not emit a redundant `userSetMuted(false)`.
+            let mut s = self.shared.write().await;
+            if s.last_self_muted.is_none() {
+                s.last_self_muted = Some(false);
+            }
+        }
         self.execute_mutation(
-            "mutation UserSetMuted($muted: Boolean!) { userSetMuted(muted: $muted) }",
-            json!({ "muted": muted }),
+            "mutation UserSetListenOnlyInput($listenOnlyInputDevice: Boolean!) { userSetListenOnlyInput(listenOnlyInputDevice: $listenOnlyInputDevice) }",
+            json!({ "listenOnlyInputDevice": listen_only_input }),
         )
         .await?;
         Ok(())
@@ -1480,9 +1663,16 @@ impl BbbClient {
         let stuns_url = format!(
             "{http_scheme}://{host}{port_part}/bigbluebutton/api/stuns?sessionToken={token}"
         );
+        let html5_referer = format!("{http_scheme}://{host}{port_part}/html5client/");
         let Ok(Ok(resp)) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            self.http.get(&stuns_url).send(),
+            self.http
+                .get(&stuns_url)
+                .header("Referer", &html5_referer)
+                .header("Sec-Fetch-Site", "same-origin")
+                .header("Sec-Fetch-Mode", "cors")
+                .header("Sec-Fetch-Dest", "empty")
+                .send(),
         )
         .await
         else {
@@ -1813,8 +2003,16 @@ impl BbbClient {
                 .execute_mutation("mutation UserLeaveMeeting { userLeaveMeeting }", json!({}))
                 .await;
         }
-        if let Some(c) = self.conn.lock().await.take() {
-            c.task.abort();
+        if let Some(mut c) = self.conn.lock().await.take() {
+            // Send empty sentinel so the WS task transmits an RFC 6455 `1001 StatusGoingAway`
+            // close frame (matching browser window close) before exiting cleanly.
+            let _ = c.ws_tx.send(String::new()).await;
+            if tokio::time::timeout(std::time::Duration::from_millis(120), &mut c.task)
+                .await
+                .is_err()
+            {
+                c.task.abort();
+            }
         }
         let _ = self.events_tx.send(BbbEvent::StateChanged(BbbState::Left));
         Ok(())
@@ -2111,6 +2309,23 @@ async fn handle_graphql_frame(
                 });
             }
             if should_subscribe_in_meeting {
+                // Emit official BBB 3.0 HTML5 post-join speech options mutation.
+                out_frames.push(
+                    json!({
+                        "id": Uuid::new_v4().to_string(),
+                        "type": "subscribe",
+                        "payload": {
+                            "operationName": "UserSetSpeechOptions",
+                            "query": "mutation UserSetSpeechOptions($partialUtterances: Boolean!, $minUtteranceLength: Float!) { userSetSpeechOptions(partialUtterances: $partialUtterances, minUtteranceLength: $minUtteranceLength) }",
+                            "variables": {
+                                "partialUtterances": true,
+                                "minUtteranceLength": 1
+                            },
+                            "extensions": {}
+                        }
+                    })
+                    .to_string(),
+                );
                 for (op_name, query, vars) in [
                     (
                         "UserListSubscription",
@@ -2423,8 +2638,32 @@ async fn handle_graphql_frame(
                 });
             }
         }
+        let mut latest_seen_ts: Option<String> = None;
         for chat in to_emit {
+            // Match JavaScript `Date.prototype.toISOString()` (`...Z` with millisecond precision).
+            latest_seen_ts = Some(
+                chat.timestamp
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            );
             let _ = events_tx.send(BbbEvent::ChatReceived(chat));
+        }
+        if let Some(last_seen_at) = latest_seen_ts {
+            out_frames.push(
+                json!({
+                    "id": Uuid::new_v4().to_string(),
+                    "type": "subscribe",
+                    "payload": {
+                        "operationName": "UpdateChatLastSeen",
+                        "query": "mutation UpdateChatLastSeen($chatId: String, $lastSeenAt: String) { chatSetLastSeen(chatId: $chatId, lastSeenAt: $lastSeenAt) }",
+                        "variables": {
+                            "chatId": "MAIN-PUBLIC-GROUP-CHAT",
+                            "lastSeenAt": last_seen_at,
+                        },
+                        "extensions": {}
+                    }
+                })
+                .to_string(),
+            );
         }
     }
 
@@ -2521,8 +2760,32 @@ async fn handle_graphql_frame(
                 });
             }
         }
+        let mut latest_seen_ts: Option<String> = None;
         for chat in to_emit {
+            // Match JavaScript `Date.prototype.toISOString()` (`...Z` with millisecond precision).
+            latest_seen_ts = Some(
+                chat.timestamp
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            );
             let _ = events_tx.send(BbbEvent::ChatReceived(chat));
+        }
+        if let Some(last_seen_at) = latest_seen_ts {
+            out_frames.push(
+                json!({
+                    "id": Uuid::new_v4().to_string(),
+                    "type": "subscribe",
+                    "payload": {
+                        "operationName": "UpdateChatLastSeen",
+                        "query": "mutation UpdateChatLastSeen($chatId: String, $lastSeenAt: String) { chatSetLastSeen(chatId: $chatId, lastSeenAt: $lastSeenAt) }",
+                        "variables": {
+                            "chatId": "MAIN-PUBLIC-GROUP-CHAT",
+                            "lastSeenAt": last_seen_at,
+                        },
+                        "extensions": {}
+                    }
+                })
+                .to_string(),
+            );
         }
     }
 
@@ -2678,8 +2941,17 @@ async fn handle_graphql_frame(
                     let shared_bg = Arc::clone(shared);
                     let events_bg = events_tx.clone();
                     let pres_id_bg = pres_id;
+                    let svg_referer = format!("{}/html5client/", origin.trim_end_matches('/'));
                     let fetch_handle = tokio::spawn(async move {
-                        let fetched = match http_bg.get(&fetch_url).send().await {
+                        let fetched = match http_bg
+                            .get(&fetch_url)
+                            .header("Referer", &svg_referer)
+                            .header("Sec-Fetch-Site", "same-origin")
+                            .header("Sec-Fetch-Mode", "cors")
+                            .header("Sec-Fetch-Dest", "image")
+                            .send()
+                            .await
+                        {
                             Ok(mut resp) if resp.status().is_success() => {
                                 const MAX_SLIDE_BYTES: usize = 16 * 1024 * 1024;
                                 let mut buf = Vec::with_capacity(32 * 1024);
@@ -3257,6 +3529,7 @@ async fn connect_graphql_ws(
     ws_graphql_url: &str,
     origin: &str,
     session_token: &str,
+    client_session_uuid: &str,
     ws_cookie: Option<&str>,
 ) -> Result<(
     futures_util::stream::SplitSink<GraphQlWsStream, Message>,
@@ -3265,6 +3538,18 @@ async fn connect_graphql_ws(
     let mut req = ws_graphql_url
         .into_client_request()
         .map_err(|e| BbbError::WebSocket(format!("Invalid WS request: {e}")))?;
+    req.headers_mut().insert(
+        "User-Agent",
+        HeaderValue::from_static(BBB_BROWSER_USER_AGENT),
+    );
+    req.headers_mut().insert(
+        "Accept-Language",
+        HeaderValue::from_static(BBB_ACCEPT_LANGUAGE),
+    );
+    req.headers_mut()
+        .insert("Cache-Control", HeaderValue::from_static("no-cache"));
+    req.headers_mut()
+        .insert("Pragma", HeaderValue::from_static("no-cache"));
     req.headers_mut().insert(
         "Sec-WebSocket-Protocol",
         HeaderValue::from_static("graphql-transport-ws"),
@@ -3293,7 +3578,7 @@ async fn connect_graphql_ws(
         "payload": {
             "headers": {
                 "X-Session-Token": session_token,
-                "X-ClientSessionUUID": Uuid::new_v4().to_string(),
+                "X-ClientSessionUUID": client_session_uuid,
                 "X-ClientType": "HTML5",
                 "X-ClientIsMobile": "false",
             }
@@ -3357,13 +3642,24 @@ async fn connect_graphql_ws(
 }
 
 async fn detect_server_version(http: &Client, origin: &str) -> BbbServerVersion {
-    let api_url = format!("{}/bigbluebutton/api", origin.trim_end_matches('/'));
-    let res =
-        tokio::time::timeout(std::time::Duration::from_secs(3), http.get(&api_url).send()).await;
+    let base = origin.trim_end_matches('/');
+    let api_url = format!("{base}/bigbluebutton/api");
+    let referer = format!("{base}/html5client/");
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        http.get(&api_url)
+            .header("Content-Type", "application/json")
+            .header("Referer", &referer)
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Dest", "empty")
+            .send(),
+    )
+    .await;
     if let Ok(Ok(resp)) = res
         && resp.status().is_success()
         && let Ok(body) = resp.text().await
-        && let Some(ver) = BbbServerVersion::parse_api_xml(&body)
+        && let Some(ver) = BbbServerVersion::parse_api_response(&body)
     {
         return ver;
     }

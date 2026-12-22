@@ -727,6 +727,33 @@ impl WebRtcPeer {
                                     }
                                 }
                             }
+                            WebRtcControl::Disconnect { reply } => {
+                                let _ = self.rtc.close();
+                                let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
+                                for _ in 0..32 {
+                                    match self.rtc.poll_output() {
+                                        Ok(Output::Transmit(t)) => {
+                                            if let Some(ref turn) = self.turn_relay
+                                                && t.source == turn.relayed_addr()
+                                            {
+                                                turn.send_to_peer(
+                                                    t.destination,
+                                                    t.contents.to_vec(),
+                                                );
+                                            } else {
+                                                let _ = self
+                                                    .socket
+                                                    .send_to(&t.contents, t.destination)
+                                                    .await;
+                                            }
+                                        }
+                                        Ok(Output::Timeout(_)) | Err(_) => break,
+                                        Ok(Output::Event(_)) => {}
+                                    }
+                                }
+                                let _ = reply.send(());
+                                break;
+                            }
                         }
                     }
                     Some(sample) = outbound_rx.recv() => {

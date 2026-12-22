@@ -699,14 +699,28 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                     2 => conflux_core::WhiteboardColor::BLACK,
                     _ => conflux_core::WhiteboardColor::RED,
                 };
-                static WB_STROKE_SEQ: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(1);
-                let stroke_seq = WB_STROKE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Standard tldraw-compatible 21-character shape ID (`shape:<21 chars>`).
+                let shape_id = {
+                    use std::hash::{BuildHasher, Hasher};
+                    const ALPHABET: &[u8] =
+                        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+                    let mut out = String::with_capacity(27);
+                    out.push_str("shape:");
+                    let mut acc: u128 = 0;
+                    for _ in 0..2 {
+                        let h = std::collections::hash_map::RandomState::new()
+                            .build_hasher()
+                            .finish();
+                        acc = (acc << 64) | u128::from(h);
+                    }
+                    for _ in 0..21 {
+                        out.push(ALPHABET[(acc & 63) as usize] as char);
+                        acc >>= 6;
+                    }
+                    out
+                };
                 let shape = conflux_core::WhiteboardShape {
-                    id: format!(
-                        "shape:conflux-{}-{stroke_seq}",
-                        chrono::Utc::now().timestamp_millis()
-                    ),
+                    id: shape_id,
                     color,
                     stroke_width: 3.5,
                     kind: conflux_core::WhiteboardShapeKind::Polyline { points },

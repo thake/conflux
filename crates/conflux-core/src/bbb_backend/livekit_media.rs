@@ -7,13 +7,18 @@ impl BbbBackend {
     ) -> CoreResult<ConferenceMediaBridge> {
         let session = self.connect_livekit(bind_addr).await?;
         let mut lk_events = session.client.subscribe();
-        let self_uid = self
-            .client
-            .self_user_id()
-            .await
-            .unwrap_or_else(|| "conflux".into());
-        let cam_stream_name = format!("{self_uid}_conflux_cam_1");
-        let screen_stream_name = format!("{self_uid}_conflux_screen_1");
+        let self_uid =
+            self.client.self_user_id().await.unwrap_or_else(|| {
+                format!("w_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+            });
+        let client_session_uuid = self.client.client_session_uuid().await;
+        let device_hash = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let cam_stream_name = format!("{self_uid}_{client_session_uuid}_{device_hash}");
+        let screen_stream_name = format!("{self_uid}_{client_session_uuid}_screen");
         let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
         let _ = session
             .publish_audio_and_video(&cam_stream_name, cam_w as u32, cam_h as u32, bind_addr)

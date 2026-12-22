@@ -159,10 +159,70 @@ pub struct BbbServerVersion {
     pub api_version: Option<String>,
     pub plugin_sdk_version: Option<String>,
     pub graphql_ws_url: Option<String>,
+    pub graphql_api_url: Option<String>,
     pub generation: BbbGeneration,
 }
 
 impl BbbServerVersion {
+    /// Parses either the JSON (`{"response": ...}`, returned when `Content-Type: application/json`
+    /// is sent like official BBB HTML5 `BBBWeb.index()`) or XML (`<response>...`) body of
+    /// `GET /bigbluebutton/api`.
+    pub fn parse_api_response(body: &str) -> Option<Self> {
+        let trimmed = body.trim_start();
+        if trimmed.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        {
+            let r = val.get("response").unwrap_or(&val);
+            let rc = r.get("returncode").and_then(Value::as_str)?;
+            if !rc.eq_ignore_ascii_case("SUCCESS") {
+                return None;
+            }
+            let get_str = |k: &str| {
+                r.get(k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let raw_version = get_str("bbbVersion");
+            let api_version = get_str("apiVersion").or_else(|| get_str("version"));
+            let plugin_sdk_version = get_str("html5PluginSdkVersion");
+            let graphql_ws_url = get_str("graphqlWebsocketUrl");
+            let graphql_api_url = get_str("graphqlApiUrl");
+            let mut info = Self {
+                major: None,
+                minor: None,
+                patch: None,
+                raw_version: raw_version.clone(),
+                api_version,
+                plugin_sdk_version: plugin_sdk_version.clone(),
+                graphql_ws_url: graphql_ws_url.clone(),
+                graphql_api_url,
+                generation: BbbGeneration::Unknown,
+            };
+            if let Some(ref v) = raw_version {
+                info.refine_from_server_string(v);
+            }
+            if info.generation == BbbGeneration::Unknown {
+                if let Some(ref sdk) = plugin_sdk_version
+                    && let Some((sdk_major, _, _)) = parse_semver_triple(sdk)
+                    && sdk_major >= 1
+                {
+                    info.generation = BbbGeneration::V4;
+                    info.major = Some(4);
+                } else if graphql_ws_url.is_some() {
+                    info.generation = BbbGeneration::V3;
+                    info.major = Some(3);
+                } else if info.api_version.is_some() {
+                    info.generation = BbbGeneration::Legacy2x;
+                    info.major = Some(2);
+                }
+            }
+            return Some(info);
+        }
+        Self::parse_api_xml(body)
+    }
+
     /// Parses `<response>` XML returned by `GET /bigbluebutton/api`.
     pub fn parse_api_xml(xml: &str) -> Option<Self> {
         let rc = extract_xml_tag(xml, "returncode")?;
@@ -176,6 +236,7 @@ impl BbbServerVersion {
         let plugin_sdk_version =
             extract_xml_tag(xml, "html5PluginSdkVersion").filter(|s| !s.is_empty());
         let graphql_ws_url = extract_xml_tag(xml, "graphqlWebsocketUrl").filter(|s| !s.is_empty());
+        let graphql_api_url = extract_xml_tag(xml, "graphqlApiUrl").filter(|s| !s.is_empty());
 
         let mut info = Self {
             major: None,
@@ -185,6 +246,7 @@ impl BbbServerVersion {
             api_version,
             plugin_sdk_version: plugin_sdk_version.clone(),
             graphql_ws_url: graphql_ws_url.clone(),
+            graphql_api_url,
             generation: BbbGeneration::Unknown,
         };
 

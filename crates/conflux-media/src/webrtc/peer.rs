@@ -261,12 +261,13 @@ impl WebRtcPeer {
         } else {
             None
         };
+        let screen_stream_id = uuid::Uuid::new_v4().to_string();
         let screen_audio_mid = if cfg.screen_audio {
             Some(change.add_media(
                 MediaKind::Audio,
                 dir,
-                Some("conflux-screen-stream".to_string()),
-                Some("conflux-screen-audio-track".to_string()),
+                Some(screen_stream_id.clone()),
+                Some(uuid::Uuid::new_v4().to_string()),
                 None,
             ))
         } else {
@@ -300,8 +301,8 @@ impl WebRtcPeer {
             Some(change.add_media(
                 MediaKind::Video,
                 sdir,
-                Some("conflux-screen-stream".to_string()),
-                Some("conflux-screen-track".to_string()),
+                Some(screen_stream_id),
+                Some(uuid::Uuid::new_v4().to_string()),
                 None,
             ))
         } else {

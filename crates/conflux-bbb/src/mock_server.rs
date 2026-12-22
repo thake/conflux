@@ -1030,6 +1030,30 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                                 "type": "next",
                                 "payload": { "data": { "chatSetTyping": true } }
                             }).to_string().into())).await;
+                        } else if query.contains("userSetListenOnlyInput") {
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "userSetListenOnlyInput": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("userSetSpeechOptions") {
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "userSetSpeechOptions": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("userSetConnectionAlive") {
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "userSetConnectionAlive": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("chatSetLastSeen") {
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "chatSetLastSeen": true } }
+                            }).to_string().into())).await;
                         } else if query.contains("userSetPresenter") {
                             let _ = sink.send(Message::Text(json!({
                                 "id": id,
