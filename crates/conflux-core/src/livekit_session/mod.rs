@@ -86,11 +86,25 @@ pub struct LiveKitSession {
 }
 
 impl LiveKitSession {
-    /// Connects to a LiveKit RTC endpoint and starts the background Subscriber/Trickle ICE loop.
+    /// Connects to a LiveKit RTC endpoint with `auto_subscribe = true` and starts the background
+    /// Subscriber/Trickle ICE loop.
     pub async fn connect(ws_url: &str, token: &str, bind_addr: SocketAddr) -> CoreResult<Self> {
-        let (lk_client, join_info, mut rx) = LiveKitClient::connect_with_events(ws_url, token)
-            .await
-            .map_err(|e| CoreError::Media(e.to_string()))?;
+        Self::connect_with_options(ws_url, token, bind_addr, true).await
+    }
+
+    /// Connects to a LiveKit RTC endpoint with explicit `auto_subscribe` control (`false` matches
+    /// official BBB 4.0 selective track subscription via `UpdateSubscription`) and starts the
+    /// background Subscriber/Trickle ICE loop.
+    pub async fn connect_with_options(
+        ws_url: &str,
+        token: &str,
+        bind_addr: SocketAddr,
+        auto_subscribe: bool,
+    ) -> CoreResult<Self> {
+        let (lk_client, join_info, mut rx) =
+            LiveKitClient::connect_with_options(ws_url, token, auto_subscribe)
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?;
         let client = Arc::new(lk_client);
         let subscriber: Arc<Mutex<Option<WebRtcHandle>>> = Arc::new(Mutex::new(None));
         let sub_fwd_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
@@ -123,16 +137,21 @@ impl LiveKitSession {
         let muted_video_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let active_video_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let active_audio_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let mut initial_sub_requests: Vec<(String, Vec<String>)> = Vec::new();
+        let subscribed_remote_tracks: Arc<Mutex<HashSet<String>>> =
+            Arc::new(Mutex::new(HashSet::new()));
         {
             let mut tl = track_labels.write().await;
             let mut pl = participant_labels.write().await;
             let mut pvt = participant_video_tracks.lock().await;
             let mut pat = participant_audio_tracks.lock().await;
+            let mut sub_set = subscribed_remote_tracks.lock().await;
             for p in &join_info.other_participants {
                 let display_lbl = effective_participant_label(&p.name, &p.identity, &p.sid);
                 pl.insert(p.sid.clone(), display_lbl.clone());
                 let v_entry = pvt.entry(p.sid.clone()).or_default();
                 let a_entry = pat.entry(p.sid.clone()).or_default();
+                let mut to_sub = Vec::new();
                 for t in &p.tracks {
                     let lbl = if t.source == LiveKitTrackSource::ScreenShare {
                         format!("{display_lbl} (Screen Share)")
@@ -149,8 +168,17 @@ impl LiveKitSession {
                         }
                         _ => {}
                     }
+                    if !auto_subscribe && !t.sid.is_empty() && sub_set.insert(t.sid.clone()) {
+                        to_sub.push(t.sid.clone());
+                    }
+                }
+                if !to_sub.is_empty() {
+                    initial_sub_requests.push((p.sid.clone(), to_sub));
                 }
             }
+        }
+        for (psid, sids) in initial_sub_requests {
+            let _ = client.update_subscription(&psid, sids, true).await;
         }
 
         let client_bg = Arc::clone(&client);
@@ -174,6 +202,8 @@ impl LiveKitSession {
         let muted_mids_bg = Arc::clone(&muted_video_mids);
         let active_mids_bg = Arc::clone(&active_video_mids);
         let active_audio_bg = Arc::clone(&active_audio_mids);
+        let sub_tracks_bg = Arc::clone(&subscribed_remote_tracks);
+        let local_sid_bg = join_info.local_sid.clone();
         let signal_task = tokio::spawn(async move {
             loop {
                 let ev = match rx.recv().await {
@@ -188,6 +218,8 @@ impl LiveKitSession {
                     LiveKitEvent::ParticipantUpdated(p) => {
                         let mut video_ended_to_emit: Vec<String> = Vec::new();
                         let mut audio_ended_to_emit: Vec<String> = Vec::new();
+                        let mut newly_published_remote: Vec<String> = Vec::new();
+                        let is_remote = p.sid != local_sid_bg;
                         {
                             let mut tl = track_labels_bg.write().await;
                             let mut pl = participant_labels_bg.write().await;
@@ -200,6 +232,7 @@ impl LiveKitSession {
                             let mut muted_mids = muted_mids_bg.lock().await;
                             let mut active_v = active_mids_bg.lock().await;
                             let mut active_a = active_audio_bg.lock().await;
+                            let mut sub_set = sub_tracks_bg.lock().await;
                             let mut current_video_sids = HashSet::new();
                             let mut current_audio_sids = HashSet::new();
                             let display_lbl =
@@ -214,6 +247,13 @@ impl LiveKitSession {
                                 tl.insert(t.sid.clone(), lbl.clone());
                                 if let Some(mid) = t2m.get(&t.sid) {
                                     ml.insert(mid.clone(), lbl);
+                                }
+                                if !auto_subscribe
+                                    && is_remote
+                                    && !t.sid.is_empty()
+                                    && sub_set.insert(t.sid.clone())
+                                {
+                                    newly_published_remote.push(t.sid.clone());
                                 }
                                 match t.kind {
                                     LiveKitTrackKind::Video => {
@@ -238,6 +278,7 @@ impl LiveKitSession {
                                 pvt.insert(p.sid.clone(), current_video_sids.clone())
                             {
                                 for removed_sid in prev_sids.difference(&current_video_sids) {
+                                    sub_set.remove(removed_sid);
                                     tl.remove(removed_sid);
                                     if let Some(mid) = t2m.remove(removed_sid) {
                                         active_v.remove(&mid);
@@ -253,6 +294,7 @@ impl LiveKitSession {
                                 pat.insert(p.sid.clone(), current_audio_sids.clone())
                             {
                                 for removed_sid in prev_audio_sids.difference(&current_audio_sids) {
+                                    sub_set.remove(removed_sid);
                                     tl.remove(removed_sid);
                                     if let Some(mid) = t2m.remove(removed_sid) {
                                         active_a.remove(&mid);
@@ -269,6 +311,11 @@ impl LiveKitSession {
                         for mid in audio_ended_to_emit {
                             let _ = inbound_tx_bg.send(WebRtcInboundSample::audio_ended(mid));
                         }
+                        if !newly_published_remote.is_empty() {
+                            let _ = client_bg
+                                .update_subscription(&p.sid, newly_published_remote, true)
+                                .await;
+                        }
                     }
                     LiveKitEvent::ParticipantLeft { sid } => {
                         let mut video_ended_to_emit: Vec<String> = Vec::new();
@@ -284,8 +331,10 @@ impl LiveKitSession {
                             let mut muted_mids = muted_mids_bg.lock().await;
                             let mut active_v = active_mids_bg.lock().await;
                             let mut active_a = active_audio_bg.lock().await;
+                            let mut sub_set = sub_tracks_bg.lock().await;
                             if let Some(sids) = pvt.remove(&sid) {
                                 for track_sid in sids {
+                                    sub_set.remove(&track_sid);
                                     tl.remove(&track_sid);
                                     if let Some(mid) = t2m.remove(&track_sid) {
                                         active_v.remove(&mid);
@@ -299,6 +348,7 @@ impl LiveKitSession {
                             }
                             if let Some(audio_sids) = pat.remove(&sid) {
                                 for track_sid in audio_sids {
+                                    sub_set.remove(&track_sid);
                                     tl.remove(&track_sid);
                                     if let Some(mid) = t2m.remove(&track_sid) {
                                         active_a.remove(&mid);
@@ -635,6 +685,7 @@ impl LiveKitSession {
                             mid_to_track_bg.lock().await.clear();
                             desired_vp_bg.lock().await.clear();
                             muted_mids_bg.lock().await.clear();
+                            sub_tracks_bg.lock().await.clear();
                             for mid in stale_v {
                                 let _ = inbound_tx_bg.send(WebRtcInboundSample::video_ended(mid));
                             }

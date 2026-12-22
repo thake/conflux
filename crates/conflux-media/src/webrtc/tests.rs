@@ -1694,3 +1694,120 @@ async fn webrtc_e2ee_sframe_encrypts_vp8_and_opus_and_rejects_wrong_key() {
         "Wrong E2EE key must record decrypt_failures"
     );
 }
+
+#[tokio::test]
+async fn audio_rtp_timestamps_start_nonzero_and_advance_across_mute_silence_gap() {
+    use str0m::net::{Protocol, Receive};
+    use str0m::{Candidate, Event, Input, Output, Rtc};
+
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let (mut offerer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+        audio: true,
+        video: false,
+        direction: WebRtcDirection::SendOnly,
+        bind_addr: loopback,
+        opus_vp8_only: true,
+        ..Default::default()
+    })
+    .await
+    .expect("create SendOnly audio WebRTC offerer");
+
+    let rx_sock = tokio::net::UdpSocket::bind(loopback).await.unwrap();
+    let rx_addr = rx_sock.local_addr().unwrap();
+    let mut rx_rtc = Rtc::builder().build(Instant::now());
+    rx_rtc.add_local_candidate(Candidate::host(rx_addr, Protocol::Udp).unwrap());
+    let sdp_offer = str0m::change::SdpOffer::from_sdp_string(&offer_sdp).unwrap();
+    let sdp_answer = rx_rtc.sdp_api().accept_offer(sdp_offer).unwrap();
+    offerer
+        .apply_answer(&sdp_answer.to_sdp_string())
+        .expect("apply answer");
+    let handle = offerer.start();
+
+    let rx_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 2048];
+        let mut audio_timestamps: Vec<u64> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline && audio_timestamps.len() < 5 {
+            let next_timeout = loop {
+                match rx_rtc.poll_output().unwrap() {
+                    Output::Timeout(t) => break t,
+                    Output::Transmit(tx) => {
+                        let _ = rx_sock.send_to(&tx.contents, tx.destination).await;
+                    }
+                    Output::Event(Event::MediaData(data)) => {
+                        audio_timestamps.push(data.time.numer());
+                    }
+                    Output::Event(_) => {}
+                }
+            };
+            let wait = next_timeout
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(25));
+            match tokio::time::timeout(wait, rx_sock.recv_from(&mut buf)).await {
+                Ok(Ok((n, src))) => {
+                    let recv = Receive::new(Protocol::Udp, src, rx_addr, &buf[..n]).unwrap();
+                    let _ = rx_rtc.handle_input(Input::Receive(Instant::now(), recv));
+                }
+                _ => {
+                    let _ = rx_rtc.handle_input(Input::Timeout(Instant::now()));
+                }
+            }
+        }
+        audio_timestamps
+    });
+
+    // Wait for DTLS-SRTP connection
+    let conn_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while !handle.is_connected() && tokio::time::Instant::now() < conn_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(handle.is_connected(), "audio peer must connect");
+
+    // 1. Send 3 contiguous 20 ms Opus packets before mute
+    for _ in 0..3 {
+        handle
+            .outbound_tx
+            .send(WebRtcOutboundSample::audio(
+                vec![0xFC, 0xFF, 0xFE, 0x10, 0x20],
+                20,
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 2. Simulate microphone mute silence gap (450 ms with 0 audio packets)
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    // 3. Resume sending 2 Opus packets after unmute
+    for _ in 0..2 {
+        handle
+            .outbound_tx
+            .send(WebRtcOutboundSample::audio(
+                vec![0xFC, 0xFF, 0xFE, 0x30, 0x40],
+                20,
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let timestamps = rx_task.await.unwrap();
+    handle.stop();
+
+    assert!(
+        timestamps.len() >= 5,
+        "expected >=5 audio RTP packets, got {}",
+        timestamps.len()
+    );
+    assert_ne!(
+        timestamps[0], 0,
+        "RFC 3550 §5.1: initial audio RTP timestamp must be randomized non-zero (got 0)"
+    );
+    // The 3rd -> 4th packet spans a 450 ms mute gap (~21,600 ticks at 48 kHz).
+    let mute_gap_ticks = timestamps[3].wrapping_sub(timestamps[2]);
+    assert!(
+        mute_gap_ticks >= 14_000,
+        "Audio RTP timestamp must advance across mute silence gap to keep RTCP SRs monotonic (expected >=14000 ticks for ~450ms at 48kHz, got {mute_gap_ticks}; all={timestamps:?})"
+    );
+}

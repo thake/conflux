@@ -62,11 +62,13 @@ impl WebRtcPeer {
 
         let task = tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
-            let mut audio_ts: u64 = 0;
-            let mut screen_audio_ts: u64 = 0;
+            let mut audio_clock = RtpTimestampClock::new_randomized(48_000);
+            let mut screen_audio_clock = RtpTimestampClock::new_randomized(48_000);
+            let video_base_ts = random_initial_rtp_timestamp(90_000);
             let mut video_ts_by_rid: std::collections::HashMap<Option<Rid>, u64> =
                 std::collections::HashMap::new();
-            let mut screen_video_ts: u64 = 0;
+            let screen_video_base_ts = random_initial_rtp_timestamp(90_000);
+            let mut screen_video_ts: u64 = screen_video_base_ts;
             let mut vp8_state_by_rid: std::collections::HashMap<Option<Rid>, (u16, u64)> =
                 std::collections::HashMap::new();
             let mut screen_vp8_picture_id: u16 = 0;
@@ -824,22 +826,24 @@ impl WebRtcPeer {
                                 None
                             };
 
+                            let now_sample = Instant::now();
                             let (clock_hz, ts) = match sample.kind {
-                                WebRtcMediaKind::Audio => {
-                                    let t = audio_ts;
-                                    audio_ts = audio_ts.wrapping_add((sample.duration_ms as u64) * 48);
-                                    (48_000u32, t)
-                                }
-                                WebRtcMediaKind::ScreenAudio => {
-                                    let t = screen_audio_ts;
-                                    screen_audio_ts = screen_audio_ts
-                                        .wrapping_add((sample.duration_ms as u64) * 48);
-                                    (48_000u32, t)
-                                }
+                                WebRtcMediaKind::Audio => (
+                                    48_000u32,
+                                    audio_clock.next_timestamp(now_sample, sample.duration_ms),
+                                ),
+                                WebRtcMediaKind::ScreenAudio => (
+                                    48_000u32,
+                                    screen_audio_clock
+                                        .next_timestamp(now_sample, sample.duration_ms),
+                                ),
                                 WebRtcMediaKind::Video => {
-                                    let entry = video_ts_by_rid.entry(effective_rid).or_insert(0);
+                                    let entry = video_ts_by_rid
+                                        .entry(effective_rid)
+                                        .or_insert(video_base_ts);
                                     let t = if let Some(pts_90k) = sample.rtp_pts_90k {
-                                        let next = pts_90k.max(*entry);
+                                        let shifted = video_base_ts.wrapping_add(pts_90k);
+                                        let next = shifted.max(*entry);
                                         *entry = next.wrapping_add(1);
                                         next
                                     } else {
@@ -852,7 +856,8 @@ impl WebRtcPeer {
                                 }
                                 WebRtcMediaKind::ScreenVideo => {
                                     let t = if let Some(pts_90k) = sample.rtp_pts_90k {
-                                        let next = pts_90k.max(screen_video_ts);
+                                        let shifted = screen_video_base_ts.wrapping_add(pts_90k);
+                                        let next = shifted.max(screen_video_ts);
                                         screen_video_ts = next.wrapping_add(1);
                                         next
                                     } else {
@@ -1151,5 +1156,56 @@ impl WebRtcPeer {
             negotiated_simulcast_rx,
             task,
         }
+    }
+}
+
+/// Generates a randomized non-zero initial RTP timestamp per RFC 3550 §5.1 using OS-seeded entropy.
+fn random_initial_rtp_timestamp(min_floor: u64) -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(min_floor);
+    let raw = (h.finish() as u32 & 0x7FFF_FFFF) as u64;
+    raw.max(min_floor)
+}
+
+/// Monotonic RTP sample clock that advances smoothly by exact frame durations during contiguous
+/// capture and catches up to wall-clock elapsed time after mute/DTX silence gaps so `str0m`'s
+/// RTCP Sender Report NTP↔RTP mapping never jumps backwards on unmute.
+struct RtpTimestampClock {
+    clock_hz: u64,
+    next_ts: u64,
+    last_sent_at: Option<Instant>,
+    last_duration_ms: u32,
+}
+
+impl RtpTimestampClock {
+    fn new_randomized(clock_hz: u64) -> Self {
+        Self {
+            clock_hz,
+            next_ts: random_initial_rtp_timestamp(clock_hz),
+            last_sent_at: None,
+            last_duration_ms: 0,
+        }
+    }
+
+    fn next_timestamp(&mut self, now: Instant, duration_ms: u32) -> u64 {
+        let dur_ticks = (duration_ms as u64).saturating_mul(self.clock_hz) / 1000;
+        if let Some(prev_at) = self.last_sent_at {
+            let elapsed = now.saturating_duration_since(prev_at);
+            let gap_threshold_ms = ((self.last_duration_ms.max(20) as u64) * 4).max(200);
+            if elapsed.as_millis() as u64 > gap_threshold_ms {
+                let elapsed_ticks = (elapsed.as_secs_f64() * self.clock_hz as f64).round() as u64;
+                let prev_dur_ticks =
+                    (self.last_duration_ms as u64).saturating_mul(self.clock_hz) / 1000;
+                let extra_ticks = elapsed_ticks.saturating_sub(prev_dur_ticks);
+                self.next_ts = self.next_ts.wrapping_add(extra_ticks);
+            }
+        }
+        let ts = self.next_ts;
+        self.next_ts = self.next_ts.wrapping_add(dur_ticks.max(1));
+        self.last_sent_at = Some(now);
+        self.last_duration_ms = duration_ms;
+        ts
     }
 }

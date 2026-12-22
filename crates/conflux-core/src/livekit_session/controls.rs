@@ -282,6 +282,22 @@ impl LiveKitSession {
             .is_some_and(WebRtcHandle::is_connected)
     }
 
+    /// Waits up to `timeout` for the Subscriber PeerConnection to finish ICE+DTLS connection
+    /// (which makes LiveKit transition the participant to `ACTIVE` and fire `participant_joined`
+    /// BEFORE local tracks are published, matching official LiveKit JS SDK `subscriber_primary`).
+    pub async fn wait_until_subscriber_connected(&self, timeout: std::time::Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.subscriber_connected().await {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
     /// Returns whether the Subscriber `str0m` PeerConnection has been initialized from a LiveKit Offer.
     pub async fn has_subscriber(&self) -> bool {
         self.subscriber.lock().await.is_some()

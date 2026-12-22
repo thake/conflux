@@ -70,11 +70,39 @@ impl Default for LiveKitMockConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct RecordedWsUpgrade {
+    pub query: String,
+    pub user_agent: Option<String>,
+    pub origin: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordedAddTrack {
+    pub cid: String,
+    pub name: String,
+    pub kind: i32,
+    pub source: i32,
+    pub disable_dtx: bool,
+    pub audio_features: Vec<i32>,
+    pub layer_count: usize,
+    pub stream: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordedSubscription {
+    pub track_sids: Vec<String>,
+    pub subscribe: bool,
+}
+
 struct MockShared {
     cfg: LiveKitMockConfig,
     connections: AtomicUsize,
     received_offers: tokio::sync::Mutex<Vec<String>>,
     received_track_settings: tokio::sync::Mutex<Vec<crate::LiveKitTrackSettings>>,
+    recorded_upgrades: tokio::sync::Mutex<Vec<RecordedWsUpgrade>>,
+    recorded_add_tracks: tokio::sync::Mutex<Vec<RecordedAddTrack>>,
+    recorded_subscriptions: tokio::sync::Mutex<Vec<RecordedSubscription>>,
 }
 
 pub struct LiveKitMockServer {
@@ -104,6 +132,18 @@ impl LiveKitMockServer {
         self.shared.received_track_settings.lock().await.clone()
     }
 
+    pub async fn recorded_upgrades(&self) -> Vec<RecordedWsUpgrade> {
+        self.shared.recorded_upgrades.lock().await.clone()
+    }
+
+    pub async fn recorded_add_tracks(&self) -> Vec<RecordedAddTrack> {
+        self.shared.recorded_add_tracks.lock().await.clone()
+    }
+
+    pub async fn recorded_subscriptions(&self) -> Vec<RecordedSubscription> {
+        self.shared.recorded_subscriptions.lock().await.clone()
+    }
+
     pub fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -128,6 +168,9 @@ pub async fn start_livekit_mock_server(
         connections: AtomicUsize::new(0),
         received_offers: tokio::sync::Mutex::new(Vec::new()),
         received_track_settings: tokio::sync::Mutex::new(Vec::new()),
+        recorded_upgrades: tokio::sync::Mutex::new(Vec::new()),
+        recorded_add_tracks: tokio::sync::Mutex::new(Vec::new()),
+        recorded_subscriptions: tokio::sync::Mutex::new(Vec::new()),
     });
     let app = Router::new()
         .route("/rtc", get(livekit_rtc_ws))
@@ -157,8 +200,20 @@ pub async fn start_livekit_mock_server(
 async fn livekit_rtc_ws(
     ws: WebSocketUpgrade,
     uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
     State(shared): State<Arc<MockShared>>,
 ) -> impl IntoResponse {
+    shared.recorded_upgrades.lock().await.push(RecordedWsUpgrade {
+        query: uri.query().unwrap_or("").to_string(),
+        user_agent: headers
+            .get(axum::http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        origin: headers
+            .get(axum::http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+    });
     if shared.cfg.reject_reconnect_resume && uri.query().is_some_and(|q| q.contains("reconnect=1"))
     {
         return axum::http::StatusCode::GONE.into_response();
@@ -342,6 +397,17 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
                     .await;
             }
             lk::signal_request::Message::AddTrack(add) => {
+                #[allow(deprecated)]
+                shared.recorded_add_tracks.lock().await.push(RecordedAddTrack {
+                    cid: add.cid.clone(),
+                    name: add.name.clone(),
+                    kind: add.r#type,
+                    source: add.source,
+                    disable_dtx: add.disable_dtx,
+                    audio_features: add.audio_features.clone(),
+                    layer_count: add.layers.len(),
+                    stream: add.stream.clone(),
+                });
                 track_seq += 1;
                 let sid = format!("TR_mock_{track_seq}");
                 if add.source == lk::TrackSource::Microphone as i32 {
@@ -460,6 +526,16 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
                         quality: crate::LiveKitVideoQuality::from_proto(ts.quality),
                         fps: ts.fps,
                         priority: ts.priority,
+                    });
+            }
+            lk::signal_request::Message::Subscription(sub) => {
+                shared
+                    .recorded_subscriptions
+                    .lock()
+                    .await
+                    .push(RecordedSubscription {
+                        track_sids: sub.track_sids,
+                        subscribe: sub.subscribe,
                     });
             }
             lk::signal_request::Message::Leave(_) => break,

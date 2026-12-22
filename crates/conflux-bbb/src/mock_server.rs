@@ -105,6 +105,10 @@ struct MockRoomState {
     change_tx: broadcast::Sender<()>,
     drop_ws_tx: broadcast::Sender<()>,
     livekit_conn_count: usize,
+    subscribed_ops: Vec<String>,
+    chat_last_seen_calls: Vec<String>,
+    stuns_requests: usize,
+    livekit_head_probes: usize,
 }
 
 pub struct RunningBbbMockServer {
@@ -129,6 +133,22 @@ impl RunningBbbMockServer {
 
     pub async fn received_offers(&self) -> Vec<String> {
         self.state.read().await.received_offers.clone()
+    }
+
+    pub async fn subscribed_ops(&self) -> Vec<String> {
+        self.state.read().await.subscribed_ops.clone()
+    }
+
+    pub async fn chat_last_seen_calls(&self) -> Vec<String> {
+        self.state.read().await.chat_last_seen_calls.clone()
+    }
+
+    pub async fn stuns_requests(&self) -> usize {
+        self.state.read().await.stuns_requests
+    }
+
+    pub async fn livekit_head_probes(&self) -> usize {
+        self.state.read().await.livekit_head_probes
     }
 
     /// Simulates a sudden server/network interrupt by dropping active GraphQL WebSocket connections.
@@ -162,11 +182,17 @@ pub async fn start_bbb_mock_server(
         change_tx,
         drop_ws_tx,
         livekit_conn_count: 0,
+        subscribed_ops: Vec::new(),
+        chat_last_seen_calls: Vec::new(),
+        stuns_requests: 0,
+        livekit_head_probes: 0,
     }));
 
     let app = Router::new()
         .route("/bigbluebutton/api", get(serve_bbb_api_xml))
         .route("/bigbluebutton/api/stuns", get(serve_bbb_stuns_json))
+        .route("/livekit", axum::routing::head(serve_livekit_head))
+        .route("/livekit/", axum::routing::head(serve_livekit_head))
         .route("/b/{slug}", get(greenlight_redirect))
         .route("/rooms/{slug}/join", get(|| async { "Greenlight v3 Room" }))
         .route("/api/v1/rooms/{slug}/join.json", post(greenlight_v3_join))
@@ -209,9 +235,17 @@ async fn serve_bbb_api_xml(State(state): State<Arc<RwLock<MockRoomState>>>) -> i
     ([(header::CONTENT_TYPE, "application/xml")], xml)
 }
 
+async fn serve_livekit_head(
+    State(state): State<Arc<RwLock<MockRoomState>>>,
+) -> impl IntoResponse {
+    state.write().await.livekit_head_probes += 1;
+    axum::http::StatusCode::OK
+}
+
 async fn serve_bbb_stuns_json(
     State(state): State<Arc<RwLock<MockRoomState>>>,
 ) -> impl IntoResponse {
+    state.write().await.stuns_requests += 1;
     let s = state.read().await;
     let turn_arr: Vec<Value> = s
         .config
@@ -910,7 +944,11 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                         let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue; };
                         let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                         let query = v.pointer("/payload/query").and_then(Value::as_str).unwrap_or("");
+                        let op_name = v.pointer("/payload/operationName").and_then(Value::as_str).unwrap_or("");
                         let vars = v.pointer("/payload/variables").cloned().unwrap_or(json!({}));
+                        if !op_name.is_empty() {
+                            state.write().await.subscribed_ops.push(op_name.to_string());
+                        }
 
                         if query.contains("livekitRooms") {
                             if cfg.mode == BbbMockServerMode::V4LiveKit {
@@ -1049,6 +1087,9 @@ async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState>>) {
                                 "payload": { "data": { "userSetConnectionAlive": true } }
                             }).to_string().into())).await;
                         } else if query.contains("chatSetLastSeen") {
+                            if let Some(ts) = vars.get("lastSeenAt").and_then(Value::as_str) {
+                                state.write().await.chat_last_seen_calls.push(ts.to_string());
+                            }
                             let _ = sink.send(Message::Text(json!({
                                 "id": id,
                                 "type": "next",

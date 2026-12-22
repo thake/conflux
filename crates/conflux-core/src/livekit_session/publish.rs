@@ -30,13 +30,9 @@ impl LiveKitSession {
         height: u32,
         bind_addr: SocketAddr,
     ) -> CoreResult<(LiveKitTrackInfo, LiveKitTrackInfo)> {
-        let audio_cid = format!("conflux-mic-{}", uuid::Uuid::new_v4());
-        let video_prefix = if video_source == LiveKitTrackSource::ScreenShare {
-            "conflux-screen"
-        } else {
-            "conflux-cam"
-        };
-        let video_cid = format!("{video_prefix}-{}", uuid::Uuid::new_v4());
+        let audio_cid = uuid::Uuid::new_v4().to_string();
+        let video_cid = uuid::Uuid::new_v4().to_string();
+        let av_stream_id = uuid::Uuid::new_v4().to_string();
         let mut events = self.client.subscribe();
 
         let audio_track = self
@@ -106,9 +102,9 @@ impl LiveKitSession {
             screen_video_direction: None,
             direction: WebRtcDirection::SendOnly,
             bind_addr,
-            audio_stream_id: Some("conflux-av-stream".into()),
+            audio_stream_id: Some(av_stream_id.clone()),
             audio_track_id: Some(audio_cid.clone()),
-            video_stream_id: Some("conflux-av-stream".into()),
+            video_stream_id: Some(av_stream_id),
             video_track_id: Some(video_cid.clone()),
             opus_vp8_only: false,
             video_codec_policy: WebRtcVideoCodecPolicy::Auto,
@@ -236,7 +232,8 @@ impl LiveKitSession {
             return Ok(existing_info);
         }
 
-        let video_cid = format!("conflux-screen-{}", uuid::Uuid::new_v4());
+        let video_cid = uuid::Uuid::new_v4().to_string();
+        let screen_stream_id = uuid::Uuid::new_v4().to_string();
         let mut events = self.client.subscribe();
 
         let video_track = self
@@ -258,7 +255,7 @@ impl LiveKitSession {
                 .as_ref()
                 .ok_or_else(|| CoreError::Media("No active LiveKit Publisher PC".into()))?;
             handle
-                .add_video_track("conflux-screen-stream", &video_cid)
+                .add_video_track(&screen_stream_id, &video_cid)
                 .await
                 .map_err(|e| CoreError::Media(e.to_string()))?
         };
@@ -318,7 +315,8 @@ impl LiveKitSession {
             return Ok(existing_info);
         }
 
-        let audio_cid = format!("conflux-screen-audio-{}", uuid::Uuid::new_v4());
+        let audio_cid = uuid::Uuid::new_v4().to_string();
+        let screen_audio_stream_id = uuid::Uuid::new_v4().to_string();
         let mut events = self.client.subscribe();
 
         let audio_track = self
@@ -340,7 +338,7 @@ impl LiveKitSession {
                 .as_ref()
                 .ok_or_else(|| CoreError::Media("No active LiveKit Publisher PC".into()))?;
             handle
-                .add_audio_track("conflux-screen-stream", &audio_cid)
+                .add_audio_track(&screen_audio_stream_id, &audio_cid)
                 .await
                 .map_err(|e| CoreError::Media(e.to_string()))?
         };
@@ -497,10 +495,10 @@ impl LiveKitSession {
         }
         self.outbound_pump.swap_sink(None);
         if let Some(handle) = self.publisher.lock().await.take() {
-            handle.stop();
+            handle.stop_graceful().await;
         }
         if let Some(handle) = self.subscriber.lock().await.take() {
-            handle.stop();
+            handle.stop_graceful().await;
         }
         let _ = self.client.leave().await;
     }

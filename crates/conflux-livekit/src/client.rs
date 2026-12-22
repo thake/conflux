@@ -14,8 +14,44 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tracing::{debug, info, warn};
 use url::Url;
+
+const BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
+fn build_livekit_ws_request(
+    rtc_url: &str,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+    let mut req = rtc_url
+        .into_client_request()
+        .map_err(|e| LiveKitError::InvalidUrl(format!("Invalid LiveKit WS request: {e}")))?;
+    let headers = req.headers_mut();
+    headers.insert("User-Agent", HeaderValue::from_static(BROWSER_USER_AGENT));
+    headers.insert(
+        "Accept-Language",
+        HeaderValue::from_static("en-US,en;q=0.9"),
+    );
+    if let Ok(parsed) = Url::parse(rtc_url) {
+        let http_scheme = if parsed.scheme() == "wss" {
+            "https"
+        } else {
+            "http"
+        };
+        if let Some(host) = parsed.host_str() {
+            let origin = match parsed.port() {
+                Some(port) => format!("{http_scheme}://{host}:{port}"),
+                None => format!("{http_scheme}://{host}"),
+            };
+            if let Ok(val) = HeaderValue::from_str(&origin) {
+                headers.insert("Origin", val);
+            }
+        }
+    }
+    Ok(req)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveKitTarget {
@@ -337,9 +373,9 @@ impl LiveKitClient {
             pairs
                 .append_pair("access_token", token)
                 .append_pair("auto_subscribe", if auto_subscribe { "1" } else { "0" })
-                .append_pair("sdk", "rust")
-                .append_pair("version", "0.1.0")
-                .append_pair("protocol", "15")
+                .append_pair("sdk", "js")
+                .append_pair("version", "2.22.3")
+                .append_pair("protocol", "16")
                 .append_pair("adaptive_stream", "1");
             if let Some(sid) = reconnect_sid
                 && !sid.is_empty()
@@ -362,8 +398,19 @@ impl LiveKitClient {
         livekit_url: &str,
         token: &str,
     ) -> Result<(Self, LiveKitJoinInfo, broadcast::Receiver<LiveKitEvent>)> {
-        let rtc_url = Self::build_rtc_url(livekit_url, token, true)?;
-        let (ws_stream, _) = tokio_tungstenite::connect_async(&rtc_url)
+        Self::connect_with_options(livekit_url, token, true).await
+    }
+
+    /// Connects to a LiveKit RTC signaling endpoint with explicit `auto_subscribe` control
+    /// (`false` matches official BBB 4.0 selective track subscriptions via `update_subscription`).
+    pub async fn connect_with_options(
+        livekit_url: &str,
+        token: &str,
+        auto_subscribe: bool,
+    ) -> Result<(Self, LiveKitJoinInfo, broadcast::Receiver<LiveKitEvent>)> {
+        let rtc_url = Self::build_rtc_url(livekit_url, token, auto_subscribe)?;
+        let ws_req = build_livekit_ws_request(&rtc_url)?;
+        let (ws_stream, _) = tokio_tungstenite::connect_async(ws_req)
             .await
             .map_err(|e| LiveKitError::WebSocket(format!("LiveKit WS connect failed: {e}")))?;
         let (mut ws_sink, mut ws_source) = ws_stream.split();
@@ -430,7 +477,7 @@ impl LiveKitClient {
         let intentional_leave = Arc::new(AtomicBool::new(false));
         let intentional_bg = Arc::clone(&intentional_leave);
         let mut reconnect_url =
-            Self::build_reconnect_url(livekit_url, token, true, &join_info.local_sid)
+            Self::build_reconnect_url(livekit_url, token, auto_subscribe, &join_info.local_sid)
                 .unwrap_or_else(|_| rtc_url.clone());
         let livekit_url_owned = livekit_url.to_string();
         let token_owned = token.to_string();
@@ -602,13 +649,23 @@ impl LiveKitClient {
                     );
                     let _ = events_bg.send(LiveKitEvent::Reconnecting { attempt });
                     tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
-                    let (conn, used_fresh_join) =
-                        match tokio_tungstenite::connect_async(&reconnect_url).await {
-                            Ok(ok) => (Ok(ok), false),
-                            Err(_) => {
-                                (tokio_tungstenite::connect_async(&fresh_rtc_url).await, true)
-                            }
+                    let (conn, used_fresh_join) = {
+                        let recon_res = match build_livekit_ws_request(&reconnect_url) {
+                            Ok(req) => tokio_tungstenite::connect_async(req).await.ok(),
+                            Err(_) => None,
                         };
+                        if let Some(ok) = recon_res {
+                            (Ok(ok), false)
+                        } else {
+                            let fresh_res = match build_livekit_ws_request(&fresh_rtc_url) {
+                                Ok(req) => tokio_tungstenite::connect_async(req).await,
+                                Err(e) => Err(tokio_tungstenite::tungstenite::Error::Io(
+                                    std::io::Error::other(e.to_string()),
+                                )),
+                            };
+                            (fresh_res, true)
+                        }
+                    };
                     if let Ok((new_stream, _)) = conn {
                         let (mut new_sink, mut new_source) = new_stream.split();
                         let mut fresh_join_info: Option<LiveKitJoinInfo> = None;
@@ -669,7 +726,7 @@ impl LiveKitClient {
                             && let Ok(updated_url) = Self::build_reconnect_url(
                                 &livekit_url_owned,
                                 &token_owned,
-                                true,
+                                auto_subscribe,
                                 &fj.local_sid,
                             )
                         {
@@ -874,6 +931,40 @@ impl LiveKitClient {
             Vec::new()
         };
 
+        let is_mic = kind == LiveKitTrackKind::Audio && source == LiveKitTrackSource::Microphone;
+        let disable_dtx = is_mic;
+        let audio_features = if is_mic {
+            vec![
+                lk::AudioTrackFeature::TfNoDtx as i32,
+                lk::AudioTrackFeature::TfAutoGainControl as i32,
+                lk::AudioTrackFeature::TfEchoCancellation as i32,
+                lk::AudioTrackFeature::TfNoiseSuppression as i32,
+            ]
+        } else {
+            Vec::new()
+        };
+        let stream = match source {
+            LiveKitTrackSource::ScreenShare | LiveKitTrackSource::ScreenShareAudio => {
+                "screen_share".to_string()
+            }
+            _ => "camera".to_string(),
+        };
+        let simulcast_codecs = if kind == LiveKitTrackKind::Video && layers.len() >= 2 {
+            vec![lk::SimulcastCodec {
+                codec: "vp8".into(),
+                cid: cid.to_string(),
+                layers: layers.clone(),
+                video_layer_mode: lk::video_layer::Mode::OneSpatialLayerPerStream as i32,
+            }]
+        } else {
+            Vec::new()
+        };
+        let backup_codec_policy = if kind == LiveKitTrackKind::Video {
+            lk::BackupCodecPolicy::PreferRegression as i32
+        } else {
+            lk::BackupCodecPolicy::Simulcast as i32
+        };
+
         if let Err(e) = self
             .send_signal(lk::signal_request::Message::AddTrack(lk::AddTrackRequest {
                 cid: cid.to_string(),
@@ -882,8 +973,13 @@ impl LiveKitClient {
                 width,
                 height,
                 muted: false,
+                disable_dtx,
                 source: source.to_proto(),
                 layers,
+                simulcast_codecs,
+                stream,
+                backup_codec_policy,
+                audio_features,
                 ..Default::default()
             }))
             .await
@@ -913,6 +1009,35 @@ impl LiveKitClient {
             sid: track_sid.to_string(),
             muted,
         }))
+        .await
+    }
+
+    /// Explicitly subscribes or unsubscribes from remote LiveKit track SIDs (used when connected
+    /// with `auto_subscribe = false`, matching official BBB 4.0 selective track subscriptions).
+    pub async fn update_subscription(
+        &self,
+        participant_sid: &str,
+        track_sids: Vec<String>,
+        subscribe: bool,
+    ) -> Result<()> {
+        if track_sids.is_empty() {
+            return Ok(());
+        }
+        let participant_tracks = if participant_sid.is_empty() {
+            Vec::new()
+        } else {
+            vec![lk::ParticipantTracks {
+                participant_sid: participant_sid.to_string(),
+                track_sids: track_sids.clone(),
+            }]
+        };
+        self.send_signal(lk::signal_request::Message::Subscription(
+            lk::UpdateSubscription {
+                track_sids,
+                subscribe,
+                participant_tracks,
+            },
+        ))
         .await
     }
 
@@ -1319,7 +1444,8 @@ mod tests {
         assert!(u1.starts_with("wss://livekit.example.com/livekit/rtc?"));
         assert!(u1.contains("access_token=tok123"));
         assert!(u1.contains("auto_subscribe=1"));
-        assert!(u1.contains("protocol=15"));
+        assert!(u1.contains("sdk=js"));
+        assert!(u1.contains("protocol=16"));
         assert!(u1.contains("adaptive_stream=1"));
 
         let u2 =
@@ -1598,6 +1724,79 @@ mod tests {
             "R14.1: fresh-join terminal Leave before JoinResponse must emit Disconnected and NEVER false Reconnected (reconnected={saw_reconnected}, disconnected={saw_disconnected})"
         );
         let _ = client.leave().await;
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn livekit_ws_upgrade_uses_browser_headers_and_js_sdk_params_and_audio_features() {
+        let server = crate::start_livekit_mock_server(
+            "127.0.0.1:0".parse().unwrap(),
+            crate::LiveKitMockConfig::default(),
+        )
+        .await
+        .expect("start mock server");
+
+        let (client, _info) = LiveKitClient::connect(&server.ws_url(), "tok-align")
+            .await
+            .expect("connect");
+
+        let upgrades = server.recorded_upgrades().await;
+        assert_eq!(upgrades.len(), 1);
+        let up = &upgrades[0];
+        assert!(
+            up.query.contains("sdk=js") && !up.query.contains("sdk=rust"),
+            "LiveKit WS query must announce JS SDK instead of sdk=rust (got: {})",
+            up.query
+        );
+        assert!(
+            !up.query.contains("version=0.1.0"),
+            "LiveKit WS query must not announce version=0.1.0 (got: {})",
+            up.query
+        );
+        assert!(
+            up.user_agent
+                .as_deref()
+                .is_some_and(|ua| ua.contains("Chrome/")),
+            "LiveKit WS upgrade must send browser User-Agent header (got: {:?})",
+            up.user_agent
+        );
+        assert!(
+            up.origin.as_deref().is_some_and(|o| o.starts_with("http")),
+            "LiveKit WS upgrade must send Origin header (got: {:?})",
+            up.origin
+        );
+
+        let cid = "22b80fec-4d4a-4e97-841e-489688113465";
+        let _ = client
+            .add_track(
+                cid,
+                "microphone",
+                LiveKitTrackKind::Audio,
+                LiveKitTrackSource::Microphone,
+                0,
+                0,
+            )
+            .await
+            .expect("add_track audio");
+
+        let tracks = server.recorded_add_tracks().await;
+        assert_eq!(tracks.len(), 1);
+        assert!(
+            tracks[0].disable_dtx,
+            "Microphone AddTrackRequest must set disable_dtx=true like browser LiveKit JS SDK"
+        );
+        assert!(
+            tracks[0]
+                .audio_features
+                .contains(&(lk::AudioTrackFeature::TfNoDtx as i32))
+                && tracks[0]
+                    .audio_features
+                    .contains(&(lk::AudioTrackFeature::TfEchoCancellation as i32)),
+            "Microphone AddTrackRequest must include standard browser audio_features (got: {:?})",
+            tracks[0].audio_features
+        );
+
+        client.leave().await.unwrap();
         server.shutdown();
     }
 }

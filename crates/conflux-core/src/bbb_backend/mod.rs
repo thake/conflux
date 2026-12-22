@@ -162,7 +162,12 @@ impl BbbBackend {
             .livekit_connection_info()
             .await
             .map_err(|e| CoreError::Protocol(e.to_string()))?;
-        LiveKitSession::connect(&ws_url, &token, bind_addr).await
+        // Match official BBB 4.0 HTML5 pre-connect reachability & STUN/TURN bootstrap sequence.
+        let (_, _) = tokio::join!(
+            self.client.probe_livekit_http(),
+            self.client.fetch_turn_servers()
+        );
+        LiveKitSession::connect_with_options(&ws_url, &token, bind_addr, false).await
     }
 
     /// Automatically chooses LiveKit (BBB 4.0 / LiveKit-enabled BBB 3.0) or `bbb-webrtc-sfu`

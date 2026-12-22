@@ -122,3 +122,55 @@ async fn publisher_health_decision_requests_rebuild_when_publisher_none_with_pub
     session.close().await;
     server.shutdown();
 }
+
+#[tokio::test]
+async fn livekit_publish_uses_uuidv4_track_cids_without_conflux_prefix() {
+    use conflux_livekit::{LiveKitMockConfig, start_livekit_mock_server};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let server =
+        start_livekit_mock_server("127.0.0.1:0".parse().unwrap(), LiveKitMockConfig::default())
+            .await
+            .expect("start LiveKit mock server");
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let session = LiveKitSession::connect(
+        &server.ws_url(),
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsay11dWlkIn0.sig",
+        bind_addr,
+    )
+    .await
+    .expect("connect LiveKitSession");
+
+    session
+        .publish_audio_and_video("w_user_sess_hash", 640, 480, bind_addr)
+        .await
+        .expect("publish audio and video");
+
+    let tracks = server.recorded_add_tracks().await;
+    assert_eq!(tracks.len(), 2);
+    for t in &tracks {
+        assert!(
+            !t.cid.to_lowercase().contains("conflux"),
+            "LiveKit track cid must never leak 'conflux' (got: {})",
+            t.cid
+        );
+        assert!(
+            uuid::Uuid::parse_str(&t.cid).is_ok(),
+            "LiveKit track cid must be a standard UUIDv4 like browser WebRTC (got: {})",
+            t.cid
+        );
+    }
+
+    let offers = server.received_offers().await;
+    assert!(!offers.is_empty());
+    for sdp in &offers {
+        assert!(
+            !sdp.to_lowercase().contains("conflux"),
+            "LiveKit Publisher SDP offer must never leak 'conflux' in a=msid or stream IDs"
+        );
+    }
+
+    session.close().await;
+    server.shutdown();
+}

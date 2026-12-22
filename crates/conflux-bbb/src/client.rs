@@ -533,6 +533,10 @@ struct SharedBbbState {
     camera_quality_policy: BbbCameraQualityPolicy,
     last_self_role: Option<(bool, bool)>,
     last_self_muted: Option<bool>,
+    self_voice_joined: bool,
+    voice_joined_notify: Arc<tokio::sync::Notify>,
+    last_app_rtt_ms: Option<f64>,
+    pending_chat_last_seen: Option<(String, String)>,
     seen_chat_ids: std::collections::HashSet<String>,
     seen_chat_order: std::collections::VecDeque<String>,
     private_chats_by_user: HashMap<String, String>,
@@ -995,19 +999,46 @@ impl BbbClient {
             let mut ping_tick = tokio::time::interval(std::time::Duration::from_secs(15));
             ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ping_tick.tick().await;
-            // Official BBB 3.0 HTML5 connection-status worker runs `/bigbluebutton/rtt-check` +
-            // `userSetConnectionAlive` every 10 seconds (first check ~7 s after join).
-            let mut rtt_tick = tokio::time::interval_at(
-                tokio::time::Instant::now() + std::time::Duration::from_secs(7),
-                std::time::Duration::from_secs(10),
-            );
-            rtt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Official BBB 3.0/4.0 HTML5 connection-status worker schedules the next
+            // `/bigbluebutton/rtt-check` + `userSetConnectionAlive` via `setTimeout(10_000)` after
+            // each check completes (first check ~7 s after join).
+            let mut next_rtt_at = tokio::time::Instant::now() + std::time::Duration::from_secs(7);
+            let mut chat_seen_deadline: Option<tokio::time::Instant> = None;
             const DEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
             'outer: loop {
                 let mut channel_closed = false;
                 let mut last_rx_at = tokio::time::Instant::now();
                 loop {
                     tokio::select! {
+                        _ = async {
+                            if let Some(dl) = chat_seen_deadline {
+                                tokio::time::sleep_until(dl).await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            chat_seen_deadline = None;
+                            let pending = shared.write().await.pending_chat_last_seen.take();
+                            if let Some((chat_id, last_seen_at)) = pending {
+                                let frame = json!({
+                                    "id": Uuid::new_v4().to_string(),
+                                    "type": "subscribe",
+                                    "payload": {
+                                        "operationName": "UpdateChatLastSeen",
+                                        "query": "mutation UpdateChatLastSeen($chatId: String, $lastSeenAt: String) { chatSetLastSeen(chatId: $chatId, lastSeenAt: $lastSeenAt) }",
+                                        "variables": {
+                                            "chatId": chat_id,
+                                            "lastSeenAt": last_seen_at,
+                                        },
+                                        "extensions": {}
+                                    }
+                                })
+                                .to_string();
+                                if ws_sink.send(Message::Text(frame.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
                         _ = ping_tick.tick() => {
                             if last_rx_at.elapsed() >= DEAD_TIMEOUT {
                                 warn!(
@@ -1020,13 +1051,14 @@ impl BbbClient {
                                 break;
                             }
                         }
-                        _ = rtt_tick.tick() => {
-                            let (uid_opt, mid_opt, is_connected) = {
+                        _ = tokio::time::sleep_until(next_rtt_at) => {
+                            let (uid_opt, mid_opt, is_connected, last_app_rtt_ms) = {
                                 let s = shared.read().await;
                                 (
                                     s.self_user_id.clone(),
                                     s.meeting_id.clone(),
                                     s.state == Some(BbbState::Connected),
+                                    s.last_app_rtt_ms,
                                 )
                             };
                             if is_connected
@@ -1060,24 +1092,20 @@ impl BbbClient {
                                         .and_then(|v| v.to_str().ok())
                                         .map(str::to_string)
                                         .unwrap_or_else(|| Uuid::new_v4().to_string());
-                                    let trace_log = if net_rtt_ms >= 2000.0 {
-                                        json!(format!("traceLog@client|rtt={net_rtt_ms}"))
-                                    } else {
-                                        Value::Null
-                                    };
+                                    let vars = build_connection_alive_variables(
+                                        &req_id,
+                                        &client_session_uuid_bg,
+                                        net_rtt_ms,
+                                        last_app_rtt_ms,
+                                        Utc::now(),
+                                    );
                                     let alive_mut = json!({
                                         "id": Uuid::new_v4().to_string(),
                                         "type": "subscribe",
                                         "payload": {
                                             "operationName": "UpdateConnectionAliveAt",
                                             "query": "mutation UpdateConnectionAliveAt($serverRequestId: String!, $clientSessionUUID: String!, $networkRttInMs: Float!, $applicationRttInMs: Float, $traceLog: String) { userSetConnectionAlive(serverRequestId: $serverRequestId, clientSessionUUID: $clientSessionUUID, networkRttInMs: $networkRttInMs, applicationRttInMs: $applicationRttInMs, traceLog: $traceLog) }",
-                                            "variables": {
-                                                "serverRequestId": req_id,
-                                                "clientSessionUUID": client_session_uuid_bg,
-                                                "networkRttInMs": net_rtt_ms,
-                                                "applicationRttInMs": net_rtt_ms,
-                                                "traceLog": trace_log,
-                                            },
+                                            "variables": vars,
                                             "extensions": {}
                                         }
                                     });
@@ -1090,6 +1118,8 @@ impl BbbClient {
                                     }
                                 }
                             }
+                            next_rtt_at =
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(10);
                         }
                         outgoing = ws_rx.recv() => {
                             let Some(outgoing) = outgoing else {
@@ -1149,6 +1179,15 @@ impl BbbClient {
                                         }
                                         if send_failed {
                                             break;
+                                        }
+                                        if chat_seen_deadline.is_none()
+                                            && shared.read().await.pending_chat_last_seen.is_some()
+                                        {
+                                            // Match official BBB HTML5's ~650 ms `chatSetLastSeen` debounce.
+                                            chat_seen_deadline = Some(
+                                                tokio::time::Instant::now()
+                                                    + std::time::Duration::from_millis(650),
+                                            );
                                         }
                                     }
                                 }
@@ -1581,10 +1620,11 @@ impl BbbClient {
     /// (`userSetListenOnlyInput`), matching the official BBB HTML5 audio lifecycle.
     pub async fn set_listen_only_input(&self, listen_only_input: bool) -> Result<()> {
         if !listen_only_input {
-            // Fullaudio joins unmuted on FreeSWITCH (`muted: false`); seed `last_self_muted`
-            // if unset so an immediate UI mic sync does not emit a redundant `userSetMuted(false)`.
+            // Classic BBB 3.0 FreeSWITCH fullaudio joins unmuted (`muted: false`); seed
+            // `last_self_muted` so an immediate UI mic sync does not emit a redundant
+            // `userSetMuted(false)`. On LiveKit, voice joins `muted: true` until unmuted.
             let mut s = self.shared.write().await;
-            if s.last_self_muted.is_none() {
+            if s.last_self_muted.is_none() && !s.media_bridges.uses_livekit() {
                 s.last_self_muted = Some(false);
             }
         }
@@ -1594,6 +1634,60 @@ impl BbbClient {
         )
         .await?;
         Ok(())
+    }
+
+    /// Waits up to `timeout` until BigBlueButton's GraphQL `user.voice.joined` reports `true`
+    /// for the local user (preventing startup `userSetMuted` races before voice conf join).
+    pub async fn wait_for_voice_joined(&self, timeout: std::time::Duration) -> bool {
+        let notify = {
+            let s = self.shared.read().await;
+            if s.self_voice_joined {
+                return true;
+            }
+            Arc::clone(&s.voice_joined_notify)
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.shared.read().await.self_voice_joined {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let _ = tokio::time::timeout(remaining, notify.notified()).await;
+        }
+    }
+
+    /// Performs the LiveKit JS SDK's non-fatal pre-connect `HEAD /livekit` reachability check
+    /// using the BBB browser HTTP client.
+    pub async fn probe_livekit_http(&self) {
+        let (origin, ws_lk_url) = {
+            let s = self.shared.read().await;
+            (s.origin.clone(), s.ws_livekit_url.clone())
+        };
+        let target = ws_lk_url
+            .as_deref()
+            .map(|u| {
+                u.trim_end_matches("/rtc")
+                    .trim_end_matches('/')
+                    .replacen("wss://", "https://", 1)
+                    .replacen("ws://", "http://", 1)
+            })
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            .unwrap_or_else(|| format!("{}/livekit", origin.trim_end_matches('/')));
+        let referer = format!("{}/html5client/", origin.trim_end_matches('/'));
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.http
+                .head(&target)
+                .header("Referer", &referer)
+                .header("Sec-Fetch-Site", "same-origin")
+                .header("Sec-Fetch-Mode", "cors")
+                .header("Sec-Fetch-Dest", "empty")
+                .send(),
+        )
+        .await;
     }
 
     /// Announces a published camera or screenshare LiveKit/SFU stream to BBB 3.0/4.0 GraphQL.
@@ -2270,7 +2364,7 @@ async fn handle_graphql_frame(
                 BbbState::Connecting
             };
 
-            let (changed, should_subscribe_in_meeting, generation, role_update) = {
+            let (changed, should_subscribe_in_meeting, generation, role_update, client_session_uuid) = {
                 let mut s = shared.write().await;
                 s.self_user_id = uid;
                 if let Some(name) = u.get("name").and_then(Value::as_str)
@@ -2300,7 +2394,13 @@ async fn handle_graphql_frame(
                 } else {
                     false
                 };
-                (ch, sub_now, s.server_version.generation, role_update)
+                (
+                    ch,
+                    sub_now,
+                    s.server_version.generation,
+                    role_update,
+                    s.client_session_uuid.clone(),
+                )
             };
             if let Some((is_moderator, is_presenter)) = role_update {
                 let _ = events_tx.send(BbbEvent::SelfRoleUpdated {
@@ -2309,7 +2409,7 @@ async fn handle_graphql_frame(
                 });
             }
             if should_subscribe_in_meeting {
-                // Emit official BBB 3.0 HTML5 post-join speech options mutation.
+                // Emit official BBB 3.0/4.0 HTML5 post-join speech options + initial chat last-seen.
                 out_frames.push(
                     json!({
                         "id": Uuid::new_v4().to_string(),
@@ -2326,7 +2426,28 @@ async fn handle_graphql_frame(
                     })
                     .to_string(),
                 );
+                out_frames.push(
+                    json!({
+                        "id": Uuid::new_v4().to_string(),
+                        "type": "subscribe",
+                        "payload": {
+                            "operationName": "UpdateChatLastSeen",
+                            "query": "mutation UpdateChatLastSeen($chatId: String, $lastSeenAt: String) { chatSetLastSeen(chatId: $chatId, lastSeenAt: $lastSeenAt) }",
+                            "variables": {
+                                "chatId": "MAIN-PUBLIC-GROUP-CHAT",
+                                "lastSeenAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                            },
+                            "extensions": {}
+                        }
+                    })
+                    .to_string(),
+                );
                 for (op_name, query, vars) in [
+                    (
+                        "ConnStatusWithTraceLog",
+                        "subscription ConnStatusWithTraceLog($clientSessionUUID: String!) { user_connectionStatus(where: { clientSessionUUID: { _eq: $clientSessionUUID } }) { meetingId userId sessionToken connectionAliveAt traceLog networkRttInMs applicationRttInMs } }",
+                        json!({ "clientSessionUUID": client_session_uuid }),
+                    ),
                     (
                         "UserListSubscription",
                         "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter raiseHand reactionEmoji voice { joined listenOnly deafened muted } cameras { streamId } } }",
@@ -2437,13 +2558,33 @@ async fn handle_graphql_frame(
         }
     }
 
+    // 1b. `user_connectionStatus` -> compute real Akka->PG->Hasura `applicationRttInMs` from `traceLog`
+    if let Some(statuses) = data.get("user_connectionStatus").and_then(Value::as_array) {
+        for st in statuses {
+            if let Some(trace) = st.get("traceLog").and_then(Value::as_str)
+                && let Some(app_rtt) = parse_tracelog_app_rtt_ms(trace, Utc::now())
+            {
+                shared.write().await.last_app_rtt_ms = Some(app_rtt);
+            }
+        }
+    }
+
     // 2. `user` -> Participant roster diff
     if let Some(users) = data.get("user").and_then(Value::as_array) {
         let mut new_map = HashMap::new();
+        let mut self_voice_joined_opt: Option<bool> = None;
+        let current_self_uid = shared.read().await.self_user_id.clone();
         for u in users {
             let Some(uid) = u.get("userId").and_then(Value::as_str) else {
                 continue;
             };
+            if current_self_uid.as_deref() == Some(uid) {
+                self_voice_joined_opt = Some(
+                    u.pointer("/voice/joined")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                );
+            }
             let name = u.get("name").and_then(Value::as_str).unwrap_or("Guest");
             let role_str = u.get("role").and_then(Value::as_str).unwrap_or("VIEWER");
             let presenter = u.get("presenter").and_then(Value::as_bool).unwrap_or(false);
@@ -2493,6 +2634,12 @@ async fn handle_graphql_frame(
         let mut events_to_send = Vec::new();
         {
             let mut s = shared.write().await;
+            if let Some(joined) = self_voice_joined_opt {
+                s.self_voice_joined = joined;
+                if joined {
+                    s.voice_joined_notify.notify_waiters();
+                }
+            }
             let self_uid = s.self_user_id.clone();
             for old_id in s.participants.keys() {
                 if !new_map.contains_key(old_id) {
@@ -2648,22 +2795,8 @@ async fn handle_graphql_frame(
             let _ = events_tx.send(BbbEvent::ChatReceived(chat));
         }
         if let Some(last_seen_at) = latest_seen_ts {
-            out_frames.push(
-                json!({
-                    "id": Uuid::new_v4().to_string(),
-                    "type": "subscribe",
-                    "payload": {
-                        "operationName": "UpdateChatLastSeen",
-                        "query": "mutation UpdateChatLastSeen($chatId: String, $lastSeenAt: String) { chatSetLastSeen(chatId: $chatId, lastSeenAt: $lastSeenAt) }",
-                        "variables": {
-                            "chatId": "MAIN-PUBLIC-GROUP-CHAT",
-                            "lastSeenAt": last_seen_at,
-                        },
-                        "extensions": {}
-                    }
-                })
-                .to_string(),
-            );
+            shared.write().await.pending_chat_last_seen =
+                Some(("MAIN-PUBLIC-GROUP-CHAT".to_string(), last_seen_at));
         }
     }
 
@@ -2770,22 +2903,8 @@ async fn handle_graphql_frame(
             let _ = events_tx.send(BbbEvent::ChatReceived(chat));
         }
         if let Some(last_seen_at) = latest_seen_ts {
-            out_frames.push(
-                json!({
-                    "id": Uuid::new_v4().to_string(),
-                    "type": "subscribe",
-                    "payload": {
-                        "operationName": "UpdateChatLastSeen",
-                        "query": "mutation UpdateChatLastSeen($chatId: String, $lastSeenAt: String) { chatSetLastSeen(chatId: $chatId, lastSeenAt: $lastSeenAt) }",
-                        "variables": {
-                            "chatId": "MAIN-PUBLIC-GROUP-CHAT",
-                            "lastSeenAt": last_seen_at,
-                        },
-                        "extensions": {}
-                    }
-                })
-                .to_string(),
-            );
+            shared.write().await.pending_chat_last_seen =
+                Some(("MAIN-PUBLIC-GROUP-CHAT".to_string(), last_seen_at));
         }
     }
 
@@ -3699,6 +3818,38 @@ fn compute_breakout_remaining_secs(
     Some(dur.saturating_sub(elapsed))
 }
 
+fn build_connection_alive_variables(
+    server_request_id: &str,
+    client_session_uuid: &str,
+    network_rtt_ms: f64,
+    last_application_rtt_ms: Option<f64>,
+    now: DateTime<Utc>,
+) -> Value {
+    let trace_log = format!(
+        "traceLog@client|{}",
+        now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    );
+    json!({
+        "serverRequestId": server_request_id,
+        "clientSessionUUID": client_session_uuid,
+        "networkRttInMs": network_rtt_ms,
+        "applicationRttInMs": last_application_rtt_ms.unwrap_or(0.0),
+        "traceLog": trace_log,
+    })
+}
+
+fn parse_tracelog_app_rtt_ms(trace_log: &str, now: DateTime<Utc>) -> Option<f64> {
+    let rest = trace_log.strip_prefix("traceLog@client|")?;
+    let client_ts_str = rest.split('@').next()?.trim();
+    let sent_at = parse_bbb_timestamp(client_ts_str)?;
+    let elapsed_ms = (now - sent_at).num_milliseconds();
+    if (0..=60_000).contains(&elapsed_ms) {
+        Some(elapsed_ms.max(1) as f64)
+    } else {
+        None
+    }
+}
+
 fn urlencoding_simple(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -3767,5 +3918,65 @@ mod tests {
         assert_eq!(pol.resolve_max_height(8, false), Some(240));
         assert_eq!(pol.resolve_max_height(12, false), Some(120));
         assert_eq!(pol.resolve_max_height(15, true), None);
+    }
+
+    #[tokio::test]
+    async fn bbb_join_subscribes_conn_status_tracelog_and_initial_chat_last_seen() {
+        let server = crate::mock_server::start_bbb_mock_server(
+            "127.0.0.1:0".parse().unwrap(),
+            crate::mock_server::BbbMockConfig {
+                mode: crate::mock_server::BbbMockServerMode::V4LiveKit,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start BBB mock server");
+
+        let client = BbbClient::new().expect("create BbbClient");
+        let mut rx = client.subscribe();
+        client
+            .join(&server.direct_url("tok-bbb4-tdd"), "Tester")
+            .await
+            .expect("join BBB4 mock");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(BbbEvent::StateChanged(BbbState::Connected))) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let ops = server.subscribed_ops().await;
+        assert!(
+            ops.iter().any(|op| op == "ConnStatusWithTraceLog"),
+            "BBB client must subscribe to ConnStatusWithTraceLog so traceLog round-trip & real applicationRttInMs work (ops={ops:?})"
+        );
+
+        let seen = server.chat_last_seen_calls().await;
+        assert!(
+            !seen.is_empty(),
+            "BBB client must emit initial chatSetLastSeen on join like official BBB HTML5"
+        );
+
+        let _ = client.leave().await;
+        server.shutdown();
+    }
+
+    #[test]
+    fn connection_alive_tracelog_is_never_null_and_parses_real_app_rtt() {
+        let now = parse_bbb_timestamp("2026-12-22T16:50:12.404Z").unwrap();
+        let v1 = build_connection_alive_variables("req-1", "sess-1", 4.0, None, now);
+        assert_eq!(v1["applicationRttInMs"], json!(0.0));
+        assert_eq!(v1["traceLog"], json!("traceLog@client|2026-12-22T16:50:12.404Z"));
+
+        let full_trace = "traceLog@client|2026-12-22T16:50:12.404Z@gqlmiddleware|2026-12-22T16:50:12.409Z@pg|2026-12-22T16:50:12.449+00:00";
+        let recv_now = parse_bbb_timestamp("2026-12-22T16:50:12.589Z").unwrap();
+        assert_eq!(parse_tracelog_app_rtt_ms(full_trace, recv_now), Some(185.0));
+
+        let v2 = build_connection_alive_variables("req-2", "sess-1", 3.0, Some(185.0), recv_now);
+        assert_eq!(v2["applicationRttInMs"], json!(185.0));
     }
 }

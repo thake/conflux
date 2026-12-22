@@ -6,6 +6,15 @@ impl BbbBackend {
         bind_addr: SocketAddr,
     ) -> CoreResult<ConferenceMediaBridge> {
         let session = self.connect_livekit(bind_addr).await?;
+        // Wait for the primary Subscriber PeerConnection to become ICE+DTLS active first so
+        // LiveKit transitions the participant to `ACTIVE` and fires `participant_joined` BEFORE
+        // publishing audio/video tracks (matching official LiveKit JS SDK `subscriber_primary`
+        // and preventing BBB 4.0's `callerNum` & voice-join unmute ordering race).
+        if session.join_info.subscriber_primary {
+            let _ = session
+                .wait_until_subscriber_connected(std::time::Duration::from_millis(2500))
+                .await;
+        }
         let mut lk_events = session.client.subscribe();
         let self_uid =
             self.client.self_user_id().await.unwrap_or_else(|| {
@@ -30,6 +39,17 @@ impl BbbBackend {
         let inbound_rx = session.subscribe_inbound_media();
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
         let bbb_client = self.client.clone();
+        // Match official BBB 4.0 HTML5 audio lifecycle (`userSetListenOnlyInput(false)`) once
+        // voice conference join is acknowledged by Akka.
+        {
+            let bbb_lo = self.client.clone();
+            tokio::spawn(async move {
+                let _ = bbb_lo
+                    .wait_for_voice_joined(std::time::Duration::from_secs(3))
+                    .await;
+                let _ = bbb_lo.set_listen_only_input(false).await;
+            });
+        }
 
         let session = Arc::new(session);
         let keyframe_requested = session.keyframe_flag();
@@ -181,6 +201,11 @@ impl BbbBackend {
                         match cmd {
                             WebRtcMediaCommand::SetMicMuted(muted) => {
                                 session.set_mic_muted(muted).await;
+                                // Wait briefly for BBB Akka to process `UserJoinedVoiceConf`
+                                // before sending `userSetMuted`, preventing dropped startup unmutes.
+                                let _ = bbb_client
+                                    .wait_for_voice_joined(std::time::Duration::from_secs(2))
+                                    .await;
                                 let _ = bbb_client.set_audio_muted(muted).await;
                             }
                             WebRtcMediaCommand::SetCameraActive { active, .. } => {
