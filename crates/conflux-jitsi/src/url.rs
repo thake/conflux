@@ -119,12 +119,8 @@ impl JitsiMeetingUrl {
             return Err(JitsiError::InvalidUrl("missing room name".into()));
         }
 
-        let http_scheme = match parsed.scheme() {
-            "ws" | "http" => "http",
-            _ => "https",
-        };
-        let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-        let origin = format!("{http_scheme}://{host}{port_part}");
+        let origin = conflux_common::derive_http_origin(parsed.as_str())
+            .ok_or_else(|| JitsiError::InvalidUrl("missing host in URL".into()))?;
 
         Ok(Self {
             raw: trimmed.to_string(),

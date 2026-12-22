@@ -5,6 +5,11 @@
 //! (`REALM` + `NONCE` + `MD5(user:realm:pass)` + `HMAC-SHA1` `MESSAGE-INTEGRITY`), maintains
 //! allocation lifetimes via periodic `Refresh`, automatically creates per-peer permissions
 //! (`CreatePermission`), and relays `str0m` DTLS-SRTP/ICE packets via `Send`/`Data` Indications.
+//!
+//! > **Do not confuse with `crates/conflux-sfb/src/turn.rs`:** this module implements standard
+//! > IETF RFC 5766/8656 TURN for WebRTC protocols (BBB, CMS, Jitsi, LiveKit, MatrixRTC). Skype for
+//! > Business 2019 uses Microsoft's proprietary `[MS-TURN]` protocol (pseudo-TLS framing + MRAS
+//! > token auth + `MS-VERSION`), which lives separately in `conflux-sfb::turn`.
 
 use crate::error::{MediaError, Result};
 use hmac::{Hmac, Mac};

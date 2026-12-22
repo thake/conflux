@@ -422,22 +422,11 @@ impl BbbClient {
                 _ => return Vec::new(),
             }
         };
-        let Ok(parsed) = url::Url::parse(&ws_sfu_url) else {
+        let Some(origin) = conflux_common::derive_http_origin(&ws_sfu_url) else {
             return Vec::new();
         };
-        let http_scheme = if parsed.scheme() == "wss" {
-            "https"
-        } else {
-            "http"
-        };
-        let Some(host) = parsed.host_str() else {
-            return Vec::new();
-        };
-        let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-        let stuns_url = format!(
-            "{http_scheme}://{host}{port_part}/bigbluebutton/api/stuns?sessionToken={token}"
-        );
-        let html5_referer = format!("{http_scheme}://{host}{port_part}/html5client/");
+        let stuns_url = format!("{origin}/bigbluebutton/api/stuns?sessionToken={token}");
+        let html5_referer = format!("{origin}/html5client/");
         let Ok(Ok(resp)) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             self.http

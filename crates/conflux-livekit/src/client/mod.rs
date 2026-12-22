@@ -19,7 +19,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tracing::{debug, info, warn};
 use url::Url;
 
-const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+use conflux_common::{BROWSER_ACCEPT_LANGUAGE, BROWSER_USER_AGENT, derive_http_origin};
 
 mod signaling;
 #[cfg(test)]
@@ -44,23 +44,12 @@ fn build_livekit_ws_request(
     headers.insert("User-Agent", HeaderValue::from_static(BROWSER_USER_AGENT));
     headers.insert(
         "Accept-Language",
-        HeaderValue::from_static("en-US,en;q=0.9"),
+        HeaderValue::from_static(BROWSER_ACCEPT_LANGUAGE),
     );
-    if let Ok(parsed) = Url::parse(rtc_url) {
-        let http_scheme = if parsed.scheme() == "wss" {
-            "https"
-        } else {
-            "http"
-        };
-        if let Some(host) = parsed.host_str() {
-            let origin = match parsed.port() {
-                Some(port) => format!("{http_scheme}://{host}:{port}"),
-                None => format!("{http_scheme}://{host}"),
-            };
-            if let Ok(val) = HeaderValue::from_str(&origin) {
-                headers.insert("Origin", val);
-            }
-        }
+    if let Some(origin) = derive_http_origin(rtc_url)
+        && let Ok(val) = HeaderValue::from_str(&origin)
+    {
+        headers.insert("Origin", val);
     }
     Ok(req)
 }

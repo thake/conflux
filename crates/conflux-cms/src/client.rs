@@ -370,9 +370,15 @@ type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 fn build_http_client() -> Result<reqwest::Client> {
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    default_headers.insert(
+        reqwest::header::ACCEPT_LANGUAGE,
+        reqwest::header::HeaderValue::from_static(conflux_common::BROWSER_ACCEPT_LANGUAGE),
+    );
     reqwest::Client::builder()
         .cookie_store(true)
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Conflux/0.1")
+        .default_headers(default_headers)
+        .user_agent(conflux_common::BROWSER_USER_AGENT)
         .build()
         .map_err(|e| CmsError::Http(format!("failed to build HTTP client: {e}")))
 }

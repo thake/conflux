@@ -144,7 +144,7 @@ pub struct MatrixClient {
     sync_task: Arc<Mutex<Option<ActiveMatrixSync>>>,
 }
 
-const MATRIX_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+use conflux_common::{BROWSER_ACCEPT_LANGUAGE, BROWSER_USER_AGENT, derive_http_origin};
 
 static TXN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -182,24 +182,15 @@ fn generate_device_id() -> String {
         .collect()
 }
 
-fn origin_from_url(raw: &str) -> Option<String> {
-    let u = url::Url::parse(raw).ok()?;
-    let host = u.host_str()?;
-    match u.port() {
-        Some(p) => Some(format!("{}://{host}:{p}", u.scheme())),
-        None => Some(format!("{}://{host}", u.scheme())),
-    }
-}
-
 impl MatrixClient {
     pub fn new() -> Result<Self> {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::ACCEPT_LANGUAGE,
-            reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
+            reqwest::header::HeaderValue::from_static(BROWSER_ACCEPT_LANGUAGE),
         );
         let http = Client::builder()
-            .user_agent(MATRIX_BROWSER_USER_AGENT)
+            .user_agent(BROWSER_USER_AGENT)
             .default_headers(headers)
             .connect_timeout(std::time::Duration::from_secs(12))
             .timeout(std::time::Duration::from_secs(30))
@@ -452,7 +443,7 @@ impl MatrixClient {
             "openid_token": openid,
             "device_id": device_id,
         }));
-        if let Some(origin) = origin_from_url(&hs) {
+        if let Some(origin) = derive_http_origin(&hs) {
             sfu_req = sfu_req.header(reqwest::header::ORIGIN, origin);
         }
         let sfu_resp = sfu_req.send().await?;

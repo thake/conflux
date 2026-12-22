@@ -1,3 +1,12 @@
+//! Microsoft `[MS-TURN]` (Skype for Business Server 2019 / Lync Edge MRAS) relay client.
+//!
+//! Implements Microsoft's proprietary TURN dialect (MRAS token credentials, `MS-VERSION`,
+//! `MS-SEND`/`MS-DATA` indications, and pseudo-TLS TCP framing) required by SfB 2019 AVMCU.
+//!
+//! > **Do not confuse with `crates/conflux-media/src/turn.rs`:** standard IETF RFC 5766/8656
+//! > WebRTC TURN (`turn:` / `turns:` for BBB, CMS, Jitsi, LiveKit, MatrixRTC) lives in
+//! > `conflux-media::turn`.
+
 use crate::error::{Result, SfbError};
 use crate::media_negotiation::{IceCandidate, MediaRelayAccessToken};
 #[cfg(test)]

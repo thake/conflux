@@ -55,8 +55,9 @@ impl Drop for ActiveConnection {
 }
 
 /// Standard desktop Chrome User-Agent & Accept-Language headers aligned with BBB HTML5 clients.
-pub(crate) const BBB_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
-pub(crate) const BBB_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
+pub(crate) use conflux_common::{
+    BROWSER_ACCEPT_LANGUAGE as BBB_ACCEPT_LANGUAGE, BROWSER_USER_AGENT as BBB_BROWSER_USER_AGENT,
+};
 
 #[derive(Default)]
 struct SharedBbbState {

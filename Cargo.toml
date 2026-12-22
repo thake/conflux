@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/conflux-common",
     "crates/conflux-sfb",
     "crates/conflux-sfb-mock",
     "crates/conflux-livekit",
@@ -16,6 +17,7 @@ members = [
 # Keep pure-Rust crates as default members so `cargo test` works even before
 # GTK4 / GStreamer C -dev headers are installed. Use `--workspace` once installed.
 default-members = [
+    "crates/conflux-common",
     "crates/conflux-sfb",
     "crates/conflux-sfb-mock",
     "crates/conflux-livekit",
@@ -31,6 +33,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+conflux-common = { path = "crates/conflux-common" }
 conflux-sfb = { path = "crates/conflux-sfb" }
 conflux-livekit = { path = "crates/conflux-livekit" }
 conflux-bbb = { path = "crates/conflux-bbb" }

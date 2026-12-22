@@ -154,23 +154,10 @@ impl BbbSfuClient {
             .insert("Cache-Control", HeaderValue::from_static("no-cache"));
         req.headers_mut()
             .insert("Pragma", HeaderValue::from_static("no-cache"));
-        if let Ok(parsed_ws) = url::Url::parse(&full_url)
-            && let Some(host) = parsed_ws.host_str()
+        if let Some(origin) = conflux_common::derive_http_origin(&full_url)
+            && let Ok(orig_hv) = HeaderValue::from_str(&origin)
         {
-            let http_scheme = if parsed_ws.scheme() == "wss" {
-                "https"
-            } else {
-                "http"
-            };
-            let port_part = parsed_ws
-                .port()
-                .map(|p| format!(":{p}"))
-                .unwrap_or_default();
-            if let Ok(orig_hv) =
-                HeaderValue::from_str(&format!("{http_scheme}://{host}{port_part}"))
-            {
-                req.headers_mut().insert("Origin", orig_hv);
-            }
+            req.headers_mut().insert("Origin", orig_hv);
         }
         req.headers_mut().insert(
             "X-Session-Token",
