@@ -13,7 +13,6 @@ DEFAULT_MAX_LINES = 950
 
 # Existing files above DEFAULT_MAX_LINES (ratchet caps; shrink & remove as split).
 LEGACY_CAPS: dict[str, int] = {
-    "crates/conflux-ui/src/test_harness/bbb_e2e.rs": 2350,
     "crates/conflux-core/src/bbb_backend/sfu_media.rs": 1720,
     "crates/conflux-ui/src/app/context.rs": 1500,
     "crates/conflux-media/src/turn.rs": 1470,

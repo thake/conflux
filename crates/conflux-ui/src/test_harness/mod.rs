@@ -3,7 +3,7 @@
 //! Extracted from `app.rs` so production UI code stays small and AI-readable,
 //! and individual UX regression cases can be filtered via `CONFLUX_UX_FILTER` / `--ux-filter`.
 
-mod bbb_e2e;
+mod e2e;
 mod media_e2e;
 mod self_test;
 mod ux_regression;
@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-pub(crate) use bbb_e2e::spawn_bbb_e2e_test;
+pub(crate) use e2e::spawn_bbb_e2e_test;
 pub(crate) use media_e2e::spawn_media_e2e_test;
 pub(crate) use self_test::spawn_self_test;
 pub(crate) use ux_regression::spawn_ux_regression_test;

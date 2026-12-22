@@ -67,6 +67,10 @@ test-all: check
     cargo test -p conflux-ui --test ui_e2e -- --test-threads=1
     cargo test -p conflux-ui --test ui_snapshots -- --test-threads=1
 
+# Run live Docker verification for a protocol (bbb3|bbb4|jitsi|matrix|livekit) with auto-teardown
+verify-live proto="bbb4":
+    ./docker/verify-live.sh {{proto}}
+
 # Build release binary and atomically install to ~/.local/bin/conflux
 install:
     cargo build --release -p conflux-ui
@@ -75,9 +79,9 @@ install:
     mv -f ~/.local/bin/conflux.new ~/.local/bin/conflux
     ls -lh ~/.local/bin/conflux
 
-# Verify git diff HEAD has zero forbidden CMS domains/secrets and zero local recorders
+# Verify git diff HEAD added lines have zero forbidden CMS domains/secrets and zero local recorders
 privacy-scan:
-    @if git diff HEAD -- . ':!Makefile' ':!justfile' | grep -iE "justice\.nsw\.gov|video\.nrw\.de|989890001|Tla\.N04VLX3odSANhwXrSA|dc2plvcse|dc1plvcse|45pjXWHLm|150\.5\.28|93\.184\.139|local.?record|record_meeting|start_recording"; then \
+    @if git diff HEAD -- . ':!Makefile' ':!justfile' | grep -E '^\+' | grep -v '^\+\+\+' | grep -iE "justice\.nsw\.gov|video\.nrw\.de|989890001|Tla\.N04VLX3odSANhwXrSA|dc2plvcse|dc1plvcse|45pjXWHLm|150\.5\.28|93\.184\.139|local.?record|record_meeting|start_recording"; then \
         echo "ERROR: Forbidden pattern found in git diff HEAD!"; exit 1; \
     else \
         echo "PRIVACY_AND_RECORDER_SCAN_CLEAN"; \

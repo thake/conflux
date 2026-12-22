@@ -57,6 +57,7 @@ Use `make <target>` (or `just <target>` if `just` is installed). Default `CARGO_
 | `make test-core` | `conflux-core --lib` + `resilience_faults` (`--test-threads=2`) |
 | `make test-ux FILTER=R22.3` | Run a single filtered UX regression case (or all if `FILTER` omitted) |
 | `make test-ui` | Full headless GTK4 `ui_e2e` + `atspi_smoke` + `ui_snapshots` (`--test-threads=1`) |
+| `make verify-live PROTO=bbb4` | Start local Docker stack (`bbb3\|bbb4\|jitsi\|matrix\|livekit`), run live E2E, auto-teardown |
 | `make test-all` | Full CI-equivalent check + workspace test suite |
 | `make install` | Release build + atomic install to `~/.local/bin/conflux` |
 | `make privacy-scan` | Scan working tree diff for forbidden CMS domains/secrets or local recorders |

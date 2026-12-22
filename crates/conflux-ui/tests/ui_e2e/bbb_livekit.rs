@@ -162,50 +162,76 @@ fn headless_gtk4_ui_live_bbb_40_e2e() {
     println!("Live BBB 4.0 UI snapshot saved to {}", snap_path.display());
 }
 
-/// Scriptable headless GTK4 UI peer driven via `CONFLUX_BBB_UI_INTEROP_DIR` by
-/// `docker/verify-conflux-ui-live.mjs` (`./docker/bbb-ctl.sh ui-live`).
-/// Uses `common::HeadlessDisplay` (isolated headless Wayland or Xvfb + isolated D-Bus & config)
-/// so zero visible windows or desktop notifications ever appear.
-#[test]
-#[ignore]
-fn headless_gtk4_ui_live_bbb_interop_peer() {
-    let url = std::env::var("CONFLUX_LIVE_BBB_URL").expect("set CONFLUX_LIVE_BBB_URL");
-    let interop_dir =
-        std::env::var("CONFLUX_BBB_UI_INTEROP_DIR").expect("set CONFLUX_BBB_UI_INTEROP_DIR");
+fn run_headless_gtk4_interop_peer(url: &str, interop_dir: &str) {
     let Some(headless) = common::HeadlessDisplay::start() else {
         panic!("neither xvfb-run nor gnome-shell --headless is available");
     };
 
     let bin = env!("CARGO_BIN_EXE_conflux");
-    let output = headless
-        .command(bin, &["--bbb-e2e-test", &url])
-        .env("CONFLUX_FAKE_MEDIA", "1")
-        .env("CONFLUX_BBB_UI_INTEROP_DIR", &interop_dir)
+    let mut cmd = headless.command(bin, &["--bbb-e2e-test", url]);
+    cmd.env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_INTEROP_DIR", interop_dir)
+        .env("CONFLUX_BBB_UI_INTEROP_DIR", interop_dir);
+    for passthrough in [
+        "CONFLUX_INTEROP_DISPLAY_NAME",
+        "CONFLUX_SKIP_PROBE",
+        "SSL_CERT_FILE",
+    ] {
+        if let Ok(val) = std::env::var(passthrough) {
+            cmd.env(passthrough, val);
+        }
+    }
+    let output = cmd
         .output()
         .expect("failed to launch conflux --bbb-e2e-test in live UI interop mode");
 
     let _ = std::fs::write(
-        std::path::Path::new(&interop_dir).join("conflux_stderr.log"),
-        &output.stderr,
-    );
-
-    let _ = std::fs::write(
-        std::path::Path::new(&interop_dir).join("conflux_stderr.log"),
+        std::path::Path::new(interop_dir).join("conflux_stderr.log"),
         &output.stderr,
     );
     let _ = std::fs::write(
-        std::path::Path::new(&interop_dir).join("conflux_stdout.log"),
+        std::path::Path::new(interop_dir).join("conflux_stdout.log"),
         &output.stdout,
     );
 
     if !output.status.success() {
         panic!(
-            "live BBB GTK4 UI interop peer failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            "live GTK4 UI interop peer failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
     }
+}
+
+/// Protocol-neutral scriptable headless GTK4 UI peer driven via `CONFLUX_INTEROP_URL` and
+/// `CONFLUX_INTEROP_DIR` (with legacy `CONFLUX_LIVE_BBB_URL` / `CONFLUX_BBB_UI_INTEROP_DIR`
+/// fallbacks). Uses `common::HeadlessDisplay` (isolated headless Wayland or Xvfb + isolated
+/// D-Bus & config) so zero visible windows or desktop notifications ever appear.
+#[test]
+#[ignore]
+fn headless_gtk4_ui_interop_peer() {
+    let url = std::env::var("CONFLUX_INTEROP_URL")
+        .or_else(|_| std::env::var("CONFLUX_LIVE_BBB_URL"))
+        .expect("set CONFLUX_INTEROP_URL (or CONFLUX_LIVE_BBB_URL)");
+    let interop_dir = std::env::var("CONFLUX_INTEROP_DIR")
+        .or_else(|_| std::env::var("CONFLUX_BBB_UI_INTEROP_DIR"))
+        .expect("set CONFLUX_INTEROP_DIR (or CONFLUX_BBB_UI_INTEROP_DIR)");
+    run_headless_gtk4_interop_peer(&url, &interop_dir);
+}
+
+/// Backward-compatible alias for [`headless_gtk4_ui_interop_peer`] used by
+/// `docker/verify-conflux-ui-live.mjs` (`./docker/bbb-ctl.sh ui-live`).
+#[test]
+#[ignore]
+fn headless_gtk4_ui_live_bbb_interop_peer() {
+    let url = std::env::var("CONFLUX_LIVE_BBB_URL")
+        .or_else(|_| std::env::var("CONFLUX_INTEROP_URL"))
+        .expect("set CONFLUX_LIVE_BBB_URL");
+    let interop_dir = std::env::var("CONFLUX_BBB_UI_INTEROP_DIR")
+        .or_else(|_| std::env::var("CONFLUX_INTEROP_DIR"))
+        .expect("set CONFLUX_BBB_UI_INTEROP_DIR");
+    run_headless_gtk4_interop_peer(&url, &interop_dir);
 }
 
 /// Real headless GTK4 UI E2E test for Standalone LiveKit (`livekit://` / `/rooms/...?token=...`):

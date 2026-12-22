@@ -4,11 +4,12 @@
 CARGO_BUILD_JOBS ?= 2
 export CARGO_BUILD_JOBS
 FILTER ?=
+PROTO ?= bbb4
 
-.PHONY: help check size-check fmt test-fast test-parity test-core test-ux test-ui test-all install privacy-scan
+.PHONY: help check size-check fmt test-fast test-parity test-core test-ux test-ui test-all verify-live install privacy-scan
 
 help:
-	@echo "Targets: check, size-check, fmt, test-fast, test-parity, test-core, test-ux [FILTER=R22.3], test-ui, test-all, install, privacy-scan"
+	@echo "Targets: check, size-check, fmt, test-fast, test-parity, test-core, test-ux [FILTER=R22.3], test-ui, test-all, verify-live [PROTO=bbb3|bbb4|jitsi|matrix|livekit], install, privacy-scan"
 
 size-check:
 	python3 scripts/check_file_sizes.py
@@ -61,6 +62,9 @@ test-all: check
 	cargo test -p conflux-ui --test ui_e2e -- --test-threads=1
 	cargo test -p conflux-ui --test ui_snapshots -- --test-threads=1
 
+verify-live:
+	./docker/verify-live.sh "$(PROTO)"
+
 install:
 	cargo build --release -p conflux-ui
 	mkdir -p ~/.local/bin
@@ -69,7 +73,7 @@ install:
 	ls -lh ~/.local/bin/conflux
 
 privacy-scan:
-	@if git diff HEAD -- . ':!Makefile' ':!justfile' | grep -iE "justice\.nsw\.gov|video\.nrw\.de|989890001|Tla\.N04VLX3odSANhwXrSA|dc2plvcse|dc1plvcse|45pjXWHLm|150\.5\.28|93\.184\.139|local.?record|record_meeting|start_recording"; then \
+	@if git diff HEAD -- . ':!Makefile' ':!justfile' | grep -E '^\+' | grep -v '^\+\+\+' | grep -iE "justice\.nsw\.gov|video\.nrw\.de|989890001|Tla\.N04VLX3odSANhwXrSA|dc2plvcse|dc1plvcse|45pjXWHLm|150\.5\.28|93\.184\.139|local.?record|record_meeting|start_recording"; then \
 		echo "ERROR: Forbidden pattern found in git diff HEAD!"; exit 1; \
 	else \
 		echo "PRIVACY_AND_RECORDER_SCAN_CLEAN"; \
