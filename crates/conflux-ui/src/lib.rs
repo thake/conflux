@@ -13,5 +13,6 @@ pub(crate) mod snapshot_demo;
 pub(crate) mod snapshots;
 pub(crate) mod stage;
 pub(crate) mod state;
+pub(crate) mod test_harness;
 pub(crate) mod theme;
 pub(crate) mod ui_helpers;
