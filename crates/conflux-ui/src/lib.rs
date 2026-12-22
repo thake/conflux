@@ -1,0 +1,17 @@
+pub mod app;
+pub(crate) mod chat;
+pub(crate) mod config;
+pub(crate) mod i18n;
+pub(crate) mod meeting_view;
+pub mod memory_safety_tests;
+pub(crate) mod prejoin_view;
+pub(crate) mod presentation;
+pub(crate) mod presenter_window;
+pub(crate) mod settings_dialog;
+pub(crate) mod shortcuts;
+pub(crate) mod snapshot_demo;
+pub(crate) mod snapshots;
+pub(crate) mod stage;
+pub(crate) mod state;
+pub(crate) mod theme;
+pub(crate) mod ui_helpers;

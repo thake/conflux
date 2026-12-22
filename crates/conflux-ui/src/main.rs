@@ -1,21 +1,3 @@
-mod app;
-mod chat;
-mod config;
-mod i18n;
-mod meeting_view;
-mod memory_safety_tests;
-mod prejoin_view;
-mod presentation;
-mod presenter_window;
-mod settings_dialog;
-mod shortcuts;
-mod snapshot_demo;
-mod snapshots;
-mod stage;
-mod state;
-mod theme;
-mod ui_helpers;
-
 use gtk4::Application;
 use gtk4::prelude::*;
 use std::sync::Arc;
@@ -37,7 +19,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                -h, --help                 Show this help message and exit\n  \
                -V, --version              Show version and exit\n  \
                --no-hw-accel              Disable GPU hardware video acceleration (CPU only)\n  \
-               --snapshot-dir <DIR>       Capture headless UI snapshots into <DIR>",
+               --snapshot-dir <DIR>       Capture headless UI snapshots into <DIR>\n  \
+               --ux-filter <PATTERN>      Filter cases in --ux-regression-test (e.g. R22.3)",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -74,6 +57,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .windows(2)
         .find(|w| w[0] == "--snapshot-dir")
         .map(|w| std::path::PathBuf::from(&w[1]));
+    if let Some(filter) = args
+        .windows(2)
+        .find(|w| w[0] == "--ux-filter")
+        .map(|w| w[1].clone())
+        && !filter.trim().is_empty()
+    {
+        // SAFETY: called once on the main thread before spawning GTK/tokio worker tasks.
+        unsafe {
+            std::env::set_var("CONFLUX_UX_FILTER", filter.trim());
+        }
+    }
     let mut initial_url = None;
     let mut skip_next = false;
     for a in &args {
@@ -81,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_next = false;
             continue;
         }
-        if a == "--snapshot-dir" {
+        if a == "--snapshot-dir" || a == "--ux-filter" {
             skip_next = true;
             continue;
         }
@@ -105,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     gtk_app.connect_activate(move |application| {
         if memory_safety_test {
-            memory_safety_tests::run_gtk4_memory_safety_suite(application);
+            conflux_ui::memory_safety_tests::run_gtk4_memory_safety_suite(application);
             application.quit();
             return;
         }
@@ -119,7 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             win.present();
             return;
         }
-        app::build_ui(
+        conflux_ui::app::build_ui(
             application,
             Arc::clone(&rt),
             initial_url.clone(),

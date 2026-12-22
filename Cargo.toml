@@ -77,7 +77,11 @@ manual_let_else = "warn"
 semicolon_if_nothing_returned = "warn"
 rest_pat_in_fully_bound_structs = "warn"
 
-# Keep real-time ML inference (DeepFilterNet3, RNNoise, MediaPipe segmentation) fast even in debug/test builds.
+# Keep real-time ML inference (DeepFilterNet3, RNNoise, MediaPipe segmentation) fast even in debug/test builds,
+# and strip heavy DWARF debug info from third-party dependencies so incremental linking stays fast.
+[profile.dev.package."*"]
+debug = false
+
 [profile.dev.package.deep-filter-rt]
 opt-level = 3
 

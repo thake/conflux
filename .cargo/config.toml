@@ -1,0 +1,10 @@
+# Fast incremental builds for Linux development & AI-agent TDD loops.
+# Optional: if `mold` or `lld` is installed on your machine, you can accelerate
+# debug linking further via `~/.cargo/config.toml`:
+#
+#   [target.x86_64-unknown-linux-gnu]
+#   linker = "clang"
+#   rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+[build]
+incremental = true

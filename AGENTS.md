@@ -1,0 +1,59 @@
+# Conflux — AI & Developer Engineering Guide
+
+Conflux is a native Linux GTK4 + Rust multi-protocol video conferencing client supporting:
+- **Skype for Business Server 2019** (`conflux-sfb`)
+- **BigBlueButton 3.0 (SFU) & 4.0 (LiveKit)** (`conflux-bbb`)
+- **Cisco Meeting Server Web Bridge 3** (`conflux-cms`)
+- **Jitsi Meet** (`conflux-jitsi`)
+- **Standalone LiveKit Meet** (`conflux-livekit`)
+- **MatrixRTC / Element Call** (`conflux-matrix`)
+
+## Hard Rules (Never Violate)
+1. **No local meeting recorders** anywhere in code, UI, CLI, or docs (privacy & legal constraint).
+2. **No third-party/government CMS domains, room IDs, IPs, or secrets** in code, tests, logs, or docs. Always redact tokens/passcodes/secrets in logs and persisted settings (`redact_url_secrets`).
+3. **Headless UI testing only** — never launch visible desktop windows from automated tests. All GTK4 tests run under Xvfb/headless harness (`tests/ui_e2e.rs`, `tests/ui_snapshots.rs`, `tests/atspi_smoke.rs`).
+4. **Hardware acceleration must remain disableable** (`--no-hw-accel` / Settings toggle).
+5. **Preserve protocol feature isolation** in `conflux-core`: `--no-default-features --features protocol-{sfb,bbb,livekit,cms}` must always compile cleanly (checked in CI).
+6. **Keep files AI-sized (~400–800 lines target):** Split new features or large test suites into focused sibling modules instead of growing monoliths.
+7. **Deterministic tests:** Prefer event-driven triggers (e.g., firing after SDP answer or via `tokio::sync::Notify`) over tight wall-clock `sleep(ms)` timers that can flake under debug-mode DTLS cert generation.
+
+## Workspace Layout
+
+| Crate | Purpose |
+|---|---|
+| `crates/conflux-sfb` | UCWA 2.0 / SfB 2019 signaling, auth, chat, roster, RDP application sharing |
+| `crates/conflux-sfb-mock` | Deterministic mock SfB server for offline E2E tests |
+| `crates/conflux-bbb` | BigBlueButton 3.0/4.0 GraphQL WS, SFU, whiteboard, polls, breakouts, mock server |
+| `crates/conflux-cms` | Cisco Meeting Server Web Bridge 3 WS/HTTP signaling, moderation, mock server |
+| `crates/conflux-jitsi` | Jitsi XMPP-over-WS, MUC, Jingle-to-Unified-Plan SDP, Colibri, polls, breakouts |
+| `crates/conflux-livekit` | LiveKit protobuf WS signaling, auto-reconnect, full-rejoin roster sync, mock server |
+| `crates/conflux-matrix` | Matrix CS-API `/sync`, MSC3401, OpenID → `lk-jwt-service`, polls, reactions |
+| `crates/conflux-media` | GStreamer audio/video, `str0m` WebRTC, SRTP, TURN/ICE, simulcast, E2EE, AI blur/DeepFilterNet |
+| `crates/conflux-core` | Unified `MeetingBackend` / `MeetingProvider` trait adapters + resilience helpers |
+| `crates/conflux-ui` | GTK4 desktop client (`lib.rs` + thin `main.rs`), i18n (8 locales), headless UI tests |
+| `crates/conflux-cli` | Headless CLI diagnostics & protocol probing tool |
+
+## Critical UI & Session Invariants
+- **Generation-gated session isolation:**
+  - `session_gen` (`AtomicU64`): incremented on every Join, Leave (`wire_leave`), and server-initiated exit (`cleanup_session_on_exit`). All backend-produced UI events are wrapped in `UiMsg::SessionScoped { session_gen, msg }` and dropped immediately if stale.
+  - `webrtc_start_gen` (`AtomicU64`): tags `UiMsg::WebRtcMediaReady` / `WebRtcMediaFailed` and cancels stale in-flight `start_webrtc_media()` tasks across Lobby/Breakout transitions.
+  - `breakout_gen` (`AtomicU64`): guards `SwitchToBreakoutRoom` and `ReturnToMainRoom` so abandoned breakout joins never overwrite `active_backend` or drop `parked_main_backend`.
+- **Lobby privacy invariant:** Never start live mic/camera/SRTP/ScreenCast while `stack != "meeting"`. Entering Lobby from an active call must tear down live media, release screen-sleep inhibition, clear coupled widgets, and re-arm `webrtc_media_pending`.
+- **Capability-driven UI:** Dock controls (`share_btn`, `polls_dock_btn`, `breakouts_dock_btn`, `raise_hand_btn`, `reactions_btn`, whiteboard toolbar) are strictly driven by `Capabilities`. Revoking `caps.screenshare` mid-share must immediately stop active local capture & Presenter Companion.
+- **Locale parity:** Every `tr*()` key must exist with matching placeholders across all 8 JSON files in `crates/conflux-ui/locales/` (enforced by `i18n::tests::all_locales_parse_and_have_100_percent_key_and_placeholder_parity`).
+- **Subscription ordering:** Always subscribe to protocol client event channels *before* awaiting SDP/media publish (`publish_audio_and_video`, `establish_cms_webrtc_peer`) so startup reconnect/advertisement events are never lost.
+
+## Canonical Commands
+
+Use `make <target>` (or `just <target>` if `just` is installed). Default `CARGO_BUILD_JOBS=2` keeps RAM/CPU safe alongside Docker stacks.
+
+| Command | Purpose |
+|---|---|
+| `make check` | `cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings`, protocol feature-flag isolation checks |
+| `make test-fast` | Fast pure-Rust unit tests (`conflux-ui --lib` + pure protocol crates) |
+| `make test-core` | `conflux-core --lib` + `resilience_faults` (`--test-threads=2`) |
+| `make test-ux FILTER=R22.3` | Run a single filtered UX regression case (or all if `FILTER` omitted) |
+| `make test-ui` | Full headless GTK4 `ui_e2e` + `atspi_smoke` + `ui_snapshots` (`--test-threads=1`) |
+| `make test-all` | Full CI-equivalent check + workspace test suite |
+| `make install` | Release build + atomic install to `~/.local/bin/conflux` |
+| `make privacy-scan` | Scan working tree diff for forbidden CMS domains/secrets or local recorders |

@@ -49,7 +49,7 @@ fn count_descendant_widgets(root: &gtk4::Widget) -> usize {
 }
 
 /// Runs all GTK4 memory-safety assertions inside a live `gtk4::Application::activate` callback.
-pub(crate) fn run_gtk4_memory_safety_suite(app: &Application) {
+pub fn run_gtk4_memory_safety_suite(app: &Application) {
     // 1. PresenterWindow Cycle A regression: Rc<PresenterWindow> + Rc<RefCell<MediaState>> MUST
     //    both drop to weak == None after `pw.destroy()` and dropping strong handles.
     {
