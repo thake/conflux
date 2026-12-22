@@ -7,6 +7,7 @@ pub mod memory_safety_tests;
 pub(crate) mod prejoin_view;
 pub(crate) mod presentation;
 pub(crate) mod presenter_window;
+pub mod session_machine;
 pub(crate) mod settings_dialog;
 pub(crate) mod shortcuts;
 pub(crate) mod snapshot_demo;

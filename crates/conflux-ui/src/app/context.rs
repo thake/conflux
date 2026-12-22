@@ -4,6 +4,7 @@ use crate::i18n::tr;
 use crate::meeting_view::MeetingView;
 use crate::prejoin_view::{LobbyView, PassphraseMode, PreJoinView, SaveRoomDialog};
 use crate::presentation::clear_slide_pixbuf_cache;
+use crate::session_machine::{SessionEffect, SessionInput, SessionMachine};
 use crate::settings_dialog::SettingsDialog;
 use crate::shortcuts::ShortcutAction;
 use crate::snapshots::SnapshotWidgets;
@@ -364,11 +365,22 @@ pub(crate) struct AppContext {
     pub(crate) session_gen: Arc<AtomicU64>,
     pub(crate) sfb_active_gen: Arc<AtomicU64>,
     pub(crate) breakout_gen: Arc<AtomicU64>,
+    pub(crate) session_sm: RefCell<SessionMachine>,
     pub(crate) latest_presentation: Rc<RefCell<Option<conflux_core::PresentationSlide>>>,
     pub(crate) presentation_render_pending: Rc<Cell<bool>>,
 }
 
 impl AppContext {
+    pub(crate) fn drive_session(&self, input: SessionInput) -> Vec<SessionEffect> {
+        let mut sm = self.session_sm.borrow_mut();
+        sm.sync_generations(
+            self.session_gen.load(Ordering::SeqCst),
+            self.webrtc_start_gen.load(Ordering::SeqCst),
+            self.breakout_gen.load(Ordering::SeqCst),
+        );
+        sm.reduce(input)
+    }
+
     pub(crate) fn rebuild_stage(&self) {
         rebuild_stage(
             &self.meeting.stage_container,
@@ -886,6 +898,7 @@ impl AppContext {
     /// User-initiated leave (Leave Meeting button or Lobby Cancel button).
     /// Reuses `teardown_media` + `cleanup_session_on_exit` so widget resets never drift.
     pub(crate) fn leave_session(&self) {
+        let _ = self.drive_session(SessionInput::LeaveRequested);
         self.prejoin.join_status.set_visible(false);
         self.prejoin.join_status.set_text("");
         self.meeting.breakout_active_banner.set_visible(false);

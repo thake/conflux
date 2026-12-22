@@ -18,6 +18,7 @@ use crate::prejoin_view::{
     LobbyView, PassphraseMode, PreJoinView, SaveRoomDialog, detect_url_passphrase_mode,
     error_requests_passcode,
 };
+use crate::session_machine::{SessionInput, SessionMachine};
 use crate::settings_dialog::SettingsDialog;
 use crate::snapshots::spawn_snapshot_capture;
 use crate::state::{LayoutMode, MediaState, UiMsg};
@@ -351,6 +352,7 @@ pub fn build_ui(
         session_gen: Arc::new(AtomicU64::new(0)),
         sfb_active_gen: Arc::new(AtomicU64::new(0)),
         breakout_gen: Arc::new(AtomicU64::new(0)),
+        session_sm: RefCell::new(SessionMachine::new()),
         latest_presentation: Rc::new(RefCell::new(None)),
         presentation_render_pending: Rc::new(Cell::new(false)),
     });
@@ -450,6 +452,10 @@ pub fn build_ui(
                         ctx.prejoin.join_status.set_visible(true);
                     }
                     UiMsg::JoinError(err) => {
+                        let cur_gen = ctx.session_gen.load(Ordering::SeqCst);
+                        let _ = ctx.drive_session(SessionInput::JoinFailed {
+                            session_gen: cur_gen,
+                        });
                         let already_tried_passcode = ctx.active_passphrase_mode.get()
                             == PassphraseMode::Passcode
                             && !ctx.prejoin.e2ee_entry.text().trim().is_empty();
