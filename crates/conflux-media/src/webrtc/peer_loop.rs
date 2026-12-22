@@ -107,6 +107,7 @@ impl WebRtcPeer {
                 std::collections::HashMap::new();
             let mut dc_label_to_id: std::collections::HashMap<String, ChannelId> =
                 std::collections::HashMap::new();
+            let mut dc_opened_locally: HashSet<String> = HashSet::new();
             let mut pending_dc_sends: std::collections::HashMap<String, Vec<(bool, Vec<u8>)>> =
                 std::collections::HashMap::new();
             let mut pending_ended: std::collections::VecDeque<WebRtcInboundSample> =
@@ -723,6 +724,19 @@ impl WebRtcPeer {
                                         warn!(%local_addr, %label, error = %e, "WebRTC DataChannel write failed");
                                     }
                                 } else {
+                                    // If we accepted an offer with `m=application` (e.g., Jitsi JVB
+                                    // `<sctp role="server"/>`), initiate an in-band DCEP DataChannel
+                                    // open locally so SCTP connects and `Event::ChannelOpen` fires.
+                                    if dc_opened_locally.insert(label.clone()) {
+                                        let cfg = str0m::channel::ChannelConfig {
+                                            label: label.clone(),
+                                            ..Default::default()
+                                        };
+                                        self.rtc.direct_api().create_data_channel(cfg);
+                                        let _ = self
+                                            .rtc
+                                            .handle_input(Input::Timeout(Instant::now()));
+                                    }
                                     let q = pending_dc_sends.entry(label).or_default();
                                     if q.len() < 32 {
                                         q.push((binary, data));

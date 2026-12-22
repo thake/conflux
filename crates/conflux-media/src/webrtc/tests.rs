@@ -1811,3 +1811,101 @@ async fn audio_rtp_timestamps_start_nonzero_and_advance_across_mute_silence_gap(
         "Audio RTP timestamp must advance across mute silence gap to keep RTCP SRs monotonic (expected >=14000 ticks for ~450ms at 48kHz, got {mute_gap_ticks}; all={timestamps:?})"
     );
 }
+
+#[tokio::test]
+async fn webrtc_answerer_opens_sctp_datachannel_and_delivers_to_offerer() {
+    use str0m::net::{Protocol, Receive};
+    use str0m::{Candidate, Event, Input, Output, Rtc};
+
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let offerer_sock = tokio::net::UdpSocket::bind(loopback).await.unwrap();
+    let offerer_addr = offerer_sock.local_addr().unwrap();
+
+    // Simulate JVB offering m=application (SCTP server) + audio with a=setup:passive
+    let mut offerer_rtc = Rtc::builder().build(Instant::now());
+    offerer_rtc.add_local_candidate(Candidate::host(offerer_addr, Protocol::Udp).unwrap());
+    let mut changes = offerer_rtc.sdp_api();
+    changes.add_media(
+        str0m::media::MediaKind::Audio,
+        str0m::media::Direction::SendRecv,
+        None,
+        None,
+        None,
+    );
+    let _ = changes.add_channel("jvb-init".to_string());
+    let (sdp_offer, pending) = changes.apply().unwrap();
+    // Rewrite offerer setup:actpass -> setup:passive so answerer MUST choose setup:active
+    // (DTLS client + SCTP client), matching JVB's `<sctp role="server" port="5000"/>`.
+    let offer_sdp_for_peer = sdp_offer
+        .to_sdp_string()
+        .replace("a=setup:actpass", "a=setup:passive");
+
+    let (answerer, answer_sdp) = WebRtcPeer::accept_offer(&offer_sdp_for_peer, loopback)
+        .await
+        .expect("accept offer");
+    assert!(
+        answer_sdp.contains("a=setup:active"),
+        "Answerer must respond with a=setup:active when offerer specifies a=setup:passive"
+    );
+
+    let sdp_answer = str0m::change::SdpAnswer::from_sdp_string(&answer_sdp).unwrap();
+    offerer_rtc
+        .sdp_api()
+        .accept_answer(pending, sdp_answer)
+        .expect("offerer accept answer");
+
+    let handle = answerer.start();
+    let payload =
+        br#"{"colibriClass":"ReceiverVideoConstraints","defaultConstraints":{"maxHeight":720}}"#;
+    handle
+        .send_data("colibri", false, payload.to_vec())
+        .await
+        .expect("queue colibri DataChannel payload");
+
+    let offerer_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 2048];
+        let mut saw_colibri_open = false;
+        let mut received_payload: Option<Vec<u8>> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && received_payload.is_none() {
+            let next_timeout = loop {
+                match offerer_rtc.poll_output().unwrap() {
+                    Output::Timeout(t) => break t,
+                    Output::Transmit(tx) => {
+                        let _ = offerer_sock.send_to(&tx.contents, tx.destination).await;
+                    }
+                    Output::Event(Event::ChannelOpen(_, label)) => {
+                        if label == "colibri" {
+                            saw_colibri_open = true;
+                        }
+                    }
+                    Output::Event(Event::ChannelData(cd)) => {
+                        received_payload = Some(cd.data);
+                    }
+                    Output::Event(_) => {}
+                }
+            };
+            let wait = next_timeout
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(25));
+            match tokio::time::timeout(wait, offerer_sock.recv_from(&mut buf)).await {
+                Ok(Ok((n, src))) => {
+                    let recv = Receive::new(Protocol::Udp, src, offerer_addr, &buf[..n]).unwrap();
+                    let _ = offerer_rtc.handle_input(Input::Receive(Instant::now(), recv));
+                }
+                _ => {
+                    let _ = offerer_rtc.handle_input(Input::Timeout(Instant::now()));
+                }
+            }
+        }
+        (saw_colibri_open, received_payload)
+    });
+
+    let (saw_open, got_payload) = offerer_task.await.unwrap();
+    handle.stop();
+    assert!(
+        saw_open,
+        "Answerer calling send_data('colibri', ...) must open DCEP DataChannel 'colibri' over SCTP"
+    );
+    assert_eq!(got_payload.as_deref(), Some(payload.as_slice()));
+}

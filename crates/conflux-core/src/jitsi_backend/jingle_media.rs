@@ -155,11 +155,14 @@ pub(super) async fn accept_jingle_offer(
     let mut data_rx = std::mem::replace(&mut handle.inbound_data_rx, mpsc::channel(1).1);
 
     // Send initial ReceiverVideoConstraints over Colibri SCTP DataChannel when Colibri WS is absent
+    // (using Chrome/lib-jitsi-meet's exact DataChannel label `"JVB data channel"`).
     if !has_colibri_ws {
         let constraints_json = build_colibri_receiver_constraints(&[], 720, 12)
             .to_string()
             .into_bytes();
-        let _ = handle.send_data("colibri", false, constraints_json).await;
+        let _ = handle
+            .send_data("JVB data channel", false, constraints_json)
+            .await;
     }
 
     let fwd_tx = ctx.inbound_tx.clone();

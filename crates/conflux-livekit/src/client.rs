@@ -19,8 +19,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tracing::{debug, info, warn};
 use url::Url;
 
-const BROWSER_USER_AGENT: &str =
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
 fn build_livekit_ws_request(
     rtc_url: &str,

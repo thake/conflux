@@ -2364,7 +2364,13 @@ async fn handle_graphql_frame(
                 BbbState::Connecting
             };
 
-            let (changed, should_subscribe_in_meeting, generation, role_update, client_session_uuid) = {
+            let (
+                changed,
+                should_subscribe_in_meeting,
+                generation,
+                role_update,
+                client_session_uuid,
+            ) = {
                 let mut s = shared.write().await;
                 s.self_user_id = uid;
                 if let Some(name) = u.get("name").and_then(Value::as_str)
@@ -3970,7 +3976,10 @@ mod tests {
         let now = parse_bbb_timestamp("2026-12-22T16:50:12.404Z").unwrap();
         let v1 = build_connection_alive_variables("req-1", "sess-1", 4.0, None, now);
         assert_eq!(v1["applicationRttInMs"], json!(0.0));
-        assert_eq!(v1["traceLog"], json!("traceLog@client|2026-12-22T16:50:12.404Z"));
+        assert_eq!(
+            v1["traceLog"],
+            json!("traceLog@client|2026-12-22T16:50:12.404Z")
+        );
 
         let full_trace = "traceLog@client|2026-12-22T16:50:12.404Z@gqlmiddleware|2026-12-22T16:50:12.409Z@pg|2026-12-22T16:50:12.449+00:00";
         let recv_now = parse_bbb_timestamp("2026-12-22T16:50:12.589Z").unwrap();

@@ -203,17 +203,21 @@ async fn livekit_rtc_ws(
     headers: axum::http::HeaderMap,
     State(shared): State<Arc<MockShared>>,
 ) -> impl IntoResponse {
-    shared.recorded_upgrades.lock().await.push(RecordedWsUpgrade {
-        query: uri.query().unwrap_or("").to_string(),
-        user_agent: headers
-            .get(axum::http::header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string),
-        origin: headers
-            .get(axum::http::header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string),
-    });
+    shared
+        .recorded_upgrades
+        .lock()
+        .await
+        .push(RecordedWsUpgrade {
+            query: uri.query().unwrap_or("").to_string(),
+            user_agent: headers
+                .get(axum::http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            origin: headers
+                .get(axum::http::header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+        });
     if shared.cfg.reject_reconnect_resume && uri.query().is_some_and(|q| q.contains("reconnect=1"))
     {
         return axum::http::StatusCode::GONE.into_response();
@@ -398,16 +402,20 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
             }
             lk::signal_request::Message::AddTrack(add) => {
                 #[allow(deprecated)]
-                shared.recorded_add_tracks.lock().await.push(RecordedAddTrack {
-                    cid: add.cid.clone(),
-                    name: add.name.clone(),
-                    kind: add.r#type,
-                    source: add.source,
-                    disable_dtx: add.disable_dtx,
-                    audio_features: add.audio_features.clone(),
-                    layer_count: add.layers.len(),
-                    stream: add.stream.clone(),
-                });
+                shared
+                    .recorded_add_tracks
+                    .lock()
+                    .await
+                    .push(RecordedAddTrack {
+                        cid: add.cid.clone(),
+                        name: add.name.clone(),
+                        kind: add.r#type,
+                        source: add.source,
+                        disable_dtx: add.disable_dtx,
+                        audio_features: add.audio_features.clone(),
+                        layer_count: add.layers.len(),
+                        stream: add.stream.clone(),
+                    });
                 track_seq += 1;
                 let sid = format!("TR_mock_{track_seq}");
                 if add.source == lk::TrackSource::Microphone as i32 {

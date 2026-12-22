@@ -235,9 +235,7 @@ async fn serve_bbb_api_xml(State(state): State<Arc<RwLock<MockRoomState>>>) -> i
     ([(header::CONTENT_TYPE, "application/xml")], xml)
 }
 
-async fn serve_livekit_head(
-    State(state): State<Arc<RwLock<MockRoomState>>>,
-) -> impl IntoResponse {
+async fn serve_livekit_head(State(state): State<Arc<RwLock<MockRoomState>>>) -> impl IntoResponse {
     state.write().await.livekit_head_probes += 1;
     axum::http::StatusCode::OK
 }

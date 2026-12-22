@@ -11,6 +11,7 @@ use tracing::{error, info};
 pub(crate) fn spawn_bbb_e2e_test(h: TestHarnessHandles) {
     let window_b = h.window.clone();
     let probe_btn_b = h.probe_btn.clone();
+    let name_entry_b = h.name_entry.clone();
     let join_btn_b = h.join_btn.clone();
     let join_status_b = h.join_status.clone();
     let stack_b = h.stack.clone();
@@ -1269,7 +1270,13 @@ pub(crate) fn spawn_bbb_e2e_test(h: TestHarnessHandles) {
             }
         }
 
-        info!("[bbb-e2e] Step 2: Joining BBB meeting...");
+        if let Ok(dn) = std::env::var("CONFLUX_INTEROP_DISPLAY_NAME")
+            && !dn.trim().is_empty()
+        {
+            name_entry_b.set_text(dn.trim());
+            tick().await;
+        }
+        info!("[bbb-e2e] Step 2: Joining meeting...");
         join_btn_b.emit_clicked();
         for _ in 0..80 {
             tick().await;

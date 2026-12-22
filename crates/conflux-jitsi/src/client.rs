@@ -17,6 +17,46 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+const JITSI_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
+fn build_jitsi_ws_request(
+    ws_url: &str,
+    subprotocol: Option<&'static str>,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| JitsiError::WebSocket(e.to_string()))?;
+    let headers = req.headers_mut();
+    headers.insert(
+        "User-Agent",
+        HeaderValue::from_static(JITSI_BROWSER_USER_AGENT),
+    );
+    headers.insert(
+        "Accept-Language",
+        HeaderValue::from_static("en-US,en;q=0.9"),
+    );
+    if let Ok(parsed) = url::Url::parse(ws_url) {
+        let http_scheme = if parsed.scheme() == "wss" {
+            "https"
+        } else {
+            "http"
+        };
+        if let Some(host) = parsed.host_str() {
+            let origin = match parsed.port() {
+                Some(port) => format!("{http_scheme}://{host}:{port}"),
+                None => format!("{http_scheme}://{host}"),
+            };
+            if let Ok(val) = HeaderValue::from_str(&origin) {
+                headers.insert("Origin", val);
+            }
+        }
+    }
+    if let Some(proto) = subprotocol {
+        headers.insert("Sec-WebSocket-Protocol", HeaderValue::from_static(proto));
+    }
+    Ok(req)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JitsiState {
     Connecting,
@@ -161,7 +201,14 @@ pub struct JitsiClient {
 
 impl JitsiClient {
     pub fn new() -> Result<Self> {
+        let mut default_headers = reqwest::header::HeaderMap::new();
+        default_headers.insert(
+            reqwest::header::ACCEPT_LANGUAGE,
+            reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
+        );
         let http = Client::builder()
+            .user_agent(JITSI_BROWSER_USER_AGENT)
+            .default_headers(default_headers)
             .connect_timeout(std::time::Duration::from_secs(12))
             .timeout(std::time::Duration::from_secs(20))
             .build()?;
@@ -235,7 +282,11 @@ impl JitsiClient {
         let events_tx = self.events_tx.clone();
         let handle = tokio::spawn(async move {
             let safe_url = redact_url_query(&ws_url);
-            let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(&ws_url).await else {
+            let Ok(ws_req) = build_jitsi_ws_request(&ws_url, None) else {
+                tracing::warn!(ws_url = %safe_url, "Invalid Jitsi Colibri WebSocket URL");
+                return;
+            };
+            let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(ws_req).await else {
                 tracing::warn!(ws_url = %safe_url, "Failed to connect Jitsi Colibri WebSocket");
                 return;
             };
@@ -294,7 +345,16 @@ impl JitsiClient {
         let mut stun_urls: Vec<String> = Vec::new();
         let mut reachable = false;
 
-        if let Ok(resp) = self.http.get(&cfg_url).send().await
+        let referer = format!("{}/{}", parsed.origin, parsed.room);
+        if let Ok(resp) = self
+            .http
+            .get(&cfg_url)
+            .header("Referer", &referer)
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "no-cors")
+            .header("Sec-Fetch-Dest", "script")
+            .send()
+            .await
             && resp.status().is_success()
             && let Ok(body) = resp.text().await
         {
@@ -378,7 +438,7 @@ impl JitsiClient {
             .collect::<String>();
         let room_jid = format!("{}@{}", parsed.room, cfg.muc_domain);
         let name_clean = if display_name.trim().is_empty() {
-            "Conflux".to_string()
+            "Fellow Jitster".to_string()
         } else {
             display_name.trim().to_string()
         };
@@ -403,13 +463,7 @@ impl JitsiClient {
             s.breakout_rooms.clear();
         }
 
-        let mut req = cfg
-            .ws_url
-            .as_str()
-            .into_client_request()
-            .map_err(|e| JitsiError::WebSocket(e.to_string()))?;
-        req.headers_mut()
-            .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("xmpp"));
+        let req = build_jitsi_ws_request(&cfg.ws_url, Some("xmpp"))?;
 
         let safe_ws = redact_url_query(&cfg.ws_url);
         let (ws_stream, _) = tokio_tungstenite::connect_async(req)
@@ -530,8 +584,22 @@ impl JitsiClient {
                                         .find(|n| n.is_element() && n.tag_name().name() == "jid")
                                         && let Some(jid) = jid_node.text()
                                     {
-                                        shared.write().await.local_jid = jid.trim().to_string();
-                                        info!(local_jid = %jid.trim(), "Jitsi XMPP resource bound");
+                                        let jid_trimmed = jid.trim();
+                                        let mut s = shared.write().await;
+                                        s.local_jid = jid_trimmed.to_string();
+                                        // Match official `lib-jitsi-meet`: derive the 8-hex MUC
+                                        // endpoint ID from the anonymous bare JID UUID prefix
+                                        // (`ad36654a-156f-...` -> `ad36654a`).
+                                        if let Some(prefix) = jid_trimmed
+                                            .split('@')
+                                            .next()
+                                            .filter(|local| local.len() >= 8 && local.contains('-'))
+                                            .and_then(|local| local.split('-').next())
+                                            .filter(|p| p.len() == 8 && p.chars().all(|c| c.is_ascii_hexdigit()))
+                                        {
+                                            s.local_nick = prefix.to_ascii_lowercase();
+                                        }
+                                        info!(local_jid = %jid_trimmed, local_nick = %s.local_nick, "Jitsi XMPP resource bound");
                                     }
                                     bound = true;
                                     // Send Jicofo conference allocation IQ first (matching lib-jitsi-meet);
@@ -609,32 +677,8 @@ impl JitsiClient {
                                                 == Some("http://jabber.org/protocol/disco#info")
                                     })
                                 {
-                                    let node_attr = q
-                                        .attribute("node")
-                                        .map(|n| format!(" node='{}'", xml_escape_attr(n)))
-                                        .unwrap_or_default();
-                                    let disco_reply = format!(
-                                        "<iq id='{}' to='{}' type='result' xmlns='jabber:client'>\
-                                         <query xmlns='http://jabber.org/protocol/disco#info'{node_attr}>\
-                                         <identity category='client' name='Conflux' type='pc'/>\
-                                         <feature var='urn:xmpp:jingle:1'/>\
-                                         <feature var='urn:xmpp:jingle:apps:rtp:1'/>\
-                                         <feature var='urn:xmpp:jingle:apps:rtp:audio'/>\
-                                         <feature var='urn:xmpp:jingle:apps:rtp:video'/>\
-                                         <feature var='urn:xmpp:jingle:transports:ice-udp:1'/>\
-                                         <feature var='urn:xmpp:jingle:apps:dtls:0'/>\
-                                         <feature var='urn:xmpp:jingle:transports:dtls-sctp:1'/>\
-                                         <feature var='urn:ietf:rfc:5888'/>\
-                                         <feature var='urn:ietf:rfc:5761'/>\
-                                         <feature var='urn:ietf:rfc:4588'/>\
-                                         <feature var='http://jitsi.org/tcc'/>\
-                                         <feature var='http://jitsi.org/remb'/>\
-                                         <feature var='http://jitsi.org/source-name'/>\
-                                         <feature var='http://jitsi.org/receive-multiple-video-streams'/>\
-                                         </query></iq>",
-                                        xml_escape_attr(iq_id),
-                                        xml_escape_attr(iq_from)
-                                    );
+                                    let disco_reply =
+                                        build_disco_info_reply(iq_id, iq_from, q.attribute("node"));
                                     let _ = ws_tx_bg.send(disco_reply).await;
                                     continue;
                                 }
@@ -1420,10 +1464,12 @@ fn build_muc_presence_with_password(
         ),
         None => "<x xmlns='http://jabber.org/protocol/muc'/>".to_string(),
     };
+    let stats_id = derive_jitsi_stats_id(nick);
     format!(
         "<presence to='{}/{}' xmlns='jabber:client'>\
          {muc_x}\
-         <c hash='sha-1' node='https://github.com/thake/conflux' ver='conflux1' xmlns='http://jabber.org/protocol/caps'/>\
+         <c hash='sha-1' node='https://jitsi.org/jitsi-meet' ver='jm2026v1' xmlns='http://jabber.org/protocol/caps'/>\
+         <stats-id>{}</stats-id>\
          <nick xmlns='http://jabber.org/protocol/nick'>{}</nick>\
          <audiomuted>{}</audiomuted>\
          <videomuted>{}</videomuted>\
@@ -1431,10 +1477,32 @@ fn build_muc_presence_with_password(
          </presence>",
         xml_escape_attr(room_jid),
         xml_escape_attr(nick),
+        xml_esc(&stats_id),
         xml_esc(display_name),
         audio_muted,
         video_muted,
     )
+}
+
+/// Generates a `lib-jitsi-meet`-style session `<stats-id>` (`<FirstName>-<3-alnum>`, e.g.
+/// `Maya-K4p`) deterministically from the participant's endpoint ID so every presence stanza
+/// within a conference carries a consistent stats-id.
+fn derive_jitsi_stats_id(nick: &str) -> String {
+    const NAMES: [&str; 16] = [
+        "Aria", "Cora", "Elena", "Finn", "Iris", "Jude", "Lila", "Milo", "Nora", "Owen", "Ruby",
+        "Theo", "Vera", "Wren", "Zara", "Liam",
+    ];
+    const ALNUM: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in nick.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let name = NAMES[(h as usize) % NAMES.len()];
+    let c1 = ALNUM[((h >> 8) as usize) % ALNUM.len()] as char;
+    let c2 = ALNUM[((h >> 16) as usize) % ALNUM.len()] as char;
+    let c3 = ALNUM[((h >> 24) as usize) % ALNUM.len()] as char;
+    format!("{name}-{c1}{c2}{c3}")
 }
 
 fn extract_stun_urls(js: &str) -> Vec<String> {
@@ -1677,6 +1745,37 @@ pub fn parse_colibri_sender_constraints(raw_json: &str) -> Option<u32> {
         .map(|h| h as u32)
 }
 
+pub(crate) fn build_disco_info_reply(iq_id: &str, iq_from: &str, node: Option<&str>) -> String {
+    let node_attr = node
+        .map(|n| format!(" node='{}'", xml_escape_attr(n)))
+        .unwrap_or_default();
+    format!(
+        "<iq id='{}' to='{}' type='result' xmlns='jabber:client'>\
+         <query xmlns='http://jabber.org/protocol/disco#info'{node_attr}>\
+         <identity category='client' name='Jitsi Meet' type='web'/>\
+         <feature var='http://jabber.org/protocol/caps'/>\
+         <feature var='http://jitsi.org/json-encoded-sources'/>\
+         <feature var='http://jitsi.org/receive-multiple-video-streams'/>\
+         <feature var='http://jitsi.org/remb'/>\
+         <feature var='http://jitsi.org/source-name'/>\
+         <feature var='http://jitsi.org/tcc'/>\
+         <feature var='http://jitsi.org/visitors-1'/>\
+         <feature var='https://jitsi.org/meet/e2ee'/>\
+         <feature var='urn:ietf:rfc:4588'/>\
+         <feature var='urn:xmpp:jingle:1'/>\
+         <feature var='urn:xmpp:jingle:apps:dtls:0'/>\
+         <feature var='urn:xmpp:jingle:apps:rtp:1'/>\
+         <feature var='urn:xmpp:jingle:apps:rtp:audio'/>\
+         <feature var='urn:xmpp:jingle:apps:rtp:video'/>\
+         <feature var='urn:xmpp:jingle:transports:dtls-sctp:1'/>\
+         <feature var='urn:xmpp:jingle:transports:ice-udp:1'/>\
+         <feature var='urn:xmpp:rayo:client:1'/>\
+         </query></iq>",
+        xml_escape_attr(iq_id),
+        xml_escape_attr(iq_from)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1794,5 +1893,56 @@ mod tests {
         assert_eq!(rooms.len(), 1);
         assert_eq!(rooms[0].name, "Room Alpha");
         assert_eq!(rooms[0].participants.len(), 1);
+    }
+
+    #[test]
+    fn jitsi_presence_and_disco_align_with_jitsi_meet_without_conflux_identifiers() {
+        let pres = build_muc_presence_with_password(
+            "room@muc.meet.jitsi",
+            "ad36654a",
+            "Devon Clarke",
+            true,
+            true,
+            None,
+            None,
+        );
+        assert!(
+            !pres.to_lowercase().contains("conflux") && !pres.contains("github.com/thake"),
+            "MUC presence must never leak 'conflux' or repo URL (got: {pres})"
+        );
+        assert!(
+            pres.contains("node='https://jitsi.org/jitsi-meet'"),
+            "MUC presence caps must advertise official Jitsi Meet caps node (got: {pres})"
+        );
+        assert!(
+            pres.contains("<stats-id>") && pres.contains("</stats-id>"),
+            "MUC presence must include <stats-id> so Jicofo/JVB do not log stats-id=null (got: {pres})"
+        );
+    }
+
+    #[test]
+    fn jitsi_disco_info_matches_jicofo_recognized_uris_and_json_sources() {
+        let reply = build_disco_info_reply(
+            "d-1",
+            "room@muc.meet.jitsi/focus",
+            Some("https://jitsi.org/jitsi-meet#v1"),
+        );
+        assert!(
+            reply.contains("<feature var='https://jitsi.org/meet/e2ee'/>"),
+            "Must advertise Jicofo's exact E2EE URI (got: {reply})"
+        );
+        assert!(
+            reply.contains("<feature var='http://jitsi.org/visitors-1'/>"),
+            "Must advertise Jicofo's exact visitors-1 URI (got: {reply})"
+        );
+        assert!(
+            reply.contains("<feature var='http://jitsi.org/json-encoded-sources'/>"),
+            "Must advertise json-encoded-sources so Jicofo preserves <content name='data'> SCTP in session-initiate (got: {reply})"
+        );
+        assert!(
+            !reply.contains("http://jitsi.org/protocol/e2ee")
+                && !reply.contains("http://jitsi.org/visitors/1"),
+            "Must not advertise unrecognized Jicofo feature URIs (got: {reply})"
+        );
     }
 }

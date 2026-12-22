@@ -112,8 +112,10 @@ impl MeetingBackend for JitsiBackend {
 
     async fn leave(&mut self) -> CoreResult<()> {
         self.abort_media_tasks();
-        // Dropping `JitsiActivePeer` aborts its `fwd_task` and stops its `WebRtcHandle`.
-        let _ = self.active_peer.lock().await.take();
+        if let Some(peer) = self.active_peer.lock().await.take() {
+            peer.fwd_task.abort();
+            peer.handle.stop_graceful().await;
+        }
         self.client
             .leave()
             .await
@@ -527,7 +529,7 @@ impl MeetingBackend for JitsiBackend {
                         {
                             let _ = peer
                                 .handle
-                                .send_data("colibri", false, msg_str.into_bytes())
+                                .send_data("JVB data channel", false, msg_str.into_bytes())
                                 .await;
                         }
                     }

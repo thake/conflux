@@ -130,6 +130,17 @@ pub fn parse_jingle_iq(xml: &str) -> Option<JingleStanza> {
         }
     }
 
+    // Decode Jicofo `http://jitsi.org/json-encoded-sources` `<json-message>` payloads
+    // (`{"sources": { "<owner>": [videoSources, videoGroups, audioSources, audioGroups?] }}`).
+    for jm in jingle
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "json-message")
+    {
+        if let Some(raw_json) = jm.text() {
+            merge_json_encoded_sources(raw_json, &mut contents);
+        }
+    }
+
     Some(JingleStanza {
         iq_id,
         from,
@@ -140,6 +151,144 @@ pub fn parse_jingle_iq(xml: &str) -> Option<JingleStanza> {
         bundle_mids,
         contents,
     })
+}
+
+fn ensure_media_content<'a>(
+    contents: &'a mut Vec<JingleContent>,
+    media: &str,
+) -> &'a mut JingleContent {
+    if let Some(pos) = contents.iter().position(|c| c.media == media) {
+        return &mut contents[pos];
+    }
+    contents.push(JingleContent {
+        name: media.to_string(),
+        creator: "initiator".to_string(),
+        senders: "both".to_string(),
+        media: media.to_string(),
+        payload_types: Vec::new(),
+        hdrexts: Vec::new(),
+        rtcp_mux: true,
+        ssrcs: Vec::new(),
+        ssrc_groups: Vec::new(),
+        ice_ufrag: String::new(),
+        ice_pwd: String::new(),
+        fingerprint_hash: String::new(),
+        fingerprint_val: String::new(),
+        fingerprint_setup: "actpass".to_string(),
+        candidates: Vec::new(),
+        sctp_port: None,
+        sctp_max_msg_size: None,
+        colibri_ws_url: None,
+    });
+    contents.last_mut().unwrap()
+}
+
+fn merge_json_encoded_sources(raw_json: &str, contents: &mut Vec<JingleContent>) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json.trim()) else {
+        return;
+    };
+    let Some(sources_obj) = val.get("sources").and_then(|v| v.as_object()) else {
+        return;
+    };
+
+    let parse_src_list = |arr: &[serde_json::Value], owner: &str| -> Vec<JingleSsrc> {
+        let mut out = Vec::new();
+        for item in arr {
+            let Some(ssrc_val) = item.get("s") else {
+                continue;
+            };
+            let ssrc = match ssrc_val {
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::String(s) if !s.is_empty() => s.clone(),
+                _ => continue,
+            };
+            let msid = item.get("m").and_then(|v| v.as_str()).map(str::to_string);
+            let label = item.get("n").and_then(|v| v.as_str()).map(str::to_string);
+            out.push(JingleSsrc {
+                ssrc,
+                cname: None,
+                msid,
+                label,
+                mslabel: None,
+                owner: Some(owner.to_string()),
+            });
+        }
+        out
+    };
+
+    let parse_grp_list = |arr: &[serde_json::Value]| -> Vec<JingleSsrcGroup> {
+        let mut out = Vec::new();
+        for item in arr {
+            let Some(parts) = item.as_array() else {
+                continue;
+            };
+            if parts.len() < 2 {
+                continue;
+            }
+            let Some(tag) = parts[0].as_str() else {
+                continue;
+            };
+            let semantics = match tag {
+                "f" | "F" => "FID".to_string(),
+                "s" | "S" => "SIM".to_string(),
+                other => other.to_ascii_uppercase(),
+            };
+            let ssrcs: Vec<String> = parts[1..]
+                .iter()
+                .filter_map(|v| match v {
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                })
+                .collect();
+            if !ssrcs.is_empty() {
+                out.push(JingleSsrcGroup { semantics, ssrcs });
+            }
+        }
+        out
+    };
+
+    for (owner, tuple_val) in sources_obj {
+        let Some(tuple) = tuple_val.as_array() else {
+            continue;
+        };
+        if let Some(v_srcs) = tuple.first().and_then(|v| v.as_array())
+            && !v_srcs.is_empty()
+        {
+            let parsed = parse_src_list(v_srcs, owner);
+            if !parsed.is_empty() {
+                ensure_media_content(contents, "video").ssrcs.extend(parsed);
+            }
+        }
+        if let Some(v_grps) = tuple.get(1).and_then(|v| v.as_array())
+            && !v_grps.is_empty()
+        {
+            let parsed = parse_grp_list(v_grps);
+            if !parsed.is_empty() {
+                ensure_media_content(contents, "video")
+                    .ssrc_groups
+                    .extend(parsed);
+            }
+        }
+        if let Some(a_srcs) = tuple.get(2).and_then(|v| v.as_array())
+            && !a_srcs.is_empty()
+        {
+            let parsed = parse_src_list(a_srcs, owner);
+            if !parsed.is_empty() {
+                ensure_media_content(contents, "audio").ssrcs.extend(parsed);
+            }
+        }
+        if let Some(a_grps) = tuple.get(3).and_then(|v| v.as_array())
+            && !a_grps.is_empty()
+        {
+            let parsed = parse_grp_list(a_grps);
+            if !parsed.is_empty() {
+                ensure_media_content(contents, "audio")
+                    .ssrc_groups
+                    .extend(parsed);
+            }
+        }
+    }
 }
 
 fn parse_jingle_content(c: Node<'_, '_>) -> Option<JingleContent> {
@@ -338,10 +487,11 @@ fn parse_jingle_content(c: Node<'_, '_>) -> Option<JingleContent> {
                         colibri_ws_url = Some(url.trim().to_string());
                     }
                 }
-                "sctpmap" => {
+                "sctpmap" | "sctp" => {
                     media = "application".to_string();
                     if let Some(num) = child
                         .attribute("number")
+                        .or_else(|| child.attribute("port"))
                         .and_then(|s| s.parse::<u16>().ok())
                     {
                         sctp_port = Some(num);
@@ -510,10 +660,18 @@ pub fn jingle_to_unified_plan_sdp_full(
         } else {
             &c.fingerprint_val
         };
-        let fp_setup = if c.fingerprint_val.is_empty() {
+        let raw_setup = if c.fingerprint_val.is_empty() {
             first_fp_setup
         } else {
             &c.fingerprint_setup
+        };
+        // Per RFC 5763 & JVB `<sctp role="server"/>`, an answerer receiving `actpass` should
+        // answer `setup:active` (DTLS client + SCTP client, matching Chrome/lib-jitsi-meet).
+        // Presenting `a=setup:passive` in the synthetic offer causes `str0m` to answer `active`.
+        let fp_setup = if raw_setup.eq_ignore_ascii_case("actpass") {
+            "passive"
+        } else {
+            raw_setup
         };
 
         if c.media == "application" {
@@ -691,10 +849,15 @@ pub fn jingle_to_unified_plan_sdp_full(
         } else {
             &base.fingerprint_val
         };
-        let fp_setup = if base.fingerprint_val.is_empty() {
+        let raw_setup = if base.fingerprint_val.is_empty() {
             first_fp_setup
         } else {
             &base.fingerprint_setup
+        };
+        let fp_setup = if raw_setup.eq_ignore_ascii_case("actpass") {
+            "passive"
+        } else {
+            raw_setup
         };
         let pt_list: Vec<&str> = base.payload_types.iter().map(|p| p.id.as_str()).collect();
         let pts = if pt_list.is_empty() {
@@ -786,10 +949,15 @@ pub fn jingle_to_unified_plan_sdp_full(
         } else {
             &base.fingerprint_val
         };
-        let fp_setup = if base.fingerprint_val.is_empty() {
+        let raw_setup = if base.fingerprint_val.is_empty() {
             first_fp_setup
         } else {
             &base.fingerprint_setup
+        };
+        let fp_setup = if raw_setup.eq_ignore_ascii_case("actpass") {
+            "passive"
+        } else {
+            raw_setup
         };
         let pt_list: Vec<&str> = base.payload_types.iter().map(|p| p.id.as_str()).collect();
         let pts = if pt_list.is_empty() {
@@ -1064,7 +1232,7 @@ pub fn sdp_answer_to_jingle_accept(
                 } else {
                     cur.ssrcs.push((
                         ssrc.to_string(),
-                        "conflux".to_string(),
+                        "jitsi".to_string(),
                         Some(msid.to_string()),
                     ));
                 }
@@ -1170,7 +1338,18 @@ pub fn sdp_answer_to_jingle_accept(
                     xml_escape(uri)
                 ));
             }
-            let ep_id = offer.to.rsplit('/').next().filter(|s| !s.is_empty());
+            // Match lib-jitsi-meet source naming `<endpointId>-a0` / `<endpointId>-v0`:
+            // Prosody anonymous JIDs have UUID localparts whose first 8 hex chars equal the
+            // MUC endpoint ID (`ad36654a-156f-...` -> `ad36654a`), whereas the XMPP resourcepart
+            // after `/` is the server-assigned resource (`esKJ8PlHr86a`), NOT the endpoint ID.
+            let ep_id = offer
+                .to
+                .split('@')
+                .next()
+                .filter(|local| local.len() >= 8 && local.contains('-'))
+                .and_then(|local| local.split('-').next())
+                .filter(|p| !p.is_empty())
+                .or_else(|| offer.to.rsplit('/').next().filter(|s| !s.is_empty()));
             let source_name_attr = match (ep_id, sec.media.as_str()) {
                 (Some(ep), "audio") => format!(" name=\"{}-a0\"", xml_escape(ep)),
                 (Some(ep), "video") => {
@@ -1195,7 +1374,32 @@ pub fn sdp_answer_to_jingle_accept(
                 }
                 xml.push_str("</source>");
             }
-            for (sem, group_ssrcs) in &sec.ssrc_groups {
+            // Synthesize Jitsi's Plan-B `<ssrc-group semantics="SIM">` when `str0m` answered
+            // multi-layer simulcast (`a=simulcast:send q;h;f` -> 2..3 primary video SSRCs),
+            // emitting groups in Chrome/lib-jitsi-meet order `[FID[0], SIM, FID[1], FID[2]]`.
+            let has_sim_group = sec
+                .ssrc_groups
+                .iter()
+                .any(|(sem, _)| sem.eq_ignore_ascii_case("SIM"));
+            let synth_sim_ssrcs: Vec<&str> = if sec.media == "video" && !has_sim_group {
+                let fid_primaries: Vec<&str> = sec
+                    .ssrc_groups
+                    .iter()
+                    .filter(|(sem, list)| sem.eq_ignore_ascii_case("FID") && !list.is_empty())
+                    .map(|(_, list)| list[0].as_str())
+                    .collect();
+                if fid_primaries.len() >= 2 {
+                    fid_primaries
+                } else if sec.ssrc_groups.is_empty() && sec.ssrcs.len() >= 2 {
+                    sec.ssrcs.iter().map(|(s, _, _)| s.as_str()).collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let mut emitted_synth_sim = false;
+            for (g_idx, (sem, group_ssrcs)) in sec.ssrc_groups.iter().enumerate() {
                 xml.push_str(&format!(
                     "<ssrc-group semantics=\"{}\" xmlns=\"urn:xmpp:jingle:apps:rtp:ssma:0\">",
                     xml_escape(sem)
@@ -1204,36 +1408,25 @@ pub fn sdp_answer_to_jingle_accept(
                     xml.push_str(&format!("<source ssrc=\"{}\"/>", xml_escape(s)));
                 }
                 xml.push_str("</ssrc-group>");
-            }
-            // Synthesize Jitsi's Plan-B `<ssrc-group semantics="SIM">` when `str0m` answered
-            // multi-layer simulcast (`a=simulcast:send q;h;f` -> 2..3 primary video SSRCs).
-            let has_sim_group = sec
-                .ssrc_groups
-                .iter()
-                .any(|(sem, _)| sem.eq_ignore_ascii_case("SIM"));
-            if sec.media == "video" && !has_sim_group {
-                let fid_primaries: Vec<&str> = sec
-                    .ssrc_groups
-                    .iter()
-                    .filter(|(sem, list)| sem.eq_ignore_ascii_case("FID") && !list.is_empty())
-                    .map(|(_, list)| list[0].as_str())
-                    .collect();
-                let sim_ssrcs: Vec<&str> = if fid_primaries.len() >= 2 {
-                    fid_primaries
-                } else if sec.ssrc_groups.is_empty() && sec.ssrcs.len() >= 2 {
-                    sec.ssrcs.iter().map(|(s, _, _)| s.as_str()).collect()
-                } else {
-                    Vec::new()
-                };
-                if sim_ssrcs.len() >= 2 {
+                if g_idx == 0 && synth_sim_ssrcs.len() >= 2 && !emitted_synth_sim {
                     xml.push_str(
                         "<ssrc-group semantics=\"SIM\" xmlns=\"urn:xmpp:jingle:apps:rtp:ssma:0\">",
                     );
-                    for s in sim_ssrcs {
+                    for s in &synth_sim_ssrcs {
                         xml.push_str(&format!("<source ssrc=\"{}\"/>", xml_escape(s)));
                     }
                     xml.push_str("</ssrc-group>");
+                    emitted_synth_sim = true;
                 }
+            }
+            if synth_sim_ssrcs.len() >= 2 && !emitted_synth_sim {
+                xml.push_str(
+                    "<ssrc-group semantics=\"SIM\" xmlns=\"urn:xmpp:jingle:apps:rtp:ssma:0\">",
+                );
+                for s in &synth_sim_ssrcs {
+                    xml.push_str(&format!("<source ssrc=\"{}\"/>", xml_escape(s)));
+                }
+                xml.push_str("</ssrc-group>");
             }
             xml.push_str("<rtcp-mux/>");
             xml.push_str("</description>");
@@ -1770,5 +1963,200 @@ a=ssrc:7003 cname:conflux\r\n";
         let parsed_rem = parse_jingle_iq(&rem_xml).expect("parse source-remove");
         assert_eq!(parsed_rem.action, "source-remove");
         assert_eq!(parsed_rem.contents[0].ssrcs.len(), 2);
+    }
+
+    #[test]
+    fn jingle_offer_forces_active_dtls_answer_and_uses_muc_endpoint_id_for_sources() {
+        let iq = r#"
+<iq id="iq-align" from="room@muc.meet.jitsi/focus" to="ad36654a-156f-4b2e-94b7-a831d71badbd@meet.jitsi/esKJ8PlHr86a" type="set" xmlns="jabber:client">
+  <jingle action="session-initiate" initiator="room@muc.meet.jitsi/focus" sid="sid-align" xmlns="urn:xmpp:jingle:1">
+    <group semantics="BUNDLE" xmlns="urn:xmpp:jingle:apps:grouping:0">
+      <content name="audio"/>
+      <content name="video"/>
+      <content name="data"/>
+    </group>
+    <content creator="initiator" name="audio" senders="both">
+      <description media="audio" xmlns="urn:xmpp:jingle:apps:rtp:1">
+        <payload-type id="111" name="opus" clockrate="48000" channels="2"/>
+        <rtcp-mux/>
+      </description>
+      <transport ufrag="u1" pwd="p123456789012345678901" xmlns="urn:xmpp:jingle:transports:ice-udp:1">
+        <fingerprint hash="sha-256" setup="actpass" xmlns="urn:xmpp:jingle:apps:dtls:0">AA:BB</fingerprint>
+      </transport>
+    </content>
+    <content creator="initiator" name="video" senders="both">
+      <description media="video" xmlns="urn:xmpp:jingle:apps:rtp:1">
+        <payload-type id="100" name="VP8" clockrate="90000"/>
+        <rtcp-mux/>
+      </description>
+      <transport ufrag="u1" pwd="p123456789012345678901" xmlns="urn:xmpp:jingle:transports:ice-udp:1">
+        <fingerprint hash="sha-256" setup="actpass" xmlns="urn:xmpp:jingle:apps:dtls:0">AA:BB</fingerprint>
+      </transport>
+    </content>
+    <content creator="initiator" name="data" senders="both">
+      <description xmlns="urn:xmpp:jingle:apps:datachannel:0"/>
+      <transport ufrag="u1" pwd="p123456789012345678901" xmlns="urn:xmpp:jingle:transports:ice-udp:1">
+        <fingerprint hash="sha-256" setup="actpass" xmlns="urn:xmpp:jingle:apps:dtls:0">AA:BB</fingerprint>
+        <sctp role="server" port="5000" xmlns="urn:xmpp:jingle:transports:dtls-sctp:1"/>
+      </transport>
+    </content>
+  </jingle>
+</iq>"#;
+        let offer = parse_jingle_iq(iq).expect("parse offer");
+        let data_content = offer.contents.iter().find(|c| c.name == "data").unwrap();
+        assert_eq!(data_content.media, "application");
+        assert_eq!(data_content.sctp_port, Some(5000));
+
+        let sdp = jingle_to_unified_plan_sdp_full(&offer, &[], &["q", "h", "f"], None);
+        assert!(
+            sdp.contains("a=setup:passive") && !sdp.contains("a=setup:actpass"),
+            "Offer SDP handed to str0m must rewrite actpass->passive so str0m answers setup:active (DTLS/SCTP client)"
+        );
+
+        let fake_answer = "\
+v=0\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+a=mid:audio\r\n\
+a=ice-ufrag:ans1\r\n\
+a=ice-pwd:anspwd1234567890123456\r\n\
+a=fingerprint:sha-256 11:22\r\n\
+a=setup:active\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+a=ssrc:1001 msid:stream1 track1\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 100\r\n\
+a=mid:video\r\n\
+a=ice-ufrag:ans1\r\n\
+a=ice-pwd:anspwd1234567890123456\r\n\
+a=fingerprint:sha-256 11:22\r\n\
+a=setup:active\r\n\
+a=rtpmap:100 VP8/90000\r\n\
+a=ssrc-group:FID 2001 2002\r\n\
+a=ssrc-group:FID 2003 2004\r\n\
+a=ssrc-group:FID 2005 2006\r\n\
+a=ssrc:2001 cname:v1\r\n\
+a=ssrc:2002 cname:v1\r\n\
+a=ssrc:2003 cname:v1\r\n\
+a=ssrc:2004 cname:v1\r\n\
+a=ssrc:2005 cname:v1\r\n\
+a=ssrc:2006 cname:v1\r\n\
+m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n\
+a=mid:data\r\n\
+a=sctp-port:5000\r\n";
+
+        let xml = sdp_answer_to_jingle_accept(
+            fake_answer,
+            "acc-1",
+            &offer,
+            "ad36654a-156f-4b2e-94b7-a831d71badbd@meet.jitsi/esKJ8PlHr86a",
+        );
+        assert!(
+            xml.contains("name=\"ad36654a-a0\"") && xml.contains("name=\"ad36654a-v0\""),
+            "Media source names must use 8-hex MUC endpoint ID (ad36654a), not XMPP resourcepart (esKJ8PlHr86a): {xml}"
+        );
+        assert!(
+            !xml.to_lowercase().contains("conflux"),
+            "session-accept must never leak 'conflux': {xml}"
+        );
+        // Verify Chrome/lib-jitsi-meet group ordering: FID, SIM, FID, FID
+        let first_fid = xml.find("semantics=\"FID\"").unwrap();
+        let sim_pos = xml.find("semantics=\"SIM\"").unwrap();
+        let last_fid = xml.rfind("semantics=\"FID\"").unwrap();
+        assert!(
+            first_fid < sim_pos && sim_pos < last_fid,
+            "Expected Chrome/Jitsi SSRC group order [FID, SIM, FID, FID], got xml: {xml}"
+        );
+    }
+
+    #[test]
+    fn parse_jingle_iq_decodes_jicofo_json_encoded_sources_and_data_content() {
+        // 1. Live Jicofo `session-initiate` with `http://jitsi.org/json-encoded-sources`:
+        //    includes `<content name='data'>` with `<sctpmap>` AND `<json-message>` sources.
+        let init_iq = r#"<iq id='iq-init' from='room@muc.meet.jitsi/focus' to='ad36654a-156f-4b2e-94b7-a831d71badbd@meet.jitsi/res1' type='set'>
+  <jingle action='session-initiate' sid='sid-json-1' initiator='focus@auth.meet.jitsi/focus' xmlns='urn:xmpp:jingle:1'>
+    <content creator='initiator' name='audio' senders='both'>
+      <description media='audio' xmlns='urn:xmpp:jingle:apps:rtp:1'>
+        <payload-type id='111' name='opus' clockrate='48000' channels='2'/>
+      </description>
+      <transport ufrag='uf1' pwd='pwd12345678901234567890' xmlns='urn:xmpp:jingle:transports:ice-udp:1'>
+        <fingerprint hash='sha-256' setup='actpass' xmlns='urn:xmpp:jingle:apps:dtls:0'>AA:BB</fingerprint>
+      </transport>
+    </content>
+    <content creator='initiator' name='video' senders='both'>
+      <description media='video' xmlns='urn:xmpp:jingle:apps:rtp:1'>
+        <payload-type id='100' name='VP8' clockrate='90000'/>
+      </description>
+      <transport ufrag='uf1' pwd='pwd12345678901234567890' xmlns='urn:xmpp:jingle:transports:ice-udp:1'>
+        <fingerprint hash='sha-256' setup='actpass' xmlns='urn:xmpp:jingle:apps:dtls:0'>AA:BB</fingerprint>
+      </transport>
+    </content>
+    <content creator='initiator' name='data' senders='both'>
+      <description media='application' xmlns='urn:xmpp:jingle:apps:rtp:1'/>
+      <transport ufrag='uf1' pwd='pwd12345678901234567890' xmlns='urn:xmpp:jingle:transports:ice-udp:1'>
+        <fingerprint hash='sha-256' setup='actpass' xmlns='urn:xmpp:jingle:apps:dtls:0'>AA:BB</fingerprint>
+        <sctpmap number='5000' streams='1024' protocol='webrtc-datachannel' xmlns='urn:xmpp:jingle:transports:dtls-sctp:1'/>
+      </transport>
+    </content>
+    <group semantics='BUNDLE' xmlns='urn:xmpp:jingle:apps:grouping:0'>
+      <content name='audio'/><content name='video'/><content name='data'/>
+    </group>
+    <json-message xmlns='http://jitsi.org/jitmeet'>{"sources":{"jvb":[[{"s":3517805338,"n":"jvb-v0","m":"mixedmslabel mixedlabelvideo0"}],[],[{"s":566216546,"n":"jvb-a0","m":"mixedmslabel mixedlabelaudio0"}]]}}</json-message>
+  </jingle>
+</iq>"#;
+        let init = parse_jingle_iq(init_iq).expect("parse session-initiate");
+        assert_eq!(init.contents.len(), 3);
+        let data = init.contents.iter().find(|c| c.name == "data").unwrap();
+        assert_eq!(data.media, "application");
+        assert_eq!(data.sctp_port, Some(5000));
+
+        let init_audio = init.contents.iter().find(|c| c.media == "audio").unwrap();
+        assert_eq!(init_audio.ssrcs.len(), 1);
+        assert_eq!(init_audio.ssrcs[0].ssrc, "566216546");
+        assert_eq!(init_audio.ssrcs[0].owner.as_deref(), Some("jvb"));
+        assert_eq!(
+            init_audio.ssrcs[0].msid.as_deref(),
+            Some("mixedmslabel mixedlabelaudio0")
+        );
+
+        let init_video = init.contents.iter().find(|c| c.media == "video").unwrap();
+        assert_eq!(init_video.ssrcs.len(), 1);
+        assert_eq!(init_video.ssrcs[0].ssrc, "3517805338");
+        assert_eq!(init_video.ssrcs[0].owner.as_deref(), Some("jvb"));
+
+        // 2. Live Jicofo `source-add` with ONLY `<json-message>` (zero `<content>` elements!):
+        let src_add_iq = r#"<iq id='iq-sa' from='room@muc.meet.jitsi/focus' to='ad36654a@meet.jitsi/res1' type='set'>
+  <jingle action='source-add' sid='sid-json-1' xmlns='urn:xmpp:jingle:1'>
+    <json-message xmlns='http://jitsi.org/jitmeet'>{"sources":{"5f2372f1":[[{"s":2231986306,"n":"5f2372f1-v0","m":"ms1 vtrack1"},{"s":2021074828,"n":"5f2372f1-v0"},{"s":2033403579,"n":"5f2372f1-v0"}],[["f",2231986306,2021074828],["s",2231986306,2033403579]],[{"s":1893528687,"n":"5f2372f1-a0","m":"ms1 atrack1"}]]}}</json-message>
+  </jingle>
+</iq>"#;
+        let sa = parse_jingle_iq(src_add_iq).expect("parse json source-add");
+        let sa_video = sa
+            .contents
+            .iter()
+            .find(|c| c.media == "video")
+            .expect("synthesized video content for json source-add");
+        assert_eq!(sa_video.ssrcs.len(), 3);
+        assert_eq!(sa_video.ssrcs[0].ssrc, "2231986306");
+        assert_eq!(sa_video.ssrcs[0].owner.as_deref(), Some("5f2372f1"));
+        assert_eq!(sa_video.ssrcs[0].msid.as_deref(), Some("ms1 vtrack1"));
+        assert_eq!(sa_video.ssrc_groups.len(), 2);
+        assert_eq!(sa_video.ssrc_groups[0].semantics, "FID");
+        assert_eq!(
+            sa_video.ssrc_groups[0].ssrcs,
+            vec!["2231986306", "2021074828"]
+        );
+        assert_eq!(sa_video.ssrc_groups[1].semantics, "SIM");
+        assert_eq!(
+            sa_video.ssrc_groups[1].ssrcs,
+            vec!["2231986306", "2033403579"]
+        );
+
+        let sa_audio = sa
+            .contents
+            .iter()
+            .find(|c| c.media == "audio")
+            .expect("synthesized audio content for json source-add");
+        assert_eq!(sa_audio.ssrcs.len(), 1);
+        assert_eq!(sa_audio.ssrcs[0].ssrc, "1893528687");
+        assert_eq!(sa_audio.ssrcs[0].owner.as_deref(), Some("5f2372f1"));
     }
 }

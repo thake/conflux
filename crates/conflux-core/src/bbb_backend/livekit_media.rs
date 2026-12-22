@@ -6,6 +6,9 @@ impl BbbBackend {
         bind_addr: SocketAddr,
     ) -> CoreResult<ConferenceMediaBridge> {
         let session = self.connect_livekit(bind_addr).await?;
+        // Subscribe BEFORE awaiting subscriber ICE+DTLS or media publish so startup
+        // reconnect/track events are never missed (subscription ordering invariant).
+        let mut lk_events = session.client.subscribe();
         // Wait for the primary Subscriber PeerConnection to become ICE+DTLS active first so
         // LiveKit transitions the participant to `ACTIVE` and fires `participant_joined` BEFORE
         // publishing audio/video tracks (matching official LiveKit JS SDK `subscriber_primary`
@@ -15,7 +18,6 @@ impl BbbBackend {
                 .wait_until_subscriber_connected(std::time::Duration::from_millis(2500))
                 .await;
         }
-        let mut lk_events = session.client.subscribe();
         let self_uid =
             self.client.self_user_id().await.unwrap_or_else(|| {
                 format!("w_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
