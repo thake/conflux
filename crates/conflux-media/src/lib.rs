@@ -1,3 +1,20 @@
+//! Protocol-independent GStreamer + `str0m` WebRTC media, DSP, E2EE, and RFC 5766/8656 TURN engine.
+//!
+//! # Media Invariants
+//! - **RTP timestamp continuity (`RtpTimestampClock`):** Seed outbound RTP timestamps with a
+//!   non-zero random offset (RFC 3550) and advance across mute/pause gaps using monotonic
+//!   wall-clock deltas so SFUs and remote jitter buffers never stall or jump backwards.
+//! - **Answerer DCEP data channels:** Open client-initiated SCTP channels via DCEP
+//!   (`create_data_channel`) without pre-allocating colliding stream IDs so JVB/LiveKit data
+//!   channels interoperate cleanly.
+//! - **Hardware acceleration must remain disableable:** Every GStreamer VA-API/NVENC/V4L2 path
+//!   must gracefully fall back to software codecs when `--no-hw-accel` or Settings disables it.
+//! - **Protocol-independent effects & privacy:** DeepFilterNet3/RNNoise audio DSP (`audio_dsp`)
+//!   and MediaPipe background blur/presets (`effects`) operate purely on local frames before
+//!   encoding. Local meeting recording is strictly forbidden (privacy & legal invariant).
+//! - **RFC 5766/8656 TURN (`turn.rs`):** Standard WebRTC TURN-UDP/TCP/TLS lives here; Microsoft
+//!   SfB 2019 `[MS-TURN]` lives separately in `conflux-sfb::turn`.
+
 pub mod audio;
 pub mod audio_dsp;
 pub mod devices;

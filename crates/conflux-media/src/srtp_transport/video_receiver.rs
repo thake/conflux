@@ -268,7 +268,7 @@ struct GalleryBranchEntry {
 ///
 /// Demuxes inbound SRTP video packets by RTP SSRC via `rtpssrcdemux` and dynamically
 /// spawns an independent `queue ! rtph264depay ! avdec_h264 ! videoconvert ! gtk4paintablesink`
-/// branch for each remote video stream (bounded to [`MAX_GALLERY_SSRC_BRANCHES`] with idle
+/// branch for each remote video stream (bounded to `MAX_GALLERY_SSRC_BRANCHES` with idle
 /// branch reaping), notifying the UI via a bounded channel.
 pub struct MultiStreamVideoReceiver {
     pipeline: gst::Pipeline,
@@ -558,7 +558,7 @@ impl MultiStreamVideoReceiver {
         ))
     }
 
-    /// Number of currently active remote H.264 decoder branches (capped at [`MAX_GALLERY_SSRC_BRANCHES`]).
+    /// Number of currently active remote H.264 decoder branches (capped at `MAX_GALLERY_SSRC_BRANCHES`).
     pub fn active_branch_count(&self) -> usize {
         self.active_branches.lock().map(|m| m.len()).unwrap_or(0)
     }

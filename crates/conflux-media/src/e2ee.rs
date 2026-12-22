@@ -189,7 +189,7 @@ impl FrameCryptor {
         })
     }
 
-    /// Creates a disabled pass-through cryptor (can be activated later via [`set_key`]).
+    /// Creates a disabled pass-through cryptor (can be activated later via [`Self::set_key`]).
     pub fn disabled() -> SharedFrameCryptor {
         Arc::new(Self {
             enabled: AtomicBool::new(false),

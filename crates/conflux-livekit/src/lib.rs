@@ -1,7 +1,21 @@
 //! Pure-Rust LiveKit RTC signaling client, URL parser, and mock server for Conflux.
 //!
-//! Shared by both standalone LiveKit Meet rooms (`conflux-core::livekit_backend`) and
-//! BigBlueButton 3.0+/4.0's embedded LiveKit media transport (`conflux-bbb`).
+//! Shared by both standalone LiveKit Meet rooms (`conflux-core::livekit_backend`),
+//! MatrixRTC / Element Call (`conflux-core::matrix_backend`), and BigBlueButton 3.0+/4.0's
+//! embedded LiveKit media transport (`conflux-bbb`).
+//!
+//! # Protocol Invariants
+//! - **Codec agreement (`AddTrackRequest` vs SDP):** `AddTrackRequest` advertises
+//!   `SimulcastCodec { codec: "vp8", .. }`; therefore `conflux-core::livekit_session` MUST pass
+//!   `WebRtcVideoCodecPolicy::PreferVp8` so the published SDP offer puts VP8 first and matches
+//!   what LiveKit SFU binds for simulcast layers.
+//! - **Metadata grant check:** Only send `UpdateParticipantMetadata` when the `JoinResponse`
+//!   JWT permission grants `can_update_own_metadata`; otherwise LiveKit logs a permission error.
+//! - **Explicit subscription (`auto_subscribe=false`):** Connect with `auto_subscribe=0` (matching
+//!   `livekit-client` JS SDK) and emit explicit `UpdateSubscription` requests per remote track.
+//! - **Track fields & CIDs:** Set `disable_red: true` on video tracks, use standard UUIDv4 client
+//!   track IDs (`cid`), and include JS SDK query parameters (`sdk=js`, `version=...`, `protocol=15`)
+//!   with Chrome browser headers from `conflux-common`.
 
 pub mod client;
 pub mod error;

@@ -30,7 +30,7 @@ struct Cli {
 enum Commands {
     /// Read-only probe of a meet. URL to inspect SfB server version and Join Launcher metadata
     Probe {
-        /// Meeting URL (e.g. https://meet.example.com/user/MEETINGID)
+        /// Meeting URL (e.g. `<https://meet.example.com/user/MEETINGID>`)
         url: String,
     },
     /// Fetch live MRAS TURN credentials and allocate an Edge relay port via [MS-TURN] Pseudo-TLS 443

@@ -2,9 +2,23 @@
 //!
 //! Provides:
 //! - Protocol-agnostic conferencing abstractions ([`protocol`]) with compile-time Cargo feature
-//!   flags (`protocol-sfb`, `protocol-bbb`, `protocol-livekit`) and runtime [`ProtocolRegistry`]
-//!   auto-detection.
-//! - Media bridge helpers (`start_av_negotiation`, `activate_av_bridges`, `run_appsharing_session`).
+//!   flags (`protocol-sfb`, `protocol-bbb`, `protocol-livekit`, `protocol-cms`, `protocol-jitsi`,
+//!   `protocol-matrix`) and runtime [`ProtocolRegistry`] auto-detection.
+//! - Shared LiveKit WebRTC session engine ([`livekit_session`]) reused by standalone LiveKit,
+//!   BBB 4.0, and MatrixRTC / Element Call.
+//! - Protocol-agnostic reconnect/backoff resilience helpers ([`resilience`]).
+//!
+//! # Core Invariants
+//! - **Compile-time feature isolation:** Every single feature (`protocol-{sfb,bbb,livekit,cms,
+//!   jitsi,matrix}`) MUST compile independently with `--no-default-features --features <flag>`
+//!   (enforced by `make check` and CI).
+//! - **Subscription-before-publish ordering:** Backends must subscribe to underlying protocol
+//!   client event channels *before* awaiting SDP/media publish (`publish_audio_and_video`,
+//!   `establish_cms_webrtc_peer`) so startup stream advertisements or reconnect events are never
+//!   dropped.
+//! - **Capability-driven contract:** Backends report accurate [`Capabilities`] (screenshare,
+//!   polls, breakouts, raise hand, reactions, whiteboard) and update them dynamically on role or
+//!   permission changes so the UI enforces server permissions faithfully.
 
 #[cfg(feature = "protocol-bbb")]
 pub mod bbb_backend;

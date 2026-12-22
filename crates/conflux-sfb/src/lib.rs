@@ -1,3 +1,17 @@
+//! Skype for Business Server 2019 (UCWA 2.0, AVMCU SRTP, `[MS-TURN]`, VBSS/RDP sharing) client.
+//!
+//! # Protocol Invariants
+//! - **Proprietary `[MS-TURN]` (`turn.rs`):** SfB 2019 Edge servers speak Microsoft's `[MS-TURN]`
+//!   (MRAS token auth, `MS-VERSION`, pseudo-TLS TCP framing), NOT standard RFC 5766/8656 WebRTC
+//!   TURN (which lives in `conflux-media::turn`). Keep the two implementations strictly separate.
+//! - **Multiplexed gallery video SDP:** SfB 2019 AVMCU negotiates multiple `m=video` sections with
+//!   explicit `recvonly` / MSI source labels; preserve section ordering and rejected (`port 0`)
+//!   sections verbatim when answering or re-inviting.
+//! - **Application sharing (RDP over SRTP X-DATA):** Desktop sharing runs over ICE-TCP + RFC 3711
+//!   SRTP carrying `X-DATA` RDP PDUs (`srtp_xdata.rs`), completely independent of WebRTC video.
+//! - **UCWA 2.0 event channel:** Always advance the `p-next` URL sequentially and redact
+//!   `MsRtcOAuth` / bearer tokens in diagnostic logs.
+
 pub mod client;
 pub mod conference;
 pub mod error;

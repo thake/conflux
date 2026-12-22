@@ -11,6 +11,16 @@
 //! - Unified Plan WebRTC SDP offer/answer & Trickle ICE exchange, stream advertisement/selection,
 //!   participant roster, public & direct chat, raise/lower hand, waiting-room (lobby) status,
 //!   and call-move / session-end handling.
+//!
+//! # Protocol Invariants
+//! - **Cookie priming before join:** Always issue `GET /` with the shared cookie store before
+//!   `POST /api/join` so Web Bridge 3 CSRF/session cookies are populated.
+//! - **Server push ACKs:** Every server-initiated HTTP-over-WebSocket request on `/websockify/`
+//!   must be answered with a `200 OK` frame promptly or CMS will tear down the signaling socket.
+//! - **Subscription ordering:** Subscribe to `CmsClient::subscribe()` *before* establishing the
+//!   WebRTC peer (`establish_cms_webrtc_peer`) so startup stream advertisements are never missed.
+//! - **Secret redaction & headers:** Redact `secret`/`passcode` query parameters in logs and use
+//!   `conflux-common` browser `User-Agent` / `Accept-Language` with no custom client tokens.
 
 pub mod client;
 pub mod error;
