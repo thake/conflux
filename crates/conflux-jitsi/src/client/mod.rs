@@ -1,0 +1,437 @@
+//! Pure-Rust Jitsi Meet XMPP-over-WebSocket (RFC 7395) + MUC (XEP-0045) + Jingle signaling client.
+
+use crate::error::{JitsiError, Result};
+use crate::jingle::{JingleStanza, parse_jingle_iq};
+use crate::url::JitsiMeetingUrl;
+use chrono::{DateTime, Utc};
+use futures_util::{SinkExt, StreamExt};
+use regex::Regex;
+use reqwest::Client;
+use roxmltree::Document;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+const JITSI_BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
+mod controls;
+#[cfg(test)]
+mod tests;
+mod xmpp;
+
+use controls::*;
+pub use controls::{
+    apply_jitsi_poll_answer, build_colibri_receiver_constraints, parse_colibri_sender_constraints,
+    parse_jitsi_breakout_rooms, parse_jitsi_new_poll, snap_jvb_height,
+};
+
+fn build_jitsi_ws_request(
+    ws_url: &str,
+    subprotocol: Option<&'static str>,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| JitsiError::WebSocket(e.to_string()))?;
+    let headers = req.headers_mut();
+    headers.insert(
+        "User-Agent",
+        HeaderValue::from_static(JITSI_BROWSER_USER_AGENT),
+    );
+    headers.insert(
+        "Accept-Language",
+        HeaderValue::from_static("en-US,en;q=0.9"),
+    );
+    if let Ok(parsed) = url::Url::parse(ws_url) {
+        let http_scheme = if parsed.scheme() == "wss" {
+            "https"
+        } else {
+            "http"
+        };
+        if let Some(host) = parsed.host_str() {
+            let origin = match parsed.port() {
+                Some(port) => format!("{http_scheme}://{host}:{port}"),
+                None => format!("{http_scheme}://{host}"),
+            };
+            if let Ok(val) = HeaderValue::from_str(&origin) {
+                headers.insert("Origin", val);
+            }
+        }
+    }
+    if let Some(proto) = subprotocol {
+        headers.insert("Sec-WebSocket-Protocol", HeaderValue::from_static(proto));
+    }
+    Ok(req)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JitsiState {
+    Connecting,
+    InLobby,
+    Connected,
+    Denied(String),
+    Left,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JitsiPollOption {
+    pub id: u32,
+    pub label: String,
+    pub votes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JitsiPoll {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<JitsiPollOption>,
+    pub voters: HashMap<String, Vec<bool>>,
+    pub ended: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JitsiBreakoutRoom {
+    pub id: String,
+    pub jid: String,
+    pub name: String,
+    pub is_main: bool,
+    pub participants: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JitsiParticipant {
+    pub nick: String,
+    pub display_name: String,
+    pub is_moderator: bool,
+    pub audio_muted: bool,
+    pub video_muted: bool,
+    pub hand_raised: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JitsiChatMessage {
+    pub id: String,
+    pub sender_nick: String,
+    pub sender_name: String,
+    pub text: String,
+    pub timestamp: DateTime<Utc>,
+    pub is_self: bool,
+    pub recipient_nick: Option<String>,
+    pub recipient_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum JitsiEvent {
+    StateChanged(JitsiState),
+    ParticipantJoined(JitsiParticipant),
+    ParticipantUpdated(JitsiParticipant),
+    ParticipantLeft {
+        nick: String,
+    },
+    ChatReceived(JitsiChatMessage),
+    ReactionReceived {
+        sender_nick: String,
+        sender_name: String,
+        emoji: String,
+    },
+    JingleOffer(JingleStanza),
+    JingleSourceAdd(JingleStanza),
+    JingleSourceRemove(JingleStanza),
+    JingleTerminated {
+        sid: String,
+    },
+    SenderVideoConstraints {
+        ideal_height: u32,
+    },
+    PollUpdated(Option<JitsiPoll>),
+    BreakoutRoomsUpdated(Vec<JitsiBreakoutRoom>),
+    LocalAudioMuted(bool),
+    RoleChanged {
+        is_moderator: bool,
+    },
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct JitsiServerConfig {
+    pub domain: String,
+    pub muc_domain: String,
+    pub ws_url: String,
+    pub stun_urls: Vec<String>,
+    pub server_reachable: bool,
+}
+
+struct ActiveJitsiConn {
+    ws_tx: mpsc::Sender<String>,
+    leaving: Arc<std::sync::atomic::AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ActiveJitsiConn {
+    fn drop(&mut self) {
+        self.leaving
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.task.abort();
+    }
+}
+
+#[derive(Default)]
+struct SharedJitsiState {
+    url: Option<JitsiMeetingUrl>,
+    domain: String,
+    muc_domain: String,
+    room_jid: String,
+    local_jid: String,
+    local_nick: String,
+    display_name: String,
+    is_moderator: bool,
+    audio_muted: bool,
+    video_muted: bool,
+    hand_raised_ts: Option<i64>,
+    participants: HashMap<String, JitsiParticipant>,
+    last_jingle_offer: Option<JingleStanza>,
+    pending_source_adds: Vec<JingleStanza>,
+    stun_urls: Vec<String>,
+    lobby_room_jid: Option<String>,
+    active_poll: Option<JitsiPoll>,
+    breakout_rooms: Vec<JitsiBreakoutRoom>,
+}
+
+#[derive(Clone)]
+pub struct JitsiClient {
+    http: Client,
+    events_tx: broadcast::Sender<JitsiEvent>,
+    conn: Arc<Mutex<Option<ActiveJitsiConn>>>,
+    shared: Arc<RwLock<SharedJitsiState>>,
+}
+
+impl JitsiClient {
+    pub fn new() -> Result<Self> {
+        let mut default_headers = reqwest::header::HeaderMap::new();
+        default_headers.insert(
+            reqwest::header::ACCEPT_LANGUAGE,
+            reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
+        );
+        let http = Client::builder()
+            .user_agent(JITSI_BROWSER_USER_AGENT)
+            .default_headers(default_headers)
+            .connect_timeout(std::time::Duration::from_secs(12))
+            .timeout(std::time::Duration::from_secs(20))
+            .build()?;
+        let (events_tx, _) = broadcast::channel(256);
+        Ok(Self {
+            http,
+            events_tx,
+            conn: Arc::new(Mutex::new(None)),
+            shared: Arc::new(RwLock::new(SharedJitsiState {
+                audio_muted: true,
+                video_muted: true,
+                ..Default::default()
+            })),
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<JitsiEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub async fn local_jid(&self) -> String {
+        self.shared.read().await.local_jid.clone()
+    }
+
+    pub async fn local_nick(&self) -> String {
+        self.shared.read().await.local_nick.clone()
+    }
+
+    pub async fn is_moderator(&self) -> bool {
+        self.shared.read().await.is_moderator
+    }
+
+    pub async fn participants(&self) -> Vec<JitsiParticipant> {
+        self.shared
+            .read()
+            .await
+            .participants
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub async fn last_jingle_offer(&self) -> Option<JingleStanza> {
+        self.shared.read().await.last_jingle_offer.clone()
+    }
+
+    pub async fn pending_source_adds(&self) -> Vec<JingleStanza> {
+        self.shared.read().await.pending_source_adds.clone()
+    }
+
+    pub async fn stun_urls(&self) -> Vec<String> {
+        self.shared.read().await.stun_urls.clone()
+    }
+
+    pub async fn active_poll(&self) -> Option<JitsiPoll> {
+        self.shared.read().await.active_poll.clone()
+    }
+
+    pub async fn breakout_rooms(&self) -> Vec<JitsiBreakoutRoom> {
+        self.shared.read().await.breakout_rooms.clone()
+    }
+
+    /// Connects a JVB Colibri WebSocket (`<web-socket url="..."/>` from Jingle transport),
+    /// sends initial `ReceiverVideoConstraints`, returns a sender channel for dynamic per-tile
+    /// constraint updates, and parses inbound `SenderVideoConstraints` (`idealHeight`) events.
+    pub fn spawn_colibri_ws(
+        &self,
+        ws_url: String,
+    ) -> (mpsc::Sender<String>, tokio::task::JoinHandle<()>) {
+        let (tx, mut rx) = mpsc::channel::<String>(32);
+        let events_tx = self.events_tx.clone();
+        let handle = tokio::spawn(async move {
+            let safe_url = redact_url_query(&ws_url);
+            let Ok(ws_req) = build_jitsi_ws_request(&ws_url, None) else {
+                tracing::warn!(ws_url = %safe_url, "Invalid Jitsi Colibri WebSocket URL");
+                return;
+            };
+            let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(ws_req).await else {
+                tracing::warn!(ws_url = %safe_url, "Failed to connect Jitsi Colibri WebSocket");
+                return;
+            };
+            info!(ws_url = %safe_url, "Connected to Jitsi JVB Colibri WebSocket");
+            let (mut sink, mut stream) = ws_stream.split();
+            let initial = build_colibri_receiver_constraints(&[], 720, 12).to_string();
+            let _ = sink.send(Message::Text(initial.into())).await;
+            let mut iv = tokio::time::interval(std::time::Duration::from_secs(15));
+            iv.tick().await;
+            loop {
+                tokio::select! {
+                    maybe_payload = rx.recv() => {
+                        let Some(payload) = maybe_payload else {
+                            let _ = sink.send(Message::Close(None)).await;
+                            break;
+                        };
+                        if sink.send(Message::Text(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = iv.tick() => {
+                        if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    msg = stream.next() => {
+                        match msg {
+                            Some(Ok(Message::Text(t))) => {
+                                if let Some(ideal_h) = parse_colibri_sender_constraints(&t) {
+                                    let _ = events_tx.send(JitsiEvent::SenderVideoConstraints {
+                                        ideal_height: ideal_h,
+                                    });
+                                }
+                            }
+                            Some(Ok(Message::Ping(p))) => {
+                                let _ = sink.send(Message::Pong(p)).await;
+                            }
+                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+        (tx, handle)
+    }
+
+    /// Probes `https://<host>/config.js` to extract XMPP `hosts.domain`, `hosts.muc`, and
+    /// `websocket` URL.
+    pub async fn probe(&self, raw_url: &str) -> Result<(JitsiMeetingUrl, JitsiServerConfig)> {
+        let parsed = JitsiMeetingUrl::parse(raw_url)?;
+        let cfg_url = format!("{}/config.js", parsed.origin);
+        let mut domain = "meet.jitsi".to_string();
+        let mut muc_domain = "muc.meet.jitsi".to_string();
+        let mut ws_url = parsed.default_ws_url();
+        let mut stun_urls: Vec<String> = Vec::new();
+        let mut reachable = false;
+
+        let referer = format!("{}/{}", parsed.origin, parsed.room);
+        if let Ok(resp) = self
+            .http
+            .get(&cfg_url)
+            .header("Referer", &referer)
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "no-cors")
+            .header("Sec-Fetch-Dest", "script")
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(body) = resp.text().await
+        {
+            reachable = true;
+            if let Some(d) = extract_js_string(&body, "domain") {
+                domain = d;
+            }
+            if let Some(m) = extract_js_string(&body, "muc") {
+                muc_domain = m;
+            } else {
+                muc_domain = format!("conference.{domain}");
+            }
+            stun_urls = extract_stun_urls(&body);
+            if let Some(w) = extract_js_string(&body, "websocket") {
+                let mut resolved = if w.starts_with("ws://") || w.starts_with("wss://") {
+                    let is_safe = url::Url::parse(&w).ok().is_some_and(|wu| {
+                        let scheme_ok = if parsed.origin.starts_with("https://") {
+                            wu.scheme() == "wss"
+                        } else {
+                            true
+                        };
+                        let host_ok = wu
+                            .host_str()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&parsed.host));
+                        scheme_ok && (parsed.jwt.is_none() || host_ok)
+                    });
+                    if is_safe {
+                        w
+                    } else {
+                        warn!(
+                            host = %parsed.host,
+                            "Ignoring Jitsi config.js websocket that downgrades TLS or crosses host with JWT"
+                        );
+                        parsed.default_ws_url()
+                    }
+                } else if w.starts_with('/') {
+                    let ws_origin = parsed
+                        .origin
+                        .replacen("https://", "wss://", 1)
+                        .replacen("http://", "ws://", 1);
+                    format!("{ws_origin}{w}")
+                } else {
+                    parsed.default_ws_url()
+                };
+                if !resolved.contains("room=") {
+                    let sep = if resolved.contains('?') { '&' } else { '?' };
+                    resolved.push_str(&format!("{sep}room={}", parsed.room));
+                }
+                if let Some(ref jwt) = parsed.jwt
+                    && !resolved.contains("token=")
+                {
+                    resolved.push_str(&format!("&token={jwt}"));
+                }
+                ws_url = resolved;
+            }
+        }
+
+        Ok((
+            parsed,
+            JitsiServerConfig {
+                domain,
+                muc_domain,
+                ws_url,
+                stun_urls,
+                server_reachable: reachable,
+            },
+        ))
+    }
+}

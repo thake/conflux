@@ -1,0 +1,248 @@
+use super::*;
+
+type GraphQlWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+pub(super) fn normalize_bbb_resource_url(raw: &str, origin: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('/') {
+        return format!("{origin}{trimmed}");
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return format!("{origin}/{trimmed}");
+    }
+    if let (Ok(parsed), Ok(base)) = (url::Url::parse(trimmed), url::Url::parse(origin))
+        && let (Some(h), Some(bh)) = (parsed.host_str(), base.host_str())
+        && h != bh
+        && !h.contains('.')
+        && h != "localhost"
+        && h.parse::<std::net::IpAddr>().is_err()
+    {
+        let pq = match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_string(),
+        };
+        return format!("{origin}{pq}");
+    }
+    trimmed.to_string()
+}
+
+pub(super) async fn connect_graphql_ws(
+    ws_graphql_url: &str,
+    origin: &str,
+    session_token: &str,
+    client_session_uuid: &str,
+    ws_cookie: Option<&str>,
+) -> Result<(
+    futures_util::stream::SplitSink<GraphQlWsStream, Message>,
+    futures_util::stream::SplitStream<GraphQlWsStream>,
+)> {
+    let mut req = ws_graphql_url
+        .into_client_request()
+        .map_err(|e| BbbError::WebSocket(format!("Invalid WS request: {e}")))?;
+    req.headers_mut().insert(
+        "User-Agent",
+        HeaderValue::from_static(BBB_BROWSER_USER_AGENT),
+    );
+    req.headers_mut().insert(
+        "Accept-Language",
+        HeaderValue::from_static(BBB_ACCEPT_LANGUAGE),
+    );
+    req.headers_mut()
+        .insert("Cache-Control", HeaderValue::from_static("no-cache"));
+    req.headers_mut()
+        .insert("Pragma", HeaderValue::from_static("no-cache"));
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        HeaderValue::from_static("graphql-transport-ws"),
+    );
+    if let Ok(orig_hv) = HeaderValue::from_str(origin) {
+        req.headers_mut().insert("Origin", orig_hv);
+    }
+    req.headers_mut().insert(
+        "X-Session-Token",
+        HeaderValue::from_str(session_token)
+            .map_err(|e| BbbError::WebSocket(format!("Invalid sessionToken header: {e}")))?,
+    );
+    if let Some(cookie_val) = ws_cookie
+        && let Ok(hv) = HeaderValue::from_str(cookie_val)
+    {
+        req.headers_mut().insert("Cookie", hv);
+    }
+
+    let (ws_stream, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .map_err(|e| BbbError::WebSocket(format!("GraphQL WS connect failed: {e}")))?;
+    let (mut ws_sink, mut ws_source) = ws_stream.split();
+
+    let init_msg = json!({
+        "type": "connection_init",
+        "payload": {
+            "headers": {
+                "X-Session-Token": session_token,
+                "X-ClientSessionUUID": client_session_uuid,
+                "X-ClientType": "HTML5",
+                "X-ClientIsMobile": "false",
+            }
+        }
+    });
+    debug!(
+        ws_url = %ws_graphql_url,
+        has_cookie = ws_cookie.is_some(),
+        "Sending BBB GraphQL connection_init"
+    );
+    ws_sink
+        .send(Message::Text(init_msg.to_string().into()))
+        .await
+        .map_err(|e| BbbError::WebSocket(format!("connection_init send failed: {e}")))?;
+
+    let mut close_diag = String::new();
+    let acked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(item) = ws_source.next().await {
+            match item {
+                Ok(Message::Text(txt)) => {
+                    debug!(frame = %txt, "BBB GraphQL pre-ack frame");
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        match v.get("type").and_then(Value::as_str) {
+                            Some("connection_ack") => return true,
+                            Some("ping") => {
+                                let _ = ws_sink
+                                    .send(Message::Text(
+                                        json!({ "type": "pong", "payload": { "message": "keepalive" } })
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    close_diag = format!("unexpected text frame: {txt}");
+                }
+                Ok(Message::Close(cf)) => {
+                    close_diag = format!("closed by server: {cf:?}");
+                    return false;
+                }
+                Err(e) => {
+                    close_diag = format!("ws error: {e}");
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    if !acked {
+        return Err(BbbError::GraphQl(format!(
+            "Did not receive GraphQL connection_ack from BBB server ({close_diag})"
+        )));
+    }
+    Ok((ws_sink, ws_source))
+}
+
+pub(super) async fn detect_server_version(http: &Client, origin: &str) -> BbbServerVersion {
+    let base = origin.trim_end_matches('/');
+    let api_url = format!("{base}/bigbluebutton/api");
+    let referer = format!("{base}/html5client/");
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        http.get(&api_url)
+            .header("Content-Type", "application/json")
+            .header("Referer", &referer)
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Dest", "empty")
+            .send(),
+    )
+    .await;
+    if let Ok(Ok(resp)) = res
+        && resp.status().is_success()
+        && let Ok(body) = resp.text().await
+        && let Some(ver) = BbbServerVersion::parse_api_response(&body)
+    {
+        return ver;
+    }
+    BbbServerVersion::default()
+}
+
+pub(super) fn parse_bbb_timestamp(ts: &str) -> Option<DateTime<Utc>> {
+    let trimmed = ts.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f%#z",
+        "%Y-%m-%d %H:%M:%S%.f%#z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
+            return Some(dt.with_timezone(&Utc));
+        }
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
+        }
+    }
+    None
+}
+
+pub(super) fn compute_breakout_remaining_secs(
+    duration_secs: Option<u32>,
+    started_at: Option<DateTime<Utc>>,
+) -> Option<u32> {
+    let dur = duration_secs?;
+    let Some(start) = started_at else {
+        return Some(dur);
+    };
+    let elapsed = (Utc::now() - start).num_seconds().max(0) as u32;
+    Some(dur.saturating_sub(elapsed))
+}
+
+pub(super) fn build_connection_alive_variables(
+    server_request_id: &str,
+    client_session_uuid: &str,
+    network_rtt_ms: f64,
+    last_application_rtt_ms: Option<f64>,
+    now: DateTime<Utc>,
+) -> Value {
+    let trace_log = format!(
+        "traceLog@client|{}",
+        now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    );
+    json!({
+        "serverRequestId": server_request_id,
+        "clientSessionUUID": client_session_uuid,
+        "networkRttInMs": network_rtt_ms,
+        "applicationRttInMs": last_application_rtt_ms.unwrap_or(0.0),
+        "traceLog": trace_log,
+    })
+}
+
+pub(super) fn parse_tracelog_app_rtt_ms(trace_log: &str, now: DateTime<Utc>) -> Option<f64> {
+    let rest = trace_log.strip_prefix("traceLog@client|")?;
+    let client_ts_str = rest.split('@').next()?.trim();
+    let sent_at = parse_bbb_timestamp(client_ts_str)?;
+    let elapsed_ms = (now - sent_at).num_milliseconds();
+    if (0..=60_000).contains(&elapsed_ms) {
+        Some(elapsed_ms.max(1) as f64)
+    } else {
+        None
+    }
+}
+
+pub(super) fn urlencoding_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}

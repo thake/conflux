@@ -1,0 +1,48 @@
+use super::TestHarnessHandles;
+use crate::config::UserSettings;
+use crate::i18n::tr;
+use crate::prejoin_view::PreJoinView;
+use crate::stage::rebuild_stage;
+use crate::state::{LayoutMode, UiMsg};
+use crate::theme::{DockStyle, set_dock_btn_state};
+use crate::ui_helpers::DEPARTED_RECIPIENT_SENTINEL;
+use conflux_core::{ConferenceEvent, ConferenceState, default_registry};
+use conflux_media::BackgroundEffect;
+use gtk4::prelude::*;
+use gtk4::{gdk, glib};
+use std::rc::Rc;
+use std::sync::Arc;
+use tracing::{error, info};
+
+mod rounds_10_16;
+mod rounds_17_20;
+mod rounds_1_2;
+mod rounds_21_22;
+mod rounds_3_5;
+mod rounds_6_9;
+
+pub(crate) fn spawn_ux_regression_test(h: TestHarnessHandles) {
+    let app_u = h.app.clone();
+    glib::spawn_future_local(async move {
+        let mut failures: Vec<String> = Vec::new();
+        let mut ran_cases: usize = 0;
+        rounds_1_2::run_rounds_1_2(&h, &mut failures, &mut ran_cases).await;
+        rounds_3_5::run_rounds_3_5(&h, &mut failures, &mut ran_cases).await;
+        rounds_6_9::run_rounds_6_9(&h, &mut failures, &mut ran_cases).await;
+        rounds_10_16::run_rounds_10_16(&h, &mut failures, &mut ran_cases).await;
+        rounds_17_20::run_rounds_17_20(&h, &mut failures, &mut ran_cases).await;
+        rounds_21_22::run_rounds_21_22(&h, &mut failures, &mut ran_cases).await;
+        if failures.is_empty() {
+            info!(
+                ran_cases,
+                "[ux-regression] ALL filtered UX assertions PASSED!"
+            );
+            app_u.quit();
+        } else {
+            for f in &failures {
+                error!("[ux-regression] FAILED: {f}");
+            }
+            std::process::exit(1);
+        }
+    });
+}

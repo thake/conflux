@@ -1,0 +1,357 @@
+use super::*;
+
+#[test]
+fn roundtrips_background_effect_keys() {
+    assert_eq!(BackgroundEffect::from_key("off"), BackgroundEffect::Off);
+    assert_eq!(
+        BackgroundEffect::from_key(&BackgroundEffect::SoftBlur.as_key()),
+        BackgroundEffect::SoftBlur
+    );
+    assert_eq!(
+        BackgroundEffect::from_key(&BackgroundEffect::StrongBlur.as_key()),
+        BackgroundEffect::StrongBlur
+    );
+    let img = BackgroundEffect::Image(PathBuf::from("/tmp/office.png"));
+    assert_eq!(BackgroundEffect::from_key(&img.as_key()), img);
+    for preset in [
+        BackgroundPreset::ModernOffice,
+        BackgroundPreset::WarmStudio,
+        BackgroundPreset::MinimalGradient,
+    ] {
+        let eff = BackgroundEffect::Preset(preset);
+        assert_eq!(BackgroundEffect::from_key(&eff.as_key()), eff);
+    }
+}
+
+#[test]
+fn segments_real_portrait_and_applies_blur_and_virtual_background() {
+    let portrait_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../conflux-ui/assets/demo/anna.jpg");
+    let img = image::open(&portrait_path)
+        .expect("demo portrait anna.jpg should exist")
+        .resize_exact(320, 180, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let original = img.into_raw();
+
+    // 1. Direct ONNX inference check: center person > 0.7, top-left background corner < 0.3
+    let model = LoadedSegModel::load().expect("MediaPipe ONNX model should load");
+    let mut input_buf = Vec::new();
+    let mut mask = vec![0.0f32; MODEL_W * MODEL_H];
+    assert!(model.infer_mask(&original, w, h, &mut input_buf, &mut mask));
+    let center_score = mask[(MODEL_H / 2) * MODEL_W + (MODEL_W / 2)];
+    let corner_score = mask[2 * MODEL_W + 2];
+    assert!(
+        center_score > 0.7,
+        "expected foreground center score > 0.7, got {center_score}"
+    );
+    assert!(
+        corner_score < 0.3,
+        "expected background corner score < 0.3, got {corner_score}"
+    );
+
+    // 2. Off mode must be a byte-identical passthrough
+    let mut proc = BackgroundProcessor::new();
+    let mut passthrough = original.clone();
+    proc.process_rgba_in_place(&mut passthrough, w, h, &BackgroundEffect::Off);
+    assert_eq!(passthrough, original);
+
+    // 3. StrongBlur must modify background pixels while keeping center foreground sharp
+    let mut blurred = original.clone();
+    proc.process_rgba_in_place(&mut blurred, w, h, &BackgroundEffect::StrongBlur);
+    assert_ne!(blurred, original);
+
+    // 4. Built-in presets (ModernOffice, WarmStudio, MinimalGradient) decode & composite cleanly
+    for preset in [
+        BackgroundPreset::ModernOffice,
+        BackgroundPreset::WarmStudio,
+        BackgroundPreset::MinimalGradient,
+    ] {
+        let mut frame = original.clone();
+        proc.process_rgba_in_place(&mut frame, w, h, &BackgroundEffect::Preset(preset));
+        assert_ne!(
+            frame, original,
+            "preset {preset:?} should modify background"
+        );
+    }
+
+    // 5. Virtual background image must replace the background corner with the solid green image
+    let bg_path = std::env::temp_dir().join("sfb_test_virtual_bg.png");
+    let green = image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 220, 40, 255]));
+    green.save(&bg_path).expect("save temp virtual bg");
+
+    let mut vbg = original.clone();
+    proc.process_rgba_in_place(&mut vbg, w, h, &BackgroundEffect::Image(bg_path.clone()));
+    let _ = std::fs::remove_file(&bg_path);
+
+    let corner_idx = (4 * w + 4) * 4;
+    assert!(
+        vbg[corner_idx + 1] > 180 && vbg[corner_idx] < 60,
+        "expected background corner to be replaced with green virtual bg, got {:?}",
+        &vbg[corner_idx..corner_idx + 4]
+    );
+}
+
+#[test]
+fn guided_filter_snaps_coarse_mask_to_sharp_edge_and_masked_blur_prevents_halo() {
+    // 1. Guided filter test: sharp vertical luminance boundary at x = 32 (bright left, dark right)
+    //    with a blurry/misaligned ramp mask across x = 28..36. Guided filter must sharpen transition at x=32!
+    let (w, h) = (64usize, 64usize);
+    let mut guide = vec![0.0f32; w * h];
+    let mut mask = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            guide[i] = if x < 32 { 0.95 } else { 0.05 };
+            mask[i] = if x <= 26 {
+                1.0
+            } else if x >= 38 {
+                0.0
+            } else {
+                (38 - x) as f32 / 12.0
+            };
+        }
+    }
+    let raw_just_left = mask[32 * w + 31];
+    let raw_just_right = mask[32 * w + 32];
+    let mut scratch = GuidedScratch::default();
+    guided_filter_mask(&guide, &mut mask, &mut scratch, w, h, 4, 0.002);
+    let refined_just_left = mask[32 * w + 31];
+    let refined_just_right = mask[32 * w + 32];
+    assert!(
+        (refined_just_left - refined_just_right) > (raw_just_left - raw_just_right) * 3.0,
+        "Guided filter should dramatically sharpen mask transition across the true image edge (raw: {raw_just_left:.3}->{raw_just_right:.3}, refined: {refined_just_left:.3}->{refined_just_right:.3})"
+    );
+
+    // 2. Masked blur anti-halo test: bright red foreground block [16..48, 16..48] on solid dark blue background.
+    //    Mask-weighted blur must keep pixels 2px outside the foreground dark blue (zero red halo!),
+    //    whereas unmasked blur bleeds strong red into the background.
+    let mut src = vec![0u8; w * h * 4];
+    let mut fg_mask = vec![0.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let inside = (16..48).contains(&x) && (16..48).contains(&y);
+            fg_mask[i] = if inside { 1.0 } else { 0.0 };
+            let c = i * 4;
+            if inside {
+                src[c] = 250;
+                src[c + 1] = 20;
+                src[c + 2] = 20;
+                src[c + 3] = 255;
+            } else {
+                src[c] = 10;
+                src[c + 1] = 20;
+                src[c + 2] = 180;
+                src[c + 3] = 255;
+            }
+        }
+    }
+    let mut masked_out = vec![0u8; w * h * 4];
+    let mut accum = Vec::new();
+    let mut ftmp = Vec::new();
+    masked_box_blur_rgba(
+        &src,
+        &fg_mask,
+        &mut masked_out,
+        &mut accum,
+        &mut ftmp,
+        w,
+        h,
+        8,
+    );
+
+    let mut naive_out = src.clone();
+    let mut utmp = vec![0u8; w * h * 4];
+    let mut col_scratch = Vec::new();
+    box_blur_rgba(&mut naive_out, &mut utmp, &mut col_scratch, w, h, 8);
+
+    // Pixel (14, 32) is 2px outside the red foreground boundary in the blue background
+    let probe = (32 * w + 14) * 4;
+    assert!(
+        masked_out[probe] < 25 && masked_out[probe + 2] > 165,
+        "Mask-weighted blur should keep background free of foreground red halo, got RGB=({},{},{})",
+        masked_out[probe],
+        masked_out[probe + 1],
+        masked_out[probe + 2]
+    );
+    assert!(
+        naive_out[probe] > masked_out[probe] + 40,
+        "Sanity check: naive unmasked blur produces strong red halo ({}) vs masked ({})",
+        naive_out[probe],
+        masked_out[probe]
+    );
+}
+
+#[test]
+fn e2e_gstreamer_video_effects_pipeline_hot_switches_blur_and_virtual_bg() {
+    crate::init().expect("GStreamer init");
+    let portrait_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../conflux-ui/assets/demo/anna.jpg");
+    let img = image::open(&portrait_path)
+        .expect("demo portrait anna.jpg should exist")
+        .resize_exact(320, 180, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let portrait_rgba = img.into_raw();
+
+    // Full encode/decode GStreamer roundtrip:
+    // appsrc(RGBA) -> capsfilter(attach_rgba_effect_probe) -> videoconvert -> vp8enc -> vp8dec -> videoconvert -> appsink(RGBA)
+    let pipeline = gst::Pipeline::with_name("e2e-video-effects-test");
+    let rgba_caps = gst::Caps::builder("video/x-raw")
+        .field("format", "RGBA")
+        .field("width", w)
+        .field("height", h)
+        .field("framerate", gst::Fraction::new(15, 1))
+        .build();
+    let src = gst::ElementFactory::make("appsrc")
+        .property("is-live", true)
+        .property_from_str("format", "time")
+        .property("caps", &rgba_caps)
+        .build()
+        .unwrap()
+        .downcast::<gstreamer_app::AppSrc>()
+        .unwrap();
+    let effect_caps = gst::ElementFactory::make("capsfilter")
+        .property("caps", &rgba_caps)
+        .build()
+        .unwrap();
+    let conv_enc = gst::ElementFactory::make("videoconvert").build().unwrap();
+    let vp8enc = gst::ElementFactory::make("vp8enc")
+        .property("deadline", 1i64)
+        .property("target-bitrate", 900_000i32)
+        .build()
+        .expect("vp8enc");
+    let vp8dec = gst::ElementFactory::make("vp8dec").build().expect("vp8dec");
+    let conv_dec = gst::ElementFactory::make("videoconvert").build().unwrap();
+    let out_caps = gst::ElementFactory::make("capsfilter")
+        .property(
+            "caps",
+            gst::Caps::builder("video/x-raw")
+                .field("format", "RGBA")
+                .build(),
+        )
+        .build()
+        .unwrap();
+    let sink = gst::ElementFactory::make("appsink")
+        .property("sync", false)
+        .property("max-buffers", 4u32)
+        .property("drop", true)
+        .build()
+        .unwrap()
+        .downcast::<gstreamer_app::AppSink>()
+        .unwrap();
+
+    pipeline
+        .add_many([
+            src.upcast_ref(),
+            &effect_caps,
+            &conv_enc,
+            &vp8enc,
+            &vp8dec,
+            &conv_dec,
+            &out_caps,
+            sink.upcast_ref(),
+        ])
+        .unwrap();
+    gst::Element::link_many([
+        src.upcast_ref(),
+        &effect_caps,
+        &conv_enc,
+        &vp8enc,
+        &vp8dec,
+        &conv_dec,
+        &out_caps,
+        sink.upcast_ref(),
+    ])
+    .unwrap();
+
+    let shared_effect = new_shared_background_effect(BackgroundEffect::Off);
+    attach_rgba_effect_probe(&effect_caps, Arc::clone(&shared_effect));
+
+    let latest_frame = Arc::new(Mutex::new((0u64, Vec::<u8>::new())));
+    let rx_cb = Arc::clone(&latest_frame);
+    sink.set_callbacks(
+        gstreamer_app::AppSinkCallbacks::builder()
+            .new_sample(move |appsink| {
+                let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
+                if let Ok(mut g) = rx_cb.lock() {
+                    g.0 += 1;
+                    g.1 = map.as_slice().to_vec();
+                }
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+
+    pipeline.set_state(gst::State::Playing).unwrap();
+
+    let mut pts_ms = 0u64;
+    let mut push_and_wait = |target_frames: u64| -> Vec<u8> {
+        let start_cnt = latest_frame.lock().unwrap().0;
+        for _ in 0..80 {
+            let mut buf = gst::Buffer::from_slice(portrait_rgba.clone());
+            if let Some(b) = buf.get_mut() {
+                b.set_pts(gst::ClockTime::from_mseconds(pts_ms));
+                b.set_duration(gst::ClockTime::from_mseconds(66));
+            }
+            pts_ms += 66;
+            let _ = src.push_buffer(buf);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if latest_frame.lock().unwrap().0 >= start_cnt + target_frames {
+                break;
+            }
+        }
+        let g = latest_frame.lock().unwrap();
+        assert!(
+            g.0 >= start_cnt + target_frames && !g.1.is_empty(),
+            "Expected >= {target_frames} decoded VP8 frames (got delta={})",
+            g.0.saturating_sub(start_cnt)
+        );
+        g.1.clone()
+    };
+
+    let mean_abs_diff =
+        |a: &[u8], b: &[u8], xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| -> f64 {
+            let mut sum = 0u64;
+            let mut cnt = 0u64;
+            let stride = w as usize;
+            for y in ys {
+                for x in xs.clone() {
+                    let idx = (y * stride + x) * 4;
+                    sum += u64::from(a[idx].abs_diff(b[idx]))
+                        + u64::from(a[idx + 1].abs_diff(b[idx + 1]))
+                        + u64::from(a[idx + 2].abs_diff(b[idx + 2]));
+                    cnt += 3;
+                }
+            }
+            sum as f64 / cnt.max(1) as f64
+        };
+
+    // 1. Baseline Off
+    let frame_off = push_and_wait(3);
+
+    // 2. Live hot-switch to halo-free StrongBlur
+    *shared_effect.write().unwrap() = BackgroundEffect::StrongBlur;
+    let frame_blur = push_and_wait(4);
+    let bg_diff_blur = mean_abs_diff(&frame_off, &frame_blur, 0..48, 0..48);
+    let fg_diff_blur = mean_abs_diff(&frame_off, &frame_blur, 136..184, 70..115);
+    assert!(
+        bg_diff_blur > fg_diff_blur * 1.5 && fg_diff_blur < 20.0,
+        "StrongBlur should modify background ({bg_diff_blur:.2}) while keeping portrait foreground intact ({fg_diff_blur:.2})"
+    );
+
+    // 3. Live hot-switch to MinimalGradient virtual background
+    *shared_effect.write().unwrap() = BackgroundEffect::Preset(BackgroundPreset::MinimalGradient);
+    let frame_vbg = push_and_wait(4);
+    let bg_diff_vbg = mean_abs_diff(&frame_off, &frame_vbg, 0..48, 0..48);
+    let fg_diff_vbg = mean_abs_diff(&frame_off, &frame_vbg, 136..184, 70..115);
+    assert!(
+        bg_diff_vbg > 40.0 && fg_diff_vbg < 22.0,
+        "Virtual background should replace corner ({bg_diff_vbg:.2}) while preserving center subject ({fg_diff_vbg:.2})"
+    );
+
+    let _ = pipeline.set_state(gst::State::Null);
+}

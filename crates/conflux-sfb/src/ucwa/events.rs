@@ -1,0 +1,450 @@
+use super::*;
+
+impl UcwaClient {
+    pub async fn poll_events(
+        &self,
+        origin: &str,
+        events_url: &str,
+        token: &str,
+        self_display_name: &str,
+    ) -> Result<ParsedEventBatch> {
+        let resp = self
+            .http
+            .get(events_url)
+            .bearer_auth(token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header("X-MS-Namespace", "internal")
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(SfbError::Ucwa(format!(
+                "UCWA event poll failed ({status}): {body}"
+            )));
+        }
+
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| SfbError::Ucwa(format!("invalid UCWA event batch JSON: {e}")))?;
+
+        debug!(
+            senders = body
+                .get("sender")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len),
+            "UCWA 2.0 event batch"
+        );
+
+        let next_events_url = body
+            .pointer("/_links/next/href")
+            .and_then(Value::as_str)
+            .and_then(|h| resolve_href(origin, h))
+            .unwrap_or_else(|| events_url.to_string());
+
+        let mut events = Vec::new();
+        let mut discovered_add_messaging_url = None;
+        let mut discovered_send_message_url = None;
+        let mut discovered_set_is_typing_url = None;
+        let mut discovered_add_audio_video_url = None;
+        let mut discovered_audio_video_session_url = None;
+        let mut discovered_application_sharing_url = None;
+        let mut discovered_add_application_sharing_url = None;
+        let mut discovered_stop_application_sharing_url = None;
+        let mut discovered_application_sharing_session_url = None;
+        let mut discovered_media_url = None;
+
+        if let Some(senders) = body.get("sender").and_then(Value::as_array) {
+            for sender in senders {
+                let Some(ev_list) = sender.get("events").and_then(Value::as_array) else {
+                    continue;
+                };
+                for ev in ev_list {
+                    let rel = ev
+                        .pointer("/link/rel")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or_default();
+                    let embedded = ev.get("_embedded");
+
+                    match rel {
+                        "onlineMeetingInvitation" | "conversation" => {
+                            let resource = embedded
+                                .and_then(|e| e.get(rel))
+                                .or_else(|| embedded.and_then(|e| e.get("conversation")));
+                            if let Some(res) = resource {
+                                if let Some(sm) = res
+                                    .pointer("/_embedded/messaging/_links/sendMessage/href")
+                                    .or_else(|| res.pointer("/_links/sendMessage/href"))
+                                    .and_then(Value::as_str)
+                                    .and_then(|h| resolve_href(origin, h))
+                                {
+                                    discovered_send_message_url = Some(sm);
+                                }
+                                if let Some(sit) = res
+                                    .pointer("/_embedded/messaging/_links/setIsTyping/href")
+                                    .or_else(|| res.pointer("/_links/setIsTyping/href"))
+                                    .and_then(Value::as_str)
+                                    .and_then(|h| resolve_href(origin, h))
+                                {
+                                    discovered_set_is_typing_url = Some(sit);
+                                }
+                                if let Some(mu) = res
+                                    .pointer("/_links/mediaNegotiation/href")
+                                    .and_then(Value::as_str)
+                                    .and_then(|h| resolve_href(origin, h))
+                                {
+                                    discovered_media_url = Some(mu);
+                                }
+                                if let Some(as_href) = res
+                                    .pointer("/_links/applicationSharing/href")
+                                    .and_then(Value::as_str)
+                                    .and_then(|h| resolve_href(origin, h))
+                                {
+                                    discovered_application_sharing_url = Some(as_href);
+                                }
+                                if let Some(mods) =
+                                    res.get("activeModalities").and_then(Value::as_array)
+                                    && mods
+                                        .iter()
+                                        .any(|m| m.as_str() == Some("ApplicationSharing"))
+                                {
+                                    events.push(MeetingEvent::ScreenShareStarted {
+                                        presenter_id: "presenter".into(),
+                                        presenter_name: "Presenter".into(),
+                                    });
+                                }
+
+                                let state =
+                                    res.get("state").and_then(Value::as_str).unwrap_or_default();
+                                match state {
+                                    "InLobby" | "Connecting" => {
+                                        let msg = res
+                                            .get("lobbyMessage")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("Waiting in the lobby to be admitted...")
+                                            .to_string();
+                                        events.push(MeetingEvent::StateChanged(
+                                            MeetingState::InLobby { message: msg },
+                                        ));
+                                    }
+                                    "Connected" | "Conferenced" => {
+                                        events.push(MeetingEvent::StateChanged(
+                                            MeetingState::Connected,
+                                        ));
+                                    }
+                                    "Disconnected" | "Failed" => {
+                                        let reason = res
+                                            .get("reason")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("Disconnected by host")
+                                            .to_string();
+                                        events.push(MeetingEvent::StateChanged(
+                                            MeetingState::Denied { reason },
+                                        ));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "messaging" => {
+                            if let Some(sm) = embedded
+                                .and_then(|e| e.pointer("/messaging/_links/sendMessage/href"))
+                                .and_then(Value::as_str)
+                                .and_then(|h| resolve_href(origin, h))
+                            {
+                                discovered_send_message_url = Some(sm);
+                            }
+                            if let Some(sit) = embedded
+                                .and_then(|e| e.pointer("/messaging/_links/setIsTyping/href"))
+                                .and_then(Value::as_str)
+                                .and_then(|h| resolve_href(origin, h))
+                            {
+                                discovered_set_is_typing_url = Some(sit);
+                            }
+                            if let Some(am) = embedded
+                                .and_then(|e| e.pointer("/messaging/_links/addMessaging/href"))
+                                .and_then(Value::as_str)
+                                .and_then(|h| resolve_href(origin, h))
+                            {
+                                discovered_add_messaging_url = Some(am);
+                            }
+                        }
+                        "participantIsTyping" | "isTyping" => {
+                            let res = embedded
+                                .and_then(|e| e.get(rel))
+                                .or_else(|| embedded.and_then(|e| e.get("participantIsTyping")));
+                            let name = res
+                                .and_then(|r| {
+                                    r.pointer("/_embedded/participant/name")
+                                        .or_else(|| r.pointer("/_links/participant/title"))
+                                        .or_else(|| r.pointer("/_links/from/title"))
+                                        .or_else(|| r.get("name"))
+                                        .and_then(Value::as_str)
+                                })
+                                .or_else(|| ev.pointer("/link/title").and_then(Value::as_str))
+                                .unwrap_or("Someone")
+                                .to_string();
+                            let is_typing = ev
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .map(|t| !t.eq_ignore_ascii_case("deleted"))
+                                .unwrap_or(true);
+                            events.push(MeetingEvent::TypingStatus {
+                                participant_name: name,
+                                is_typing,
+                            });
+                        }
+                        "audioVideo" | "audioVideoInvitation" | "audioVideoNegotiation" => {
+                            let av_res = embedded
+                                .and_then(|e| e.get(rel))
+                                .or_else(|| embedded.and_then(|e| e.get("audioVideo")))
+                                .or_else(|| embedded.and_then(|e| e.get("audioVideoInvitation")))
+                                .or_else(|| embedded.and_then(|e| e.get("audioVideoNegotiation")));
+                            if let Some(av) = av_res {
+                                if let Some(state) = av.get("state").and_then(Value::as_str) {
+                                    let reason = av.get("reason");
+                                    if state.eq_ignore_ascii_case("Failed") || reason.is_some() {
+                                        warn!(rel, state, ?reason, "UCWA audioVideo status/error");
+                                    } else if rel == "audioVideo"
+                                        && state.eq_ignore_ascii_case("Connected")
+                                    {
+                                        info!(rel, state, "UCWA audioVideo Connected resource");
+                                    } else {
+                                        info!(rel, state, "UCWA audioVideo state update");
+                                    }
+                                }
+                                if let Some(aav) = av
+                                    .pointer("/_links/addAudioVideo/href")
+                                    .and_then(Value::as_str)
+                                    .and_then(|h| resolve_href(origin, h))
+                                {
+                                    discovered_add_audio_video_url = Some(aav);
+                                }
+                                if let Some(avs) = av
+                                    .pointer("/_links/audioVideoSession/href")
+                                    .and_then(Value::as_str)
+                                    .and_then(|h| resolve_href(origin, h))
+                                {
+                                    discovered_audio_video_session_url = Some(avs);
+                                }
+                                if let Some(ans_href) = av
+                                    .pointer("/_links/mediaAnswer/href")
+                                    .and_then(Value::as_str)
+                                    && let Some(sdp) = decode_data_uri_sdp(ans_href)
+                                {
+                                    events.push(MeetingEvent::AudioVideoNegotiated {
+                                        sdp_answer: sdp,
+                                    });
+                                }
+                            }
+                        }
+                        "participant" | "localParticipant" | "attendee" | "leader" => {
+                            let in_rel =
+                                ev.pointer("/in/rel").and_then(Value::as_str).unwrap_or("");
+                            if in_rel == "typingParticipants" {
+                                continue;
+                            }
+                            let part_val = embedded
+                                .and_then(|e| e.get(rel))
+                                .or_else(|| embedded.and_then(|e| e.get("participant")));
+                            let id = ev
+                                .pointer("/link/href")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown")
+                                .to_string();
+                            if ev_type == "deleted" {
+                                events.push(MeetingEvent::ParticipantLeft { participant_id: id });
+                            } else if let Some(pv) = part_val {
+                                let p = parse_participant(&id, pv);
+                                if ev_type == "updated" {
+                                    events.push(MeetingEvent::ParticipantUpdated(p));
+                                } else {
+                                    events.push(MeetingEvent::ParticipantJoined(p));
+                                }
+                            } else if let Some(title) = ev
+                                .pointer("/link/title")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                // Real SfB 2019 often sends link-only participant events with `link.title` and `in.rel`
+                                let role = match in_rel {
+                                    "leaders" => ParticipantRole::Presenter,
+                                    "attendees" => ParticipantRole::Attendee,
+                                    _ => ParticipantRole::Attendee,
+                                };
+                                let p = Participant {
+                                    id,
+                                    display_name: title.to_string(),
+                                    role,
+                                    in_lobby: false,
+                                    audio_muted: false,
+                                    video_active: false,
+                                    screen_sharing: false,
+                                    video_msi: None,
+                                };
+                                events.push(MeetingEvent::ParticipantJoined(p));
+                            }
+                        }
+                        "participantVideo" => {
+                            let pv = embedded.and_then(|e| e.get("participantVideo"));
+                            let href = ev
+                                .pointer("/link/href")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            // Parent participant href is `.../participants/<id>` (strip `/video` suffix)
+                            let participant_id = pv
+                                .and_then(|v| {
+                                    v.pointer("/_links/participant/href")
+                                        .and_then(Value::as_str)
+                                })
+                                .unwrap_or_else(|| href.trim_end_matches("/video"))
+                                .to_string();
+                            let display_name = pv
+                                .and_then(|v| {
+                                    v.pointer("/_links/participant/title")
+                                        .and_then(Value::as_str)
+                                })
+                                .map(str::to_string);
+                            let msi = pv.and_then(|v| {
+                                v.get("sourceId")
+                                    .or_else(|| v.get("videoSourceId"))
+                                    .and_then(|s| {
+                                        s.as_u64().and_then(|n| u32::try_from(n).ok()).or_else(
+                                            || s.as_str().and_then(|t| t.parse::<u32>().ok()),
+                                        )
+                                    })
+                            });
+                            let dir = pv
+                                .and_then(|v| {
+                                    v.get("videoDirection")
+                                        .or_else(|| v.get("direction"))
+                                        .and_then(Value::as_str)
+                                })
+                                .unwrap_or("");
+                            let active = ev_type != "deleted"
+                                && (dir.eq_ignore_ascii_case("SendOnly")
+                                    || dir.eq_ignore_ascii_case("SendReceive")
+                                    || (dir.is_empty() && msi.is_some()));
+                            if !participant_id.is_empty() {
+                                events.push(MeetingEvent::ParticipantVideoChanged {
+                                    participant_id,
+                                    display_name,
+                                    video_msi: msi,
+                                    active,
+                                });
+                            }
+                        }
+                        "message" => {
+                            if let Some(mv) = embedded.and_then(|e| e.get("message"))
+                                && let Some(chat) = parse_chat_message(mv, self_display_name)
+                            {
+                                events.push(MeetingEvent::ChatReceived(chat));
+                            }
+                        }
+                        "applicationSharing"
+                        | "applicationSharingInvitation"
+                        | "applicationSharingNegotiation"
+                        | "applicationSharingRenegotiation" => {
+                            let as_res = embedded
+                                .and_then(|e| e.get(rel))
+                                .or_else(|| embedded.and_then(|e| e.get("applicationSharing")))
+                                .or_else(|| {
+                                    embedded.and_then(|e| e.get("applicationSharingInvitation"))
+                                })
+                                .or_else(|| {
+                                    embedded.and_then(|e| e.get("applicationSharingNegotiation"))
+                                })
+                                .or_else(|| {
+                                    embedded.and_then(|e| e.get("applicationSharingRenegotiation"))
+                                });
+                            if let Some(asv) = as_res {
+                                if let Some(state) = asv.get("state").and_then(Value::as_str) {
+                                    let reason = asv.get("reason");
+                                    if state.eq_ignore_ascii_case("Failed") || reason.is_some() {
+                                        warn!(
+                                            rel,
+                                            state,
+                                            ?reason,
+                                            "UCWA applicationSharing status/error"
+                                        );
+                                    } else {
+                                        info!(rel, state, "UCWA applicationSharing state update");
+                                    }
+                                    let presenter = asv
+                                        .get("presenterName")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Presenter")
+                                        .to_string();
+                                    if state == "Connected" {
+                                        events.push(MeetingEvent::ScreenShareStarted {
+                                            presenter_id: presenter.clone(),
+                                            presenter_name: presenter,
+                                        });
+                                    } else if state == "Disconnected" {
+                                        events.push(MeetingEvent::ScreenShareStopped {
+                                            presenter_id: presenter,
+                                        });
+                                    }
+                                }
+                                if let Some(aas) = asv
+                                    .pointer("/_links/addScreenSharing/href")
+                                    .or_else(|| asv.pointer("/_links/startScreenSharing/href"))
+                                    .or_else(|| asv.pointer("/_links/addScreenViewing/href"))
+                                    .or_else(|| asv.pointer("/_links/addApplicationSharing/href"))
+                                    .and_then(Value::as_str)
+                                    .and_then(|h| resolve_href(origin, h))
+                                {
+                                    discovered_add_application_sharing_url = Some(aas);
+                                }
+                                if let Some(stop_as) = asv
+                                    .pointer("/_links/stopScreenSharing/href")
+                                    .or_else(|| asv.pointer("/_links/stopScreenViewing/href"))
+                                    .or_else(|| asv.pointer("/_links/stopApplicationSharing/href"))
+                                    .and_then(Value::as_str)
+                                    .and_then(|h| resolve_href(origin, h))
+                                {
+                                    discovered_stop_application_sharing_url = Some(stop_as);
+                                }
+                                if let Some(ass) = asv
+                                    .pointer("/_links/applicationSharingSession/href")
+                                    .and_then(Value::as_str)
+                                    .and_then(|h| resolve_href(origin, h))
+                                {
+                                    discovered_application_sharing_session_url = Some(ass);
+                                }
+                                if let Some(ans_href) = asv
+                                    .pointer("/_links/mediaAnswer/href")
+                                    .and_then(Value::as_str)
+                                    && let Some(sdp) = decode_data_uri_sdp(ans_href)
+                                {
+                                    events.push(MeetingEvent::ApplicationSharingNegotiated {
+                                        sdp_answer: sdp,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        Ok(ParsedEventBatch {
+            next_events_url,
+            events,
+            discovered_add_messaging_url,
+            discovered_send_message_url,
+            discovered_set_is_typing_url,
+            discovered_add_audio_video_url,
+            discovered_audio_video_session_url,
+            discovered_application_sharing_url,
+            discovered_add_application_sharing_url,
+            discovered_stop_application_sharing_url,
+            discovered_application_sharing_session_url,
+            discovered_media_url,
+        })
+    }
+}

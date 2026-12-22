@@ -1,0 +1,828 @@
+use super::*;
+
+pub(super) async fn handle_graphql_frame(
+    frame: &Value,
+    events_tx: &broadcast::Sender<BbbEvent>,
+    shared: &Arc<RwLock<SharedBbbState>>,
+    pending_mutations: &PendingMutations,
+    http: &Client,
+    origin: &str,
+    out_frames: &mut Vec<String>,
+) {
+    let msg_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
+    let id = frame.get("id").and_then(Value::as_str).unwrap_or("");
+
+    if msg_type == "next"
+        && let Some(tx) = pending_mutations.lock().await.remove(id)
+    {
+        let payload = frame.get("payload").cloned().unwrap_or(Value::Null);
+        if let Some(errs) = payload.get("errors").and_then(Value::as_array)
+            && !errs.is_empty()
+        {
+            let _ = tx.send(Err(BbbError::GraphQl(errs[0].to_string())));
+        } else {
+            let _ = tx.send(Ok(payload));
+        }
+        return;
+    }
+
+    if msg_type == "error" {
+        let err_preview = frame
+            .get("payload")
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "error".into());
+        warn!(sub_id = id, error = %err_preview, "BBB GraphQL error frame");
+        if let Some(tx) = pending_mutations.lock().await.remove(id) {
+            let _ = tx.send(Err(BbbError::GraphQl(frame.to_string())));
+            return;
+        }
+        // If BBB 4.0 `livekitRooms` field was rejected by a BBB 3.0 server, automatically
+        // fall back to BBB 3.0's `user_current { livekit { livekitToken } }` query once.
+        let send_v3_fallback = {
+            let mut s = shared.write().await;
+            if s.livekit_v4_sub_id.as_deref() == Some(id) && !s.livekit_v3_fallback_sent {
+                s.livekit_v3_fallback_sent = true;
+                true
+            } else {
+                false
+            }
+        };
+        if send_v3_fallback {
+            debug!(
+                "BBB 4.0 livekitRooms unavailable; trying BBB 3.0 livekit.livekitToken fallback"
+            );
+            let fallback_msg = json!({
+                "id": Uuid::new_v4().to_string(),
+                "type": "subscribe",
+                "payload": {
+                    "operationName": "userCurrentSubscription",
+                    "query": "subscription userCurrentSubscription { user_current { livekit { livekitToken } } }",
+                    "variables": {},
+                    "extensions": {}
+                }
+            });
+            out_frames.push(fallback_msg.to_string());
+        }
+        return;
+    }
+
+    if msg_type != "next" {
+        return;
+    }
+
+    let Some(data) = frame.pointer("/payload/data") else {
+        return;
+    };
+
+    // 1. `user_current` -> LiveKit tokens (BBB 4.0 `livekitRooms` / BBB 3.0 `livekit`) +
+    //    Lobby / Connected / Denied + Moderator status + auto `userJoinMeeting`
+    if let Some(arr) = data.get("user_current").and_then(Value::as_array)
+        && let Some(u) = arr.first()
+    {
+        // 1a. Extract LiveKit credentials if present in this frame
+        let mut livekit_updated = false;
+        if let Some(rooms) = u.get("livekitRooms").and_then(Value::as_array) {
+            let primary = rooms
+                .iter()
+                .find(|r| r.get("purpose").and_then(Value::as_str) == Some("primary"))
+                .or_else(|| rooms.first());
+            if let Some(room) = primary
+                && let Some(tok) = room
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                let room_name = room
+                    .get("roomName")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let mut s = shared.write().await;
+                s.server_version.mark_v4_from_livekit_rooms();
+                if let Some(jwt_bridges) = BbbMediaBridges::from_livekit_jwt(tok)
+                    && !s.media_bridges.uses_livekit()
+                    && !s.media_bridges.uses_sfu()
+                {
+                    s.media_bridges = jwt_bridges;
+                }
+                if s.livekit_token.as_deref() != Some(tok) {
+                    s.livekit_token = Some(tok.to_string());
+                    s.livekit_room_name = room_name;
+                    livekit_updated = true;
+                }
+            }
+        } else if let Some(tok) = u
+            .pointer("/livekit/livekitToken")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let mut s = shared.write().await;
+            if let Some(jwt_bridges) = BbbMediaBridges::from_livekit_jwt(tok)
+                && !s.media_bridges.uses_livekit()
+                && !s.media_bridges.uses_sfu()
+            {
+                s.media_bridges = jwt_bridges;
+            }
+            if s.livekit_token.as_deref() != Some(tok) {
+                s.livekit_token = Some(tok.to_string());
+                livekit_updated = true;
+            }
+        }
+        if livekit_updated {
+            let (version, bridges, livekit_url) = {
+                let s = shared.read().await;
+                (
+                    s.server_version.clone(),
+                    s.media_bridges.clone(),
+                    s.ws_livekit_url.clone(),
+                )
+            };
+            info!(
+                version = %version.label(),
+                bridges = %bridges.summary(),
+                livekit_url = ?livekit_url,
+                "Received BigBlueButton LiveKit room token"
+            );
+            let _ = events_tx.send(BbbEvent::ServerInfo {
+                version,
+                bridges,
+                livekit_url,
+                livekit_ready: true,
+            });
+        }
+
+        // 1b. Only drive meeting join/lobby state machine when core user fields are present
+        let has_core_user_fields = u.get("userId").is_some()
+            || u.get("guestStatus").is_some()
+            || u.get("joined").is_some();
+        if has_core_user_fields {
+            let uid = u.get("userId").and_then(Value::as_str).map(str::to_string);
+            let auth_tok = u
+                .get("authToken")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let joined = u.get("joined").and_then(Value::as_bool).unwrap_or(true);
+            let currently_in_meeting = u
+                .get("currentlyInMeeting")
+                .and_then(Value::as_bool)
+                .unwrap_or(joined);
+            let role = u.get("role").and_then(Value::as_str).unwrap_or("VIEWER");
+            let guest_status = u
+                .get("guestStatus")
+                .and_then(Value::as_str)
+                .unwrap_or("ALLOW");
+            let logged_out = u.get("loggedOut").and_then(Value::as_bool).unwrap_or(false);
+
+            if let Some(ref atok) = auth_tok
+                && !joined
+                && !guest_status.eq_ignore_ascii_case("WAIT")
+                && !guest_status.eq_ignore_ascii_case("DENY")
+            {
+                let should_send_join = {
+                    let mut s = shared.write().await;
+                    if !s.join_sent {
+                        s.join_sent = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_send_join {
+                    info!("Sending BBB userJoinMeeting mutation with authToken");
+                    let join_mut = json!({
+                        "id": Uuid::new_v4().to_string(),
+                        "type": "subscribe",
+                        "payload": {
+                            "operationName": "UserJoin",
+                            "query": "mutation UserJoin($authToken: String!, $clientType: String!, $clientIsMobile: Boolean!) { userJoinMeeting(authToken: $authToken, clientType: $clientType, clientIsMobile: $clientIsMobile) }",
+                            "variables": {
+                                "authToken": atok,
+                                "clientType": "HTML5",
+                                "clientIsMobile": false
+                            },
+                            "extensions": {}
+                        }
+                    });
+                    out_frames.push(join_mut.to_string());
+                }
+            }
+
+            let new_state = if logged_out {
+                BbbState::Left
+            } else if guest_status.eq_ignore_ascii_case("WAIT") {
+                BbbState::InLobby
+            } else if guest_status.eq_ignore_ascii_case("DENY") {
+                BbbState::Denied {
+                    reason: "Denied by moderator in BigBlueButton waiting room".into(),
+                }
+            } else if joined || currently_in_meeting {
+                BbbState::Connected
+            } else {
+                BbbState::Connecting
+            };
+
+            let (
+                changed,
+                should_subscribe_in_meeting,
+                generation,
+                role_update,
+                client_session_uuid,
+            ) = {
+                let mut s = shared.write().await;
+                s.self_user_id = uid;
+                if let Some(name) = u.get("name").and_then(Value::as_str)
+                    && !name.trim().is_empty()
+                {
+                    s.self_display_name = Some(name.to_string());
+                }
+                s.is_moderator = role.eq_ignore_ascii_case("MODERATOR")
+                    || u.get("isModerator")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                s.is_presenter = u.get("presenter").and_then(Value::as_bool).unwrap_or(false);
+                let role_tuple = (s.is_moderator, s.is_presenter);
+                let role_update = if s.last_self_role != Some(role_tuple) {
+                    s.last_self_role = Some(role_tuple);
+                    Some(role_tuple)
+                } else {
+                    None
+                };
+                let sub_now = new_state == BbbState::Connected && !s.in_meeting_subscribed;
+                if sub_now {
+                    s.in_meeting_subscribed = true;
+                }
+                let ch = if s.state.as_ref() != Some(&new_state) {
+                    s.state = Some(new_state.clone());
+                    true
+                } else {
+                    false
+                };
+                (
+                    ch,
+                    sub_now,
+                    s.server_version.generation,
+                    role_update,
+                    s.client_session_uuid.clone(),
+                )
+            };
+            if let Some((is_moderator, is_presenter)) = role_update {
+                let _ = events_tx.send(BbbEvent::SelfRoleUpdated {
+                    is_moderator,
+                    is_presenter,
+                });
+            }
+            if should_subscribe_in_meeting {
+                // Emit official BBB 3.0/4.0 HTML5 post-join speech options + initial chat last-seen.
+                out_frames.push(
+                    json!({
+                        "id": Uuid::new_v4().to_string(),
+                        "type": "subscribe",
+                        "payload": {
+                            "operationName": "UserSetSpeechOptions",
+                            "query": "mutation UserSetSpeechOptions($partialUtterances: Boolean!, $minUtteranceLength: Float!) { userSetSpeechOptions(partialUtterances: $partialUtterances, minUtteranceLength: $minUtteranceLength) }",
+                            "variables": {
+                                "partialUtterances": true,
+                                "minUtteranceLength": 1
+                            },
+                            "extensions": {}
+                        }
+                    })
+                    .to_string(),
+                );
+                out_frames.push(
+                    json!({
+                        "id": Uuid::new_v4().to_string(),
+                        "type": "subscribe",
+                        "payload": {
+                            "operationName": "UpdateChatLastSeen",
+                            "query": "mutation UpdateChatLastSeen($chatId: String, $lastSeenAt: String) { chatSetLastSeen(chatId: $chatId, lastSeenAt: $lastSeenAt) }",
+                            "variables": {
+                                "chatId": "MAIN-PUBLIC-GROUP-CHAT",
+                                "lastSeenAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                            },
+                            "extensions": {}
+                        }
+                    })
+                    .to_string(),
+                );
+                for (op_name, query, vars) in [
+                    (
+                        "ConnStatusWithTraceLog",
+                        "subscription ConnStatusWithTraceLog($clientSessionUUID: String!) { user_connectionStatus(where: { clientSessionUUID: { _eq: $clientSessionUUID } }) { meetingId userId sessionToken connectionAliveAt traceLog networkRttInMs applicationRttInMs } }",
+                        json!({ "clientSessionUUID": client_session_uuid }),
+                    ),
+                    (
+                        "UserListSubscription",
+                        "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter raiseHand reactionEmoji voice { joined listenOnly deafened muted } cameras { streamId } } }",
+                        json!({}),
+                    ),
+                    (
+                        "chatMessages",
+                        "subscription chatMessages($limit: Int!, $offset: Int!) { chat_message_public(limit: $limit, offset: $offset, order_by: [{createdAt: asc}]) { messageId message messageType messageMetadata senderId senderName createdAt user { userId name } } }",
+                        json!({ "limit": 50, "offset": 0 }),
+                    ),
+                    (
+                        "PrivateChatsSubscription",
+                        "subscription PrivateChatsSubscription { chat(where: { public: { _eq: false } }) { chatId participant { userId name } } }",
+                        json!({}),
+                    ),
+                    (
+                        "PrivateChatMessagesSubscription",
+                        "subscription PrivateChatMessagesSubscription { chat_message_private(limit: 100, order_by: [{createdAt: asc}]) { messageId chatId message senderId senderName createdAt user { userId name } } }",
+                        json!({}),
+                    ),
+                    (
+                        "IsTyping",
+                        "subscription IsTyping { user_typing_public(order_by: {startedTypingAt: asc}, limit: 4) { chatId userId user { name } } }",
+                        json!({}),
+                    ),
+                    (
+                        "CurrentPresentationPagesSubscription",
+                        "subscription CurrentPresentationPagesSubscription { pres_page_curr { pageId presentationId presentationName num totalPages svgUrl: urlsJson(path: \"$.svg\") width height } }",
+                        json!({}),
+                    ),
+                    (
+                        "CurrentPageAnnotationsQuery",
+                        "subscription CurrentPageAnnotationsQuery { pres_annotation_curr { annotationId annotationInfo } }",
+                        json!({}),
+                    ),
+                    (
+                        "CurrentPageAnnotationsStream",
+                        "subscription CurrentPageAnnotationsStream($updatedAt: timestamptz!) { pres_annotation_history_curr_stream(batch_size: 1000, cursor: {initial_value: {updatedAt: $updatedAt}, ordering: ASC}) { annotationId annotationInfo pageId } }",
+                        json!({ "updatedAt": "1970-01-01T00:00:00Z" }),
+                    ),
+                    (
+                        "getBreakouts",
+                        "subscription getBreakouts { breakoutRoom(order_by: {sequence: asc}) { breakoutRoomMeetingId shortName sequence joinURL isUserCurrentlyInRoom participants(order_by: {userId: asc}) { userId user { name } } } }",
+                        json!({}),
+                    ),
+                    (
+                        "MeetingSubscription",
+                        "subscription MeetingSubscription { meeting { meetingId voiceSettings { voiceConf } audioBridge cameraBridge screenShareBridge breakoutRoomsCommonProperties { durationInSeconds freeJoin startedAt } } }",
+                        json!({}),
+                    ),
+                    (
+                        "Screenshare",
+                        "subscription Screenshare { screenshare { contentType hasAudio screenshareConf screenshareId startedAt stoppedAt stream vidHeight vidWidth voiceConf } }",
+                        json!({}),
+                    ),
+                    (
+                        "MeetingClientSettings",
+                        "query MeetingClientSettings { meeting_clientSettings { clientSettingsJson } }",
+                        json!({}),
+                    ),
+                    (
+                        "PollSubscription",
+                        "subscription PollSubscription { poll(order_by: {createdAt: desc}, limit: 1) { pollId questionText multipleResponses ended published options(order_by: {optionId: asc}) { optionId optionDesc } responses(order_by: {optionId: asc}) { optionDesc optionResponsesCount } } }",
+                        json!({}),
+                    ),
+                    (
+                        "UserCameraSubscription",
+                        "subscription UserCameraSubscription { user_camera { streamId userId user { name } } }",
+                        json!({}),
+                    ),
+                ] {
+                    let msg = json!({
+                        "id": Uuid::new_v4().to_string(),
+                        "type": "subscribe",
+                        "payload": {
+                            "operationName": op_name,
+                            "query": query,
+                            "variables": vars,
+                            "extensions": {}
+                        }
+                    });
+                    out_frames.push(msg.to_string());
+                }
+
+                // Subscribe to version-appropriate LiveKit token field (with V4->V3 auto-fallback on error)
+                let lk_sub_id = Uuid::new_v4().to_string();
+                let lk_query = if generation == BbbGeneration::V3 {
+                    "subscription userCurrentSubscription { user_current { livekit { livekitToken } } }"
+                } else {
+                    shared.write().await.livekit_v4_sub_id = Some(lk_sub_id.clone());
+                    "subscription userCurrentSubscription { user_current { livekitRooms(order_by: {roomName: asc}) { roomName purpose token } } }"
+                };
+                let lk_msg = json!({
+                    "id": lk_sub_id,
+                    "type": "subscribe",
+                    "payload": {
+                        "operationName": "userCurrentSubscription",
+                        "query": lk_query,
+                        "variables": {},
+                        "extensions": {}
+                    }
+                });
+                out_frames.push(lk_msg.to_string());
+            }
+            if changed {
+                let _ = events_tx.send(BbbEvent::StateChanged(new_state));
+            }
+        }
+    }
+
+    // 1b. `user_connectionStatus` -> compute real Akka->PG->Hasura `applicationRttInMs` from `traceLog`
+    if let Some(statuses) = data.get("user_connectionStatus").and_then(Value::as_array) {
+        for st in statuses {
+            if let Some(trace) = st.get("traceLog").and_then(Value::as_str)
+                && let Some(app_rtt) = parse_tracelog_app_rtt_ms(trace, Utc::now())
+            {
+                shared.write().await.last_app_rtt_ms = Some(app_rtt);
+            }
+        }
+    }
+
+    // 2. `user` -> Participant roster diff
+    if let Some(users) = data.get("user").and_then(Value::as_array) {
+        let mut new_map = HashMap::new();
+        let mut self_voice_joined_opt: Option<bool> = None;
+        let current_self_uid = shared.read().await.self_user_id.clone();
+        for u in users {
+            let Some(uid) = u.get("userId").and_then(Value::as_str) else {
+                continue;
+            };
+            if current_self_uid.as_deref() == Some(uid) {
+                self_voice_joined_opt = Some(
+                    u.pointer("/voice/joined")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                );
+            }
+            let name = u.get("name").and_then(Value::as_str).unwrap_or("Guest");
+            let role_str = u.get("role").and_then(Value::as_str).unwrap_or("VIEWER");
+            let presenter = u.get("presenter").and_then(Value::as_bool).unwrap_or(false);
+            let role = if role_str.eq_ignore_ascii_case("MODERATOR") {
+                BbbRole::Moderator
+            } else if presenter {
+                BbbRole::Presenter
+            } else {
+                BbbRole::Viewer
+            };
+            let audio_muted = u
+                .pointer("/voice/muted")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    !u.pointer("/voice/joined")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || u.pointer("/voice/listenOnly")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                });
+            let video_active = u
+                .get("cameras")
+                .and_then(Value::as_array)
+                .is_some_and(|c| !c.is_empty());
+            let hand_raised = u.get("raiseHand").and_then(Value::as_bool).unwrap_or(false);
+            let reaction_emoji = u
+                .get("reactionEmoji")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                .map(str::to_string);
+            new_map.insert(
+                uid.to_string(),
+                BbbParticipant {
+                    id: uid.to_string(),
+                    display_name: name.to_string(),
+                    role,
+                    audio_muted,
+                    video_active,
+                    hand_raised,
+                    reaction_emoji,
+                },
+            );
+        }
+
+        let mut events_to_send = Vec::new();
+        {
+            let mut s = shared.write().await;
+            if let Some(joined) = self_voice_joined_opt {
+                s.self_voice_joined = joined;
+                if joined {
+                    s.voice_joined_notify.notify_waiters();
+                }
+            }
+            let self_uid = s.self_user_id.clone();
+            for old_id in s.participants.keys() {
+                if !new_map.contains_key(old_id) {
+                    events_to_send.push(BbbEvent::ParticipantLeft { id: old_id.clone() });
+                }
+            }
+            for (uid, p) in &new_map {
+                if self_uid.as_deref() == Some(uid.as_str()) {
+                    if let Some(prev_muted) = s.last_self_muted
+                        && !prev_muted
+                        && p.audio_muted
+                    {
+                        events_to_send.push(BbbEvent::SelfForceMuted(true));
+                    }
+                    s.last_self_muted = Some(p.audio_muted);
+                }
+                match s.participants.get(uid) {
+                    None => {
+                        events_to_send.push(BbbEvent::ParticipantJoined(p.clone()));
+                        if let Some(ref emoji) = p.reaction_emoji {
+                            events_to_send.push(BbbEvent::ReactionReceived {
+                                participant_id: p.id.clone(),
+                                participant_name: p.display_name.clone(),
+                                emoji: emoji.clone(),
+                            });
+                        }
+                    }
+                    Some(prev) if prev != p => {
+                        if p.reaction_emoji.is_some()
+                            && p.reaction_emoji != prev.reaction_emoji
+                            && let Some(ref emoji) = p.reaction_emoji
+                        {
+                            events_to_send.push(BbbEvent::ReactionReceived {
+                                participant_id: p.id.clone(),
+                                participant_name: p.display_name.clone(),
+                                emoji: emoji.clone(),
+                            });
+                        }
+                        events_to_send.push(BbbEvent::ParticipantUpdated(p.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            s.participants = new_map;
+        }
+        for ev in events_to_send {
+            let _ = events_tx.send(ev);
+        }
+    }
+
+    // 3. `chat_message_public`
+    if let Some(msgs) = data.get("chat_message_public").and_then(Value::as_array) {
+        let mut to_emit = Vec::new();
+        {
+            let mut s = shared.write().await;
+            let self_uid = s.self_user_id.clone();
+            for m in msgs {
+                let Some(mid) = m.get("messageId").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !s.seen_chat_ids.insert(mid.to_string()) {
+                    continue;
+                }
+                s.seen_chat_order.push_back(mid.to_string());
+                while s.seen_chat_order.len() > MAX_SEEN_CHAT_IDS {
+                    if let Some(old) = s.seen_chat_order.pop_front() {
+                        s.seen_chat_ids.remove(&old);
+                    }
+                }
+                let sender_id = m
+                    .get("senderId")
+                    .or_else(|| m.pointer("/user/userId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let msg_type = m
+                    .get("messageType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                let mut text = m
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let mut sender_name = m
+                    .get("senderName")
+                    .or_else(|| m.pointer("/user/name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Participant")
+                    .to_string();
+                if text.trim().is_empty() && msg_type == "poll" {
+                    let meta_val = m.get("messageMetadata").and_then(|v| {
+                        v.as_str()
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                            .or_else(|| v.is_object().then(|| v.clone()))
+                    });
+                    if let Some(meta) = meta_val {
+                        let q = meta
+                            .get("questionText")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Poll");
+                        let parts: Vec<String> = meta
+                            .get("answers")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|a| {
+                                        let key = a.get("key").and_then(Value::as_str)?;
+                                        let votes =
+                                            a.get("numVotes").and_then(Value::as_u64).unwrap_or(0);
+                                        Some(format!("{key}: {votes}"))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !parts.is_empty() {
+                            text = format!("Poll results ({q}): {}", parts.join(", "));
+                            if sender_name.trim().is_empty() || sender_name == "Participant" {
+                                sender_name = "Poll".to_string();
+                            }
+                        }
+                    }
+                }
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let ts = m
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(Utc::now);
+                let is_self = self_uid.as_deref() == Some(sender_id.as_str());
+                to_emit.push(BbbChatMessage {
+                    id: mid.to_string(),
+                    sender_id,
+                    sender_name,
+                    text,
+                    timestamp: ts,
+                    is_self,
+                    recipient_id: None,
+                    recipient_name: None,
+                });
+            }
+        }
+        let mut latest_seen_ts: Option<String> = None;
+        for chat in to_emit {
+            // Match JavaScript `Date.prototype.toISOString()` (`...Z` with millisecond precision).
+            latest_seen_ts = Some(
+                chat.timestamp
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            );
+            let _ = events_tx.send(BbbEvent::ChatReceived(chat));
+        }
+        if let Some(last_seen_at) = latest_seen_ts {
+            shared.write().await.pending_chat_last_seen =
+                Some(("MAIN-PUBLIC-GROUP-CHAT".to_string(), last_seen_at));
+        }
+    }
+
+    // 3b. `chat` -> Private 1:1 chat ID index (`chatId` <-> peer `(userId, name)`)
+    if let Some(chats) = data.get("chat").and_then(Value::as_array) {
+        let mut s = shared.write().await;
+        for c in chats {
+            let Some(cid) = c.get("chatId").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(uid) = c.pointer("/participant/userId").and_then(Value::as_str) {
+                let name = c
+                    .pointer("/participant/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Participant")
+                    .to_string();
+                s.private_chats_by_user
+                    .insert(uid.to_string(), cid.to_string());
+                s.private_chat_peers
+                    .insert(cid.to_string(), (uid.to_string(), name));
+            }
+        }
+    }
+
+    // 3c. `chat_message_private` -> Direct 1:1 chat messages
+    if let Some(msgs) = data.get("chat_message_private").and_then(Value::as_array) {
+        let mut to_emit = Vec::new();
+        {
+            let mut s = shared.write().await;
+            let self_uid = s.self_user_id.clone();
+            let self_name = s.self_display_name.clone();
+            for m in msgs {
+                let Some(mid) = m.get("messageId").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !s.seen_chat_ids.insert(mid.to_string()) {
+                    continue;
+                }
+                s.seen_chat_order.push_back(mid.to_string());
+                while s.seen_chat_order.len() > MAX_SEEN_CHAT_IDS {
+                    if let Some(old) = s.seen_chat_order.pop_front() {
+                        s.seen_chat_ids.remove(&old);
+                    }
+                }
+                let text = m
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let chat_id = m.get("chatId").and_then(Value::as_str).unwrap_or("");
+                let sender_id = m
+                    .get("senderId")
+                    .or_else(|| m.pointer("/user/userId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let sender_name = m
+                    .get("senderName")
+                    .or_else(|| m.pointer("/user/name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Participant")
+                    .to_string();
+                let is_self = self_uid.as_deref() == Some(sender_id.as_str());
+                let (recipient_id, recipient_name) = if is_self {
+                    s.private_chat_peers
+                        .get(chat_id)
+                        .cloned()
+                        .map(|(uid, nm)| (Some(uid), Some(nm)))
+                        .unwrap_or((Some(chat_id.to_string()), Some("Direct".to_string())))
+                } else {
+                    (
+                        self_uid.clone().or_else(|| Some("self".to_string())),
+                        self_name.clone().or_else(|| Some("You".to_string())),
+                    )
+                };
+                let ts = m
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(Utc::now);
+                to_emit.push(BbbChatMessage {
+                    id: mid.to_string(),
+                    sender_id,
+                    sender_name,
+                    text,
+                    timestamp: ts,
+                    is_self,
+                    recipient_id,
+                    recipient_name,
+                });
+            }
+        }
+        let mut latest_seen_ts: Option<String> = None;
+        for chat in to_emit {
+            // Match JavaScript `Date.prototype.toISOString()` (`...Z` with millisecond precision).
+            latest_seen_ts = Some(
+                chat.timestamp
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            );
+            let _ = events_tx.send(BbbEvent::ChatReceived(chat));
+        }
+        if let Some(last_seen_at) = latest_seen_ts {
+            shared.write().await.pending_chat_last_seen =
+                Some(("MAIN-PUBLIC-GROUP-CHAT".to_string(), last_seen_at));
+        }
+    }
+
+    // 4. `user_typing_public` (official BBB `IsTyping` pushes active typers list without `isTyping` bool)
+    if let Some(typers) = data.get("user_typing_public").and_then(Value::as_array) {
+        let mut events_to_send = Vec::new();
+        {
+            let mut s = shared.write().await;
+            let self_uid = s.self_user_id.clone();
+            let mut current_typers: HashMap<String, String> = HashMap::new();
+            for t in typers {
+                let uid = t
+                    .get("userId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = t
+                    .pointer("/user/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Someone")
+                    .to_string();
+                if let Some(explicit) = t.get("isTyping").and_then(Value::as_bool) {
+                    events_to_send.push(BbbEvent::TypingStatus {
+                        participant_name: name,
+                        is_typing: explicit,
+                    });
+                    continue;
+                }
+                if !uid.is_empty() && self_uid.as_deref() == Some(uid.as_str()) {
+                    continue;
+                }
+                let key = if uid.is_empty() { name.clone() } else { uid };
+                current_typers.insert(key, name);
+            }
+            for (k, prev_name) in &s.active_typers {
+                if !current_typers.contains_key(k) {
+                    events_to_send.push(BbbEvent::TypingStatus {
+                        participant_name: prev_name.clone(),
+                        is_typing: false,
+                    });
+                }
+            }
+            for (k, name) in &current_typers {
+                if !s.active_typers.contains_key(k) {
+                    events_to_send.push(BbbEvent::TypingStatus {
+                        participant_name: name.clone(),
+                        is_typing: true,
+                    });
+                }
+            }
+            s.active_typers = current_typers;
+        }
+        for ev in events_to_send {
+            let _ = events_tx.send(ev);
+        }
+    }
+
+    super::graphql_room::handle_room_media_data(id, data, events_tx, shared, http, origin).await;
+}
