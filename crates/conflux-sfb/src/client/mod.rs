@@ -1,5 +1,7 @@
 mod event_loop;
 #[cfg(test)]
+mod security_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::conference::{MeetingEvent, MeetingState, Participant};
