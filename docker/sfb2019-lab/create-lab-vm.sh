@@ -31,10 +31,30 @@ MIN_FREE_GB="${MIN_FREE_GB:-$((DISK_GB + 5))}"
 RAM_MB="${RAM_MB:-16384}"
 VCPUS="${VCPUS:-4}"
 NETWORK="${NETWORK:-default}"
+OS_VARIANT="${OS_VARIANT:-win2k19}"
+GRAPHICS="${GRAPHICS:-spice,listen=127.0.0.1}"
 
-WIN_ISO="${WIN_ISO:-$ISO_DIR/WinServer2019Eval.iso}"
-SFB_ISO="${SFB_ISO:-$ISO_DIR/SfBServer2019Eval.iso}"
-VIRTIO_ISO="${VIRTIO_ISO:-$ISO_DIR/virtio-win.iso}"
+# Auto-detect official Microsoft ISO filenames in ISO_DIR when default names are absent
+detect_iso() {
+  local preferred="$1" pattern="$2"
+  if [[ -f "$preferred" && -s "$preferred" ]]; then
+    printf "%s\n" "$preferred"
+    return 0
+  fi
+  if [[ -d "$ISO_DIR" ]]; then
+    local found
+    found="$(find "$ISO_DIR" -maxdepth 1 -type f -iname "$pattern" -size +100M | sort | head -n 1)"
+    if [[ -n "$found" ]]; then
+      printf "%s\n" "$found"
+      return 0
+    fi
+  fi
+  printf "%s\n" "$preferred"
+}
+
+WIN_ISO="${WIN_ISO:-$(detect_iso "$ISO_DIR/WinServer2019Eval.iso" "*SERVER*EVAL*.iso")}"
+SFB_ISO="${SFB_ISO:-$(detect_iso "$ISO_DIR/SfBServer2019Eval.iso" "*Skype*Server*.iso")}"
+VIRTIO_ISO="${VIRTIO_ISO:-$(detect_iso "$ISO_DIR/virtio-win.iso" "virtio-win*.iso")}"
 
 FAILURES=0
 WARNINGS=0
@@ -171,21 +191,52 @@ if [[ ! -f "$DISK_PATH" ]]; then
   qemu-img create -f qcow2 "$DISK_PATH" "${DISK_GB}G"
 fi
 
+# Ensure qemu:///system (libvirt-qemu) can traverse owned ancestor dirs and read/write VM files
+grant_libvirt_acl() {
+  if ! id libvirt-qemu >/dev/null 2>&1 || ! command -v setfacl >/dev/null 2>&1; then
+    return 0
+  fi
+  local cur
+  for target in "$VM_DIR" "$ISO_DIR"; do
+    cur="$(dirname "$target")"
+    while [[ "$cur" != "/" && "$cur" != "." ]]; do
+      if [[ -O "$cur" ]]; then
+        setfacl -m u:libvirt-qemu:x "$cur" 2>/dev/null || true
+      fi
+      cur="$(dirname "$cur")"
+    done
+  done
+  [[ -O "$VM_DIR" ]] && setfacl -m u:libvirt-qemu:rwx "$VM_DIR" 2>/dev/null || true
+  [[ -O "$ISO_DIR" ]] && setfacl -m u:libvirt-qemu:rx "$ISO_DIR" 2>/dev/null || true
+  [[ -O "$DISK_PATH" ]] && setfacl -m u:libvirt-qemu:rw "$DISK_PATH" 2>/dev/null || true
+  for iso in "$WIN_ISO" "$SFB_ISO" "$VIRTIO_ISO" "$SEED_ISO"; do
+    [[ -O "$iso" ]] && setfacl -m u:libvirt-qemu:r "$iso" 2>/dev/null || true
+  done
+}
+grant_libvirt_acl
+
 echo "Launching libvirt VM '$VM_NAME'..."
-virt-install \
+VIRT_INSTALL_BIN="$(command -v virt-install)"
+VIRT_INSTALL_CMD=("$VIRT_INSTALL_BIN")
+if [[ -x /usr/bin/python3 && "$VIRT_INSTALL_BIN" == /usr/bin/* ]]; then
+  VIRT_INSTALL_CMD=(/usr/bin/python3 "$VIRT_INSTALL_BIN")
+fi
+
+"${VIRT_INSTALL_CMD[@]}" \
+  --connect qemu:///system \
   --name "$VM_NAME" \
   --memory "$RAM_MB" \
   --vcpus "$VCPUS" \
   --cpu host-passthrough \
   --machine q35 \
-  --os-variant win2k19 \
+  --os-variant "$OS_VARIANT" \
   --disk "path=$DISK_PATH,format=qcow2,bus=virtio,cache=writeback" \
   --disk "path=$WIN_ISO,device=cdrom,bus=sata" \
   --disk "path=$SFB_ISO,device=cdrom,bus=sata" \
   --disk "path=$VIRTIO_ISO,device=cdrom,bus=sata" \
   --disk "path=$SEED_ISO,device=cdrom,bus=sata" \
   --network "network=$NETWORK,model=virtio" \
-  --graphics vnc,listen=127.0.0.1 \
+  --graphics "$GRAPHICS" \
   --video qxl \
   --boot cdrom,hd \
   --noautoconsole

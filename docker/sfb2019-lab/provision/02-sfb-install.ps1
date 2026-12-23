@@ -74,10 +74,31 @@ if (-not (Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue)) {
     New-SmbShare -Name $ShareName -Path $SharePath -FullAccess "Everyone" | Out-Null
 }
 
-# 3. Install SfB 2019 Core Components & Admin Tools from ISO
-Write-Host "Running SfB 2019 core MSI setup (AdminTools + Core)..."
-$coreMsi = Join-Path $isoRoot "Setup\amd64\Setup\ocscore.msi"
-$adminMsi = Join-Path $isoRoot "Setup\amd64\Setup\AdminTools.msi"
+# 3. Install VC++ Redistributables, IIS URL Rewrite, and SfB Core/AdminTools from ISO
+Write-Host "Installing SfB prerequisites (VC++ redists + IIS URL Rewrite) from ISO..."
+$amd64Dir = Join-Path $isoRoot "Setup\amd64"
+foreach ($vc in @("vcredist_11_x64.exe", "vcredist_12_x64.exe", "vcredist_x64.exe")) {
+    $vcPath = Join-Path $amd64Dir $vc
+    if (Test-Path $vcPath) {
+        Write-Host "  Installing $vc..."
+        $proc = Start-Process $vcPath -ArgumentList "/install /quiet /norestart" -Wait -PassThru
+        if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010 -and $proc.ExitCode -ne 1638) {
+            throw "Prerequisite install failed for $vc (exit code $($proc.ExitCode))"
+        }
+    }
+}
+$rewriteMsi = Join-Path $amd64Dir "rewrite_2.0_rtw_x64.msi"
+if (Test-Path $rewriteMsi) {
+    Write-Host "  Installing rewrite_2.0_rtw_x64.msi..."
+    $proc = Start-Process msiexec.exe -ArgumentList "/i `"$rewriteMsi`" /qn /norestart" -Wait -PassThru
+    if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010 -and $proc.ExitCode -ne 1638) {
+        throw "MSI install failed for $rewriteMsi (exit code $($proc.ExitCode))"
+    }
+}
+
+Write-Host "Running SfB core MSI setup (ocscore + admintools)..."
+$coreMsi = Join-Path $amd64Dir "Setup\ocscore.msi"
+$adminMsi = Join-Path $amd64Dir "Setup\admintools.msi"
 foreach ($msi in @($coreMsi, $adminMsi)) {
     if (Test-Path $msi) {
         $proc = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
