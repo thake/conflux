@@ -10,12 +10,13 @@ Conflux is a native Linux GTK4 + Rust multi-protocol video conferencing client s
 
 ## Hard Rules (Never Violate)
 1. **No local meeting recorders** anywhere in code, UI, CLI, or docs (privacy & legal constraint).
-2. **No third-party/government CMS domains, room IDs, IPs, or secrets** in code, tests, logs, or docs. Always redact tokens/passcodes/secrets in logs and persisted settings (`redact_url_secrets`).
+2. **No third-party/government domains, room IDs, IPs, or secrets** in code, tests, logs, commits, or docs. Always redact tokens/passcodes/secrets in logs and persisted settings (`redact_url_secrets`). Real live server URLs **may and should** be used ephemerally in memory (via anonymizing wire-tap proxies) to reverse-engineer and verify closed protocols against official clients — never compare mock client vs. mock server as a substitute for real-server verification.
 3. **Headless UI testing only** — never launch visible desktop windows from automated tests. All GTK4 tests run under Xvfb/headless harness (`tests/ui_e2e.rs`, `tests/ui_snapshots.rs`, `tests/atspi_smoke.rs`).
 4. **Hardware acceleration must remain disableable** (`--no-hw-accel` / Settings toggle).
 5. **Preserve protocol feature isolation** in `conflux-core`: `--no-default-features --features protocol-{sfb,bbb,livekit,cms,jitsi,matrix}` must always compile cleanly (checked in CI).
 6. **Keep files AI-sized (~400–800 lines target, 950 LOC hard cap for new files):** Enforced by `make size-check` (`scripts/check_file_sizes.py`). Split new features or large test suites into focused sibling modules instead of growing monoliths.
 7. **Deterministic tests:** Prefer event-driven triggers (e.g., firing after SDP answer or via `tokio::sync::Notify`) over tight wall-clock `sleep(ms)` timers that can flake under debug-mode DTLS cert generation.
+8. **Honest verification & scope-gap reporting:** Every test summary, protocol audit, and matrix update MUST explicitly distinguish what was proven on a **real live server** vs. **mock/unit tests only** vs. **not tested** (e.g., lobby-only captures, empty rooms, simulated faults, or unverified media/moderation paths). Never omit untested areas.
 
 ## Workspace Layout
 
