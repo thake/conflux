@@ -530,11 +530,11 @@ impl MeetingBackend for CmsBackend {
                                 };
                                 match res {
                                     Ok((sm, raw_reoffer_sdp, ver, am, vm)) => {
-                                        let reoffer_sdp = prepare_cms_sdp_offer(&raw_reoffer_sdp, ver);
                                         let reoffer_cands = extract_cms_candidates(
-                                            &reoffer_sdp,
+                                            &raw_reoffer_sdp,
                                             &[am.as_deref(), vm.as_deref(), Some(sm.as_str())],
                                         );
+                                        let reoffer_sdp = prepare_cms_sdp_offer(&raw_reoffer_sdp, ver);
                                         let mut streams = Vec::new();
                                         if active {
                                             streams.push(CmsOfferStream {
@@ -822,11 +822,11 @@ impl MeetingBackend for CmsBackend {
                                         }
                                     };
                                     if let Some((sm, raw_reoffer_sdp, ver, am, vm)) = stop_reoffer {
-                                        let reoffer_sdp = prepare_cms_sdp_offer(&raw_reoffer_sdp, ver);
                                         let reoffer_cands = extract_cms_candidates(
-                                            &reoffer_sdp,
+                                            &raw_reoffer_sdp,
                                             &[am.as_deref(), vm.as_deref(), Some(sm.as_str())],
                                         );
+                                        let reoffer_sdp = prepare_cms_sdp_offer(&raw_reoffer_sdp, ver);
                                         let streams = vec![CmsOfferStream {
                                             purpose: CmsStreamPurpose::Main,
                                             audio_stream_identifier: am,

@@ -48,15 +48,20 @@ async fn cms_client_aligns_http_ws_headers_key_order_cookie_priming_and_close_fr
 
     let app = Router::new()
         .route(
-            "/",
+            "/{locale}/meeting/{id}",
             get(|State(c): State<Arc<CapturedCmsWire>>, h: HeaderMap| async move {
-                c.requests
-                    .lock()
-                    .await
-                    .push(("GET".into(), "/".into(), headers_to_vec(&h), None));
+                c.requests.lock().await.push((
+                    "GET".into(),
+                    "/en-US/meeting/5543327".into(),
+                    headers_to_vec(&h),
+                    None,
+                ));
                 (
                     StatusCode::OK,
-                    [("set-cookie", "CMSINITIAL=sess-prime-1; Path=/; HttpOnly")],
+                    [
+                        ("set-cookie", "Path=/"),
+                        ("set-cookie", "CMSINITIAL=sess-prime-1; Path=/; HttpOnly"),
+                    ],
                     "<html></html>",
                 )
             }),
@@ -74,6 +79,34 @@ async fn cms_client_aligns_http_ws_headers_key_order_cookie_priming_and_close_fr
             }),
         )
         .route(
+            "/api/lookup",
+            post(|State(c): State<Arc<CapturedCmsWire>>, h: HeaderMap, body: String| async move {
+                c.requests.lock().await.push((
+                    "POST".into(),
+                    "/api/lookup".into(),
+                    headers_to_vec(&h),
+                    Some(body),
+                ));
+                (
+                    StatusCode::OK,
+                    [("set-cookie", "CMSINITIAL=sess-prime-2; Path=/; HttpOnly")],
+                    Json(json!({ "name": "Test Meeting" })),
+                )
+            }),
+        )
+        .route(
+            "/api/clientAuditLog",
+            post(|State(c): State<Arc<CapturedCmsWire>>, h: HeaderMap, body: String| async move {
+                c.requests.lock().await.push((
+                    "POST".into(),
+                    "/api/clientAuditLog".into(),
+                    headers_to_vec(&h),
+                    Some(body),
+                ));
+                StatusCode::OK
+            }),
+        )
+        .route(
             "/api/join",
             post(
                 move |State(c): State<Arc<CapturedCmsWire>>, h: HeaderMap, body: String| {
@@ -85,10 +118,26 @@ async fn cms_client_aligns_http_ws_headers_key_order_cookie_priming_and_close_fr
                             headers_to_vec(&h),
                             Some(body),
                         ));
-                        (StatusCode::OK, Json(json!({ "jwt": jwt, "turnServers": [] })))
+                        (
+                            StatusCode::OK,
+                            [("set-cookie", "CMSINITIAL=sess-join-3; Path=/; HttpOnly")],
+                            Json(json!({ "jwt": jwt, "turnServers": [] })),
+                        )
                     }
                 },
             ),
+        )
+        .route(
+            "/api/eltaninauth",
+            post(|State(c): State<Arc<CapturedCmsWire>>, h: HeaderMap, body: String| async move {
+                c.requests.lock().await.push((
+                    "POST".into(),
+                    "/api/eltaninauth".into(),
+                    headers_to_vec(&h),
+                    Some(body),
+                ));
+                StatusCode::OK
+            }),
         )
         .route(
             "/websockify/",
@@ -109,8 +158,9 @@ async fn cms_client_aligns_http_ws_headers_key_order_cookie_priming_and_close_fr
                                     }
                                 }
                                 AxumWsMsg::Close(frame) => {
+                                    // Empty RFC 6455 Close frame maps to WebSocket closeCode 1005.
                                     *c.ws_close_code.lock().await =
-                                        frame.map(|f| f.code).or(Some(1000));
+                                        Some(frame.map(|f| f.code).unwrap_or(1005));
                                     let _ = socket.send(AxumWsMsg::Close(None)).await;
                                     break;
                                 }
@@ -136,21 +186,67 @@ async fn cms_client_aligns_http_ws_headers_key_order_cookie_priming_and_close_fr
 
     let (client, _rx) = CmsClient::join(&url, "Alex Weber").await.expect("CMS join");
     // Duplicate identical media status should only emit ONE RPC frame.
-    client.set_media_status(false, false, true).await.unwrap();
-    client.set_media_status(false, false, true).await.unwrap();
+    client.set_media_status(false, false, false).await.unwrap();
+    client.set_media_status(false, false, false).await.unwrap();
+    // Stream selection must prefer `Default` even when `Speaker only` appears first in layouts,
+    // and serialize snake_case `no_go` (not `noGo`) in Cisco SPA key order.
+    let sel = build_default_stream_selection(
+        &[CmsStreamAdvertisement {
+            purpose: CmsStreamPurpose::Main,
+            audio_stream_identifier: Some("0".into()),
+            video_stream_identifier: Some("1".into()),
+            layouts: vec!["Speaker only".into(), "Default".into()],
+            source_width: None,
+            source_height: None,
+        }],
+        true,
+        true,
+        false,
+    );
+    client.send_stream_selection(&sel).await.unwrap();
+    client
+        .send_offer(
+            "v=0\r\n",
+            &[CmsIceCandidate {
+                candidate: "candidate:1 1 udp 2122260223 192.0.2.1 50000 typ host".into(),
+                sdp_mid: Some("0".into()),
+                sdp_mline_index: Some(0),
+                username_fragment: Some("ufrg".into()),
+            }],
+            &[CmsOfferStream {
+                purpose: CmsStreamPurpose::Main,
+                audio_stream_identifier: Some("0".into()),
+                video_stream_identifier: Some("1".into()),
+            }],
+        )
+        .await
+        .unwrap();
     client.leave().await.unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
     srv.abort();
 
     let reqs = cap.requests.lock().await;
-    // Probe primed GET / BEFORE GET /api/configuration
-    assert_eq!(reqs[0].1, "/");
-    assert_eq!(reqs[1].1, "/api/configuration");
+    // Exact SPA REST sequence without duplicate landing GET:
+    // landing -> /api/configuration -> /api/lookup -> /api/clientAuditLog (join) -> /api/join -> /api/eltaninauth -> /api/clientAuditLog (leave)
+    let paths: Vec<&str> = reqs.iter().map(|(_, p, _, _)| p.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/en-US/meeting/5543327",
+            "/api/configuration",
+            "/api/lookup",
+            "/api/clientAuditLog",
+            "/api/join",
+            "/api/eltaninauth",
+            "/api/clientAuditLog",
+        ],
+        "unexpected CMS REST lifecycle order: {paths:?}"
+    );
     assert!(
         header_val(&reqs[0].2, "accept")
             .unwrap_or("")
             .starts_with("text/html,"),
-        "GET / must send Chrome navigation Accept header"
+        "landing GET must send Chrome navigation Accept header"
     );
     assert_eq!(
         header_val(&reqs[0].2, "upgrade-insecure-requests"),
@@ -163,26 +259,58 @@ async fn cms_client_aligns_http_ws_headers_key_order_cookie_priming_and_close_fr
             .contains("CMSINITIAL=sess-prime-1"),
         "GET /api/configuration must carry primed CMSINITIAL cookie"
     );
+    assert_eq!(
+        header_val(&reqs[1].2, "accept"),
+        Some(CMS_API_ACCEPT),
+        "GET /api/configuration must send Axios Accept header"
+    );
     assert_eq!(header_val(&reqs[1].2, "sec-fetch-mode"), Some("cors"));
     assert!(header_val(&reqs[1].2, "referer").is_some());
 
-    // POST /api/join carries Origin, Referer, Sec-Fetch-*, spaced Accept-Encoding, and browser key order
+    // POST /api/join carries Axios headers and SPA key order (trace before displayName)
     let join_req = reqs.iter().find(|(_, p, _, _)| p == "/api/join").unwrap();
     assert!(header_val(&join_req.2, "origin").is_some());
     assert!(header_val(&join_req.2, "referer").is_some());
-    assert_eq!(header_val(&join_req.2, "sec-fetch-mode"), Some("cors"));
+    assert_eq!(header_val(&join_req.2, "accept"), Some(CMS_API_ACCEPT));
     assert_eq!(
-        header_val(&join_req.2, "accept-encoding"),
-        Some(conflux_common::BROWSER_ACCEPT_ENCODING)
+        header_val(&join_req.2, "content-type"),
+        Some(CMS_API_CONTENT_TYPE)
     );
+    assert_eq!(header_val(&join_req.2, "sec-fetch-mode"), Some("cors"));
     let join_body = join_req.3.as_deref().unwrap();
     assert!(
-        join_body.starts_with(r#"{"numericId":"#),
-        "POST /api/join must preserve browser field order: {join_body}"
+        join_body.starts_with(r#"{"numericId":"5543327","passcode":"9850559056","trace":false,"displayName":"Alex Weber","userAgent":"Chrome"}"#),
+        "POST /api/join must match Cisco Web Bridge 3 SPA field order: {join_body}"
     );
     assert!(!join_body.to_ascii_lowercase().contains("conflux"));
 
-    // WebSocket upgrade carries full browser headers
+    // POST /api/eltaninauth carries Bearer JWT + explicit Content-Length: 0 + empty body
+    let elt_req = reqs
+        .iter()
+        .find(|(_, p, _, _)| p == "/api/eltaninauth")
+        .unwrap();
+    assert!(
+        header_val(&elt_req.2, "authorization")
+            .unwrap_or("")
+            .starts_with("Bearer ")
+    );
+    assert_eq!(
+        header_val(&elt_req.2, "content-length"),
+        Some("0"),
+        "POST /api/eltaninauth must send explicit Content-Length: 0 to avoid HTTP 411"
+    );
+    assert_eq!(elt_req.3.as_deref(), Some(""));
+
+    // POST /api/clientAuditLog emitted for both join call and leave call
+    let audit_bodies: Vec<&str> = reqs
+        .iter()
+        .filter(|(_, p, _, _)| p == "/api/clientAuditLog")
+        .filter_map(|(_, _, _, b)| b.as_deref())
+        .collect();
+    assert!(audit_bodies[0].contains("performed action of join call"));
+    assert!(audit_bodies[1].contains("performed action of leave call"));
+
+    // WebSocket upgrade carries full browser headers and deduplicated latest CMSINITIAL cookie
     let ws_hdrs = cap.ws_upgrade_headers.lock().await;
     assert_eq!(
         header_val(&ws_hdrs, "user-agent"),
@@ -194,27 +322,56 @@ async fn cms_client_aligns_http_ws_headers_key_order_cookie_priming_and_close_fr
     );
     assert_eq!(header_val(&ws_hdrs, "pragma"), Some("no-cache"));
     assert_eq!(header_val(&ws_hdrs, "cache-control"), Some("no-cache"));
-    assert!(
-        header_val(&ws_hdrs, "cookie")
-            .unwrap_or("")
-            .contains("CMSINITIAL=")
+    let ws_cookie = header_val(&ws_hdrs, "cookie").unwrap_or("");
+    assert_eq!(
+        ws_cookie, "CMSINITIAL=sess-join-3",
+        "WS Cookie must deduplicate rotated CMSINITIAL and exclude Path attributes: {ws_cookie}"
     );
 
-    // WS JSON-RPC envelopes put requestId first (JS insertion order) & deduplicate /api/call/status
+    // WS JSON-RPC envelopes match Cisco SPA key order (`data` first, or `http-method` first when no data)
     let texts = cap.ws_c2s_texts.lock().await;
     assert!(
-        texts.iter().all(|t| t.starts_with(r#"{"requestId":"#)),
-        "all CMS WS RPCs must serialize requestId first: {texts:?}"
+        texts
+            .iter()
+            .all(|t| t.starts_with(r#"{"data":"#) || t.starts_with(r#"{"http-method":"#)),
+        "all CMS WS RPCs must match Cisco SPA key order: {texts:?}"
     );
-    let status_calls = texts
+    let status_calls: Vec<&String> = texts
         .iter()
         .filter(|t| t.contains("/api/call/status"))
-        .count();
+        .collect();
     assert_eq!(
-        status_calls, 1,
+        status_calls.len(),
+        1,
         "identical /api/call/status must be deduplicated"
     );
+    assert!(
+        status_calls[0]
+            .contains(r#"{"audioMuted":false,"videoMuted":false,"extendedAudioMuted":false}"#),
+        "status field order must match SPA: {}",
+        status_calls[0]
+    );
+    let sel_frame = texts
+        .iter()
+        .find(|t| t.contains("/api/call/streams/selection"))
+        .expect("stream selection frame");
+    assert!(
+        sel_frame.contains(r#""no_go":[]"#) && !sel_frame.contains(r#""noGo""#),
+        "stream selection must use snake_case `no_go` and Default layout: {sel_frame}"
+    );
+    assert!(
+        sel_frame.contains(r#""layout":"Default""#),
+        "stream selection must default to `Default` layout: {sel_frame}"
+    );
+    let offer_frame = texts
+        .iter()
+        .find(|t| t.contains("/api/call/description/offer"))
+        .expect("offer frame");
+    assert!(
+        offer_frame.contains(r#""sdpMid":"0","sdpMLineIndex":0,"usernameFragment":"ufrg""#),
+        "offer candidates must preserve Chrome field order (sdpMid before sdpMLineIndex): {offer_frame}"
+    );
 
-    // Clean RFC 6455 Close(1000) frame sent on leave
-    assert_eq!(*cap.ws_close_code.lock().await, Some(1000));
+    // Clean RFC 6455 empty Close frame (code 1005) matching Chrome `ws.close()`
+    assert_eq!(*cap.ws_close_code.lock().await, Some(1005));
 }

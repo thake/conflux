@@ -30,6 +30,10 @@ pub struct CmsMeetingUrl {
     pub audio_muted: Option<bool>,
     /// Optional initial video disabled preference (`?videoDisabled=true`).
     pub video_disabled: Option<bool>,
+    /// Original meeting entry path + query (e.g. `/invited.sf?id=...&secret=...` or
+    /// `/en-US/meeting/5543327?passcode=...`), used for initial landing navigation.
+    /// Intentionally omitted from `Debug` output so secrets/passcodes are never logged.
+    pub entry_path: String,
     /// Whether `cms://` scheme was explicitly used.
     pub explicit_scheme: bool,
 }
@@ -291,6 +295,11 @@ impl CmsMeetingUrl {
             ));
         }
 
+        let entry_path = match parsed.query() {
+            Some(q) if !q.is_empty() => format!("{}?{q}", parsed.path()),
+            _ => parsed.path().to_string(),
+        };
+
         Ok(Self {
             origin,
             lang,
@@ -301,6 +310,7 @@ impl CmsMeetingUrl {
             display_name,
             audio_muted,
             video_disabled,
+            entry_path,
             explicit_scheme,
         })
     }

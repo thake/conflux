@@ -63,6 +63,7 @@ async fn cms_full_lifecycle_both_url_formats_chat_hand_and_sdp() {
         candidate: "candidate:1 1 udp 2122260223 127.0.0.1 50000 typ host".into(),
         sdp_mid: Some("0".into()),
         sdp_mline_index: Some(0),
+        username_fragment: Some("ufrg".into()),
     }];
     client
         .send_offer("v=0\r\na=setup:actpass\r\n", &cands, &offer_streams)

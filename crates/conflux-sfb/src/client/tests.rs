@@ -225,6 +225,21 @@ async fn sfb_client_aligns_launcher_and_ucwa_headers_caches_probe_and_avoids_bra
             None,
             "fabricated X-MS-Namespace must not be sent on {m} {p}"
         );
+        assert_eq!(
+            find_hdr(hdrs, "x-ms-origin"),
+            None,
+            "X-Ms-Origin must NOT be sent on direct UCWA {m} {p} (triggers SfB 2019 403 CrossDomainAuthorizationList)"
+        );
+        assert_eq!(
+            find_hdr(hdrs, "origin"),
+            None,
+            "Origin must NOT be sent on direct UCWA {m} {p}"
+        );
+        assert_eq!(
+            find_hdr(hdrs, "sec-fetch-mode"),
+            None,
+            "Sec-Fetch-* browser CORS headers must not be mixed onto direct UCWA {m} {p}"
+        );
     }
 
     let app_req = reqs

@@ -155,37 +155,12 @@ impl MeetingClient {
             reqwest::header::ACCEPT_LANGUAGE,
             reqwest::header::HeaderValue::from_static(conflux_common::BROWSER_ACCEPT_LANGUAGE),
         );
-        default_headers.insert(
-            reqwest::header::ACCEPT_ENCODING,
-            reqwest::header::HeaderValue::from_static(conflux_common::BROWSER_ACCEPT_ENCODING),
-        );
-        default_headers.insert(
-            "sec-ch-ua",
-            reqwest::header::HeaderValue::from_static(conflux_common::BROWSER_SEC_CH_UA),
-        );
-        default_headers.insert(
-            "sec-ch-ua-mobile",
-            reqwest::header::HeaderValue::from_static(conflux_common::BROWSER_SEC_CH_UA_MOBILE),
-        );
-        default_headers.insert(
-            "sec-ch-ua-platform",
-            reqwest::header::HeaderValue::from_static(
-                conflux_common::BROWSER_SEC_CH_UA_PLATFORM_WINDOWS,
-            ),
-        );
-        default_headers.insert(
-            "Sec-Fetch-Site",
-            reqwest::header::HeaderValue::from_static("same-origin"),
-        );
-        default_headers.insert(
-            "Sec-Fetch-Mode",
-            reqwest::header::HeaderValue::from_static("cors"),
-        );
-        default_headers.insert(
-            "Sec-Fetch-Dest",
-            reqwest::header::HeaderValue::from_static("empty"),
-        );
+        // Note: Do NOT attach browser CORS headers (`Origin`, `X-Ms-Origin`, `Sec-Fetch-*`,
+        // `sec-ch-ua*`) to default UCWA requests: real Skype for Business Server 2019 enforces
+        // `CsWebServiceConfiguration.CrossDomainAuthorizationList` whenever `X-Ms-Origin` is
+        // present, returning HTTP 403 Forbidden before the 401 MsRtcOAuth challenge.
         let http = Client::builder()
+            .http1_title_case_headers()
             .cookie_store(true)
             .user_agent(crate::launcher::WINDOWS_BROWSER_UA)
             .default_headers(default_headers)

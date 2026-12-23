@@ -72,6 +72,12 @@ HOST_DOMAIN_RE = re.compile(
     r"\b([a-zA-Z0-9-]+\.)+(?:gov|de|edu|org|com|net|au|uk|eu|ch|at|fr|nl|int)(?:\.[a-z]{2})?\b",
     re.IGNORECASE,
 )
+XML_SECRET_TAG_RE = re.compile(
+    r"(<(?:[A-Za-z0-9_-]+:)?(?:Username|Password|BinarySecret|WebTicket|ProofToken)[^>]*>)([^<]+)(</[^>]+>)",
+    re.IGNORECASE,
+)
+CWT_RE = re.compile(r"\bcwt=[A-Za-z0-9+/=_-]{16,}\b", re.IGNORECASE)
+URL_HOST_RE = re.compile(r"(https?://)([^/:\s\"'<]+)", re.IGNORECASE)
 
 
 class Anonymizer:
@@ -110,11 +116,35 @@ class Anonymizer:
             elif lit.lower() in out.lower():
                 out = re.sub(re.escape(lit), self._tag("val", lit), out, flags=re.IGNORECASE)
 
-        # 2. JWTs
+        # 2. JWTs & Compressed Web Tickets (SfB cwt=...)
         out = JWT_RE.sub(lambda m: self._tag("jwt", m.group(0)), out)
+        out = CWT_RE.sub(lambda m: f"cwt={self._tag('tok', m.group(0))}", out)
+
+        # 2b. SOAP / WS-Trust XML secret elements (<Username>, <Password>, <BinarySecret>, ...)
+        out = XML_SECRET_TAG_RE.sub(
+            lambda m: f"{m.group(1)}{self._tag('tok', m.group(2))}{m.group(3)}",
+            out,
+        )
 
         # 3. SIP URIs
         out = SIP_RE.sub(lambda m: f"sip:{self._tag('sip', m.group(0))}@example.test", out)
+
+        # 3b. Any http(s)://host inside XML/SOAP/text bodies (except standard XML schema namespaces)
+        def repl_url_host(m: re.Match[str]) -> str:
+            h = m.group(2)
+            hl = h.lower()
+            if hl.endswith(".example.test") or hl in {
+                "www.w3.org",
+                "schemas.microsoft.com",
+                "schemas.xmlsoap.org",
+                "docs.oasis-open.org",
+                "127.0.0.1",
+                "localhost",
+            }:
+                return m.group(0)
+            return f"{m.group(1)}{self._tag('host', hl)}"
+
+        out = URL_HOST_RE.sub(repl_url_host, out)
 
         # 4. Data URIs carrying SDP (SfB UCWA)
         if out.startswith("data:application/sdp;"):
@@ -218,6 +248,8 @@ class Anonymizer:
             if nl == "authorization":
                 sp = val.find(" ")
                 cval = f"{val[:sp]} {self._tag('tok', val[sp + 1:])}" if sp > 0 else self._tag("tok", val)
+            elif nl == "x-ms-webticket":
+                cval = f"cwt={self._tag('tok', val)}" if val.lower().startswith("cwt=") else self._tag("tok", val)
             elif nl == "cookie":
                 parts = []
                 for part in val.split(";"):
@@ -395,8 +427,13 @@ def _self_test() -> None:
                 [
                     ("Host", "corp.secret.de"),
                     ("Authorization", f"Bearer {jwt}"),
+                    ("X-MS-WebTicket", "cwt=AAEBHAEFAAAAAAAFFQAAAFsecretTicket123456"),
                     ("Cookie", "CMSINITIAL=abc123; sid=def456"),
                 ]
+            ),
+            "soap": anon.scrub_body(
+                b'<s:Envelope><wsa:To>https://webpool.secret.internal/WebTicket/WebTicketService.svc/Anon</wsa:To><wsse:Username>c2lwOnVzZXJAZXhhbXBsZQ==</wsse:Username><wsse:Password>UEFTUzEyMw==</wsse:Password><t:BinarySecret>QkFTRTY0U0VDUkVU</t:BinarySecret></s:Envelope>',
+                "text/xml; charset=utf-8",
             ),
             "body": anon.scrub_json(
                 {
@@ -407,7 +444,21 @@ def _self_test() -> None:
             ),
         }
     )
-    for bad in ["corp.secret.de", "99887766", "SuperPass42", "XYZ999", "AliceReal", "abc123", "203.0.113.9", jwt]:
+    for bad in [
+        "corp.secret.de",
+        "webpool.secret.internal",
+        "secretTicket123456",
+        "c2lwOnVzZXJAZXhhbXBsZQ==",
+        "UEFTUzEyMw==",
+        "QkFTRTY0U0VDUkVU",
+        "99887766",
+        "SuperPass42",
+        "XYZ999",
+        "AliceReal",
+        "abc123",
+        "203.0.113.9",
+        jwt,
+    ]:
         assert bad not in dumped, f"LEAKED {bad} in {dumped}"
     print("MITM_ANONYMIZE_ADDON_SELF_TEST_OK")
 

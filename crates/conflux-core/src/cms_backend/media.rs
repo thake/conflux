@@ -1,9 +1,19 @@
 use super::*;
 
+/// Extracts `a=candidate:...` lines from a raw `str0m` SDP offer grouped by m-line
+/// (`0`, then `1`, then `2`) with `usernameFragment` populated from `a=ice-ufrag:`
+/// (matching Chrome's `RTCIceCandidate.toJSON()` payload on CMS Web Bridge 3).
 pub(super) fn extract_cms_candidates(sdp: &str, mids: &[Option<&str>]) -> Vec<CmsIceCandidate> {
     let mut raw_cands: Vec<String> = Vec::new();
+    let mut ufrag: Option<String> = None;
     for line in sdp.lines() {
         let trimmed = line.trim();
+        if ufrag.is_none()
+            && let Some(u) = trimmed.strip_prefix("a=ice-ufrag:")
+            && !u.is_empty()
+        {
+            ufrag = Some(u.to_string());
+        }
         if let Some(cand) = trimmed.strip_prefix("a=candidate:") {
             let formatted = format!("candidate:{cand}");
             if !raw_cands.contains(&formatted) {
@@ -11,14 +21,16 @@ pub(super) fn extract_cms_candidates(sdp: &str, mids: &[Option<&str>]) -> Vec<Cm
             }
         }
     }
+    // Group candidates by m-line (0, then 1, then 2) matching Chrome's CMS Web Bridge 3 offer.
     let mut out = Vec::new();
-    for cand in &raw_cands {
-        for (idx, maybe_mid) in mids.iter().enumerate() {
-            if let Some(mid) = maybe_mid {
+    for (idx, maybe_mid) in mids.iter().enumerate() {
+        if let Some(mid) = maybe_mid {
+            for cand in &raw_cands {
                 out.push(CmsIceCandidate {
                     candidate: cand.clone(),
                     sdp_mid: Some((*mid).to_string()),
                     sdp_mline_index: Some(idx as u16),
+                    username_fragment: ufrag.clone(),
                 });
             }
         }
@@ -171,7 +183,7 @@ pub(super) async fn establish_cms_webrtc_peer(
         video_stream_identifier: video_mid.clone(),
     });
 
-    let offer_sdp = prepare_cms_sdp_offer(&offer_sdp, 2);
+    // Extract ICE candidates + usernameFragment BEFORE stripping inline `a=candidate:` from offer SDP.
     let candidates = extract_cms_candidates(
         &offer_sdp,
         &[
@@ -180,9 +192,12 @@ pub(super) async fn establish_cms_webrtc_peer(
             screen_mid.as_deref(),
         ],
     );
+    let offer_sdp = prepare_cms_sdp_offer(&offer_sdp, 2);
 
+    // Match Chrome SPA: initial pre-offer status sends `extendedAudioMuted: false`,
+    // transitioning to `true` after SDP answer negotiation.
     let _ = client
-        .set_media_status(audio_muted, video_muted, !sharing_active)
+        .set_media_status(audio_muted, video_muted, false)
         .await;
     let mut cms_rx = client.subscribe();
     info!(

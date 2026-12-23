@@ -129,6 +129,8 @@ pub struct CmsIceCandidate {
     pub sdp_mid: Option<String>,
     #[serde(rename = "sdpMLineIndex", skip_serializing_if = "Option::is_none")]
     pub sdp_mline_index: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username_fragment: Option<String>,
 }
 
 /// Stream advertisement pushed by CMS via `POST /api/call/streams/advertisement`.
@@ -149,18 +151,20 @@ pub struct CmsStreamAdvertisement {
 }
 
 /// Stream selection sent by client via `POST /api/call/streams/selection`.
+///
+/// Field order and `no_go` snake_case key match Cisco Meeting Server Web Bridge 3 SPA.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CmsStreamSelection {
-    pub purpose: CmsStreamPurpose,
     pub audio: bool,
-    pub video: bool,
-    pub layout: String,
-    pub width: u32,
-    pub height: u32,
     #[serde(default = "default_bg_colour")]
     pub background_colour: String,
-    #[serde(default)]
+    pub height: u32,
+    pub layout: String,
+    pub purpose: CmsStreamPurpose,
+    pub video: bool,
+    pub width: u32,
+    #[serde(rename = "no_go", alias = "noGo", default)]
     pub no_go: Vec<serde_json::Value>,
 }
 

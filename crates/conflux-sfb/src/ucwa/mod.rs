@@ -120,17 +120,16 @@ impl UcwaClient {
 
     /// Step 1 of UCWA auth: hit `ucwa_public_url` unauthenticated to discover the `MsRtcOAuth`
     /// `/WebTicket/oauthtoken` endpoint from `WWW-Authenticate` headers.
+    ///
+    /// Must NOT send `X-Ms-Origin` or `Origin`: real SfB 2019 checks `CrossDomainAuthorizationList`
+    /// before issuing the `401` challenge and rejects requests with `403 Forbidden` when empty.
     pub async fn discover_oauth_challenge(&self, ucwa_public_url: &str) -> Result<OAuthChallenge> {
-        let mut req = self
+        let resp = self
             .http
             .get(ucwa_public_url)
-            .header(reqwest::header::ACCEPT, "application/json");
-        if let Some(origin) = conflux_common::derive_http_origin(ucwa_public_url) {
-            req = req
-                .header(reqwest::header::ORIGIN, &origin)
-                .header("X-Ms-Origin", &origin);
-        }
-        let resp = req.send().await?;
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await?;
 
         for val in resp.headers().get_all(reqwest::header::WWW_AUTHENTICATE) {
             if let Ok(s) = val.to_str()
@@ -175,16 +174,13 @@ impl UcwaClient {
             form.push(("password", key));
         }
 
-        let mut req = self
+        let resp = self
             .http
             .post(parsed_token_url)
-            .header(reqwest::header::ACCEPT, "application/json");
-        if let Some(origin) = conflux_common::derive_http_origin(token_url) {
-            req = req
-                .header(reqwest::header::ORIGIN, &origin)
-                .header("X-Ms-Origin", &origin);
-        }
-        let resp = req.form(&form).send().await?;
+            .header(reqwest::header::ACCEPT, "application/json")
+            .form(&form)
+            .send()
+            .await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -228,8 +224,6 @@ impl UcwaClient {
             .post(ucwa_public_url)
             .bearer_auth(&token.access_token)
             .header(reqwest::header::ACCEPT, "application/json")
-            .header(reqwest::header::ORIGIN, &origin)
-            .header("X-Ms-Origin", &origin)
             .json(&payload)
             .send()
             .await?;
@@ -281,8 +275,6 @@ impl UcwaClient {
                 .put(&comm_href)
                 .bearer_auth(&token.access_token)
                 .header(reqwest::header::ACCEPT, "application/json")
-                .header(reqwest::header::ORIGIN, &origin)
-                .header("X-Ms-Origin", &origin)
                 .header(reqwest::header::IF_MATCH, format!("\"{etag}\""))
                 .json(&Value::Object(put_body))
                 .send()
@@ -385,17 +377,14 @@ impl UcwaClient {
             "importance": "Normal",
         });
 
-        let mut req = self
+        let resp = self
             .http
             .post(join_url)
             .bearer_auth(token)
-            .header(reqwest::header::ACCEPT, "application/json");
-        if let Some(origin) = conflux_common::derive_http_origin(join_url) {
-            req = req
-                .header(reqwest::header::ORIGIN, &origin)
-                .header("X-Ms-Origin", &origin);
-        }
-        let resp = req.json(&payload).send().await?;
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(&payload)
+            .send()
+            .await?;
 
         if !resp.status().is_success() {
             let status = resp.status();

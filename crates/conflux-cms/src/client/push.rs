@@ -202,16 +202,11 @@ pub fn build_default_stream_selection(
                 let video = want_video && has_video;
                 if audio || video {
                     let layout = if video {
-                        adv.layouts
-                            .iter()
-                            .find(|l| {
-                                matches!(
-                                    l.as_str(),
-                                    "Default" | "All equal" | "Overlaid" | "Speaker only"
-                                )
-                            })
-                            .or_else(|| adv.layouts.first())
-                            .cloned()
+                        ["Default", "All equal", "Overlaid", "Speaker only"]
+                            .into_iter()
+                            .find(|pref| adv.layouts.iter().any(|l| l == pref))
+                            .map(str::to_string)
+                            .or_else(|| adv.layouts.first().cloned())
                             .unwrap_or_else(|| "Default".to_string())
                     } else {
                         String::new()

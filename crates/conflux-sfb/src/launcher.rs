@@ -67,10 +67,6 @@ pub async fn fetch_join_launcher(
             reqwest::header::ACCEPT_LANGUAGE,
             conflux_common::BROWSER_ACCEPT_LANGUAGE,
         )
-        .header(
-            reqwest::header::ACCEPT_ENCODING,
-            conflux_common::BROWSER_ACCEPT_ENCODING,
-        )
         .header("Upgrade-Insecure-Requests", "1")
         .header("Sec-Fetch-Site", "none")
         .header("Sec-Fetch-Mode", "navigate")

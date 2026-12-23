@@ -294,16 +294,19 @@ fn map_cms_participant(p: &CmsParticipant) -> ConferenceParticipant {
 ///   `o=` session version (`2` for initial offer, `3`, `4`, ... for mid-call re-offers) per
 ///   RFC 3264 §8 so Acano recognizes renegotiations (e.g. Extended screen share).
 /// - Unifies `a=ssrc:<id> cname:<val>` across all sending tracks to a single shared 16-char
-///   alphanumeric CNAME (matching Chrome's synchronized A/V CNAME).
+///   mixed-case alphanumeric CNAME (matching Chrome's synchronized A/V CNAME).
 /// - Removes `a=ssrc-group:FID` and the secondary RTX `a=ssrc:` lines so Acano's single-SSRC
 ///   video demuxer binds directly to the primary media SSRC.
-/// - Omits `a=ssrc:` and `a=msid:` lines from `a=recvonly` / `a=inactive` m-sections.
+/// - Omits `a=ssrc:` and `a=msid:` lines from `a=recvonly` / `a=inactive` m-sections and trims
+///   `a=msid-semantic: WMS ...` to only stream IDs actively referenced by kept `a=msid:` lines.
+/// - Strips inline `a=candidate:` lines because CMS Web Bridge 3 transmits ICE candidates out-of-band
+///   in the JSON `candidates` array (with `usernameFragment`).
 pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32) -> String {
-    let shared_cname: String = uuid::Uuid::new_v4()
-        .simple()
-        .to_string()
-        .chars()
-        .take(16)
+    const CNAME_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let uuid_bytes = *uuid::Uuid::new_v4().as_bytes();
+    let shared_cname: String = uuid_bytes
+        .iter()
+        .map(|b| CNAME_ALPHABET[(*b as usize) % CNAME_ALPHABET.len()] as char)
         .collect();
     let lines: Vec<&str> = raw
         .lines()
@@ -337,24 +340,42 @@ pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32) -> String {
         }
     }
 
-    let mut out = String::with_capacity(raw.len());
-    for l in &session_lines {
-        out.push_str(l);
-        out.push_str("\r\n");
-    }
-
-    let mut first_candidates: Vec<&str> = Vec::new();
-    if let Some(first) = media_sections.first() {
-        for l in first {
-            if l.starts_with("a=candidate:") {
-                first_candidates.push(*l);
+    // Collect stream IDs actually referenced by retained `a=msid:` lines (excluding recvonly/inactive).
+    let mut active_stream_ids: Vec<String> = Vec::new();
+    for sec in &media_sections {
+        let is_recv_or_inactive = sec.iter().any(|l| *l == "a=recvonly" || *l == "a=inactive");
+        if is_recv_or_inactive {
+            continue;
+        }
+        for l in sec {
+            if let Some(rest) = l.strip_prefix("a=msid:")
+                && let Some(stream_id) = rest.split_whitespace().next()
+                && !active_stream_ids.iter().any(|s| s == stream_id)
+            {
+                active_stream_ids.push(stream_id.to_string());
             }
         }
     }
 
+    let mut out = String::with_capacity(raw.len());
+    for l in &session_lines {
+        if l.starts_with("a=msid-semantic:") {
+            if !active_stream_ids.is_empty() {
+                out.push_str(&format!(
+                    "a=msid-semantic: WMS {}\r\n",
+                    active_stream_ids.join(" ")
+                ));
+            } else {
+                out.push_str("a=msid-semantic: WMS\r\n");
+            }
+            continue;
+        }
+        out.push_str(l);
+        out.push_str("\r\n");
+    }
+
     for sec in media_sections {
         let is_recv_or_inactive = sec.iter().any(|l| *l == "a=recvonly" || *l == "a=inactive");
-        let has_candidates = sec.iter().any(|l| l.starts_with("a=candidate:"));
         let mut rtx_ssrcs: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for l in &sec {
             if let Some(rest) = l.strip_prefix("a=ssrc-group:FID ") {
@@ -364,9 +385,8 @@ pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32) -> String {
                 }
             }
         }
-        let mut inserted_candidates = has_candidates;
         for l in &sec {
-            if l.starts_with("a=ssrc-group:FID ") {
+            if l.starts_with("a=ssrc-group:FID ") || l.starts_with("a=candidate:") {
                 continue;
             }
             if is_recv_or_inactive && l.starts_with("a=msid:") {
@@ -390,13 +410,6 @@ pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32) -> String {
             }
             out.push_str(l);
             out.push_str("\r\n");
-            if !inserted_candidates && l.starts_with("c=") {
-                for cand in &first_candidates {
-                    out.push_str(cand);
-                    out.push_str("\r\n");
-                }
-                inserted_candidates = true;
-            }
         }
     }
     out

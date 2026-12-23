@@ -10,14 +10,19 @@ v=0\r\n\
 o=str0m-0.26.0 12345 2 IN IP4 0.0.0.0\r\n\
 s=-\r\n\
 t=0 0\r\n\
+a=msid-semantic: WMS main-stream recv-stream\r\n\
 m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
 c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:AbCd\r\n\
 a=candidate:1 1 udp 2130706175 192.168.1.10 50000 typ host\r\n\
+a=candidate:2 1 udp 1694498815 198.51.100.1 50001 typ srflx\r\n\
 a=sendrecv\r\n\
+a=msid:main-stream audio-track\r\n\
 a=ssrc:1111 cname:audio\r\n\
 m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n\
 c=IN IP4 0.0.0.0\r\n\
 a=sendrecv\r\n\
+a=msid:main-stream video-track\r\n\
 a=ssrc:2222 cname:video\r\n\
 a=ssrc:3333 cname:video\r\n\
 a=ssrc-group:FID 2222 3333\r\n\
@@ -29,11 +34,34 @@ a=ssrc:4444 cname:screen\r\n\
 a=ssrc:5555 cname:screen\r\n\
 a=ssrc-group:FID 4444 5555\r\n";
 
+    // Extract candidates BEFORE prepare_cms_sdp_offer strips inline a=candidate: lines.
+    let cands = extract_cms_candidates(raw_offer, &[Some("0"), Some("1"), Some("2")]);
+    assert_eq!(cands.len(), 6);
+    // Candidates must be grouped by m-line (0, 0, 1, 1, 2, 2) with usernameFragment populated.
+    let mlines: Vec<Option<u16>> = cands.iter().map(|c| c.sdp_mline_index).collect();
+    assert_eq!(
+        mlines,
+        vec![Some(0), Some(0), Some(1), Some(1), Some(2), Some(2)]
+    );
+    assert!(
+        cands
+            .iter()
+            .all(|c| c.username_fragment.as_deref() == Some("AbCd"))
+    );
+
     let prepared = prepare_cms_sdp_offer(raw_offer, 3);
     assert!(prepared.contains("o=- 12345 3 IN IP4 127.0.0.1"));
     assert!(!prepared.contains("str0m"));
     assert!(!prepared.contains("a=ssrc-group:FID"));
     assert!(!prepared.contains("a=msid:recv-stream"));
+    // Orphaned recvonly stream ID must be pruned from a=msid-semantic: WMS
+    assert!(
+        prepared.contains("a=msid-semantic: WMS main-stream\r\n"),
+        "expected pruned msid-semantic, got:\n{prepared}"
+    );
+    assert!(!prepared.contains("recv-stream"));
+    // Inline a=candidate: stripped (sent via JSON candidates array like Chrome SPA)
+    assert!(!prepared.contains("a=candidate:"));
     let cnames: Vec<&str> = prepared
         .lines()
         .filter_map(|l| l.split_once(" cname:").map(|(_, c)| c))
@@ -41,11 +69,10 @@ a=ssrc-group:FID 4444 5555\r\n";
     assert_eq!(cnames.len(), 2);
     assert_eq!(cnames[0], cnames[1], "audio and video must share one CNAME");
     assert_eq!(cnames[0].len(), 16);
+    assert!(cnames[0].chars().all(|c| c.is_ascii_alphanumeric()));
     assert!(!prepared.contains("a=ssrc:3333"));
     assert!(!prepared.contains("a=ssrc:4444"));
     assert!(!prepared.contains("a=ssrc:5555"));
-    // Candidates mirrored from first m-section into all 3 bundled m-sections
-    assert_eq!(prepared.matches("a=candidate:1 1 udp").count(), 3);
 }
 
 #[test]

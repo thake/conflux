@@ -113,7 +113,16 @@ impl MockCmsServer {
 
         let app = Router::new()
             .route("/", get(landing_handler))
+            .route("/invited.sf", get(landing_handler))
+            .route("/meeting/{id}", get(landing_handler))
+            .route("/{locale}/meeting/{id}", get(landing_handler))
             .route("/api/configuration", get(config_handler))
+            .route(
+                "/api/lookup",
+                post(|| async { (StatusCode::OK, Json(json!({ "name": "CMS Mock Meeting" }))) }),
+            )
+            .route("/api/clientAuditLog", post(|| async { StatusCode::OK }))
+            .route("/api/eltaninauth", post(|| async { StatusCode::OK }))
             .route("/api/join", post(join_handler))
             .route("/websockify/", get(ws_handler))
             .route("/websockify", get(ws_handler))
@@ -586,11 +595,60 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
 
                 match (method, path) {
                     ("POST", "/api/call/description/offer") => {
-                        let offer_sdp = data
+                        let raw_offer_sdp = data
                             .and_then(|d| d.get("SDP"))
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string();
+                        let offer_sdp = if !raw_offer_sdp.contains("a=candidate:")
+                            && let Some(cands) = data
+                                .and_then(|d| d.get("candidates"))
+                                .and_then(Value::as_array)
+                        {
+                            // Merge out-of-band `data.candidates` into SDP for local `str0m` offer_handler
+                            // (matching real Acano CMS behavior when offer SDP omits inline candidates).
+                            let mut by_mline: std::collections::HashMap<usize, Vec<String>> =
+                                std::collections::HashMap::new();
+                            for c in cands {
+                                if let Some(cand_str) = c.get("candidate").and_then(Value::as_str) {
+                                    let idx = c
+                                        .get("sdpMLineIndex")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0) as usize;
+                                    let line = if cand_str.starts_with("a=") {
+                                        cand_str.to_string()
+                                    } else {
+                                        format!("a={cand_str}")
+                                    };
+                                    by_mline.entry(idx).or_default().push(line);
+                                }
+                            }
+                            let mut merged = String::with_capacity(raw_offer_sdp.len() + 512);
+                            let mut mline_idx: Option<usize> = None;
+                            let mut inserted = false;
+                            for l in raw_offer_sdp.lines() {
+                                if l.starts_with("m=") {
+                                    mline_idx = Some(mline_idx.map_or(0, |n| n + 1));
+                                    inserted = false;
+                                }
+                                merged.push_str(l);
+                                merged.push_str("\r\n");
+                                if !inserted
+                                    && l.starts_with("c=")
+                                    && let Some(idx) = mline_idx
+                                    && let Some(lines) = by_mline.get(&idx)
+                                {
+                                    for cl in lines {
+                                        merged.push_str(cl);
+                                        merged.push_str("\r\n");
+                                    }
+                                    inserted = true;
+                                }
+                            }
+                            merged
+                        } else {
+                            raw_offer_sdp
+                        };
                         state.received_offers.lock().await.push(offer_sdp.clone());
 
                         let answer_sdp = if state.cfg.reject_sdp_answer {

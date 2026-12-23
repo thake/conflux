@@ -27,23 +27,23 @@ use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tracing::{debug, info, warn};
 
-/// Typed WS JSON-RPC envelope preserving JavaScript insertion key order (`requestId` first).
+/// Typed WS JSON-RPC envelope preserving Cisco Web Bridge 3 SPA key order
+/// (`data`, `http-method`, `path`, `requestId`) without alphabetizing nested structs.
 #[derive(Serialize)]
-struct CmsWsRequest<'a> {
-    #[serde(rename = "requestId")]
-    request_id: u64,
+struct CmsWsRequest<'a, T: Serialize> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<T>,
     #[serde(rename = "http-method")]
     http_method: &'a str,
     path: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    data: Option<Value>,
+    #[serde(rename = "requestId")]
+    request_id: u64,
 }
 
-/// Typed `POST /api/join` body preserving browser key order.
+/// Typed `POST /api/join` body preserving Cisco Web Bridge 3 SPA field order
+/// (`numericId`/`uri`, `secret`/`passcode`, `trace`, `displayName`, `userAgent`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CmsJoinRequest<'a> {
@@ -55,9 +55,18 @@ struct CmsJoinRequest<'a> {
     secret: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     passcode: Option<&'a str>,
-    display_name: &'a str,
     trace: bool,
+    display_name: &'a str,
     user_agent: &'a str,
+}
+
+/// Typed `POST /api/call/status` payload preserving SPA field order.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CmsMediaStatusRequest {
+    audio_muted: bool,
+    video_muted: bool,
+    extended_audio_muted: bool,
 }
 
 /// Result of probing a Cisco Meeting Server Web Bridge 3 host without joining.
@@ -89,6 +98,9 @@ enum OutboundCmd {
 /// Active Cisco Meeting Server (CMS) Web Bridge 3 signaling client.
 pub struct CmsClient {
     url: CmsMeetingUrl,
+    http: reqwest::Client,
+    session_uuid: String,
+    display_name: String,
     claims: Arc<RwLock<CmsJwtClaims>>,
     turn_servers: Arc<RwLock<Vec<CmsTurnServer>>>,
     next_request_id: AtomicU64,
@@ -100,17 +112,18 @@ pub struct CmsClient {
 }
 
 impl CmsClient {
-    /// Probes a CMS Web Bridge 3 server (`GET /` cookie prime, then `GET /api/configuration`)
-    /// without joining a call.
+    /// Probes a CMS Web Bridge 3 server (meeting landing navigation cookie prime, then
+    /// `GET /api/configuration`) without joining a call.
     pub async fn probe(raw_url: &str) -> Result<CmsProbeInfo> {
         let parsed = CmsMeetingUrl::parse(raw_url)?;
         let http = build_http_client()?;
-        // Prime `CMSINITIAL` cookie via document navigation `GET /` first (matching browser order).
-        let _ = prime_landing_cookie(&http, &parsed.origin).await;
+        // Prime `CMSINITIAL` cookie via meeting landing document navigation first (matching SPA).
+        let mut cookie_jar = prime_landing_cookie(&http, &parsed).await;
         let cfg_url = format!("{}/api/configuration", parsed.origin);
         let referer = format!("{}/", parsed.origin);
         let resp = http
             .get(&cfg_url)
+            .header(reqwest::header::ACCEPT, CMS_API_ACCEPT)
             .header(reqwest::header::REFERER, &referer)
             .header("Sec-Fetch-Site", "same-origin")
             .header("Sec-Fetch-Mode", "cors")
@@ -119,6 +132,9 @@ impl CmsClient {
             .send()
             .await
             .map_err(|e| CmsError::Http(format!("GET {cfg_url} failed: {e}")))?;
+
+        merge_set_cookies(&mut cookie_jar, resp.headers());
+        cache_probed_session(&parsed, http.clone(), cookie_jar);
 
         if !resp.status().is_success() {
             return Err(CmsError::Http(format!(
@@ -149,7 +165,10 @@ impl CmsClient {
         display_name: &str,
     ) -> Result<(Self, broadcast::Receiver<CmsEvent>)> {
         let parsed = CmsMeetingUrl::parse(raw_url)?;
-        let http = build_http_client()?;
+        let (http, cached_cookies) = match take_cached_probe_session(&parsed) {
+            Some((cached_http, jar)) => (cached_http, Some(jar)),
+            None => (build_http_client()?, None),
+        };
         let effective_name = if !display_name.trim().is_empty() {
             display_name.trim().to_string()
         } else if let Some(url_name) = &parsed.display_name {
@@ -157,8 +176,16 @@ impl CmsClient {
         } else {
             "Guest".to_string()
         };
+        let session_uuid = uuid::Uuid::new_v4().to_string();
 
-        let (join_data, cookie_header) = perform_http_join(&http, &parsed, &effective_name).await?;
+        let (join_data, cookie_header) = perform_http_join(
+            &http,
+            &parsed,
+            &effective_name,
+            &session_uuid,
+            cached_cookies,
+        )
+        .await?;
 
         let claims = CmsJwtClaims::decode_unverified(&join_data.jwt);
         info!(
@@ -185,8 +212,9 @@ impl CmsClient {
             ws: ws_stream,
             ws_url,
             parsed_url: parsed.clone(),
-            display_name: effective_name,
-            http,
+            display_name: effective_name.clone(),
+            session_uuid: session_uuid.clone(),
+            http: http.clone(),
             cookie_header,
             initial_jwt: join_data.jwt,
             claims: Arc::clone(&claims_arc),
@@ -198,6 +226,9 @@ impl CmsClient {
 
         let client = Self {
             url: parsed,
+            http,
+            session_uuid,
+            display_name: effective_name,
             claims: claims_arc,
             turn_servers: turn_servers_arc,
             next_request_id: AtomicU64::new(2),
@@ -237,14 +268,26 @@ impl CmsClient {
         candidates: &[CmsIceCandidate],
         streams: &[CmsOfferStream],
     ) -> Result<()> {
-        let body = json!({
-            "SDP": sdp,
-            "candidates": candidates,
-            "isUnifiedPlan": true,
-            "streams": streams,
-        });
-        self.send_rpc("POST", "/api/call/description/offer", Some(body))
-            .await?;
+        #[derive(Serialize)]
+        struct OfferBody<'a> {
+            #[serde(rename = "SDP")]
+            sdp: &'a str,
+            candidates: &'a [CmsIceCandidate],
+            #[serde(rename = "isUnifiedPlan")]
+            is_unified_plan: bool,
+            streams: &'a [CmsOfferStream],
+        }
+        self.send_rpc_typed(
+            "POST",
+            "/api/call/description/offer",
+            Some(&OfferBody {
+                sdp,
+                candidates,
+                is_unified_plan: true,
+                streams,
+            }),
+        )
+        .await?;
         Ok(())
     }
 
@@ -253,17 +296,31 @@ impl CmsClient {
         if candidates.is_empty() {
             return Ok(());
         }
-        let body = json!({ "candidates": candidates });
-        self.send_rpc("POST", "/api/call/description/candidates", Some(body))
-            .await?;
+        #[derive(Serialize)]
+        struct CandidatesBody<'a> {
+            candidates: &'a [CmsIceCandidate],
+        }
+        self.send_rpc_typed(
+            "POST",
+            "/api/call/description/candidates",
+            Some(&CandidatesBody { candidates }),
+        )
+        .await?;
         Ok(())
     }
 
     /// Sends desired remote stream layout & resolution (`POST /api/call/streams/selection`).
     pub async fn send_stream_selection(&self, streams: &[CmsStreamSelection]) -> Result<()> {
-        let body = json!({ "streams": streams });
-        self.send_rpc("POST", "/api/call/streams/selection", Some(body))
-            .await?;
+        #[derive(Serialize)]
+        struct StreamsBody<'a> {
+            streams: &'a [CmsStreamSelection],
+        }
+        self.send_rpc_typed(
+            "POST",
+            "/api/call/streams/selection",
+            Some(&StreamsBody { streams }),
+        )
+        .await?;
         Ok(())
     }
 
@@ -281,12 +338,12 @@ impl CmsClient {
                 return Ok(());
             }
         }
-        let body = json!({
-            "audioMuted": audio_muted,
-            "videoMuted": video_muted,
-            "extendedAudioMuted": extended_audio_muted,
-        });
-        self.send_rpc("POST", "/api/call/status", Some(body))
+        let body = CmsMediaStatusRequest {
+            audio_muted,
+            video_muted,
+            extended_audio_muted,
+        };
+        self.send_rpc_typed("POST", "/api/call/status", Some(&body))
             .await?;
         *self.last_media_status.lock().await = Some(next_state);
         Ok(())
@@ -371,7 +428,23 @@ impl CmsClient {
             self.send_rpc("POST", "/api/call/session/end", None),
         )
         .await;
-        // Send a clean RFC 6455 Close(1000 Normal Closure) frame before tearing down the socket.
+        // Post clientAuditLog leave event matching Cisco Web Bridge 3 SPA (best-effort).
+        let guid = self.self_participant_guid().await;
+        let who = if guid.is_empty() {
+            self.display_name.clone()
+        } else {
+            format!("{}({guid})", self.display_name)
+        };
+        let _ = post_client_audit_log(
+            &self.http,
+            &self.url.origin,
+            &format!(
+                "Session: {} : Participant {who} performed action of leave call",
+                self.session_uuid
+            ),
+        )
+        .await;
+        // Send a clean RFC 6455 empty Close frame (matching browser `ws.close()` -> code 1005).
         let (close_tx, close_rx) = oneshot::channel();
         if self
             .outbound_tx
@@ -393,12 +466,21 @@ impl CmsClient {
     }
 
     async fn send_rpc(&self, method: &str, path: &str, data: Option<Value>) -> Result<RpcResponse> {
+        self.send_rpc_typed(method, path, data.as_ref()).await
+    }
+
+    async fn send_rpc_typed<T: Serialize>(
+        &self,
+        method: &str,
+        path: &str,
+        data: Option<&T>,
+    ) -> Result<RpcResponse> {
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let payload = serde_json::to_string(&CmsWsRequest {
-            request_id,
+            data,
             http_method: method,
             path,
-            data,
+            request_id,
         })
         .map_err(|e| CmsError::Protocol(format!("serializing CMS WS RPC failed: {e}")))?;
         let (tx, rx) = oneshot::channel();

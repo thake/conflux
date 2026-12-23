@@ -1,17 +1,111 @@
 use super::*;
+use std::sync::OnceLock;
 
 pub(super) type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Axios `Accept` header sent by Cisco Meeting Server Web Bridge 3 SPA on `/api/*` requests.
+pub(super) const CMS_API_ACCEPT: &str = "application/json, text/plain, */*";
+/// Axios `Content-Type` header sent by Cisco Meeting Server Web Bridge 3 SPA on JSON `POST /api/*`.
+pub(super) const CMS_API_CONTENT_TYPE: &str = "application/json;charset=UTF-8";
+
+type CachedProbeEntry = (
+    String,
+    String,
+    std::time::Instant,
+    reqwest::Client,
+    Vec<(String, String)>,
+);
+
+fn probe_cache() -> &'static std::sync::Mutex<Option<CachedProbeEntry>> {
+    static CACHE: OnceLock<std::sync::Mutex<Option<CachedProbeEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub(super) fn cache_probed_session(
+    parsed: &CmsMeetingUrl,
+    http: reqwest::Client,
+    cookies: Vec<(String, String)>,
+) {
+    if let Ok(mut guard) = probe_cache().lock() {
+        *guard = Some((
+            parsed.origin.clone(),
+            parsed.entry_path.clone(),
+            std::time::Instant::now(),
+            http,
+            cookies,
+        ));
+    }
+}
+
+pub(super) fn take_cached_probe_session(
+    parsed: &CmsMeetingUrl,
+) -> Option<(reqwest::Client, Vec<(String, String)>)> {
+    let mut guard = probe_cache().lock().ok()?;
+    let matches = guard.as_ref().is_some_and(|(orig, path, at, _, _)| {
+        orig == &parsed.origin
+            && path == &parsed.entry_path
+            && at.elapsed() < Duration::from_secs(30)
+    });
+    if matches {
+        guard.take().map(|(_, _, _, http, jar)| (http, jar))
+    } else {
+        None
+    }
+}
+
+/// Parses `Set-Cookie` headers into an ordered `(name, value)` jar, overwriting existing names
+/// in-place so rotated cookies like `CMSINITIAL` are never duplicated on `/websockify/`.
+pub(super) fn merge_set_cookies(
+    jar: &mut Vec<(String, String)>,
+    headers: &reqwest::header::HeaderMap,
+) {
+    for val in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        let Some(first) = raw.split(';').next().map(str::trim) else {
+            continue;
+        };
+        let Some((name, value)) = first.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty()
+            || matches!(
+                name.to_ascii_lowercase().as_str(),
+                "path" | "domain" | "expires" | "max-age" | "samesite" | "secure" | "httponly"
+            )
+        {
+            continue;
+        }
+        if let Some((_, existing_val)) = jar.iter_mut().find(|(k, _)| k == name) {
+            *existing_val = value.to_string();
+        } else {
+            jar.push((name.to_string(), value.to_string()));
+        }
+    }
+}
+
+pub(super) fn format_cookie_header(jar: &[(String, String)]) -> Option<String> {
+    if jar.is_empty() {
+        None
+    } else {
+        Some(
+            jar.iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
+}
 
 pub(super) fn build_http_client() -> Result<reqwest::Client> {
     let mut default_headers = reqwest::header::HeaderMap::new();
     default_headers.insert(
         reqwest::header::ACCEPT_LANGUAGE,
         reqwest::header::HeaderValue::from_static(conflux_common::BROWSER_ACCEPT_LANGUAGE),
-    );
-    default_headers.insert(
-        reqwest::header::ACCEPT_ENCODING,
-        reqwest::header::HeaderValue::from_static(conflux_common::BROWSER_ACCEPT_ENCODING),
     );
     default_headers.insert(
         "sec-ch-ua",
@@ -26,6 +120,7 @@ pub(super) fn build_http_client() -> Result<reqwest::Client> {
         reqwest::header::HeaderValue::from_static(conflux_common::BROWSER_SEC_CH_UA_PLATFORM_LINUX),
     );
     reqwest::Client::builder()
+        .http1_title_case_headers()
         .cookie_store(true)
         .default_headers(default_headers)
         .user_agent(conflux_common::BROWSER_USER_AGENT)
@@ -33,9 +128,18 @@ pub(super) fn build_http_client() -> Result<reqwest::Client> {
         .map_err(|e| CmsError::Http(format!("failed to build HTTP client: {e}")))
 }
 
-pub(super) async fn prime_landing_cookie(http: &reqwest::Client, origin: &str) -> Option<String> {
-    let landing = http
-        .get(format!("{origin}/"))
+pub(super) async fn prime_landing_cookie(
+    http: &reqwest::Client,
+    parsed: &CmsMeetingUrl,
+) -> Vec<(String, String)> {
+    let mut jar = Vec::new();
+    let target_url = if parsed.entry_path.starts_with('/') {
+        format!("{}{}", parsed.origin, parsed.entry_path)
+    } else {
+        format!("{}/{}", parsed.origin, parsed.entry_path)
+    };
+    let Ok(landing) = http
+        .get(&target_url)
         .header(reqwest::header::ACCEPT, conflux_common::BROWSER_ACCEPT_HTML)
         .header("Upgrade-Insecure-Requests", "1")
         .header("Sec-Fetch-Site", "none")
@@ -45,22 +149,44 @@ pub(super) async fn prime_landing_cookie(http: &reqwest::Client, origin: &str) -
         .timeout(Duration::from_secs(8))
         .send()
         .await
-        .ok()?;
-    let cookies: Vec<String> = landing
-        .headers()
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .filter_map(|s| s.split(';').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect();
-    if cookies.is_empty() {
-        None
-    } else {
-        Some(cookies.join("; "))
+    else {
+        return jar;
+    };
+    merge_set_cookies(&mut jar, landing.headers());
+    jar
+}
+
+pub(super) async fn post_client_audit_log(
+    http: &reqwest::Client,
+    origin: &str,
+    message: &str,
+) -> Option<reqwest::header::HeaderMap> {
+    #[derive(Serialize)]
+    struct AuditLogBody<'a> {
+        level: &'a str,
+        message: &'a str,
     }
+    let body = serde_json::to_string(&AuditLogBody {
+        level: "info",
+        message,
+    })
+    .ok()?;
+    let referer = format!("{origin}/");
+    let resp = http
+        .post(format!("{origin}/api/clientAuditLog"))
+        .header(reqwest::header::ACCEPT, CMS_API_ACCEPT)
+        .header(reqwest::header::CONTENT_TYPE, CMS_API_CONTENT_TYPE)
+        .header(reqwest::header::ORIGIN, origin)
+        .header(reqwest::header::REFERER, &referer)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
+        .timeout(Duration::from_secs(4))
+        .body(body)
+        .send()
+        .await
+        .ok()?;
+    Some(resp.headers().clone())
 }
 
 pub(super) fn decode_configuration(raw: &str) -> Option<CmsConfiguration> {
@@ -134,10 +260,10 @@ pub(super) async fn connect_ws(
 
 pub(super) async fn authenticate_ws(ws: &mut WsStream, jwt: &str, request_id: u64) -> Result<()> {
     let auth_msg = serde_json::to_string(&CmsWsRequest {
-        request_id,
+        data: Some(json!({ "jwt": jwt })),
         http_method: "POST",
         path: "/api/call/authentication",
-        data: Some(json!({ "jwt": jwt })),
+        request_id,
     })
     .map_err(|e| CmsError::Protocol(format!("serializing WS auth failed: {e}")))?;
     ws.send(WsMessage::Text(auth_msg.into()))
@@ -201,12 +327,32 @@ pub(super) async fn perform_http_join(
     http: &reqwest::Client,
     parsed: &CmsMeetingUrl,
     effective_name: &str,
+    session_uuid: &str,
+    cached_cookies: Option<Vec<(String, String)>>,
 ) -> Result<(CmsJoinResponse, Option<String>)> {
-    // Step 1: Prime session cookie (`CMSINITIAL`) from landing page with browser navigation headers.
-    let mut cookie_header = prime_landing_cookie(http, &parsed.origin).await;
+    // Step 1: Reuse landing session cookies from a recent `probe()`, or navigate to the meeting
+    // URL once to prime `CMSINITIAL` (matching Cisco Web Bridge 3 SPA without duplicate GETs).
+    let mut cookie_jar = match cached_cookies {
+        Some(jar) => jar,
+        None => prime_landing_cookie(http, parsed).await,
+    };
 
-    // Step 2: Build exact CMS Web Bridge 3 `POST /api/join` payload in browser field order.
-    let join_body = CmsJoinRequest {
+    let referer = format!("{}/", parsed.origin);
+
+    // Step 1b: Best-effort `POST /api/lookup` matching Cisco Web Bridge 3 SPA pre-join lookup.
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CmsLookupRequest<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        numeric_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uri: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        secret: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        passcode: Option<&'a str>,
+    }
+    if let Ok(lookup_body) = serde_json::to_string(&CmsLookupRequest {
         numeric_id: parsed.numeric_id.as_deref(),
         uri: if parsed.numeric_id.is_none() {
             parsed.uri.as_deref()
@@ -219,47 +365,78 @@ pub(super) async fn perform_http_join(
         } else {
             None
         },
-        display_name: effective_name,
+    }) && let Ok(lookup_resp) = http
+        .post(format!("{}/api/lookup", parsed.origin))
+        .header(reqwest::header::ACCEPT, CMS_API_ACCEPT)
+        .header(reqwest::header::CONTENT_TYPE, CMS_API_CONTENT_TYPE)
+        .header(reqwest::header::ORIGIN, &parsed.origin)
+        .header(reqwest::header::REFERER, &referer)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
+        .timeout(Duration::from_secs(5))
+        .body(lookup_body)
+        .send()
+        .await
+    {
+        merge_set_cookies(&mut cookie_jar, lookup_resp.headers());
+    }
+
+    // Step 1c: Best-effort `POST /api/clientAuditLog` join action matching Cisco Web Bridge 3 SPA.
+    if let Some(audit_hdrs) = post_client_audit_log(
+        http,
+        &parsed.origin,
+        &format!(
+            "Session: {session_uuid} : Participant {effective_name} performed action of join call"
+        ),
+    )
+    .await
+    {
+        merge_set_cookies(&mut cookie_jar, &audit_hdrs);
+    }
+
+    // Step 2: Build exact CMS Web Bridge 3 `POST /api/join` payload in SPA field order.
+    let join_body = serde_json::to_string(&CmsJoinRequest {
+        numeric_id: parsed.numeric_id.as_deref(),
+        uri: if parsed.numeric_id.is_none() {
+            parsed.uri.as_deref()
+        } else {
+            None
+        },
+        secret: parsed.secret.as_deref(),
+        passcode: if parsed.secret.is_none() {
+            parsed.passcode.as_deref()
+        } else {
+            None
+        },
         trace: false,
+        display_name: effective_name,
         user_agent: "Chrome",
-    };
+    })
+    .map_err(|e| CmsError::Protocol(format!("serializing /api/join body failed: {e}")))?;
 
     let join_url = format!("{}/api/join", parsed.origin);
-    let referer = format!("{}/", parsed.origin);
     info!(
         target = %parsed.redacted_summary(),
         "Joining Cisco Meeting Server via POST /api/join"
     );
     let join_resp = http
         .post(&join_url)
+        .header(reqwest::header::ACCEPT, CMS_API_ACCEPT)
+        .header(reqwest::header::CONTENT_TYPE, CMS_API_CONTENT_TYPE)
         .header(reqwest::header::ORIGIN, &parsed.origin)
         .header(reqwest::header::REFERER, &referer)
         .header("Sec-Fetch-Site", "same-origin")
         .header("Sec-Fetch-Mode", "cors")
         .header("Sec-Fetch-Dest", "empty")
         .timeout(Duration::from_secs(12))
-        .json(&join_body)
+        .body(join_body)
         .send()
         .await
         .map_err(|e| CmsError::Http(format!("POST /api/join failed: {e}")))?;
 
     let status = join_resp.status();
-    let extra_cookies: Vec<String> = join_resp
-        .headers()
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .filter_map(|s| s.split(';').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect();
-    if !extra_cookies.is_empty() {
-        cookie_header = Some(match cookie_header {
-            Some(existing) => format!("{existing}; {}", extra_cookies.join("; ")),
-            None => extra_cookies.join("; "),
-        });
-    }
+    merge_set_cookies(&mut cookie_jar, join_resp.headers());
 
     if !status.is_success() {
         let err_body = join_resp.text().await.unwrap_or_default();
@@ -283,7 +460,26 @@ pub(super) async fn perform_http_join(
         ));
     }
 
-    Ok((join_data, cookie_header))
+    // Step 2b: Best-effort `POST /api/eltaninauth` right after `/api/join` (matching Cisco SPA).
+    if let Ok(auth_resp) = http
+        .post(format!("{}/api/eltaninauth", parsed.origin))
+        .bearer_auth(&join_data.jwt)
+        .header(reqwest::header::ACCEPT, CMS_API_ACCEPT)
+        .header(reqwest::header::CONTENT_LENGTH, "0")
+        .header(reqwest::header::ORIGIN, &parsed.origin)
+        .header(reqwest::header::REFERER, &referer)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header("Sec-Fetch-Mode", "cors")
+        .header("Sec-Fetch-Dest", "empty")
+        .timeout(Duration::from_secs(5))
+        .body(Vec::new())
+        .send()
+        .await
+    {
+        merge_set_cookies(&mut cookie_jar, auth_resp.headers());
+    }
+
+    Ok((join_data, format_cookie_header(&cookie_jar)))
 }
 
 pub(super) struct WsSessionParams {
@@ -291,6 +487,7 @@ pub(super) struct WsSessionParams {
     pub(super) ws_url: String,
     pub(super) parsed_url: CmsMeetingUrl,
     pub(super) display_name: String,
+    pub(super) session_uuid: String,
     pub(super) http: reqwest::Client,
     pub(super) cookie_header: Option<String>,
     pub(super) initial_jwt: String,
@@ -307,6 +504,7 @@ pub(super) async fn run_ws_session(params: WsSessionParams) {
         ws_url,
         parsed_url,
         display_name,
+        session_uuid,
         http,
         mut cookie_header,
         initial_jwt: mut current_jwt,
@@ -363,12 +561,7 @@ pub(super) async fn run_ws_session(params: WsSessionParams) {
                             pending.insert(request_id, reply);
                         }
                         OutboundCmd::Close(done_tx) => {
-                            let _ = ws
-                                .send(WsMessage::Close(Some(CloseFrame {
-                                    code: CloseCode::Normal,
-                                    reason: "".into(),
-                                })))
-                                .await;
+                            let _ = ws.send(WsMessage::Close(None)).await;
                             let _ = ws.flush().await;
                             let _ = done_tx.send(());
                             break 'outer;
@@ -502,7 +695,15 @@ pub(super) async fn run_ws_session(params: WsSessionParams) {
                             attempt = reconnect_attempt,
                             "CMS JWT rejected after drop; refreshing session via POST /api/join"
                         );
-                        match perform_http_join(&http, &parsed_url, &display_name).await {
+                        match perform_http_join(
+                            &http,
+                            &parsed_url,
+                            &display_name,
+                            &session_uuid,
+                            None,
+                        )
+                        .await
+                        {
                             Ok((fresh_join, fresh_cookie)) => {
                                 let fresh_claims = CmsJwtClaims::decode_unverified(&fresh_join.jwt);
                                 *claims.write().await = fresh_claims;
