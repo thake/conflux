@@ -17,12 +17,14 @@ impl UcwaClient {
                 }
             }
         });
-        let resp = auth
-            .apply(self.http.post(add_av_url))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .json(&payload)
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.post(add_av_url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            add_av_url,
+        )
+        .json(&payload)
+        .send()
+        .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = read_response_text_limited(resp, 32 * 1024)
@@ -51,13 +53,15 @@ impl UcwaClient {
             '?'
         };
         let url = format!("{renegotiations_url}{sep}operationId={}", Uuid::new_v4());
-        let resp = auth
-            .apply(self.http.post(&url))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .header(reqwest::header::CONTENT_TYPE, "application/sdp")
-            .body(sdp_offer.to_string())
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.post(&url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            &url,
+        )
+        .header(reqwest::header::CONTENT_TYPE, "application/sdp")
+        .body(sdp_offer.to_string())
+        .send()
+        .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = read_response_text_limited(resp, 32 * 1024)
@@ -124,13 +128,15 @@ impl UcwaClient {
             '?'
         };
         let url = format!("{renegotiations_url}{sep}operationId={}", Uuid::new_v4());
-        let resp = auth
-            .apply(self.http.post(&url))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .header(reqwest::header::CONTENT_TYPE, "application/sdp")
-            .body(sdp_offer.to_string())
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.post(&url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            &url,
+        )
+        .header(reqwest::header::CONTENT_TYPE, "application/sdp")
+        .body(sdp_offer.to_string())
+        .send()
+        .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = read_response_text_limited(resp, 32 * 1024)
@@ -147,11 +153,15 @@ impl UcwaClient {
 
     /// Terminates the active `applicationSharing` session (`POST .../applicationSharing/terminate`).
     pub async fn stop_application_sharing(&self, stop_url: &str, auth: &UcwaAuth) -> Result<()> {
-        let resp = auth
-            .apply(self.http.post(stop_url))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.post(stop_url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            stop_url,
+        )
+        .header(reqwest::header::CONTENT_LENGTH, "0")
+        .body(Vec::new())
+        .send()
+        .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = read_response_text_limited(resp, 32 * 1024)
@@ -171,12 +181,14 @@ impl UcwaClient {
         let payload = json!({
             "operationId": Uuid::new_v4().to_string(),
         });
-        let resp = auth
-            .apply(self.http.post(add_messaging_url))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .json(&payload)
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.post(add_messaging_url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            add_messaging_url,
+        )
+        .json(&payload)
+        .send()
+        .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = read_response_text_limited(resp, 32 * 1024)
@@ -194,11 +206,13 @@ impl UcwaClient {
     /// Fetches a UCWA conversation or modality resource (`GET`) to discover nested `_links`
     /// such as `sendMessage`, `audioVideo`, or `applicationSharing`.
     pub async fn fetch_resource(&self, url: &str, auth: &UcwaAuth) -> Result<Value> {
-        let resp = auth
-            .apply(self.http.get(url))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.get(url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            url,
+        )
+        .send()
+        .await?;
         let status = resp.status();
         let body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
         if !status.is_success() {
@@ -213,12 +227,15 @@ impl UcwaClient {
 
     /// Sends a plain-text IM message to the UCWA `sendMessage` link (`Content-Type: text/plain`).
     pub async fn send_chat_plain(&self, send_url: &str, auth: &UcwaAuth, text: &str) -> Result<()> {
-        let resp = auth
-            .apply(self.http.post(send_url))
-            .header(reqwest::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(text.to_string())
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.post(send_url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            send_url,
+        )
+        .header(reqwest::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(text.to_string())
+        .send()
+        .await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -236,19 +253,23 @@ impl UcwaClient {
     /// Sends a UCWA 2.0 `setIsTyping` notification (`POST <setIsTyping_url>`) so other
     /// meeting participants see that the local user is currently composing a chat message.
     pub async fn send_is_typing(&self, set_is_typing_url: &str, auth: &UcwaAuth) -> Result<()> {
-        let resp = auth
-            .apply(self.http.post(set_is_typing_url))
-            .body(Vec::new())
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.post(set_is_typing_url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            set_is_typing_url,
+        )
+        .header(reqwest::header::CONTENT_LENGTH, "0")
+        .body(Vec::new())
+        .send()
+        .await?;
         if !resp.status().is_success() {
-            debug!(status = %resp.status(), "UCWA setIsTyping returned non-success");
+            warn!(status = %resp.status(), "UCWA setIsTyping returned non-success");
         }
         Ok(())
     }
 
     /// Executes a UCWA 2.0 / C3P conference organizer action (`POST <action_url>`) such as
-    /// `mute`, `unmute`, `muteAll`, `accept` (admit lobby), `reject` (deny lobby), `eject`,
+    /// `mute`, `unmute`, `muteAll`, `admit` (admit lobby), `reject` (deny lobby), `eject`,
     /// or `promote` (assign presenter).
     pub async fn post_organizer_action(
         &self,
@@ -256,11 +277,15 @@ impl UcwaClient {
         auth: &UcwaAuth,
         action_name: &str,
     ) -> Result<()> {
-        let resp = auth
-            .apply(self.http.post(action_url))
-            .header(reqwest::header::CONTENT_LENGTH, "0")
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.post(action_url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            action_url,
+        )
+        .header(reqwest::header::CONTENT_LENGTH, "0")
+        .body(Vec::new())
+        .send()
+        .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = read_response_text_limited(resp, 32 * 1024)
@@ -370,11 +395,13 @@ impl UcwaClient {
         policies_url: &str,
         auth: &UcwaAuth,
     ) -> Result<MediaPolicies> {
-        let resp = auth
-            .apply(self.http.get(policies_url))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.get(policies_url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            policies_url,
+        )
+        .send()
+        .await?;
         let status = resp.status();
         let body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
         if !status.is_success() {
@@ -435,11 +462,14 @@ impl UcwaClient {
 
     /// Cleanly deletes the UCWA 2.0 application resource (`DELETE <app_self_url>`).
     pub async fn delete_application(&self, app_self_url: &str, auth: &UcwaAuth) -> Result<()> {
-        let resp = auth
-            .apply(self.http.delete(app_self_url))
-            .timeout(std::time::Duration::from_secs(3))
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.delete(app_self_url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            app_self_url,
+        )
+        .timeout(std::time::Duration::from_secs(3))
+        .send()
+        .await?;
         if !resp.status().is_success() && resp.status().as_u16() != 404 {
             let status = resp.status();
             let body = read_response_text_limited(resp, 16 * 1024)

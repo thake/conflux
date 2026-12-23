@@ -76,7 +76,7 @@ async fn organizer_moderation_handle_posts_expected_ucwa_actions() {
     assert!(paths.iter().any(|p| p.contains("participants/p1/mute ")));
     assert!(paths.iter().any(|p| p.contains("participants/p1/unmute ")));
     assert!(paths.iter().any(|p| p.contains("conversations/muteAll ")));
-    assert!(paths.iter().any(|p| p.contains("participants/g2/accept ")));
+    assert!(paths.iter().any(|p| p.contains("participants/g2/admit ")));
     assert!(paths.iter().any(|p| p.contains("participants/g3/reject ")));
     assert!(paths.iter().any(|p| p.contains("participants/p4/eject ")));
     assert!(paths.iter().any(|p| p.contains("participants/p5/promote ")));

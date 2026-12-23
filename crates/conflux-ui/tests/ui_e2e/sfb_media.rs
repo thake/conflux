@@ -593,3 +593,212 @@ fn headless_gtk4_ui_nine_streams_and_screenshare_e2e() {
         "Peer should decode >= 2 fresh H.264 frames from GTK4 UI after quality recovers to High (degraded={peer_rx_degraded}, final={peer_rx_video})"
     );
 }
+
+/// Live headless GTK4 Desktop UI E2E test against a REAL Skype for Business Server 2019/SE
+/// deployment (`CONFLUX_LIVE_SFB_URL`, with `SSL_CERT_FILE`, `HTTPS_PROXY`, and
+/// `CONFLUX_SFB_LOCAL_IP` set as needed for local lab routing).
+///
+/// Pairs the real compiled GTK4 `conflux` binary (`--media-e2e-test`, `CONFLUX_FAKE_MEDIA=1`)
+/// with a real headless Conflux peer in the same live SfB meeting so both negotiate ICE +
+/// SDES-SRTP through the real `RTCAVMCU` and verify bidirectional G.722 audio, H.264/X-H264UC
+/// video gallery rendering, camera/mic/layout controls, and clean leave.
+#[test]
+#[ignore = "Requires live SfB Server 2019/SE instance (CONFLUX_LIVE_SFB_URL)"]
+fn headless_gtk4_ui_live_sfb_e2e() {
+    let Some(headless) = common::HeadlessDisplay::start() else {
+        panic!("Headless display (xvfb-run or gnome-shell --headless) required");
+    };
+    let meeting_url =
+        std::env::var("CONFLUX_LIVE_SFB_URL").expect("set CONFLUX_LIVE_SFB_URL for live UI E2E");
+    conflux_media::init().expect("GStreamer init");
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let stop_peer = Arc::new(Notify::new());
+    let stop_peer_task = Arc::clone(&stop_peer);
+    let peer_url = meeting_url.clone();
+
+    let peer_handle = rt.spawn(async move {
+        let client = Arc::new(Mutex::new(
+            MeetingClient::new().expect("peer MeetingClient"),
+        ));
+        let mut events = client.lock().await.subscribe();
+        client
+            .lock()
+            .await
+            .join(&peer_url, "Live SfB Peer")
+            .await
+            .expect("live peer join");
+
+        let connected = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Ok(ev) = events.recv().await {
+                if matches!(ev, MeetingEvent::StateChanged(MeetingState::Connected)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(connected, "live SfB peer failed to reach Connected state");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let local_audio_key = SrtpKeyMaterial::generate();
+        let local_video_key = SrtpKeyMaterial::generate();
+        let mut nice = start_av_negotiation(
+            &client,
+            None,
+            &local_audio_key.to_sdp_inline_base64(),
+            Some(&local_video_key.to_sdp_inline_base64()),
+            true,
+            false,
+            false,
+        )
+        .await
+        .expect("live peer start_av_negotiation");
+
+        let msis = Arc::new(Mutex::new(HashMap::<u32, String>::new()));
+        let sdp_answer = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Ok(ev) = events.recv().await {
+                match ev {
+                    MeetingEvent::AudioVideoNegotiated { sdp_answer } => return Some(sdp_answer),
+                    MeetingEvent::ParticipantVideoChanged {
+                        display_name,
+                        video_msi: Some(msi),
+                        active: true,
+                        ..
+                    } => {
+                        msis.lock()
+                            .await
+                            .insert(msi, display_name.unwrap_or_else(|| format!("msi-{msi}")));
+                    }
+                    _ => {}
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+        .expect("live peer did not receive RTCAVMCU AudioVideoNegotiated SDP");
+
+        let msis_bg = Arc::clone(&msis);
+        let msi_pump = tokio::spawn(async move {
+            while let Ok(ev) = events.recv().await {
+                if let MeetingEvent::ParticipantVideoChanged {
+                    display_name,
+                    video_msi: Some(msi),
+                    active,
+                    ..
+                } = ev
+                {
+                    if active {
+                        msis_bg
+                            .lock()
+                            .await
+                            .insert(msi, display_name.unwrap_or_else(|| format!("msi-{msi}")));
+                    } else {
+                        msis_bg.lock().await.remove(&msi);
+                    }
+                }
+            }
+        });
+
+        let bridges = activate_av_bridges(
+            &mut nice,
+            &sdp_answer,
+            local_video_key.raw,
+            54800,
+            msis,
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+        .await
+        .expect("live peer activate_av_bridges");
+
+        let audio_bridge = bridges.audio.expect("live peer audio bridge");
+        let video_bridge = bridges.video.expect("live peer video bridge");
+
+        let audio_cfg = SrtpEndpointConfig {
+            local_bind_port: audio_bridge.local_rx_port,
+            remote_host: "127.0.0.1".into(),
+            remote_port: audio_bridge.remote_tx_port,
+            local_key: local_audio_key.raw,
+            remote_key: audio_bridge.remote_key,
+        };
+        let peer_audio =
+            SrtpAudioTransport::new_with_ssrc(&audio_cfg, true, Some(audio_bridge.local_ssrc))
+                .expect("live peer SrtpAudioTransport");
+        peer_audio.start().expect("live peer audio start");
+
+        let video_cfg = SrtpEndpointConfig {
+            local_bind_port: video_bridge.local_rx_port,
+            remote_host: "127.0.0.1".into(),
+            remote_port: video_bridge.remote_tx_port,
+            local_key: local_video_key.raw,
+            remote_key: video_bridge.remote_key,
+        };
+        let pt = video_bridge.payload_type as u32;
+        let peer_video_rx = SrtpVideoReceiver::new(&video_cfg, pt as i32, true)
+            .expect("live peer SrtpVideoReceiver");
+        peer_video_rx.start().expect("live peer video rx start");
+        let peer_video_tx = SrtpVideoSender::new_test_pattern_with_ssrc(
+            &video_cfg,
+            pt,
+            "smpte",
+            video_bridge.local_ssrc,
+        )
+        .expect("live peer SrtpVideoSender");
+        peer_video_tx.start().expect("live peer video tx start");
+
+        let _ = tokio::time::timeout(Duration::from_secs(45), stop_peer_task.notified()).await;
+
+        let rx_audio_frames = peer_audio.rx_decoded_frames();
+        let rx_video_frames = peer_video_rx.rx_decoded_frames();
+
+        peer_video_tx.stop();
+        peer_video_rx.stop();
+        peer_audio.stop();
+        msi_pump.abort();
+        if let Some(vsr) = bridges.vsr_task {
+            vsr.abort();
+        }
+        let _ = client.lock().await.leave().await;
+
+        (rx_audio_frames, rx_video_frames)
+    });
+
+    // Give peer 2s to connect and publish into RTCAVMCU before GTK4 UI joins
+    std::thread::sleep(Duration::from_secs(2));
+
+    let bin = env!("CARGO_BIN_EXE_conflux");
+    let output = headless
+        .command(bin, &["--media-e2e-test", &meeting_url])
+        .env("CONFLUX_FAKE_MEDIA", "1")
+        .env("CONFLUX_EXPECT_REMOTE_STREAMS", "1")
+        .output()
+        .expect("failed to launch conflux --media-e2e-test against live SfB SE");
+
+    stop_peer.notify_one();
+    let peer_res = rt.block_on(peer_handle);
+
+    if !output.status.success() {
+        panic!(
+            "headless GTK4 UI live SfB E2E failed with {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    let (peer_rx_audio, peer_rx_video) = peer_res.expect("live SfB peer task panicked");
+    println!(
+        "[UI-LIVE-SFB PASS] Real GTK4 UI + Live SfB Server SE RTCAVMCU: peer_rx_audio={peer_rx_audio} peer_rx_video={peer_rx_video}"
+    );
+    assert!(
+        peer_rx_audio > 0,
+        "Live SfB peer should receive & decrypt outbound G.722 SRTP audio from GTK4 UI (got {peer_rx_audio})"
+    );
+    assert!(
+        peer_rx_video >= 1,
+        "Live SfB peer should receive & decrypt outbound H.264/X-H264UC SRTP video from GTK4 UI (got {peer_rx_video})"
+    );
+}

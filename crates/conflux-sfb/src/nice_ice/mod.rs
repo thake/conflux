@@ -1,3 +1,7 @@
+mod sdp;
+#[cfg(test)]
+mod tests;
+
 use crate::error::{Result, SfbError};
 use crate::media_negotiation::MediaRelayAccessToken;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
@@ -26,11 +30,15 @@ struct NiceCandidate {
     _private: [u8; 0],
 }
 #[repr(C)]
+struct NiceAddress {
+    _private: [u8; 0],
+}
+#[repr(C)]
 struct GSList {
     _private: [u8; 0],
 }
 
-const NICE_COMPATIBILITY_OC2007R2: c_int = 5;
+const NICE_COMPATIBILITY_RFC5245: c_int = 0;
 const NICE_RELAY_TYPE_TURN_UDP: c_int = 0;
 const NICE_RELAY_TYPE_TURN_TLS: c_int = 2;
 const NICE_COMPONENT_STATE_CONNECTED: c_uint = 3;
@@ -77,6 +85,10 @@ unsafe extern "C" {
     ) -> c_uint;
 
     fn nice_agent_new(ctx: *mut GMainContext, compat: c_int) -> *mut NiceAgent;
+    fn nice_address_new() -> *mut NiceAddress;
+    fn nice_address_set_from_string(addr: *mut NiceAddress, str_: *const c_char) -> c_int;
+    fn nice_address_free(addr: *mut NiceAddress);
+    fn nice_agent_add_local_address(agent: *mut NiceAgent, addr: *mut NiceAddress) -> c_int;
     fn nice_agent_add_stream(agent: *mut NiceAgent, n_components: c_uint) -> c_uint;
     fn nice_agent_set_stream_name(
         agent: *mut NiceAgent,
@@ -290,7 +302,7 @@ extern "C" fn on_nice_recv(
     }
 }
 
-/// Native `libnice` (`NICE_COMPATIBILITY_OC2007R2`) multi-stream ICE + `[MS-TURN]` session
+/// Native `libnice` (`NICE_COMPATIBILITY_RFC5245`) multi-stream ICE + `[MS-TURN]` session
 /// supporting full-duplex Audio (`m=audio`) and Video / VbSS Screen Sharing (`m=video`).
 pub struct NiceIceSession {
     agent: usize,     // *mut NiceAgent
@@ -298,6 +310,10 @@ pub struct NiceIceSession {
     main_ctx: usize,  // *mut GMainContext
     stream_id: c_uint,
     video_stream_id: Option<c_uint>,
+    audio_ssrc_base: u32,
+    video_ssrc_base: u32,
+    remote_audio_candidates: Mutex<Option<(String, String, String)>>,
+    remote_video_candidates: Mutex<Option<(String, String, String)>>,
     cb_state: *mut CallbackState,
     pub ice_connected: Arc<AtomicBool>,
     pub video_ice_connected: Arc<AtomicBool>,
@@ -361,7 +377,7 @@ impl NiceIceSession {
             // Pass is_running = 1 so g_main_loop_quit() always terminates even if Drop
             // races ahead of g_main_loop_run() entering its first poll on the worker thread.
             let main_loop = g_main_loop_new(ctx, 1);
-            let agent = nice_agent_new(ctx, NICE_COMPATIBILITY_OC2007R2);
+            let agent = nice_agent_new(ctx, NICE_COMPATIBILITY_RFC5245);
             if agent.is_null() {
                 g_main_loop_unref(main_loop);
                 g_main_context_unref(ctx);
@@ -369,20 +385,32 @@ impl NiceIceSession {
                     "nice_agent_new returned NULL".into(),
                 ));
             }
+            if let Ok(local_ip) = std::env::var("CONFLUX_SFB_LOCAL_IP")
+                && let Ok(c_ip) = CString::new(local_ip.trim())
+            {
+                let addr = nice_address_new();
+                if !addr.is_null() {
+                    if nice_address_set_from_string(addr, c_ip.as_ptr()) != 0 {
+                        let ok = nice_agent_add_local_address(agent, addr);
+                        info!(local_ip = %local_ip.trim(), ok, "Added explicit libnice local address");
+                    }
+                    nice_address_free(addr);
+                }
+            }
 
             let stream_id = nice_agent_add_stream(agent, 2);
             let audio_name = CString::new("audio").unwrap();
             nice_agent_set_stream_name(agent, stream_id, audio_name.as_ptr());
-            let c_ufrag = CString::new("sfb4").unwrap();
-            let c_pwd = CString::new(random_ice_pwd()).unwrap();
+            let c_ufrag = CString::new(sdp::random_ice_ufrag()).unwrap();
+            let c_pwd = CString::new(sdp::random_ice_pwd()).unwrap();
             nice_agent_set_local_credentials(agent, stream_id, c_ufrag.as_ptr(), c_pwd.as_ptr());
 
             let video_stream_id = if include_video {
                 let vid_id = nice_agent_add_stream(agent, 2);
                 let vid_name = CString::new("video").unwrap();
                 nice_agent_set_stream_name(agent, vid_id, vid_name.as_ptr());
-                let v_ufrag = CString::new("sfbv").unwrap();
-                let v_pwd = CString::new(random_ice_pwd()).unwrap();
+                let v_ufrag = CString::new(sdp::random_ice_ufrag()).unwrap();
+                let v_pwd = CString::new(sdp::random_ice_pwd()).unwrap();
                 nice_agent_set_local_credentials(agent, vid_id, v_ufrag.as_ptr(), v_pwd.as_ptr());
                 Some(vid_id)
             } else {
@@ -519,12 +547,21 @@ impl NiceIceSession {
         };
 
         // Construct Self BEFORE awaiting gather_rx so async cancellation drops and frees all GLib resources.
+        let audio_ssrc_base = sdp::random_ssrc_base();
+        let mut video_ssrc_base = sdp::random_ssrc_base();
+        while video_ssrc_base.abs_diff(audio_ssrc_base) < 10_000 {
+            video_ssrc_base = sdp::random_ssrc_base();
+        }
         let session = Self {
             agent,
             main_loop,
             main_ctx: ctx,
             stream_id,
             video_stream_id,
+            audio_ssrc_base,
+            video_ssrc_base,
+            remote_audio_candidates: Mutex::new(None),
+            remote_video_candidates: Mutex::new(None),
             cb_state: cb_addr as *mut CallbackState,
             ice_connected,
             video_ice_connected,
@@ -558,246 +595,6 @@ impl NiceIceSession {
         vbss: bool,
     ) -> Result<String> {
         self.build_av_sdp_offer_with_dir(session_id, audio_key_b64, video_key_b64, vbss, false)
-    }
-
-    /// Generates an `[MS-SDPEXT]` + SDES-SRTP SDP offer with explicit `a=recvonly` vs `a=sendrecv` on `m=video`.
-    pub fn build_av_sdp_offer_with_dir(
-        &self,
-        session_id: &str,
-        audio_key_b64: &str,
-        video_key_b64: Option<&str>,
-        vbss: bool,
-        video_recvonly: bool,
-    ) -> Result<String> {
-        self.build_av_sdp_offer_versioned(
-            session_id,
-            1,
-            audio_key_b64,
-            video_key_b64,
-            vbss,
-            video_recvonly,
-        )
-    }
-
-    /// Generates a versioned `[MS-SDPEXT]` + SDES-SRTP SDP offer for initial invite (`sdp_version=1`)
-    /// or mid-call UCWA `renegotiations` (`sdp_version >= 2`) toggling `a=sendrecv` / `a=recvonly`.
-    pub fn build_av_sdp_offer_versioned(
-        &self,
-        session_id: &str,
-        sdp_version: u32,
-        audio_key_b64: &str,
-        video_key_b64: Option<&str>,
-        vbss: bool,
-        video_recvonly: bool,
-    ) -> Result<String> {
-        let audio = self.extract_stream_candidates(self.stream_id)?;
-
-        let mediabw_line = if self.video_stream_id.is_some() && video_key_b64.is_some() {
-            "a=x-mediabw:main-video send=8100;recv=4000\r\n"
-        } else {
-            ""
-        };
-        let mut offer = format!(
-            "v=0\r\n\
-             o=- {session_id} {sdp_version} IN IP4 {}\r\n\
-             s=session\r\n\
-             c=IN IP4 {}\r\n\
-             b=CT:99980\r\n\
-             t=0 0\r\n\
-             {mediabw_line}\
-             m=audio {} RTP/SAVP 9 0 8 101\r\n\
-             a=x-ssrc-range:1000-1000\r\n\
-             a=rtcp-fb:* x-message app send:dsh recv:dsh\r\n\
-             a=rtcp-rsize\r\n\
-             a=rtcp:{}\r\n\
-             a=label:main-audio\r\n\
-             a=x-source:main-audio\r\n\
-             {}\r\n\
-             {}\r\n",
-            audio.origin_ip,
-            audio.origin_ip,
-            audio.rtp_port,
-            audio.rtcp_port,
-            audio.ufrag_line,
-            audio.pwd_line
-        );
-        for l in &audio.cand_lines {
-            offer.push_str(l);
-            offer.push_str("\r\n");
-        }
-        offer.push_str(&format!(
-            "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{audio_key_b64}|2^31|1:1\r\n\
-             a=rtpmap:9 G722/8000\r\n\
-             a=rtpmap:0 PCMU/8000\r\n\
-             a=rtpmap:8 PCMA/8000\r\n\
-             a=rtpmap:101 telephone-event/8000\r\n\
-             a=ptime:20\r\n\
-             a=sendrecv\r\n"
-        ));
-
-        if let (Some(vid_sid), Some(vid_key)) = (self.video_stream_id, video_key_b64) {
-            let video = self.extract_stream_candidates(vid_sid)?;
-            let (label, content_line) = if vbss {
-                ("applicationsharing", "a=content:applicationsharing\r\n")
-            } else {
-                ("main-video", "")
-            };
-            offer.push_str(&format!(
-                "m=video {} RTP/SAVP 122 96\r\n\
-                 a=x-ssrc-range:1001-1100\r\n\
-                 a=rtcp-fb:* x-message app send:src,x-pli recv:src,x-pli\r\n\
-                 a=rtcp-rsize\r\n\
-                 a=rtcp:{}\r\n\
-                 a=label:{label}\r\n\
-                 a=x-source:{label}\r\n\
-                 {content_line}\
-                 {}\r\n\
-                 {}\r\n",
-                video.rtp_port, video.rtcp_port, video.ufrag_line, video.pwd_line
-            ));
-            for l in &video.cand_lines {
-                offer.push_str(l);
-                offer.push_str("\r\n");
-            }
-            let dir_line = if video_recvonly {
-                "a=recvonly"
-            } else {
-                "a=sendrecv"
-            };
-            offer.push_str(&format!(
-                "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{vid_key}|2^31|1:1\r\n\
-                 a=rtpmap:122 X-H264UC/90000\r\n\
-                 a=fmtp:122 packetization-mode=1;mst-mode=NI-TC\r\n\
-                 a=rtpmap:96 H264/90000\r\n\
-                 a=fmtp:96 profile-level-id=42e01f;packetization-mode=1\r\n\
-                 {dir_line}\r\n"
-            ));
-
-            // [MS-SDPEXT] §3.1.5.34.1 Multi-Channel Main-Video (Gallery View):
-            // Offer 3 additional multiplexed recvonly m=video channels sharing the same
-            // RTP/RTCP ports, matching ice-ufrag/ice-pwd, OMITTING a=candidate lines,
-            // matching a=label:main-video, and non-overlapping 100-SSRC ranges.
-            if !vbss {
-                for extra in 1u32..=3 {
-                    let ssrc_start = 1001 + extra * 100;
-                    let ssrc_end = ssrc_start + 99;
-                    offer.push_str(&format!(
-                        "m=video {} RTP/SAVP 122 96\r\n\
-                         a=x-ssrc-range:{ssrc_start}-{ssrc_end}\r\n\
-                         a=rtcp-fb:* x-message app send:src,x-pli recv:src,x-pli\r\n\
-                         a=rtcp-rsize\r\n\
-                         a=rtcp:{}\r\n\
-                         a=label:main-video\r\n\
-                         {}\r\n\
-                         {}\r\n\
-                         a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{vid_key}|2^31|1:1\r\n\
-                         a=rtpmap:122 X-H264UC/90000\r\n\
-                         a=fmtp:122 packetization-mode=1;mst-mode=NI-TC\r\n\
-                         a=rtpmap:96 H264/90000\r\n\
-                         a=fmtp:96 profile-level-id=42e01f;packetization-mode=1\r\n\
-                         a=recvonly\r\n",
-                        video.rtp_port, video.rtcp_port, video.ufrag_line, video.pwd_line
-                    ));
-                }
-            }
-        }
-
-        Ok(offer)
-    }
-
-    fn extract_stream_candidates(&self, sid: c_uint) -> Result<GatheredStreamSdp> {
-        let stream_sdp = unsafe {
-            let ptr = nice_agent_generate_local_stream_sdp(self.agent as *mut NiceAgent, sid, 1);
-            if ptr.is_null() {
-                return Err(SfbError::MediaNegotiation(
-                    "nice_agent_generate_local_stream_sdp returned NULL".into(),
-                ));
-            }
-            let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
-            g_free(ptr as *mut c_void);
-            s
-        };
-
-        let mut ufrag_line = String::new();
-        let mut pwd_line = String::new();
-        let mut udp_hosts: Vec<(u8, String, String, String)> = Vec::new();
-        let mut udp_relays: Vec<(u8, String, String, String, String, String)> = Vec::new();
-
-        for raw_line in stream_sdp.lines() {
-            let line = raw_line.trim();
-            if line.starts_with("a=ice-ufrag:") {
-                ufrag_line = line.to_string();
-            } else if line.starts_with("a=ice-pwd:") {
-                pwd_line = line.to_string();
-            } else if let Some(rest) = line.strip_prefix("a=candidate:") {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() < 8
-                    || parts[4].contains(':')
-                    || !parts[2].eq_ignore_ascii_case("UDP")
-                {
-                    continue;
-                }
-                let Ok(comp) = parts[1].parse::<u8>() else {
-                    continue;
-                };
-                let prio = parts[3].to_string();
-                let ip = parts[4].to_string();
-                let port = parts[5].to_string();
-                match parts[7] {
-                    "host" => udp_hosts.push((comp, prio, ip, port)),
-                    "relay" => {
-                        let raddr = parts.get(9).copied().unwrap_or(&ip).to_string();
-                        let rport = parts.get(11).copied().unwrap_or(&port).to_string();
-                        udp_relays.push((comp, prio, ip, port, raddr, rport));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let preferred_host_ip = udp_relays
-            .first()
-            .map(|r| r.4.clone())
-            .or_else(|| udp_hosts.first().map(|h| h.2.clone()))
-            .unwrap_or_else(|| "127.0.0.1".into());
-        let host_rtp = udp_hosts
-            .iter()
-            .find(|h| h.0 == 1 && h.2 == preferred_host_ip)
-            .or_else(|| udp_hosts.iter().find(|h| h.0 == 1));
-        let host_rtcp = udp_hosts
-            .iter()
-            .find(|h| h.0 == 2 && h.2 == preferred_host_ip)
-            .or_else(|| udp_hosts.iter().find(|h| h.0 == 2));
-
-        let origin_ip = host_rtp.map(|h| h.2.clone()).unwrap_or(preferred_host_ip);
-        let rtp_port = host_rtp
-            .map(|h| h.3.clone())
-            .unwrap_or_else(|| "50004".into());
-        let rtcp_port = host_rtcp
-            .map(|h| h.3.clone())
-            .unwrap_or_else(|| "50005".into());
-
-        let mut cand_lines: Vec<String> = Vec::new();
-        if let Some((_, prio, ip, port)) = host_rtp {
-            cand_lines.push(format!("a=candidate:1 1 UDP {prio} {ip} {port} typ host"));
-        }
-        if let Some((_, prio, ip, port)) = host_rtcp {
-            cand_lines.push(format!("a=candidate:1 2 UDP {prio} {ip} {port} typ host"));
-        }
-        for (comp, prio, ip, port, raddr, rport) in &udp_relays {
-            cand_lines.push(format!(
-                "a=candidate:2 {comp} UDP {prio} {ip} {port} typ relay raddr {raddr} rport {rport}"
-            ));
-        }
-
-        Ok(GatheredStreamSdp {
-            origin_ip,
-            rtp_port,
-            rtcp_port,
-            ufrag_line,
-            pwd_line,
-            cand_lines,
-        })
     }
 
     /// Feeds the remote `m=audio` section from `remote_sdp` into `libnice` and spawns
@@ -971,133 +768,6 @@ impl NiceIceSession {
         Ok(rtcp_tx_target)
     }
 
-    fn apply_remote_section(
-        &self,
-        sid: c_uint,
-        remote_sdp: &str,
-        target_media: &str,
-    ) -> Result<()> {
-        let mut current_media: Option<&str> = None;
-        let mut remote_ufrag = None;
-        let mut remote_pwd = None;
-        let mut comp1_lines: Vec<String> = Vec::new();
-        let mut comp2_lines: Vec<String> = Vec::new();
-
-        for raw_line in remote_sdp.lines() {
-            let line = raw_line.trim();
-            if line.starts_with("m=audio ") {
-                current_media = Some("audio");
-                continue;
-            } else if line.starts_with("m=video ") {
-                current_media = Some("video");
-                continue;
-            } else if line.starts_with("m=") {
-                current_media = Some("other");
-                continue;
-            }
-            if current_media != Some(target_media) {
-                continue;
-            }
-
-            if let Some(u) = line.strip_prefix("a=ice-ufrag:") {
-                remote_ufrag = Some(u.trim().to_string());
-            } else if let Some(p) = line.strip_prefix("a=ice-pwd:") {
-                remote_pwd = Some(p.trim().to_string());
-            } else if let Some(rest) = line.strip_prefix("a=candidate:") {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() < 8 {
-                    continue;
-                }
-                let comp = parts[1];
-                let normalized = if parts[2].eq_ignore_ascii_case("tcp-act") {
-                    let mut out = parts.clone();
-                    out[2] = "TCP";
-                    format!("a=candidate:{} tcptype active", out.join(" "))
-                } else if parts[2].eq_ignore_ascii_case("tcp-pass") {
-                    let mut out = parts.clone();
-                    out[2] = "TCP";
-                    format!("a=candidate:{} tcptype passive", out.join(" "))
-                } else {
-                    line.to_string()
-                };
-                if comp == "1" {
-                    comp1_lines.push(normalized);
-                } else if comp == "2" {
-                    comp2_lines.push(normalized);
-                }
-            }
-        }
-
-        if let (Some(u), Some(p)) = (remote_ufrag, remote_pwd) {
-            let c_u = CString::new(u).map_err(|_| {
-                SfbError::MediaNegotiation("remote ICE ufrag contains NUL byte".into())
-            })?;
-            let c_p = CString::new(p).map_err(|_| {
-                SfbError::MediaNegotiation("remote ICE pwd contains NUL byte".into())
-            })?;
-            let ok = unsafe {
-                nice_agent_set_remote_credentials(
-                    self.agent as *mut NiceAgent,
-                    sid,
-                    c_u.as_ptr(),
-                    c_p.as_ptr(),
-                )
-            };
-            info!(sid, target_media, ok, "libnice set remote ICE credentials");
-        }
-
-        let mut total_added = 0i32;
-        for (comp_id, lines) in [(1u32, comp1_lines), (2u32, comp2_lines)] {
-            if lines.is_empty() {
-                continue;
-            }
-            unsafe {
-                let mut list: *mut GSList = std::ptr::null_mut();
-                let mut parsed_ptrs: Vec<*mut NiceCandidate> = Vec::new();
-                for l in &lines {
-                    if let Ok(c_line) = CString::new(l.as_str()) {
-                        let cand = nice_agent_parse_remote_candidate_sdp(
-                            self.agent as *mut NiceAgent,
-                            sid,
-                            c_line.as_ptr(),
-                        );
-                        if !cand.is_null() {
-                            parsed_ptrs.push(cand);
-                            list = g_slist_append(list, cand as *mut c_void);
-                        }
-                    }
-                }
-                if !list.is_null() {
-                    let added = nice_agent_set_remote_candidates(
-                        self.agent as *mut NiceAgent,
-                        sid,
-                        comp_id,
-                        list,
-                    );
-                    if added > 0 {
-                        total_added += added;
-                    }
-                    g_slist_free(list);
-                }
-                for cand in parsed_ptrs {
-                    nice_candidate_free(cand);
-                }
-            }
-        }
-        info!(
-            sid,
-            target_media,
-            candidates_added = total_added,
-            "libnice set remote A/V MCU candidates"
-        );
-        if total_added <= 0 {
-            return Err(SfbError::MediaNegotiation(format!(
-                "libnice failed to add any remote {target_media} candidates from SDP answer"
-            )));
-        }
-        Ok(())
-    }
-
     pub fn is_ice_connected(&self) -> bool {
         self.ice_connected.load(Ordering::Relaxed)
     }
@@ -1121,24 +791,6 @@ impl NiceIceSession {
     pub fn video_srtp_rx_count(&self) -> u64 {
         self.video_srtp_rx_packets.load(Ordering::Relaxed)
     }
-}
-
-struct GatheredStreamSdp {
-    origin_ip: String,
-    rtp_port: String,
-    rtcp_port: String,
-    ufrag_line: String,
-    pwd_line: String,
-    cand_lines: Vec<String>,
-}
-
-fn random_ice_pwd() -> String {
-    use rand::Rng;
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let mut rng = rand::rng();
-    (0..24)
-        .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
-        .collect()
 }
 
 /// RAII GLib strong reference to `NiceAgent` so spawned TX tasks can never dereference
@@ -1203,151 +855,5 @@ impl Drop for NiceIceSession {
             g_main_context_unref(self.main_ctx as *mut GMainContext);
             drop(Box::from_raw(self.cb_state));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn parses_sfb_remote_sdp_candidates_into_libnice() {
-        let mut session = NiceIceSession::gather_av(None, true).await.unwrap();
-        let offer = session
-            .build_av_sdp_offer(
-                "1001",
-                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                Some("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
-                false,
-            )
-            .unwrap();
-        assert!(offer.contains("m=audio "));
-        assert!(offer.contains("m=video "));
-        assert!(offer.contains("a=ice-ufrag:sfb4"));
-        assert!(offer.contains("a=ice-ufrag:sfbv"));
-        assert!(offer.contains("a=rtpmap:96 H264/90000"));
-
-        let remote_sdp = "v=0\r\n\
-            o=- 1 0 IN IP4 10.0.0.5\r\n\
-            s=session\r\n\
-            c=IN IP4 10.0.0.5\r\n\
-            t=0 0\r\n\
-            m=audio 53062 RTP/SAVP 9 0 8 101\r\n\
-            a=rtcp:53063\r\n\
-            a=ice-ufrag:VNEq\r\n\
-            a=ice-pwd:dBKUvPGugGJaYOiK+54PwQ0c\r\n\
-            a=candidate:1 1 UDP 2130706431 10.0.0.5 53062 typ host\r\n\
-            a=candidate:1 2 UDP 2130705918 10.0.0.5 53063 typ host\r\n\
-            a=candidate:3 1 UDP 184548351 198.51.100.10 53309 typ relay raddr 10.0.0.5 rport 56586\r\n\
-            a=candidate:3 2 UDP 184547838 198.51.100.10 53967 typ relay raddr 10.0.0.5 rport 56587\r\n\
-            m=video 54062 RTP/SAVP 96 122\r\n\
-            a=rtcp:54063\r\n\
-            a=ice-ufrag:VIDu\r\n\
-            a=ice-pwd:VideoIcePassword12345678\r\n\
-            a=candidate:1 1 UDP 2130706431 10.0.0.5 54062 typ host\r\n\
-            a=candidate:1 2 UDP 2130705918 10.0.0.5 54063 typ host\r\n\
-            a=candidate:3 1 UDP 184548351 198.51.100.10 54309 typ relay raddr 10.0.0.5 rport 57586\r\n\
-            a=candidate:3 2 UDP 184547838 198.51.100.10 54967 typ relay raddr 10.0.0.5 rport 57587\r\n";
-
-        let audio_rx: SocketAddr = "127.0.0.1:54398".parse().unwrap();
-        let video_rx: SocketAddr = "127.0.0.1:54399".parse().unwrap();
-        let audio_tx = session
-            .start_media_bridge(remote_sdp, audio_rx)
-            .await
-            .unwrap();
-        let video_tx = session
-            .start_video_bridge(remote_sdp, video_rx)
-            .await
-            .unwrap();
-        assert_eq!(audio_tx.ip().to_string(), "127.0.0.1");
-        assert_eq!(video_tx.ip().to_string(), "127.0.0.1");
-    }
-
-    #[tokio::test]
-    async fn enforces_sfb_2019_multiplexed_gallery_sdp_and_recvonly_invariants() {
-        let session = NiceIceSession::gather_av(None, true).await.unwrap();
-        let offer = session
-            .build_av_sdp_offer_versioned(
-                "1001",
-                2,
-                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                Some("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
-                false,
-                true, // camera off -> a=recvonly on primary video channel
-            )
-            .unwrap();
-
-        assert!(offer.contains("o=- 1001 2 IN IP4 "));
-
-        // Split into m= sections to verify [MS-SDPEXT] §3.1.5.34.1 invariants verbatim
-        let video_blocks: Vec<&str> = offer
-            .split("\r\nm=")
-            .skip(1)
-            .filter(|b| b.starts_with("video "))
-            .collect();
-        assert_eq!(
-            video_blocks.len(),
-            4,
-            "expected 4 multiplexed m=video gallery channels"
-        );
-
-        let expected_ranges = ["1001-1100", "1101-1200", "1201-1300", "1301-1400"];
-        for (idx, block) in video_blocks.iter().enumerate() {
-            assert!(
-                block.contains("a=label:main-video"),
-                "channel {idx} missing a=label:main-video"
-            );
-            assert!(
-                block.contains(&format!("a=x-ssrc-range:{}", expected_ranges[idx])),
-                "channel {idx} missing expected ssrc range {}",
-                expected_ranges[idx]
-            );
-            assert!(
-                block.contains("a=ice-ufrag:sfbv"),
-                "channel {idx} must share matching a=ice-ufrag"
-            );
-            assert!(
-                block.contains("a=ice-pwd:"),
-                "channel {idx} must share matching a=ice-pwd"
-            );
-            if idx == 0 {
-                assert!(
-                    block.contains("a=candidate:"),
-                    "primary m=video channel must carry a=candidate lines"
-                );
-                assert!(
-                    block.contains("a=recvonly"),
-                    "video_recvonly=true must emit a=recvonly on primary channel"
-                );
-            } else {
-                assert!(
-                    !block.contains("a=candidate:"),
-                    "multiplexed m=video channel {idx} MUST omit a=candidate lines (SfB 2019 rejects duplicates)"
-                );
-                assert!(
-                    block.contains("a=recvonly"),
-                    "multiplexed m=video channel {idx} must be a=recvonly"
-                );
-            }
-        }
-
-        // Camera back on -> version incremented and primary channel returns to a=sendrecv
-        let offer_on = session
-            .build_av_sdp_offer_versioned(
-                "1001",
-                3,
-                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                Some("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
-                false,
-                false,
-            )
-            .unwrap();
-        let primary_on = offer_on
-            .split("\r\nm=")
-            .skip(1)
-            .find(|b| b.starts_with("video "))
-            .unwrap();
-        assert!(primary_on.contains("a=sendrecv"));
-        assert!(!primary_on.contains("a=recvonly"));
     }
 }

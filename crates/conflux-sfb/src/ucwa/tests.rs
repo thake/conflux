@@ -26,6 +26,13 @@ fn decodes_ucwa_plain_message_data_uri() {
         decode_data_uri_text(uri).as_deref(),
         Some("Hello from SfB 2019! 1+1 🚀")
     );
+
+    // Real SfB 2019 / SE UCWA uses .NET HttpUtility.UrlEncode (`+` for spaces, `%2b` for `+`)
+    let sfb_se_uri = "data:text/plain;charset=utf-8,Hallo+Bob+1%2b1+Gr%c3%bc%c3%9fe+%f0%9f%9a%80";
+    assert_eq!(
+        decode_data_uri_text(sfb_se_uri).as_deref(),
+        Some("Hallo Bob 1+1 Grüße 🚀")
+    );
 }
 
 #[test]
@@ -374,4 +381,117 @@ fn builds_and_parses_anon_webticket_soap_and_redacts_auth_debug() {
     let dbg_b = format!("{:?}", UcwaAuth::Bearer("eyJ_SECRET".into()));
     assert!(!dbg_wt.contains("SUPER_SECRET") && dbg_wt.contains("REDACTED"));
     assert!(!dbg_b.contains("eyJ_SECRET") && dbg_b.contains("REDACTED"));
+}
+
+#[tokio::test]
+async fn real_sfb_typing_participants_and_empty_post_content_length_zero() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+
+    let batch_json = serde_json::json!({
+        "_links": { "next": { "href": "/ucwa/events?ack=2" } },
+        "sender": [{
+            "rel": "messaging",
+            "events": [
+                {
+                    "type": "added",
+                    "link": { "rel": "participant", "href": "/p/alice", "title": "Alice Real" },
+                    "in": { "rel": "typingParticipants" }
+                },
+                {
+                    "type": "deleted",
+                    "link": { "rel": "participant", "href": "/p/alice", "title": "Alice Real" },
+                    "in": { "rel": "typingParticipants" }
+                },
+                {
+                    "type": "added",
+                    "link": { "rel": "participant", "href": "/p/alice", "title": "Alice Real" },
+                    "in": { "rel": "messagingParticipants" }
+                },
+                {
+                    "type": "added",
+                    "link": { "rel": "participant", "href": "/p/guest1", "title": "Lobby Guest" },
+                    "in": { "rel": "lobby" }
+                }
+            ]
+        }]
+    })
+    .to_string();
+
+    let captured_headers = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let ch = captured_headers.clone();
+    let server = tokio::spawn(async move {
+        for i in 0..3 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            ch.lock().await.push(req);
+            let resp = if i == 0 {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    batch_json.len(),
+                    batch_json
+                )
+            } else {
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string()
+            };
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let ucwa = UcwaClient::new(reqwest::Client::new());
+    let auth = UcwaAuth::Bearer("tok".into());
+    let batch = ucwa
+        .poll_events(
+            &origin,
+            &format!("{origin}/ucwa/events?ack=1"),
+            &auth,
+            "Bob",
+        )
+        .await
+        .unwrap();
+
+    // Must emit TypingStatus true + false for typingParticipants, ParticipantJoined(in_lobby=true)
+    // for lobby, and ignore messagingParticipants
+    assert_eq!(batch.events.len(), 3, "got {:?}", batch.events);
+    assert!(matches!(
+        &batch.events[0],
+        MeetingEvent::TypingStatus { participant_name, is_typing: true } if participant_name == "Alice Real"
+    ));
+    assert!(matches!(
+        &batch.events[1],
+        MeetingEvent::TypingStatus { participant_name, is_typing: false } if participant_name == "Alice Real"
+    ));
+    assert!(matches!(
+        &batch.events[2],
+        MeetingEvent::ParticipantJoined(p) if p.display_name == "Lobby Guest" && p.in_lobby
+    ));
+
+    // Empty POST endpoints must send explicit Content-Length: 0 so IIS never returns 411
+    ucwa.send_is_typing(&format!("{origin}/ucwa/setIsTyping"), &auth)
+        .await
+        .unwrap();
+    ucwa.stop_application_sharing(&format!("{origin}/ucwa/stopAs"), &auth)
+        .await
+        .unwrap();
+    let _ = server.await;
+
+    let headers = captured_headers.lock().await;
+    assert!(
+        headers[1]
+            .to_ascii_lowercase()
+            .contains("content-length: 0"),
+        "setIsTyping missing Content-Length: 0:\n{}",
+        headers[1]
+    );
+    assert!(
+        headers[2]
+            .to_ascii_lowercase()
+            .contains("content-length: 0"),
+        "stopApplicationSharing missing Content-Length: 0:\n{}",
+        headers[2]
+    );
 }

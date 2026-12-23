@@ -77,12 +77,14 @@ pub(crate) enum UiMsg {
         local_rx_port: u16,
         remote_tx_port: u16,
         remote_key: [u8; 30],
+        local_ssrc: u32,
     },
     SrtpVideoReady {
         local_rx_port: u16,
         remote_tx_port: u16,
         remote_key: [u8; 30],
         payload_type: u8,
+        local_ssrc: u32,
         video_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
     },
     ScreenCastReady(Result<ScreenCastSession, String>),
@@ -178,6 +180,8 @@ pub(crate) struct MediaState {
     pub(crate) srtp_video_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
     pub(crate) video_tx_port: Option<u16>,
     pub(crate) video_payload_type: u32,
+    pub(crate) local_audio_ssrc: Option<u32>,
+    pub(crate) local_video_ssrc: Option<u32>,
     pub(crate) sdp_version: u32,
     pub(crate) av_started: bool,
     pub(crate) app_sharing_started: bool,
@@ -282,7 +286,9 @@ impl MediaState {
             srtp_video_quality: None,
             video_tx_port: None,
             video_payload_type: 96,
-            sdp_version: 1,
+            local_audio_ssrc: None,
+            local_video_ssrc: None,
+            sdp_version: 0,
             av_started: false,
             app_sharing_started: false,
             rdp_active: false,
@@ -648,12 +654,13 @@ pub(crate) fn hot_switch_audio_devices_selective(
         local_key: m.local_srtp_key.raw,
         remote_key,
     };
-    match SrtpAudioTransport::new_with_devices_and_dsp(
+    match SrtpAudioTransport::new_with_devices_dsp_and_ssrc(
         &cfg,
         false,
         m.selected_mic.as_deref(),
         m.selected_speaker.as_deref(),
         std::sync::Arc::clone(&m.audio_dsp),
+        m.local_audio_ssrc,
     ) {
         Ok(mut transport) => {
             transport.set_muted(mic_muted);
@@ -769,12 +776,13 @@ pub(crate) fn hot_switch_camera_device(
         local_key: m.local_video_srtp_key.raw,
         remote_key: m.local_video_srtp_key.raw,
     };
-    match SrtpVideoSender::new_webcam_with_device_and_effect(
+    match SrtpVideoSender::new_webcam_with_device_effect_and_ssrc(
         &vcfg,
         m.video_payload_type,
         true,
         m.selected_camera.as_deref(),
         Some(std::sync::Arc::clone(&m.background_effect)),
+        m.local_video_ssrc,
     ) {
         Ok(tx) => {
             if let Some(sink) = tx.preview_sink_element() {

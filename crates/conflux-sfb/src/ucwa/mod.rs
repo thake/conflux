@@ -177,6 +177,22 @@ pub struct UcwaClient {
     http: Client,
 }
 
+pub(crate) fn with_ucwa_referer(
+    req: reqwest::RequestBuilder,
+    target_url: &str,
+) -> reqwest::RequestBuilder {
+    if let Ok(u) = Url::parse(target_url) {
+        let origin = u.origin().ascii_serialization();
+        if origin != "null" {
+            return req.header(
+                reqwest::header::REFERER,
+                format!("{origin}/lwa/WebPages/LwaClient.aspx"),
+            );
+        }
+    }
+    req
+}
+
 impl UcwaClient {
     pub fn new(http: Client) -> Self {
         Self { http }
@@ -188,12 +204,14 @@ impl UcwaClient {
     /// Must NOT send `X-Ms-Origin` or `Origin`: real SfB 2019 checks `CrossDomainAuthorizationList`
     /// before issuing the `401` challenge and rejects requests with `403 Forbidden` when empty.
     pub async fn discover_oauth_challenge(&self, ucwa_public_url: &str) -> Result<OAuthChallenge> {
-        let resp = self
-            .http
-            .get(ucwa_public_url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            self.http
+                .get(ucwa_public_url)
+                .header(reqwest::header::ACCEPT, "application/json"),
+            ucwa_public_url,
+        )
+        .send()
+        .await?;
 
         for val in resp.headers().get_all(reqwest::header::WWW_AUTHENTICATE) {
             if let Ok(s) = val.to_str()
@@ -227,14 +245,16 @@ impl UcwaClient {
             form.push(("password", key));
         }
 
-        let resp = self
-            .http
-            .post(parsed_token_url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(std::time::Duration::from_secs(20))
-            .form(&form)
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            self.http
+                .post(parsed_token_url)
+                .header(reqwest::header::ACCEPT, "application/json"),
+            token_url,
+        )
+        .timeout(std::time::Duration::from_secs(20))
+        .form(&form)
+        .send()
+        .await?;
 
         let status = resp.status();
         let body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
@@ -275,13 +295,15 @@ impl UcwaClient {
             culture: "en-US",
         };
 
-        let resp = auth
-            .apply(self.http.post(ucwa_public_url))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(std::time::Duration::from_secs(20))
-            .json(&payload)
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.post(ucwa_public_url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            ucwa_public_url,
+        )
+        .timeout(std::time::Duration::from_secs(20))
+        .json(&payload)
+        .send()
+        .await?;
 
         let status = resp.status();
         let raw_body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
@@ -318,20 +340,22 @@ impl UcwaClient {
                     }
                 }
             }
-            put_body.insert("supportedMessageFormats".into(), json!(["Plain"]));
+            put_body.insert("supportedMessageFormats".into(), json!(["Plain", "Html"]));
             put_body.insert(
                 "supportedModalities".into(),
                 json!(["Messaging", "Audio", "Video", "ApplicationSharing"]),
             );
-            put_body.insert("videoBasedScreenSharing".into(), json!("Disabled"));
-            let put_resp = auth
-                .apply(self.http.put(&comm_href))
-                .header(reqwest::header::ACCEPT, "application/json")
-                .header(reqwest::header::IF_MATCH, format!("\"{etag}\""))
-                .timeout(std::time::Duration::from_secs(15))
-                .json(&Value::Object(put_body))
-                .send()
-                .await;
+            put_body.remove("videoBasedScreenSharing");
+            let put_resp = with_ucwa_referer(
+                auth.apply(self.http.put(&comm_href))
+                    .header(reqwest::header::ACCEPT, "application/json")
+                    .header(reqwest::header::IF_MATCH, format!("\"{etag}\"")),
+                &comm_href,
+            )
+            .timeout(std::time::Duration::from_secs(15))
+            .json(&Value::Object(put_body))
+            .send()
+            .await;
             match put_resp {
                 Ok(r) if r.status().is_success() => {
                     info!("Enabled UCWA supportedModalities (including ApplicationSharing)");
@@ -437,13 +461,15 @@ impl UcwaClient {
             "importance": "Normal",
         });
 
-        let resp = auth
-            .apply(self.http.post(join_url))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(std::time::Duration::from_secs(20))
-            .json(&payload)
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.post(join_url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            join_url,
+        )
+        .timeout(std::time::Duration::from_secs(20))
+        .json(&payload)
+        .send()
+        .await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -618,7 +644,22 @@ fn parse_chat_message(v: &Value, self_display_name: &str) -> Option<ChatMessage>
 }
 
 fn decode_data_uri_text(uri: &str) -> Option<String> {
-    let parsed = data_url::DataUrl::process(uri).ok()?;
+    // Real SfB 2019 / SE UCWA encodes non-base64 `plainMessage` data URIs with .NET's
+    // `HttpUtility.UrlEncode` (`+` for space, `%2b` for literal `+`, no `%20`).
+    // Normalize `+` -> `%20` only for non-base64 data URIs that do not already use `%20`,
+    // preserving RFC 2397 percent-encoded URIs (including SDP inline SRTP keys) and base64.
+    let normalized = if let Some((header, payload)) = uri.split_once(',') {
+        let is_base64 = header.to_ascii_lowercase().contains(";base64");
+        let has_pct20 = payload.to_ascii_lowercase().contains("%20");
+        if !is_base64 && !has_pct20 && payload.contains('+') {
+            format!("{header},{}", payload.replace('+', "%20"))
+        } else {
+            uri.to_string()
+        }
+    } else {
+        uri.to_string()
+    };
+    let parsed = data_url::DataUrl::process(&normalized).ok()?;
     let (bytes, _fragment) = parsed.decode_to_vec().ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }

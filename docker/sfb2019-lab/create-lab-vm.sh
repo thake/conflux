@@ -9,21 +9,24 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 CHECK_ONLY=0
+RECREATE=0
 for arg in "$@"; do
   case "$arg" in
     --check|-n) CHECK_ONLY=1 ;;
+    --recreate) RECREATE=1 ;;
     -h|--help)
       sed -n '3,7p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
-      echo "Unknown option: $arg (use --check or --help)" >&2
+      echo "Unknown option: $arg (use --check, --recreate, or --help)" >&2
       exit 2
       ;;
   esac
 done
 
 VM_NAME="${VM_NAME:-sfb2019-lab}"
+COMPUTER_NAME="${COMPUTER_NAME:-sfb01}"
 VM_DIR="${VM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/conflux-sfb2019-lab}"
 ISO_DIR="${ISO_DIR:-$VM_DIR/isos}"
 DISK_GB="${DISK_GB:-60}"
@@ -160,21 +163,57 @@ if (( CHECK_ONLY == 1 )); then
   exit 0
 fi
 
-# Refuse to clobber an existing libvirt domain
+# Refuse to clobber an existing libvirt domain unless --recreate is passed
 if virsh dominfo "$VM_NAME" >/dev/null 2>&1; then
-  echo "ERROR: libvirt VM '$VM_NAME' already exists. Remove it first or pick another VM_NAME." >&2
-  exit 1
+  if (( RECREATE == 1 )); then
+    echo "Recreating existing libvirt VM '$VM_NAME'..."
+    virsh destroy "$VM_NAME" >/dev/null 2>&1 || true
+    virsh undefine "$VM_NAME" --nvram >/dev/null 2>&1 || virsh undefine "$VM_NAME" >/dev/null 2>&1 || true
+    rm -f "$VM_DIR/${VM_NAME}.qcow2"
+  else
+    echo "ERROR: libvirt VM '$VM_NAME' already exists. Pass --recreate to replace it or pick another VM_NAME." >&2
+    exit 1
+  fi
 fi
 
 mkdir -p "$VM_DIR"
 SEED_STAGE="$(mktemp -d)"
 trap 'rm -rf "$SEED_STAGE"' EXIT
 
-mkdir -p "$SEED_STAGE/provision"
+mkdir -p "$SEED_STAGE/provision" "$SEED_STAGE/drivers/viostor" "$SEED_STAGE/drivers/netkvm" "$SEED_STAGE/drivers/vioserial"
 cp "$SCRIPT_DIR"/provision/*.ps1 "$SEED_STAGE/provision/"
 cp "$SCRIPT_DIR/README.md" "$SEED_STAGE/README-LAB.txt"
 
-SEED_ISO="$VM_DIR/conflux-sfb-seed.iso"
+# Extract minimal 2k19 VirtIO drivers + QEMU Guest Agent MSI from virtio-win.iso for unattended setup
+if command -v xorriso >/dev/null 2>&1; then
+  echo "Staging VirtIO 2k19 drivers + qemu-ga-x86_64.msi into seed ISO..."
+  xorriso -osirrox on -indev "$VIRTIO_ISO" \
+    -extract /viostor/2k19/amd64 "$SEED_STAGE/drivers/viostor" \
+    -extract /NetKVM/2k19/amd64 "$SEED_STAGE/drivers/netkvm" \
+    -extract /vioserial/2k19/amd64 "$SEED_STAGE/drivers/vioserial" \
+    -extract /guest-agent/qemu-ga-x86_64.msi "$SEED_STAGE/qemu-ga-x86_64.msi" >/dev/null 2>&1
+  chmod -R u+w "$SEED_STAGE"
+fi
+
+# Generate ephemeral strong lab Administrator password (stored only in $VM_DIR/.lab_admin_pass, mode 0600)
+PASS_FILE="$VM_DIR/.lab_admin_pass"
+if [[ -z "${LAB_ADMIN_PASS:-}" ]]; then
+  if [[ -f "$PASS_FILE" && -s "$PASS_FILE" ]]; then
+    LAB_ADMIN_PASS="$(cat "$PASS_FILE")"
+  else
+    LAB_ADMIN_PASS="Lab$(openssl rand -hex 6)!9A"
+    (umask 077 && printf "%s" "$LAB_ADMIN_PASS" > "$PASS_FILE")
+  fi
+fi
+
+if [[ -f "$SCRIPT_DIR/autounattend.xml.tmpl" ]]; then
+  sed -e "s|__LAB_ADMIN_PASS__|${LAB_ADMIN_PASS}|g" \
+      -e "s|__LAB_HOST_NAME__|${COMPUTER_NAME}|g" \
+    "$SCRIPT_DIR/autounattend.xml.tmpl" > "$SEED_STAGE/autounattend.xml"
+fi
+
+SEED_ISO="$VM_DIR/${VM_NAME}-seed.iso"
+rm -f "$SEED_ISO"
 echo "Building provisioning seed ISO: $SEED_ISO"
 case "$ISO_TOOL" in
   xorriso)
@@ -236,6 +275,7 @@ fi
   --disk "path=$VIRTIO_ISO,device=cdrom,bus=sata" \
   --disk "path=$SEED_ISO,device=cdrom,bus=sata" \
   --network "network=$NETWORK,model=virtio" \
+  --channel unix,target_type=virtio,name=org.qemu.guest_agent.0 \
   --graphics "$GRAPHICS" \
   --video qxl \
   --boot cdrom,hd \

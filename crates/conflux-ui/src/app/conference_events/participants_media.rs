@@ -739,6 +739,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                                     local_rx_port: a.local_rx_port,
                                     remote_tx_port: a.remote_tx_port,
                                     remote_key: a.remote_key,
+                                    local_ssrc: a.local_ssrc,
                                 }),
                             })
                             .await;
@@ -752,6 +753,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                                     remote_tx_port: v.remote_tx_port,
                                     remote_key: v.remote_key,
                                     payload_type: v.payload_type,
+                                    local_ssrc: v.local_ssrc,
                                     video_quality: res.video_quality,
                                 }),
                             })

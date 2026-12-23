@@ -18,7 +18,6 @@ LEGACY_CAPS: dict[str, int] = {
     "crates/conflux-media/src/turn.rs": 1470,
     "crates/conflux-sfb/src/turn.rs": 1425,
     "crates/conflux-bbb/src/mock_server.rs": 1390,
-    "crates/conflux-sfb/src/nice_ice.rs": 1375,
     "crates/conflux-ui/src/stage.rs": 1360,
     "crates/conflux-core/src/livekit_backend.rs": 1360,
     "crates/conflux-ui/src/app/session_actions.rs": 1275,

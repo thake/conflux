@@ -827,12 +827,14 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             local_rx_port,
             remote_tx_port,
             remote_key,
+            local_ssrc,
         } => {
             if stack.visible_child_name().as_deref() != Some("meeting") {
                 return;
             }
             let mut m = media.borrow_mut();
             m.audio_endpoint = Some((local_rx_port, remote_tx_port, remote_key));
+            m.local_audio_ssrc = Some(local_ssrc);
             let join_muted = m.prejoin_join_muted;
             let cfg = SrtpEndpointConfig {
                 local_bind_port: local_rx_port,
@@ -841,12 +843,13 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                 local_key: m.local_srtp_key.raw,
                 remote_key,
             };
-            match SrtpAudioTransport::new_with_devices_and_dsp(
+            match SrtpAudioTransport::new_with_devices_dsp_and_ssrc(
                 &cfg,
                 false,
                 m.selected_mic.as_deref(),
                 m.selected_speaker.as_deref(),
                 Arc::clone(&m.audio_dsp),
+                Some(local_ssrc),
             ) {
                 Ok(mut transport) => {
                     transport.set_muted(join_muted);
@@ -879,6 +882,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             remote_tx_port,
             remote_key,
             payload_type,
+            local_ssrc,
             video_quality,
         } => {
             if stack.visible_child_name().as_deref() != Some("meeting") {
@@ -888,6 +892,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                 let mut m = media.borrow_mut();
                 m.video_tx_port = Some(remote_tx_port);
                 m.video_payload_type = u32::from(payload_type);
+                m.local_video_ssrc = Some(local_ssrc);
                 m.srtp_video_quality = video_quality;
                 let cfg = SrtpEndpointConfig {
                     local_bind_port: local_rx_port,

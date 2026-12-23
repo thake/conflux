@@ -34,6 +34,7 @@ async-trait = "0.1"
 
 [dev-dependencies]
 conflux-sfb-mock = { path = "../conflux-sfb-mock" }
+reqwest.workspace = true
 tracing-subscriber.workspace = true
 serde_json.workspace = true
 base64 = "0.22"
@@ -73,6 +74,14 @@ required-features = ["protocol-jitsi"]
 [[test]]
 name = "live_matrix_av"
 required-features = ["protocol-matrix"]
+
+[[test]]
+name = "live_sfb_capabilities"
+required-features = ["protocol-sfb"]
+
+[[test]]
+name = "live_sfb_av"
+required-features = ["protocol-sfb"]
 
 [[test]]
 name = "wiretap_audit"

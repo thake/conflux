@@ -405,6 +405,7 @@ pub(super) async fn run_rounds_17_20(
                 local_rx_port: 54321,
                 remote_tx_port: 54322,
                 remote_key: [0u8; 30],
+                local_ssrc: 1_234_567_000,
             })
             .await;
         let _ = ui_tx_u
@@ -413,6 +414,7 @@ pub(super) async fn run_rounds_17_20(
                 remote_tx_port: 54324,
                 remote_key: [0u8; 30],
                 payload_type: 121,
+                local_ssrc: 1_234_568_000,
                 video_quality: None,
             })
             .await;

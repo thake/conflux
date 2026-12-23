@@ -21,7 +21,24 @@ pub struct SrtpAudioTransport {
 
 impl SrtpAudioTransport {
     pub fn new(cfg: &SrtpEndpointConfig, test_loopback: bool) -> Result<Self> {
-        Self::new_with_devices(cfg, test_loopback, None, None)
+        Self::new_with_ssrc(cfg, test_loopback, None)
+    }
+
+    pub fn new_with_ssrc(
+        cfg: &SrtpEndpointConfig,
+        test_loopback: bool,
+        local_ssrc: Option<u32>,
+    ) -> Result<Self> {
+        Self::new_with_devices_dsp_and_ssrc(
+            cfg,
+            test_loopback,
+            None,
+            None,
+            crate::audio_dsp::new_shared_audio_processing(
+                crate::audio_dsp::AudioProcessingConfig::default(),
+            ),
+            local_ssrc,
+        )
     }
 
     pub fn new_with_devices(
@@ -30,7 +47,7 @@ impl SrtpAudioTransport {
         mic_target: Option<&str>,
         speaker_target: Option<&str>,
     ) -> Result<Self> {
-        Self::new_with_devices_and_dsp(
+        Self::new_with_devices_dsp_and_ssrc(
             cfg,
             test_loopback,
             mic_target,
@@ -38,6 +55,7 @@ impl SrtpAudioTransport {
             crate::audio_dsp::new_shared_audio_processing(
                 crate::audio_dsp::AudioProcessingConfig::default(),
             ),
+            None,
         )
     }
 
@@ -47,6 +65,24 @@ impl SrtpAudioTransport {
         mic_target: Option<&str>,
         speaker_target: Option<&str>,
         audio_dsp: crate::audio_dsp::SharedAudioProcessing,
+    ) -> Result<Self> {
+        Self::new_with_devices_dsp_and_ssrc(
+            cfg,
+            test_loopback,
+            mic_target,
+            speaker_target,
+            audio_dsp,
+            None,
+        )
+    }
+
+    pub fn new_with_devices_dsp_and_ssrc(
+        cfg: &SrtpEndpointConfig,
+        test_loopback: bool,
+        mic_target: Option<&str>,
+        speaker_target: Option<&str>,
+        audio_dsp: crate::audio_dsp::SharedAudioProcessing,
+        local_ssrc: Option<u32>,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-srtp-audio");
 
@@ -69,8 +105,9 @@ impl SrtpAudioTransport {
             .map_err(|_| MediaError::MissingElement("volume".into()))?;
         let enc = make("avenc_g722")?;
         static NEXT_AUDIO_SSRC_OFFSET: AtomicU64 = AtomicU64::new(0);
-        let audio_ssrc =
-            2000u32 + (NEXT_AUDIO_SSRC_OFFSET.fetch_add(1, Ordering::Relaxed) % 900) as u32;
+        let audio_ssrc = local_ssrc.unwrap_or_else(|| {
+            2000u32 + (NEXT_AUDIO_SSRC_OFFSET.fetch_add(1, Ordering::Relaxed) % 900) as u32
+        });
         let pay = gst::ElementFactory::make("rtpg722pay")
             .property("pt", 9u32)
             .property("ssrc", audio_ssrc)

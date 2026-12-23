@@ -1,5 +1,21 @@
 use super::*;
 
+/// Returns true if an RTP packet carries a Microsoft `[MS-H264PF]` PACSI metadata payload
+/// (NALU type 30), which `rtph264depay` does not understand and warns on.
+fn is_ms_h264pf_pacsi_rtp(bytes: &[u8]) -> bool {
+    if bytes.len() < 13 {
+        return false;
+    }
+    let csrc_len = usize::from(bytes[0] & 0x0F) * 4;
+    let has_ext = (bytes[0] & 0x10) != 0;
+    let mut hdr_len = 12 + csrc_len;
+    if has_ext && bytes.len() >= hdr_len + 4 {
+        let ext_words = usize::from(u16::from_be_bytes([bytes[hdr_len + 2], bytes[hdr_len + 3]]));
+        hdr_len += 4 + ext_words * 4;
+    }
+    bytes.len() > hdr_len && (bytes[hdr_len] & 0x1F) == 30
+}
+
 /// Inbound SDES-SRTP H.264 Video / VbSS Screen Share receiver rendered directly into `gtk4paintablesink` (or `fakesink` in tests).
 pub struct SrtpVideoReceiver {
     pipeline: gst::Pipeline,
@@ -178,23 +194,29 @@ impl SrtpVideoReceiver {
         let vid_dec_logged = Arc::new(AtomicU64::new(0));
         if let Some(rtp_src) = srtpdec.static_pad("rtp_src") {
             rtp_src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                let c = vid_dec_logged.fetch_add(1, Ordering::Relaxed);
-                if c < 6
-                    && let Some(gst::PadProbeData::Buffer(buf)) = &info.data
+                if let Some(gst::PadProbeData::Buffer(buf)) = &info.data
                     && let Ok(map) = buf.map_readable()
                 {
                     let bytes = map.as_slice();
-                    let preview_len = bytes.len().min(160);
-                    let hex: String = bytes[..preview_len]
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect();
-                    info!(
-                        pkt_idx = c,
-                        len = bytes.len(),
-                        hex_prefix = %hex,
-                        "srtpdec decrypted inbound VIDEO RTP packet"
-                    );
+                    let c = vid_dec_logged.fetch_add(1, Ordering::Relaxed);
+                    if c < 6 {
+                        let preview_len = bytes.len().min(160);
+                        let hex: String = bytes[..preview_len]
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect();
+                        info!(
+                            pkt_idx = c,
+                            len = bytes.len(),
+                            hex_prefix = %hex,
+                            "srtpdec decrypted inbound VIDEO RTP packet"
+                        );
+                    }
+                    // Drop Microsoft [MS-H264PF] PACSI metadata packets (NALU type 30) before
+                    // `rtph264depay` so GStreamer never emits `Undefined packet type` warnings.
+                    if is_ms_h264pf_pacsi_rtp(bytes) {
+                        return gst::PadProbeReturn::Drop;
+                    }
                 }
                 gst::PadProbeReturn::Ok
             });
@@ -325,6 +347,18 @@ impl MultiStreamVideoReceiver {
         srtpdec
             .link_pads(Some("rtp_src"), &demux, Some("sink"))
             .map_err(|e| MediaError::Pipeline(format!("srtpdec->rtpssrcdemux failed: {e}")))?;
+
+        if let Some(rtp_src) = srtpdec.static_pad("rtp_src") {
+            rtp_src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(gst::PadProbeData::Buffer(buf)) = &info.data
+                    && let Ok(map) = buf.map_readable()
+                    && is_ms_h264pf_pacsi_rtp(map.as_slice())
+                {
+                    return gst::PadProbeReturn::Drop;
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
 
         crate::pipeline::install_bus_drain_handler(&pipeline, "sfb-srtp-video-demux");
         let (stream_tx, stream_rx) = tokio::sync::mpsc::channel(32);

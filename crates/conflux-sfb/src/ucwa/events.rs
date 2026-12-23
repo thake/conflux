@@ -68,14 +68,16 @@ impl UcwaClient {
         timeout_secs: u64,
     ) -> Result<ParsedEventBatch> {
         let poll_url = append_events_long_poll_params(events_url, timeout_secs);
-        let resp = auth
-            .apply(self.http.get(&poll_url))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(std::time::Duration::from_secs(
-                timeout_secs.saturating_add(30),
-            ))
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.get(&poll_url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            &poll_url,
+        )
+        .timeout(std::time::Duration::from_secs(
+            timeout_secs.saturating_add(30),
+        ))
+        .send()
+        .await?;
 
         let status = resp.status();
         let raw_body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
@@ -157,19 +159,19 @@ impl UcwaClient {
                                 {
                                     discovered_media_url = Some(mu);
                                 }
-                                if let Some(as_href) = res
-                                    .pointer("/_links/applicationSharing/href")
-                                    .and_then(Value::as_str)
-                                    .and_then(|h| resolve_href(origin, h))
-                                {
-                                    discovered_application_sharing_url = Some(as_href);
-                                }
                                 if let Some(mods) =
                                     res.get("activeModalities").and_then(Value::as_array)
                                     && mods
                                         .iter()
                                         .any(|m| m.as_str() == Some("ApplicationSharing"))
                                 {
+                                    if let Some(as_href) = res
+                                        .pointer("/_links/applicationSharing/href")
+                                        .and_then(Value::as_str)
+                                        .and_then(|h| resolve_href(origin, h))
+                                    {
+                                        discovered_application_sharing_url = Some(as_href);
+                                    }
                                     events.push(MeetingEvent::ScreenShareStarted {
                                         presenter_id: "presenter".into(),
                                         presenter_name: "Presenter".into(),
@@ -300,10 +302,38 @@ impl UcwaClient {
                                 }
                             }
                         }
-                        "participant" | "localParticipant" | "attendee" | "leader" => {
+                        "participant" | "localParticipant" | "attendee" | "leader"
+                        | "typingParticipant" => {
                             let in_rel =
                                 ev.pointer("/in/rel").and_then(Value::as_str).unwrap_or("");
-                            if in_rel == "typingParticipants" {
+                            // Real SfB 2019/SE UCWA signals typing notifications by adding/deleting
+                            // participant links inside `in.rel == "typingParticipants"`.
+                            if in_rel == "typingParticipants" || rel == "typingParticipant" {
+                                let name = embedded
+                                    .and_then(|e| e.get(rel).or_else(|| e.get("participant")))
+                                    .and_then(|r| r.get("name").and_then(Value::as_str))
+                                    .or_else(|| ev.pointer("/link/title").and_then(Value::as_str))
+                                    .unwrap_or("Someone")
+                                    .to_string();
+                                let is_typing = !ev_type.eq_ignore_ascii_case("deleted");
+                                events.push(MeetingEvent::TypingStatus {
+                                    participant_name: name,
+                                    is_typing,
+                                });
+                                continue;
+                            }
+                            // Ignore modality-scoped participant collections — they signal modality
+                            // membership rather than roster join/leave/role changes and would
+                            // otherwise overwrite Presenter -> Attendee or fire spurious
+                            // ParticipantLeft.
+                            if matches!(
+                                in_rel,
+                                "messagingParticipants"
+                                    | "audioVideoParticipants"
+                                    | "applicationSharingParticipants"
+                                    | "dataCollaborationParticipants"
+                                    | "phoneAudioParticipants"
+                            ) {
                                 continue;
                             }
                             let part_val = embedded
@@ -315,7 +345,16 @@ impl UcwaClient {
                                 .unwrap_or("unknown")
                                 .to_string();
                             if ev_type == "deleted" {
-                                events.push(MeetingEvent::ParticipantLeft { participant_id: id });
+                                // Role promotions remove from `attendees` and add to `leaders`
+                                // (and lobby admissions remove from `lobby`); only treat removal
+                                // from the conversation's main roster or explicit `participant`
+                                // deletion as leaving the meeting.
+                                if matches!(in_rel, "" | "participants" | "leaders" | "attendees")
+                                    && !(in_rel == "attendees" && rel == "attendee")
+                                {
+                                    events
+                                        .push(MeetingEvent::ParticipantLeft { participant_id: id });
+                                }
                             } else if let Some(pv) = part_val {
                                 let p = parse_participant(&id, pv);
                                 if ev_type == "updated" {
@@ -328,17 +367,23 @@ impl UcwaClient {
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.is_empty())
                             {
-                                // Real SfB 2019 often sends link-only participant events with `link.title` and `in.rel`
+                                debug!(
+                                    rel,
+                                    in_rel, ev_type, title, "UCWA link-only participant event"
+                                );
+                                // Real SfB 2019/SE often sends link-only participant events with
+                                // `link.title` and `in.rel` (`leaders` / `attendees` / `lobby`).
                                 let role = match in_rel {
                                     "leaders" => ParticipantRole::Presenter,
                                     "attendees" => ParticipantRole::Attendee,
                                     _ => ParticipantRole::Attendee,
                                 };
+                                let in_lobby = in_rel == "lobby";
                                 let p = Participant {
                                     id,
                                     display_name: title.to_string(),
                                     role,
-                                    in_lobby: false,
+                                    in_lobby,
                                     audio_muted: false,
                                     video_active: false,
                                     screen_sharing: false,

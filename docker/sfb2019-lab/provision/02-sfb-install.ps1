@@ -59,8 +59,15 @@ $features = @(
     "Web-Dyn-Compression",
     "Web-WebSockets",
     "Web-Mgmt-Tools",
+    "Web-Mgmt-Console",
+    "Web-Mgmt-Service",
     "Web-Scripting-Tools",
     "Web-Mgmt-Compat",
+    "Web-Metabase",
+    "Web-WMI",
+    "Web-Lgcy-Scripting",
+    "Web-Lgcy-Mgmt-Console",
+    "ManagementOdata",
     "Server-Media-Foundation",
     "BITS"
 )
@@ -107,6 +114,8 @@ foreach ($msi in @($coreMsi, $adminMsi)) {
         }
     }
 }
+# Ensure Language=1033 (en-US) is present under HKLM\SOFTWARE\Microsoft\Real-Time Communications (required by RTCSrv.exe Phase1Startup)
+New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Real-Time Communications" -Name "Language" -Value 1033 -PropertyType DWord -Force | Out-Null
 
 Import-Module SkypeForBusiness -ErrorAction Stop
 

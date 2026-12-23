@@ -725,12 +725,13 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                     local_key: m.local_video_srtp_key.raw,
                     remote_key: m.local_video_srtp_key.raw,
                 };
-                match SrtpVideoSender::new_webcam_with_device_and_effect(
+                match SrtpVideoSender::new_webcam_with_device_effect_and_ssrc(
                     &vcfg,
                     m.video_payload_type,
                     true,
                     m.selected_camera.as_deref(),
                     Some(Arc::clone(&m.background_effect)),
+                    m.local_video_ssrc,
                 ) {
                     Ok(tx) => {
                         if let Some(sink) = tx.preview_sink_element() {
@@ -757,7 +758,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                             if let Some(ref pw) = m.presenter_window {
                                 pw.sync_control_states(&m);
                             }
-                            if m.sdp_version > 1 {
+                            if m.sdp_version > 0 {
                                 m.sdp_version += 1;
                                 let ver = m.sdp_version;
                                 let ak = m.local_srtp_key.to_sdp_inline_base64();

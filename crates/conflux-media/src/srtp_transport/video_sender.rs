@@ -97,8 +97,40 @@ impl SrtpVideoSender {
         cam_target: Option<&str>,
         effect: Option<crate::effects::SharedBackgroundEffect>,
     ) -> Result<Self> {
+        Self::new_webcam_with_device_effect_and_ssrc(
+            cfg,
+            payload_type,
+            with_preview,
+            cam_target,
+            effect,
+            None,
+        )
+    }
+
+    pub fn new_webcam_with_device_effect_and_ssrc(
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        with_preview: bool,
+        cam_target: Option<&str>,
+        effect: Option<crate::effects::SharedBackgroundEffect>,
+        ssrc_override: Option<u32>,
+    ) -> Result<Self> {
         let src = crate::platform::make_camera_source(cam_target)?;
-        Self::new_with_preview_and_effect(src, cfg, payload_type, with_preview, effect)
+        let preset = crate::quality::camera_resolution_preset();
+        let (w, h) = preset.dimensions();
+        Self::new_inner(
+            src,
+            cfg,
+            payload_type,
+            with_preview,
+            true,
+            effect,
+            ssrc_override,
+            w,
+            h,
+            preset.fps(),
+            preset.bitrate_config().start_bps,
+        )
     }
 
     pub fn new_pipewire_node(

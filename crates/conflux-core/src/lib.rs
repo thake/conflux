@@ -94,6 +94,8 @@ mod sfb_media_bridge {
         pub local_rx_port: u16,
         pub remote_tx_port: u16,
         pub remote_key: [u8; 30],
+        /// Random 32-bit RTP SSRC advertised in `m=audio` `a=x-ssrc-range`.
+        pub local_ssrc: u32,
     }
 
     /// Local loopback UDP endpoint ready for `MultiStreamVideoReceiver` / `SrtpVideoSender`.
@@ -103,6 +105,8 @@ mod sfb_media_bridge {
         pub remote_tx_port: u16,
         pub remote_key: [u8; 30],
         pub payload_type: u8,
+        /// Random 32-bit primary RTP SSRC advertised in `m=video` `a=x-ssrc-range`.
+        pub local_ssrc: u32,
     }
 
     /// Result of activating `libnice` A/V loopback bridges and the `[MS-RTP]` VSR RTCP loop.
@@ -175,9 +179,11 @@ mod sfb_media_bridge {
         vbss: bool,
         video_recvonly: bool,
     ) -> Result<NiceIceSession> {
+        // Fetch server mediaPolicies BEFORE sending addAudioVideo (matching official SfB client).
+        let _ = client.lock().await.fetch_media_policies().await;
         let nice = NiceIceSession::gather_av(mras, include_video).await?;
         let offer = nice.build_av_sdp_offer_with_dir(
-            "1001",
+            "0",
             local_audio_key_b64,
             local_video_key_b64,
             vbss,
@@ -198,9 +204,10 @@ mod sfb_media_bridge {
         vbss: bool,
         video_recvonly: bool,
     ) -> Result<NiceIceSession> {
+        let _ = client.read().await.fetch_media_policies().await;
         let nice = NiceIceSession::gather_av(mras, include_video).await?;
         let offer = nice.build_av_sdp_offer_with_dir(
-            "1001",
+            "0",
             local_audio_key_b64,
             local_video_key_b64,
             vbss,
@@ -220,7 +227,7 @@ mod sfb_media_bridge {
         video_recvonly: bool,
     ) -> Result<()> {
         let offer = nice.build_av_sdp_offer_versioned(
-            "1001",
+            "0",
             sdp_version,
             local_audio_key_b64,
             local_video_key_b64,
@@ -240,7 +247,7 @@ mod sfb_media_bridge {
         video_recvonly: bool,
     ) -> Result<()> {
         let offer = nice.build_av_sdp_offer_versioned(
-            "1001",
+            "0",
             sdp_version,
             local_audio_key_b64,
             local_video_key_b64,
@@ -290,6 +297,7 @@ mod sfb_media_bridge {
                 local_rx_port: gst_rx_port,
                 remote_tx_port: gst_tx_target.port(),
                 remote_key: parsed.audio_key.raw,
+                local_ssrc: nice.audio_ssrc(),
             }),
             Err(e) => {
                 error!(error = %e, "libnice audio bridge failed");
@@ -306,11 +314,13 @@ mod sfb_media_bridge {
             let v_rx_addr: SocketAddr = format!("127.0.0.1:{prealloc_v_rx_port}").parse().ok()?;
             match nice.start_video_bridge(sdp_answer, v_rx_addr).await {
                 Ok(v_tx_target) => {
+                    let local_video_ssrc = nice.video_ssrc();
                     video = Some(VideoBridgeEndpoint {
                         local_rx_port: prealloc_v_rx_port,
                         remote_tx_port: v_tx_target.port(),
                         remote_key: vinfo.remote_key.raw,
                         payload_type: vinfo.payload_type,
+                        local_ssrc: local_video_ssrc,
                     });
 
                     let rtcp_rx_addr: SocketAddr =
@@ -350,7 +360,7 @@ mod sfb_media_bridge {
                                                 .collect();
                                             if targets.is_empty() {
                                                 let vsr = build_ms_rtp_vsr_rtcp(
-                                                    1001,
+                                                    local_video_ssrc,
                                                     mcu_ssrc,
                                                     MS_RTP_VSR_SOURCE_ANY,
                                                     req_id,
@@ -363,7 +373,8 @@ mod sfb_media_bridge {
                                                 for (idx, (target_msi, name)) in
                                                     targets.into_iter().take(max_slots).enumerate()
                                                 {
-                                                    let sender_ssrc = 1001u32 + (idx as u32) * 100;
+                                                    let sender_ssrc = local_video_ssrc
+                                                        .wrapping_add((idx as u32) * 100);
                                                     let mcu_s = video_mcu_ssrcs
                                                         .get(idx)
                                                         .copied()

@@ -381,6 +381,7 @@ async fn sfb_event_loop_retries_transient_502_containing_404040_and_fails_fast_o
         format!("{origin}/ucwa/events?ack=1"),
         UcwaAuth::Bearer("tok".into()),
         "Alex".into(),
+        Arc::new(tokio::sync::Notify::new()),
     );
 
     let mut saw_connected = false;

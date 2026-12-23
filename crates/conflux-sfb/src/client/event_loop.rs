@@ -1,4 +1,5 @@
 use super::*;
+use crate::conference::ParticipantRole;
 
 impl MeetingClient {
     pub(super) fn start_event_loop(
@@ -7,6 +8,7 @@ impl MeetingClient {
         mut next_url: String,
         auth: UcwaAuth,
         display_name: String,
+        poll_started: Arc<tokio::sync::Notify>,
     ) {
         if let Some(handle) = self.poll_task.take() {
             handle.abort();
@@ -22,6 +24,8 @@ impl MeetingClient {
             let mut consecutive_errors: u32 = 0;
             let mut poll_count: u64 = 0;
             let mut child_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+            let mut pending_video_fetches: Vec<(String, Option<String>)> = Vec::new();
+            let mut notified_start = false;
             loop {
                 // Reap any completed participantVideo child tasks so JoinSet never grows unboundedly.
                 while child_tasks.try_join_next().is_some() {}
@@ -30,6 +34,10 @@ impl MeetingClient {
                 } else {
                     crate::ucwa::STEADY_EVENTS_TIMEOUT_SECS
                 };
+                if !notified_start {
+                    notified_start = true;
+                    poll_started.notify_one();
+                }
                 match ucwa
                     .poll_events_with_timeout(
                         &origin,
@@ -64,23 +72,102 @@ impl MeetingClient {
                         }
                         next_url = batch.next_events_url;
 
-                        if let Some(avs_url) = batch.discovered_audio_video_session_url
-                            && let Ok(avs_json) = ucwa.fetch_resource(&avs_url, &auth).await
-                        {
-                            info!(
-                                state =
-                                    avs_json.get("state").and_then(|v| v.as_str()).unwrap_or(""),
-                                "Fetched UCWA audioVideoSession resource"
-                            );
-                            if let Some(href) = avs_json
-                                .pointer("/_links/renegotiations/href")
-                                .and_then(|v| v.as_str())
-                                && let Some(full) = crate::ucwa::resolve_href(&origin, href)
+                        if let Some(avs_url) = batch.discovered_audio_video_session_url {
+                            let need_fetch = {
+                                let guard = session.read().await;
+                                guard
+                                    .as_ref()
+                                    .map(|s| s.renegotiations_url.is_none())
+                                    .unwrap_or(false)
+                            };
+                            if need_fetch
+                                && let Ok(avs_json) = ucwa.fetch_resource(&avs_url, &auth).await
                             {
-                                let mut guard = session.write().await;
-                                if let Some(sess) = guard.as_mut() {
-                                    sess.renegotiations_url = Some(full.clone());
-                                    info!(renegotiations_url = %full, "Conference renegotiations endpoint ready");
+                                info!(
+                                    state = avs_json
+                                        .get("state")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(""),
+                                    "Fetched UCWA audioVideoSession resource"
+                                );
+                                if let Some(href) = avs_json
+                                    .pointer("/_links/renegotiations/href")
+                                    .and_then(|v| v.as_str())
+                                    && let Some(full) = crate::ucwa::resolve_href(&origin, href)
+                                {
+                                    let mut guard = session.write().await;
+                                    if let Some(sess) = guard.as_mut() {
+                                        sess.renegotiations_url = Some(full.clone());
+                                        info!(renegotiations_url = %full, "Conference renegotiations endpoint ready");
+                                    }
+                                    drop(guard);
+                                    // Drain any remote participantVideo MSI fetches deferred until AV is established
+                                    for (pid, fallback_name) in pending_video_fetches.drain(..) {
+                                        let href = if pid.ends_with("/video") {
+                                            pid.clone()
+                                        } else {
+                                            format!("{pid}/video")
+                                        };
+                                        if let Some(url) = crate::ucwa::resolve_href(&origin, &href)
+                                        {
+                                            let ucwa_c = ucwa.clone();
+                                            let auth_c = auth.clone();
+                                            let tx_c = events_tx.clone();
+                                            let parts_c = Arc::clone(&participants);
+                                            child_tasks.spawn(async move {
+                                                if let Ok(v) =
+                                                    ucwa_c.fetch_resource(&url, &auth_c).await
+                                                {
+                                                    let msi = v
+                                                        .get("sourceId")
+                                                        .or_else(|| v.get("videoSourceId"))
+                                                        .and_then(|s| {
+                                                            s.as_u64()
+                                                                .and_then(|n| u32::try_from(n).ok())
+                                                                .or_else(|| {
+                                                                    s.as_str().and_then(|t| {
+                                                                        t.parse::<u32>().ok()
+                                                                    })
+                                                                })
+                                                        });
+                                                    let dir = v
+                                                        .get("videoDirection")
+                                                        .or_else(|| v.get("direction"))
+                                                        .and_then(|s| s.as_str())
+                                                        .unwrap_or("");
+                                                    let is_active = dir
+                                                        .eq_ignore_ascii_case("SendOnly")
+                                                        || dir.eq_ignore_ascii_case("SendReceive")
+                                                        || (dir.is_empty() && msi.is_some());
+                                                    let title = v
+                                                        .pointer("/_links/participant/title")
+                                                        .and_then(|s| s.as_str())
+                                                        .map(str::to_string)
+                                                        .or(fallback_name);
+                                                    info!(?msi, %dir, "Fetched deferred UCWA participantVideo resource");
+                                                    if let Some(msi_val) = msi {
+                                                        if let Some(p) = parts_c
+                                                            .write()
+                                                            .await
+                                                            .iter_mut()
+                                                            .find(|x| x.id == pid)
+                                                        {
+                                                            p.video_msi = Some(msi_val);
+                                                            p.video_active = is_active;
+                                                        }
+                                                        let _ = tx_c.send(
+                                                            MeetingEvent::ParticipantVideoChanged {
+                                                                participant_id: pid,
+                                                                display_name: title,
+                                                                video_msi: Some(msi_val),
+                                                                active: is_active,
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -187,10 +274,40 @@ impl MeetingClient {
                                 }
                                 MeetingEvent::ParticipantJoined(p) => {
                                     let mut guard = participants.write().await;
-                                    if !guard.iter().any(|x| x.id == p.id) {
+                                    if let Some(existing) = guard.iter_mut().find(|x| x.id == p.id)
+                                    {
+                                        let role_rank = |r: &ParticipantRole| match r {
+                                            ParticipantRole::Organizer => 3,
+                                            ParticipantRole::Presenter => 2,
+                                            ParticipantRole::Attendee => 1,
+                                            ParticipantRole::Guest => 0,
+                                        };
+                                        let mut changed = false;
+                                        if role_rank(&p.role) > role_rank(&existing.role) {
+                                            existing.role = p.role;
+                                            changed = true;
+                                        }
+                                        if existing.in_lobby != p.in_lobby {
+                                            existing.in_lobby = p.in_lobby;
+                                            changed = true;
+                                        }
+                                        if existing.display_name.is_empty()
+                                            && !p.display_name.is_empty()
+                                        {
+                                            existing.display_name = p.display_name.clone();
+                                            changed = true;
+                                        }
+                                        if changed {
+                                            let updated = existing.clone();
+                                            drop(guard);
+                                            let _ = events_tx
+                                                .send(MeetingEvent::ParticipantUpdated(updated));
+                                        }
+                                    } else {
                                         guard.push(p.clone());
+                                        drop(guard);
+                                        let _ = events_tx.send(ev);
                                     }
-                                    let _ = events_tx.send(ev);
                                 }
                                 MeetingEvent::ParticipantUpdated(p) => {
                                     let mut guard = participants.write().await;
@@ -204,7 +321,7 @@ impl MeetingClient {
                                 }
                                 MeetingEvent::ParticipantVideoChanged {
                                     participant_id,
-                                    display_name,
+                                    display_name: ev_display_name,
                                     video_msi,
                                     active,
                                 } => {
@@ -223,21 +340,40 @@ impl MeetingClient {
                                             None
                                         }
                                     };
-                                    if video_msi.is_none() && pid.starts_with('/') {
-                                        let href = if pid.ends_with("/video") {
-                                            pid.clone()
+                                    let av_active = {
+                                        let guard = session.read().await;
+                                        guard
+                                            .as_ref()
+                                            .is_some_and(|s| s.renegotiations_url.is_some())
+                                    };
+                                    let is_self_video =
+                                        existing_name.as_deref().is_some_and(|n| n == display_name);
+                                    if video_msi.is_none() && pid.starts_with('/') && !is_self_video
+                                    {
+                                        if !av_active {
+                                            if !pending_video_fetches.iter().any(|(p, _)| p == &pid)
+                                            {
+                                                pending_video_fetches.push((
+                                                    pid.clone(),
+                                                    ev_display_name.clone().or(existing_name),
+                                                ));
+                                            }
                                         } else {
-                                            format!("{pid}/video")
-                                        };
-                                        if let Some(url) = crate::ucwa::resolve_href(&origin, &href)
-                                        {
-                                            let ucwa_c = ucwa.clone();
-                                            let auth_c = auth.clone();
-                                            let tx_c = events_tx.clone();
-                                            let parts_c = Arc::clone(&participants);
-                                            let fallback_name =
-                                                display_name.clone().or(existing_name);
-                                            child_tasks.spawn(async move {
+                                            let href = if pid.ends_with("/video") {
+                                                pid.clone()
+                                            } else {
+                                                format!("{pid}/video")
+                                            };
+                                            if let Some(url) =
+                                                crate::ucwa::resolve_href(&origin, &href)
+                                            {
+                                                let ucwa_c = ucwa.clone();
+                                                let auth_c = auth.clone();
+                                                let tx_c = events_tx.clone();
+                                                let parts_c = Arc::clone(&participants);
+                                                let fallback_name =
+                                                    ev_display_name.clone().or(existing_name);
+                                                child_tasks.spawn(async move {
                                                 if let Ok(v) =
                                                     ucwa_c.fetch_resource(&url, &auth_c).await
                                                 {
@@ -289,6 +425,7 @@ impl MeetingClient {
                                                     }
                                                 }
                                             });
+                                            }
                                         }
                                     }
                                     let _ = events_tx.send(ev);

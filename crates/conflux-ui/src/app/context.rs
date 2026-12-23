@@ -593,7 +593,9 @@ impl AppContext {
             m.srtp_video_rx = None;
             m.video_tx_port = None;
             m.audio_endpoint = None;
-            m.sdp_version = 1;
+            m.local_audio_ssrc = None;
+            m.local_video_ssrc = None;
+            m.sdp_version = 0;
             m.local_srtp_key = SrtpKeyMaterial::generate();
             m.local_video_srtp_key = SrtpKeyMaterial::generate();
             m.remote_tiles.clear();

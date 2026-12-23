@@ -42,7 +42,7 @@ if ($Phase -eq "PreReboot") {
             Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
         New-NetIPAddress -InterfaceIndex $adapter.InterfaceIndex -IPAddress $StaticIp -PrefixLength $PrefixLength -DefaultGateway $Gateway | Out-Null
     }
-    Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ServerAddresses @("127.0.0.1", $ForwarderDns)
+    Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ServerAddresses @("127.0.0.1")
 
     if ($env:COMPUTERNAME -ne $HostName) {
         Write-Host "Renaming host to $HostName (reboot required before AD promotion)..."
@@ -52,8 +52,8 @@ if ($Phase -eq "PreReboot") {
         return
     }
 
-    Write-Host "Installing AD-Domain-Services, DNS, and ADCS-Cert-Authority roles..."
-    Install-WindowsFeature -Name AD-Domain-Services, DNS, ADCS-Cert-Authority, RSAT-AD-Tools, RSAT-DNS-Server -IncludeManagementTools
+    Write-Host "Installing AD-Domain-Services and DNS roles (AD CS must be added after DC promotion)..."
+    Install-WindowsFeature -Name AD-Domain-Services, DNS, RSAT-AD-Tools, RSAT-DNS-Server -IncludeManagementTools
 
     $dsrmPassword = Read-Host -AsSecureString "Enter a strong SafeModeAdministrator (DSRM) password for $DomainName"
 
@@ -79,7 +79,8 @@ Add-DnsServerForwarder -IPAddress $ForwarderDns -ErrorAction SilentlyContinue
 # Configure Enterprise Root CA (idempotent check)
 $caService = Get-Service -Name CertSvc -ErrorAction SilentlyContinue
 if (-not $caService -or $caService.Status -ne "Running") {
-    Write-Host "Configuring Enterprise Root CA..."
+    Write-Host "Installing ADCS-Cert-Authority role and configuring Enterprise Root CA..."
+    Install-WindowsFeature -Name ADCS-Cert-Authority -IncludeManagementTools | Out-Null
     Install-AdcsCertificationAuthority `
         -CAType EnterpriseRootCA `
         -CACommonName "Conflux-SfB-Lab-Root-CA" `
@@ -110,7 +111,7 @@ foreach ($rec in $aRecords) {
 $srvExists = Get-DnsServerResourceRecord -ZoneName $DomainName -Name "_sipinternaltls._tcp" -RRType SRV -ErrorAction SilentlyContinue
 if (-not $srvExists) {
     Write-Host "Adding DNS SRV record: _sipinternaltls._tcp.$DomainName -> $HostName.$DomainName:5061"
-    Add-DnsServerResourceRecordSrv `
+    Add-DnsServerResourceRecord -Srv `
         -ZoneName $DomainName `
         -Name "_sipinternaltls._tcp" `
         -DomainName "$HostName.$DomainName." `

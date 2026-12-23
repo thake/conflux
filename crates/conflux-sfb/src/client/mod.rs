@@ -103,7 +103,7 @@ impl SfbModerationHandle {
     }
 
     pub async fn admit_lobby_guest(&self, participant_id: &str, allow: bool) -> Result<()> {
-        let action = if allow { "accept" } else { "reject" };
+        let action = if allow { "admit" } else { "reject" };
         let (url, auth) = self
             .resolve_ucwa_participant_action(participant_id, action)
             .await?;
@@ -167,6 +167,10 @@ impl MeetingClient {
         default_headers.insert(
             reqwest::header::ACCEPT,
             reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        default_headers.insert(
+            reqwest::header::CONNECTION,
+            reqwest::header::HeaderValue::from_static("keep-alive"),
         );
         default_headers.insert(
             reqwest::header::ACCEPT_LANGUAGE,
@@ -406,12 +410,18 @@ impl MeetingClient {
 
         *self.session.write().await = Some(session.clone());
         let auth = session.auth();
+        let poll_started = Arc::new(tokio::sync::Notify::new());
         self.start_event_loop(
             session.origin.clone(),
             session.events_url.clone(),
             auth.clone(),
             session.display_name.clone(),
+            Arc::clone(&poll_started),
         );
+        // Ensure GET /events?ack=1 is dispatched BEFORE POST /onlineMeetingInvitations,
+        // matching the official SfB client and avoiding startup event races.
+        poll_started.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
         if let Some(join_url) = session.join_online_meeting_url.as_deref() {
             info!(%join_url, %conference_uri, "Invoking UCWA joinOnlineMeeting");
@@ -465,21 +475,30 @@ impl MeetingClient {
     }
 
     /// Send a meeting chat message via UCWA `sendMessage`.
+    ///
+    /// On real SfB Server 2019/SE, `addMessaging` completes asynchronously ~50–300ms after
+    /// `conversation` transitions to `Connected`, so wait briefly for `send_message_url` to
+    /// appear before failing.
     pub async fn send_chat(&self, text: &str) -> Result<()> {
-        let sess = self
-            .session
-            .read()
-            .await
-            .clone()
-            .ok_or(SfbError::NotConnected)?;
-        let send_url = sess.send_message_url.as_deref().ok_or_else(|| {
-            SfbError::Ucwa(
-                "messaging sendMessage link not yet available for this conference".into(),
-            )
-        })?;
-        self.ucwa
-            .send_chat_plain(send_url, &sess.auth(), text)
-            .await
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let (send_url, auth) = loop {
+            let sess = self
+                .session
+                .read()
+                .await
+                .clone()
+                .ok_or(SfbError::NotConnected)?;
+            if let Some(url) = sess.send_message_url.clone() {
+                break (url, sess.auth());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(SfbError::Ucwa(
+                    "messaging sendMessage link not yet available for this conference".into(),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        self.ucwa.send_chat_plain(&send_url, &auth, text).await
     }
 
     /// Returns a lightweight cloneable handle for UCWA/C3P organizer moderation actions.
