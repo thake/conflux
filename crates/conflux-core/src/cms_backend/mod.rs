@@ -187,6 +187,7 @@ struct CmsActivePeer {
     audio_mid: Option<String>,
     video_mid: Option<String>,
     screen_mid: Option<String>,
+    shared_cname: String,
     offer_version: u32,
     inbound_task: tokio::task::JoinHandle<()>,
     ice_disconnected_since: Option<std::time::Instant>,
@@ -289,25 +290,30 @@ fn map_cms_participant(p: &CmsParticipant) -> ConferenceParticipant {
     }
 }
 
+/// Generates a 16-character mixed-case alphanumeric CNAME matching Chrome's WebRTC CNAME format.
+/// Generated once per [`CmsActivePeer`] and reused across all mid-call re-offers per RFC 3550 §6.5.1.
+pub(crate) fn generate_cms_cname() -> String {
+    const CNAME_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let uuid_bytes = *uuid::Uuid::new_v4().as_bytes();
+    uuid_bytes
+        .iter()
+        .map(|b| CNAME_ALPHABET[(*b as usize) % CNAME_ALPHABET.len()] as char)
+        .collect()
+}
+
 /// Adapts a `str0m` Unified Plan SDP offer for Cisco Meeting Server (Acano) Web Bridge 3:
 /// - Scrubs `o=str0m-... 0.0.0.0` to Chrome's `o=- <sessid> <ver> IN IP4 127.0.0.1` and sets the
 ///   `o=` session version (`2` for initial offer, `3`, `4`, ... for mid-call re-offers) per
 ///   RFC 3264 §8 so Acano recognizes renegotiations (e.g. Extended screen share).
-/// - Unifies `a=ssrc:<id> cname:<val>` across all sending tracks to a single shared 16-char
-///   mixed-case alphanumeric CNAME (matching Chrome's synchronized A/V CNAME).
+/// - Unifies `a=ssrc:<id> cname:<val>` across all sending tracks to `shared_cname` (immutable
+///   across mid-call re-offers per RFC 5576 §6.1 / RFC 3550 §6.5.1).
 /// - Removes `a=ssrc-group:FID` and the secondary RTX `a=ssrc:` lines so Acano's single-SSRC
 ///   video demuxer binds directly to the primary media SSRC.
 /// - Omits `a=ssrc:` and `a=msid:` lines from `a=recvonly` / `a=inactive` m-sections and trims
-///   `a=msid-semantic: WMS ...` to only stream IDs actively referenced by kept `a=msid:` lines.
+///   `a=msid-semantic: WMS ...` to only non-placeholder (`!= "-"`) stream IDs referenced by kept `a=msid:` lines.
 /// - Strips inline `a=candidate:` lines because CMS Web Bridge 3 transmits ICE candidates out-of-band
 ///   in the JSON `candidates` array (with `usernameFragment`).
-pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32) -> String {
-    const CNAME_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let uuid_bytes = *uuid::Uuid::new_v4().as_bytes();
-    let shared_cname: String = uuid_bytes
-        .iter()
-        .map(|b| CNAME_ALPHABET[(*b as usize) % CNAME_ALPHABET.len()] as char)
-        .collect();
+pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32, shared_cname: &str) -> String {
     let lines: Vec<&str> = raw
         .lines()
         .map(str::trim)
@@ -340,7 +346,7 @@ pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32) -> String {
         }
     }
 
-    // Collect stream IDs actually referenced by retained `a=msid:` lines (excluding recvonly/inactive).
+    // Collect stream IDs actually referenced by retained `a=msid:` lines (excluding recvonly/inactive and "-").
     let mut active_stream_ids: Vec<String> = Vec::new();
     for sec in &media_sections {
         let is_recv_or_inactive = sec.iter().any(|l| *l == "a=recvonly" || *l == "a=inactive");
@@ -350,6 +356,7 @@ pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32) -> String {
         for l in sec {
             if let Some(rest) = l.strip_prefix("a=msid:")
                 && let Some(stream_id) = rest.split_whitespace().next()
+                && stream_id != "-"
                 && !active_stream_ids.iter().any(|s| s == stream_id)
             {
                 active_stream_ids.push(stream_id.to_string());
@@ -548,10 +555,11 @@ pub(crate) fn normalize_cms_sdp_answer(raw: &str) -> String {
     out
 }
 
-/// Extracts `a=candidate:...` lines from a Unified Plan SDP offer for all declared mids.
 mod backend_impl;
 mod media;
+mod media_loop;
 #[cfg(test)]
 mod tests;
 
 use media::{establish_cms_webrtc_peer, extract_cms_candidates};
+use media_loop::spawn_cms_media_control_loop;

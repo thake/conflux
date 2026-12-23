@@ -20,6 +20,7 @@ Self-test:
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import os
 import re
@@ -63,26 +64,40 @@ SENSITIVE_JSON_KEYS = {
     "target",
     "ms_rtc_identity",
     "sipuri",
+    "message",
+    "body",
+    "text",
+    "usernamefragment",
+    "participantguid",
+    "callguid",
 }
 
 JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
 SIP_RE = re.compile(r"\bsip:[^\s\"'<>;,]+", re.IGNORECASE)
 IPV4_RE = re.compile(r"\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b")
+IPV6_RE = re.compile(
+    r"(?<![A-Za-z0-9:])(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?:%[A-Za-z0-9._-]+)?(?![A-Za-z0-9:])"
+)
 HOST_DOMAIN_RE = re.compile(
-    r"\b([a-zA-Z0-9-]+\.)+(?:gov|de|edu|org|com|net|au|uk|eu|ch|at|fr|nl|int)(?:\.[a-z]{2})?\b",
+    r"\b([a-zA-Z0-9-]+\.)+(?:gov|de|edu|org|com|net|au|uk|eu|ch|at|fr|nl|int|it|es|se|ca|mil|io|cloud|app|local|internal|corp|lan)(?:\.[a-z]{2})?\b",
     re.IGNORECASE,
 )
 XML_SECRET_TAG_RE = re.compile(
-    r"(<(?:[A-Za-z0-9_-]+:)?(?:Username|Password|BinarySecret|WebTicket|ProofToken)[^>]*>)([^<]+)(</[^>]+>)",
+    r"(<(?:[A-Za-z0-9_-]+:)?(?:Username|Password|BinarySecret|WebTicket|ProofToken|BinarySecurityToken|UserToken|CipherValue|EncryptedData)[^>]*>)([^<]+)(</[^>]+>)",
     re.IGNORECASE,
 )
-CWT_RE = re.compile(r"\bcwt=[A-Za-z0-9+/=_-]{16,}\b", re.IGNORECASE)
+CWT_RE = re.compile(r"\bcwt=[A-Za-z0-9+/=_%-]{16,}(?![A-Za-z0-9+/=_%-])", re.IGNORECASE)
 URL_HOST_RE = re.compile(r"(https?://)([^/:\s\"'<]+)", re.IGNORECASE)
 
 
 class Anonymizer:
     def __init__(self, extra_redacts: list[str] | None = None) -> None:
-        self.extra_redacts = [x.strip() for x in (extra_redacts or []) if len(x.strip()) >= 3]
+        # Sort longest-first so shorter prefixes never leak longer suffixes (e.g., "alice" vs "alice.smith")
+        self.extra_redacts = sorted(
+            {x.strip() for x in (extra_redacts or []) if len(x.strip()) >= 3},
+            key=len,
+            reverse=True,
+        )
         self.maps: dict[str, dict[str, str]] = {
             "tok": {},
             "jwt": {},
@@ -109,11 +124,10 @@ class Anonymizer:
             return s
         out = s
 
-        # 1. Explicit caller-supplied sensitive literals (hostnames, room IDs, passcodes, names)
+        # 1. Explicit caller-supplied sensitive literals (hostnames, room IDs, passcodes, names),
+        #    unconditionally case-insensitive so mixed-case occurrences cannot bypass redaction.
         for lit in self.extra_redacts:
-            if lit in out:
-                out = out.replace(lit, self._tag("val", lit))
-            elif lit.lower() in out.lower():
+            if lit.lower() in out.lower():
                 out = re.sub(re.escape(lit), self._tag("val", lit), out, flags=re.IGNORECASE)
 
         # 2. JWTs & Compressed Web Tickets (SfB cwt=...)
@@ -170,7 +184,7 @@ class Anonymizer:
 
         out = HOST_DOMAIN_RE.sub(repl_host, out)
 
-        # 6. IPv4 addresses (preserve 0.0.0.0 and 127.0.0.1 shape markers!)
+        # 6. IPv4 & IPv6 addresses (preserve 0.0.0.0 and 127.0.0.1 shape markers!)
         def repl_ip(m: re.Match[str]) -> str:
             ip = m.group(1)
             if ip in {"0.0.0.0", "127.0.0.1"}:
@@ -178,6 +192,19 @@ class Anonymizer:
             return self._tag("ip", ip)
 
         out = IPV4_RE.sub(repl_ip, out)
+
+        def repl_ipv6(m: re.Match[str]) -> str:
+            addr = m.group(0)
+            core = addr.split("%", 1)[0]
+            if core in {"::1", "::"}:
+                return addr
+            try:
+                ipaddress.IPv6Address(core)
+            except ValueError:
+                return addr
+            return f"2001:db8::{len(self.maps['ip']) + 1}"
+
+        out = IPV6_RE.sub(repl_ipv6, out)
         return out
 
     def scrub_sdp(self, sdp: str) -> str:
@@ -245,7 +272,7 @@ class Anonymizer:
         out: list[list[str]] = []
         for name, val in raw_pairs:
             nl = name.lower()
-            if nl == "authorization":
+            if nl in {"authorization", "proxy-authorization"}:
                 sp = val.find(" ")
                 cval = f"{val[:sp]} {self._tag('tok', val[sp + 1:])}" if sp > 0 else self._tag("tok", val)
             elif nl == "x-ms-webticket":
@@ -313,7 +340,8 @@ class Anonymizer:
             return out
         if "sdp" in ct or text.startswith("v=0\r\n") or text.startswith("v=0\n"):
             return self.scrub_sdp(text)
-        return self.scrub_string(text[:2000])
+        # Always scrub FULL text BEFORE truncating so secrets spanning byte 2000 are never leaked!
+        return self.scrub_string(text)[:2000]
 
 
 class WiretapAddon:
@@ -328,7 +356,8 @@ class WiretapAddon:
         self.anon = Anonymizer(redacts)
         self.start_ts = time.monotonic()
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-        self.fh = open(out_path, "w", encoding="utf-8", buffering=1)
+        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        self.fh = os.fdopen(fd, "w", encoding="utf-8", buffering=1)
 
     def _allowed(self, host: str) -> bool:
         if not self.only_hosts:
@@ -418,8 +447,15 @@ class WiretapAddon:
 
 
 def _self_test() -> None:
-    anon = Anonymizer(["corp.secret.de", "99887766", "SuperPass42", "AliceReal"])
+    anon = Anonymizer(["corp.secret.de", "99887766", "SuperPass42", "Alice", "Alice.Smith"])
     jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456ghi789"
+    # Build a long SOAP XML where <Password> crosses byte 2000 to verify scrub-before-truncate!
+    long_soap = (
+        ("<x>" + ("A" * 1990) + "</x>")
+        + "<wsse:Password>TRUNC_BOUNDARY_SECRET_99</wsse:Password>"
+        + "<UserToken>cwt=AAEBHAEFAAAAAAAFFQAAAFsecretTicket123456==</UserToken>"
+        + "<wsa:To>https://webpool.secret.internal/WebTicket/WebTicketService.svc/Anon</wsa:To>"
+    ).encode()
     dumped = json.dumps(
         {
             "path": anon.scrub_path("/en-US/meeting/99887766?passcode=SuperPass42&secret=XYZ999"),
@@ -427,19 +463,19 @@ def _self_test() -> None:
                 [
                     ("Host", "corp.secret.de"),
                     ("Authorization", f"Bearer {jwt}"),
-                    ("X-MS-WebTicket", "cwt=AAEBHAEFAAAAAAAFFQAAAFsecretTicket123456"),
+                    ("Proxy-Authorization", "Basic dXNlcjpwYXNz"),
+                    ("X-MS-WebTicket", "cwt=AAEBHAEFAAAAAAAFFQAAAFsecretTicket123456=="),
                     ("Cookie", "CMSINITIAL=abc123; sid=def456"),
                 ]
             ),
-            "soap": anon.scrub_body(
-                b'<s:Envelope><wsa:To>https://webpool.secret.internal/WebTicket/WebTicketService.svc/Anon</wsa:To><wsse:Username>c2lwOnVzZXJAZXhhbXBsZQ==</wsse:Username><wsse:Password>UEFTUzEyMw==</wsse:Password><t:BinarySecret>QkFTRTY0U0VDUkVU</t:BinarySecret></s:Envelope>',
-                "text/xml; charset=utf-8",
-            ),
+            "soap": anon.scrub_body(long_soap, "text/xml; charset=utf-8"),
             "body": anon.scrub_json(
                 {
                     "jwt": jwt,
-                    "displayName": "AliceReal",
-                    "sdp": "v=0\r\no=str0m-0.26.0 123456 2 IN IP4 203.0.113.9\r\na=ice-ufrag:u123\r\na=ice-pwd:p123\r\n",
+                    "displayName": "Alice.Smith and alice.smith",
+                    "message": "Participant Alice.Smith joined",
+                    "usernameFragment": "SecretUfrag",
+                    "sdp": "v=0\r\no=str0m-0.26.0 123456 2 IN IP4 203.0.113.9\r\nc=IN IP6 2001:4860:4860::8888\r\na=ice-ufrag:u123\r\na=ice-pwd:p123\r\n",
                 }
             ),
         }
@@ -448,13 +484,15 @@ def _self_test() -> None:
         "corp.secret.de",
         "webpool.secret.internal",
         "secretTicket123456",
-        "c2lwOnVzZXJAZXhhbXBsZQ==",
-        "UEFTUzEyMw==",
-        "QkFTRTY0U0VDUkVU",
+        "TRUNC_BOUNDARY_SECRET_99",
+        "dXNlcjpwYXNz",
+        "2001:4860:4860::8888",
+        "SecretUfrag",
         "99887766",
         "SuperPass42",
         "XYZ999",
-        "AliceReal",
+        "Alice.Smith",
+        "alice.smith",
         "abc123",
         "203.0.113.9",
         jwt,

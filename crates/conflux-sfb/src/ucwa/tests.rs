@@ -9,6 +9,14 @@ fn parses_real_msrtcoauth_header() {
         "https://webext.example.com/WebTicket/oauthtoken"
     );
     assert_eq!(parsed.grant_type, "urn:microsoft.rtc:anonmeeting");
+
+    // Multi-challenge RFC 7235 header: must ignore href from an earlier scheme
+    let multi = r#"Bearer href="https://wrong.example.com/bad", MsRtcOAuth href="https://webext.example.com/WebTicket/oauthtoken",grant_type="urn:microsoft.rtc:anonmeeting""#;
+    let parsed_multi = parse_msrtcoauth_header(multi).unwrap();
+    assert_eq!(
+        parsed_multi.token_url,
+        "https://webext.example.com/WebTicket/oauthtoken"
+    );
 }
 
 #[test]
@@ -151,6 +159,8 @@ async fn polls_real_sfb_event_batch_for_video_msi_typing_participants_screenshar
         })
         .to_string();
 
+    let captured_paths = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let cap_srv = std::sync::Arc::clone(&captured_paths);
     let server = tokio::spawn(async move {
         for _ in 0..2 {
             let Ok((mut sock, _)) = listener.accept().await else {
@@ -159,6 +169,9 @@ async fn polls_real_sfb_event_batch_for_video_msi_typing_participants_screenshar
             let mut buf = vec![0u8; 4096];
             let n = sock.read(&mut buf).await.unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]);
+            if let Some(first_line) = req.lines().next() {
+                cap_srv.lock().await.push(first_line.to_string());
+            }
             let body = if req.starts_with("GET /ucwa/events") {
                 events_json.as_str()
             } else {
@@ -174,11 +187,12 @@ async fn polls_real_sfb_event_batch_for_video_msi_typing_participants_screenshar
     });
 
     let ucwa = UcwaClient::new(reqwest::Client::new());
+    let auth = UcwaAuth::Bearer("tok".into());
     let batch = ucwa
         .poll_events(
             &origin,
             &format!("{origin}/ucwa/events?ack=1"),
-            "tok",
+            &auth,
             "Felix Wagner",
         )
         .await
@@ -241,8 +255,123 @@ async fn polls_real_sfb_event_batch_for_video_msi_typing_participants_screenshar
         )));
 
     // Also exercise send_is_typing POST against the mock server
-    ucwa.send_is_typing(&format!("{origin}/ucwa/messaging/setIsTyping"), "tok")
+    ucwa.send_is_typing(&format!("{origin}/ucwa/messaging/setIsTyping"), &auth)
         .await
         .unwrap();
     let _ = server.await;
+    let req_lines = captured_paths.lock().await;
+    assert!(
+        req_lines[0].contains("/ucwa/events?ack=1&low=5&medium=5&timeout=180"),
+        "expected /events long-poll params on initial poll, got: {}",
+        req_lines[0]
+    );
+}
+
+#[test]
+fn appends_events_long_poll_params_preserving_query_and_upgrading_timeout() {
+    let first = append_events_long_poll_params(
+        "https://webext.example.com/ucwa/oauth/v1/applications/1/events?ack=1&key=abc/def==",
+        INITIAL_EVENTS_TIMEOUT_SECS,
+    );
+    // Opaque server key encoding (slashes, `=`) must be preserved verbatim!
+    assert_eq!(
+        first,
+        "https://webext.example.com/ucwa/oauth/v1/applications/1/events?ack=1&key=abc/def==&low=5&medium=5&timeout=180"
+    );
+
+    // Subsequent poll upgrades timeout=180 -> timeout=900 without duplicating low/medium/timeout
+    let second = append_events_long_poll_params(
+        &first.replace("ack=1", "ack=2"),
+        STEADY_EVENTS_TIMEOUT_SECS,
+    );
+    assert_eq!(
+        second,
+        "https://webext.example.com/ucwa/oauth/v1/applications/1/events?ack=2&key=abc/def==&low=5&medium=5&timeout=900"
+    );
+}
+
+#[test]
+fn builds_and_parses_anon_webticket_soap_and_redacts_auth_debug() {
+    let soap = build_anon_webticket_soap(
+        "https://webext.example.com/ucwa/v1/applications",
+        "sip:alice@example.com;gruu;opaque=app:conf:focus:id:ABCD1234",
+        Some("ABCD1234"),
+        "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=",
+    );
+    assert!(soap.contains("urn:component:Microsoft.Rtc.WebAuthentication.2010:user-cwt-1"));
+    assert!(soap.contains("http://schemas.xmlsoap.org/ws/2005/02/trust/Issue"));
+    assert!(soap.contains("<Address>https://webext.example.com/ucwa/v1/applications</Address>"));
+    assert!(
+        soap.contains(&B64.encode(b"sip:alice@example.com;gruu;opaque=app:conf:focus:id:ABCD1234"))
+    );
+    assert!(soap.contains(&B64.encode(b"ABCD1234")));
+
+    // Real WCF envelope with <s:Header> 5-min Timestamp & X.509 BinarySecurityToken MUST NOT
+    // confuse Lifetime or RequestedSecurityToken extraction!
+    let soap_resp = concat!(
+        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">"#,
+        r#"<s:Header><Security><Timestamp><Created>2026-01-01T10:00:00Z</Created><Expires>2026-01-01T10:05:00Z</Expires></Timestamp>"#,
+        r#"<wsse:BinarySecurityToken ValueType="X509v3">WRONG_HEADER_CERT</wsse:BinarySecurityToken></Security></s:Header>"#,
+        r#"<s:Body><RequestSecurityTokenResponseCollection><RequestSecurityTokenResponse>"#,
+        r#"<Lifetime><Created>2026-01-01T10:00:00Z</Created><Expires>2026-01-01T18:00:00Z</Expires></Lifetime>"#,
+        "<RequestedSecurityToken><UserToken>CWT=AAEB_\r\nTEST_TICKET</UserToken></RequestedSecurityToken>",
+        r#"</RequestSecurityTokenResponse></RequestSecurityTokenResponseCollection></s:Body></s:Envelope>"#
+    );
+    let (cwt, ttl) = parse_anon_webticket_response(soap_resp).expect("parse UserToken");
+    assert_eq!(cwt, "cwt=AAEB_TEST_TICKET");
+    assert_eq!(ttl, 28800, "must read 8h Lifetime, not 5m Header Timestamp");
+
+    // Fallback multiline base64 BinarySecurityToken inside RequestedSecurityToken
+    let b64_cwt = B64.encode(b"cwt=BST_TICKET_42");
+    let wrapped = format!("{}\r\n{}", &b64_cwt[..8], &b64_cwt[8..]);
+    let bst_resp = format!(
+        "<s:Envelope><s:Body><RequestedSecurityToken><wsse:BinarySecurityToken>{wrapped}</wsse:BinarySecurityToken></RequestedSecurityToken></s:Body></s:Envelope>"
+    );
+    let (cwt2, ttl2) = parse_anon_webticket_response(&bst_resp).expect("parse BST");
+    assert_eq!(cwt2, "cwt=BST_TICKET_42");
+    assert_eq!(ttl2, 3600);
+
+    // SOAP Fault must surface faultstring clearly
+    let fault_xml = "<s:Envelope><s:Body><s:Fault><faultstring>InvalidConferenceKey</faultstring></s:Fault></s:Body></s:Envelope>";
+    let err = parse_anon_webticket_response(fault_xml)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("InvalidConferenceKey"), "got {err}");
+
+    assert_eq!(
+        derive_ucwa_v1_url(
+            Some("https://webext.example.com/ucwa/oauth/v1/applications"),
+            "https://webext.example.com/ucwa/oauth/v1/applications",
+            "https://meet.example.com",
+        ),
+        "https://webext.example.com/ucwa/v1/applications"
+    );
+    assert_eq!(
+        derive_ucwa_v1_url(
+            Some("http://downgrade.example.com/ucwa/v1/applications"),
+            "https://webext.example.com/ucwa/oauth/v1/applications",
+            "https://meet.example.com",
+        ),
+        "https://webext.example.com/ucwa/v1/applications",
+        "must refuse https -> http downgrade from ucwa_ext_url"
+    );
+    assert_eq!(
+        derive_webticket_anon_url("https://webext.example.com/ucwa/v1/applications").unwrap(),
+        "https://webext.example.com/WebTicket/WebTicketService.svc/Anon"
+    );
+
+    // Explicit auth scheme: OAuth Bearer token starting with `cwt=` MUST stay Bearer!
+    let oauth_cwt = AnonymousTokenResponse {
+        access_token: "cwt=AAEB_OAUTH_BEARER".into(),
+        expires_in: 3600,
+        token_type: Some("Bearer".into()),
+        ms_rtc_identity: None,
+    };
+    assert_eq!(oauth_cwt.auth().scheme(), UcwaAuthScheme::Bearer);
+
+    // UcwaAuth Debug must never leak credentials
+    let dbg_wt = format!("{:?}", UcwaAuth::WebTicket("cwt=SUPER_SECRET".into()));
+    let dbg_b = format!("{:?}", UcwaAuth::Bearer("eyJ_SECRET".into()));
+    assert!(!dbg_wt.contains("SUPER_SECRET") && dbg_wt.contains("REDACTED"));
+    assert!(!dbg_b.contains("eyJ_SECRET") && dbg_b.contains("REDACTED"));
 }

@@ -375,3 +375,56 @@ async fn cms_client_aligns_http_ws_headers_key_order_cookie_priming_and_close_fr
     // Clean RFC 6455 empty Close frame (code 1005) matching Chrome `ws.close()`
     assert_eq!(*cap.ws_close_code.lock().await, Some(1005));
 }
+
+#[test]
+fn cms_security_invariants_https_enforcement_event_debug_redaction_and_cookie_deletion() {
+    // Non-loopback http:// CMS origin must be rejected; https:// and loopback http:// allowed
+    assert!(ensure_https_or_loopback("http://cms.example.com").is_err());
+    assert!(ensure_https_or_loopback("https://cms.example.com").is_ok());
+    assert!(ensure_https_or_loopback("http://127.0.0.1:8443").is_ok());
+
+    // CmsEvent Debug must redact JWTs and SDP ICE passwords
+    let move_dbg = format!(
+        "{:?}",
+        CmsEvent::CallMove {
+            jwt: "eyJ_SECRET_MOVE_JWT".into()
+        }
+    );
+    assert!(!move_dbg.contains("SECRET_MOVE_JWT") && move_dbg.contains("REDACTED"));
+    let sdp_dbg = format!(
+        "{:?}",
+        CmsEvent::RemoteSdpAnswer {
+            sdp: "v=0\r\na=ice-pwd:TOP_SECRET_ICE_PWD\r\n".into()
+        }
+    );
+    assert!(!sdp_dbg.contains("TOP_SECRET_ICE_PWD"));
+
+    // merge_set_cookies must delete expired cookies (Max-Age=0) and deduplicate rotated values
+    let mut jar = Vec::new();
+    let mut h1 = reqwest::header::HeaderMap::new();
+    h1.append(
+        reqwest::header::SET_COOKIE,
+        "CMSINITIAL=v1; Path=/; HttpOnly".parse().unwrap(),
+    );
+    h1.append(
+        reqwest::header::SET_COOKIE,
+        "EXTRA=keep; Path=/".parse().unwrap(),
+    );
+    merge_set_cookies(&mut jar, &h1);
+    assert_eq!(
+        format_cookie_header(&jar).as_deref(),
+        Some("CMSINITIAL=v1; EXTRA=keep")
+    );
+
+    let mut h2 = reqwest::header::HeaderMap::new();
+    h2.append(
+        reqwest::header::SET_COOKIE,
+        "CMSINITIAL=v2; Path=/".parse().unwrap(),
+    );
+    h2.append(
+        reqwest::header::SET_COOKIE,
+        "EXTRA=gone; Max-Age=0; Path=/".parse().unwrap(),
+    );
+    merge_set_cookies(&mut jar, &h2);
+    assert_eq!(format_cookie_header(&jar).as_deref(), Some("CMSINITIAL=v2"));
+}

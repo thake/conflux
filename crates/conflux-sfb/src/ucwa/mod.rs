@@ -20,6 +20,45 @@ mod events;
 mod media;
 #[cfg(test)]
 mod tests;
+mod webticket;
+
+pub use events::{
+    INITIAL_EVENTS_TIMEOUT_SECS, STEADY_EVENTS_TIMEOUT_SECS, append_events_long_poll_params,
+};
+use webticket::ensure_https_or_loopback;
+pub use webticket::{
+    UcwaAuth, UcwaAuthScheme, build_anon_webticket_soap, derive_ucwa_v1_url,
+    derive_webticket_anon_url, parse_anon_webticket_response,
+};
+
+pub(crate) const MAX_UCWA_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reads an HTTP response body into UTF-8 text while enforcing a hard byte cap so hostile or
+/// misconfigured proxies cannot trigger unbounded memory growth.
+pub(crate) async fn read_response_text_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String> {
+    let mut buf = Vec::with_capacity(4096);
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(SfbError::Ucwa(format!(
+                "UCWA HTTP response exceeded {max_bytes}-byte safety limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+pub(crate) fn truncate_error_excerpt(body: &str) -> String {
+    let cleaned: String = body
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(256)
+        .collect();
+    cleaned.trim().to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthChallenge {
@@ -54,11 +93,29 @@ fn default_expires() -> u64 {
     3600
 }
 
+impl AnonymousTokenResponse {
+    /// Returns the explicit [`UcwaAuth`] credential for this token response without guessing
+    /// from the token string prefix (real SfB 2019 OAuth Bearer tokens also start with `cwt=`).
+    pub fn auth(&self) -> UcwaAuth {
+        if self
+            .token_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("WebTicket"))
+        {
+            UcwaAuth::WebTicket(self.access_token.clone())
+        } else {
+            UcwaAuth::Bearer(self.access_token.clone())
+        }
+    }
+}
+
 /// Active UCWA 2.0 anonymous application session.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AnonymousSession {
     pub origin: String,
     pub access_token: String,
+    #[serde(default)]
+    pub auth_scheme: UcwaAuthScheme,
     pub expires_in_secs: u64,
     pub app_self_url: String,
     pub events_url: String,
@@ -75,6 +132,13 @@ pub struct AnonymousSession {
     pub media_url: Option<String>,
     pub self_identity: Option<String>,
     pub display_name: String,
+}
+
+impl AnonymousSession {
+    /// Returns the explicit [`UcwaAuth`] credential for this session.
+    pub fn auth(&self) -> UcwaAuth {
+        UcwaAuth::new(self.auth_scheme, self.access_token.clone())
+    }
 }
 
 impl std::fmt::Debug for AnonymousSession {
@@ -153,18 +217,7 @@ impl UcwaClient {
         conference_uri: &str,
         conference_key: Option<&str>,
     ) -> Result<AnonymousTokenResponse> {
-        // Enforce HTTPS for non-loopback token endpoints so conference keys are never sent in cleartext.
-        let parsed_token_url =
-            Url::parse(token_url).map_err(|e| SfbError::Ucwa(format!("invalid token URL: {e}")))?;
-        let is_loopback = matches!(
-            parsed_token_url.host_str(),
-            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
-        );
-        if parsed_token_url.scheme() != "https" && !is_loopback {
-            return Err(SfbError::Ucwa(
-                "refusing to transmit conference credentials over non-HTTPS token endpoint".into(),
-            ));
-        }
+        let parsed_token_url = ensure_https_or_loopback(token_url, "token")?;
 
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "urn:microsoft.rtc:anonmeeting"),
@@ -178,32 +231,35 @@ impl UcwaClient {
             .http
             .post(parsed_token_url)
             .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(std::time::Duration::from_secs(20))
             .form(&form)
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+        let status = resp.status();
+        let body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
+        if !status.is_success() {
             return Err(SfbError::Ucwa(format!(
-                "anonymous token request to {token_url} failed ({status}): {body}"
+                "anonymous token request to {token_url} failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
 
-        resp.json::<AnonymousTokenResponse>()
-            .await
+        serde_json::from_str::<AnonymousTokenResponse>(&body)
             .map_err(|e| SfbError::Ucwa(format!("invalid oauthtoken JSON response: {e}")))
     }
 
-    /// Step 3: create the UCWA 2.0 anonymous application (`POST /ucwa/oauth/v1/applications`).
+    /// Step 3: create the UCWA 2.0 anonymous application (`POST /ucwa/oauth/v1/applications` or
+    /// `/ucwa/v1/applications`).
     pub async fn create_application(
         &self,
         ucwa_public_url: &str,
         token: &AnonymousTokenResponse,
         display_name: &str,
     ) -> Result<AnonymousSession> {
-        let base = Url::parse(ucwa_public_url)?;
+        let base = ensure_https_or_loopback(ucwa_public_url, "UCWA applications")?;
         let origin = base.origin().ascii_serialization();
+        let auth = token.auth();
 
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -219,26 +275,24 @@ impl UcwaClient {
             culture: "en-US",
         };
 
-        let resp = self
-            .http
-            .post(ucwa_public_url)
-            .bearer_auth(&token.access_token)
+        let resp = auth
+            .apply(self.http.post(ucwa_public_url))
             .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(std::time::Duration::from_secs(20))
             .json(&payload)
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+        let status = resp.status();
+        let raw_body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
+        if !status.is_success() {
             return Err(SfbError::Ucwa(format!(
-                "create UCWA application failed ({status}): {body}"
+                "create UCWA application failed ({status}): {}",
+                truncate_error_excerpt(&raw_body)
             )));
         }
 
-        let body: Value = resp
-            .json()
-            .await
+        let body: Value = serde_json::from_str(&raw_body)
             .map_err(|e| SfbError::Ucwa(format!("invalid UCWA application JSON: {e}")))?;
 
         debug!(
@@ -270,12 +324,11 @@ impl UcwaClient {
                 json!(["Messaging", "Audio", "Video", "ApplicationSharing"]),
             );
             put_body.insert("videoBasedScreenSharing".into(), json!("Disabled"));
-            let put_resp = self
-                .http
-                .put(&comm_href)
-                .bearer_auth(&token.access_token)
+            let put_resp = auth
+                .apply(self.http.put(&comm_href))
                 .header(reqwest::header::ACCEPT, "application/json")
                 .header(reqwest::header::IF_MATCH, format!("\"{etag}\""))
+                .timeout(std::time::Duration::from_secs(15))
                 .json(&Value::Object(put_body))
                 .send()
                 .await;
@@ -285,8 +338,14 @@ impl UcwaClient {
                 }
                 Ok(r) => {
                     let st = r.status();
-                    let txt = r.text().await.unwrap_or_default();
-                    warn!(status = %st, body = %txt, "PUT communication supportedModalities returned non-2xx");
+                    let txt = read_response_text_limited(r, 16 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    warn!(
+                        status = %st,
+                        body = %truncate_error_excerpt(&txt),
+                        "PUT communication supportedModalities returned non-2xx"
+                    );
                 }
                 Err(e) => warn!(error = %e, "PUT communication supportedModalities failed"),
             }
@@ -343,6 +402,7 @@ impl UcwaClient {
         Ok(AnonymousSession {
             origin,
             access_token: token.access_token.clone(),
+            auth_scheme: auth.scheme(),
             expires_in_secs: token.expires_in,
             app_self_url,
             events_url,
@@ -366,7 +426,7 @@ impl UcwaClient {
     pub async fn join_online_meeting(
         &self,
         join_url: &str,
-        token: &str,
+        auth: &UcwaAuth,
         conference_uri: &str,
         display_name: &str,
     ) -> Result<()> {
@@ -377,20 +437,22 @@ impl UcwaClient {
             "importance": "Normal",
         });
 
-        let resp = self
-            .http
-            .post(join_url)
-            .bearer_auth(token)
+        let resp = auth
+            .apply(self.http.post(join_url))
             .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(std::time::Duration::from_secs(20))
             .json(&payload)
             .send()
             .await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_limited(resp, 32 * 1024)
+                .await
+                .unwrap_or_default();
             return Err(SfbError::Ucwa(format!(
-                "joinOnlineMeeting failed ({status}): {body}"
+                "joinOnlineMeeting failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
         Ok(())
@@ -398,18 +460,21 @@ impl UcwaClient {
 }
 
 pub fn parse_msrtcoauth_header(header_val: &str) -> Option<OAuthChallenge> {
-    if !header_val.contains("MsRtcOAuth") {
-        return None;
-    }
+    let idx = header_val.find("MsRtcOAuth")?;
+    let challenge_slice = &header_val[idx..];
     static HREF_RE: OnceLock<Regex> = OnceLock::new();
     static GRANT_RE: OnceLock<Regex> = OnceLock::new();
 
     let href_re = HREF_RE.get_or_init(|| Regex::new(r#"href="([^"]+)""#).unwrap());
     let grant_re = GRANT_RE.get_or_init(|| Regex::new(r#"grant_type="([^"]+)""#).unwrap());
 
-    let token_url = href_re.captures(header_val)?.get(1)?.as_str().to_string();
+    let token_url = href_re
+        .captures(challenge_slice)?
+        .get(1)?
+        .as_str()
+        .to_string();
     let grant_type = grant_re
-        .captures(header_val)
+        .captures(challenge_slice)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
         .unwrap_or_else(|| "urn:microsoft.rtc:anonmeeting".into());

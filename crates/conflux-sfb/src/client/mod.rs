@@ -10,7 +10,7 @@ use crate::media_negotiation::{
     MediaPolicies, MediaRelayAccessToken, SrtpKeyMaterial, build_application_sharing_sdp_offer,
 };
 use crate::meeting_url::MeetingUrl;
-use crate::ucwa::{AnonymousSession, OAuthChallenge, UcwaClient};
+use crate::ucwa::{AnonymousSession, OAuthChallenge, UcwaAuth, UcwaClient};
 use rand::Rng;
 use reqwest::Client;
 use std::sync::Arc;
@@ -51,29 +51,37 @@ impl SfbModerationHandle {
         &self,
         participant_id: &str,
         action: &str,
-    ) -> Result<(String, String)> {
+    ) -> Result<(String, UcwaAuth)> {
         let sess = self
             .session
             .read()
             .await
             .clone()
             .ok_or(SfbError::NotConnected)?;
-        let base = sess.app_self_url.trim_end_matches('/');
-        let pid = participant_id.trim_start_matches('/');
-        let url = if pid.starts_with("http://") || pid.starts_with("https://") {
-            format!("{}/{action}", pid.trim_end_matches('/'))
+        let trimmed = participant_id.trim();
+        let url = if trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with('/')
+        {
+            let target = format!("{}/{action}", trimmed.trim_end_matches('/'));
+            crate::ucwa::resolve_href(&sess.origin, &target).ok_or_else(|| {
+                SfbError::Ucwa(format!(
+                    "rejected cross-origin or invalid UCWA participant action URL for '{action}'"
+                ))
+            })?
         } else {
-            format!("{base}/communication/conversations/participants/{pid}/{action}")
+            let base = sess.app_self_url.trim_end_matches('/');
+            format!("{base}/communication/conversations/participants/{trimmed}/{action}")
         };
-        Ok((url, sess.access_token))
+        Ok((url, sess.auth()))
     }
 
     pub async fn mute_participant(&self, participant_id: &str, muted: bool) -> Result<()> {
         let action = if muted { "mute" } else { "unmute" };
-        let (url, token) = self
+        let (url, auth) = self
             .resolve_ucwa_participant_action(participant_id, action)
             .await?;
-        self.ucwa.post_organizer_action(&url, &token, action).await
+        self.ucwa.post_organizer_action(&url, &auth, action).await
     }
 
     pub async fn mute_all(&self) -> Result<()> {
@@ -88,40 +96,47 @@ impl SfbModerationHandle {
             sess.app_self_url.trim_end_matches('/')
         );
         self.ucwa
-            .post_organizer_action(&url, &sess.access_token, "muteAll")
+            .post_organizer_action(&url, &sess.auth(), "muteAll")
             .await
     }
 
     pub async fn admit_lobby_guest(&self, participant_id: &str, allow: bool) -> Result<()> {
         let action = if allow { "accept" } else { "reject" };
-        let (url, token) = self
+        let (url, auth) = self
             .resolve_ucwa_participant_action(participant_id, action)
             .await?;
-        self.ucwa.post_organizer_action(&url, &token, action).await
+        self.ucwa.post_organizer_action(&url, &auth, action).await
     }
 
     pub async fn eject_participant(&self, participant_id: &str) -> Result<()> {
-        let (url, token) = self
+        let (url, auth) = self
             .resolve_ucwa_participant_action(participant_id, "eject")
             .await?;
-        self.ucwa.post_organizer_action(&url, &token, "eject").await
+        self.ucwa.post_organizer_action(&url, &auth, "eject").await
     }
 
     pub async fn promote_participant(&self, participant_id: &str) -> Result<()> {
-        let (url, token) = self
+        let (url, auth) = self
             .resolve_ucwa_participant_action(participant_id, "promote")
             .await?;
         self.ucwa
-            .post_organizer_action(&url, &token, "promote")
+            .post_organizer_action(&url, &auth, "promote")
             .await
     }
+}
+
+#[derive(Debug, Clone)]
+enum CachedOAuthProbe {
+    NotProbed,
+    Challenge(OAuthChallenge),
+    Unavailable(String),
 }
 
 type CachedProbe = (
     String,
     std::time::Instant,
     JoinLauncherInfo,
-    Option<OAuthChallenge>,
+    CachedOAuthProbe,
 );
 
 /// High-level asynchronous Skype for Business 2019 anonymous meeting client.
@@ -159,9 +174,35 @@ impl MeetingClient {
         // `sec-ch-ua*`) to default UCWA requests: real Skype for Business Server 2019 enforces
         // `CsWebServiceConfiguration.CrossDomainAuthorizationList` whenever `X-Ms-Origin` is
         // present, returning HTTP 403 Forbidden before the 401 MsRtcOAuth challenge.
+        // Security redirect policy: forbid `https -> http` downgrades globally and block
+        // cross-origin redirects on authenticated UCWA/WebTicket endpoints so `X-MS-WebTicket`
+        // or POST credentials can never leak across origins.
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            if let Some(prev) = attempt.previous().last() {
+                if prev.scheme() == "https" && attempt.url().scheme() != "https" {
+                    return attempt.error("refusing https -> http redirect downgrade");
+                }
+                let prev_path = prev.path();
+                let is_api_path = prev_path.starts_with("/ucwa/")
+                    || prev_path.starts_with("/WebTicket/")
+                    || prev_path.starts_with("/webticket/");
+                if is_api_path && prev.origin() != attempt.url().origin() {
+                    return attempt
+                        .error("refusing cross-origin redirect on UCWA/WebTicket endpoint");
+                }
+            }
+            attempt.follow()
+        });
         let http = Client::builder()
             .http1_title_case_headers()
             .cookie_store(true)
+            .redirect(redirect_policy)
+            .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
+            .tcp_keepalive_interval(Some(std::time::Duration::from_secs(15)))
+            .tcp_keepalive_retries(Some(3))
             .user_agent(crate::launcher::WINDOWS_BROWSER_UA)
             .default_headers(default_headers)
             .connect_timeout(std::time::Duration::from_secs(15))
@@ -197,16 +238,20 @@ impl MeetingClient {
     pub async fn probe(&self, raw_url: &str) -> Result<ProbeReport> {
         let meeting_url = MeetingUrl::parse(raw_url)?;
         let launcher = fetch_join_launcher(&self.http, &meeting_url).await?;
-        let oauth_challenge = if let Some(ucwa_url) = launcher.ucwa_public_url.as_deref() {
-            self.ucwa.discover_oauth_challenge(ucwa_url).await.ok()
-        } else {
-            None
-        };
+        let (oauth_challenge, cached_oauth) =
+            if let Some(ucwa_url) = launcher.ucwa_public_url.as_deref() {
+                match self.ucwa.discover_oauth_challenge(ucwa_url).await {
+                    Ok(c) => (Some(c.clone()), CachedOAuthProbe::Challenge(c)),
+                    Err(e) => (None, CachedOAuthProbe::Unavailable(e.to_string())),
+                }
+            } else {
+                (None, CachedOAuthProbe::NotProbed)
+            };
         *self.last_probe.write().await = Some((
             meeting_url.launcher_url(),
             std::time::Instant::now(),
             launcher.clone(),
-            oauth_challenge.clone(),
+            cached_oauth,
         ));
         Ok(ProbeReport {
             meeting_url,
@@ -236,9 +281,12 @@ impl MeetingClient {
                 None
             }
         };
-        let (launcher, cached_challenge) = match cached {
+        let (launcher, cached_oauth) = match cached {
             Some((l, c)) => (l, c),
-            None => (fetch_join_launcher(&self.http, &meeting).await?, None),
+            None => (
+                fetch_join_launcher(&self.http, &meeting).await?,
+                CachedOAuthProbe::NotProbed,
+            ),
         };
 
         if !launcher.valid_meeting {
@@ -266,45 +314,121 @@ impl MeetingClient {
 
         self.set_state(MeetingState::Joining).await;
 
-        let challenge = match cached_challenge {
-            Some(c) => c,
-            None => self.ucwa.discover_oauth_challenge(&ucwa_public_url).await?,
+        let oauth_attempt: Result<AnonymousSession> = async {
+            let challenge = match cached_oauth {
+                CachedOAuthProbe::Challenge(c) => c,
+                CachedOAuthProbe::Unavailable(reason) => return Err(SfbError::Ucwa(reason)),
+                CachedOAuthProbe::NotProbed => {
+                    self.ucwa.discover_oauth_challenge(&ucwa_public_url).await?
+                }
+            };
+            info!(token_url = %challenge.token_url, "Discovered MsRtcOAuth anonymous token endpoint");
+
+            let token = self
+                .ucwa
+                .request_anonymous_token(
+                    &challenge.token_url,
+                    &conference_uri,
+                    launcher.conference_key.as_deref(),
+                )
+                .await?;
+            info!(
+                identity = ?token.ms_rtc_identity,
+                expires_in = token.expires_in,
+                "Acquired anonymous Bearer token"
+            );
+
+            self.ucwa
+                .create_application(&ucwa_public_url, &token, display_name)
+                .await
+        }
+        .await;
+
+        let session = match oauth_attempt {
+            Ok(sess) => sess,
+            Err(oauth_err) => {
+                // Only attempt SOAP WebTicket fallback for UCWA/auth rejections — not raw
+                // transport/DNS/TLS errors (which would double timeout latency).
+                if matches!(oauth_err, SfbError::Http(_)) {
+                    self.set_state(MeetingState::Disconnected).await;
+                    return Err(oauth_err);
+                }
+                // Hardened enterprise reverse proxies sometimes disable `/ucwa/oauth/*` externally
+                // while allowing SOAP WS-Trust WebTickets (`/WebTicket/WebTicketService.svc/Anon`)
+                // against `/ucwa/v1/applications`. Fall back automatically before failing.
+                let ucwa_v1_url = crate::ucwa::derive_ucwa_v1_url(
+                    launcher.ucwa_ext_url.as_deref(),
+                    &ucwa_public_url,
+                    &meeting.origin(),
+                );
+                warn!(
+                    error = %oauth_err,
+                    %ucwa_v1_url,
+                    "UCWA OAuth anonymous join failed; falling back to SOAP WebTicket /ucwa/v1/applications"
+                );
+                let fallback_res: Result<AnonymousSession> = async {
+                    let webticket_url = crate::ucwa::derive_webticket_anon_url(&ucwa_v1_url)?;
+                    let token = self
+                        .ucwa
+                        .request_anonymous_webticket(
+                            &webticket_url,
+                            &ucwa_v1_url,
+                            &conference_uri,
+                            launcher.conference_key.as_deref(),
+                        )
+                        .await?;
+                    info!(
+                        expires_in = token.expires_in,
+                        "Acquired anonymous Compressed Web Ticket (X-MS-WebTicket)"
+                    );
+                    self.ucwa
+                        .create_application(&ucwa_v1_url, &token, display_name)
+                        .await
+                }
+                .await;
+                match fallback_res {
+                    Ok(sess) => sess,
+                    Err(wt_err) => {
+                        warn!(
+                            error = %wt_err,
+                            "SOAP WebTicket /ucwa/v1/applications fallback also failed"
+                        );
+                        self.set_state(MeetingState::Disconnected).await;
+                        return Err(SfbError::Ucwa(format!(
+                            "{oauth_err}; SOAP WebTicket fallback also failed: {wt_err}"
+                        )));
+                    }
+                }
+            }
         };
-        info!(token_url = %challenge.token_url, "Discovered MsRtcOAuth anonymous token endpoint");
-
-        let token = self
-            .ucwa
-            .request_anonymous_token(
-                &challenge.token_url,
-                &conference_uri,
-                launcher.conference_key.as_deref(),
-            )
-            .await?;
-        info!(identity = ?token.ms_rtc_identity, expires_in = token.expires_in, "Acquired anonymous Bearer token");
-
-        let session = self
-            .ucwa
-            .create_application(&ucwa_public_url, &token, display_name)
-            .await?;
 
         *self.session.write().await = Some(session.clone());
+        let auth = session.auth();
         self.start_event_loop(
             session.origin.clone(),
             session.events_url.clone(),
-            session.access_token.clone(),
+            auth.clone(),
             session.display_name.clone(),
         );
 
         if let Some(join_url) = session.join_online_meeting_url.as_deref() {
             info!(%join_url, %conference_uri, "Invoking UCWA joinOnlineMeeting");
-            self.ucwa
-                .join_online_meeting(
-                    join_url,
-                    &session.access_token,
-                    &conference_uri,
-                    display_name,
-                )
-                .await?;
+            if let Err(e) = self
+                .ucwa
+                .join_online_meeting(join_url, &auth, &conference_uri, display_name)
+                .await
+            {
+                if let Some(h) = self.poll_task.take() {
+                    h.abort();
+                }
+                self.session.write().await.take();
+                let _ = self
+                    .ucwa
+                    .delete_application(&session.app_self_url, &auth)
+                    .await;
+                self.set_state(MeetingState::Disconnected).await;
+                return Err(e);
+            }
         }
 
         let cur_state = self.state.read().await.clone();
@@ -331,9 +455,9 @@ impl MeetingClient {
             guard.clone()
         };
         if let Some(s) = sess
-            && let Some(url) = s.set_is_typing_url
+            && let Some(url) = &s.set_is_typing_url
         {
-            let _ = self.ucwa.send_is_typing(&url, &s.access_token).await;
+            let _ = self.ucwa.send_is_typing(url, &s.auth()).await;
         }
         Ok(())
     }
@@ -346,13 +470,13 @@ impl MeetingClient {
             .await
             .clone()
             .ok_or(SfbError::NotConnected)?;
-        let send_url = sess.send_message_url.ok_or_else(|| {
+        let send_url = sess.send_message_url.as_deref().ok_or_else(|| {
             SfbError::Ucwa(
                 "messaging sendMessage link not yet available for this conference".into(),
             )
         })?;
         self.ucwa
-            .send_chat_plain(&send_url, &sess.access_token, text)
+            .send_chat_plain(send_url, &sess.auth(), text)
             .await
     }
 
@@ -405,12 +529,10 @@ impl MeetingClient {
             .await
             .clone()
             .ok_or(SfbError::NotConnected)?;
-        let url = sess.media_relay_token_url.ok_or_else(|| {
+        let url = sess.media_relay_token_url.as_deref().ok_or_else(|| {
             SfbError::MediaNegotiation("mediaRelayAccessToken link not advertised by server".into())
         })?;
-        self.ucwa
-            .fetch_media_relay_token(&url, &sess.access_token)
-            .await
+        self.ucwa.fetch_media_relay_token(url, &sess.auth()).await
     }
 
     /// Fetch UCWA `mediaPolicies` for this active session.
@@ -421,18 +543,16 @@ impl MeetingClient {
             .await
             .clone()
             .ok_or(SfbError::NotConnected)?;
-        let url = sess.media_policies_url.ok_or_else(|| {
+        let url = sess.media_policies_url.as_deref().ok_or_else(|| {
             SfbError::MediaNegotiation("mediaPolicies link not advertised by server".into())
         })?;
-        self.ucwa
-            .fetch_media_policies(&url, &sess.access_token)
-            .await
+        self.ucwa.fetch_media_policies(url, &sess.auth()).await
     }
 
     /// Sends a mid-call SDP renegotiation offer (`audioVideoSession/renegotiations`) to toggle
     /// outbound video (`a=sendrecv` <-> `a=recvonly`) cleanly without freezing remote participants.
     pub async fn renegotiate_audio_video(&self, sdp_offer: &str) -> Result<()> {
-        let (reneg_url, token) = {
+        let (reneg_url, auth) = {
             let guard = self.session.read().await;
             let sess = guard.as_ref().ok_or(SfbError::NotConnected)?;
             let url = sess.renegotiations_url.clone().ok_or_else(|| {
@@ -440,10 +560,10 @@ impl MeetingClient {
                     "audioVideoSession renegotiations URL not yet discovered".into(),
                 )
             })?;
-            (url, sess.access_token.clone())
+            (url, sess.auth())
         };
         self.ucwa
-            .renegotiate_audio_video(&reneg_url, &token, sdp_offer)
+            .renegotiate_audio_video(&reneg_url, &auth, sdp_offer)
             .await
     }
 
@@ -456,13 +576,13 @@ impl MeetingClient {
             .await
             .clone()
             .ok_or(SfbError::NotConnected)?;
-        let av_url = sess.add_audio_video_url.ok_or_else(|| {
+        let av_url = sess.add_audio_video_url.as_deref().ok_or_else(|| {
             SfbError::MediaNegotiation(
                 "addAudioVideo endpoint not yet advertised by conference".into(),
             )
         })?;
         self.ucwa
-            .add_audio_video(&av_url, &sess.access_token, sdp_offer)
+            .add_audio_video(av_url, &sess.auth(), sdp_offer)
             .await
     }
 
@@ -487,6 +607,7 @@ impl MeetingClient {
             .ok_or(SfbError::NotConnected)?;
         let as_url = sess
             .add_application_sharing_url
+            .clone()
             .or_else(|| {
                 sess.add_audio_video_url.as_ref().map(|u| {
                     u.replace("/audioVideoInvitations?", "/applicationSharingInvitations?")
@@ -539,7 +660,7 @@ impl MeetingClient {
             role,
         );
         self.ucwa
-            .add_application_sharing(&as_url, &sess.access_token, &sdp_offer)
+            .add_application_sharing(&as_url, &sess.auth(), &sdp_offer)
             .await?;
 
         Ok(AppSharingOffer {
@@ -555,7 +676,7 @@ impl MeetingClient {
 
     /// Terminates the active `applicationSharing` session (viewer or sharer).
     pub async fn stop_application_sharing(&self) -> Result<()> {
-        let (stop_url, token) = {
+        let (stop_url, auth) = {
             let guard = self.session.read().await;
             let sess = guard.as_ref().ok_or(SfbError::NotConnected)?;
             let url = sess.stop_application_sharing_url.clone().ok_or_else(|| {
@@ -563,9 +684,9 @@ impl MeetingClient {
                     "applicationSharing terminate endpoint not currently available".into(),
                 )
             })?;
-            (url, sess.access_token.clone())
+            (url, sess.auth())
         };
-        self.ucwa.stop_application_sharing(&stop_url, &token).await
+        self.ucwa.stop_application_sharing(&stop_url, &auth).await
     }
 
     /// Sends the post-ICE-connect `applicationSharingSession/renegotiations` SDP offer
@@ -578,7 +699,7 @@ impl MeetingClient {
         prflx_addr: Option<std::net::SocketAddr>,
         local_tcp_port: u16,
     ) -> Result<()> {
-        let (reneg_url, token) = {
+        let (reneg_url, auth) = {
             let guard = self.session.read().await;
             let sess = guard.as_ref().ok_or(SfbError::NotConnected)?;
             let url = sess.app_sharing_renegotiations_url.clone().ok_or_else(|| {
@@ -586,7 +707,7 @@ impl MeetingClient {
                     "applicationSharingSession renegotiations URL not yet discovered".into(),
                 )
             })?;
-            (url, sess.access_token.clone())
+            (url, sess.auth())
         };
         let prflx_ip = prflx_addr.map(|a| a.ip().to_string());
         let prflx = prflx_addr.map(|a| (prflx_ip.as_deref().unwrap(), a.port(), local_tcp_port));
@@ -603,7 +724,7 @@ impl MeetingClient {
             offer.role,
         );
         self.ucwa
-            .renegotiate_application_sharing(&reneg_url, &token, &sdp)
+            .renegotiate_application_sharing(&reneg_url, &auth, &sdp)
             .await
     }
 
@@ -619,13 +740,13 @@ impl MeetingClient {
             .await
             .clone()
             .ok_or(SfbError::NotConnected)?;
-        let media_url = sess.media_url.ok_or_else(|| {
+        let media_url = sess.media_url.as_deref().ok_or_else(|| {
             SfbError::MediaNegotiation("media negotiation endpoint not available".into())
         })?;
         self.ucwa
             .negotiate_media(
-                &media_url,
-                &sess.access_token,
+                media_url,
+                &sess.auth(),
                 &MediaNegotiationRequest {
                     modality,
                     sdp_offer,
@@ -647,7 +768,7 @@ impl MeetingClient {
         let had_session = if let Some(sess) = self.session.write().await.take() {
             let _ = self
                 .ucwa
-                .delete_application(&sess.app_self_url, &sess.access_token)
+                .delete_application(&sess.app_self_url, &sess.auth())
                 .await;
             true
         } else {

@@ -1,32 +1,92 @@
 use super::*;
 
+/// Initial UCWA `/events` long-poll timeout (seconds), matching the official SfB client (`ack=1`).
+pub const INITIAL_EVENTS_TIMEOUT_SECS: u64 = 180;
+/// Steady-state UCWA `/events` long-poll timeout (seconds), matching the official SfB client (`ack>=2`).
+pub const STEADY_EVENTS_TIMEOUT_SECS: u64 = 900;
+
+/// Appends standard UCWA 2.0 long-poll query parameters (`low=5&medium=5&timeout=<secs>`)
+/// to an `/events` URL while preserving existing query segments verbatim (avoiding re-encoding
+/// opaque server `key=` tokens). Replaces any pre-existing `timeout=` parameter cleanly.
+pub fn append_events_long_poll_params(events_url: &str, timeout_secs: u64) -> String {
+    let Ok(mut parsed) = Url::parse(events_url) else {
+        return events_url.to_string();
+    };
+    let raw_query = parsed.query().unwrap_or("");
+    let mut parts: Vec<String> = Vec::new();
+    let mut has_low = false;
+    let mut has_medium = false;
+    if !raw_query.is_empty() {
+        for seg in raw_query.split('&').filter(|s| !s.is_empty()) {
+            let key = seg.split('=').next().unwrap_or("");
+            if key.eq_ignore_ascii_case("timeout") {
+                continue;
+            }
+            if key.eq_ignore_ascii_case("low") {
+                has_low = true;
+            } else if key.eq_ignore_ascii_case("medium") {
+                has_medium = true;
+            }
+            parts.push(seg.to_string());
+        }
+    }
+    if !has_low {
+        parts.push("low=5".to_string());
+    }
+    if !has_medium {
+        parts.push("medium=5".to_string());
+    }
+    parts.push(format!("timeout={timeout_secs}"));
+    parsed.set_query(Some(&parts.join("&")));
+    parsed.to_string()
+}
+
 impl UcwaClient {
     pub async fn poll_events(
         &self,
         origin: &str,
         events_url: &str,
-        token: &str,
+        auth: &UcwaAuth,
         self_display_name: &str,
     ) -> Result<ParsedEventBatch> {
-        let resp = self
-            .http
-            .get(events_url)
-            .bearer_auth(token)
+        self.poll_events_with_timeout(
+            origin,
+            events_url,
+            auth,
+            self_display_name,
+            INITIAL_EVENTS_TIMEOUT_SECS,
+        )
+        .await
+    }
+
+    pub async fn poll_events_with_timeout(
+        &self,
+        origin: &str,
+        events_url: &str,
+        auth: &UcwaAuth,
+        self_display_name: &str,
+        timeout_secs: u64,
+    ) -> Result<ParsedEventBatch> {
+        let poll_url = append_events_long_poll_params(events_url, timeout_secs);
+        let resp = auth
+            .apply(self.http.get(&poll_url))
             .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(std::time::Duration::from_secs(
+                timeout_secs.saturating_add(30),
+            ))
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+        let status = resp.status();
+        let raw_body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
+        if !status.is_success() {
             return Err(SfbError::Ucwa(format!(
-                "UCWA event poll failed ({status}): {body}"
+                "UCWA event poll failed ({status}): {}",
+                truncate_error_excerpt(&raw_body)
             )));
         }
 
-        let body: Value = resp
-            .json()
-            .await
+        let body: Value = serde_json::from_str(&raw_body)
             .map_err(|e| SfbError::Ucwa(format!("invalid UCWA event batch JSON: {e}")))?;
 
         debug!(

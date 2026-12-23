@@ -267,7 +267,7 @@ pub enum CmsSessionState {
 }
 
 /// Events emitted by [`crate::CmsClient`] to higher layers (`conflux-core`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum CmsEvent {
     StateChanged(CmsSessionState),
     RemoteSdpAnswer {
@@ -302,4 +302,59 @@ pub enum CmsEvent {
         call_moved: bool,
         rejoined: bool,
     },
+}
+
+impl std::fmt::Debug for CmsEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StateChanged(s) => f.debug_tuple("StateChanged").field(s).finish(),
+            Self::RemoteSdpAnswer { sdp } => f
+                .debug_struct("RemoteSdpAnswer")
+                .field("sdp_len", &sdp.len())
+                .finish(),
+            Self::StreamsAdvertised { streams } => f
+                .debug_struct("StreamsAdvertised")
+                .field("streams", streams)
+                .finish(),
+            Self::ServerStreamSelection {
+                extended_video_active,
+            } => f
+                .debug_struct("ServerStreamSelection")
+                .field("extended_video_active", extended_video_active)
+                .finish(),
+            Self::ParticipantUpsert(p) => f.debug_tuple("ParticipantUpsert").field(p).finish(),
+            Self::ParticipantRemoved { guid } => f
+                .debug_struct("ParticipantRemoved")
+                .field("guid", guid)
+                .finish(),
+            Self::ChatMessage(m) => f.debug_tuple("ChatMessage").field(m).finish(),
+            Self::RemoteMediaBlocked {
+                audio_blocked,
+                video_blocked,
+                awaiting_activation,
+            } => f
+                .debug_struct("RemoteMediaBlocked")
+                .field("audio_blocked", audio_blocked)
+                .field("video_blocked", video_blocked)
+                .field("awaiting_activation", awaiting_activation)
+                .finish(),
+            Self::CallInfoUpdated(i) => f.debug_tuple("CallInfoUpdated").field(i).finish(),
+            Self::SessionEnded { reason } => f
+                .debug_struct("SessionEnded")
+                .field("reason", reason)
+                .finish(),
+            Self::CallMove { .. } => f
+                .debug_struct("CallMove")
+                .field("jwt", &"[REDACTED]")
+                .finish(),
+            Self::Reconnected {
+                call_moved,
+                rejoined,
+            } => f
+                .debug_struct("Reconnected")
+                .field("call_moved", call_moved)
+                .field("rejoined", rejoined)
+                .finish(),
+        }
+    }
 }

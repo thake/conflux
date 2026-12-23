@@ -49,8 +49,11 @@ a=ssrc-group:FID 4444 5555\r\n";
             .all(|c| c.username_fragment.as_deref() == Some("AbCd"))
     );
 
-    let prepared = prepare_cms_sdp_offer(raw_offer, 3);
+    let cname = generate_cms_cname();
+    let prepared = prepare_cms_sdp_offer(raw_offer, 3, &cname);
+    let prepared_reoffer = prepare_cms_sdp_offer(raw_offer, 4, &cname);
     assert!(prepared.contains("o=- 12345 3 IN IP4 127.0.0.1"));
+    assert!(prepared_reoffer.contains("o=- 12345 4 IN IP4 127.0.0.1"));
     assert!(!prepared.contains("str0m"));
     assert!(!prepared.contains("a=ssrc-group:FID"));
     assert!(!prepared.contains("a=msid:recv-stream"));
@@ -66,8 +69,17 @@ a=ssrc-group:FID 4444 5555\r\n";
         .lines()
         .filter_map(|l| l.split_once(" cname:").map(|(_, c)| c))
         .collect();
+    let reoffer_cnames: Vec<&str> = prepared_reoffer
+        .lines()
+        .filter_map(|l| l.split_once(" cname:").map(|(_, c)| c))
+        .collect();
     assert_eq!(cnames.len(), 2);
     assert_eq!(cnames[0], cnames[1], "audio and video must share one CNAME");
+    assert_eq!(cnames[0], cname);
+    assert_eq!(
+        reoffer_cnames, cnames,
+        "mid-call re-offers must preserve immutable RFC 3550 CNAME"
+    );
     assert_eq!(cnames[0].len(), 16);
     assert!(cnames[0].chars().all(|c| c.is_ascii_alphanumeric()));
     assert!(!prepared.contains("a=ssrc:3333"));

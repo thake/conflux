@@ -1,4 +1,6 @@
 use super::*;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
 pub(super) type WsStream =
@@ -8,18 +10,62 @@ pub(super) type WsStream =
 pub(super) const CMS_API_ACCEPT: &str = "application/json, text/plain, */*";
 /// Axios `Content-Type` header sent by Cisco Meeting Server Web Bridge 3 SPA on JSON `POST /api/*`.
 pub(super) const CMS_API_CONTENT_TYPE: &str = "application/json;charset=UTF-8";
+/// Hard cap on CMS REST response body reads (2 MiB).
+pub(super) const MAX_CMS_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-type CachedProbeEntry = (
-    String,
-    String,
-    std::time::Instant,
-    reqwest::Client,
-    Vec<(String, String)>,
-);
+struct CachedProbeEntry {
+    origin: String,
+    entry_hash: u64,
+    cached_at: std::time::Instant,
+    http: reqwest::Client,
+    cookies: Vec<(String, String)>,
+}
 
-fn probe_cache() -> &'static std::sync::Mutex<Option<CachedProbeEntry>> {
-    static CACHE: OnceLock<std::sync::Mutex<Option<CachedProbeEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+fn probe_cache() -> &'static std::sync::Mutex<Vec<CachedProbeEntry>> {
+    static CACHE: OnceLock<std::sync::Mutex<Vec<CachedProbeEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn hash_entry_path(entry_path: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    entry_path.hash(&mut h);
+    h.finish()
+}
+
+pub(super) fn ensure_https_or_loopback(origin: &str) -> Result<()> {
+    let parsed = url::Url::parse(origin)
+        .map_err(|e| CmsError::InvalidUrl(format!("invalid CMS origin: {e}")))?;
+    let host = parsed.host_str().unwrap_or("");
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]";
+    if parsed.scheme() != "https" && !is_loopback {
+        return Err(CmsError::InvalidUrl(
+            "refusing to transmit CMS credentials or JWT over non-HTTPS origin".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn read_cms_text_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String> {
+    let mut buf = Vec::with_capacity(4096);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| CmsError::Http(format!("reading CMS response body failed: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CmsError::Http(format!(
+                "CMS HTTP response exceeded {max_bytes}-byte safety limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 pub(super) fn cache_probed_session(
@@ -28,13 +74,22 @@ pub(super) fn cache_probed_session(
     cookies: Vec<(String, String)>,
 ) {
     if let Ok(mut guard) = probe_cache().lock() {
-        *guard = Some((
-            parsed.origin.clone(),
-            parsed.entry_path.clone(),
-            std::time::Instant::now(),
+        let now = std::time::Instant::now();
+        let entry_hash = hash_entry_path(&parsed.entry_path);
+        guard.retain(|e| {
+            now.duration_since(e.cached_at) < Duration::from_secs(30)
+                && !(e.origin == parsed.origin && e.entry_hash == entry_hash)
+        });
+        if guard.len() >= 4 {
+            guard.remove(0);
+        }
+        guard.push(CachedProbeEntry {
+            origin: parsed.origin.clone(),
+            entry_hash,
+            cached_at: now,
             http,
             cookies,
-        ));
+        });
     }
 }
 
@@ -42,20 +97,19 @@ pub(super) fn take_cached_probe_session(
     parsed: &CmsMeetingUrl,
 ) -> Option<(reqwest::Client, Vec<(String, String)>)> {
     let mut guard = probe_cache().lock().ok()?;
-    let matches = guard.as_ref().is_some_and(|(orig, path, at, _, _)| {
-        orig == &parsed.origin
-            && path == &parsed.entry_path
-            && at.elapsed() < Duration::from_secs(30)
-    });
-    if matches {
-        guard.take().map(|(_, _, _, http, jar)| (http, jar))
-    } else {
-        None
-    }
+    let now = std::time::Instant::now();
+    guard.retain(|e| now.duration_since(e.cached_at) < Duration::from_secs(30));
+    let entry_hash = hash_entry_path(&parsed.entry_path);
+    let pos = guard
+        .iter()
+        .position(|e| e.origin == parsed.origin && e.entry_hash == entry_hash)?;
+    let item = guard.remove(pos);
+    Some((item.http, item.cookies))
 }
 
 /// Parses `Set-Cookie` headers into an ordered `(name, value)` jar, overwriting existing names
-/// in-place so rotated cookies like `CMSINITIAL` are never duplicated on `/websockify/`.
+/// in-place so rotated cookies like `CMSINITIAL` are never duplicated on `/websockify/`, and
+/// removing cookies cleared via `Max-Age=0` or an empty value.
 pub(super) fn merge_set_cookies(
     jar: &mut Vec<(String, String)>,
     headers: &reqwest::header::HeaderMap,
@@ -64,7 +118,8 @@ pub(super) fn merge_set_cookies(
         let Ok(raw) = val.to_str() else {
             continue;
         };
-        let Some(first) = raw.split(';').next().map(str::trim) else {
+        let mut attrs = raw.split(';').map(str::trim);
+        let Some(first) = attrs.next() else {
             continue;
         };
         let Some((name, value)) = first.split_once('=') else {
@@ -80,7 +135,16 @@ pub(super) fn merge_set_cookies(
         {
             continue;
         }
-        if let Some((_, existing_val)) = jar.iter_mut().find(|(k, _)| k == name) {
+        let expired = value.is_empty()
+            || attrs.any(|a| {
+                a.split_once('=').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("max-age")
+                        && v.trim().parse::<i64>().is_ok_and(|n| n <= 0)
+                })
+            });
+        if expired {
+            jar.retain(|(k, _)| k != name);
+        } else if let Some((_, existing_val)) = jar.iter_mut().find(|(k, _)| k == name) {
             *existing_val = value.to_string();
         } else {
             jar.push((name.to_string(), value.to_string()));
@@ -119,9 +183,27 @@ pub(super) fn build_http_client() -> Result<reqwest::Client> {
         "sec-ch-ua-platform",
         reqwest::header::HeaderValue::from_static(conflux_common::BROWSER_SEC_CH_UA_PLATFORM_LINUX),
     );
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        if let Some(prev) = attempt.previous().last() {
+            if prev.scheme() == "https" && attempt.url().scheme() != "https" {
+                return attempt.error("refusing https -> http redirect downgrade");
+            }
+            if prev.path().starts_with("/api/") && prev.origin() != attempt.url().origin() {
+                return attempt.error("refusing cross-origin redirect on CMS /api/ endpoint");
+            }
+        }
+        attempt.follow()
+    });
     reqwest::Client::builder()
         .http1_title_case_headers()
         .cookie_store(true)
+        .redirect(redirect_policy)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .default_headers(default_headers)
         .user_agent(conflux_common::BROWSER_USER_AGENT)
         .build()
@@ -160,6 +242,7 @@ pub(super) async fn post_client_audit_log(
     http: &reqwest::Client,
     origin: &str,
     message: &str,
+    timeout: Duration,
 ) -> Option<reqwest::header::HeaderMap> {
     #[derive(Serialize)]
     struct AuditLogBody<'a> {
@@ -181,7 +264,7 @@ pub(super) async fn post_client_audit_log(
         .header("Sec-Fetch-Site", "same-origin")
         .header("Sec-Fetch-Mode", "cors")
         .header("Sec-Fetch-Dest", "empty")
-        .timeout(Duration::from_secs(4))
+        .timeout(timeout)
         .body(body)
         .send()
         .await
@@ -389,6 +472,7 @@ pub(super) async fn perform_http_join(
         &format!(
             "Session: {session_uuid} : Participant {effective_name} performed action of join call"
         ),
+        Duration::from_secs(3),
     )
     .await
     {
@@ -437,10 +521,10 @@ pub(super) async fn perform_http_join(
 
     let status = join_resp.status();
     merge_set_cookies(&mut cookie_jar, join_resp.headers());
+    let join_text = read_cms_text_limited(join_resp, MAX_CMS_BODY_BYTES).await?;
 
     if !status.is_success() {
-        let err_body = join_resp.text().await.unwrap_or_default();
-        let detail = extract_error_detail(&err_body);
+        let detail = extract_error_detail(&join_text);
         return Err(match status.as_u16() {
             401 => CmsError::Unauthorized(detail),
             403 => CmsError::Forbidden(detail),
@@ -449,9 +533,7 @@ pub(super) async fn perform_http_join(
         });
     }
 
-    let join_data: CmsJoinResponse = join_resp
-        .json()
-        .await
+    let join_data: CmsJoinResponse = serde_json::from_str(&join_text)
         .map_err(|e| CmsError::Protocol(format!("invalid /api/join JSON response: {e}")))?;
 
     if join_data.jwt.trim().is_empty() {
@@ -493,6 +575,7 @@ pub(super) struct WsSessionParams {
     pub(super) initial_jwt: String,
     pub(super) claims: Arc<RwLock<CmsJwtClaims>>,
     pub(super) turn_servers: Arc<RwLock<Vec<CmsTurnServer>>>,
+    pub(super) last_media_status: Arc<Mutex<Option<(bool, bool, bool)>>>,
     pub(super) outbound_rx: mpsc::Receiver<OutboundCmd>,
     pub(super) events_tx: broadcast::Sender<CmsEvent>,
     pub(super) locally_closed: Arc<AtomicBool>,
@@ -510,6 +593,7 @@ pub(super) async fn run_ws_session(params: WsSessionParams) {
         initial_jwt: mut current_jwt,
         claims,
         turn_servers,
+        last_media_status,
         mut outbound_rx,
         events_tx,
         locally_closed,
@@ -747,6 +831,8 @@ pub(super) async fn run_ws_session(params: WsSessionParams) {
         if let Some(new_ws) = reconnected {
             ws = new_ws;
             reconnect_attempt = 0;
+            // Clear cached mute state so post-reconnect `set_media_status()` always re-syncs with CMS.
+            *last_media_status.lock().await = None;
             let _ = events_tx.send(CmsEvent::Reconnected {
                 call_moved,
                 rejoined,

@@ -1,38 +1,72 @@
 use super::*;
 
-/// Extracts `a=candidate:...` lines from a raw `str0m` SDP offer grouped by m-line
-/// (`0`, then `1`, then `2`) with `usernameFragment` populated from `a=ice-ufrag:`
-/// (matching Chrome's `RTCIceCandidate.toJSON()` payload on CMS Web Bridge 3).
-pub(super) fn extract_cms_candidates(sdp: &str, mids: &[Option<&str>]) -> Vec<CmsIceCandidate> {
-    let mut raw_cands: Vec<String> = Vec::new();
-    let mut ufrag: Option<String> = None;
-    for line in sdp.lines() {
-        let trimmed = line.trim();
-        if ufrag.is_none()
-            && let Some(u) = trimmed.strip_prefix("a=ice-ufrag:")
+/// Extracts `a=candidate:...` lines per `m=` section from a raw `str0m` SDP offer, grouped by
+/// actual `sdpMLineIndex` (`0`, `1`, `2`, ...) with per-section `a=mid:` and `a=ice-ufrag:`
+/// (`usernameFragment`), falling back to session-level ufrag and m-line 0 bundled candidates
+/// when `str0m` only emits candidates in the primary BUNDLE section.
+pub(super) fn extract_cms_candidates(
+    sdp: &str,
+    fallback_mids: &[Option<&str>],
+) -> Vec<CmsIceCandidate> {
+    let mut session_ufrag: Option<String> = None;
+    let mut sections: Vec<(Option<String>, Option<String>, Vec<String>)> = Vec::new();
+    for line in sdp.lines().map(str::trim) {
+        if line.starts_with("m=") {
+            sections.push((None, None, Vec::new()));
+            continue;
+        }
+        if let Some((sec_mid, sec_ufrag, sec_cands)) = sections.last_mut() {
+            if let Some(m) = line.strip_prefix("a=mid:")
+                && !m.is_empty()
+            {
+                *sec_mid = Some(m.to_string());
+            } else if let Some(u) = line.strip_prefix("a=ice-ufrag:")
+                && !u.is_empty()
+            {
+                *sec_ufrag = Some(u.to_string());
+            } else if let Some(cand) = line.strip_prefix("a=candidate:") {
+                let formatted = format!("candidate:{cand}");
+                if !sec_cands.contains(&formatted) {
+                    sec_cands.push(formatted);
+                }
+            }
+        } else if let Some(u) = line.strip_prefix("a=ice-ufrag:")
             && !u.is_empty()
         {
-            ufrag = Some(u.to_string());
-        }
-        if let Some(cand) = trimmed.strip_prefix("a=candidate:") {
-            let formatted = format!("candidate:{cand}");
-            if !raw_cands.contains(&formatted) {
-                raw_cands.push(formatted);
-            }
+            session_ufrag = Some(u.to_string());
         }
     }
-    // Group candidates by m-line (0, then 1, then 2) matching Chrome's CMS Web Bridge 3 offer.
+
+    let primary_cands: Vec<String> = sections
+        .iter()
+        .find(|(_, _, c)| !c.is_empty())
+        .map(|(_, _, c)| c.clone())
+        .unwrap_or_default();
+    let fallback_ufrag = session_ufrag.or_else(|| sections.iter().find_map(|(_, u, _)| u.clone()));
+
     let mut out = Vec::new();
-    for (idx, maybe_mid) in mids.iter().enumerate() {
-        if let Some(mid) = maybe_mid {
-            for cand in &raw_cands {
-                out.push(CmsIceCandidate {
-                    candidate: cand.clone(),
-                    sdp_mid: Some((*mid).to_string()),
-                    sdp_mline_index: Some(idx as u16),
-                    username_fragment: ufrag.clone(),
-                });
-            }
+    for (idx, (sec_mid, sec_ufrag, sec_cands)) in sections.into_iter().enumerate() {
+        let mid = sec_mid.or_else(|| {
+            fallback_mids
+                .get(idx)
+                .and_then(|opt| opt.map(ToString::to_string))
+        });
+        let Some(mid) = mid else {
+            continue;
+        };
+        let ufrag = sec_ufrag.or_else(|| fallback_ufrag.clone());
+        let cands = if sec_cands.is_empty() {
+            &primary_cands
+        } else {
+            &sec_cands
+        };
+        for cand in cands {
+            out.push(CmsIceCandidate {
+                candidate: cand.clone(),
+                sdp_mid: Some(mid.clone()),
+                sdp_mline_index: Some(idx as u16),
+                username_fragment: ufrag.clone(),
+            });
         }
     }
     out
@@ -116,15 +150,7 @@ pub(super) async fn establish_cms_webrtc_peer(
             });
         }
     }
-    if !stun_servers.is_empty()
-        && let Ok(addrs) = tokio::net::lookup_host("stun.cloudflare.com:3478").await
-    {
-        for a in addrs {
-            if a.is_ipv4() && !stun_servers.contains(&a) {
-                stun_servers.push(a);
-            }
-        }
-    }
+    // Rely exclusively on CMS-advertised STUN/TURN servers (no third-party STUN leaks on private networks).
 
     let screen_dir = if sharing_active {
         WebRtcDirection::SendOnly
@@ -183,7 +209,8 @@ pub(super) async fn establish_cms_webrtc_peer(
         video_stream_identifier: video_mid.clone(),
     });
 
-    // Extract ICE candidates + usernameFragment BEFORE stripping inline `a=candidate:` from offer SDP.
+    // Extract ICE candidates + per-m-line usernameFragment BEFORE stripping inline `a=candidate:` from offer SDP.
+    let shared_cname = generate_cms_cname();
     let candidates = extract_cms_candidates(
         &offer_sdp,
         &[
@@ -192,7 +219,7 @@ pub(super) async fn establish_cms_webrtc_peer(
             screen_mid.as_deref(),
         ],
     );
-    let offer_sdp = prepare_cms_sdp_offer(&offer_sdp, 2);
+    let offer_sdp = prepare_cms_sdp_offer(&offer_sdp, 2, &shared_cname);
 
     // Match Chrome SPA: initial pre-offer status sends `extendedAudioMuted: false`,
     // transitioning to `true` after SDP answer negotiation.
@@ -312,6 +339,7 @@ pub(super) async fn establish_cms_webrtc_peer(
         audio_mid,
         video_mid,
         screen_mid,
+        shared_cname,
         offer_version: 2,
         inbound_task,
         ice_disconnected_since: None,

@@ -104,7 +104,7 @@ pub struct CmsClient {
     claims: Arc<RwLock<CmsJwtClaims>>,
     turn_servers: Arc<RwLock<Vec<CmsTurnServer>>>,
     next_request_id: AtomicU64,
-    last_media_status: Mutex<Option<(bool, bool, bool)>>,
+    last_media_status: Arc<Mutex<Option<(bool, bool, bool)>>>,
     outbound_tx: mpsc::Sender<OutboundCmd>,
     events_tx: broadcast::Sender<CmsEvent>,
     locally_closed: Arc<AtomicBool>,
@@ -116,6 +116,7 @@ impl CmsClient {
     /// `GET /api/configuration`) without joining a call.
     pub async fn probe(raw_url: &str) -> Result<CmsProbeInfo> {
         let parsed = CmsMeetingUrl::parse(raw_url)?;
+        ensure_https_or_loopback(&parsed.origin)?;
         let http = build_http_client()?;
         // Prime `CMSINITIAL` cookie via meeting landing document navigation first (matching SPA).
         let mut cookie_jar = prime_landing_cookie(&http, &parsed).await;
@@ -133,9 +134,6 @@ impl CmsClient {
             .await
             .map_err(|e| CmsError::Http(format!("GET {cfg_url} failed: {e}")))?;
 
-        merge_set_cookies(&mut cookie_jar, resp.headers());
-        cache_probed_session(&parsed, http.clone(), cookie_jar);
-
         if !resp.status().is_success() {
             return Err(CmsError::Http(format!(
                 "GET {cfg_url} returned HTTP {}",
@@ -143,10 +141,10 @@ impl CmsClient {
             )));
         }
 
-        let raw_text = resp
-            .text()
-            .await
-            .map_err(|e| CmsError::Http(format!("reading /api/configuration failed: {e}")))?;
+        merge_set_cookies(&mut cookie_jar, resp.headers());
+        cache_probed_session(&parsed, http.clone(), cookie_jar);
+
+        let raw_text = read_cms_text_limited(resp, MAX_CMS_BODY_BYTES).await?;
 
         let cfg = decode_configuration(&raw_text).unwrap_or_default();
         Ok(CmsProbeInfo {
@@ -165,6 +163,7 @@ impl CmsClient {
         display_name: &str,
     ) -> Result<(Self, broadcast::Receiver<CmsEvent>)> {
         let parsed = CmsMeetingUrl::parse(raw_url)?;
+        ensure_https_or_loopback(&parsed.origin)?;
         let (http, cached_cookies) = match take_cached_probe_session(&parsed) {
             Some((cached_http, jar)) => (cached_http, Some(jar)),
             None => (build_http_client()?, None),
@@ -200,6 +199,7 @@ impl CmsClient {
         let locally_closed = Arc::new(AtomicBool::new(false));
         let claims_arc = Arc::new(RwLock::new(claims));
         let turn_servers_arc = Arc::new(RwLock::new(join_data.turn_servers));
+        let last_media_status = Arc::new(Mutex::new(None));
 
         // Step 3: Open initial WebSocket & authenticate synchronously so join() fails fast on auth error.
         let ws_url = parsed.ws_url();
@@ -219,6 +219,7 @@ impl CmsClient {
             initial_jwt: join_data.jwt,
             claims: Arc::clone(&claims_arc),
             turn_servers: Arc::clone(&turn_servers_arc),
+            last_media_status: Arc::clone(&last_media_status),
             outbound_rx,
             events_tx: events_tx.clone(),
             locally_closed: Arc::clone(&locally_closed),
@@ -232,7 +233,7 @@ impl CmsClient {
             claims: claims_arc,
             turn_servers: turn_servers_arc,
             next_request_id: AtomicU64::new(2),
-            last_media_status: Mutex::new(None),
+            last_media_status,
             outbound_tx,
             events_tx,
             locally_closed,
@@ -325,6 +326,7 @@ impl CmsClient {
     }
 
     /// Sends media mute state (`POST /api/call/status`), skipping redundant identical updates.
+    /// Serializes updates under `last_media_status` so concurrent toggles cannot race out of order.
     pub async fn set_media_status(
         &self,
         audio_muted: bool,
@@ -332,11 +334,9 @@ impl CmsClient {
         extended_audio_muted: bool,
     ) -> Result<()> {
         let next_state = (audio_muted, video_muted, extended_audio_muted);
-        {
-            let guard = self.last_media_status.lock().await;
-            if *guard == Some(next_state) {
-                return Ok(());
-            }
+        let mut guard = self.last_media_status.lock().await;
+        if *guard == Some(next_state) {
+            return Ok(());
         }
         let body = CmsMediaStatusRequest {
             audio_muted,
@@ -345,7 +345,7 @@ impl CmsClient {
         };
         self.send_rpc_typed("POST", "/api/call/status", Some(&body))
             .await?;
-        *self.last_media_status.lock().await = Some(next_state);
+        *guard = Some(next_state);
         Ok(())
     }
 
@@ -424,11 +424,11 @@ impl CmsClient {
     pub async fn leave(&self) -> Result<()> {
         self.locally_closed.store(true, Ordering::SeqCst);
         let _ = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(2),
             self.send_rpc("POST", "/api/call/session/end", None),
         )
         .await;
-        // Post clientAuditLog leave event matching Cisco Web Bridge 3 SPA (best-effort).
+        // Post clientAuditLog leave event matching Cisco Web Bridge 3 SPA (best-effort, short cap).
         let guid = self.self_participant_guid().await;
         let who = if guid.is_empty() {
             self.display_name.clone()
@@ -442,15 +442,17 @@ impl CmsClient {
                 "Session: {} : Participant {who} performed action of leave call",
                 self.session_uuid
             ),
+            Duration::from_millis(1500),
         )
         .await;
         // Send a clean RFC 6455 empty Close frame (matching browser `ws.close()` -> code 1005).
         let (close_tx, close_rx) = oneshot::channel();
-        if self
-            .outbound_tx
-            .send(OutboundCmd::Close(close_tx))
-            .await
-            .is_ok()
+        if tokio::time::timeout(
+            Duration::from_millis(400),
+            self.outbound_tx.send(OutboundCmd::Close(close_tx)),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok())
         {
             let _ = tokio::time::timeout(Duration::from_millis(500), close_rx).await;
         }

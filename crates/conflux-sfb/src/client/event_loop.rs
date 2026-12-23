@@ -5,7 +5,7 @@ impl MeetingClient {
         &mut self,
         origin: String,
         mut next_url: String,
-        token: String,
+        auth: UcwaAuth,
         display_name: String,
     ) {
         if let Some(handle) = self.poll_task.take() {
@@ -20,12 +20,28 @@ impl MeetingClient {
         self.poll_task = Some(tokio::spawn(async move {
             let mut messaging_requested = false;
             let mut consecutive_errors: u32 = 0;
+            let mut poll_count: u64 = 0;
+            let mut child_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
             loop {
+                // Reap any completed participantVideo child tasks so JoinSet never grows unboundedly.
+                while child_tasks.try_join_next().is_some() {}
+                let timeout_secs = if poll_count == 0 {
+                    crate::ucwa::INITIAL_EVENTS_TIMEOUT_SECS
+                } else {
+                    crate::ucwa::STEADY_EVENTS_TIMEOUT_SECS
+                };
                 match ucwa
-                    .poll_events(&origin, &next_url, &token, &display_name)
+                    .poll_events_with_timeout(
+                        &origin,
+                        &next_url,
+                        &auth,
+                        &display_name,
+                        timeout_secs,
+                    )
                     .await
                 {
                     Ok(batch) => {
+                        poll_count = poll_count.saturating_add(1);
                         if consecutive_errors > 0 {
                             info!(
                                 prior_errors = consecutive_errors,
@@ -49,7 +65,7 @@ impl MeetingClient {
                         next_url = batch.next_events_url;
 
                         if let Some(avs_url) = batch.discovered_audio_video_session_url
-                            && let Ok(avs_json) = ucwa.fetch_resource(&avs_url, &token).await
+                            && let Ok(avs_json) = ucwa.fetch_resource(&avs_url, &auth).await
                         {
                             info!(
                                 state =
@@ -73,7 +89,7 @@ impl MeetingClient {
                             && !messaging_requested
                         {
                             messaging_requested = true;
-                            if let Err(e) = ucwa.add_messaging(&add_msg_url, &token).await {
+                            if let Err(e) = ucwa.add_messaging(&add_msg_url, &auth).await {
                                 warn!(error = %e, "addMessaging request failed");
                             }
                         }
@@ -87,7 +103,7 @@ impl MeetingClient {
                                     .unwrap_or(false)
                             };
                             if need_fetch
-                                && let Ok(as_json) = ucwa.fetch_resource(&as_url, &token).await
+                                && let Ok(as_json) = ucwa.fetch_resource(&as_url, &auth).await
                                 && let Some(href) = as_json
                                     .pointer("/_links/addScreenViewing/href")
                                     .or_else(|| {
@@ -105,7 +121,7 @@ impl MeetingClient {
                         }
 
                         if let Some(ass_url) = batch.discovered_application_sharing_session_url
-                            && let Ok(ass_json) = ucwa.fetch_resource(&ass_url, &token).await
+                            && let Ok(ass_json) = ucwa.fetch_resource(&ass_url, &auth).await
                         {
                             info!(
                                 state =
@@ -216,14 +232,14 @@ impl MeetingClient {
                                         if let Some(url) = crate::ucwa::resolve_href(&origin, &href)
                                         {
                                             let ucwa_c = ucwa.clone();
-                                            let tok = token.clone();
+                                            let auth_c = auth.clone();
                                             let tx_c = events_tx.clone();
                                             let parts_c = Arc::clone(&participants);
                                             let fallback_name =
                                                 display_name.clone().or(existing_name);
-                                            tokio::spawn(async move {
+                                            child_tasks.spawn(async move {
                                                 if let Ok(v) =
-                                                    ucwa_c.fetch_resource(&url, &tok).await
+                                                    ucwa_c.fetch_resource(&url, &auth_c).await
                                                 {
                                                     let msi = v
                                                         .get("sourceId")
@@ -251,7 +267,7 @@ impl MeetingClient {
                                                         .and_then(|s| s.as_str())
                                                         .map(str::to_string)
                                                         .or(fallback_name);
-                                                    info!(%url, ?msi, %dir, ?title, body = %v, "Fetched UCWA participantVideo resource");
+                                                    info!(?msi, %dir, "Fetched UCWA participantVideo resource");
                                                     if let Some(msi_val) = msi {
                                                         if let Some(p) = parts_c
                                                             .write()
@@ -293,7 +309,9 @@ impl MeetingClient {
                     Err(e) => {
                         consecutive_errors = consecutive_errors.saturating_add(1);
                         let msg = e.to_string();
-                        let fatal_session = msg.contains("401") || msg.contains("404");
+                        let fatal_session = msg.contains("failed (401 ")
+                            || msg.contains("failed (403 ")
+                            || msg.contains("failed (404 ");
                         warn!(
                             error = %msg,
                             attempt = consecutive_errors,

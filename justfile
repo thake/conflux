@@ -44,6 +44,7 @@ test-parity:
     cargo test -p conflux-matrix --lib matrix_client_aligns_guest_identity_headers_call_member_schema_and_sync_with_element_call
     cargo test -p conflux-cms --lib cms_client_aligns_http_ws_headers_key_order_cookie_priming_and_close_frame_with_chrome
     cargo test -p conflux-sfb --lib sfb_client_aligns_launcher_and_ucwa_headers_caches_probe_and_avoids_brand_leaks
+    cargo test -p conflux-sfb --lib sfb_client_falls_back_to_soap_webticket_ucwa_v1_when_oauth_is_blocked_with_403
     cargo test -p conflux-core --lib livekit_simulcast_publish_offers_vp8_first_matching_add_track_codec
     cargo test -p conflux-core --lib prepares_cms_sdp_offer_single_ssrc_and_reoffer_version
 

@@ -4,7 +4,7 @@ impl UcwaClient {
     pub async fn add_audio_video(
         &self,
         add_av_url: &str,
-        token: &str,
+        auth: &UcwaAuth,
         sdp_offer: &str,
     ) -> Result<()> {
         let sdp_b64 = B64.encode(sdp_offer.as_bytes());
@@ -17,19 +17,20 @@ impl UcwaClient {
                 }
             }
         });
-        let resp = self
-            .http
-            .post(add_av_url)
-            .bearer_auth(token)
+        let resp = auth
+            .apply(self.http.post(add_av_url))
             .header(reqwest::header::ACCEPT, "application/json")
             .json(&payload)
             .send()
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_limited(resp, 32 * 1024)
+                .await
+                .unwrap_or_default();
             return Err(SfbError::MediaNegotiation(format!(
-                "addAudioVideo failed ({status}): {body}"
+                "addAudioVideo failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
         info!("Sent UCWA addAudioVideo invitation with SDES-SRTP SDP offer");
@@ -41,7 +42,7 @@ impl UcwaClient {
     pub async fn renegotiate_audio_video(
         &self,
         renegotiations_url: &str,
-        token: &str,
+        auth: &UcwaAuth,
         sdp_offer: &str,
     ) -> Result<()> {
         let sep = if renegotiations_url.contains('?') {
@@ -50,10 +51,8 @@ impl UcwaClient {
             '?'
         };
         let url = format!("{renegotiations_url}{sep}operationId={}", Uuid::new_v4());
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+        let resp = auth
+            .apply(self.http.post(&url))
             .header(reqwest::header::ACCEPT, "application/json")
             .header(reqwest::header::CONTENT_TYPE, "application/sdp")
             .body(sdp_offer.to_string())
@@ -61,9 +60,12 @@ impl UcwaClient {
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_limited(resp, 32 * 1024)
+                .await
+                .unwrap_or_default();
             return Err(SfbError::MediaNegotiation(format!(
-                "audioVideo renegotiation failed ({status}): {body}"
+                "audioVideo renegotiation failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
         info!(url = %url, "Sent UCWA audioVideoSession renegotiation SDP offer");
@@ -75,7 +77,7 @@ impl UcwaClient {
     pub async fn add_application_sharing(
         &self,
         add_as_url: &str,
-        token: &str,
+        auth: &UcwaAuth,
         sdp_offer: &str,
     ) -> Result<()> {
         let sdp_b64 = B64.encode(sdp_offer.as_bytes());
@@ -88,19 +90,20 @@ impl UcwaClient {
                 }
             }
         });
-        let resp = self
-            .http
-            .post(add_as_url)
-            .bearer_auth(token)
+        let resp = auth
+            .apply(self.http.post(add_as_url))
             .header(reqwest::header::ACCEPT, "application/json")
             .json(&payload)
             .send()
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_limited(resp, 32 * 1024)
+                .await
+                .unwrap_or_default();
             return Err(SfbError::MediaNegotiation(format!(
-                "addApplicationSharing failed ({status}): {body}"
+                "addApplicationSharing failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
         info!("Sent UCWA addApplicationSharing invitation (viewer SDP offer)");
@@ -112,7 +115,7 @@ impl UcwaClient {
     pub async fn renegotiate_application_sharing(
         &self,
         renegotiations_url: &str,
-        token: &str,
+        auth: &UcwaAuth,
         sdp_offer: &str,
     ) -> Result<()> {
         let sep = if renegotiations_url.contains('?') {
@@ -121,10 +124,8 @@ impl UcwaClient {
             '?'
         };
         let url = format!("{renegotiations_url}{sep}operationId={}", Uuid::new_v4());
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(token)
+        let resp = auth
+            .apply(self.http.post(&url))
             .header(reqwest::header::ACCEPT, "application/json")
             .header(reqwest::header::CONTENT_TYPE, "application/sdp")
             .body(sdp_offer.to_string())
@@ -132,9 +133,12 @@ impl UcwaClient {
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_limited(resp, 32 * 1024)
+                .await
+                .unwrap_or_default();
             return Err(SfbError::MediaNegotiation(format!(
-                "applicationSharing renegotiation failed ({status}): {body}"
+                "applicationSharing renegotiation failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
         info!(url = %url, "Sent UCWA applicationSharingSession renegotiation SDP offer");
@@ -142,19 +146,20 @@ impl UcwaClient {
     }
 
     /// Terminates the active `applicationSharing` session (`POST .../applicationSharing/terminate`).
-    pub async fn stop_application_sharing(&self, stop_url: &str, token: &str) -> Result<()> {
-        let resp = self
-            .http
-            .post(stop_url)
-            .bearer_auth(token)
+    pub async fn stop_application_sharing(&self, stop_url: &str, auth: &UcwaAuth) -> Result<()> {
+        let resp = auth
+            .apply(self.http.post(stop_url))
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_limited(resp, 32 * 1024)
+                .await
+                .unwrap_or_default();
             return Err(SfbError::MediaNegotiation(format!(
-                "stopApplicationSharing failed ({status}): {body}"
+                "stopApplicationSharing failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
         info!(url = %stop_url, "Terminated UCWA applicationSharing session");
@@ -162,23 +167,24 @@ impl UcwaClient {
     }
 
     /// Enables the Messaging (IM / Meeting Chat) modality on an admitted conversation via `addMessaging`.
-    pub async fn add_messaging(&self, add_messaging_url: &str, token: &str) -> Result<()> {
+    pub async fn add_messaging(&self, add_messaging_url: &str, auth: &UcwaAuth) -> Result<()> {
         let payload = json!({
             "operationId": Uuid::new_v4().to_string(),
         });
-        let resp = self
-            .http
-            .post(add_messaging_url)
-            .bearer_auth(token)
+        let resp = auth
+            .apply(self.http.post(add_messaging_url))
             .header(reqwest::header::ACCEPT, "application/json")
             .json(&payload)
             .send()
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_limited(resp, 32 * 1024)
+                .await
+                .unwrap_or_default();
             return Err(SfbError::Ucwa(format!(
-                "addMessaging failed ({status}): {body}"
+                "addMessaging failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
         info!("Requested UCWA addMessaging modality for meeting chat");
@@ -187,32 +193,28 @@ impl UcwaClient {
 
     /// Fetches a UCWA conversation or modality resource (`GET`) to discover nested `_links`
     /// such as `sendMessage`, `audioVideo`, or `applicationSharing`.
-    pub async fn fetch_resource(&self, url: &str, token: &str) -> Result<Value> {
-        let resp = self
-            .http
-            .get(url)
-            .bearer_auth(token)
+    pub async fn fetch_resource(&self, url: &str, auth: &UcwaAuth) -> Result<Value> {
+        let resp = auth
+            .apply(self.http.get(url))
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+        let status = resp.status();
+        let body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
+        if !status.is_success() {
             return Err(SfbError::Ucwa(format!(
-                "GET {url} failed ({status}): {body}"
+                "GET {url} failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
-        resp.json::<Value>()
-            .await
+        serde_json::from_str::<Value>(&body)
             .map_err(|e| SfbError::Ucwa(format!("invalid UCWA resource JSON from {url}: {e}")))
     }
 
     /// Sends a plain-text IM message to the UCWA `sendMessage` link (`Content-Type: text/plain`).
-    pub async fn send_chat_plain(&self, send_url: &str, token: &str, text: &str) -> Result<()> {
-        let resp = self
-            .http
-            .post(send_url)
-            .bearer_auth(token)
+    pub async fn send_chat_plain(&self, send_url: &str, auth: &UcwaAuth, text: &str) -> Result<()> {
+        let resp = auth
+            .apply(self.http.post(send_url))
             .header(reqwest::header::CONTENT_TYPE, "text/plain; charset=utf-8")
             .body(text.to_string())
             .send()
@@ -220,9 +222,12 @@ impl UcwaClient {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_limited(resp, 32 * 1024)
+                .await
+                .unwrap_or_default();
             return Err(SfbError::Ucwa(format!(
-                "UCWA sendMessage failed ({status}): {body}"
+                "UCWA sendMessage failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
         Ok(())
@@ -230,11 +235,9 @@ impl UcwaClient {
 
     /// Sends a UCWA 2.0 `setIsTyping` notification (`POST <setIsTyping_url>`) so other
     /// meeting participants see that the local user is currently composing a chat message.
-    pub async fn send_is_typing(&self, set_is_typing_url: &str, token: &str) -> Result<()> {
-        let resp = self
-            .http
-            .post(set_is_typing_url)
-            .bearer_auth(token)
+    pub async fn send_is_typing(&self, set_is_typing_url: &str, auth: &UcwaAuth) -> Result<()> {
+        let resp = auth
+            .apply(self.http.post(set_is_typing_url))
             .body(Vec::new())
             .send()
             .await?;
@@ -250,21 +253,22 @@ impl UcwaClient {
     pub async fn post_organizer_action(
         &self,
         action_url: &str,
-        token: &str,
+        auth: &UcwaAuth,
         action_name: &str,
     ) -> Result<()> {
-        let resp = self
-            .http
-            .post(action_url)
-            .bearer_auth(token)
+        let resp = auth
+            .apply(self.http.post(action_url))
             .header(reqwest::header::CONTENT_LENGTH, "0")
             .send()
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_limited(resp, 32 * 1024)
+                .await
+                .unwrap_or_default();
             return Err(SfbError::Ucwa(format!(
-                "UCWA organizer action '{action_name}' failed ({status}): {body}"
+                "UCWA organizer action '{action_name}' failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
         Ok(())
@@ -274,25 +278,22 @@ impl UcwaClient {
     pub async fn fetch_media_relay_token(
         &self,
         relay_url: &str,
-        token: &str,
+        auth: &UcwaAuth,
     ) -> Result<MediaRelayAccessToken> {
-        let resp = self
-            .http
-            .get(relay_url)
-            .bearer_auth(token)
+        let resp = auth
+            .apply(self.http.get(relay_url))
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+        let status = resp.status();
+        let body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
+        if !status.is_success() {
             return Err(SfbError::MediaNegotiation(format!(
-                "mediaRelayAccessToken failed ({status}): {body}"
+                "mediaRelayAccessToken failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
-        let raw: Value = resp
-            .json()
-            .await
+        let raw: Value = serde_json::from_str(&body)
             .map_err(|e| SfbError::MediaNegotiation(format!("invalid MRAS JSON: {e}")))?;
         debug!(
             has_username = raw
@@ -367,25 +368,22 @@ impl UcwaClient {
     pub async fn fetch_media_policies(
         &self,
         policies_url: &str,
-        token: &str,
+        auth: &UcwaAuth,
     ) -> Result<MediaPolicies> {
-        let resp = self
-            .http
-            .get(policies_url)
-            .bearer_auth(token)
+        let resp = auth
+            .apply(self.http.get(policies_url))
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+        let status = resp.status();
+        let body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
+        if !status.is_success() {
             return Err(SfbError::MediaNegotiation(format!(
-                "mediaPolicies failed ({status}): {body}"
+                "mediaPolicies failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
-        let raw: Value = resp
-            .json()
-            .await
+        let raw: Value = serde_json::from_str(&body)
             .map_err(|e| SfbError::MediaNegotiation(format!("invalid mediaPolicies JSON: {e}")))?;
         debug!(?raw, "Fetched UCWA mediaPolicies");
         Ok(MediaPolicies {
@@ -415,41 +413,41 @@ impl UcwaClient {
     pub async fn negotiate_media(
         &self,
         media_url: &str,
-        token: &str,
+        auth: &UcwaAuth,
         req: &MediaNegotiationRequest,
     ) -> Result<MediaNegotiationResponse> {
-        let resp = self
-            .http
-            .post(media_url)
-            .bearer_auth(token)
+        let resp = auth
+            .apply(self.http.post(media_url))
             .json(req)
             .send()
             .await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+        let status = resp.status();
+        let body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
+        if !status.is_success() {
             return Err(SfbError::MediaNegotiation(format!(
-                "media negotiation failed ({status}): {body}"
+                "media negotiation failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
-        resp.json::<MediaNegotiationResponse>()
-            .await
+        serde_json::from_str::<MediaNegotiationResponse>(&body)
             .map_err(|e| SfbError::MediaNegotiation(format!("invalid media answer: {e}")))
     }
 
     /// Cleanly deletes the UCWA 2.0 application resource (`DELETE <app_self_url>`).
-    pub async fn delete_application(&self, app_self_url: &str, token: &str) -> Result<()> {
-        let resp = self
-            .http
-            .delete(app_self_url)
-            .bearer_auth(token)
+    pub async fn delete_application(&self, app_self_url: &str, auth: &UcwaAuth) -> Result<()> {
+        let resp = auth
+            .apply(self.http.delete(app_self_url))
+            .timeout(std::time::Duration::from_secs(3))
             .send()
             .await?;
         if !resp.status().is_success() && resp.status().as_u16() != 404 {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_response_text_limited(resp, 16 * 1024)
+                .await
+                .unwrap_or_default();
             return Err(SfbError::Ucwa(format!(
-                "delete UCWA application failed ({status}): {body}"
+                "delete UCWA application failed ({status}): {}",
+                truncate_error_excerpt(&body)
             )));
         }
         Ok(())
