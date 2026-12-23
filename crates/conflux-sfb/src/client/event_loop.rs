@@ -306,9 +306,75 @@ impl MeetingClient {
                                                 .send(MeetingEvent::ParticipantUpdated(updated));
                                         }
                                     } else {
+                                        let needs_resolve =
+                                            p.display_name.is_empty() && p.id.starts_with('/');
+                                        let resolve_pid = p.id.clone();
+                                        let resolve_role = p.role;
+                                        let resolve_lobby = p.in_lobby;
                                         guard.push(p.clone());
                                         drop(guard);
-                                        let _ = events_tx.send(ev);
+                                        if needs_resolve
+                                            && let Some(url) =
+                                                crate::ucwa::resolve_href(&origin, &resolve_pid)
+                                        {
+                                            let ucwa_c = ucwa.clone();
+                                            let auth_c = auth.clone();
+                                            let tx_c = events_tx.clone();
+                                            let parts_c = Arc::clone(&participants);
+                                            child_tasks.spawn(async move {
+                                                if let Ok(v) =
+                                                    ucwa_c.fetch_resource(&url, &auth_c).await
+                                                {
+                                                    let name = v
+                                                        .get("name")
+                                                        .and_then(|s| s.as_str())
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                        .map(str::to_string)
+                                                        .or_else(|| {
+                                                            v.get("uri")
+                                                                .and_then(|s| s.as_str())
+                                                                .and_then(
+                                                                    crate::ucwa::fallback_display_name_from_sip,
+                                                                )
+                                                        })
+                                                        .unwrap_or_else(|| "Participant".into());
+                                                    let role = match v
+                                                        .get("role")
+                                                        .and_then(|s| s.as_str())
+                                                        .unwrap_or("")
+                                                        .to_ascii_lowercase()
+                                                        .as_str()
+                                                    {
+                                                        "organizer" => ParticipantRole::Organizer,
+                                                        "leader" | "presenter" => {
+                                                            ParticipantRole::Presenter
+                                                        }
+                                                        _ => resolve_role,
+                                                    };
+                                                    let mut updated = None;
+                                                    {
+                                                        let mut g = parts_c.write().await;
+                                                        if let Some(ex) = g
+                                                            .iter_mut()
+                                                            .find(|x| x.id == resolve_pid)
+                                                        {
+                                                            ex.display_name = name;
+                                                            ex.role = role;
+                                                            ex.in_lobby = resolve_lobby;
+                                                            updated = Some(ex.clone());
+                                                        }
+                                                    }
+                                                    if let Some(u) = updated {
+                                                        let _ = tx_c.send(
+                                                            MeetingEvent::ParticipantUpdated(u),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        } else {
+                                            let _ = events_tx.send(ev);
+                                        }
                                     }
                                 }
                                 MeetingEvent::ParticipantUpdated(p) => {
@@ -439,6 +505,23 @@ impl MeetingClient {
                                         .retain(|p| p.id != *participant_id);
                                     let _ = events_tx.send(ev);
                                 }
+                                MeetingEvent::ChatReceived(chat) => {
+                                    let mut resolved = chat.clone();
+                                    if resolved.sender_name.trim().is_empty()
+                                        || resolved.sender_name == "Participant"
+                                    {
+                                        let guard = participants.read().await;
+                                        if let Some(name) = guard
+                                            .iter()
+                                            .find(|p| p.id == resolved.sender_id)
+                                            .map(|p| p.display_name.trim())
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            resolved.sender_name = name.to_string();
+                                        }
+                                    }
+                                    let _ = events_tx.send(MeetingEvent::ChatReceived(resolved));
+                                }
                                 MeetingEvent::ScreenShareStarted {
                                     presenter_id,
                                     presenter_name,
@@ -448,7 +531,9 @@ impl MeetingClient {
                                         guard
                                             .iter()
                                             .find(|p| p.id == *presenter_id)
-                                            .map(|p| p.display_name.clone())
+                                            .map(|p| p.display_name.trim())
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string)
                                             .unwrap_or_else(|| presenter_name.clone())
                                     } else {
                                         presenter_name.clone()

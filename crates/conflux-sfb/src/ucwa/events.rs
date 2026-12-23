@@ -313,6 +313,8 @@ impl UcwaClient {
                                     .and_then(|e| e.get(rel).or_else(|| e.get("participant")))
                                     .and_then(|r| r.get("name").and_then(Value::as_str))
                                     .or_else(|| ev.pointer("/link/title").and_then(Value::as_str))
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
                                     .unwrap_or("Someone")
                                     .to_string();
                                 let is_typing = !ev_type.eq_ignore_ascii_case("deleted");
@@ -362,11 +364,29 @@ impl UcwaClient {
                                 } else {
                                     events.push(MeetingEvent::ParticipantJoined(p));
                                 }
-                            } else if let Some(title) = ev
+                            } else if let Some(title_opt) = ev
                                 .pointer("/link/title")
                                 .and_then(Value::as_str)
+                                .map(str::trim)
                                 .filter(|s| !s.is_empty())
+                                .map(Some)
+                                .or_else(|| {
+                                    // Real SfB 2019/SE sends link-only participant events with
+                                    // `title: ""` for AD users whose DisplayName attribute is
+                                    // blank (e.g. `sip:organizer@sfb.lab`); still emit them so
+                                    // `event_loop` can resolve their SIP URI via GET.
+                                    if matches!(
+                                        in_rel,
+                                        "leaders" | "attendees" | "lobby" | "participants"
+                                    ) && id.starts_with('/')
+                                    {
+                                        Some(None)
+                                    } else {
+                                        None
+                                    }
+                                })
                             {
+                                let title = title_opt.unwrap_or("");
                                 debug!(
                                     rel,
                                     in_rel, ev_type, title, "UCWA link-only participant event"

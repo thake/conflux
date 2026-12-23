@@ -550,6 +550,21 @@ pub fn resolve_href(origin: &str, href: &str) -> Option<String> {
     Some(resolved.to_string())
 }
 
+pub(crate) fn fallback_display_name_from_sip(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    let stripped = trimmed
+        .strip_prefix("sip:")
+        .or_else(|| trimmed.strip_prefix("SIP:"))?;
+    if stripped.is_empty()
+        || stripped
+            .to_ascii_lowercase()
+            .ends_with("@anonymous.invalid")
+    {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
 fn parse_participant(fallback_id: &str, v: &Value) -> Participant {
     let id = v
         .get("uri")
@@ -561,8 +576,11 @@ fn parse_participant(fallback_id: &str, v: &Value) -> Participant {
         .get("name")
         .or_else(|| v.get("displayName"))
         .and_then(Value::as_str)
-        .unwrap_or("Participant")
-        .to_string();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| fallback_display_name_from_sip(&id))
+        .unwrap_or_else(|| "Participant".to_string());
     let role_str = v.get("role").and_then(Value::as_str).unwrap_or("Attendee");
     let role = match role_str.to_ascii_lowercase().as_str() {
         "organizer" => ParticipantRole::Organizer,
@@ -616,15 +634,6 @@ fn parse_chat_message(v: &Value, self_display_name: &str) -> Option<ChatMessage>
                 .and_then(decode_data_uri_text)
         })?;
 
-    let sender_name = v
-        .get("senderName")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            v.pointer("/_links/participant/title")
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("Participant")
-        .to_string();
     let sender_id = v
         .get("senderId")
         .and_then(Value::as_str)
@@ -634,6 +643,19 @@ fn parse_chat_message(v: &Value, self_display_name: &str) -> Option<ChatMessage>
         })
         .unwrap_or("unknown")
         .to_string();
+    let sender_name = v
+        .get("senderName")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            v.pointer("/_links/participant/title")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| v.pointer("/_links/contact/title").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| fallback_display_name_from_sip(&sender_id))
+        .unwrap_or_else(|| "Participant".to_string());
     let is_self = v
         .get("direction")
         .and_then(Value::as_str)

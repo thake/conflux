@@ -615,3 +615,31 @@ async fn parse_events_handles_real_sfb_application_sharer_without_spurious_join_
             if presenter_id == "/ucwa/conv/participants/alice1"
     ));
 }
+
+#[test]
+fn empty_ad_display_name_falls_back_to_sip_address_instead_of_blank_string() {
+    let part = parse_participant(
+        "/ucwa/conv/participants/org1",
+        &serde_json::json!({
+            "uri": "sip:organizer@sfb.lab",
+            "name": "",
+            "role": "Leader"
+        }),
+    );
+    assert_eq!(part.display_name, "organizer@sfb.lab");
+
+    let msg = parse_chat_message(
+        &serde_json::json!({
+            "direction": "Incoming",
+            "_links": {
+                "participant": { "href": "/ucwa/conv/participants/org1", "title": "" },
+                "plainMessage": { "href": "data:text/plain;charset=utf-8,Hello" }
+            }
+        }),
+        "Conflux Linux",
+    )
+    .expect("parse chat with empty title");
+    assert_eq!(msg.sender_name, "Participant");
+    assert_eq!(msg.sender_id, "/ucwa/conv/participants/org1");
+    assert_eq!(msg.text, "Hello");
+}
