@@ -382,17 +382,22 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                     let c = Arc::clone(&sfb_c);
                     let offer_slot = Arc::clone(&ctx.app_sharing_offer);
                     let handle = rt_for_media.spawn(async move {
-                                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-                                match c.read().await.start_application_sharing().await {
-                                    Ok(o) => {
-                                        info!("GTK4 sent addApplicationSharing viewer offer");
-                                        *offer_slot.lock().await = Some(o);
-                                    }
-                                    Err(e) => {
-                                        info!(error = %e, "addApplicationSharing not started on initial connect (will retry on ScreenShareStarted)");
-                                    }
-                                }
-                            });
+                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                        if c.read().await.vbss_enabled().await {
+                            // VbSS servers (`RTCASMCU`) connect on demand when a
+                            // `ScreenShareStarted` event arrives or the user clicks Share.
+                            return;
+                        }
+                        match c.read().await.start_application_sharing().await {
+                            Ok(o) => {
+                                info!("GTK4 sent addApplicationSharing viewer offer");
+                                *offer_slot.lock().await = Some(o);
+                            }
+                            Err(e) => {
+                                info!(error = %e, "addApplicationSharing not started on initial connect (will retry on ScreenShareStarted)");
+                            }
+                        }
+                    });
                     if let Ok(mut g) = ctx.as_init_task.lock()
                         && let Some(prev) = g.replace(handle)
                     {

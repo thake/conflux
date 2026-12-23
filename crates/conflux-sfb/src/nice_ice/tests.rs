@@ -189,3 +189,60 @@ async fn enforces_sfb_2019_multiplexed_gallery_sdp_and_recvonly_invariants() {
     assert!(primary_on.contains("a=sendrecv"));
     assert!(!primary_on.contains("a=recvonly"));
 }
+
+#[tokio::test]
+async fn vbss_sdp_offer_uses_unidirectional_direction_and_applicationsharing_video_label() {
+    let session = NiceIceSession::gather_vbss(None).await.unwrap();
+    let sharer = session
+        .build_vbss_sdp_offer(
+            "0",
+            "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            crate::media_negotiation::AppSharingRole::Sharer,
+        )
+        .unwrap();
+    let viewer = session
+        .build_vbss_sdp_offer(
+            "0",
+            "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+            crate::media_negotiation::AppSharingRole::Viewer,
+        )
+        .unwrap();
+
+    for (label, sdp, expected_dir) in [
+        ("sharer", &sharer, "a=sendonly"),
+        ("viewer", &viewer, "a=recvonly"),
+    ] {
+        assert!(
+            !sdp.contains("m=audio "),
+            "{label} VbSS must not include m=audio"
+        );
+        assert!(sdp.contains("m=video "), "{label} VbSS missing m=video");
+        assert!(
+            sdp.contains("a=x-mediabw:applicationsharing-video send=4000;recv=8100"),
+            "{label} VbSS missing x-mediabw"
+        );
+        assert!(
+            sdp.contains("a=label:applicationsharing-video")
+                && sdp.contains("a=x-source:applicationsharing-video")
+                && sdp.contains("a=content:applicationsharing-video"),
+            "{label} VbSS missing applicationsharing-video labels"
+        );
+        assert!(sdp.contains("a=rtpmap:122 X-H264UC/90000"));
+        assert!(
+            sdp.contains(expected_dir),
+            "{label} VbSS missing {expected_dir}"
+        );
+        assert!(
+            !sdp.contains("a=sendrecv"),
+            "{label} VbSS must NOT use sendrecv"
+        );
+        assert!(
+            sdp.contains(&format!(
+                "a=x-ssrc-range:{}-{}",
+                session.video_ssrc(),
+                session.video_ssrc() + 99
+            )),
+            "{label} VbSS missing matching x-ssrc-range"
+        );
+    }
+}

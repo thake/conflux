@@ -11,6 +11,26 @@ pub fn build_ms_rtp_vsr_rtcp(
     request_id: u16,
     payload_type: u8,
 ) -> Vec<u8> {
+    build_ms_rtp_vsr_rtcp_with_mode(
+        sender_ssrc,
+        media_ssrc,
+        requested_msi,
+        request_id,
+        payload_type,
+        0x00,
+    )
+}
+
+/// Builds a 124-byte `[MS-RTP]` VSR Compound RTCP packet with an explicit `UCConfig Mode`
+/// (`0x00` for `RTCAVMCU` main-video, `0x01` for `RTCASMCU` VbSS screen sharing).
+pub fn build_ms_rtp_vsr_rtcp_with_mode(
+    sender_ssrc: u32,
+    media_ssrc: u32,
+    requested_msi: u32,
+    request_id: u16,
+    payload_type: u8,
+    uc_config_mode: u8,
+) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(124);
 
     // --- 1. 8-byte RFC 3550 Empty Receiver Report (RR, PT=201) ---
@@ -40,7 +60,7 @@ pub fn build_ms_rtp_vsr_rtcp(
     pkt.extend_from_slice(&request_id.to_be_bytes()); // Request Id
     pkt.extend_from_slice(&0u16.to_be_bytes()); // Reserve1
     pkt.push(0x00); // Version = 0
-    pkt.push(0x80); // K=1 (request keyframe), Res2=0
+    pkt.push(if uc_config_mode == 0x01 { 0x01 } else { 0x80 }); // K=1 (request keyframe)
     pkt.push(0x01); // Number of Entries = 1
     pkt.push(0x44); // Entry Length = 68 bytes (0x44)
     pkt.extend_from_slice(&0u32.to_be_bytes()); // Reserve3
@@ -48,7 +68,7 @@ pub fn build_ms_rtp_vsr_rtcp(
     // --- 68-byte (0x44) [MS-RTP] VSR Entry (exact Wireshark / MS-RTP 2.2.12.2.2 layout) ---
     let mut entry = [0u8; 68];
     entry[0] = payload_type; // offset 0 (1B): Payload Type (122 = X-H264UC)
-    entry[1] = 0x00; // offset 1 (1B): UCConfig Mode (0 = single stream)
+    entry[1] = uc_config_mode; // offset 1 (1B): UCConfig Mode (0 = main-video, 1 = VbSS)
     entry[2] = 0x00; // offset 2 (1B): NoSPFrames / Baseline / CGS flags
     entry[3] = 0x3F; // offset 3 (1B): Aspect Ratio Bitmask (4:3, 16:9, 1:1, 3:4, 9:16, 20:3)
     entry[4..6].copy_from_slice(&1920u16.to_be_bytes()); // offset 4..6 (2B): Max Width (1080p Full HD)
@@ -93,6 +113,29 @@ pub fn build_ms_h264pf_pacsi_nal(
     ref_frm_cnt: u8,
     num_nalus: u8,
 ) -> Vec<u8> {
+    build_ms_h264pf_pacsi_nal_with_layout(
+        is_idr,
+        include_stream_layout,
+        donc,
+        ref_frm_cnt,
+        num_nalus,
+        320,
+        180,
+        200_000,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_ms_h264pf_pacsi_nal_with_layout(
+    is_idr: bool,
+    include_stream_layout: bool,
+    donc: u16,
+    ref_frm_cnt: u8,
+    num_nalus: u8,
+    width: u16,
+    height: u16,
+    bitrate_bps: u32,
+) -> Vec<u8> {
     let mut nal = Vec::with_capacity(96);
     // 1-byte PACSI NAL header: F=0, Type=30; NRI=3 (0x7E) on IDR, NRI=2 (0x5E) on P-frames (matches Android/Windows SfB)
     nal.push(if is_idr { 0x7E } else { 0x5E });
@@ -114,12 +157,12 @@ pub fn build_ms_h264pf_pacsi_nal(
         sei_payload.push(0x01);
         // LDSize = 16 bytes
         sei_payload.push(16);
-        // 16-byte Layer Description matching native SfB 2019 & MCU VSR (320x180 16:9, 200 kbps, PRID=0)
-        sei_payload.extend_from_slice(&320u16.to_be_bytes());
-        sei_payload.extend_from_slice(&180u16.to_be_bytes());
-        sei_payload.extend_from_slice(&320u16.to_be_bytes());
-        sei_payload.extend_from_slice(&180u16.to_be_bytes());
-        sei_payload.extend_from_slice(&200_000u32.to_be_bytes());
+        // 16-byte Layer Description matching native SfB 2019 & MCU VSR
+        sei_payload.extend_from_slice(&width.to_be_bytes());
+        sei_payload.extend_from_slice(&height.to_be_bytes());
+        sei_payload.extend_from_slice(&width.to_be_bytes());
+        sei_payload.extend_from_slice(&height.to_be_bytes());
+        sei_payload.extend_from_slice(&bitrate_bps.to_be_bytes());
         sei_payload.push(0x00);
         sei_payload.push(0x00);
         sei_payload.extend_from_slice(&[0x00, 0x00]);

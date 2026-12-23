@@ -94,12 +94,14 @@ impl UcwaClient {
                 }
             }
         });
-        let resp = auth
-            .apply(self.http.post(add_as_url))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .json(&payload)
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.post(add_as_url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            add_as_url,
+        )
+        .json(&payload)
+        .send()
+        .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = read_response_text_limited(resp, 32 * 1024)
@@ -305,11 +307,13 @@ impl UcwaClient {
         relay_url: &str,
         auth: &UcwaAuth,
     ) -> Result<MediaRelayAccessToken> {
-        let resp = auth
-            .apply(self.http.get(relay_url))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await?;
+        let resp = with_ucwa_referer(
+            auth.apply(self.http.get(relay_url))
+                .header(reqwest::header::ACCEPT, "application/json"),
+            relay_url,
+        )
+        .send()
+        .await?;
         let status = resp.status();
         let body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
         if !status.is_success() {

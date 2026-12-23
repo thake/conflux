@@ -11,6 +11,66 @@ impl NiceIceSession {
         self.video_ssrc_base
     }
 
+    /// Generates a standalone VbSS (`applicationsharing-video`) `[MS-SDPEXT]` + SDES-SRTP SDP offer
+    /// for UCWA `addScreenSharing` (`POST .../applicationSharingInvitations?conversation=...`).
+    ///
+    /// Real SfB Server SE `RTCASMCU` (`AppSharingSdpMediaSession.ValidateVideoMediaDescription`)
+    /// requires unidirectional direction: `a=sendonly` for [`AppSharingRole::Sharer`] and
+    /// `a=recvonly` for [`AppSharingRole::Viewer`] (`sendrecv` and `inactive` are rejected with 488).
+    pub fn build_vbss_sdp_offer(
+        &self,
+        session_id: &str,
+        video_key_b64: &str,
+        role: crate::media_negotiation::AppSharingRole,
+    ) -> Result<String> {
+        let vid_sid = self.video_stream_id.ok_or_else(|| {
+            SfbError::MediaNegotiation("NiceIceSession has no video stream for VbSS".into())
+        })?;
+        let video = self.extract_stream_candidates(vid_sid)?;
+        let v_base = self.video_ssrc_base;
+        let v_end = v_base + 99;
+        let dir_line = match role {
+            crate::media_negotiation::AppSharingRole::Sharer => "a=sendonly",
+            crate::media_negotiation::AppSharingRole::Viewer => "a=recvonly",
+        };
+        let mut offer = format!(
+            "v=0\r\n\
+             o=- {session_id} 0 IN IP4 {}\r\n\
+             s=session\r\n\
+             c=IN IP4 {}\r\n\
+             b=CT:99980\r\n\
+             t=0 0\r\n\
+             a=x-mediabw:applicationsharing-video send=4000;recv=8100\r\n\
+             m=video {} RTP/SAVP 122\r\n\
+             a=x-ssrc-range:{v_base}-{v_end}\r\n\
+             a=rtcp-fb:* x-message app send:src,x-pli recv:src,x-pli\r\n\
+             a=rtcp-rsize\r\n\
+             a=rtcp:{}\r\n\
+             a=label:applicationsharing-video\r\n\
+             a=x-source:applicationsharing-video\r\n\
+             a=content:applicationsharing-video\r\n\
+             {}\r\n\
+             {}\r\n",
+            video.origin_ip,
+            video.origin_ip,
+            video.rtp_port,
+            video.rtcp_port,
+            video.ufrag_line,
+            video.pwd_line,
+        );
+        for l in &video.cand_lines {
+            offer.push_str(l);
+            offer.push_str("\r\n");
+        }
+        offer.push_str(&format!(
+            "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{video_key_b64}|2^31|1:1\r\n\
+             a=rtpmap:122 X-H264UC/90000\r\n\
+             a=fmtp:122 packetization-mode=1;mst-mode=NI-TC\r\n\
+             {dir_line}\r\n"
+        ));
+        Ok(offer)
+    }
+
     /// Generates an `[MS-SDPEXT]` + SDES-SRTP SDP offer with explicit `a=recvonly` vs `a=sendrecv` on `m=video`.
     pub fn build_av_sdp_offer_with_dir(
         &self,

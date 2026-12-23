@@ -37,6 +37,8 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
             .unwrap_or(2);
         let expect_screenshare =
             std::env::var("CONFLUX_EXPECT_SCREENSHARE").ok().as_deref() == Some("1");
+        let expect_vbss_screen =
+            std::env::var("CONFLUX_EXPECT_VBSS_SCREEN").ok().as_deref() == Some("1");
 
         info!("[media-e2e] Step 1: Enabling Soft Blur & starting simulated Pre-Join camera...");
         bg_soft_m.set_active(true);
@@ -76,7 +78,7 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
         let mut local_vad_ok = false;
         let mut local_video_tx_ok = false;
         let mut multi_remote_tiles_ok = false;
-        let mut screenshare_ok = !expect_screenshare;
+        let mut screenshare_ok = !expect_screenshare && !expect_vbss_screen;
         for _ in 0..300 {
             glib::timeout_future(std::time::Duration::from_millis(100)).await;
             let m = media_m.borrow();
@@ -97,6 +99,15 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
             if expect_screenshare
                 && m.rdp_active
                 && m.rdp_resolution.is_some()
+                && video_picture_m.paintable().is_some()
+            {
+                screenshare_ok = true;
+            }
+            if expect_vbss_screen
+                && m.rdp_active
+                && m.vbss_video_rx
+                    .as_ref()
+                    .is_some_and(|r| r.rx_decoded_frames() > 0)
                 && video_picture_m.paintable().is_some()
             {
                 screenshare_ok = true;

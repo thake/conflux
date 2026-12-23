@@ -366,7 +366,19 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 &layout_btn_for_loop,
             );
         }
-        ConferenceEvent::ScreenShareStarted { presenter_name, .. } => {
+        ConferenceEvent::ScreenShareStarted {
+            presenter_id,
+            presenter_name,
+        } => {
+            if let Some(sfb_c) = ctx.active_sfb_client()
+                && sfb_c.try_read().ok().is_some_and(|c| c.is_vbss_enabled())
+                && !presenter_id.starts_with('/')
+            {
+                // On VbSS-enabled SfB 2019/SE servers, ignore synthetic `"presenter"`
+                // events from `conversation.activeModalities`; wait for the authoritative
+                // `rel="applicationSharer"` event carrying the participant URI.
+                return;
+            }
             status_pill
                 .set_tooltip_text(Some(&format!("{presenter_name} is sharing their screen")));
             let local_name = {
@@ -385,7 +397,10 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             };
             let remote_takeover = {
                 let m = media.borrow();
-                (m.screencast.is_some() || m.screen_capture.is_some() || m.fake_screen_sharing)
+                (m.screencast.is_some()
+                    || m.screen_capture.is_some()
+                    || m.vbss_video_tx.is_some()
+                    || m.fake_screen_sharing)
                     && !presenter_name.trim().eq_ignore_ascii_case(&local_name)
                     && presenter_name != "Presenter"
             };
@@ -396,6 +411,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     if let Some(h) = m.rdp_task.take() {
                         h.abort();
                     }
+                    super::super::vbss::clear_vbss_state(&mut m, &rt_for_media);
                     m.stop_screen_audio();
                     m.fake_screen_sharing = false;
                     m.screen_capture = None;
@@ -416,24 +432,24 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 status_pill.set_tooltip_text(Some(&format!("Viewing {presenter_name}'s screen")));
             }
             if let Some(sfb_c) = ctx.active_sfb_client() {
-                let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
-                append_chat_row_capped(
-                    &chat_list,
-                    &make_system_divider(&format!("{presenter_name} started sharing"), &now_hhmm),
-                    MAX_CHAT_ROWS,
-                );
-                let offer_slot = Arc::clone(&ctx.app_sharing_offer);
-                rt_for_media.spawn(async move {
-                    if remote_takeover {
-                        *offer_slot.lock().await = None;
-                    }
-                    if offer_slot.lock().await.is_none()
-                        && let Ok(o) = sfb_c.read().await.start_application_sharing().await
-                    {
-                        info!("GTK4 sent addApplicationSharing viewer offer on ScreenShareStarted");
-                        *offer_slot.lock().await = Some(o);
-                    }
-                });
+                let is_self_sharer = presenter_name.trim().eq_ignore_ascii_case(&local_name);
+                if !is_self_sharer {
+                    let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
+                    append_chat_row_capped(
+                        &chat_list,
+                        &make_system_divider(
+                            &format!("{presenter_name} started sharing"),
+                            &now_hhmm,
+                        ),
+                        MAX_CHAT_ROWS,
+                    );
+                    super::super::vbss::spawn_sfb_screen_viewer(
+                        ctx,
+                        sfb_c,
+                        presenter_id,
+                        remote_takeover,
+                    );
+                }
             }
         }
         ConferenceEvent::ScreenShareStopped { presenter_id } => {
@@ -763,6 +779,15 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             });
         }
         ConferenceEvent::ApplicationSharingNegotiated { sdp_answer } => {
+            if sdp_answer.contains("m=video ") {
+                if media.borrow().vbss_video_rx.is_some() || media.borrow().vbss_video_tx.is_some()
+                {
+                    info!("Ignoring duplicate VbSS ApplicationSharing SDP answer");
+                    return;
+                }
+                super::super::vbss::spawn_vbss_answer_activation(ctx, sdp_answer);
+                return;
+            }
             if media.borrow().rdp_task.is_some() {
                 info!("Ignoring duplicate/renegotiation ApplicationSharing SDP answer");
                 return;

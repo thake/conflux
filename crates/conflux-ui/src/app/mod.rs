@@ -8,6 +8,7 @@ mod polling;
 mod prejoin_wiring;
 mod session_actions;
 mod settings_wiring;
+mod vbss;
 
 use crate::chat::{MAX_CHAT_ROWS, append_chat_row_capped, make_system_divider};
 use crate::config::UserSettings;
@@ -210,6 +211,10 @@ pub fn build_ui(
         app_sharing_started: false,
         rdp_active: false,
         rdp_task: None,
+        vbss_video_tx: None,
+        vbss_video_rx: None,
+        vbss_vsr_task: None,
+        vbss_slot: Arc::new(Mutex::new(None)),
         local_audio_port: 54300,
         local_srtp_key: SrtpKeyMaterial::generate(),
         local_video_srtp_key: SrtpKeyMaterial::generate(),
@@ -486,6 +491,7 @@ pub fn build_ui(
                     | UiMsg::WebRtcVideoCodecChanged(_)
                     | UiMsg::WebRtcSpeakers(_)
                     | UiMsg::RdpScreenFrameReady { .. }
+                    | UiMsg::VbssMediaReady { .. }
                     | UiMsg::RdpScreenStopped
                     | UiMsg::SrtpAudioReady { .. }
                     | UiMsg::SrtpVideoReady { .. }

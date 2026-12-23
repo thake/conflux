@@ -656,6 +656,7 @@ impl AppContext {
             if let Some(h) = m.rdp_task.take() {
                 h.abort();
             }
+            super::vbss::clear_vbss_state(&mut m, &self.rt);
             (m.popout_window.take(), m.presenter_window.clone())
         };
         if let Some(pw) = pw_to_hide {

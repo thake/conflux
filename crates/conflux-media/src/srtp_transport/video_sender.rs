@@ -149,6 +149,24 @@ impl SrtpVideoSender {
         payload_type: u32,
         with_preview: bool,
     ) -> Result<Self> {
+        Self::new_pipewire_node_with_preview_and_ssrc(
+            fd,
+            node_id,
+            cfg,
+            payload_type,
+            with_preview,
+            None,
+        )
+    }
+
+    pub fn new_pipewire_node_with_preview_and_ssrc(
+        fd: i32,
+        node_id: u32,
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        with_preview: bool,
+        ssrc_override: Option<u32>,
+    ) -> Result<Self> {
         let src = gst::ElementFactory::make("pipewiresrc")
             .property("fd", fd)
             .property("path", node_id.to_string())
@@ -163,7 +181,7 @@ impl SrtpVideoSender {
             with_preview,
             false,
             None,
-            None,
+            ssrc_override,
             1920,
             1080,
             15,
@@ -378,7 +396,7 @@ impl SrtpVideoSender {
                     if q.take_keyframe_request() {
                         let _ = enc_ctrl.force_keyframe();
                     }
-                    let desired = q.target_bps().clamp(80_000, 4_000_000);
+                    let desired = q.target_bps().clamp(50_000, 4_000_000);
                     let cur = applied_cb.load(Ordering::Relaxed);
                     if desired.abs_diff(cur) >= (cur / 20).max(15_000) {
                         enc_ctrl.set_bitrate_bps(desired);
@@ -537,6 +555,10 @@ impl SrtpVideoSender {
             let donc_counter = Arc::new(AtomicU64::new(0));
             let ref_frm_counter = Arc::new(AtomicU64::new(1));
             let pacsi_logged = Arc::new(AtomicU64::new(0));
+            let idr_logged = Arc::new(AtomicU64::new(0));
+            let applied_bps_pacsi = Arc::clone(&applied_bitrate_bps);
+            let pacsi_w = width.clamp(160, 1920) as u16;
+            let pacsi_h = height.clamp(90, 1080) as u16;
             let au_buf: Arc<std::sync::Mutex<Vec<Vec<u8>>>> =
                 Arc::new(std::sync::Mutex::new(Vec::new()));
             let appsrc_weak = rtp_appsrc.downgrade();
@@ -625,8 +647,10 @@ impl SrtpVideoSender {
                         let ref_cnt =
                             (ref_frm_counter.fetch_add(1, Ordering::Relaxed) & 0xFF) as u8;
                         let num_nalus = actual_nalus.min(255) as u8;
-                        let pacsi_nal = build_ms_h264pf_pacsi_nal(
-                            is_idr_au, is_idr_au, donc, ref_cnt, num_nalus,
+                        let layout_bps = applied_bps_pacsi.load(Ordering::Relaxed).min(50_000);
+                        let pacsi_nal = build_ms_h264pf_pacsi_nal_with_layout(
+                            is_idr_au, is_idr_au, donc, ref_cnt, num_nalus, pacsi_w, pacsi_h,
+                            layout_bps,
                         );
                         let pacsi_seq =
                             (seq_counter.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
@@ -637,7 +661,7 @@ impl SrtpVideoSender {
                         pacsi_rtp.extend_from_slice(&first[4..12]); // exact same timestamp + SSRC
                         pacsi_rtp.extend_from_slice(&pacsi_nal);
                         let n = pacsi_logged.fetch_add(1, Ordering::Relaxed);
-                        if n < 5 {
+                        if n < 5 || (is_idr_au && idr_logged.fetch_add(1, Ordering::Relaxed) < 8) {
                             info!(
                                 idx = n,
                                 is_idr_au,
@@ -645,6 +669,7 @@ impl SrtpVideoSender {
                                 num_nalus,
                                 donc,
                                 ref_cnt,
+                                layout_bps,
                                 len = pacsi_rtp.len(),
                                 "Emitted exact per-AU MS-H264PF PACSI RTP packet"
                             );

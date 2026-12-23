@@ -77,6 +77,7 @@ pub use screenshare::{ScreenCastSession, compute_share_dimensions, request_wayla
 pub use srtp_transport::{
     MS_RTP_VSR_SOURCE_ANY, MultiStreamVideoReceiver, RemoteVideoStream, SrtpAudioTransport,
     SrtpEndpointConfig, SrtpRtcpBridge, SrtpVideoReceiver, SrtpVideoSender, build_ms_rtp_vsr_rtcp,
+    build_ms_rtp_vsr_rtcp_with_mode,
 };
 pub use turn::{TurnAllocation, TurnServerConfig, TurnTransport};
 pub use video::{VideoPipeline, VideoSource};

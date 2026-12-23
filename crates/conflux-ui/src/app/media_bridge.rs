@@ -63,7 +63,6 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
     let as_offer_for_media = Arc::clone(&ctx.app_sharing_offer);
     let cam_btn_for_media = ctx.meeting.cam_btn.clone();
     let e2ee_badge_for_loop = ctx.header.e2ee_badge.clone();
-    let gallery_btn_for_loop = ctx.header.gallery_mode_btn.clone();
     let layout_btn_for_loop = ctx.header.layout_btn.clone();
     let local_preview_for_loop = ctx.meeting.local_preview_frame.clone();
     let local_preview_pic_for_loop = ctx.meeting.local_preview_picture.clone();
@@ -767,62 +766,29 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                 );
             }
         }
-        UiMsg::RdpScreenStopped => {
-            if stack.visible_child_name().as_deref() != Some("meeting") {
-                return;
-            }
-            let (popout_to_close, pw_to_hide) = {
-                let mut m = media.borrow_mut();
-                m.rdp_active = false;
-                m.rdp_resolution = None;
-                m.screen_zoom = 1.0;
-                m.screen_popped_out = false;
-                m.fake_screen_sharing = false;
-                m.stop_screen_audio();
-                m.screen_capture = None;
-                m.screencast = None;
-                if let Some(h) = m.rdp_task.take() {
-                    h.abort();
-                }
-                if m.layout_mode == LayoutMode::SideBySide {
-                    m.layout_mode = LayoutMode::Gallery;
-                }
-                (m.popout_window.take(), m.presenter_window.clone())
-            };
-            if let Some(pw) = pw_to_hide {
-                pw.hide();
-            }
-            presenter_dock_for_loop.set_visible(false);
-            popout_check_for_loop.set_active(false);
-            if let Some(w) = popout_to_close {
-                w.set_child(None::<&gtk4::Widget>);
-                w.destroy();
-            }
-            set_dock_btn_state(
-                &share_btn_for_loop,
-                "screen-shared-symbolic",
-                "Share",
-                DockStyle::Normal,
-            );
-            let offer_slot = Arc::clone(&as_offer_for_media);
-            rt_for_media.spawn(async move {
-                *offer_slot.lock().await = None;
-            });
-            video_picture.set_paintable(None::<&gdk::Paintable>);
-            if media.borrow().layout_mode == LayoutMode::Gallery {
-                prog_layout_for_loop.set(true);
-                gallery_btn_for_loop.set_active(true);
-                prog_layout_for_loop.set(false);
-            }
-            rebuild_stage(
-                &stage_container,
-                &video_picture,
-                &local_preview_for_loop,
-                &media,
-                &layout_btn_for_loop,
-            );
-            status_pill.set_tooltip_text(Some("Connected to meeting"));
-        }
+        UiMsg::VbssMediaReady {
+            role,
+            local_rx_port,
+            remote_tx_port,
+            local_key,
+            remote_key,
+            payload_type,
+            local_ssrc,
+            vsr_task,
+            video_quality,
+        } => super::vbss::handle_vbss_media_ready(
+            ctx,
+            role,
+            local_rx_port,
+            remote_tx_port,
+            local_key,
+            remote_key,
+            payload_type,
+            local_ssrc,
+            vsr_task,
+            video_quality,
+        ),
+        UiMsg::RdpScreenStopped => super::vbss::handle_rdp_screen_stopped(ctx),
         UiMsg::SrtpAudioReady {
             local_rx_port,
             remote_tx_port,
@@ -1034,6 +1000,11 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                 });
                 return;
             }
+            let mut sc_opt = Some(sc);
+            if super::vbss::try_start_vbss_screencast(ctx, &mut sc_opt) {
+                return;
+            }
+            let sc = sc_opt.expect("screencast preserved for RDP");
             match ScreenCaptureSource::new_pipewire(fd, node_id, share_w, share_h) {
                 Ok((cap, frame_rx)) => {
                     {

@@ -12,9 +12,11 @@
 use conflux_core::sfb_backend::SfbBackend;
 use conflux_core::{
     AvBridgeResult, ConferenceEvent, ConferenceState, MeetingBackend, activate_av_bridges,
-    parse_av_answer_media, renegotiate_av_video_rw, start_av_negotiation_rw,
+    activate_vbss_bridge, parse_av_answer_media, parse_vbss_answer_media, renegotiate_av_video_rw,
+    start_av_negotiation_rw, start_vbss_negotiation_rw,
 };
 use conflux_media::{SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoReceiver, SrtpVideoSender};
+use conflux_sfb::AppSharingRole;
 use conflux_sfb::media_negotiation::SrtpKeyMaterial;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -434,4 +436,312 @@ async fn live_sfb_single_client_audit_session() {
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
     peer.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "Requires live SfB Server 2019/SE instance (CONFLUX_LIVE_SFB_URL)"]
+async fn live_sfb_vbss_screenshare_e2e() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "info,conflux_sfb=info,conflux_core=info,conflux_media=info".into()
+            }),
+        )
+        .try_init();
+
+    conflux_media::init().expect("GStreamer init");
+    let open_url = std::env::var("CONFLUX_LIVE_SFB_URL").expect("set CONFLUX_LIVE_SFB_URL");
+
+    println!("=== AV5: Live VbSS Screen Share (Sharer -> REAL RTCASMCU -> Viewer -> Stop) ===");
+
+    async fn join_peer(
+        url: &str,
+        name: &str,
+    ) -> (
+        SfbBackend,
+        tokio::sync::broadcast::Receiver<ConferenceEvent>,
+    ) {
+        let mut backend = SfbBackend::new().expect("SfbBackend::new");
+        let mut rx = backend.subscribe();
+        let rx_ret = backend.subscribe();
+        backend
+            .join(url, name)
+            .await
+            .unwrap_or_else(|e| panic!("{name} join failed: {e}"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ConferenceEvent::StateChanged(ConferenceState::Connected))) =
+                tokio::time::timeout(Duration::from_secs(1), rx.recv()).await
+            {
+                break;
+            }
+        }
+        (backend, rx_ret)
+    }
+
+    let (mut alice, mut alice_rx) = join_peer(&open_url, "Alice VbSS").await;
+    let (mut bob, mut bob_rx) = join_peer(&open_url, "Bob VbSS").await;
+
+    let alice_sfb = alice.sfb_client().expect("alice sfb_client");
+    let bob_sfb = bob.sfb_client().expect("bob sfb_client");
+    assert!(
+        alice_sfb.read().await.is_vbss_enabled(),
+        "Real SfB Server SE must advertise videoBasedScreenSharing: Enabled"
+    );
+    assert!(
+        bob_sfb.read().await.is_vbss_enabled(),
+        "Bob must detect videoBasedScreenSharing: Enabled"
+    );
+
+    // Give initial UCWA applicationSharing event ~1s to populate addScreenSharing link
+    let alice_key = SrtpKeyMaterial::generate();
+    let mut alice_nice = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        match start_vbss_negotiation_rw(
+            &alice_sfb,
+            None,
+            &alice_key.to_sdp_inline_base64(),
+            AppSharingRole::Sharer,
+        )
+        .await
+        {
+            Ok(n) => {
+                alice_nice = Some(n);
+                break;
+            }
+            Err(e) if e.to_string().contains("not yet advertised") => {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Err(e) => panic!("Alice VbSS Sharer negotiation failed: {e}"),
+        }
+    }
+    let mut alice_nice = alice_nice.expect("Alice addScreenSharing never became available");
+
+    // Wait for Alice's ApplicationSharingNegotiated SDP answer from real RTCASMCU
+    let alice_sdp = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match alice_rx.recv().await {
+                Ok(ConferenceEvent::ApplicationSharingNegotiated { sdp_answer }) => {
+                    return sdp_answer;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("alice_rx error: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("Timed out waiting for Alice RTCASMCU VbSS SDP answer");
+    println!(
+        "[AV5] Alice received RTCASMCU VbSS answer ({} bytes)",
+        alice_sdp.len()
+    );
+    assert!(
+        alice_sdp.contains("m=video") && alice_sdp.contains("applicationsharing-video"),
+        "Expected VbSS m=video applicationsharing-video answer:\n{alice_sdp}"
+    );
+    let parsed_a = parse_vbss_answer_media(&alice_sdp).expect("parse Alice VbSS answer");
+    let alice_msi: Option<u32> = alice_sdp
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("a=x-source-streamid:"))
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    println!(
+        "[AV5] Alice VbSS parsed: pt={} mcu_ssrc={} alice_msi={alice_msi:?}",
+        parsed_a.payload_type, parsed_a.primary_mcu_ssrc
+    );
+
+    let mut alice_bridge = activate_vbss_bridge(
+        &mut alice_nice,
+        &alice_sdp,
+        alice_key.raw,
+        AppSharingRole::Sharer,
+        None,
+        54510,
+    )
+    .await
+    .expect("Alice activate_vbss_bridge");
+    let alice_cfg = SrtpEndpointConfig {
+        local_bind_port: alice_bridge.video.local_rx_port,
+        remote_host: "127.0.0.1".into(),
+        remote_port: alice_bridge.video.remote_tx_port,
+        local_key: alice_key.raw,
+        remote_key: alice_bridge.video.remote_key,
+    };
+    let alice_tx = SrtpVideoSender::new_test_pattern_with_ssrc(
+        &alice_cfg,
+        u32::from(alice_bridge.video.payload_type),
+        "smpte",
+        alice_bridge.video.local_ssrc,
+    )
+    .expect("Alice VbSS SrtpVideoSender");
+    if let Some(ref q) = alice_bridge.video_quality {
+        alice_tx.set_quality_controller(Arc::clone(q));
+    }
+    alice_tx.start().expect("Alice VbSS sender start");
+
+    // Verify Bob receives real UCWA ScreenShareStarted (rel=applicationSharer)
+    let (sharer_id, sharer_name) = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match bob_rx.recv().await {
+                Ok(ConferenceEvent::ScreenShareStarted {
+                    presenter_id,
+                    presenter_name,
+                }) => {
+                    println!(
+                        "[AV5] Bob received ScreenShareStarted: id={presenter_id} name={presenter_name}"
+                    );
+                    return (presenter_id, presenter_name);
+                }
+                Ok(_) => {}
+                Err(e) => panic!("bob_rx error: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("Bob timed out waiting for real UCWA ScreenShareStarted");
+    assert!(
+        !sharer_name.is_empty(),
+        "Bob ScreenShareStarted missing presenter name"
+    );
+    let discovered_msi = bob_sfb
+        .read()
+        .await
+        .fetch_participant_appsharing_msi(&sharer_id)
+        .await
+        .ok()
+        .flatten();
+    println!(
+        "[AV5] Bob discovered sharer VbSS MSI via UCWA: {discovered_msi:?} (alice_sdp_msi={alice_msi:?})"
+    );
+    assert_eq!(
+        discovered_msi, alice_msi,
+        "Bob UCWA participantApplicationSharing applicationSharingSourceId must match Alice's RTCASMCU MSI"
+    );
+
+    // Bob joins VbSS as Viewer (`a=recvonly`)
+    let bob_key = SrtpKeyMaterial::generate();
+    let mut bob_nice = start_vbss_negotiation_rw(
+        &bob_sfb,
+        None,
+        &bob_key.to_sdp_inline_base64(),
+        AppSharingRole::Viewer,
+    )
+    .await
+    .expect("Bob start_vbss_negotiation_rw (Viewer)");
+
+    let bob_sdp = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match bob_rx.recv().await {
+                Ok(ConferenceEvent::ApplicationSharingNegotiated { sdp_answer }) => {
+                    return sdp_answer;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("bob_rx error: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("Timed out waiting for Bob RTCASMCU VbSS SDP answer");
+    println!(
+        "[AV5] Bob received RTCASMCU VbSS answer ({} bytes)",
+        bob_sdp.len()
+    );
+    assert!(
+        bob_sdp.contains("m=video") && bob_sdp.contains("applicationsharing-video"),
+        "Expected Bob VbSS m=video applicationsharing-video answer:\n{bob_sdp}"
+    );
+
+    let mut bob_bridge = activate_vbss_bridge(
+        &mut bob_nice,
+        &bob_sdp,
+        bob_key.raw,
+        AppSharingRole::Viewer,
+        discovered_msi,
+        54520,
+    )
+    .await
+    .expect("Bob activate_vbss_bridge");
+    let bob_cfg = SrtpEndpointConfig {
+        local_bind_port: bob_bridge.video.local_rx_port,
+        remote_host: "127.0.0.1".into(),
+        remote_port: bob_bridge.video.remote_tx_port,
+        local_key: bob_key.raw,
+        remote_key: bob_bridge.video.remote_key,
+    };
+    let bob_rx_dec =
+        SrtpVideoReceiver::new(&bob_cfg, i32::from(bob_bridge.video.payload_type), true)
+            .expect("Bob VbSS SrtpVideoReceiver");
+    bob_rx_dec.start().expect("Bob VbSS receiver start");
+
+    // Wait up to 20s for REAL H.264/X-H264UC screen share frames decoded by Bob through real RTCASMCU!
+    let frame_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut decoded = 0u64;
+    while tokio::time::Instant::now() < frame_deadline {
+        decoded = bob_rx_dec.rx_decoded_frames();
+        if decoded >= 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    println!(
+        "[AV5] VbSS stats: alice_ice={} alice_tx_pkts={} | bob_ice={} bob_rx_pkts={} bob_decoded_frames={decoded}",
+        alice_nice.is_video_ice_connected(),
+        alice_nice.video_srtp_tx_count(),
+        bob_nice.is_video_ice_connected(),
+        bob_nice.video_srtp_rx_count(),
+    );
+    assert!(
+        alice_nice.is_video_ice_connected(),
+        "Alice VbSS ICE did not connect to RTCASMCU"
+    );
+    assert!(
+        bob_nice.is_video_ice_connected(),
+        "Bob VbSS ICE did not connect to RTCASMCU"
+    );
+    assert!(
+        decoded > 0,
+        "Bob decoded 0 VbSS H.264 screen share frames from REAL RTCASMCU (tx_pkts={}, rx_pkts={})",
+        alice_nice.video_srtp_tx_count(),
+        bob_nice.video_srtp_rx_count(),
+    );
+    println!(
+        "[AV5 MEDIA PASS] Decoded {decoded} real H.264/X-H264UC VbSS screen frames through REAL RTCASMCU!"
+    );
+
+    // Alice stops screen sharing -> verify Bob receives real UCWA ScreenShareStopped!
+    alice_tx.stop();
+    if let Some(h) = alice_bridge.vsr_task.take() {
+        h.abort();
+    }
+    alice_sfb
+        .read()
+        .await
+        .stop_application_sharing()
+        .await
+        .expect("Alice stop_application_sharing");
+
+    let stopped_id = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            match bob_rx.recv().await {
+                Ok(ConferenceEvent::ScreenShareStopped { presenter_id }) => return presenter_id,
+                Ok(_) => {}
+                Err(e) => panic!("bob_rx error waiting for stop: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("Bob timed out waiting for real UCWA ScreenShareStopped after Alice stopped sharing");
+    println!(
+        "[AV5 STOP PASS] Bob received real UCWA ScreenShareStopped (presenter_id={stopped_id})"
+    );
+
+    bob_rx_dec.stop();
+    if let Some(h) = bob_bridge.vsr_task.take() {
+        h.abort();
+    }
+    let _ = bob_sfb.read().await.stop_application_sharing().await;
+    drop(alice_nice);
+    drop(bob_nice);
+    let _ = alice.leave().await;
+    let _ = bob.leave().await;
 }

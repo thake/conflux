@@ -448,6 +448,44 @@ impl UcwaClient {
                                 events.push(MeetingEvent::ChatReceived(chat));
                             }
                         }
+                        "participantApplicationSharing" => {
+                            let pas = embedded.and_then(|e| e.get("participantApplicationSharing"));
+                            let href = ev
+                                .pointer("/link/href")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            info!(
+                                ev_type,
+                                %href,
+                                embedded = ?pas,
+                                "UCWA participantApplicationSharing event"
+                            );
+                        }
+                        "applicationSharer" => {
+                            let sharer_id = ev
+                                .pointer("/link/href")
+                                .and_then(Value::as_str)
+                                .unwrap_or("presenter")
+                                .to_string();
+                            let sharer_name = ev
+                                .pointer("/link/title")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Presenter")
+                                .to_string();
+                            if ev_type == "deleted" {
+                                info!(%sharer_id, "UCWA applicationSharer deleted (screen share stopped)");
+                                events.push(MeetingEvent::ScreenShareStopped {
+                                    presenter_id: sharer_id,
+                                });
+                            } else if ev_type == "added" || ev_type == "updated" {
+                                info!(%sharer_id, %sharer_name, "UCWA applicationSharer active (screen share started)");
+                                events.push(MeetingEvent::ScreenShareStarted {
+                                    presenter_id: sharer_id,
+                                    presenter_name: sharer_name,
+                                });
+                            }
+                        }
                         "applicationSharing"
                         | "applicationSharingInvitation"
                         | "applicationSharingNegotiation"
@@ -477,20 +515,24 @@ impl UcwaClient {
                                     } else {
                                         info!(rel, state, "UCWA applicationSharing state update");
                                     }
-                                    let presenter = asv
-                                        .get("presenterName")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("Presenter")
-                                        .to_string();
-                                    if state == "Connected" {
-                                        events.push(MeetingEvent::ScreenShareStarted {
-                                            presenter_id: presenter.clone(),
-                                            presenter_name: presenter,
-                                        });
-                                    } else if state == "Disconnected" {
-                                        events.push(MeetingEvent::ScreenShareStopped {
-                                            presenter_id: presenter,
-                                        });
+                                    // Legacy/mock UCWA payloads embed `presenterName` directly on
+                                    // `applicationSharing`; real SfB Server SE emits separate
+                                    // `rel="applicationSharer"` added/deleted events (and sends
+                                    // `state="Disconnected"` without `presenterName` on initial join).
+                                    if let Some(presenter) =
+                                        asv.get("presenterName").and_then(Value::as_str)
+                                    {
+                                        let presenter = presenter.to_string();
+                                        if state == "Connected" {
+                                            events.push(MeetingEvent::ScreenShareStarted {
+                                                presenter_id: presenter.clone(),
+                                                presenter_name: presenter,
+                                            });
+                                        } else if state == "Disconnected" {
+                                            events.push(MeetingEvent::ScreenShareStopped {
+                                                presenter_id: presenter,
+                                            });
+                                        }
                                     }
                                 }
                                 if let Some(aas) = asv

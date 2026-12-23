@@ -336,10 +336,24 @@ impl NiceIceSession {
         Self::gather_av(mras, false).await
     }
 
+    /// Gathers a standalone VbSS (`applicationsharing-video`) ICE + Edge relay session
+    /// with a single 2-component (`RTP` + `RTCP`) video stream for `RTCASMCU`.
+    pub async fn gather_vbss(mras: Option<&MediaRelayAccessToken>) -> Result<Self> {
+        Self::gather_inner(mras, false, true).await
+    }
+
     /// Creates a `libnice` `OC2007R2` ICE agent for Audio (`m=audio`) and optionally Video / VbSS (`m=video`),
     /// registers MRAS Edge relays (UDP 3478 + Pseudo-TLS TCP 443), and gathers all candidates.
     pub async fn gather_av(
         mras: Option<&MediaRelayAccessToken>,
+        include_video: bool,
+    ) -> Result<Self> {
+        Self::gather_inner(mras, true, include_video).await
+    }
+
+    async fn gather_inner(
+        mras: Option<&MediaRelayAccessToken>,
+        include_audio: bool,
         include_video: bool,
     ) -> Result<Self> {
         type ResolvedRelay = (String, Option<u16>, Option<u16>, String, String);
@@ -398,12 +412,17 @@ impl NiceIceSession {
                 }
             }
 
-            let stream_id = nice_agent_add_stream(agent, 2);
-            let audio_name = CString::new("audio").unwrap();
-            nice_agent_set_stream_name(agent, stream_id, audio_name.as_ptr());
-            let c_ufrag = CString::new(sdp::random_ice_ufrag()).unwrap();
-            let c_pwd = CString::new(sdp::random_ice_pwd()).unwrap();
-            nice_agent_set_local_credentials(agent, stream_id, c_ufrag.as_ptr(), c_pwd.as_ptr());
+            let audio_stream_id = if include_audio {
+                let sid = nice_agent_add_stream(agent, 2);
+                let audio_name = CString::new("audio").unwrap();
+                nice_agent_set_stream_name(agent, sid, audio_name.as_ptr());
+                let c_ufrag = CString::new(sdp::random_ice_ufrag()).unwrap();
+                let c_pwd = CString::new(sdp::random_ice_pwd()).unwrap();
+                nice_agent_set_local_credentials(agent, sid, c_ufrag.as_ptr(), c_pwd.as_ptr());
+                Some(sid)
+            } else {
+                None
+            };
 
             let video_stream_id = if include_video {
                 let vid_id = nice_agent_add_stream(agent, 2);
@@ -417,11 +436,16 @@ impl NiceIceSession {
                 None
             };
 
+            let stream_id = audio_stream_id
+                .or(video_stream_id)
+                .ok_or_else(|| SfbError::MediaNegotiation("no ICE streams configured".into()))?;
+            let expected_streams = usize::from(include_audio) + usize::from(include_video);
+
             let cb_box = Box::new(CallbackState {
-                expected_streams: if include_video { 2 } else { 1 },
+                expected_streams,
                 gathered_streams: AtomicUsize::new(0),
                 gathering_done: Mutex::new(Some(gather_tx)),
-                audio_stream_id: stream_id,
+                audio_stream_id: audio_stream_id.unwrap_or(0),
                 video_stream_id,
                 ice_connected: Arc::clone(&ice_connected),
                 video_ice_connected: Arc::clone(&video_ice_connected),
@@ -455,7 +479,10 @@ impl NiceIceSession {
                 0,
             );
 
-            let mut all_streams = vec![stream_id];
+            let mut all_streams = Vec::with_capacity(2);
+            if let Some(aid) = audio_stream_id {
+                all_streams.push(aid);
+            }
             if let Some(vid_id) = video_stream_id {
                 all_streams.push(vid_id);
             }

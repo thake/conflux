@@ -73,7 +73,7 @@ pub fn default_registry() -> ProtocolRegistry {
 mod sfb_media_bridge {
     use conflux_media::{
         MS_RTP_VSR_SOURCE_ANY, RdpFrame, SrtpEndpointConfig, SrtpRtcpBridge, build_ms_rtp_vsr_rtcp,
-        spawn_rdp_sharer, spawn_rdp_viewer,
+        build_ms_rtp_vsr_rtcp_with_mode, spawn_rdp_sharer, spawn_rdp_viewer,
     };
     use conflux_sfb::{
         AppSharingOffer, AppSharingRole, MediaRelayAccessToken, MeetingClient, NiceIceSession,
@@ -411,6 +411,155 @@ mod sfb_media_bridge {
         })
     }
 
+    /// Result of activating a standalone SfB VbSS (`applicationsharing-video`) `libnice` bridge.
+    pub struct VbssBridgeResult {
+        pub video: VideoBridgeEndpoint,
+        pub vsr_task: Option<tokio::task::JoinHandle<()>>,
+        pub video_quality: Option<Arc<conflux_media::AdaptiveVideoQuality>>,
+    }
+
+    /// Extracts the `m=video` parameters from a standalone SfB VbSS (`RTCASMCU`) SDP answer.
+    pub fn parse_vbss_answer_media(sdp_answer: &str) -> Option<ParsedVideoAnswerMedia> {
+        let sections = parse_sdp_sections(sdp_answer);
+        let video_mcu_ssrcs: Vec<u32> = sections
+            .iter()
+            .filter(|s| s.media_type == "video" && s.remote_port > 0)
+            .filter_map(|s| s.ssrc_range_start)
+            .collect();
+        sections
+            .iter()
+            .find(|s| s.media_type == "video" && s.remote_port > 0)
+            .and_then(|s| {
+                let remote_key = s.remote_srtp_key.clone()?;
+                let payload_type = s.payload_types.first().copied().unwrap_or(122);
+                let primary_mcu_ssrc = s.ssrc_range_start.unwrap_or(0);
+                Some(ParsedVideoAnswerMedia {
+                    remote_key,
+                    payload_type,
+                    primary_mcu_ssrc,
+                    video_mcu_ssrcs,
+                })
+            })
+    }
+
+    /// Gathers a standalone VbSS (`applicationsharing-video`) `libnice` session and posts the
+    /// unidirectional (`a=sendonly` for Sharer, `a=recvonly` for Viewer) SDP offer to UCWA
+    /// `addScreenSharing` / `addApplicationSharing`.
+    pub async fn start_vbss_negotiation_rw(
+        client: &Arc<tokio::sync::RwLock<MeetingClient>>,
+        mras: Option<&MediaRelayAccessToken>,
+        local_video_key_b64: &str,
+        role: AppSharingRole,
+    ) -> Result<NiceIceSession> {
+        let nice = NiceIceSession::gather_vbss(mras).await?;
+        let offer = nice.build_vbss_sdp_offer("0", local_video_key_b64, role)?;
+        client
+            .read()
+            .await
+            .add_application_sharing_sdp(&offer)
+            .await?;
+        Ok(nice)
+    }
+
+    /// Activates the standalone VbSS `libnice` video RTP + RTCP bridges for a `RTCASMCU` SDP answer.
+    ///
+    /// For [`AppSharingRole::Viewer`], also spawns a periodic `[MS-RTP]` VSR requester on RTCP
+    /// component 2 targeting `target_msi` (or `MS_RTP_VSR_SOURCE_ANY` if not yet known) so
+    /// `RTCASMCU` streams the active sharer's H.264 screen video.
+    pub async fn activate_vbss_bridge(
+        nice: &mut NiceIceSession,
+        sdp_answer: &str,
+        local_video_key_raw: [u8; 30],
+        role: AppSharingRole,
+        target_msi: Option<u32>,
+        fallback_port: u16,
+    ) -> Option<VbssBridgeResult> {
+        let vinfo = parse_vbss_answer_media(sdp_answer)?;
+        let v_sock = std::net::UdpSocket::bind("127.0.0.1:0").ok();
+        let vrtcp_sock = std::net::UdpSocket::bind("127.0.0.1:0").ok();
+        let prealloc_v_rx_port = v_sock
+            .as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .map(|a| a.port())
+            .unwrap_or(fallback_port);
+        let prealloc_vrtcp_rx_port = vrtcp_sock
+            .as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .map(|a| a.port())
+            .unwrap_or(fallback_port.saturating_add(2));
+        drop(v_sock);
+        drop(vrtcp_sock);
+
+        let v_rx_addr: SocketAddr = format!("127.0.0.1:{prealloc_v_rx_port}").parse().ok()?;
+        let v_tx_target = match nice.start_video_bridge(sdp_answer, v_rx_addr).await {
+            Ok(t) => t,
+            Err(e) => {
+                error!(error = %e, "libnice VbSS video bridge failed");
+                return None;
+            }
+        };
+        let local_video_ssrc = nice.video_ssrc();
+        let video = VideoBridgeEndpoint {
+            local_rx_port: prealloc_v_rx_port,
+            remote_tx_port: v_tx_target.port(),
+            remote_key: vinfo.remote_key.raw,
+            payload_type: vinfo.payload_type,
+            local_ssrc: local_video_ssrc,
+        };
+
+        let mut vsr_task = None;
+        let mut video_quality = None;
+        if let Ok(rtcp_rx_addr) =
+            format!("127.0.0.1:{prealloc_vrtcp_rx_port}").parse::<SocketAddr>()
+            && let Ok(rtcp_tx_target) = nice.start_video_rtcp_bridge(rtcp_rx_addr).await
+        {
+            let rcfg = SrtpEndpointConfig {
+                local_bind_port: prealloc_vrtcp_rx_port,
+                remote_host: "127.0.0.1".into(),
+                remote_port: rtcp_tx_target.port(),
+                local_key: local_video_key_raw,
+                remote_key: vinfo.remote_key.raw,
+            };
+            if let Ok(rb) = SrtpRtcpBridge::new(&rcfg) {
+                let _ = rb.start();
+                video_quality = Some(rb.quality());
+                let vpt = vinfo.payload_type;
+                let mcu_ssrc = vinfo.primary_mcu_ssrc;
+                let req_msi = target_msi.unwrap_or(MS_RTP_VSR_SOURCE_ANY);
+                vsr_task = Some(tokio::spawn(async move {
+                    if role == AppSharingRole::Viewer {
+                        let mut req_id: u16 = 1;
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        let mut interval = tokio::time::interval(Duration::from_secs(3));
+                        loop {
+                            interval.tick().await;
+                            let vsr = build_ms_rtp_vsr_rtcp_with_mode(
+                                local_video_ssrc,
+                                mcu_ssrc,
+                                req_msi,
+                                req_id,
+                                vpt,
+                                0x01,
+                            );
+                            req_id = req_id.wrapping_add(1).max(1);
+                            rb.send_rtcp(&vsr);
+                        }
+                    } else {
+                        // Keep SRTCP bridge alive for sharer to receive PLI/REMB feedback from RTCASMCU
+                        let _keep_alive = rb;
+                        std::future::pending::<()>().await;
+                    }
+                }));
+            }
+        }
+
+        Some(VbssBridgeResult {
+            video,
+            vsr_task,
+            video_quality,
+        })
+    }
+
     /// Optional outbound screen-share frame source for [`run_appsharing_session`].
     pub struct SharerFrameSource {
         pub frame_rx: tokio::sync::mpsc::Receiver<RdpFrame>,
@@ -524,9 +673,10 @@ mod sfb_media_bridge {
 #[cfg(feature = "protocol-sfb")]
 pub use sfb_media_bridge::{
     AudioBridgeEndpoint, AvBridgeResult, ParsedAvAnswerMedia, ParsedVideoAnswerMedia,
-    SharerFrameSource, VideoBridgeEndpoint, activate_av_bridges, parse_av_answer_media,
-    renegotiate_av_video, renegotiate_av_video_rw, run_appsharing_session, start_av_negotiation,
-    start_av_negotiation_rw,
+    SharerFrameSource, VbssBridgeResult, VideoBridgeEndpoint, activate_av_bridges,
+    activate_vbss_bridge, parse_av_answer_media, parse_vbss_answer_media, renegotiate_av_video,
+    renegotiate_av_video_rw, run_appsharing_session, start_av_negotiation, start_av_negotiation_rw,
+    start_vbss_negotiation_rw,
 };
 
 #[cfg(all(test, feature = "protocol-sfb"))]

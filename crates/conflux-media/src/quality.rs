@@ -174,10 +174,11 @@ impl AdaptiveBitrateConfig {
         }
     }
 
-    /// Default bounds for Skype for Business 2019 H.264 / X-H264UC webcam streams up to 1080p Full HD.
+    /// Default bounds for Skype for Business 2019/SE H.264 / X-H264UC webcam & VbSS streams.
+    /// Floor (`50 kbps`) matches `[MS-RTP]` `RTCASMCU` VbSS initial VSR minimum bitrate.
     pub const fn sfb_camera() -> Self {
         Self {
-            min_bps: 80_000,
+            min_bps: 50_000,
             start_bps: 600_000,
             max_bps: 3_000_000,
             audio_reserve_bps: 48_000,
@@ -504,8 +505,9 @@ pub fn parse_rtcp_video_feedback(compound_rtcp: &[u8]) -> Vec<RtcpVideoFeedback>
                     out.push(RtcpVideoFeedback::Remb { bitrate_bps });
                 } else if sub[12..14] == [0x00, 0x01] && sub.len() >= 32 + 68 {
                     // [MS-RTP] 2.2.12.2 VSR Header (20B at off 12..32):
-                    // Byte 25 MSB (`K`) requests an immediate IDR keyframe; Byte 26 is entry count.
-                    if (sub[25] & 0x80) != 0 {
+                    // Byte 25 carries the `K` keyframe flag (`0x01` on real SfB RTCASMCU/RTCAVMCU;
+                    // also accept `0x80` for backward compatibility). Byte 26 is entry count.
+                    if (sub[25] & 0x81) != 0 {
                         out.push(RtcpVideoFeedback::KeyframeRequest);
                     }
                     let num_entries = (sub[26] as usize).max(1);
@@ -810,6 +812,29 @@ mod tests {
                 max_width: 1280,
                 max_height: 720,
             }]
+        );
+    }
+
+    #[test]
+    fn parse_rtcp_vsr_handles_lsb_keyframe_flag_from_real_rtcasmcu() {
+        // Exact 100-byte PSFB VSR captured live from real SfB Server SE RTCASMCU (flags=0x01, UCConfig=1)
+        let hex = "8fce001800000b540000001400010058000000140001000200010144000000007a01003f078004380000c350000000000000271000010000000000000000000000000000000000000000001f0001000000000000000000000000000000010000000e1000";
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let parsed = parse_rtcp_video_feedback(&bytes);
+        assert!(
+            parsed.contains(&RtcpVideoFeedback::KeyframeRequest),
+            "RTCASMCU VSR with flags=0x01 must trigger KeyframeRequest, got {parsed:?}"
+        );
+        assert!(
+            parsed.contains(&RtcpVideoFeedback::MsRtpVsr {
+                max_bitrate_bps: 60_000,
+                max_width: 1920,
+                max_height: 1080,
+            }),
+            "unexpected VSR parsed ceiling: {parsed:?}"
         );
     }
 }

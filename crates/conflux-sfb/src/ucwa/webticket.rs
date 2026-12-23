@@ -47,9 +47,13 @@ impl UcwaAuth {
     }
 
     /// Attaches the appropriate UCWA authentication header(s) to an outbound request.
+    ///
+    /// Both OAuth Bearer and SOAP WebTicket send `X-MS-Namespace: internal`, matching the
+    /// official SfB Web App and unlocking `applicationSharing` (`addScreenSharing`) policies
+    /// on default SfB Server 2019/SE front-ends.
     pub fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self {
-            Self::Bearer(tok) => req.bearer_auth(tok),
+            Self::Bearer(tok) => req.bearer_auth(tok).header("X-MS-Namespace", "internal"),
             Self::WebTicket(cwt) => req
                 .header("X-MS-WebTicket", cwt)
                 .header("X-MS-Namespace", "internal"),

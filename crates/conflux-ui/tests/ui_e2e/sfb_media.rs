@@ -749,11 +749,78 @@ fn headless_gtk4_ui_live_sfb_e2e() {
         .expect("live peer SrtpVideoSender");
         peer_video_tx.start().expect("live peer video tx start");
 
+        // Also start a real VbSS screen share through RTCASMCU so the headless GTK4 UI
+        // proves live VbSS screen-share reception & rendering in its Stage view!
+        let mut vbss_events = client.lock().await.subscribe();
+        let vbss_key = SrtpKeyMaterial::generate();
+        let mut vbss_nice = conflux_sfb::NiceIceSession::gather_vbss(None)
+            .await
+            .expect("peer gather_vbss");
+        let vbss_offer = vbss_nice
+            .build_vbss_sdp_offer(
+                "0",
+                &vbss_key.to_sdp_inline_base64(),
+                conflux_sfb::AppSharingRole::Sharer,
+            )
+            .expect("peer build_vbss_sdp_offer");
+        client
+            .lock()
+            .await
+            .add_application_sharing_sdp(&vbss_offer)
+            .await
+            .expect("peer add_application_sharing_sdp");
+        let vbss_sdp = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Ok(ev) = vbss_events.recv().await {
+                if let MeetingEvent::ApplicationSharingNegotiated { sdp_answer } = ev {
+                    return Some(sdp_answer);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+        .expect("live peer did not receive RTCASMCU VbSS SDP answer");
+        let mut vbss_bridge = conflux_core::activate_vbss_bridge(
+            &mut vbss_nice,
+            &vbss_sdp,
+            vbss_key.raw,
+            conflux_sfb::AppSharingRole::Sharer,
+            None,
+            54820,
+        )
+        .await
+        .expect("live peer activate_vbss_bridge");
+        let vbss_cfg = SrtpEndpointConfig {
+            local_bind_port: vbss_bridge.video.local_rx_port,
+            remote_host: "127.0.0.1".into(),
+            remote_port: vbss_bridge.video.remote_tx_port,
+            local_key: vbss_key.raw,
+            remote_key: vbss_bridge.video.remote_key,
+        };
+        let peer_vbss_tx = SrtpVideoSender::new_test_pattern_with_ssrc(
+            &vbss_cfg,
+            u32::from(vbss_bridge.video.payload_type),
+            "smpte",
+            vbss_bridge.video.local_ssrc,
+        )
+        .expect("live peer VbSS SrtpVideoSender");
+        if let Some(ref q) = vbss_bridge.video_quality {
+            peer_vbss_tx.set_quality_controller(Arc::clone(q));
+        }
+        peer_vbss_tx.start().expect("live peer VbSS tx start");
+
         let _ = tokio::time::timeout(Duration::from_secs(45), stop_peer_task.notified()).await;
 
         let rx_audio_frames = peer_audio.rx_decoded_frames();
         let rx_video_frames = peer_video_rx.rx_decoded_frames();
 
+        peer_vbss_tx.stop();
+        if let Some(vsr) = vbss_bridge.vsr_task.take() {
+            vsr.abort();
+        }
+        let _ = client.lock().await.stop_application_sharing().await;
+        drop(vbss_nice);
         peer_video_tx.stop();
         peer_video_rx.stop();
         peer_audio.stop();
@@ -766,7 +833,7 @@ fn headless_gtk4_ui_live_sfb_e2e() {
         (rx_audio_frames, rx_video_frames)
     });
 
-    // Give peer 2s to connect and publish into RTCAVMCU before GTK4 UI joins
+    // Give peer 2s to connect and publish into RTCAVMCU + RTCASMCU before GTK4 UI joins
     std::thread::sleep(Duration::from_secs(2));
 
     let bin = env!("CARGO_BIN_EXE_conflux");
@@ -774,6 +841,7 @@ fn headless_gtk4_ui_live_sfb_e2e() {
         .command(bin, &["--media-e2e-test", &meeting_url])
         .env("CONFLUX_FAKE_MEDIA", "1")
         .env("CONFLUX_EXPECT_REMOTE_STREAMS", "1")
+        .env("CONFLUX_EXPECT_VBSS_SCREEN", "1")
         .output()
         .expect("failed to launch conflux --media-e2e-test against live SfB SE");
 

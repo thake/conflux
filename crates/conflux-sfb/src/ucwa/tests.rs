@@ -495,3 +495,123 @@ async fn real_sfb_typing_participants_and_empty_post_content_length_zero() {
         headers[2]
     );
 }
+
+#[test]
+fn bearer_auth_attaches_internal_namespace_header() {
+    let client = reqwest::Client::new();
+    let req = UcwaAuth::Bearer("test-token".into())
+        .apply(client.get("https://webext.example.com/ucwa/oauth/v1/applications"))
+        .build()
+        .expect("build bearer request");
+    assert_eq!(
+        req.headers()
+            .get(reqwest::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer test-token")
+    );
+    assert_eq!(
+        req.headers()
+            .get("X-MS-Namespace")
+            .and_then(|v| v.to_str().ok()),
+        Some("internal")
+    );
+}
+
+#[test]
+fn decode_data_uri_sdp_preserves_plus_in_srtp_key_from_dotnet_urlencode() {
+    // Real RTCASMCU encodes `mediaAnswer` with .NET HttpUtility.UrlEncode:
+    // spaces become `+`, literal `+` inside base64 SRTP keys becomes `%2b`.
+    let uri = "data:application/sdp,v%3d0%0d%0am%3dvideo+52212+RTP%2fSAVP+122%0d%0aa%3dcrypto%3a1+AES_CM_128_HMAC_SHA1_80+inline%3aabcd%2befgh%2fijk%7c2%5e31%7c1%3a1%0d%0a";
+    let decoded = decode_data_uri_sdp(uri).expect("decode RTCASMCU UrlEncode SDP");
+    assert!(decoded.contains("m=video 52212 RTP/SAVP 122"));
+    assert!(decoded.contains("inline:abcd+efgh/ijk|2^31|1:1"));
+}
+
+#[tokio::test]
+async fn parse_events_handles_real_sfb_application_sharer_without_spurious_join_stop() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+
+    let batch_json = serde_json::json!({
+        "_links": { "next": { "href": "/ucwa/events?ack=3" } },
+        "sender": [{
+            "rel": "conversation",
+            "events": [
+                {
+                    "type": "updated",
+                    "link": { "rel": "applicationSharing", "href": "/ucwa/conv/as" },
+                    "_embedded": {
+                        "applicationSharing": {
+                            "state": "Disconnected",
+                            "rel": "applicationSharing",
+                            "_links": {
+                                "addScreenSharing": { "href": "/ucwa/as/addScreenSharing" }
+                            }
+                        }
+                    }
+                },
+                {
+                    "type": "added",
+                    "link": {
+                        "rel": "applicationSharer",
+                        "href": "/ucwa/conv/participants/alice1",
+                        "title": "Alice Presenter"
+                    },
+                    "in": { "rel": "applicationSharing" }
+                },
+                {
+                    "type": "deleted",
+                    "link": {
+                        "rel": "applicationSharer",
+                        "href": "/ucwa/conv/participants/alice1"
+                    },
+                    "in": { "rel": "applicationSharing" }
+                }
+            ]
+        }]
+    })
+    .to_string();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            batch_json.len(),
+            batch_json
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+
+    let ucwa = UcwaClient::new(reqwest::Client::new());
+    let batch = ucwa
+        .poll_events(
+            &origin,
+            &format!("{origin}/ucwa/events?ack=1"),
+            &UcwaAuth::Bearer("tok".into()),
+            "Bob",
+        )
+        .await
+        .unwrap();
+    let _ = server.await;
+
+    assert_eq!(
+        batch.discovered_add_application_sharing_url.as_deref(),
+        Some(format!("{origin}/ucwa/as/addScreenSharing").as_str())
+    );
+    // Must NOT emit a spurious ScreenShareStopped for the initial state="Disconnected" without presenterName
+    assert_eq!(batch.events.len(), 2, "got {:?}", batch.events);
+    assert!(matches!(
+        &batch.events[0],
+        MeetingEvent::ScreenShareStarted { presenter_id, presenter_name }
+            if presenter_id == "/ucwa/conv/participants/alice1" && presenter_name == "Alice Presenter"
+    ));
+    assert!(matches!(
+        &batch.events[1],
+        MeetingEvent::ScreenShareStopped { presenter_id }
+            if presenter_id == "/ucwa/conv/participants/alice1"
+    ));
+}

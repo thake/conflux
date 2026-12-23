@@ -148,6 +148,7 @@ pub struct MeetingClient {
     events_tx: broadcast::Sender<MeetingEvent>,
     state: Arc<RwLock<MeetingState>>,
     session: Arc<RwLock<Option<AnonymousSession>>>,
+    vbss_enabled: Arc<std::sync::atomic::AtomicBool>,
     participants: Arc<RwLock<Vec<Participant>>>,
     last_probe: Arc<RwLock<Option<CachedProbe>>>,
     poll_task: Option<JoinHandle<()>>,
@@ -222,6 +223,7 @@ impl MeetingClient {
             events_tx,
             state: Arc::new(RwLock::new(MeetingState::Disconnected)),
             session: Arc::new(RwLock::new(None)),
+            vbss_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             participants: Arc::new(RwLock::new(Vec::new())),
             last_probe: Arc::new(RwLock::new(None)),
             poll_task: None,
@@ -408,6 +410,8 @@ impl MeetingClient {
             }
         };
 
+        self.vbss_enabled
+            .store(session.vbss_enabled, std::sync::atomic::Ordering::Release);
         *self.session.write().await = Some(session.clone());
         let auth = session.auth();
         let poll_started = Arc::new(tokio::sync::Notify::new());
@@ -607,6 +611,84 @@ impl MeetingClient {
             .await
     }
 
+    /// Non-blocking check returning `true` when the active UCWA session advertised
+    /// `"videoBasedScreenSharing": "Enabled"` (SfB Server 2019/SE VbSS mode over `RTCASMCU`).
+    pub fn is_vbss_enabled(&self) -> bool {
+        self.vbss_enabled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns `true` when the active UCWA session advertised `"videoBasedScreenSharing": "Enabled"`
+    /// (SfB Server 2019/SE VbSS mode over `RTCASMCU`), or `false` for legacy RDP (`x-data`).
+    pub async fn vbss_enabled(&self) -> bool {
+        self.is_vbss_enabled()
+    }
+
+    /// Sends a raw SDP offer (such as a VbSS `applicationsharing-video` offer) to UCWA
+    /// `addScreenSharing` / `addApplicationSharing`.
+    pub async fn add_application_sharing_sdp(&self, sdp_offer: &str) -> Result<()> {
+        let sess = self
+            .session
+            .read()
+            .await
+            .clone()
+            .ok_or(SfbError::NotConnected)?;
+        let as_url = sess
+            .add_application_sharing_url
+            .clone()
+            .or_else(|| {
+                sess.add_audio_video_url.as_ref().map(|u| {
+                    u.replace("/audioVideoInvitations?", "/applicationSharingInvitations?")
+                })
+            })
+            .ok_or_else(|| {
+                SfbError::MediaNegotiation(
+                    "addApplicationSharing endpoint not yet advertised by conference".into(),
+                )
+            })?;
+        self.ucwa
+            .add_application_sharing(&as_url, &sess.auth(), sdp_offer)
+            .await
+    }
+
+    /// Fetches a participant's `participantApplicationSharing` resource (`.../participants/<id>/applicationSharing`)
+    /// to discover their VbSS `sourceId` (MSI) for `[MS-RTP]` VSR requests on `RTCASMCU`.
+    pub async fn fetch_participant_appsharing_msi(
+        &self,
+        participant_href: &str,
+    ) -> Result<Option<u32>> {
+        let (url, auth) = {
+            let guard = self.session.read().await;
+            let sess = guard.as_ref().ok_or(SfbError::NotConnected)?;
+            let href = if participant_href.ends_with("/applicationSharing") {
+                participant_href.to_string()
+            } else {
+                format!(
+                    "{}/applicationSharing",
+                    participant_href.trim_end_matches('/')
+                )
+            };
+            let resolved = crate::ucwa::resolve_href(&sess.origin, &href).ok_or_else(|| {
+                SfbError::Ucwa(format!(
+                    "invalid participantApplicationSharing href: {href}"
+                ))
+            })?;
+            (resolved, sess.auth())
+        };
+        let v = self.ucwa.fetch_resource(&url, &auth).await?;
+        info!(%url, json = %v, "Fetched UCWA participantApplicationSharing resource");
+        let msi = v
+            .get("applicationSharingSourceId")
+            .or_else(|| v.get("sourceId"))
+            .or_else(|| v.get("videoSourceId"))
+            .or_else(|| v.get("applicationSharingVideoSourceId"))
+            .and_then(|s| {
+                s.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .or_else(|| s.as_str().and_then(|t| t.parse::<u32>().ok()))
+            });
+        Ok(msi)
+    }
+
     /// Joins the conference's RDP `applicationSharing` modality as a `viewer`.
     /// The remote SDP answer arrives via `MeetingEvent::ApplicationSharingNegotiated`.
     pub async fn start_application_sharing(&self) -> Result<AppSharingOffer> {
@@ -795,6 +877,8 @@ impl MeetingClient {
         } else {
             false
         };
+        self.vbss_enabled
+            .store(false, std::sync::atomic::Ordering::Release);
         self.participants.write().await.clear();
         let cur_state = self.state.read().await.clone();
         if had_poll

@@ -132,6 +132,10 @@ pub struct AnonymousSession {
     pub media_url: Option<String>,
     pub self_identity: Option<String>,
     pub display_name: String,
+    /// True when the server's UCWA `communication` resource advertises
+    /// `"videoBasedScreenSharing": "Enabled"` (SfB Server 2019 / SE default VbSS mode).
+    #[serde(default)]
+    pub vbss_enabled: bool,
 }
 
 impl AnonymousSession {
@@ -416,10 +420,16 @@ impl UcwaClient {
                 .map(str::to_string)
         });
 
+        let vbss_enabled = body
+            .pointer("/_embedded/communication/videoBasedScreenSharing")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("Enabled"));
+
         info!(
             %app_self_url,
             %events_url,
             join_url = ?join_online_meeting_url,
+            vbss_enabled,
             "UCWA 2.0 anonymous application initialized"
         );
 
@@ -443,6 +453,7 @@ impl UcwaClient {
             media_url,
             self_identity,
             display_name: display_name.to_string(),
+            vbss_enabled,
         })
     }
 

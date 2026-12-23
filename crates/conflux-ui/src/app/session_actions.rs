@@ -910,17 +910,20 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
         let sharer_rx_share = Arc::clone(&sharer_frame_rx);
         let status_pill_share = status_pill.clone();
         let active_backend_share = Arc::clone(&active_backend);
+        let ctx_share = Rc::clone(ctx);
         share_btn.connect_clicked(move |_| {
             {
                 let mut m = media.borrow_mut();
                 if m.screencast.is_some()
                     || m.screen_capture.is_some()
+                    || m.vbss_video_tx.is_some()
                     || m.webrtc_screen_tx.is_some()
                     || m.fake_screen_sharing
                 {
                     if let Some(h) = m.rdp_task.take() {
                         h.abort();
                     }
+                    super::vbss::clear_vbss_state(&mut m, &rt);
                     let was_webrtc = m.webrtc_cmd_tx.is_some();
                     m.stop_screen_audio();
                     if was_webrtc {
@@ -1034,7 +1037,12 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                         ));
                         return;
                     }
-                    // SfB 2019 (or synthetic test) outbound screen share alongside active SRTP webcam
+                    // SfB 2019 / SE (or synthetic test) outbound screen share alongside active SRTP webcam
+                    drop(m);
+                    if super::vbss::try_start_fake_vbss_share(&ctx_share) {
+                        return;
+                    }
+                    let mut m = media.borrow_mut();
                     if let Ok((cap, frame_rx)) =
                         ScreenCaptureSource::new_test_pattern("smpte", 640, 360)
                     {
@@ -1159,6 +1167,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 if let Some(h) = m.rdp_task.take() {
                     h.abort();
                 }
+                super::vbss::clear_vbss_state(&mut m, &rt);
                 (m.popout_window.take(), m.presenter_window.take())
             };
             if let Some(pw) = pw_to_destroy {

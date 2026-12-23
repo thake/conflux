@@ -192,7 +192,9 @@ impl MeetingClient {
                             if need_fetch
                                 && let Ok(as_json) = ucwa.fetch_resource(&as_url, &auth).await
                                 && let Some(href) = as_json
-                                    .pointer("/_links/addScreenViewing/href")
+                                    .pointer("/_links/addScreenSharing/href")
+                                    .or_else(|| as_json.pointer("/_links/startScreenSharing/href"))
+                                    .or_else(|| as_json.pointer("/_links/addScreenViewing/href"))
                                     .or_else(|| {
                                         as_json.pointer("/_links/addApplicationSharing/href")
                                     })
@@ -436,6 +438,25 @@ impl MeetingClient {
                                         .await
                                         .retain(|p| p.id != *participant_id);
                                     let _ = events_tx.send(ev);
+                                }
+                                MeetingEvent::ScreenShareStarted {
+                                    presenter_id,
+                                    presenter_name,
+                                } => {
+                                    let resolved_name = if presenter_name == "Presenter" {
+                                        let guard = participants.read().await;
+                                        guard
+                                            .iter()
+                                            .find(|p| p.id == *presenter_id)
+                                            .map(|p| p.display_name.clone())
+                                            .unwrap_or_else(|| presenter_name.clone())
+                                    } else {
+                                        presenter_name.clone()
+                                    };
+                                    let _ = events_tx.send(MeetingEvent::ScreenShareStarted {
+                                        presenter_id: presenter_id.clone(),
+                                        presenter_name: resolved_name,
+                                    });
                                 }
                                 _ => {
                                     let _ = events_tx.send(ev);

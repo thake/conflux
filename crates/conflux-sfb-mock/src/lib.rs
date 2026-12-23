@@ -376,7 +376,7 @@ async fn create_ucwa_application(
                 "uri": format!("sip:guest-{sid}@mock.local")
             },
             "communication": {
-                "videoBasedScreenSharing": "Enabled",
+                "videoBasedScreenSharing": "Disabled",
                 "_links": {
                     "joinOnlineMeeting": {
                         "href": format!("/ucwa/oauth/v1/applications/{sid}/communication/joinOnlineMeeting")

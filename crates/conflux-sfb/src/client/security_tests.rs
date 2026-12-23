@@ -530,6 +530,7 @@ async fn sfb_webticket_session_sends_webticket_headers_across_post_201_chat_typi
         access_token: "cwt=WEBTICKET_POST201".into(),
         auth_scheme: UcwaAuthScheme::WebTicket,
         display_name: "Alex".into(),
+        vbss_enabled: false,
     });
 
     client.send_chat("Hello WebTicket").await.unwrap();

@@ -4,9 +4,10 @@ use conflux_media::{
     AdaptiveVideoQuality, AudioPipeline, MicLevelMonitor, MultiStreamVideoReceiver, RdpFrame,
     RemoteVideoStream, ScreenAudioCapture, ScreenCaptureSource, ScreenCastSession,
     SharedAudioProcessing, SharedBackgroundEffect, SrtpAudioTransport, SrtpEndpointConfig,
-    SrtpVideoSender, VideoPipeline, WebRtcMicSender, WebRtcScreenAudioSender, WebRtcVideoSender,
+    SrtpVideoReceiver, SrtpVideoSender, VideoPipeline, WebRtcMicSender, WebRtcScreenAudioSender,
+    WebRtcVideoSender,
 };
-use conflux_sfb::SrtpKeyMaterial;
+use conflux_sfb::{AppSharingRole, NiceIceSession, SrtpKeyMaterial};
 use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{Overlay, Picture, Window};
@@ -114,6 +115,17 @@ pub(crate) enum UiMsg {
         slot: std::sync::Arc<std::sync::Mutex<Option<RdpFrame>>>,
         pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
+    VbssMediaReady {
+        role: AppSharingRole,
+        local_rx_port: u16,
+        remote_tx_port: u16,
+        local_key: [u8; 30],
+        remote_key: [u8; 30],
+        payload_type: u8,
+        local_ssrc: u32,
+        vsr_task: Option<tokio::task::JoinHandle<()>>,
+        video_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
+    },
     RdpScreenStopped,
     ChatSendFailed {
         text: String,
@@ -157,6 +169,13 @@ pub(crate) fn format_breakout_countdown(remaining_secs: u64) -> String {
     }
 }
 
+pub(crate) struct VbssSessionSlot {
+    pub(crate) nice: NiceIceSession,
+    pub(crate) role: AppSharingRole,
+    pub(crate) local_key: SrtpKeyMaterial,
+    pub(crate) target_msi: Option<u32>,
+}
+
 pub(crate) struct MediaState {
     pub(crate) audio: Option<AudioPipeline>,
     pub(crate) srtp_audio: Option<SrtpAudioTransport>,
@@ -187,6 +206,10 @@ pub(crate) struct MediaState {
     pub(crate) app_sharing_started: bool,
     pub(crate) rdp_active: bool,
     pub(crate) rdp_task: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) vbss_video_tx: Option<SrtpVideoSender>,
+    pub(crate) vbss_video_rx: Option<SrtpVideoReceiver>,
+    pub(crate) vbss_vsr_task: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) vbss_slot: std::sync::Arc<tokio::sync::Mutex<Option<VbssSessionSlot>>>,
     pub(crate) local_audio_port: u16,
     pub(crate) local_srtp_key: SrtpKeyMaterial,
     pub(crate) local_video_srtp_key: SrtpKeyMaterial,
@@ -293,6 +316,10 @@ impl MediaState {
             app_sharing_started: false,
             rdp_active: false,
             rdp_task: None,
+            vbss_video_tx: None,
+            vbss_video_rx: None,
+            vbss_vsr_task: None,
+            vbss_slot: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             local_audio_port: 54300,
             local_srtp_key: SrtpKeyMaterial::generate(),
             local_video_srtp_key: SrtpKeyMaterial::generate(),

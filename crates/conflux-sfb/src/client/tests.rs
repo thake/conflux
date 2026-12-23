@@ -48,6 +48,7 @@ async fn organizer_moderation_handle_posts_expected_ucwa_actions() {
         access_token: "test-bearer".into(),
         auth_scheme: crate::ucwa::UcwaAuthScheme::Bearer,
         display_name: "Organizer".into(),
+        vbss_enabled: false,
     });
 
     let handle = client.moderation_handle();
@@ -268,11 +269,19 @@ async fn sfb_client_aligns_launcher_and_ucwa_headers_caches_probe_and_avoids_bra
             Some("application/json"),
             "missing Accept: application/json on {m} {p}"
         );
-        assert_eq!(
-            find_hdr(hdrs, "x-ms-namespace"),
-            None,
-            "fabricated X-MS-Namespace must not be sent on {m} {p}"
-        );
+        if find_hdr(hdrs, "authorization").is_some() {
+            assert_eq!(
+                find_hdr(hdrs, "x-ms-namespace"),
+                Some("internal"),
+                "X-MS-Namespace: internal is required on authenticated SfB 2019/SE UCWA {m} {p} to unlock VbSS addScreenSharing"
+            );
+        } else {
+            assert_eq!(
+                find_hdr(hdrs, "x-ms-namespace"),
+                None,
+                "X-MS-Namespace should not be sent on unauthenticated discovery {m} {p}"
+            );
+        }
         assert_eq!(
             find_hdr(hdrs, "x-ms-origin"),
             None,
