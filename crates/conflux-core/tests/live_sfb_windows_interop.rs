@@ -253,6 +253,10 @@ async fn live_sfb_windows_desktop_client_interop_e2e() {
         video_tx.set_quality_controller(Arc::clone(q));
     }
     video_tx.start().expect("video_tx start");
+    // Receive official Windows lync.exe webcam video (Unity Video Capture) on the same bridge.
+    let video_rx =
+        SrtpVideoReceiver::new(&video_cfg, i32::from(vb.payload_type), true).expect("video_rx");
+    video_rx.start().expect("video_rx start");
 
     write_marker(&marker_dir, "PHASE1_CONFLUX_READY", "OK");
     println!("[WIN-INTEROP] Phase 1 ready — waiting for Windows lync.exe chat & screenshot...");
@@ -272,6 +276,19 @@ async fn live_sfb_windows_desktop_client_interop_e2e() {
     };
     let roster_snapshot = roster.lock().await.clone();
     let audio_rx_from_win = audio_txrx.rx_decoded_frames();
+    let video_rx_from_win = video_rx.rx_decoded_frames();
+    println!(
+        "[WIN-INTEROP] Phase 1 inbound media from lync.exe: audio_frames={audio_rx_from_win} video_frames={video_rx_from_win} video_msis={:?}",
+        *participant_msis.lock().await
+    );
+    assert!(
+        audio_rx_from_win > 0,
+        "Conflux should decode G.722 audio (440 Hz VB-Cable mic) from official Windows lync.exe (got {audio_rx_from_win})"
+    );
+    assert!(
+        video_rx_from_win > 0,
+        "Conflux should decode H.264 webcam video (Unity Video Capture) from official Windows lync.exe (got {video_rx_from_win})"
+    );
     println!(
         "[WIN-INTEROP] Phase 1 stats: saw_win_chat={saw_win_chat} win_sender={win_sender:?} saw_typing={} audio_rx_from_win={audio_rx_from_win} roster={roster_snapshot:?}",
         saw_typing.load(std::sync::atomic::Ordering::SeqCst),
@@ -460,6 +477,21 @@ async fn live_sfb_windows_desktop_client_interop_e2e() {
     let _ = sfb_client.read().await.stop_application_sharing().await;
     drop(sharer_nice);
 
+    // Simultaneity proof: A/V from lync.exe must have kept flowing during both VbSS phases.
+    let audio_end = audio_txrx.rx_decoded_frames();
+    let video_end = video_rx.rx_decoded_frames();
+    println!(
+        "[WIN-INTEROP] A/V during simultaneous screen share: audio {audio_rx_from_win}->{audio_end}, video {video_rx_from_win}->{video_end}"
+    );
+    assert!(
+        audio_end > audio_rx_from_win,
+        "lync.exe audio stopped flowing during simultaneous screen sharing"
+    );
+    assert!(
+        video_end > video_rx_from_win,
+        "lync.exe webcam video stopped flowing during simultaneous screen sharing"
+    );
+    video_rx.stop();
     video_tx.stop();
     audio_txrx.stop();
     if let Some(vsr) = av_bridges.vsr_task.take() {

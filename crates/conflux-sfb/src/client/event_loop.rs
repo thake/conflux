@@ -142,6 +142,8 @@ impl MeetingClient {
                                                     let title = v
                                                         .pointer("/_links/participant/title")
                                                         .and_then(|s| s.as_str())
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
                                                         .map(str::to_string)
                                                         .or(fallback_name);
                                                     info!(?msi, %dir, "Fetched deferred UCWA participantVideo resource");
@@ -469,6 +471,8 @@ impl MeetingClient {
                                                     let title = v
                                                         .pointer("/_links/participant/title")
                                                         .and_then(|s| s.as_str())
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
                                                         .map(str::to_string)
                                                         .or(fallback_name);
                                                     info!(?msi, %dir, "Fetched UCWA participantVideo resource");

@@ -431,6 +431,8 @@ impl UcwaClient {
                                     v.pointer("/_links/participant/title")
                                         .and_then(Value::as_str)
                                 })
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
                                 .map(str::to_string);
                             let msi = pv.and_then(|v| {
                                 v.get("sourceId")
