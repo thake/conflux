@@ -52,6 +52,9 @@ pub struct MockCmsConfig {
     pub kick_after_ms: Option<u64>,
     /// If `Some(ms)`, push `POST /api/call/streams/selection` stopping Extended screen share.
     pub stop_screenshare_after_ms: Option<u64>,
+    /// If `Some(ms)`, simulate another presenter taking over CMS Extended screen share by pushing
+    /// `POST /api/call/streams/selection` (`Extended: false`) AND `PUT /api/call/participants/{remote_guid}` (`sharing: true`).
+    pub remote_presenter_takeover_after_ms: Option<u64>,
     /// If `true`, drop the first authenticated WebSocket once to exercise auto-reconnect.
     pub drop_ws_once: bool,
     /// If `Some(ms)`, drop the first authenticated WebSocket after `ms` (mid-call drop).
@@ -554,6 +557,25 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
         });
     }
 
+    if let Some(takeover_ms) = state.cfg.remote_presenter_takeover_after_ms {
+        let tx = timer_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(takeover_ms)).await;
+            let _ = tx
+                .send((
+                    "/api/call/streams/selection",
+                    json!({
+                        "streams": [
+                            { "purpose": "Main", "audio": true, "video": true },
+                            { "purpose": "Extended", "audio": false, "video": false }
+                        ]
+                    }),
+                ))
+                .await;
+            let _ = tx.send(("__remote_takeover__", Value::Null)).await;
+        });
+    }
+
     let mut lobby_cycle_spawned = false;
     loop {
         tokio::select! {
@@ -564,6 +586,34 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
                     }
                     let _ = sink.close().await;
                     break;
+                }
+                if path == "__remote_takeover__" {
+                    let remote_sharing_payload = Value::String(
+                        json!({
+                            "displayName": "CMS Remote Presenter",
+                            "uri": "presenter@cms.mock",
+                            "audioMuted": false,
+                            "audioBlocked": false,
+                            "videoBlocked": false,
+                            "audioOnly": false,
+                            "speaking": true,
+                            "sharing": true,
+                            "awaitingActivation": false,
+                            "guest": false,
+                            "handStatus": "lowered",
+                            "state": "connected"
+                        })
+                        .to_string(),
+                    );
+                    let _ = send_push(
+                        &mut sink,
+                        &state,
+                        "PUT",
+                        &format!("/api/call/participants/{}", state.remote_guid),
+                        remote_sharing_payload,
+                    )
+                    .await;
+                    continue;
                 }
                 let _ = send_push(&mut sink, &state, "POST", path, data).await;
                 if path == "/api/call/session/end" {

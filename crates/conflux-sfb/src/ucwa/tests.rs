@@ -643,3 +643,74 @@ fn empty_ad_display_name_falls_back_to_sip_address_instead_of_blank_string() {
     assert_eq!(msg.sender_id, "/ucwa/conv/participants/org1");
     assert_eq!(msg.text, "Hello");
 }
+
+#[tokio::test]
+async fn parse_events_emits_screen_share_failed_on_rejected_invitation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+
+    let batch_json = serde_json::json!({
+        "_links": { "next": { "href": "/ucwa/events?ack=4" } },
+        "sender": [{
+            "rel": "conversation",
+            "events": [
+                {
+                    "type": "completed",
+                    "link": { "rel": "applicationSharingInvitation", "href": "/ucwa/inv/1" },
+                    "_embedded": {
+                        "applicationSharingInvitation": {
+                            "state": "Failed"
+                        }
+                    }
+                },
+                {
+                    "type": "completed",
+                    "link": { "rel": "applicationSharingInvitation", "href": "/ucwa/inv/2" },
+                    "_embedded": {
+                        "applicationSharingInvitation": {
+                            "state": "Failed",
+                            "reason": { "code": "Forbidden", "message": "Presenter role required" }
+                        }
+                    }
+                }
+            ]
+        }]
+    })
+    .to_string();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            batch_json.len(),
+            batch_json
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+
+    let ucwa = UcwaClient::new(reqwest::Client::new());
+    let batch = ucwa
+        .poll_events(
+            &origin,
+            &format!("{origin}/ucwa/events?ack=3"),
+            &UcwaAuth::Bearer("tok".into()),
+            "Guest",
+        )
+        .await
+        .unwrap();
+    let _ = server.await;
+
+    assert_eq!(batch.events.len(), 2, "got {:?}", batch.events);
+    assert!(matches!(
+        &batch.events[0],
+        MeetingEvent::ScreenShareFailed { reason } if reason.contains("rejected by the server")
+    ));
+    assert!(matches!(
+        &batch.events[1],
+        MeetingEvent::ScreenShareFailed { reason } if reason == "Presenter role required"
+    ));
+}

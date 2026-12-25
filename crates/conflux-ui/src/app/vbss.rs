@@ -1,14 +1,16 @@
 use super::context::AppContext;
+use crate::chat::{MAX_CHAT_ROWS, append_chat_row_capped, make_system_divider};
 use crate::stage::{rebuild_stage, sync_popout_window};
 use crate::state::{LayoutMode, MediaState, UiMsg, VbssSessionSlot};
 use crate::theme::{DockStyle, set_dock_btn_state};
-use conflux_core::{activate_vbss_bridge, start_vbss_negotiation_rw};
+use conflux_core::{ConferenceEvent, activate_vbss_bridge, start_vbss_negotiation_rw};
 use conflux_media::{
     AdaptiveVideoQuality, RdpFrame, ScreenCastSession, SrtpEndpointConfig, SrtpVideoReceiver,
     SrtpVideoSender,
 };
 use conflux_sfb::{AppSharingRole, MeetingClient, SrtpKeyMaterial};
 use gtk4::gdk;
+use gtk4::glib;
 use gtk4::prelude::*;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -162,6 +164,79 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
         .set_tooltip_text(Some("Connected to meeting"));
 }
 
+/// Recovers the UI cleanly when a server rejects or fails a local screen-share / takeover attempt
+/// (e.g. SfB `applicationSharingInvitation state=Failed` or HTTP 403/409). Tears down any active
+/// or pending local capture, hides the Presenter Companion, resets the Share button, and surfaces
+/// a clear toast + chat divider so the user is never left stuck in "Sharing Screen".
+pub(crate) fn handle_screen_share_failed(ctx: &Rc<AppContext>, reason: &str) {
+    if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
+        return;
+    }
+    let (pw_to_hide, webrtc_cmd_tx) = {
+        let mut m = ctx.media.borrow_mut();
+        m.fake_screen_sharing = false;
+        m.stop_screen_audio();
+        m.screen_capture = None;
+        m.screencast = None;
+        m.webrtc_screen_tx = None;
+        if let Some(h) = m.rdp_task.take() {
+            h.abort();
+        }
+        clear_vbss_state(&mut m, &ctx.rt);
+        (m.presenter_window.clone(), m.webrtc_cmd_tx.clone())
+    };
+    if let Some(cmd_tx) = webrtc_cmd_tx {
+        let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+            active: false,
+            width: 0,
+            height: 0,
+            has_audio: false,
+        });
+    }
+    if let Some(pw) = pw_to_hide {
+        pw.hide();
+    }
+    ctx.meeting.presenter_dock_btn.set_visible(false);
+    set_dock_btn_state(
+        &ctx.meeting.share_btn,
+        "screen-shared-symbolic",
+        "Share",
+        DockStyle::Normal,
+    );
+    let offer_slot = Arc::clone(&ctx.app_sharing_offer);
+    ctx.rt.spawn(async move {
+        *offer_slot.lock().await = None;
+    });
+    let msg = format!("Screen share could not start: {reason}");
+    ctx.header.status_pill.set_tooltip_text(Some(&msg));
+    let toast_gen = ctx.reaction_toast_gen.get().wrapping_add(1);
+    ctx.reaction_toast_gen.set(toast_gen);
+    ctx.meeting.reaction_toast_label.set_text(&msg);
+    ctx.meeting.reaction_toast_label.set_visible(true);
+    let toast_w = ctx.meeting.reaction_toast_label.downgrade();
+    let gen_ref = Rc::clone(&ctx.reaction_toast_gen);
+    glib::timeout_add_seconds_local_once(5, move || {
+        if gen_ref.get() == toast_gen
+            && let Some(lbl) = toast_w.upgrade()
+        {
+            lbl.set_visible(false);
+        }
+    });
+    let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
+    append_chat_row_capped(
+        &ctx.meeting.chat_list,
+        &make_system_divider(&msg, &now_hhmm),
+        MAX_CHAT_ROWS,
+    );
+    rebuild_stage(
+        &ctx.meeting.stage_container,
+        &ctx.meeting.video_picture,
+        &ctx.meeting.local_preview_frame,
+        &ctx.media,
+        &ctx.header.layout_btn,
+    );
+}
+
 /// Joins an active SfB screen share as Viewer using VbSS (`RTCASMCU`) when the server
 /// advertises `videoBasedScreenSharing: Enabled`, or Legacy RDP (`x-data`) otherwise.
 pub(crate) fn spawn_sfb_screen_viewer(
@@ -245,6 +320,7 @@ pub(crate) fn spawn_sfb_screen_sharer(
     let rx_slot = Arc::clone(&ctx.sharer_frame_rx);
     let vbss_slot = Arc::clone(&ctx.media.borrow().vbss_slot);
     let tx = ctx.ui_tx.clone();
+    let session_gen = ctx.session_gen.load(Ordering::SeqCst);
     ctx.rt.spawn(async move {
         if stop_prior_first {
             let _ = sfb_c.read().await.stop_application_sharing().await;
@@ -276,7 +352,12 @@ pub(crate) fn spawn_sfb_screen_sharer(
                 Err(e) => {
                     error!(error = %e, "Failed to start VbSS screen sharing");
                     let _ = tx
-                        .send(UiMsg::MediaStatus(format!("Screen Share Failed: {e}")))
+                        .send(UiMsg::SessionScoped {
+                            session_gen,
+                            msg: Box::new(UiMsg::Conference(ConferenceEvent::ScreenShareFailed {
+                                reason: e.to_string(),
+                            })),
+                        })
                         .await;
                 }
             }
@@ -301,7 +382,12 @@ pub(crate) fn spawn_sfb_screen_sharer(
             Err(e) => {
                 error!(error = %e, "Failed to start RDP screen sharing");
                 let _ = tx
-                    .send(UiMsg::MediaStatus(format!("Screen Share Failed: {e}")))
+                    .send(UiMsg::SessionScoped {
+                        session_gen,
+                        msg: Box::new(UiMsg::Conference(ConferenceEvent::ScreenShareFailed {
+                            reason: e.to_string(),
+                        })),
+                    })
                     .await;
             }
         }

@@ -351,4 +351,111 @@ pub(super) async fn run_rounds_21_22(
         leave_btn_u.emit_clicked();
         tick().await;
     }
+
+    // R22.6: Rejected/failed screen-share takeover (`ConferenceEvent::ScreenShareFailed`) must
+    // tear down local capture, hide Presenter Companion, reset Share button, and show an error toast
+    if crate::test_harness::ux_should_run("R22.6") {
+        *ran_cases += 1;
+        let ss_caps = conflux_core::Capabilities {
+            screenshare: true,
+            ..Default::default()
+        };
+        let _ = ui_tx_u
+            .send(UiMsg::Conference(ConferenceEvent::StateChanged(
+                ConferenceState::Connected,
+            )))
+            .await;
+        let _ = ui_tx_u
+            .send(UiMsg::Conference(ConferenceEvent::CapabilitiesChanged(
+                ss_caps,
+            )))
+            .await;
+        tick().await;
+        share_btn_u.emit_clicked();
+        tick().await;
+        tick().await;
+        let was_sharing = media_u.borrow().fake_screen_sharing;
+        let _ = ui_tx_u
+            .send(UiMsg::Conference(ConferenceEvent::ScreenShareFailed {
+                reason: "Another participant is already sharing".into(),
+            }))
+            .await;
+        tick().await;
+        tick().await;
+        let still_sharing = media_u.borrow().fake_screen_sharing;
+        let still_screen_audio = media_u.borrow().screen_audio_active;
+        let pres_vis = presenter_dock_u.is_visible();
+        let share_active = share_btn_u.has_css_class("dock-active");
+        let toast_vis = h.reaction_toast_label.is_visible();
+        let toast_txt = h.reaction_toast_label.text().to_string();
+        if !was_sharing
+            || still_sharing
+            || still_screen_audio
+            || pres_vis
+            || share_active
+            || !toast_vis
+            || !toast_txt.contains("Another participant is already sharing")
+        {
+            failures.push(format!(
+                "R22.6: ScreenShareFailed left UI stuck or missing error toast (was={was_sharing}, still={still_sharing}, audio={still_screen_audio}, pres_vis={pres_vis}, share_active={share_active}, toast_vis={toast_vis}, toast={toast_txt:?})"
+            ));
+        }
+        leave_btn_u.emit_clicked();
+        tick().await;
+    }
+
+    // R22.7: Remote presenter takeover (`ConferenceEvent::ScreenShareStarted` arriving ahead of
+    // or without `ScreenShareStopped`) must tear down local WebRTC screen share, send
+    // `SetScreenShareActive { active: false }`, hide Presenter Companion, and reset Share button.
+    if crate::test_harness::ux_should_run("R22.7") {
+        *ran_cases += 1;
+        let ss_caps = conflux_core::Capabilities {
+            screenshare: true,
+            ..Default::default()
+        };
+        let _ = ui_tx_u
+            .send(UiMsg::Conference(ConferenceEvent::StateChanged(
+                ConferenceState::Connected,
+            )))
+            .await;
+        let _ = ui_tx_u
+            .send(UiMsg::Conference(ConferenceEvent::CapabilitiesChanged(
+                ss_caps,
+            )))
+            .await;
+        tick().await;
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
+        media_u.borrow_mut().webrtc_cmd_tx = Some(cmd_tx);
+        share_btn_u.emit_clicked();
+        tick().await;
+        tick().await;
+        while cmd_rx.try_recv().is_ok() {}
+        let _ = ui_tx_u
+            .send(UiMsg::Conference(ConferenceEvent::ScreenShareStarted {
+                presenter_id: "remote-cms-1".into(),
+                presenter_name: "CMS Remote Presenter".into(),
+            }))
+            .await;
+        tick().await;
+        tick().await;
+        let mut saw_stop_cmd = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(
+                cmd,
+                conflux_core::WebRtcMediaCommand::SetScreenShareActive { active: false, .. }
+            ) {
+                saw_stop_cmd = true;
+            }
+        }
+        let still_sharing = media_u.borrow().fake_screen_sharing;
+        let pres_vis = presenter_dock_u.is_visible();
+        let share_active = share_btn_u.has_css_class("dock-active");
+        if still_sharing || pres_vis || share_active || !saw_stop_cmd {
+            failures.push(format!(
+                "R22.7: remote ScreenShareStarted takeover failed to tear down local WebRTC share (still_sharing={still_sharing}, pres_vis={pres_vis}, share_active={share_active}, saw_stop_cmd={saw_stop_cmd})"
+            ));
+        }
+        leave_btn_u.emit_clicked();
+        tick().await;
+    }
 }

@@ -891,6 +891,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         MeetingEvent::ApplicationSharingNegotiated { .. } => {}
+                        MeetingEvent::ScreenShareFailed { reason } => {
+                            eprintln!("[screenshare] Failed: {reason}");
+                        }
                         MeetingEvent::Error(err) => eprintln!("[error] {err}"),
                         MeetingEvent::ParticipantVideoChanged {
                             display_name,

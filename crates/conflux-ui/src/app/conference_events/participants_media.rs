@@ -399,6 +399,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 let m = media.borrow();
                 (m.screencast.is_some()
                     || m.screen_capture.is_some()
+                    || m.webrtc_screen_tx.is_some()
                     || m.vbss_video_tx.is_some()
                     || m.fake_screen_sharing)
                     && !presenter_name.trim().eq_ignore_ascii_case(&local_name)
@@ -406,7 +407,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             };
             if remote_takeover {
                 info!(%presenter_name, "Another participant took over screen sharing — stopping local share and switching to viewer");
-                let pw_to_hide = {
+                let (pw_to_hide, webrtc_cmd_tx) = {
                     let mut m = media.borrow_mut();
                     if let Some(h) = m.rdp_task.take() {
                         h.abort();
@@ -416,9 +417,19 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     m.fake_screen_sharing = false;
                     m.screen_capture = None;
                     m.screencast = None;
+                    m.webrtc_screen_tx = None;
                     m.rdp_active = false;
-                    m.presenter_window.clone()
+                    (m.presenter_window.clone(), m.webrtc_cmd_tx.clone())
                 };
+                if let Some(cmd_tx) = webrtc_cmd_tx {
+                    let _ =
+                        cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+                            active: false,
+                            width: 0,
+                            height: 0,
+                            has_audio: false,
+                        });
+                }
                 if let Some(pw) = pw_to_hide {
                     pw.hide();
                 }
@@ -509,6 +520,9 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 &media,
                 &layout_btn_for_loop,
             );
+        }
+        ConferenceEvent::ScreenShareFailed { reason } => {
+            super::super::vbss::handle_screen_share_failed(ctx, &reason);
         }
 
         ConferenceEvent::LocalAudioMuted(muted) => {

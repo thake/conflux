@@ -71,6 +71,9 @@ pub enum MeetingEvent {
     ScreenShareStopped {
         presenter_id: String,
     },
+    ScreenShareFailed {
+        reason: String,
+    },
     MediaSessionReady {
         mras_relays: Vec<String>,
         remote_ip: Option<String>,

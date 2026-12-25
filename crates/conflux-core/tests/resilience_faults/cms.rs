@@ -412,3 +412,149 @@ async fn cms_blackout_expired_jwt_rejoins_and_rebuilds_media_preserving_screensh
         p.stop();
     }
 }
+
+#[tokio::test]
+async fn cms_screenshare_takeover_preempts_local_switches_to_remote_and_allows_retakeover() {
+    use conflux_media::webrtc::{WebRtcHandle, WebRtcPeer};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let server_peers: Arc<Mutex<Vec<WebRtcHandle>>> = Arc::new(Mutex::new(Vec::new()));
+    let peers_cb = Arc::clone(&server_peers);
+    let offer_handler = Arc::new(move |offer_sdp: String| {
+        let peers = Arc::clone(&peers_cb);
+        Box::pin(async move {
+            let mut guard = peers.lock().await;
+            let is_reoffer = offer_sdp
+                .lines()
+                .find(|l| l.starts_with("o="))
+                .and_then(|l| l.split_whitespace().nth(2))
+                .and_then(|v| v.parse::<u32>().ok())
+                .is_some_and(|v| v > 2);
+            if is_reoffer && let Some(existing) = guard.last() {
+                return existing.accept_reoffer(&offer_sdp).await.ok();
+            }
+            let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let (peer, answer_sdp) = WebRtcPeer::accept_offer(&offer_sdp, bind).await.ok()?;
+            guard.push(peer.start());
+            Some(answer_sdp)
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+    });
+
+    let mock = MockCmsServer::start(MockCmsConfig {
+        expected_numeric_id: Some("5543327".into()),
+        expected_passcode: Some("9850559056".into()),
+        remote_presenter_takeover_after_ms: Some(900),
+        offer_handler: Some(offer_handler),
+        ..Default::default()
+    })
+    .await;
+
+    let mut cms = CmsBackend::new();
+    let mut rx = cms.subscribe();
+    cms.join(
+        &mock.locale_meeting_url("en-US", "5543327", "9850559056"),
+        "CMS Local Sharer",
+    )
+    .await
+    .expect("join CMS");
+    let bridge = cms
+        .start_webrtc_media()
+        .await
+        .expect("start CMS media")
+        .expect("CMS bridge");
+
+    // 1. Local peer starts Extended screen share -> sends a=sendonly re-offer #2
+    bridge
+        .cmd_tx
+        .send(WebRtcMediaCommand::SetScreenShareActive {
+            active: true,
+            width: 1280,
+            height: 720,
+            has_audio: false,
+        })
+        .await
+        .expect("start local share");
+    let d1 = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < d1 && mock.received_offer_count().await < 2 {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        mock.received_offers()
+            .await
+            .last()
+            .is_some_and(|o| o.contains("a=sendonly")),
+        "Local CMS share must send Extended a=sendonly re-offer"
+    );
+
+    // 2. Remote presenter takes over -> ServerStreamSelection(Extended=false) + participant sharing=true
+    let mut saw_stopped = false;
+    let mut saw_remote_started = false;
+    let d2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < d2 && !(saw_stopped && saw_remote_started) {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            match ev {
+                ConferenceEvent::ScreenShareStopped { .. } => saw_stopped = true,
+                ConferenceEvent::ScreenShareStarted { presenter_name, .. }
+                    if presenter_name == "CMS Remote Presenter" =>
+                {
+                    saw_remote_started = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_stopped,
+        "Expected CMS preemption to emit ScreenShareStopped"
+    );
+    assert!(
+        saw_remote_started,
+        "Expected CMS remote presenter takeover to emit ScreenShareStarted(CMS Remote Presenter)"
+    );
+
+    // Client must automatically renegotiate Extended back to a=recvonly (offer #3)
+    let d3 = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < d3 && mock.received_offer_count().await < 3 {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let offers_after_preempt = mock.received_offers().await;
+    assert!(
+        offers_after_preempt.len() >= 3
+            && offers_after_preempt
+                .last()
+                .is_some_and(|o| !o.contains("a=sendonly")),
+        "Expected CMS preemption to renegotiate Extended m-line back to recvonly (offers={})",
+        offers_after_preempt.len()
+    );
+
+    // 3. Reverse takeover: Local peer clicks Share again -> fresh a=sendonly re-offer #4
+    let count_before = offers_after_preempt.len();
+    bridge
+        .cmd_tx
+        .send(WebRtcMediaCommand::SetScreenShareActive {
+            active: true,
+            width: 1280,
+            height: 720,
+            has_audio: false,
+        })
+        .await
+        .expect("retakeover share");
+    let d4 = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < d4 && mock.received_offer_count().await <= count_before {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let final_offers = mock.received_offers().await;
+    assert!(
+        final_offers.len() > count_before
+            && final_offers
+                .last()
+                .is_some_and(|o| o.contains("a=sendonly")),
+        "Expected reverse CMS screen-share takeover to send fresh a=sendonly re-offer"
+    );
+
+    cms.leave().await.expect("clean CMS leave");
+    for p in server_peers.lock().await.drain(..) {
+        p.stop();
+    }
+}

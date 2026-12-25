@@ -740,17 +740,25 @@ impl MeetingBackend for LiveKitBackend {
                                 has_audio,
                             } => {
                                 if active {
-                                    if !sharing_active
-                                        && session
+                                    if !sharing_active {
+                                        match session
                                             .publish_screenshare_on_existing_publisher(
                                                 "screenshare",
                                                 width.max(1280),
                                                 height.max(720),
                                             )
                                             .await
-                                            .is_ok()
-                                    {
-                                        sharing_active = true;
+                                        {
+                                            Ok(_) => sharing_active = true,
+                                            Err(e) => {
+                                                tracing::warn!(error = %e, "Failed to publish LiveKit ScreenShare track");
+                                                let _ = events_for_recovery.send(
+                                                    ConferenceEvent::ScreenShareFailed {
+                                                        reason: e.to_string(),
+                                                    },
+                                                );
+                                            }
+                                        }
                                     }
                                     if has_audio {
                                         if !sharing_audio_active

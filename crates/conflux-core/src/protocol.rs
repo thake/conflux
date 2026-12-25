@@ -392,6 +392,10 @@ pub enum ConferenceEvent {
     ScreenShareStopped {
         presenter_id: String,
     },
+    /// Server rejected or failed a local outbound screen-share / takeover request.
+    ScreenShareFailed {
+        reason: String,
+    },
     BreakoutRoomsUpdated(Vec<BreakoutRoom>),
     BreakoutRoomJoined {
         room_id: String,

@@ -1320,6 +1320,7 @@ impl BbbBackend {
                             // if a BBB 3.0 server rejects screen audio, fall back transparently to video-only.
                             let attempts: &[bool] =
                                 if has_audio { &[true, false] } else { &[false] };
+                            let mut last_ss_err: Option<String> = None;
                             for &try_audio in attempts {
                                 let Ok(ss_sfu) = BbbSfuClient::connect_with_cookie(
                                     &ws_sfu_url,
@@ -1329,6 +1330,8 @@ impl BbbBackend {
                                 .await
                                 else {
                                     warn!("BBB 3.0 SFU screen share WS connect failed");
+                                    last_ss_err =
+                                        Some("BBB SFU WebSocket connection failed".into());
                                     break;
                                 };
                                 let Ok((mut peer, offer_sdp)) =
@@ -1475,6 +1478,7 @@ impl BbbBackend {
                                                     has_audio = try_audio,
                                                     "BBB 3.0 SFU screen share apply_answer failed"
                                                 );
+                                                last_ss_err = Some(e.to_string());
                                                 ss_sfu.close();
                                             }
                                         }
@@ -1485,9 +1489,18 @@ impl BbbBackend {
                                             has_audio = try_audio,
                                             "BBB 3.0 SFU screen share start failed"
                                         );
+                                        last_ss_err = Some(e.to_string());
                                         ss_sfu.close();
                                     }
                                 }
+                            }
+                            if guard.active_screen_sfu.is_none() {
+                                want_screen = false;
+                                let _ = events_tx_sfu.send(ConferenceEvent::ScreenShareFailed {
+                                    reason: last_ss_err.unwrap_or_else(|| {
+                                        "BBB 3.0 SFU rejected screen share".into()
+                                    }),
+                                });
                             }
                         } else if !active
                             && let Some((ss_sfu, handle)) = guard.active_screen_sfu.take()

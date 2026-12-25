@@ -263,6 +263,9 @@ fn map_sfb_event(ev: MeetingEvent) -> Option<ConferenceEvent> {
         MeetingEvent::ScreenShareStopped { presenter_id } => {
             Some(ConferenceEvent::ScreenShareStopped { presenter_id })
         }
+        MeetingEvent::ScreenShareFailed { reason } => {
+            Some(ConferenceEvent::ScreenShareFailed { reason })
+        }
         MeetingEvent::ParticipantVideoChanged {
             participant_id,
             display_name,

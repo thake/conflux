@@ -527,7 +527,31 @@ impl UcwaClient {
                             if let Some(asv) = as_res {
                                 if let Some(state) = asv.get("state").and_then(Value::as_str) {
                                     let reason = asv.get("reason");
-                                    if state.eq_ignore_ascii_case("Failed") || reason.is_some() {
+                                    if state.eq_ignore_ascii_case("Failed") {
+                                        warn!(
+                                            rel,
+                                            state,
+                                            ?reason,
+                                            "UCWA applicationSharing status/error"
+                                        );
+                                        let reason_text = reason
+                                            .and_then(|r| {
+                                                r.as_str().map(str::to_string).or_else(|| {
+                                                    r.get("message")
+                                                        .or_else(|| r.get("subcode"))
+                                                        .or_else(|| r.get("code"))
+                                                        .and_then(Value::as_str)
+                                                        .map(str::to_string)
+                                                })
+                                            })
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or_else(|| {
+                                                "Screen sharing was rejected by the server (another participant may already be sharing)".into()
+                                            });
+                                        events.push(MeetingEvent::ScreenShareFailed {
+                                            reason: reason_text,
+                                        });
+                                    } else if reason.is_some() {
                                         warn!(
                                             rel,
                                             state,

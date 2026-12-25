@@ -280,6 +280,11 @@ impl BbbBackend {
                                         }
                                         Err(e) => {
                                             warn!(error = %e, "Failed to publish dedicated LiveKit ScreenShare track");
+                                            let _ = events_for_lk_watchdog.send(
+                                                ConferenceEvent::ScreenShareFailed {
+                                                    reason: e.to_string(),
+                                                },
+                                            );
                                         }
                                     }
                                 } else if active && screen_announced {
