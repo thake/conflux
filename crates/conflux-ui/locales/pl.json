@@ -235,5 +235,6 @@
   "prejoin.link_help_tooltip": "Pomoc dotycząca linków spotkań dla każdej platformy",
   "presenter.mode_expanded": "2. monitor",
   "presenter.mode_minimal": "Minimalny",
-  "presenter.expand_tooltip": "Przełącz między kompaktowym paskiem a dużym widokiem galerii na drugi monitor"
+  "presenter.expand_tooltip": "Przełącz między kompaktowym paskiem a dużym widokiem galerii na drugi monitor",
+  "chat.everyone": "Wszyscy (Publiczny)"
 }

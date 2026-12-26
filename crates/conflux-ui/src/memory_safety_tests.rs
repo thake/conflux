@@ -181,5 +181,47 @@ pub fn run_gtk4_memory_safety_suite(app: &Application) {
         );
     }
 
+    // 5. popout_window <-> Rc<RefCell<MediaState>> reference-cycle regression (LK-12).
+    {
+        let stage_box = GtkBox::new(Orientation::Vertical, 0);
+        let video_pic = Picture::new();
+        let local_pip = Overlay::new();
+        let layout_btn = MenuButton::new();
+        let popout_chk = gtk4::CheckButton::new();
+        let media = Rc::new(RefCell::new(MediaState::new_headless()));
+        let media_weak = Rc::downgrade(&media);
+        {
+            let mut m = media.borrow_mut();
+            m.rdp_active = true;
+            m.screen_popped_out = true;
+        }
+        crate::stage::sync_popout_window(
+            &stage_box,
+            &video_pic,
+            &local_pip,
+            &media,
+            &layout_btn,
+            &popout_chk,
+        );
+        let pop_weak = media
+            .borrow()
+            .popout_window
+            .as_ref()
+            .expect("popout window should be created")
+            .downgrade();
+        // Drop MediaState without manually clearing popout_window — if popout_window's
+        // close-request closure holds a strong Rc<RefCell<MediaState>>, a permanent cycle leaks both!
+        drop(media);
+        pump_glib_events(20);
+        assert!(
+            media_weak.upgrade().is_none(),
+            "LK-12: popout_window close-request closure created strong Rc cycle leaking MediaState!"
+        );
+        assert!(
+            pop_weak.upgrade().is_none(),
+            "LK-12: MediaState drop must destroy popout_window cleanly!"
+        );
+    }
+
     tracing::info!("GTK4 UI memory-safety & reference-cycle regression suite PASSED!");
 }

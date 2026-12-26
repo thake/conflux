@@ -130,6 +130,12 @@ pub struct AnonymousSession {
     pub stop_application_sharing_url: Option<String>,
     pub app_sharing_renegotiations_url: Option<String>,
     pub media_url: Option<String>,
+    #[serde(default)]
+    pub conversation_url: Option<String>,
+    #[serde(default)]
+    pub enable_audience_mute_lock_url: Option<String>,
+    #[serde(default)]
+    pub local_participant_href: Option<String>,
     pub self_identity: Option<String>,
     pub display_name: String,
     /// True when the server's UCWA `communication` resource advertises
@@ -173,6 +179,9 @@ pub struct ParsedEventBatch {
     pub discovered_stop_application_sharing_url: Option<String>,
     pub discovered_application_sharing_session_url: Option<String>,
     pub discovered_media_url: Option<String>,
+    pub discovered_conversation_url: Option<String>,
+    pub discovered_enable_audience_mute_lock_url: Option<String>,
+    pub discovered_local_participant_href: Option<String>,
 }
 
 /// Real UCWA 2.0 Anonymous Join HTTP client (Skype for Business Server 2019 / SE).
@@ -451,6 +460,9 @@ impl UcwaClient {
             stop_application_sharing_url: None,
             app_sharing_renegotiations_url: None,
             media_url,
+            conversation_url: None,
+            enable_audience_mute_lock_url: None,
+            local_participant_href: None,
             self_identity,
             display_name: display_name.to_string(),
             vbss_enabled,

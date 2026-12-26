@@ -59,6 +59,11 @@ pub enum MeetingEvent {
         video_msi: Option<u32>,
         active: bool,
     },
+    ParticipantAudioChanged {
+        participant_id: String,
+        audio_muted: bool,
+    },
+    LocalAudioMuted(bool),
     ChatReceived(ChatMessage),
     TypingStatus {
         participant_name: String,

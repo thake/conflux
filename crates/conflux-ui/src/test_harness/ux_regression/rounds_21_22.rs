@@ -458,4 +458,167 @@ pub(super) async fn run_rounds_21_22(
         leave_btn_u.emit_clicked();
         tick().await;
     }
+
+    // R23.1: Concurrent multi-sharer SFU UX (LiveKit / Jitsi / MatrixRTC):
+    // 1) In Speaker mode with webcam + 2 concurrent remote screen shares, unpinned spotlight &
+    //    Adaptive Stream viewport must prioritize screen share over webcam even when webcam is speaking.
+    // 2) Diagnostics HUD must report both active local share + concurrent remote screen share count
+    //    (and all remote shares when local share is off).
+    // 3) Removing one screen share via GalleryStreamRemoved must keep the 2nd screen share active
+    //    and promote it cleanly to spotlight.
+    if crate::test_harness::ux_should_run("R23.1") {
+        *ran_cases += 1;
+        let _ = ui_tx_u
+            .send(UiMsg::Conference(ConferenceEvent::StateChanged(
+                ConferenceState::Connected,
+            )))
+            .await;
+        tick().await;
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(32);
+        {
+            let mut m = media_u.borrow_mut();
+            m.webrtc_cmd_tx = Some(cmd_tx);
+            m.layout_mode = LayoutMode::Speaker;
+            m.active_speaker_name = Some("Alice".into());
+            m.pinned_ssrcs.clear();
+            m.last_viewport_reports.clear();
+            let tex = gtk4::gdk::MemoryTexture::new(
+                16,
+                16,
+                gtk4::gdk::MemoryFormat::R8g8b8a8,
+                &glib::Bytes::from_owned(vec![0u8; 16 * 16 * 4]),
+                16 * 4,
+            );
+            let p: gtk4::gdk::Paintable = tex.upcast();
+            m.remote_tiles = vec![
+                crate::state::RemoteTileData {
+                    ssrc: 9000,
+                    mid: Some("mid_cam_alice".into()),
+                    label: "Alice".into(),
+                    paintable: p.clone(),
+                },
+                crate::state::RemoteTileData {
+                    ssrc: 0x5353_0001,
+                    mid: Some("mid_ss_bob".into()),
+                    label: "Bob (Screen Share)".into(),
+                    paintable: p.clone(),
+                },
+                crate::state::RemoteTileData {
+                    ssrc: 9001,
+                    mid: Some("mid_ss_carol".into()),
+                    label: "Carol (Screen Share)".into(),
+                    paintable: p,
+                },
+            ];
+            m.fake_screen_sharing = true;
+        }
+        // Switch to Speaker mode via real UI button and trigger rebuild_stage + sync_remote_video_viewports
+        h.speaker_mode_btn.set_active(true);
+        rebuild_stage(
+            &h.stage_container,
+            &h.video_picture,
+            &h.local_preview_frame,
+            &media_u,
+            &h.layout_btn,
+        );
+        tick().await;
+        let _ = ui_tx_u
+            .send(UiMsg::WebRtcSpeakers(vec!["Alice".into()]))
+            .await;
+        tick().await;
+        let mut vp_map = std::collections::HashMap::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let conflux_core::WebRtcMediaCommand::SetRemoteVideoViewport {
+                mid, priority, ..
+            } = cmd
+            {
+                vp_map.insert(mid, priority);
+            }
+        }
+        // Check HUD while BOTH local share and 2 remote screen shares are active
+        h.stats_popover.popup();
+        glib::timeout_future(std::time::Duration::from_millis(1200)).await;
+        let hud_both = h.stats_screen_lbl.text().to_string();
+        // Now stop local share and verify HUD reports both remote screen shares
+        media_u.borrow_mut().fake_screen_sharing = false;
+        glib::timeout_future(std::time::Duration::from_millis(1200)).await;
+        let hud_two_remote = h.stats_screen_lbl.text().to_string();
+        h.stats_popover.popdown();
+
+        // Remove Bob's screen share -> Carol's screen share must remain and receive priority=1
+        let _ = ui_tx_u.send(UiMsg::GalleryStreamRemoved(0x5353_0001)).await;
+        tick().await;
+        let mut vp_after_remove = std::collections::HashMap::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let conflux_core::WebRtcMediaCommand::SetRemoteVideoViewport {
+                mid, priority, ..
+            } = cmd
+            {
+                vp_after_remove.insert(mid, priority);
+            }
+        }
+        let carol_remains = media_u.borrow().remote_tiles.iter().any(|t| t.ssrc == 9001);
+        if vp_map.get("mid_ss_bob") != Some(&1)
+            || vp_map.get("mid_cam_alice") != Some(&2)
+            || !hud_both.contains("Sharing your screen")
+            || !hud_both.contains("2 remote")
+            || !hud_two_remote.contains("2 screen shares")
+            || !carol_remains
+            || vp_after_remove.get("mid_ss_carol") != Some(&1)
+        {
+            failures.push(format!(
+                "R23.1: multi-sharer UX regression (vp={vp_map:?}, hud_both={hud_both:?}, hud_two_remote={hud_two_remote:?}, carol_remains={carol_remains}, vp_after={vp_after_remove:?})"
+            ));
+        }
+        leave_btn_u.emit_clicked();
+        tick().await;
+    }
+
+    // R23.2 (CR-8a): Stopping local screen share (`ScreenShareStopped { presenter_id: "" }`)
+    // MUST NOT wipe concurrent remote screen-share tiles (e.g., Bob sharing while we stop ours).
+    if crate::test_harness::ux_should_run("R23.2") {
+        *ran_cases += 1;
+        {
+            let mut m = media_u.borrow_mut();
+            m.fake_screen_sharing = true;
+            let px = gtk4::glib::Bytes::from_owned(vec![0xFFu8; 4 * 4 * 4]);
+            let p: gtk4::gdk::Paintable =
+                gtk4::gdk::MemoryTexture::new(4, 4, gtk4::gdk::MemoryFormat::R8g8b8a8, &px, 16)
+                    .upcast();
+            m.remote_tiles = vec![crate::state::RemoteTileData {
+                ssrc: 0x5353_0001,
+                mid: Some("mid_ss_bob".into()),
+                label: "Bob (Screen Share)".into(),
+                paintable: p,
+            }];
+        }
+
+        let cur_gen = h.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = ui_tx_u
+            .send(UiMsg::SessionScoped {
+                session_gen: cur_gen,
+                msg: Box::new(UiMsg::Conference(
+                    conflux_core::ConferenceEvent::ScreenShareStopped {
+                        presenter_id: String::new(),
+                    },
+                )),
+            })
+            .await;
+        tick().await;
+
+        let (still_local, bob_present) = {
+            let m = media_u.borrow();
+            (
+                m.fake_screen_sharing,
+                m.remote_tiles.iter().any(|t| t.ssrc == 0x5353_0001),
+            )
+        };
+        if still_local || !bob_present {
+            failures.push(format!(
+                "R23.2 (CR-8a): empty presenter_id local ScreenShareStopped wiped concurrent remote screen share (still_local={still_local}, bob_present={bob_present})"
+            ));
+        }
+        leave_btn_u.emit_clicked();
+        tick().await;
+    }
 }

@@ -116,6 +116,9 @@ impl UcwaClient {
         let mut discovered_stop_application_sharing_url = None;
         let mut discovered_application_sharing_session_url = None;
         let mut discovered_media_url = None;
+        let mut discovered_conversation_url = None;
+        let mut discovered_enable_audience_mute_lock_url = None;
+        let mut discovered_local_participant_href = None;
 
         if let Some(senders) = body.get("sender").and_then(Value::as_array) {
             for sender in senders {
@@ -158,6 +161,31 @@ impl UcwaClient {
                                     .and_then(|h| resolve_href(origin, h))
                                 {
                                     discovered_media_url = Some(mu);
+                                }
+                                if rel == "conversation" {
+                                    if let Some(ch) = res
+                                        .pointer("/_links/self/href")
+                                        .or_else(|| ev.pointer("/link/href"))
+                                        .and_then(Value::as_str)
+                                        .and_then(|h| resolve_href(origin, h))
+                                    {
+                                        discovered_conversation_url = Some(ch);
+                                    }
+                                    if let Some(lock_h) = res
+                                        .pointer("/_links/enableAudienceMuteLock/href")
+                                        .and_then(Value::as_str)
+                                        .and_then(|h| resolve_href(origin, h))
+                                    {
+                                        discovered_enable_audience_mute_lock_url = Some(lock_h);
+                                    }
+                                    if let Some(lp) = res
+                                        .pointer("/_links/localParticipant/href")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        discovered_local_participant_href = Some(lp.to_string());
+                                    }
                                 }
                                 if let Some(mods) =
                                     res.get("activeModalities").and_then(Value::as_array)
@@ -412,6 +440,30 @@ impl UcwaClient {
                                 events.push(MeetingEvent::ParticipantJoined(p));
                             }
                         }
+                        "participantAudio" => {
+                            let pa = embedded.and_then(|e| e.get("participantAudio"));
+                            let href = ev
+                                .pointer("/link/href")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let participant_id = pa
+                                .and_then(|v| {
+                                    v.pointer("/_links/participant/href")
+                                        .and_then(Value::as_str)
+                                })
+                                .unwrap_or_else(|| href.trim_end_matches("/audio"))
+                                .to_string();
+                            if !participant_id.is_empty()
+                                && let Some(audio_muted) = pa
+                                    .and_then(|v| v.get("audioMuted").or_else(|| v.get("muted")))
+                                    .and_then(Value::as_bool)
+                            {
+                                events.push(MeetingEvent::ParticipantAudioChanged {
+                                    participant_id,
+                                    audio_muted,
+                                });
+                            }
+                        }
                         "participantVideo" => {
                             let pv = embedded.and_then(|e| e.get("participantVideo"));
                             let href = ev
@@ -637,6 +689,9 @@ impl UcwaClient {
             discovered_stop_application_sharing_url,
             discovered_application_sharing_session_url,
             discovered_media_url,
+            discovered_conversation_url,
+            discovered_enable_audience_mute_lock_url,
+            discovered_local_participant_href,
         })
     }
 }

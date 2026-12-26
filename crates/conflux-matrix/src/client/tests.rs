@@ -549,3 +549,118 @@ async fn matrix_client_aligns_guest_identity_headers_call_member_schema_and_sync
         "Chat txnId must match matrix-js-sdk m<ms>.<seq> format (got: {txn})"
     );
 }
+
+#[tokio::test]
+async fn matrix_sync_prunes_poll_voters_and_ignores_historical_inactive_ghost_members() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sync_json = serde_json::json!({
+        "next_batch": "s2",
+        "rooms": {
+            "join": {
+                "!room1:matrix.local": {
+                    "state": {
+                        "events": [
+                            {
+                                "type": "org.matrix.msc3401.call.member",
+                                "sender": "@ghost1:matrix.local",
+                                "state_key": "_@ghost1:matrix.local_DEV1",
+                                "content": {}
+                            },
+                            {
+                                "type": "org.matrix.msc4143.raise_hand",
+                                "sender": "@ghost2:matrix.local",
+                                "state_key": "@ghost2:matrix.local",
+                                "content": { "raised": false }
+                            }
+                        ]
+                    },
+                    "timeline": {
+                        "events": [
+                            {
+                                "event_id": "$resp_unknown",
+                                "type": "org.matrix.msc3381.poll.response",
+                                "sender": "@alice:matrix.local",
+                                "content": {
+                                    "m.relates_to": { "rel_type": "m.reference", "event_id": "$nonexistent_poll" },
+                                    "org.matrix.msc3381.poll.response": { "answers": ["a1"] }
+                                }
+                            },
+                            {
+                                "event_id": "$poll1",
+                                "type": "org.matrix.msc3381.poll.start",
+                                "sender": "@alice:matrix.local",
+                                "content": {
+                                    "org.matrix.msc3381.poll.start": {
+                                        "question": { "org.matrix.msc1767.text": "Ready?" },
+                                        "answers": [{ "id": "y", "org.matrix.msc1767.text": "Yes" }]
+                                    }
+                                }
+                            },
+                            {
+                                "event_id": "$resp1",
+                                "type": "org.matrix.msc3381.poll.response",
+                                "sender": "@alice:matrix.local",
+                                "content": {
+                                    "m.relates_to": { "rel_type": "m.reference", "event_id": "$poll1" },
+                                    "org.matrix.msc3381.poll.response": { "answers": ["y"] }
+                                }
+                            },
+                            {
+                                "event_id": "$end1",
+                                "type": "org.matrix.msc3381.poll.end",
+                                "sender": "@alice:matrix.local",
+                                "content": {
+                                    "m.relates_to": { "rel_type": "m.reference", "event_id": "$poll1" },
+                                    "org.matrix.msc3381.poll.end": {}
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sync_json.len(),
+                sync_json
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = MatrixClient::new().unwrap();
+    {
+        let mut s = client.shared.write().await;
+        s.homeserver_url = format!("http://127.0.0.1:{port}");
+        s.access_token = "tok".into();
+        s.user_id = "@me:matrix.local".into();
+        s.room_id = "!room1:matrix.local".into();
+    }
+    sync::sync_once_inner(&client.http, &client.events_tx, &client.shared, None, 0)
+        .await
+        .expect("sync");
+    srv.abort();
+
+    let s = client.shared.read().await;
+    assert!(
+        s.participants.is_empty(),
+        "historical inactive call.member {{}} and raise_hand=false must NOT insert ghost participants, got: {:?}",
+        s.participants
+    );
+    assert!(
+        s.poll_voters.is_empty(),
+        "unknown poll_id and ended polls must NOT leak entries in poll_voters, got: {:?}",
+        s.poll_voters
+    );
+}

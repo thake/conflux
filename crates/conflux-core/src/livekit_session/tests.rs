@@ -85,6 +85,102 @@ a=candidate:1 1 udp 2130706431 127.0.0.1 12345 typ host\r\n";
 }
 
 #[tokio::test]
+async fn livekit_subscriber_gathers_turn_relay_and_prunes_participant_labels_on_full_rejoin() {
+    use conflux_livekit::{LiveKitMockConfig, start_livekit_mock_server};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Duration;
+
+    let (turn_addr, turn_task) =
+        conflux_media::turn::mock_turn::start_mock_turn_udp("lkturn", "s3cr3t").await;
+    let sub_offer_sdp = "\
+v=0\r\n\
+o=- 1 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=rtcp:9 IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:lksub2\r\n\
+a=ice-pwd:lksubpassword1234567890\r\n\
+a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:96 VP8/90000\r\n\
+a=msid:PA_alice TR_V_alice\r\n\
+a=ssrc:12345 cname:alice\r\n\
+a=candidate:1 1 udp 2130706431 127.0.0.1 12345 typ host\r\n";
+
+    let server = start_livekit_mock_server(
+        "127.0.0.1:0".parse().unwrap(),
+        LiveKitMockConfig {
+            remote_participants: vec![("PA_remote_1".into(), "Ada Lovelace".into())],
+            turn_servers: vec![(
+                format!("turn:127.0.0.1:{}?transport=udp", turn_addr.port()),
+                "lkturn".into(),
+                "s3cr3t".into(),
+            )],
+            initial_subscriber_offer_sdp: Some(sub_offer_sdp.into()),
+            drop_first_connection_after: Some(Duration::from_millis(300)),
+            reject_reconnect_resume: true,
+            post_rejoin_participants: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start LiveKit mock server");
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let session = LiveKitSession::connect(
+        &server.ws_url(),
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsay10dXJuIn0.sig",
+        bind_addr,
+    )
+    .await
+    .expect("connect LiveKitSession");
+
+    // 1. Wait for Subscriber SDP Answer to be sent
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut answers = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        answers = server.recorded_answers().await;
+        if !answers.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(!answers.is_empty(), "Subscriber must send an SDP Answer");
+    assert!(
+        answers[0].contains("typ relay"),
+        "Subscriber SDP Answer MUST include TURN typ relay candidate when ice_servers advertises TURN (got: {})",
+        answers[0]
+    );
+
+    // 2. Wait for full_rejoin with empty post_rejoin_participants -> participant_labels must be pruned to 0!
+    let mut lk_rx = session.client.subscribe();
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline2 {
+        if let Ok(Ok(LiveKitEvent::Reconnected { full_rejoin: true })) =
+            tokio::time::timeout(Duration::from_millis(100), lk_rx.recv()).await
+        {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            break;
+        }
+    }
+    let counts = session.debug_state_counts().await;
+    session.close().await;
+    server.shutdown();
+    turn_task.abort();
+    assert_eq!(
+        counts.participant_labels, 0,
+        "participant_labels must be pruned on ParticipantLeft and full_rejoin reconnect (got {})",
+        counts.participant_labels
+    );
+}
+
+#[tokio::test]
 async fn publisher_health_decision_requests_rebuild_when_publisher_none_with_publish_params() {
     use conflux_livekit::{LiveKitMockConfig, start_livekit_mock_server};
     use std::net::{IpAddr, Ipv4Addr};

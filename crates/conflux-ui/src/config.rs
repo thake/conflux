@@ -361,8 +361,18 @@ pub fn extract_host_key(raw_url: &str) -> Option<String> {
     }
     let after_scheme = if let Some((_, rest)) = s.split_once("://") {
         rest
-    } else if s.contains('.') && !s.contains(' ') {
-        s
+    } else if !s.contains(' ') {
+        let host_part = s.split(['/', '?', '#']).next().unwrap_or("");
+        let lower_hp = host_part.to_ascii_lowercase();
+        if host_part.contains('.')
+            || lower_hp == "localhost"
+            || lower_hp.starts_with("localhost:")
+            || lower_hp.starts_with("[::1]")
+        {
+            s
+        } else {
+            return None;
+        }
     } else {
         return None;
     };

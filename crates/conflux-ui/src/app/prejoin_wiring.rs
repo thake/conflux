@@ -107,9 +107,17 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
     // Live Diagnostics HUD toggle (View menu checkbox + HUD close button)
     {
         let hud_vis = diagnostics_hud.clone();
+        let hud_body = ctx.meeting.diagnostics_hud_body.clone();
+        let media_hud = Rc::clone(&ctx.media);
         let layout_pop_hud = layout_popover.clone();
         diagnostics_hud_check.connect_toggled(move |chk| {
-            hud_vis.set_visible(chk.is_active());
+            let active = chk.is_active();
+            if active {
+                hud_body.set_text(&super::polling::format_diagnostics_hud_text(
+                    &media_hud.borrow(),
+                ));
+            }
+            hud_vis.set_visible(active);
             layout_pop_hud.popdown();
         });
         let hud_chk_close = diagnostics_hud_check.clone();
@@ -217,10 +225,17 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
             }
         });
     }
+    let secret_from_inline = Rc::new(std::cell::Cell::new(false));
+    let prog_pp_set = Rc::new(std::cell::Cell::new(false));
     {
         let hint_c = e2ee_active_hint.clone();
         let mode_c = Rc::clone(&active_passphrase_mode);
+        let from_inline_c = Rc::clone(&secret_from_inline);
+        let prog_pp_c = Rc::clone(&prog_pp_set);
         e2ee_entry.connect_changed(move |entry| {
+            if !prog_pp_c.get() {
+                from_inline_c.set(false);
+            }
             let txt = entry.text();
             let active = !txt.trim().is_empty();
             if mode_c.get() == PassphraseMode::Passcode {
@@ -270,7 +285,19 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
                 }
             }
             let in_meeting = stack_app.visible_child_name().as_deref() == Some("meeting");
-            apply_appearance(mode, in_meeting, &[&main_w, &sw_app, &dlg_app]);
+            let mut extra: Vec<gtk4::Window> = Vec::new();
+            {
+                let m = media_app.borrow();
+                if let Some(ref w) = m.popout_window {
+                    extra.push(w.clone());
+                }
+                if let Some(ref pw) = m.presenter_window {
+                    extra.push(pw.window().clone());
+                }
+            }
+            let mut wins: Vec<&gtk4::Window> = vec![&main_w, &sw_app, &dlg_app];
+            wins.extend(extra.iter());
+            apply_appearance(mode, in_meeting, &wins);
         });
     }
 
@@ -325,28 +352,61 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
         let pp_entry_u = e2ee_entry.clone();
         let pp_hint_u = e2ee_active_hint.clone();
         let pp_mode_u = Rc::clone(&active_passphrase_mode);
+        let from_inline_u = Rc::clone(&secret_from_inline);
+        let prog_pp_u = Rc::clone(&prog_pp_set);
+        let last_e2ee_room: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let join_status_u = join_status.clone();
+        let probe_gen_u = Arc::clone(&ctx.probe_gen);
         let apply_url_passphrase_detection = move |raw_url: &str| {
             let detected = detect_url_passphrase_mode(raw_url);
             match detected {
                 PassphraseMode::E2ee => {
+                    let prev_mode = pp_mode_u.get();
+                    let room_key = raw_url
+                        .trim()
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
                     pp_mode_u.set(PassphraseMode::E2ee);
                     pp_lbl_u.set_text(&tr("prejoin.e2ee_passphrase"));
                     pp_entry_u.set_placeholder_text(Some(&tr("prejoin.e2ee_placeholder")));
                     if let Some(inline_secret) = extract_url_e2ee_secret(raw_url) {
+                        prog_pp_u.set(true);
                         pp_entry_u.set_text(&inline_secret);
+                        prog_pp_u.set(false);
+                        from_inline_u.set(true);
                         pp_hint_u.set_text(&format!("🔒 {}", tr("prejoin.e2ee_active_hint")));
-                    } else if pp_entry_u.text().trim().is_empty() {
-                        pp_hint_u.set_text(&format!("🔒 {}", tr("prejoin.e2ee_detected_hint")));
                     } else {
-                        pp_hint_u.set_text(&format!("🔒 {}", tr("prejoin.e2ee_active_hint")));
+                        let room_changed =
+                            last_e2ee_room.borrow().as_deref() != Some(room_key.as_str());
+                        if prev_mode == PassphraseMode::Passcode
+                            || from_inline_u.get()
+                            || room_changed
+                        {
+                            prog_pp_u.set(true);
+                            pp_entry_u.set_text("");
+                            prog_pp_u.set(false);
+                            from_inline_u.set(false);
+                            conflux_media::set_global_e2ee_passphrase(None);
+                            pp_hint_u.set_text(&format!("🔒 {}", tr("prejoin.e2ee_detected_hint")));
+                        } else if pp_entry_u.text().trim().is_empty() {
+                            pp_hint_u.set_text(&format!("🔒 {}", tr("prejoin.e2ee_detected_hint")));
+                        } else {
+                            pp_hint_u.set_text(&format!("🔒 {}", tr("prejoin.e2ee_active_hint")));
+                        }
                     }
+                    *last_e2ee_room.borrow_mut() = Some(room_key);
                     pp_hint_u.set_visible(true);
                     pp_box_u.set_visible(true);
                 }
                 PassphraseMode::None => {
                     pp_mode_u.set(PassphraseMode::None);
+                    *last_e2ee_room.borrow_mut() = None;
+                    from_inline_u.set(false);
+                    prog_pp_u.set(true);
                     pp_entry_u.set_text("");
+                    prog_pp_u.set(false);
                     conflux_media::set_global_e2ee_passphrase(None);
                     pp_hint_u.set_visible(false);
                     pp_box_u.set_visible(false);
@@ -358,6 +418,7 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
         apply_host_name(&url_entry.text());
         apply_url_passphrase_detection(&url_entry.text());
         url_entry.connect_changed(move |e| {
+            probe_gen_u.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let txt = e.text();
             if join_status_u.is_visible() {
                 join_status_u.set_visible(false);
@@ -378,7 +439,7 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
             if prog_set_nh.get() {
                 return;
             }
-            user_edited_nh.set(url_nh.text().trim().is_empty());
+            user_edited_nh.set(extract_host_key(&url_nh.text()).is_none());
             if !hint_nh.is_visible() {
                 return;
             }

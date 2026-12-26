@@ -325,6 +325,10 @@ pub struct JitsiBackend {
 }
 
 impl JitsiBackend {
+    pub fn inner(&self) -> &JitsiClient {
+        &self.client
+    }
+
     pub fn new() -> CoreResult<Self> {
         let client = JitsiClient::new().map_err(|e| CoreError::Protocol(e.to_string()))?;
         let mut jrx = client.subscribe();
@@ -460,7 +464,7 @@ fn map_participant(p: JitsiParticipant) -> ConferenceParticipant {
         } else {
             ConferenceRole::Attendee
         },
-        in_lobby: false,
+        in_lobby: p.in_lobby,
         audio_muted: p.audio_muted,
         video_active: !p.video_muted,
         screen_sharing: false,

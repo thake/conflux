@@ -235,5 +235,6 @@
   "prejoin.link_help_tooltip": "Ajuda sobre links de reunião por plataforma",
   "presenter.mode_expanded": "2.º monitor",
   "presenter.mode_minimal": "Mínimo",
-  "presenter.expand_tooltip": "Alternar entre faixa compacta e galeria grande para segundo monitor"
+  "presenter.expand_tooltip": "Alternar entre faixa compacta e galeria grande para segundo monitor",
+  "chat.everyone": "Todos (Público)"
 }

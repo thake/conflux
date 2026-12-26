@@ -235,5 +235,6 @@
   "prejoin.link_help_tooltip": "How to find meeting links for each platform",
   "presenter.mode_expanded": "2nd Monitor",
   "presenter.mode_minimal": "Minimal",
-  "presenter.expand_tooltip": "Switch between minimal floating strip and large 2nd-monitor gallery view"
+  "presenter.expand_tooltip": "Switch between minimal floating strip and large 2nd-monitor gallery view",
+  "chat.everyone": "Everyone (Public)"
 }

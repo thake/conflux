@@ -235,6 +235,9 @@ impl MeetingClient {
                         if batch.discovered_send_message_url.is_some()
                             || batch.discovered_set_is_typing_url.is_some()
                             || batch.discovered_media_url.is_some()
+                            || batch.discovered_conversation_url.is_some()
+                            || batch.discovered_enable_audience_mute_lock_url.is_some()
+                            || batch.discovered_local_participant_href.is_some()
                             || batch.discovered_add_audio_video_url.is_some()
                             || batch.discovered_add_application_sharing_url.is_some()
                             || batch.discovered_stop_application_sharing_url.is_some()
@@ -250,6 +253,15 @@ impl MeetingClient {
                                 }
                                 if let Some(mu) = batch.discovered_media_url {
                                     active.media_url = Some(mu);
+                                }
+                                if let Some(cu) = batch.discovered_conversation_url {
+                                    active.conversation_url = Some(cu);
+                                }
+                                if let Some(ml) = batch.discovered_enable_audience_mute_lock_url {
+                                    active.enable_audience_mute_lock_url = Some(ml);
+                                }
+                                if let Some(lp) = batch.discovered_local_participant_href {
+                                    active.local_participant_href = Some(lp);
                                 }
                                 if let Some(aav) = batch.discovered_add_audio_video_url {
                                     info!(add_audio_video_url = %aav, "Conference addAudioVideo endpoint ready");
@@ -389,6 +401,52 @@ impl MeetingClient {
                                     }
                                     let _ = events_tx.send(ev);
                                 }
+                                MeetingEvent::ParticipantAudioChanged {
+                                    participant_id,
+                                    audio_muted,
+                                } => {
+                                    let pid = participant_id.clone();
+                                    let muted = *audio_muted;
+                                    let (updated, existing_name) = {
+                                        let mut guard = participants.write().await;
+                                        if let Some(existing) =
+                                            guard.iter_mut().find(|x| x.id == pid)
+                                        {
+                                            existing.audio_muted = muted;
+                                            (
+                                                Some(existing.clone()),
+                                                Some(existing.display_name.clone()),
+                                            )
+                                        } else {
+                                            (None, None)
+                                        }
+                                    };
+                                    if let Some(u) = updated {
+                                        let _ = events_tx.send(MeetingEvent::ParticipantUpdated(u));
+                                    }
+                                    let is_local = {
+                                        let guard = session.read().await;
+                                        match guard.as_ref() {
+                                            Some(s) if s.local_participant_href.is_some() => {
+                                                s.local_participant_href.as_deref()
+                                                    == Some(pid.as_str())
+                                                    || s.self_identity.as_deref()
+                                                        == Some(pid.as_str())
+                                            }
+                                            Some(s) => {
+                                                s.self_identity.as_deref() == Some(pid.as_str())
+                                                    || existing_name.as_deref()
+                                                        == Some(display_name.as_str())
+                                            }
+                                            None => false,
+                                        }
+                                    };
+                                    if is_local {
+                                        let _ =
+                                            events_tx.send(MeetingEvent::LocalAudioMuted(muted));
+                                    }
+                                    let _ = events_tx.send(ev);
+                                }
                                 MeetingEvent::ParticipantVideoChanged {
                                     participant_id,
                                     display_name: ev_display_name,
@@ -418,10 +476,17 @@ impl MeetingClient {
                                     };
                                     let is_self_video =
                                         existing_name.as_deref().is_some_and(|n| n == display_name);
-                                    if video_msi.is_none() && pid.starts_with('/') && !is_self_video
+                                    if !*active {
+                                        pending_video_fetches.retain(|(p, _)| p != &pid);
+                                    } else if video_msi.is_none()
+                                        && pid.starts_with('/')
+                                        && !is_self_video
                                     {
                                         if !av_active {
-                                            if !pending_video_fetches.iter().any(|(p, _)| p == &pid)
+                                            if pending_video_fetches.len() < 256
+                                                && !pending_video_fetches
+                                                    .iter()
+                                                    .any(|(p, _)| p == &pid)
                                             {
                                                 pending_video_fetches.push((
                                                     pid.clone(),
@@ -503,6 +568,7 @@ impl MeetingClient {
                                     let _ = events_tx.send(ev);
                                 }
                                 MeetingEvent::ParticipantLeft { participant_id } => {
+                                    pending_video_fetches.retain(|(p, _)| p != participant_id);
                                     participants
                                         .write()
                                         .await

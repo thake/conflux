@@ -323,6 +323,10 @@ impl PresenterWindow {
         &self.window
     }
 
+    pub(crate) fn set_chat_visible(&self, visible: bool) {
+        self.chat_btn.set_visible(visible);
+    }
+
     pub(crate) fn is_visible(&self) -> bool {
         self.window.is_visible()
     }

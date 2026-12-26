@@ -36,13 +36,23 @@ impl JitsiClient {
             s.hand_raised_ts = None;
             s.stun_urls = cfg.stun_urls.clone();
             s.lobby_room_jid = None;
+            s.lobby_real_jids.clear();
             s.active_poll = None;
             s.breakout_rooms.clear();
         }
 
-        let req = build_jitsi_ws_request(&cfg.ws_url, Some("xmpp"))?;
+        // Official `lib-jitsi-meet` appends `?room=<room>` so Prosody populates
+        // `session.jitsi_web_query_room` (required by `mod_muc_breakout_rooms` & lobby modules).
+        let ws_with_room = if cfg.ws_url.contains("room=") {
+            cfg.ws_url.clone()
+        } else if cfg.ws_url.contains('?') {
+            format!("{}&room={}", cfg.ws_url, parsed.room)
+        } else {
+            format!("{}?room={}", cfg.ws_url, parsed.room)
+        };
+        let req = build_jitsi_ws_request(&ws_with_room, Some("xmpp"))?;
 
-        let safe_ws = redact_url_query(&cfg.ws_url);
+        let safe_ws = redact_url_query(&ws_with_room);
         let (ws_stream, _) = tokio_tungstenite::connect_async(req)
             .await
             .map_err(|e| JitsiError::WebSocket(format!("connect {safe_ws}: {e}")))?;
@@ -323,6 +333,11 @@ impl JitsiClient {
                                             let _ = events_tx.send(JitsiEvent::JingleSourceRemove(jingle));
                                         }
                                         "session-terminate" => {
+                                            {
+                                                let mut s = shared.write().await;
+                                                s.last_jingle_offer = None;
+                                                s.pending_source_adds.clear();
+                                            }
                                             let _ = events_tx.send(JitsiEvent::JingleTerminated {
                                                 sid: jingle.sid,
                                             });
@@ -337,15 +352,116 @@ impl JitsiClient {
                                 let Some((bare, nick)) = from.split_once('/') else {
                                     continue;
                                 };
-                                let (rjid, lnick) = {
+                                let (rjid, lnick, lobby_jid_cur) = {
                                     let s = shared.read().await;
-                                    (s.room_jid.clone(), s.local_nick.clone())
+                                    (
+                                        s.room_jid.clone(),
+                                        s.local_nick.clone(),
+                                        s.lobby_room_jid.clone(),
+                                    )
                                 };
-                                if !bare.eq_ignore_ascii_case(&rjid) {
+                                let is_lobby_room = lobby_jid_cur
+                                    .as_deref()
+                                    .is_some_and(|lj| bare.eq_ignore_ascii_case(lj));
+                                if !bare.eq_ignore_ascii_case(&rjid) && !is_lobby_room {
                                     continue;
                                 }
                                 // Skip Jicofo's hidden `focus` bot from the human roster
                                 if nick.eq_ignore_ascii_case("focus") {
+                                    continue;
+                                }
+
+                                if is_lobby_room {
+                                    if ptype == "unavailable" {
+                                        if nick == lnick {
+                                            let kicked = root.descendants().any(|n| {
+                                                n.is_element()
+                                                    && n.tag_name().name() == "status"
+                                                    && n.attribute("code") == Some("307")
+                                            });
+                                            if kicked {
+                                                shared.write().await.lobby_room_jid = None;
+                                                let _ = events_tx.send(JitsiEvent::StateChanged(
+                                                    JitsiState::Denied(
+                                                        "Host denied entry from Jitsi Lobby".into(),
+                                                    ),
+                                                ));
+                                                terminal_state_sent = true;
+                                                break;
+                                            }
+                                        } else {
+                                            let mut s = shared.write().await;
+                                            s.lobby_real_jids.remove(nick);
+                                            let was_in_lobby = s
+                                                .participants
+                                                .get(nick)
+                                                .is_some_and(|p| p.in_lobby);
+                                            if was_in_lobby {
+                                                s.participants.remove(nick);
+                                            }
+                                            drop(s);
+                                            if was_in_lobby {
+                                                let _ = events_tx.send(
+                                                    JitsiEvent::ParticipantLeft {
+                                                        nick: nick.to_string(),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    } else if nick != lnick {
+                                        let real_jid = root
+                                            .descendants()
+                                            .find(|n| {
+                                                n.is_element()
+                                                    && n.tag_name().name() == "item"
+                                                    && n.attribute("jid").is_some()
+                                            })
+                                            .and_then(|n| n.attribute("jid"))
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string);
+                                        let display = root
+                                            .children()
+                                            .find(|n| n.is_element() && n.tag_name().name() == "nick")
+                                            .and_then(|n| n.text())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or(nick)
+                                            .to_string();
+                                        let p = JitsiParticipant {
+                                            nick: nick.to_string(),
+                                            display_name: display,
+                                            is_moderator: false,
+                                            in_lobby: true,
+                                            audio_muted: true,
+                                            video_muted: true,
+                                            hand_raised: false,
+                                        };
+                                        let prev = {
+                                            let mut s = shared.write().await;
+                                            if s.participants
+                                                .get(nick)
+                                                .is_some_and(|cur| !cur.in_lobby)
+                                            {
+                                                continue;
+                                            }
+                                            if let Some(rjid_guest) = real_jid {
+                                                s.lobby_real_jids
+                                                    .insert(nick.to_string(), rjid_guest);
+                                            }
+                                            s.participants.insert(nick.to_string(), p.clone())
+                                        };
+                                        match prev {
+                                            None => {
+                                                let _ = events_tx
+                                                    .send(JitsiEvent::ParticipantJoined(p));
+                                            }
+                                            Some(_) => {
+                                                let _ = events_tx
+                                                    .send(JitsiEvent::ParticipantUpdated(p));
+                                            }
+                                        }
+                                    }
                                     continue;
                                 }
 
@@ -390,7 +506,23 @@ impl JitsiClient {
 
                                 if ptype == "unavailable" {
                                     if nick != lnick {
-                                        shared.write().await.participants.remove(nick);
+                                        let mut s = shared.write().await;
+                                        s.participants.remove(nick);
+                                        s.lobby_real_jids.remove(nick);
+                                        let suffix = format!("/{nick}");
+                                        for sa in &mut s.pending_source_adds {
+                                            for c in &mut sa.contents {
+                                                c.ssrcs.retain(|src| {
+                                                    src.owner.as_deref().is_none_or(|o| {
+                                                        o != nick && !o.ends_with(&suffix)
+                                                    })
+                                                });
+                                            }
+                                            sa.contents.retain(|c| !c.ssrcs.is_empty());
+                                        }
+                                        s.pending_source_adds
+                                            .retain(|sa| !sa.contents.is_empty());
+                                        drop(s);
                                         let _ = events_tx.send(JitsiEvent::ParticipantLeft {
                                             nick: nick.to_string(),
                                         });
@@ -470,15 +602,16 @@ impl JitsiClient {
                                     nick: nick.to_string(),
                                     display_name: display,
                                     is_moderator: is_mod,
+                                    in_lobby: false,
                                     audio_muted,
                                     video_muted,
                                     hand_raised,
                                 };
-                                let prev = shared
-                                    .write()
-                                    .await
-                                    .participants
-                                    .insert(nick.to_string(), p.clone());
+                                let prev = {
+                                    let mut s = shared.write().await;
+                                    s.lobby_real_jids.remove(nick);
+                                    s.participants.insert(nick.to_string(), p.clone())
+                                };
                                 match prev {
                                     None => {
                                         let _ = events_tx.send(JitsiEvent::ParticipantJoined(p));
@@ -616,7 +749,7 @@ impl JitsiClient {
                                             }
                                             continue;
                                         }
-                                        "breakout-rooms" => {
+                                        "breakout_rooms" | "breakout-rooms" => {
                                             if let Some(rooms) = parse_jitsi_breakout_rooms(&v) {
                                                 shared.write().await.breakout_rooms = rooms.clone();
                                                 let _ = events_tx.send(JitsiEvent::BreakoutRoomsUpdated(rooms));

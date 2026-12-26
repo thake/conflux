@@ -84,7 +84,8 @@ impl E2eeKeyMaterial {
     }
 
     /// Derives a 128-bit AES-GCM key from a shared room passphrase using PBKDF2-HMAC-SHA256
-    /// (100,000 iterations) followed by HKDF-SHA256 expansion, matching LiveKit & Jitsi E2EE.
+    /// (100,000 iterations), matching official `livekit-client` (`createKeyMaterialFromString` +
+    /// `deriveKeys`) WebCrypto key derivation byte-for-byte.
     pub fn from_passphrase(passphrase: &str, salt: &[u8]) -> Self {
         let mut derived = [0u8; AES128_KEY_LEN];
         let iters = NonZeroU32::new(PBKDF2_ITERATIONS).expect("non-zero iterations");
@@ -95,15 +96,7 @@ impl E2eeKeyMaterial {
             passphrase.as_bytes(),
             &mut derived,
         );
-        let hkdf_salt = Salt::new(HKDF_SHA256, salt);
-        let prk = hkdf_salt.extract(&derived);
-        let mut expanded = [0u8; AES128_KEY_LEN];
-        if let Ok(okm) = prk.expand(&[salt], Aes128KeyLen) {
-            let _ = okm.fill(&mut expanded);
-        } else {
-            expanded = derived;
-        }
-        Self { raw: expanded }
+        Self { raw: derived }
     }
 
     /// Forward-ratchets this key via HKDF-SHA256 for forward secrecy on participant leave/rotation.
@@ -175,8 +168,7 @@ impl FrameCryptor {
             },
         );
         // Random per-session 32-bit IV salt so counters never repeat across reconnects.
-        let ub = *uuid::Uuid::new_v4().as_bytes();
-        let salt = u32::from_be_bytes([ub[0], ub[1], ub[2], ub[3]]);
+        let salt = random_stream_salt();
         Arc::new(Self {
             enabled: AtomicBool::new(true),
             active_key_index: AtomicU8::new(0),
@@ -194,7 +186,7 @@ impl FrameCryptor {
         Arc::new(Self {
             enabled: AtomicBool::new(false),
             active_key_index: AtomicU8::new(0),
-            stream_salt: AtomicU32::new(0),
+            stream_salt: AtomicU32::new(random_stream_salt()),
             tx_counter: AtomicU32::new(0),
             encrypted_frames: AtomicU64::new(0),
             decrypted_frames: AtomicU64::new(0),
@@ -226,6 +218,7 @@ impl FrameCryptor {
                     aead,
                 },
             );
+            prune_key_ring(&mut map, key_index);
         }
         self.active_key_index.store(key_index, Ordering::Relaxed);
         self.enabled.store(true, Ordering::Relaxed);
@@ -236,6 +229,7 @@ impl FrameCryptor {
     pub fn ratchet_active_key(&self) -> u8 {
         let cur_idx = self.active_key_index.load(Ordering::Relaxed);
         let next_idx = cur_idx.wrapping_add(1);
+        let mut rotated = false;
         if let Ok(mut map) = self.keys.write()
             && let Some(cur) = map.get(&cur_idx)
         {
@@ -248,16 +242,15 @@ impl FrameCryptor {
                     aead: next_aead,
                 },
             );
-            // Keep at most 8 historical keys to bound memory while covering in-flight packets.
-            while map.len() > 8 {
-                let oldest = cur_idx.wrapping_sub(map.len() as u8);
-                if map.remove(&oldest).is_none() {
-                    break;
-                }
-            }
+            prune_key_ring(&mut map, next_idx);
+            rotated = true;
         }
-        self.active_key_index.store(next_idx, Ordering::Relaxed);
-        next_idx
+        if rotated {
+            self.active_key_index.store(next_idx, Ordering::Relaxed);
+            next_idx
+        } else {
+            cur_idx
+        }
     }
 
     pub fn stats(&self) -> E2eeStatsSnapshot {
@@ -370,11 +363,25 @@ impl FrameCryptor {
         }
 
         // 2. Ratchet lookahead: sender may have ratcheted forward before signaling caught up.
+        // Seed from the closest preceding key already in the ring so lookahead keeps advancing
+        // past 10 rotations in long calls with many participant departures.
         let seed_material = self.keys.read().ok().and_then(|keys| {
-            let active_idx = self.active_key_index.load(Ordering::Relaxed);
-            keys.get(&active_idx)
-                .or_else(|| keys.values().next())
-                .map(|s| s.material.clone())
+            let closest = keys
+                .iter()
+                .filter_map(|(&idx, slot)| {
+                    let dist = key_index.wrapping_sub(idx);
+                    (1..=MAX_RATCHET_LOOKAHEAD as u8)
+                        .contains(&dist)
+                        .then_some((dist, slot))
+                })
+                .min_by_key(|(dist, _)| *dist)
+                .map(|(_, slot)| slot.material.clone());
+            closest.or_else(|| {
+                let active_idx = self.active_key_index.load(Ordering::Relaxed);
+                keys.get(&active_idx)
+                    .or_else(|| keys.values().next())
+                    .map(|s| s.material.clone())
+            })
         });
         if let Some(mut mat) = seed_material {
             for _ in 0..MAX_RATCHET_LOOKAHEAD {
@@ -389,6 +396,7 @@ impl FrameCryptor {
                                 aead: cand,
                             },
                         );
+                        prune_key_ring(&mut keys, key_index);
                     }
                     let mut out = Vec::with_capacity(header.len() + plain_body.len());
                     out.extend_from_slice(header);
@@ -404,6 +412,17 @@ impl FrameCryptor {
     }
 }
 
+fn random_stream_salt() -> u32 {
+    let ub = *uuid::Uuid::new_v4().as_bytes();
+    u32::from_be_bytes([ub[0], ub[1], ub[2], ub[3]])
+}
+
+/// Keeps at most 8 keys in the sliding window ending at `newest_idx` (wrapping `u8`),
+/// ensuring forward-secrecy eviction and bounded memory without ever dropping `newest_idx`.
+fn prune_key_ring(map: &mut HashMap<u8, KeySlot>, newest_idx: u8) {
+    map.retain(|&idx, _| newest_idx.wrapping_sub(idx) < 8);
+}
+
 fn try_open(key: &LessSafeKey, iv: [u8; IV_LEN], aad: &[u8], ct_tag: &[u8]) -> Option<Vec<u8>> {
     let mut buf = ct_tag.to_vec();
     let nonce = Nonce::assume_unique_for_key(iv);
@@ -416,7 +435,9 @@ fn try_open(key: &LessSafeKey, iv: [u8; IV_LEN], aad: &[u8], ct_tag: &[u8]) -> O
 /// Computes the codec-specific unencrypted prefix length kept in cleartext for SFU routing.
 fn unencrypted_prefix_len(codec: E2eeMediaCodec, frame: &[u8]) -> usize {
     match codec {
-        E2eeMediaCodec::Opus => 0,
+        // Both `livekit-client` (`UNENCRYPTED_BYTES.audio = 1`) and `lib-jitsi-meet`
+        // (`UNENCRYPTED_BYTES.undefined = 1`) keep the 1-byte Opus TOC byte in cleartext as AAD.
+        E2eeMediaCodec::Opus => 1.min(frame.len()),
         E2eeMediaCodec::Vp8 => {
             if frame.is_empty() {
                 0
@@ -647,5 +668,101 @@ mod tests {
         assert_eq!(st.cipher, "AES-128-GCM");
         assert_eq!(st.decrypted_frames, 1);
         assert_eq!(st.decrypt_failures, 0);
+    }
+
+    fn hex_to_bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn livekit_and_jitsi_webcrypto_sframe_golden_vector_interop() {
+        // Golden vectors generated directly by V8 WebCrypto (`crypto.subtle`) implementing
+        // official `livekit-client` (`PBKDF2-HMAC-SHA256` 100k iterations, salt="LKFrameEncryptionKey",
+        // 128-bit AES-GCM, 1B unencrypted Opus TOC + 10B unencrypted VP8 keyframe header).
+        let cryptor = FrameCryptor::from_passphrase("conflux-interop-secret", LIVEKIT_E2EE_SALT);
+
+        let opus_wire = hex_to_bytes(
+            "f8ade997a8870182cfd34d76a0c99584be80ae8831010102030405060708090a0b0c0c00",
+        );
+        let opus_plain = cryptor
+            .decrypt_frame(E2eeMediaCodec::Opus, &opus_wire)
+            .expect("must decrypt official livekit-client/Jitsi WebCrypto Opus E2EE frame");
+        assert_eq!(opus_plain, hex_to_bytes("f81122334455"));
+
+        // Outbound Conflux Opus frame must preserve the 1-byte Opus TOC header in cleartext
+        let enc_opus = cryptor
+            .encrypt_frame(E2eeMediaCodec::Opus, 480, &opus_plain)
+            .unwrap();
+        assert_eq!(enc_opus[0], 0xf8, "Opus TOC byte must remain unencrypted");
+
+        let vp8_wire = hex_to_bytes(
+            "1000009d012a8002e001167068313ce56fee3e9741de09979facd7d9e20ec4d80102030405060708090a0b0c0c00",
+        );
+        let vp8_plain = cryptor
+            .decrypt_frame(E2eeMediaCodec::Vp8, &vp8_wire)
+            .expect("must decrypt official livekit-client WebCrypto VP8 keyframe E2EE frame");
+        assert_eq!(vp8_plain, hex_to_bytes("1000009d012a8002e001aabbccddeeff"));
+    }
+
+    #[test]
+    fn ratchet_active_key_bounds_keyring_and_survives_256_wraparound() {
+        let alice = FrameCryptor::from_passphrase("wrap-secret", LIVEKIT_E2EE_SALT);
+        for step in 1..=260 {
+            let idx = alice.ratchet_active_key();
+            assert_eq!(idx, (step % 256) as u8);
+            assert!(
+                alice.keys.read().unwrap().len() <= 8,
+                "key ring exceeded 8 keys at ratchet step {step}"
+            );
+            let enc = alice.encrypt_frame(E2eeMediaCodec::Opus, step as u32, &[0xF8, 1, 2, 3]);
+            assert!(
+                enc.is_some(),
+                "encrypt_frame failed after ratchet step {step} (idx={idx})"
+            );
+        }
+    }
+
+    #[test]
+    fn receiver_ratchet_lookahead_continues_past_10_rotations_and_stays_bounded() {
+        let alice = FrameCryptor::from_passphrase("long-call-secret", LIVEKIT_E2EE_SALT);
+        let bob = FrameCryptor::from_passphrase("long-call-secret", LIVEKIT_E2EE_SALT);
+        let payload = vec![0xF8, 0x11, 0x22, 0x33, 0x44];
+        for step in 1..=15u32 {
+            alice.ratchet_active_key();
+            let enc = alice
+                .encrypt_frame(E2eeMediaCodec::Opus, step * 960, &payload)
+                .unwrap();
+            let dec = bob.decrypt_frame(E2eeMediaCodec::Opus, &enc);
+            assert_eq!(
+                dec.as_deref(),
+                Some(payload.as_slice()),
+                "failed to decrypt at ratchet step {step}"
+            );
+            assert!(
+                bob.keys.read().unwrap().len() <= 8,
+                "receiver key ring exceeded 8 keys at ratchet step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_then_set_key_uses_random_stream_salt_to_prevent_nonce_reuse() {
+        let key = E2eeKeyMaterial::from_passphrase("shared-room", LIVEKIT_E2EE_SALT);
+        let a = FrameCryptor::disabled();
+        let b = FrameCryptor::disabled();
+        a.set_key(0, key.clone());
+        b.set_key(0, key);
+        let plain = [0xF8, 1, 2, 3, 4, 5];
+        let enc_a = a.encrypt_frame(E2eeMediaCodec::Opus, 960, &plain).unwrap();
+        let enc_b = b.encrypt_frame(E2eeMediaCodec::Opus, 960, &plain).unwrap();
+        let iv_a = &enc_a[enc_a.len() - 14..enc_a.len() - 2];
+        let iv_b = &enc_b[enc_b.len() - 14..enc_b.len() - 2];
+        assert_ne!(
+            iv_a, iv_b,
+            "two peers activated via disabled()+set_key() must not reuse AES-GCM IV"
+        );
     }
 }

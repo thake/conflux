@@ -1,0 +1,567 @@
+#![allow(unused_imports)]
+use super::context::{
+    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, format_shortcut_hint,
+};
+use crate::chat::{
+    MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_participant_row,
+    make_system_divider, sync_drawer_ui, update_typing_label,
+};
+use crate::config::{
+    NotificationSettings, UserSettings, extract_host_key, parse_tags, redact_url_secrets,
+    suggest_room_name,
+};
+use crate::i18n::tr;
+use crate::prejoin_view::{
+    PassphraseMode, RoomListAction, append_passcode_to_url, detect_url_passphrase_mode,
+    error_requests_passcode, extract_url_e2ee_secret, normalize_meeting_url,
+    refresh_recent_meetings_popover, refresh_rooms_list,
+};
+use crate::presentation::{clear_slide_pixbuf_cache, render_presentation_slide_texture};
+use crate::shortcuts::{
+    ShortcutAction, assign_binding_resolving_conflicts, format_binding, matches_binding,
+    matches_key_only,
+};
+use crate::stage::{rebuild_stage, sync_popout_window};
+use crate::state::{
+    BreakoutTimerEntry, LayoutMode, RemoteTileData, UiMsg, format_breakout_countdown,
+    hot_switch_audio_devices_selective, hot_switch_camera_device,
+};
+use crate::theme::{
+    DockStyle, StatusKind, apply_appearance, set_dock_btn_state, set_header_status,
+    set_self_pip_speaking,
+};
+use crate::ui_helpers::{
+    DEPARTED_RECIPIENT_SENTINEL, attach_moderator_menu, dispatch_notification,
+    format_compact_protocol_badge, format_participant_status_label, sync_chat_recipient_dropdown,
+};
+use conflux_core::{
+    ConferenceEvent, ConferenceState, CreateBreakoutRoomsRequest, SharerFrameSource,
+    activate_av_bridges, default_registry, renegotiate_av_video, run_appsharing_session,
+    start_av_negotiation,
+};
+use conflux_media::{
+    AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor, MultiStreamVideoReceiver,
+    NotificationSound, RdpFrame, RemoteVideoStream, ScreenCaptureSource, SrtpAudioTransport,
+    SrtpEndpointConfig, SrtpVideoSender, VideoPipeline, VideoSource, WebRtcAudioPlayer,
+    WebRtcMicSender, WebRtcVideoDecoderTile, WebRtcVideoSender, play_sound_cue, play_test_chime,
+    request_wayland_screencast,
+};
+use conflux_sfb::{AppSharingRole, MeetingEvent, MeetingState, NiceIceSession, SrtpKeyMaterial};
+use gtk4::gdk;
+use gtk4::gio;
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::{Box as GtkBox, Button, CheckButton, EventControllerKey, Label, Orientation};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use tracing::{error, info};
+
+mod screencast;
+mod webrtc_ready;
+
+pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
+    let cam_btn_for_media = ctx.meeting.cam_btn.clone();
+    let layout_btn_for_loop = ctx.header.layout_btn.clone();
+    let local_preview_for_loop = ctx.meeting.local_preview_frame.clone();
+    let local_preview_pic_for_loop = ctx.meeting.local_preview_picture.clone();
+    let media = Rc::clone(&ctx.media);
+    let mic_btn_for_media = ctx.meeting.mic_btn.clone();
+    let msis_for_media = Arc::clone(&ctx.active_video_msis);
+    let popout_check_for_loop = ctx.header.popout_screen_check.clone();
+    let prog_layout_for_loop = Rc::clone(&ctx.programmatic_layout);
+    let reaction_gen_for_loop = Rc::clone(&ctx.reaction_toast_gen);
+    let reaction_toast_for_loop = ctx.meeting.reaction_toast_label.clone();
+    let rt_for_media = Arc::clone(&ctx.rt);
+    let side_by_side_for_loop = ctx.header.side_by_side_btn.clone();
+    let slot_labels_for_media = Arc::clone(&ctx.slot_labels);
+    let stack = ctx.stack.clone();
+    let stage_container = ctx.meeting.stage_container.clone();
+    let status_badge = ctx.header.status_badge.clone();
+    let status_dot = ctx.header.status_dot.clone();
+    let status_pill = ctx.header.status_pill.clone();
+    let tx_for_media = ctx.ui_tx.clone();
+    let video_picture = ctx.meeting.video_picture.clone();
+    let webrtc_start_gen_for_loop = Arc::clone(&ctx.webrtc_start_gen);
+
+    match msg {
+        UiMsg::GalleryStreamAdded(stream) => {
+            if stack.visible_child_name().as_deref() != Some("meeting") {
+                return;
+            }
+            let added = {
+                let mut m = media.borrow_mut();
+                if m.remote_tiles.iter().any(|t| t.ssrc == stream.ssrc) {
+                    false
+                } else {
+                    let tile_idx = m.remote_tiles.len() + 1;
+                    let label = slot_labels_for_media
+                        .try_lock()
+                        .ok()
+                        .and_then(|g| g.get(&stream.ssrc).cloned())
+                        .or_else(|| {
+                            msis_for_media
+                                .try_lock()
+                                .ok()
+                                .and_then(|g| g.get(&stream.ssrc).cloned())
+                        })
+                        .unwrap_or_else(|| format!("Participant {tile_idx}"));
+                    let paintable = stream.sink.property::<gdk::Paintable>("paintable");
+                    m.remote_tiles.push(RemoteTileData {
+                        ssrc: stream.ssrc,
+                        mid: None,
+                        label: label.clone(),
+                        paintable,
+                    });
+                    info!(ssrc = stream.ssrc, %label, tiles = m.remote_tiles.len(), "Added remote video tile to Gallery View");
+                    true
+                }
+            };
+            if added {
+                rebuild_stage(
+                    &stage_container,
+                    &video_picture,
+                    &local_preview_for_loop,
+                    &media,
+                    &layout_btn_for_loop,
+                );
+            }
+        }
+        UiMsg::GalleryStreamLabeledAdded { stream, mid, label } => {
+            if stack.visible_child_name().as_deref() != Some("meeting") {
+                return;
+            }
+            let added = {
+                let mut m = media.borrow_mut();
+                if m.remote_tiles.iter().any(|t| t.ssrc == stream.ssrc) {
+                    false
+                } else {
+                    let paintable = stream.sink.property::<gdk::Paintable>("paintable");
+                    m.remote_tiles.push(RemoteTileData {
+                        ssrc: stream.ssrc,
+                        mid,
+                        label: label.clone(),
+                        paintable,
+                    });
+                    info!(ssrc = stream.ssrc, %label, tiles = m.remote_tiles.len(), "Added labeled remote WebRTC video tile");
+                    true
+                }
+            };
+            if added {
+                rebuild_stage(
+                    &stage_container,
+                    &video_picture,
+                    &local_preview_for_loop,
+                    &media,
+                    &layout_btn_for_loop,
+                );
+            }
+        }
+        UiMsg::GalleryStreamRemoved(ssrc) => {
+            let removed = {
+                let mut m = media.borrow_mut();
+                let before = m.remote_tiles.len();
+                m.remote_tiles.retain(|t| t.ssrc != ssrc);
+                m.pinned_ssrcs.retain(|&s| s != ssrc);
+                m.remote_tiles.len() != before
+            };
+            if removed {
+                info!(ssrc, "Removed ended remote WebRTC video tile");
+                rebuild_stage(
+                    &stage_container,
+                    &video_picture,
+                    &local_preview_for_loop,
+                    &media,
+                    &layout_btn_for_loop,
+                );
+            }
+        }
+        UiMsg::WebRtcMediaReady { start_gen, bridge } => {
+            webrtc_ready::handle_webrtc_media_ready(ctx, start_gen, bridge);
+        }
+        UiMsg::WebRtcMediaFailed { start_gen } => {
+            let cur_gen = webrtc_start_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
+            if start_gen != cur_gen {
+                return;
+            }
+            let cur_page = stack.visible_child_name();
+            if cur_page.as_deref() != Some("meeting") {
+                let mut m = media.borrow_mut();
+                m.webrtc_media_started = false;
+                if cur_page.as_deref() == Some("lobby") {
+                    m.webrtc_media_pending = true;
+                }
+                return;
+            }
+            {
+                let mut m = media.borrow_mut();
+                m.webrtc_media_started = false;
+                m.webrtc_media_pending = false;
+                m.connected_since = None;
+            }
+            set_header_status(
+                &status_pill,
+                &status_dot,
+                &status_badge,
+                StatusKind::Off,
+                "Media error",
+                "Audio/video media connection failed — try rejoining the meeting",
+            );
+            reaction_toast_for_loop
+                .set_text("⚠ Audio/video media connection failed — try rejoining");
+            reaction_toast_for_loop.set_visible(true);
+            let seq = reaction_gen_for_loop.get().wrapping_add(1);
+            reaction_gen_for_loop.set(seq);
+            let tl = reaction_toast_for_loop.clone();
+            let tg = Rc::clone(&reaction_gen_for_loop);
+            glib::timeout_add_seconds_local_once(6, move || {
+                if tg.get() == seq {
+                    tl.set_visible(false);
+                }
+            });
+        }
+        UiMsg::WebRtcSimulcastChanged(next_rids) => {
+            let mut m = media.borrow_mut();
+            if m.webrtc_simulcast_rids != next_rids {
+                m.webrtc_simulcast_rids = next_rids;
+                if m.webrtc_video_tx.is_some()
+                    && !hot_switch_camera_device(
+                        &mut m,
+                        &local_preview_pic_for_loop,
+                        &local_preview_for_loop,
+                    )
+                {
+                    set_dock_btn_state(
+                        &cam_btn_for_media,
+                        "camera-disabled-symbolic",
+                        "Camera",
+                        DockStyle::Danger,
+                    );
+                    if let Some(ref pw) = m.presenter_window {
+                        pw.sync_control_states(&m);
+                    }
+                }
+            }
+        }
+        UiMsg::WebRtcVideoCodecChanged(next_codec) => {
+            let mut m = media.borrow_mut();
+            let prev = m.webrtc_video_codec;
+            m.webrtc_video_codec = next_codec;
+            if prev != next_codec {
+                info!(
+                    prev = prev.as_str(),
+                    next = next_codec.as_str(),
+                    "Negotiated WebRTC video codec updated; syncing active encoders"
+                );
+                if m.webrtc_video_tx
+                    .as_ref()
+                    .is_some_and(|v| v.codec() != next_codec)
+                    && !hot_switch_camera_device(
+                        &mut m,
+                        &local_preview_pic_for_loop,
+                        &local_preview_for_loop,
+                    )
+                {
+                    set_dock_btn_state(
+                        &cam_btn_for_media,
+                        "camera-disabled-symbolic",
+                        "Camera",
+                        DockStyle::Danger,
+                    );
+                    if let Some(ref pw) = m.presenter_window {
+                        pw.sync_control_states(&m);
+                    }
+                }
+                if m.webrtc_screen_tx
+                    .as_ref()
+                    .is_some_and(|s| s.codec() != next_codec)
+                    && let Some(outbound_tx) = m.webrtc_outbound_tx.clone()
+                {
+                    let restart_src = if m.fake_screen_sharing {
+                        Some((VideoSource::TestPattern, 1280, 720))
+                    } else {
+                        m.screencast.as_ref().map(|sc| {
+                            (
+                                VideoSource::PipeWireNode {
+                                    fd: sc.raw_fd(),
+                                    node_id: sc.node_id,
+                                },
+                                (sc.width as i32).clamp(320, 1280),
+                                (sc.height as i32).clamp(240, 720),
+                            )
+                        })
+                    };
+                    if let Some((src, sw, sh)) = restart_src {
+                        m.webrtc_screen_tx = None;
+                        if let Ok(stx) = WebRtcVideoSender::start_with_codec(
+                            src,
+                            outbound_tx,
+                            conflux_media::webrtc::WebRtcMediaKind::ScreenVideo,
+                            next_codec,
+                            None,
+                            None,
+                            sw,
+                            sh,
+                            15,
+                        ) {
+                            if let Some(kf) = m
+                                .webrtc_screen_keyframe_flag
+                                .as_ref()
+                                .or(m.webrtc_keyframe_flag.as_ref())
+                            {
+                                stx.set_keyframe_flag(Arc::clone(kf));
+                            }
+                            if let Some(ref q) = m.webrtc_quality {
+                                stx.set_quality_controller(Arc::clone(q));
+                            }
+                            m.webrtc_screen_tx = Some(stx);
+                        }
+                    }
+                }
+            }
+        }
+        UiMsg::WebRtcSpeakers(ids) => {
+            let changed = {
+                let mut m = media.borrow_mut();
+                let next_speaker = ids.iter().find_map(|sid| {
+                    m.roster_participants
+                        .iter()
+                        .find(|(id, name)| id == sid || name.eq_ignore_ascii_case(sid))
+                        .map(|(_, name)| name.clone())
+                        .or_else(|| {
+                            m.remote_tiles
+                                .iter()
+                                .find(|t| t.label.eq_ignore_ascii_case(sid))
+                                .map(|t| t.label.clone())
+                        })
+                });
+                if m.active_speaker_name != next_speaker {
+                    m.active_speaker_name = next_speaker;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                rebuild_stage(
+                    &stage_container,
+                    &video_picture,
+                    &local_preview_for_loop,
+                    &media,
+                    &layout_btn_for_loop,
+                );
+            }
+        }
+        UiMsg::RdpScreenFrameReady { slot, pending } => {
+            pending.store(false, std::sync::atomic::Ordering::Release);
+            let Some(frame) = slot.lock().ok().and_then(|mut g| g.take()) else {
+                return;
+            };
+            if stack.visible_child_name().as_deref() != Some("meeting") {
+                return;
+            }
+            let Some(stride_u32) = frame.width.checked_mul(4) else {
+                return;
+            };
+            let stride = stride_u32 as usize;
+            let Some(expected_bytes) = stride.checked_mul(frame.height as usize) else {
+                return;
+            };
+            if frame.width == 0 || frame.height == 0 || frame.rgba.len() < expected_bytes {
+                return;
+            }
+            let bytes = glib::Bytes::from_owned(frame.rgba);
+            let tex = gdk::MemoryTexture::new(
+                frame.width as i32,
+                frame.height as i32,
+                gdk::MemoryFormat::R8g8b8a8,
+                &bytes,
+                stride,
+            );
+            video_picture.set_paintable(Some(&tex));
+            let (became_active, popped_out) = {
+                let mut m = media.borrow_mut();
+                m.rdp_resolution = Some((frame.width, frame.height));
+                if !m.rdp_active {
+                    m.rdp_active = true;
+                    m.stage_is_whiteboard = false;
+                    if !m.screen_popped_out {
+                        m.layout_mode = LayoutMode::SideBySide;
+                    }
+                    (true, m.screen_popped_out)
+                } else {
+                    (false, m.screen_popped_out)
+                }
+            };
+            if became_active {
+                if !popped_out {
+                    prog_layout_for_loop.set(true);
+                    side_by_side_for_loop.set_active(true);
+                    prog_layout_for_loop.set(false);
+                }
+                status_pill.set_tooltip_text(Some("Viewing remote screen share"));
+                sync_popout_window(
+                    &stage_container,
+                    &video_picture,
+                    &local_preview_for_loop,
+                    &media,
+                    &layout_btn_for_loop,
+                    &popout_check_for_loop,
+                );
+            }
+        }
+        UiMsg::VbssMediaReady {
+            role,
+            local_rx_port,
+            remote_tx_port,
+            local_key,
+            remote_key,
+            payload_type,
+            local_ssrc,
+            vsr_task,
+            video_quality,
+        } => super::vbss::handle_vbss_media_ready(
+            ctx,
+            role,
+            local_rx_port,
+            remote_tx_port,
+            local_key,
+            remote_key,
+            payload_type,
+            local_ssrc,
+            vsr_task.map(crate::state::AbortOnDropTask::into_handle),
+            video_quality,
+        ),
+        UiMsg::RdpScreenStopped => super::vbss::handle_rdp_screen_stopped(ctx),
+        UiMsg::SrtpAudioReady {
+            local_rx_port,
+            remote_tx_port,
+            remote_key,
+            local_ssrc,
+        } => {
+            if stack.visible_child_name().as_deref() != Some("meeting") {
+                return;
+            }
+            let mut m = media.borrow_mut();
+            m.audio_endpoint = Some((local_rx_port, remote_tx_port, remote_key));
+            m.local_audio_ssrc = Some(local_ssrc);
+            let join_muted = m.prejoin_join_muted;
+            let cfg = SrtpEndpointConfig {
+                local_bind_port: local_rx_port,
+                remote_host: "127.0.0.1".into(),
+                remote_port: remote_tx_port,
+                local_key: m.local_srtp_key.raw,
+                remote_key,
+            };
+            match SrtpAudioTransport::new_with_devices_dsp_and_ssrc(
+                &cfg,
+                false,
+                m.selected_mic.as_deref(),
+                m.selected_speaker.as_deref(),
+                Arc::clone(&m.audio_dsp),
+                Some(local_ssrc),
+            ) {
+                Ok(mut transport) => {
+                    transport.set_muted(join_muted);
+                    if let Err(e) = transport.start() {
+                        error!(error = %e, "Failed to start SRTP audio");
+                    } else {
+                        m.srtp_audio = Some(transport);
+                        set_dock_btn_state(
+                            &mic_btn_for_media,
+                            if join_muted {
+                                "microphone-disabled-symbolic"
+                            } else {
+                                "audio-input-microphone-symbolic"
+                            },
+                            if join_muted { "Muted" } else { "Mic" },
+                            if join_muted {
+                                DockStyle::Danger
+                            } else {
+                                DockStyle::Normal
+                            },
+                        );
+                        status_pill.set_tooltip_text(Some("Connected (Live ICE/SRTP Audio)"));
+                    }
+                }
+                Err(e) => error!(error = %e, "SRTP audio init failed"),
+            }
+        }
+        UiMsg::SrtpVideoReady {
+            local_rx_port,
+            remote_tx_port,
+            remote_key,
+            payload_type,
+            local_ssrc,
+            video_quality,
+        } => {
+            if stack.visible_child_name().as_deref() != Some("meeting") {
+                return;
+            }
+            let want_cam = {
+                let mut m = media.borrow_mut();
+                m.video_tx_port = Some(remote_tx_port);
+                m.video_payload_type = u32::from(payload_type);
+                m.local_video_ssrc = Some(local_ssrc);
+                m.srtp_video_quality = video_quality;
+                let cfg = SrtpEndpointConfig {
+                    local_bind_port: local_rx_port,
+                    remote_host: "127.0.0.1".into(),
+                    remote_port: remote_tx_port,
+                    local_key: m.local_video_srtp_key.raw,
+                    remote_key,
+                };
+                match MultiStreamVideoReceiver::new(&cfg, i32::from(payload_type), false) {
+                    Ok((rx, mut stream_rx)) => {
+                        if let Err(e) = rx.start() {
+                            error!(error = %e, "Failed to start multi-stream SRTP video receiver");
+                        } else {
+                            m.srtp_video_rx = Some(rx);
+                            let tx = tx_for_media.clone();
+                            rt_for_media.spawn(async move {
+                                while let Some(stream) = stream_rx.recv().await {
+                                    if tx.send(UiMsg::GalleryStreamAdded(stream)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            status_pill
+                                .set_tooltip_text(Some("Connected (Live ICE/SRTP Gallery Video)"));
+                        }
+                    }
+                    Err(e) => {
+                        error!(error = %e, "Multi-stream SRTP video receiver init failed");
+                    }
+                }
+                m.prejoin_cam_wanted && m.srtp_video_tx.is_none()
+            };
+            if want_cam {
+                cam_btn_for_media.emit_clicked();
+            }
+        }
+        UiMsg::ScreenCastReady(Ok(sc)) => {
+            screencast::handle_screencast_ready(ctx, sc);
+        }
+        UiMsg::ScreenCastReady(Err(err)) => {
+            error!(error = %err, "Wayland ScreenCast failed");
+            if stack.visible_child_name().as_deref() != Some("meeting") {
+                return;
+            }
+            let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
+            reaction_gen_for_loop.set(toast_gen);
+            reaction_toast_for_loop.set_text(&format!("Screen share failed: {err}"));
+            reaction_toast_for_loop.set_visible(true);
+            let toast_w = reaction_toast_for_loop.downgrade();
+            let gen_ref = Rc::clone(&reaction_gen_for_loop);
+            glib::timeout_add_seconds_local_once(5, move || {
+                if gen_ref.get() == toast_gen
+                    && let Some(lbl) = toast_w.upgrade()
+                {
+                    lbl.set_visible(false);
+                }
+            });
+        }
+        _ => {}
+    }
+}

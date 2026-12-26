@@ -266,6 +266,7 @@ fn map_sfb_event(ev: MeetingEvent) -> Option<ConferenceEvent> {
         MeetingEvent::ScreenShareFailed { reason } => {
             Some(ConferenceEvent::ScreenShareFailed { reason })
         }
+        MeetingEvent::LocalAudioMuted(muted) => Some(ConferenceEvent::LocalAudioMuted(muted)),
         MeetingEvent::ParticipantVideoChanged {
             participant_id,
             display_name,

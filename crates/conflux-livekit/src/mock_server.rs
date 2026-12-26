@@ -104,6 +104,7 @@ struct MockShared {
     recorded_add_tracks: tokio::sync::Mutex<Vec<RecordedAddTrack>>,
     recorded_subscriptions: tokio::sync::Mutex<Vec<RecordedSubscription>>,
     recorded_metadata_updates: tokio::sync::Mutex<Vec<String>>,
+    recorded_answers: tokio::sync::Mutex<Vec<String>>,
 }
 
 pub struct LiveKitMockServer {
@@ -149,6 +150,10 @@ impl LiveKitMockServer {
         self.shared.recorded_metadata_updates.lock().await.clone()
     }
 
+    pub async fn recorded_answers(&self) -> Vec<String> {
+        self.shared.recorded_answers.lock().await.clone()
+    }
+
     pub fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -177,6 +182,7 @@ pub async fn start_livekit_mock_server(
         recorded_add_tracks: tokio::sync::Mutex::new(Vec::new()),
         recorded_subscriptions: tokio::sync::Mutex::new(Vec::new()),
         recorded_metadata_updates: tokio::sync::Mutex::new(Vec::new()),
+        recorded_answers: tokio::sync::Mutex::new(Vec::new()),
     });
     let app = Router::new()
         .route("/rtc", get(livekit_rtc_ws))
@@ -558,6 +564,9 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
                         track_sids: sub.track_sids,
                         subscribe: sub.subscribe,
                     });
+            }
+            lk::signal_request::Message::Answer(ans) => {
+                shared.recorded_answers.lock().await.push(ans.sdp);
             }
             lk::signal_request::Message::Leave(_) => break,
             _ => {}

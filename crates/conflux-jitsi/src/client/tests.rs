@@ -47,7 +47,17 @@ async fn dropping_colibri_ws_sender_shuts_down_task_and_closes_socket() {
         let Ok((stream, _)) = listener.accept().await else {
             return;
         };
-        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+        let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
+            stream,
+            |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+             mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                resp.headers_mut()
+                    .insert("Sec-WebSocket-Protocol", "xmpp".parse().unwrap());
+                Ok(resp)
+            },
+        )
+        .await
+        else {
             return;
         };
         while let Some(msg) = ws.next().await {
@@ -94,11 +104,12 @@ fn parses_jitsi_muc_polls_and_breakout_rooms() {
     assert_eq!(updated.options[1].votes, 0);
 
     let br = serde_json::json!({
-        "type": "breakout-rooms",
-        "event": "update",
+        "type": "breakout_rooms",
+        "event": "features/breakout-rooms/update",
         "rooms": {
-            "r1@breakout.meet.jitsi": {
+            "r1": {
                 "id": "r1",
+                "jid": "r1@breakout.meet.jitsi",
                 "name": "Room Alpha",
                 "isMainRoom": false,
                 "participants": {
@@ -110,6 +121,7 @@ fn parses_jitsi_muc_polls_and_breakout_rooms() {
     let rooms = parse_jitsi_breakout_rooms(&br).expect("parse breakout rooms");
     assert_eq!(rooms.len(), 1);
     assert_eq!(rooms[0].name, "Room Alpha");
+    assert_eq!(rooms[0].jid, "r1@breakout.meet.jitsi");
     assert_eq!(rooms[0].participants.len(), 1);
 }
 
@@ -162,4 +174,176 @@ fn jitsi_disco_info_matches_jicofo_recognized_uris_and_json_sources() {
             && !reply.contains("http://jitsi.org/visitors/1"),
         "Must not advertise unrecognized Jicofo feature URIs (got: {reply})"
     );
+}
+
+#[tokio::test]
+async fn lobby_unavailable_after_main_room_entry_preserves_admitted_participant_and_prunes_state() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let srv = tokio::spawn(async move {
+        // 1st connection: HTTP GET /config.js
+        if let Ok((mut http_sock, _)) = listener.accept().await {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 2048];
+            let _ = http_sock.read(&mut buf).await;
+            let cfg = format!(
+                "var config = {{ hosts: {{ domain: 'meet.jitsi', muc: 'conference.meet.jitsi' }}, websocket: 'ws://127.0.0.1:{port}/xmpp-websocket' }};"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                cfg.len(),
+                cfg
+            );
+            let _ = http_sock.write_all(resp.as_bytes()).await;
+        }
+        // 2nd connection: WebSocket /xmpp-websocket
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
+            stream,
+            |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+             mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                resp.headers_mut()
+                    .insert("Sec-WebSocket-Protocol", "xmpp".parse().unwrap());
+                Ok(resp)
+            },
+        )
+        .await
+        else {
+            return;
+        };
+        let mut local_nick = String::new();
+        while let Some(Ok(WsMsg::Text(txt))) = ws.next().await {
+            if txt.contains("<open ") {
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' from='meet.jitsi' id='s1' version='1.0'/><stream:features xmlns:stream='http://etherx.jabber.org/streams'><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>ANONYMOUS</mechanism></mechanisms></stream:features>".into(),
+                    ))
+                    .await;
+            } else if txt.contains("<auth ") {
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>".into(),
+                    ))
+                    .await;
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<stream:features xmlns:stream='http://etherx.jabber.org/streams'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></stream:features>".into(),
+                    ))
+                    .await;
+            } else if txt.contains("<bind ") {
+                let id = txt
+                    .split("id='")
+                    .nth(1)
+                    .and_then(|s| s.split('\'').next())
+                    .unwrap_or("b1");
+                let _ = ws
+                    .send(WsMsg::Text(format!(
+                        "<iq id='{id}' type='result' xmlns='jabber:client'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><jid>mod@meet.jitsi/r1</jid></bind></iq>"
+                    ).into()))
+                    .await;
+            } else if txt.contains("<presence ") && txt.contains("room@conference.meet.jitsi/") {
+                if let Some(n) = txt
+                    .split("room@conference.meet.jitsi/")
+                    .nth(1)
+                    .and_then(|s| s.split('\'').next())
+                {
+                    local_nick = n.to_string();
+                }
+                let _ = ws
+                    .send(WsMsg::Text(format!(
+                        "<presence from='room@conference.meet.jitsi/{local_nick}' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><item role='moderator' affiliation='owner'/><status code='110'/></x></presence>"
+                    ).into()))
+                    .await;
+            } else if txt.contains("muc#roomconfig_membersonly") && txt.contains("<value>1</value>")
+            {
+                // 1. Guest1 enters lobby
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<presence from='room@lobby.meet.jitsi/guest1' xmlns='jabber:client'><nick xmlns='http://jabber.org/protocol/nick'>Guest One</nick><x xmlns='http://jabber.org/protocol/muc#user'><item jid='g1@meet.jitsi/res1' role='participant'/></x></presence>".into(),
+                    ))
+                    .await;
+                // 2. Guest2 also enters lobby (will stay waiting when lobby is disabled)
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<presence from='room@lobby.meet.jitsi/guest2' xmlns='jabber:client'><nick xmlns='http://jabber.org/protocol/nick'>Guest Two</nick><x xmlns='http://jabber.org/protocol/muc#user'><item jid='g2@meet.jitsi/res2' role='participant'/></x></presence>".into(),
+                    ))
+                    .await;
+                // 3. Guest1 is admitted -> joins main room FIRST, then leaves lobby!
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<presence from='room@conference.meet.jitsi/guest1' xmlns='jabber:client'><nick xmlns='http://jabber.org/protocol/nick'>Guest One</nick><x xmlns='http://jabber.org/protocol/muc#user'><item role='participant'/></x></presence>".into(),
+                    ))
+                    .await;
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<presence from='room@lobby.meet.jitsi/guest1' type='unavailable' xmlns='jabber:client'/>".into(),
+                    ))
+                    .await;
+            } else if txt.contains("<close ") {
+                break;
+            }
+        }
+    });
+
+    let client = JitsiClient::new().unwrap();
+    let mut rx = client.subscribe();
+    client
+        .join(&format!("http://127.0.0.1:{port}/room"), "Moderator")
+        .await
+        .expect("join mock jitsi");
+
+    // Wait for Connected
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(JitsiEvent::StateChanged(JitsiState::Connected))) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
+        {
+            break;
+        }
+    }
+
+    client.set_lobby_enabled(true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // Drain events and check that guest1 was NOT falsely emitted as ParticipantLeft
+    let mut guest1_left = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, JitsiEvent::ParticipantLeft { ref nick } if nick == "guest1") {
+            guest1_left = true;
+        }
+    }
+    let parts = client.participants().await;
+    assert!(
+        !guest1_left,
+        "lobby unavailable after main-room entry must NOT emit ParticipantLeft for admitted guest1"
+    );
+    assert!(
+        parts.iter().any(|p| p.nick == "guest1" && !p.in_lobby),
+        "admitted guest1 must remain in main-room participants, got: {parts:?}"
+    );
+
+    // Disabling lobby must prune lingering lobby_real_jids and in_lobby guests (guest2)
+    client.set_lobby_enabled(false).await.unwrap();
+    let s = client.shared.read().await;
+    assert!(
+        s.lobby_real_jids.is_empty(),
+        "set_lobby_enabled(false) must clear lobby_real_jids, got: {:?}",
+        s.lobby_real_jids
+    );
+    assert!(
+        !s.participants.values().any(|p| p.in_lobby),
+        "set_lobby_enabled(false) must clear lingering in_lobby participants, got: {:?}",
+        s.participants
+    );
+    drop(s);
+
+    let _ = client.leave().await;
+    srv.abort();
 }

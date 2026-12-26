@@ -500,13 +500,24 @@ impl MeetingBackend for JitsiBackend {
                         ..
                     } => {
                         let owner_map = mid_to_owner_ctrl.lock().await;
-                        // Prune viewports for departed mids so the map stays bounded
-                        if !owner_map.is_empty() {
+                        // Prune viewports for departed mids so the map stays bounded (including
+                        // when the last remote participant leaves and `owner_map` becomes empty).
+                        if owner_map.is_empty() {
+                            if !visible {
+                                viewports_by_mid.remove(&mid);
+                            } else {
+                                if viewports_by_mid.len() >= 64 {
+                                    viewports_by_mid.clear();
+                                }
+                                viewports_by_mid
+                                    .insert(mid, (height, visible, priority.min(255) as u8));
+                            }
+                        } else {
                             viewports_by_mid.retain(|m, _| owner_map.contains_key(m));
-                        }
-                        if owner_map.is_empty() || owner_map.contains_key(&mid) {
-                            viewports_by_mid
-                                .insert(mid, (height, visible, priority.min(255) as u8));
+                            if owner_map.contains_key(&mid) {
+                                viewports_by_mid
+                                    .insert(mid, (height, visible, priority.min(255) as u8));
+                            }
                         }
                         let entries: Vec<(String, u32, bool, u8)> = viewports_by_mid
                             .iter()

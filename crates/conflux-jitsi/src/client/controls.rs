@@ -138,32 +138,93 @@ impl JitsiClient {
         self.send_raw(xml).await
     }
 
+    /// Enables or disables Prosody Lobby (`mod_muc_lobby_rooms`) on the active room via XEP-0045
+    /// owner room configuration (`muc#roomconfig_membersonly`).
+    pub async fn set_lobby_enabled(&self, enabled: bool) -> Result<()> {
+        let (room_jid, lobby_jid, lnick, dname) = {
+            let mut s = self.shared.write().await;
+            let room = s.room_jid.split('@').next().unwrap_or("room");
+            let lobby = s
+                .lobby_room_jid
+                .clone()
+                .unwrap_or_else(|| format!("{room}@lobby.{}", s.domain));
+            if enabled {
+                s.lobby_room_jid = Some(lobby.clone());
+            } else {
+                s.lobby_room_jid = None;
+                s.lobby_real_jids.clear();
+                let removed_lobby: Vec<String> = s
+                    .participants
+                    .iter()
+                    .filter(|(_, p)| p.in_lobby)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                s.participants.retain(|_, p| !p.in_lobby);
+                for nick in removed_lobby {
+                    let _ = self.events_tx.send(JitsiEvent::ParticipantLeft { nick });
+                }
+            }
+            (
+                s.room_jid.clone(),
+                lobby,
+                s.local_nick.clone(),
+                s.display_name.clone(),
+            )
+        };
+        let val = if enabled { "1" } else { "0" };
+        let xml = format!(
+            "<iq id='lobby-cfg-{}' to='{}' type='set' xmlns='jabber:client'><query xmlns='http://jabber.org/protocol/muc#owner'><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE'><value>http://jabber.org/protocol/muc#roomconfig</value></field><field var='muc#roomconfig_membersonly'><value>{val}</value></field></x></query></iq>",
+            Uuid::new_v4().simple(),
+            xml_escape_attr(&room_jid),
+        );
+        self.send_raw(xml).await?;
+        if enabled {
+            let pres = super::build_muc_presence(&lobby_jid, &lnick, &dname, true, true, None);
+            let _ = self.send_raw(pres).await;
+        }
+        Ok(())
+    }
+
     /// Admits or denies a participant waiting in the Jitsi Prosody Lobby.
     pub async fn admit_lobby_guest(&self, target_nick: &str, allow: bool) -> Result<()> {
-        let (room_jid, lobby_jid) = {
+        let (room_jid, lobby_jid, real_jid) = {
             let s = self.shared.read().await;
             let lobby = s.lobby_room_jid.clone().unwrap_or_else(|| {
                 let room = s.room_jid.split('@').next().unwrap_or("room");
                 format!("{room}@lobby.{}", s.domain)
             });
-            (s.room_jid.clone(), lobby)
+            let rjid = s.lobby_real_jids.get(target_nick).cloned();
+            (s.room_jid.clone(), lobby, rjid)
         };
-        let xml = if allow {
-            format!(
-                "<message to='{}' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><invite to='{}/{}'/></x></message>",
+        if allow {
+            let invite_target = real_jid
+                .clone()
+                .unwrap_or_else(|| format!("{lobby_jid}/{target_nick}"));
+            if let Some(full_real) = real_jid {
+                let bare_real = full_real.split('/').next().unwrap_or(&full_real);
+                let grant_xml = format!(
+                    "<iq id='allow-{}' to='{}' type='set' xmlns='jabber:client'><query xmlns='http://jabber.org/protocol/muc#admin'><item jid='{}' affiliation='member'/></query></iq>",
+                    Uuid::new_v4().simple(),
+                    xml_escape_attr(&room_jid),
+                    xml_escape_attr(bare_real),
+                );
+                self.send_raw(grant_xml).await?;
+            }
+            let invite_xml = format!(
+                "<message to='{}' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><invite to='{}'/></x></message>",
                 xml_escape_attr(&room_jid),
-                xml_escape_attr(&lobby_jid),
-                xml_escape_attr(target_nick)
-            )
+                xml_escape_attr(&invite_target),
+            );
+            self.send_raw(invite_xml).await
         } else {
-            format!(
+            let deny_xml = format!(
                 "<iq id='deny-{}' to='{}' type='set' xmlns='jabber:client'><query xmlns='http://jabber.org/protocol/muc#admin'><item nick='{}' role='none'/></query></iq>",
                 Uuid::new_v4().simple(),
                 xml_escape_attr(&lobby_jid),
                 xml_escape_attr(target_nick)
-            )
-        };
-        self.send_raw(xml).await
+            );
+            self.send_raw(deny_xml).await
+        }
     }
 
     /// Creates and broadcasts a Jitsi MUC JSON poll (`type: "new-poll"`).
@@ -258,7 +319,7 @@ impl JitsiClient {
     pub async fn create_breakout_room(&self, name: &str) -> Result<()> {
         let domain = self.shared.read().await.domain.clone();
         let xml = format!(
-            "<message to='breakout.{}' xmlns='jabber:client'><breakout_rooms xmlns='http://jitsi.org/protocol/breakout_rooms' add='true' subject='{}'/></message>",
+            "<message to='breakout.{}' xmlns='jabber:client'><breakout_rooms type='features/breakout-rooms/add' subject='{}'/></message>",
             xml_escape_attr(&domain),
             xml_escape_attr(name)
         );
@@ -269,7 +330,7 @@ impl JitsiClient {
     pub async fn remove_breakout_room(&self, room_jid: &str) -> Result<()> {
         let domain = self.shared.read().await.domain.clone();
         let xml = format!(
-            "<message to='breakout.{}' xmlns='jabber:client'><breakout_rooms xmlns='http://jitsi.org/protocol/breakout_rooms' remove='true' room_jid='{}'/></message>",
+            "<message to='breakout.{}' xmlns='jabber:client'><breakout_rooms type='features/breakout-rooms/remove' breakoutRoomJid='{}'/></message>",
             xml_escape_attr(&domain),
             xml_escape_attr(room_jid)
         );
@@ -316,6 +377,11 @@ impl JitsiClient {
         {
             let mut s = self.shared.write().await;
             s.participants.clear();
+            s.lobby_room_jid = None;
+            s.lobby_real_jids.clear();
+            s.active_poll = None;
+            s.breakout_rooms.clear();
+            s.stun_urls.clear();
             s.last_jingle_offer = None;
             s.pending_source_adds.clear();
         }
@@ -490,11 +556,16 @@ pub fn apply_jitsi_poll_answer(
 pub fn parse_jitsi_breakout_rooms(v: &serde_json::Value) -> Option<Vec<JitsiBreakoutRoom>> {
     let rooms_obj = v.get("rooms").and_then(serde_json::Value::as_object)?;
     let mut rooms = Vec::new();
-    for (jid, val) in rooms_obj {
+    for (key, val) in rooms_obj {
         let id = val
             .get("id")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or(jid.as_str())
+            .unwrap_or(key.as_str())
+            .to_string();
+        let full_jid = val
+            .get("jid")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(key.as_str())
             .to_string();
         let name = val
             .get("name")
@@ -523,7 +594,7 @@ pub fn parse_jitsi_breakout_rooms(v: &serde_json::Value) -> Option<Vec<JitsiBrea
             .unwrap_or_default();
         rooms.push(JitsiBreakoutRoom {
             id,
-            jid: jid.clone(),
+            jid: full_jid,
             name,
             is_main,
             participants,

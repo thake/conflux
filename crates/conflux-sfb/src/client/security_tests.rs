@@ -512,6 +512,9 @@ async fn sfb_webticket_session_sends_webticket_headers_across_post_201_chat_typi
             "{origin}/ucwa/v1/applications/77/messaging/setIsTyping"
         )),
         media_url: None,
+        conversation_url: None,
+        enable_audience_mute_lock_url: None,
+        local_participant_href: None,
         media_relay_token_url: Some(format!(
             "{origin}/ucwa/v1/applications/77/communication/mediaRelayAccessToken"
         )),

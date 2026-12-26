@@ -79,11 +79,16 @@ impl SfbModerationHandle {
     }
 
     pub async fn mute_participant(&self, participant_id: &str, muted: bool) -> Result<()> {
-        let action = if muted { "mute" } else { "unmute" };
+        let trimmed = participant_id.trim().trim_end_matches('/');
+        let base_id = trimmed.strip_suffix("/audio").unwrap_or(trimmed);
+        let action = if muted { "audio/mute" } else { "audio/unmute" };
         let (url, auth) = self
-            .resolve_ucwa_participant_action(participant_id, action)
+            .resolve_ucwa_participant_action(base_id, action)
             .await?;
-        self.ucwa.post_organizer_action(&url, &auth, action).await
+        let action_name = if muted { "muteAudio" } else { "unmuteAudio" };
+        self.ucwa
+            .post_organizer_action(&url, &auth, action_name)
+            .await
     }
 
     pub async fn mute_all(&self) -> Result<()> {
@@ -93,12 +98,22 @@ impl SfbModerationHandle {
             .await
             .clone()
             .ok_or(SfbError::NotConnected)?;
-        let url = format!(
-            "{}/communication/conversations/muteAll",
-            sess.app_self_url.trim_end_matches('/')
-        );
+        let url = sess
+            .enable_audience_mute_lock_url
+            .clone()
+            .or_else(|| {
+                sess.conversation_url
+                    .as_ref()
+                    .map(|c| format!("{}/enableAudienceMuteLock", c.trim_end_matches('/')))
+            })
+            .unwrap_or_else(|| {
+                format!(
+                    "{}/communication/conversations/enableAudienceMuteLock",
+                    sess.app_self_url.trim_end_matches('/')
+                )
+            });
         self.ucwa
-            .post_organizer_action(&url, &sess.auth(), "muteAll")
+            .post_organizer_action(&url, &sess.auth(), "enableAudienceMuteLock")
             .await
     }
 

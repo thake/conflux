@@ -94,6 +94,7 @@ pub struct JitsiParticipant {
     pub nick: String,
     pub display_name: String,
     pub is_moderator: bool,
+    pub in_lobby: bool,
     pub audio_muted: bool,
     pub video_muted: bool,
     pub hand_raised: bool,
@@ -184,6 +185,7 @@ struct SharedJitsiState {
     pending_source_adds: Vec<JingleStanza>,
     stun_urls: Vec<String>,
     lobby_room_jid: Option<String>,
+    lobby_real_jids: HashMap<String, String>,
     active_poll: Option<JitsiPoll>,
     breakout_rooms: Vec<JitsiBreakoutRoom>,
 }

@@ -439,26 +439,23 @@ impl WebRtcPeer {
         }
 
         let mut turn_relay: Option<TurnAllocation> = None;
-        for turn_cfg in turn_servers {
-            match TurnAllocation::allocate(turn_cfg).await {
-                Ok(alloc) => {
-                    let relayed = alloc.relayed_addr();
-                    if let Ok(relay_cand) = Candidate::relayed(relayed, local_addr, "udp") {
-                        info!(
-                            server = %turn_cfg.host,
-                            %relayed,
-                            transport = ?turn_cfg.transport,
-                            "Gathered answering-peer TURN relayed ICE candidate"
-                        );
-                        rtc.add_local_candidate(relay_cand);
-                        turn_relay = Some(alloc);
-                        break;
-                    }
-                }
-                Err(e) => {
-                    warn!(server = %turn_cfg.host, error = %e, "Answering-peer TURN allocation failed");
-                }
+        if let Some(alloc) = TurnAllocation::allocate_first(turn_servers).await {
+            let relayed = alloc.relayed_addr();
+            if let Ok(relay_cand) = Candidate::relayed(relayed, local_addr, "udp") {
+                info!(
+                    %relayed,
+                    transport = ?alloc.transport(),
+                    "Gathered answering-peer TURN relayed ICE candidate"
+                );
+                rtc.add_local_candidate(relay_cand);
             }
+            if let Some(mapped) = alloc.mapped_addr()
+                && mapped != local_addr
+                && let Ok(srflx) = Candidate::server_reflexive(mapped, local_addr, "udp")
+            {
+                rtc.add_local_candidate(srflx);
+            }
+            turn_relay = Some(alloc);
         }
 
         let offer = SdpOffer::from_sdp_string(offer_sdp)

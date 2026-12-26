@@ -235,5 +235,6 @@
   "prejoin.link_help_tooltip": "Aide pour trouver les liens de réunion",
   "presenter.mode_expanded": "2e écran",
   "presenter.mode_minimal": "Minimal",
-  "presenter.expand_tooltip": "Basculer entre la bande compacte et la grande vue sur second écran"
+  "presenter.expand_tooltip": "Basculer entre la bande compacte et la grande vue sur second écran",
+  "chat.everyone": "Tout le monde (Public)"
 }

@@ -34,15 +34,36 @@ pub(crate) fn try_start_vbss_screencast(
         return false;
     };
     let (share_w, share_h) = (sc.width, sc.height);
-    {
+    let cleared_rdp = {
         let mut m = ctx.media.borrow_mut();
         if let Some(h) = m.rdp_task.take() {
             h.abort();
         }
         clear_vbss_state(&mut m, &ctx.rt);
+        let was_rdp = m.rdp_active;
         m.rdp_active = false;
+        if was_rdp {
+            m.screen_popped_out = false;
+            m.rdp_resolution = None;
+            m.screen_zoom = 1.0;
+        }
         m.screencast = Some(sc);
         m.start_screen_audio();
+        was_rdp
+    };
+    if cleared_rdp {
+        ctx.meeting
+            .video_picture
+            .set_paintable(None::<&gdk::Paintable>);
+        ctx.header.popout_screen_check.set_active(false);
+        sync_popout_window(
+            &ctx.meeting.stage_container,
+            &ctx.meeting.video_picture,
+            &ctx.meeting.local_preview_frame,
+            &ctx.media,
+            &ctx.header.layout_btn,
+            &ctx.header.popout_screen_check,
+        );
     }
     ctx.meeting.presenter_dock_btn.set_visible(true);
     set_dock_btn_state(
@@ -346,7 +367,10 @@ pub(crate) fn spawn_sfb_screen_sharer(
                         target_msi: None,
                     });
                     let _ = tx
-                        .send(UiMsg::MediaStatus("Sharing Screen (VbSS)".into()))
+                        .send(UiMsg::SessionScoped {
+                            session_gen,
+                            msg: Box::new(UiMsg::MediaStatus("Sharing Screen (VbSS)".into())),
+                        })
                         .await;
                 }
                 Err(e) => {
@@ -376,7 +400,10 @@ pub(crate) fn spawn_sfb_screen_sharer(
                 info!("GTK4 sent addApplicationSharing SHARER offer (Legacy RDP)");
                 *offer_slot.lock().await = Some(offer);
                 let _ = tx
-                    .send(UiMsg::MediaStatus("Sharing Screen (RDP)".into()))
+                    .send(UiMsg::SessionScoped {
+                        session_gen,
+                        msg: Box::new(UiMsg::MediaStatus("Sharing Screen (RDP)".into())),
+                    })
                     .await;
             }
             Err(e) => {
@@ -429,7 +456,7 @@ pub(crate) fn spawn_vbss_answer_activation(ctx: &Rc<AppContext>, sdp_answer: Str
                         remote_key: res.video.remote_key,
                         payload_type: res.video.payload_type,
                         local_ssrc: res.video.local_ssrc,
-                        vsr_task: res.vsr_task,
+                        vsr_task: res.vsr_task.map(crate::state::AbortOnDropTask::new),
                         video_quality: res.video_quality,
                     }),
                 })
@@ -547,6 +574,9 @@ pub(crate) fn handle_vbss_media_ready(
                         tx.set_quality_controller(q);
                     }
                     if let Err(e) = tx.start() {
+                        if let Some(h) = m.vbss_vsr_task.take() {
+                            h.abort();
+                        }
                         error!(error = %e, "Failed to start VbSS screen-share sender");
                     } else {
                         info!(
@@ -557,7 +587,12 @@ pub(crate) fn handle_vbss_media_ready(
                         m.vbss_video_tx = Some(tx);
                     }
                 }
-                Err(e) => error!(error = %e, "Failed to create VbSS screen-share sender"),
+                Err(e) => {
+                    if let Some(h) = m.vbss_vsr_task.take() {
+                        h.abort();
+                    }
+                    error!(error = %e, "Failed to create VbSS screen-share sender");
+                }
             }
         }
     }

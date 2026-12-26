@@ -596,7 +596,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
             let typing = window_key
                 .upgrade()
                 .and_then(|w| GtkWindowExt::focus(&w))
-                .map(|w| w.is::<Entry>() || w.is::<gtk4::Text>() || w.is::<TextView>())
+                .map(|w| w.is::<gtk4::Editable>() || w.is::<TextView>())
                 .unwrap_or(false);
             let has_mod = mods.intersects(
                 gdk::ModifierType::CONTROL_MASK
@@ -636,8 +636,8 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
             if stack_key.visible_child_name().as_deref() != Some("meeting") {
                 return glib::Propagation::Proceed;
             }
-            // Skip unmodified shortcuts while typing inside a chat or text entry
-            if !typing || has_mod {
+            // Skip unmodified character shortcuts while typing inside a chat or text entry
+            if !typing || has_mod || is_fn_key {
                 if matches_binding(&shortcuts.toggle_mic, key, mods) {
                     mic_btn_key.emit_clicked();
                     return glib::Propagation::Stop;
@@ -716,11 +716,18 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                     return glib::Propagation::Proceed;
                 }
             }
+            // Push-to-Talk: consume OS key auto-repeat even if a modifier key was released
+            // before the base key (matches key-release `matches_key_only` behavior).
+            if !typing
+                && media_key.borrow().ptt_active
+                && matches_key_only(&shortcuts.push_to_talk, key)
+            {
+                return glib::Propagation::Stop;
+            }
             // Push-to-Talk: hold configured PTT key while muted (and not typing) to unmute temporarily
             if !typing && matches_binding(&shortcuts.push_to_talk, key, mods) {
                 let mut m = media_key.borrow_mut();
                 if m.ptt_active {
-                    // Consume OS key auto-repeat while PTT is held so Spacebar never activates a focused button!
                     return glib::Propagation::Stop;
                 }
                 if let Some(wmic) = m.webrtc_mic.as_ref()

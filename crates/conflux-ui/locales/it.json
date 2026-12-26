@@ -235,5 +235,6 @@
   "prejoin.link_help_tooltip": "Guida ai link delle riunioni per piattaforma",
   "presenter.mode_expanded": "2° monitor",
   "presenter.mode_minimal": "Minimale",
-  "presenter.expand_tooltip": "Passa dalla striscia compatta alla vista galleria per secondo monitor"
+  "presenter.expand_tooltip": "Passa dalla striscia compatta alla vista galleria per secondo monitor",
+  "chat.everyone": "Tutti (Pubblico)"
 }

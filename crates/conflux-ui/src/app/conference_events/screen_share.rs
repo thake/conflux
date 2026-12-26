@@ -1,0 +1,99 @@
+use super::*;
+
+pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: String) {
+    let chat_list = ctx.meeting.chat_list.clone();
+    let tx_for_media = ctx.ui_tx.clone();
+    let media = Rc::clone(&ctx.media);
+    let presenter_dock_for_loop = ctx.meeting.presenter_dock_btn.clone();
+    let share_btn_for_loop = ctx.meeting.share_btn.clone();
+    let stage_container = ctx.meeting.stage_container.clone();
+    let video_picture = ctx.meeting.video_picture.clone();
+    let local_preview_for_loop = ctx.meeting.local_preview_frame.clone();
+    let layout_btn_for_loop = ctx.header.layout_btn.clone();
+    if ctx.active_sfb_client().is_some() {
+        let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
+        append_chat_row_capped(
+            &chat_list,
+            &make_system_divider("Screen sharing stopped", &now_hhmm),
+            MAX_CHAT_ROWS,
+        );
+        let _ = tx_for_media.try_send(UiMsg::RdpScreenStopped);
+    }
+    let stopped_local = {
+        let mut m = media.borrow_mut();
+        let is_local_presenter = presenter_id.is_empty()
+            || m.self_participant_id.as_deref() == Some(presenter_id.as_str());
+        let stopped_local = if is_local_presenter {
+            let was_rdp_sharing = m.screen_capture.take().is_some();
+            if was_rdp_sharing && let Some(h) = m.rdp_task.take() {
+                h.abort();
+            }
+            let had_sc = m.screencast.take().is_some();
+            let had_tx = m.webrtc_screen_tx.take().is_some();
+            let had_fake = std::mem::replace(&mut m.fake_screen_sharing, false);
+            m.stop_screen_audio();
+            was_rdp_sharing || had_sc || had_tx || had_fake
+        } else {
+            false
+        };
+        // Only clear remote screen-share tiles when a remote presenter stopped (or when
+        // `presenter_id` is empty and we were NOT stopping a local share — otherwise
+        // stopping our own share in a multi-sharer room would wipe concurrent remote shares!).
+        if !is_local_presenter || (presenter_id.is_empty() && !stopped_local) {
+            let target_name = if !presenter_id.is_empty() {
+                m.roster_participants
+                    .iter()
+                    .find(|(id, _)| id == &presenter_id)
+                    .map(|(_, name)| name.clone())
+            } else {
+                None
+            };
+            if let Some(name) = target_name.as_deref() {
+                let expected_label = format!("{name} (Screen Share)");
+                let has_exact_match = m.remote_tiles.iter().any(|t| {
+                    crate::state::is_screen_share_tile(t.ssrc, &t.label)
+                        && t.label.eq_ignore_ascii_case(&expected_label)
+                });
+                if has_exact_match {
+                    m.remote_tiles.retain(|t| {
+                        !(crate::state::is_screen_share_tile(t.ssrc, &t.label)
+                            && t.label.eq_ignore_ascii_case(&expected_label))
+                    });
+                } else {
+                    // Named presenter's tile was already removed by GalleryStreamRemoved
+                    // (or used a generic label): never wipe other named presenters' shares!
+                    m.remote_tiles.retain(|t| {
+                        !(crate::state::is_screen_share_tile(t.ssrc, &t.label)
+                            && t.label.eq_ignore_ascii_case("Screen Share"))
+                    });
+                }
+            } else {
+                m.remote_tiles
+                    .retain(|t| !crate::state::is_screen_share_tile(t.ssrc, &t.label));
+            }
+            let active_ssrcs: std::collections::HashSet<u32> =
+                m.remote_tiles.iter().map(|t| t.ssrc).collect();
+            m.pinned_ssrcs.retain(|s| active_ssrcs.contains(s));
+        }
+        stopped_local
+    };
+    if stopped_local {
+        if let Some(pw) = media.borrow().presenter_window.clone() {
+            pw.hide();
+        }
+        presenter_dock_for_loop.set_visible(false);
+        set_dock_btn_state(
+            &share_btn_for_loop,
+            "screen-shared-symbolic",
+            "Share",
+            DockStyle::Normal,
+        );
+    }
+    rebuild_stage(
+        &stage_container,
+        &video_picture,
+        &local_preview_for_loop,
+        &media,
+        &layout_btn_for_loop,
+    );
+}

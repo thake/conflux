@@ -4,6 +4,13 @@
 //! (`livekit_backend`) so both protocols share identical dual-PC WebRTC negotiation,
 //! Trickle ICE buffering, and Opus/VP8 media transport.
 
+mod controls;
+mod publish;
+mod sdp_helpers;
+#[cfg(test)]
+mod tests;
+use sdp_helpers::*;
+
 use crate::protocol::{CoreError, CoreResult};
 use crate::resilience::{MediaHealthDecision, ResilientOutboundPump, evaluate_webrtc_health};
 use conflux_livekit::{
@@ -203,6 +210,15 @@ impl LiveKitSession {
         let active_mids_bg = Arc::clone(&active_video_mids);
         let active_audio_bg = Arc::clone(&active_audio_mids);
         let sub_tracks_bg = Arc::clone(&subscribed_remote_tracks);
+        let sub_turn_servers: Vec<conflux_media::TurnServerConfig> = join_info
+            .ice_servers
+            .iter()
+            .flat_map(|s| {
+                s.urls.iter().filter_map(|u| {
+                    conflux_media::TurnServerConfig::parse_ice_url(u, &s.username, &s.credential)
+                })
+            })
+            .collect();
         let local_sid_bg = join_info.local_sid.clone();
         let signal_task = tokio::spawn(async move {
             loop {
@@ -322,6 +338,7 @@ impl LiveKitSession {
                         let mut audio_ended_to_emit: Vec<String> = Vec::new();
                         {
                             let mut tl = track_labels_bg.write().await;
+                            participant_labels_bg.write().await.remove(&sid);
                             let mut ml = mid_labels_bg.write().await;
                             let mut t2m = track_to_mid_bg.lock().await;
                             let mut m2t = mid_to_track_bg.lock().await;
@@ -511,7 +528,7 @@ impl LiveKitSession {
                                 None,
                                 None,
                                 &[],
-                                &[],
+                                &sub_turn_servers,
                                 e2ee_sub.clone(),
                             )
                             .await
@@ -681,6 +698,7 @@ impl LiveKitSession {
                             let stale_a: Vec<String> =
                                 active_audio_bg.lock().await.drain().collect();
                             mid_labels_bg.write().await.clear();
+                            participant_labels_bg.write().await.clear();
                             track_to_mid_bg.lock().await.clear();
                             mid_to_track_bg.lock().await.clear();
                             desired_vp_bg.lock().await.clear();
@@ -795,6 +813,7 @@ fn build_track_settings(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveKitSessionStateCounts {
     pub track_labels: usize,
+    pub participant_labels: usize,
     pub mid_labels: usize,
     pub track_to_mid: usize,
     pub mid_to_track_sid: usize,
@@ -810,6 +829,7 @@ impl LiveKitSession {
     pub async fn debug_state_counts(&self) -> LiveKitSessionStateCounts {
         LiveKitSessionStateCounts {
             track_labels: self.track_labels.read().await.len(),
+            participant_labels: self.participant_labels.read().await.len(),
             mid_labels: self.mid_labels.read().await.len(),
             track_to_mid: self.track_to_mid.lock().await.len(),
             mid_to_track_sid: self.mid_to_track_sid.lock().await.len(),
@@ -821,123 +841,3 @@ impl LiveKitSession {
         }
     }
 }
-
-/// Parses active `(mid, track_sid)` pairs and `a=inactive` `mid`s for BOTH video and audio
-/// m-lines from a LiveKit Subscriber SDP offer.
-#[allow(clippy::type_complexity)]
-fn parse_livekit_mids(
-    sdp: &str,
-) -> (
-    Vec<(String, String)>,
-    Vec<String>,
-    Vec<(String, String)>,
-    Vec<String>,
-) {
-    let mut active_video = Vec::new();
-    let mut inactive_video = Vec::new();
-    let mut active_audio = Vec::new();
-    let mut inactive_audio = Vec::new();
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum SectionKind {
-        None,
-        Video,
-        Audio,
-    }
-    let mut section = SectionKind::None;
-    let mut cur_mid: Option<String> = None;
-    let mut cur_track: Option<String> = None;
-    let mut cur_inactive = false;
-
-    let flush = |section: SectionKind,
-                 cur_mid: &mut Option<String>,
-                 cur_track: &mut Option<String>,
-                 cur_inactive: &mut bool,
-                 active_video: &mut Vec<(String, String)>,
-                 inactive_video: &mut Vec<String>,
-                 active_audio: &mut Vec<(String, String)>,
-                 inactive_audio: &mut Vec<String>| {
-        if let Some(mid) = cur_mid.take() {
-            match section {
-                SectionKind::Video => {
-                    if *cur_inactive {
-                        inactive_video.push(mid);
-                    } else if let Some(tid) = cur_track.take() {
-                        active_video.push((mid, tid));
-                    }
-                }
-                SectionKind::Audio => {
-                    if *cur_inactive {
-                        inactive_audio.push(mid);
-                    } else if let Some(tid) = cur_track.take() {
-                        active_audio.push((mid, tid));
-                    }
-                }
-                SectionKind::None => {}
-            }
-        }
-        *cur_mid = None;
-        *cur_track = None;
-        *cur_inactive = false;
-    };
-
-    for raw in sdp.lines() {
-        let line = raw.trim();
-        if line.starts_with("m=") {
-            flush(
-                section,
-                &mut cur_mid,
-                &mut cur_track,
-                &mut cur_inactive,
-                &mut active_video,
-                &mut inactive_video,
-                &mut active_audio,
-                &mut inactive_audio,
-            );
-            section = if line.starts_with("m=video ") {
-                SectionKind::Video
-            } else if line.starts_with("m=audio ") {
-                SectionKind::Audio
-            } else {
-                SectionKind::None
-            };
-        } else if section != SectionKind::None {
-            if let Some(m) = line.strip_prefix("a=mid:") {
-                cur_mid = Some(m.trim().to_string());
-            } else if let Some(msid) = line.strip_prefix("a=msid:") {
-                if let Some(tid) = msid.split_whitespace().nth(1) {
-                    cur_track = Some(tid.to_string());
-                }
-            } else if line == "a=inactive" {
-                cur_inactive = true;
-            }
-        }
-    }
-    flush(
-        section,
-        &mut cur_mid,
-        &mut cur_track,
-        &mut cur_inactive,
-        &mut active_video,
-        &mut inactive_video,
-        &mut active_audio,
-        &mut inactive_audio,
-    );
-    (active_video, inactive_video, active_audio, inactive_audio)
-}
-
-fn effective_participant_label(name: &str, identity: &str, sid: &str) -> String {
-    let n = name.trim();
-    if !n.is_empty() {
-        return n.to_string();
-    }
-    let id = identity.trim();
-    if !id.is_empty() {
-        return id.to_string();
-    }
-    sid.to_string()
-}
-
-mod controls;
-mod publish;
-#[cfg(test)]
-mod tests;

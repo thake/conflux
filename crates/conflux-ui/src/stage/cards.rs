@@ -1,0 +1,406 @@
+use super::*;
+
+pub(crate) fn detach_picture(screen_picture: &Picture) {
+    if let Some(parent) = screen_picture.parent() {
+        if let Ok(ov) = parent.clone().downcast::<Overlay>() {
+            ov.set_child(None::<&gtk4::Widget>);
+        } else if let Ok(win) = parent.clone().downcast::<Window>() {
+            win.set_child(None::<&gtk4::Widget>);
+        } else if let Ok(sw) = parent.clone().downcast::<ScrolledWindow>() {
+            sw.set_child(None::<&gtk4::Widget>);
+        } else if let Ok(vp) = parent.clone().downcast::<gtk4::Viewport>() {
+            vp.set_child(None::<&gtk4::Widget>);
+        } else if let Ok(bx) = parent.clone().downcast::<GtkBox>() {
+            bx.remove(screen_picture);
+        } else {
+            screen_picture.unparent();
+        }
+    }
+}
+
+/// Opens or closes the secondary Dual-Monitor pop-out window for the shared screen,
+/// then rebuilds the main stage so video tiles reclaim the full stage when popped out.
+pub(crate) fn sync_popout_window(
+    stage_container: &GtkBox,
+    screen_picture: &Picture,
+    local_preview_frame: &Overlay,
+    media: &Rc<RefCell<MediaState>>,
+    layout_btn: &MenuButton,
+    popout_check: &CheckButton,
+) {
+    let (should_popout, existing_win) = {
+        let mut m = media.borrow_mut();
+        let want =
+            m.screen_popped_out && m.rdp_active && !(m.stage_is_whiteboard && m.hide_whiteboard);
+        let existing = if !want { m.popout_window.take() } else { None };
+        (want, existing)
+    };
+
+    if let Some(w) = existing_win {
+        w.set_child(None::<&gtk4::Widget>);
+        w.destroy();
+    }
+
+    if should_popout {
+        let needs_window = media.borrow().popout_window.is_none();
+        if needs_window {
+            detach_picture(screen_picture);
+            // Reset any inline zoom minimum size so the pop-out window remains freely resizable
+            screen_picture.set_size_request(-1, -1);
+            let pop = Window::builder()
+                .title(tr("stage.shared_screen_title"))
+                .default_width(1024)
+                .default_height(640)
+                .child(screen_picture)
+                .build();
+            let use_dark = stage_container
+                .root()
+                .and_then(|r| r.downcast::<Window>().ok())
+                .is_none_or(|w| w.has_css_class("conflux-dark"));
+            crate::theme::apply_window_appearance(&pop, use_dark);
+            let media_w = Rc::downgrade(media);
+            let stage_w = stage_container.downgrade();
+            let screen_w = screen_picture.downgrade();
+            let pip_w = local_preview_frame.downgrade();
+            let layout_w = layout_btn.downgrade();
+            let check_w = popout_check.downgrade();
+            pop.connect_close_request(move |w| {
+                w.set_child(None::<&gtk4::Widget>);
+                if let Some(media_c) = media_w.upgrade() {
+                    {
+                        let mut m = media_c.borrow_mut();
+                        m.popout_window = None;
+                        m.screen_popped_out = false;
+                    }
+                    if let Some(check_c) = check_w.upgrade() {
+                        check_c.set_active(false);
+                    }
+                    if let (Some(stage_c), Some(screen_p), Some(pip_c), Some(layout_b)) = (
+                        stage_w.upgrade(),
+                        screen_w.upgrade(),
+                        pip_w.upgrade(),
+                        layout_w.upgrade(),
+                    ) {
+                        rebuild_stage(&stage_c, &screen_p, &pip_c, &media_c, &layout_b);
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+            pop.present();
+            media.borrow_mut().popout_window = Some(pop);
+        }
+    }
+
+    rebuild_stage(
+        stage_container,
+        screen_picture,
+        local_preview_frame,
+        media,
+        layout_btn,
+    );
+}
+
+/// Compact pill chip for audio-only (camera-off) participants so they stay visible
+/// without stealing space from active video feeds.
+pub(super) fn make_compact_audio_chip(name: &str, is_speaking: bool) -> GtkBox {
+    let chip = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .valign(gtk4::Align::Center)
+        .css_classes(if is_speaking {
+            &["audio-chip", "audio-chip-speaking"][..]
+        } else {
+            &["audio-chip"][..]
+        })
+        .build();
+    let avatar = Label::builder()
+        .label(initials_for(name))
+        .halign(gtk4::Align::Center)
+        .valign(gtk4::Align::Center)
+        .css_classes(["avatar-mini", avatar_color_class(name)])
+        .build();
+    let lbl = Label::builder()
+        .label(name)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .max_width_chars(22)
+        .css_classes(["audio-chip-name"])
+        .build();
+    chip.append(&avatar);
+    chip.append(&lbl);
+    chip
+}
+
+pub(super) fn make_avatar_tile(name: &str, is_speaking: bool) -> Overlay {
+    let center = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(8)
+        .halign(gtk4::Align::Center)
+        .valign(gtk4::Align::Center)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    let badge = Label::builder()
+        .label(initials_for(name))
+        .halign(gtk4::Align::Center)
+        .valign(gtk4::Align::Center)
+        .css_classes(["avatar-circle", avatar_color_class(name)])
+        .build();
+    center.append(&badge);
+
+    let pill = Label::builder()
+        .label(name)
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::End)
+        .margin_start(6)
+        .margin_bottom(6)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .max_width_chars(24)
+        .css_classes(["name-pill"])
+        .build();
+
+    let card = Overlay::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .overflow(Overflow::Hidden)
+        .css_classes(if is_speaking {
+            &["video-tile", "video-tile-speaking"][..]
+        } else {
+            &["video-tile"][..]
+        })
+        .build();
+    card.set_child(Some(&center));
+    card.add_overlay(&pill);
+    card
+}
+
+pub(super) fn make_screen_card(
+    screen_picture: &Picture,
+    label: &str,
+    stage_container: &GtkBox,
+    local_preview_frame: &Overlay,
+    media: &Rc<RefCell<MediaState>>,
+    layout_btn: &MenuButton,
+) -> Overlay {
+    let zoom = media.borrow().screen_zoom;
+    let pill = Label::builder()
+        .label(label)
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::End)
+        .margin_start(6)
+        .margin_bottom(6)
+        .css_classes(["name-pill"])
+        .build();
+
+    let zoom_bar = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(2)
+        .halign(gtk4::Align::Center)
+        .valign(gtk4::Align::Start)
+        .margin_top(14)
+        .visible(zoom > 1.05)
+        .css_classes(["zoom-pill"])
+        .build();
+    let zoom_out_btn = Button::builder()
+        .label("−")
+        .tooltip_text("Zoom out")
+        .focus_on_click(false)
+        .css_classes(["zoom-btn"])
+        .build();
+    let zoom_lbl_text = if (zoom - 1.0).abs() < 0.05 {
+        tr("stage.zoom_fit")
+    } else {
+        format!("{}%", (zoom * 100.0).round() as i32)
+    };
+    let zoom_reset_btn = Button::builder()
+        .label(&zoom_lbl_text)
+        .tooltip_text("Reset zoom to Fit")
+        .focus_on_click(false)
+        .css_classes(["zoom-btn"])
+        .build();
+    let zoom_in_btn = Button::builder()
+        .label("+")
+        .tooltip_text("Zoom in")
+        .focus_on_click(false)
+        .css_classes(["zoom-btn"])
+        .build();
+    zoom_bar.append(&zoom_out_btn);
+    zoom_bar.append(&zoom_reset_btn);
+    zoom_bar.append(&zoom_in_btn);
+
+    let wire_zoom = |btn: &Button, delta: Option<f64>| {
+        let media = Rc::clone(media);
+        let stage_c = stage_container.clone();
+        let screen_p = screen_picture.clone();
+        let pip_c = local_preview_frame.clone();
+        let layout_b = layout_btn.clone();
+        btn.connect_clicked(move |_| {
+            {
+                let mut m = media.borrow_mut();
+                m.screen_zoom = match delta {
+                    Some(d) => (m.screen_zoom + d).clamp(1.0, 3.0),
+                    None => 1.0,
+                };
+            }
+            rebuild_stage(&stage_c, &screen_p, &pip_c, &media, &layout_b);
+        });
+    };
+    wire_zoom(&zoom_out_btn, Some(-0.5));
+    wire_zoom(&zoom_reset_btn, None);
+    wire_zoom(&zoom_in_btn, Some(0.5));
+
+    let card = Overlay::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .overflow(Overflow::Hidden)
+        .css_classes(["video-tile"])
+        .build();
+    if zoom > 1.05 {
+        let (base_w, base_h) = media.borrow().rdp_resolution.unwrap_or((1280, 720));
+        screen_picture.set_width_request(((base_w as f64) * zoom * 0.85) as i32);
+        screen_picture.set_height_request(((base_h as f64) * zoom * 0.85) as i32);
+        let scroller = ScrolledWindow::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .child(screen_picture)
+            .build();
+        card.set_child(Some(&scroller));
+    } else {
+        screen_picture.set_width_request(-1);
+        screen_picture.set_height_request(-1);
+        card.set_child(Some(screen_picture));
+    }
+    card.add_overlay(&pill);
+    card.add_overlay(&zoom_bar);
+
+    // Ctrl + Scroll wheel zooming on the shared screen / whiteboard card:
+    // resizes in-place when staying on the same side of the 105% ScrolledWindow threshold
+    // so smooth-scrolling trackpads never tear down all live 30fps video tiles per tick.
+    {
+        let scroll_ctrl = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
+        scroll_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let media_s = Rc::clone(media);
+        let stage_s = stage_container.clone();
+        let screen_s = screen_picture.clone();
+        let pip_s = local_preview_frame.clone();
+        let layout_s = layout_btn.clone();
+        let reset_s = zoom_reset_btn.clone();
+        let bar_s = zoom_bar.clone();
+        scroll_ctrl.connect_scroll(move |ctrl, _dx, dy| {
+            if !ctrl
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK)
+            {
+                return glib::Propagation::Proceed;
+            }
+            let step = if dy < 0.0 { 0.25 } else { -0.25 };
+            let (changed, prev_zoom, next_zoom, res) = {
+                let mut m = media_s.borrow_mut();
+                let prev = m.screen_zoom;
+                let next = (prev + step).clamp(1.0, 3.0);
+                let diff = (next - prev).abs() > 0.01;
+                m.screen_zoom = next;
+                (diff, prev, next, m.rdp_resolution.unwrap_or((1280, 720)))
+            };
+            if changed {
+                let crossed_threshold = (prev_zoom > 1.05) != (next_zoom > 1.05);
+                if crossed_threshold {
+                    rebuild_stage(&stage_s, &screen_s, &pip_s, &media_s, &layout_s);
+                } else {
+                    if next_zoom > 1.05 {
+                        screen_s
+                            .set_width_request((res.0 as f64 * next_zoom * 0.85).round() as i32);
+                        screen_s
+                            .set_height_request((res.1 as f64 * next_zoom * 0.85).round() as i32);
+                    }
+                    reset_s.set_label(&format!("{}%", (next_zoom * 100.0).round() as i32));
+                    bar_s.set_visible(next_zoom > 1.05);
+                }
+            }
+            glib::Propagation::Stop
+        });
+        card.add_controller(scroll_ctrl);
+    }
+
+    // Trackpad pinch-to-zoom gesture on the shared screen / whiteboard card:
+    // resizes in-place during the gesture so continuous pinch is never aborted by rebuild_stage,
+    // and only rebuilds the ScrolledWindow container on gesture end when crossing the 100% Fit threshold.
+    {
+        let pinch = GestureZoom::new();
+        let base_zoom = Rc::new(RefCell::new(zoom));
+        let base_zoom_b = Rc::clone(&base_zoom);
+        let media_b = Rc::clone(media);
+        pinch.connect_begin(move |_, _| {
+            *base_zoom_b.borrow_mut() = media_b.borrow().screen_zoom;
+        });
+        let base_zoom_s = Rc::clone(&base_zoom);
+        let media_z = Rc::clone(media);
+        let screen_z = screen_picture.clone();
+        let zoom_bar_z = zoom_bar.clone();
+        let zoom_reset_z = zoom_reset_btn.clone();
+        pinch.connect_scale_changed(move |_, scale| {
+            let target = ((*base_zoom_s.borrow()) * scale).clamp(1.0, 3.0);
+            let (base_w, base_h) = {
+                let mut m = media_z.borrow_mut();
+                m.screen_zoom = target;
+                m.rdp_resolution.unwrap_or((1280, 720))
+            };
+            if target > 1.05 {
+                // Only mutate Picture size_request in-place when already wrapped in a ScrolledWindow;
+                // mutating an unwrapped Picture would force the top-level GTK window to grow off-screen.
+                if *base_zoom_s.borrow() > 1.05 {
+                    screen_z.set_width_request(((base_w as f64) * target * 0.85) as i32);
+                    screen_z.set_height_request(((base_h as f64) * target * 0.85) as i32);
+                }
+                zoom_reset_z.set_label(&format!("{}%", (target * 100.0).round() as i32));
+                zoom_bar_z.set_visible(true);
+            } else {
+                screen_z.set_size_request(-1, -1);
+                zoom_reset_z.set_label("Fit");
+                zoom_bar_z.set_visible(false);
+            }
+        });
+        let media_e = Rc::clone(media);
+        let stage_e = stage_container.clone();
+        let screen_e = screen_picture.clone();
+        let pip_e = local_preview_frame.clone();
+        let layout_e = layout_btn.clone();
+        pinch.connect_end(move |_, _| {
+            let start_zoom = *base_zoom.borrow();
+            let final_zoom = media_e.borrow().screen_zoom;
+            if (start_zoom > 1.05) != (final_zoom > 1.05) {
+                rebuild_stage(&stage_e, &screen_e, &pip_e, &media_e, &layout_e);
+            }
+        });
+        card.add_controller(pinch);
+    }
+
+    card
+}
+
+pub(super) fn position_self_pip(pip: &Overlay, mode: LayoutMode, has_strip: bool) {
+    match mode {
+        LayoutMode::Speaker if has_strip => {
+            pip.set_halign(gtk4::Align::End);
+            pip.set_valign(gtk4::Align::End);
+            pip.set_margin_start(0);
+            pip.set_margin_end(16);
+            pip.set_margin_bottom(216);
+        }
+        LayoutMode::SideBySide if has_strip => {
+            // Place PiP at bottom-left above the floating dock so it never obscures the dock or right strip
+            pip.set_halign(gtk4::Align::Start);
+            pip.set_valign(gtk4::Align::End);
+            pip.set_margin_start(16);
+            pip.set_margin_end(0);
+            pip.set_margin_bottom(72);
+        }
+        _ => {
+            // Sit cleanly above the bottom-center floating dock
+            pip.set_halign(gtk4::Align::End);
+            pip.set_valign(gtk4::Align::End);
+            pip.set_margin_start(0);
+            pip.set_margin_end(16);
+            pip.set_margin_bottom(72);
+        }
+    }
+}

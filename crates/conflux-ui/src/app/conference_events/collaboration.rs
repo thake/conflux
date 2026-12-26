@@ -54,16 +54,27 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 Some(_) => format!("{} (Private)", chat.sender_name),
                 None => chat.sender_name.clone(),
             };
+            let adj = chat_scroll_for_loop.vadjustment();
+            let should_autoscroll = chat.is_self
+                || (adj.upper() - adj.page_size()) <= 1.0
+                || (adj.value() + adj.page_size() >= adj.upper() - 48.0);
             append_chat_row_capped(
                 &chat_list,
                 &make_chat_bubble(&display_sender, &chat.text, &time, chat.is_self),
                 MAX_CHAT_ROWS,
             );
-            let scroll_c = chat_scroll_for_loop.clone();
-            glib::idle_add_local_once(move || {
-                let adj = scroll_c.vadjustment();
-                adj.set_value(adj.upper() - adj.page_size());
-            });
+            if should_autoscroll {
+                let scroll_c = chat_scroll_for_loop.clone();
+                glib::idle_add_local_once(move || {
+                    let adj = scroll_c.vadjustment();
+                    adj.set_value(adj.upper() - adj.page_size());
+                    let scroll_c2 = scroll_c.clone();
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(25), move || {
+                        let adj = scroll_c2.vadjustment();
+                        adj.set_value(adj.upper() - adj.page_size());
+                    });
+                });
+            }
             let chat_visible = sidebar_for_loop.is_visible()
                 && sidebar_stack_for_loop.visible_child_name().as_deref() == Some("chat");
             let (count, unread) = {
@@ -415,6 +426,8 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 poll_options_for_loop.remove(&child);
             }
             if let Some(poll) = poll_opt {
+                let is_new_poll =
+                    current_poll_id_for_loop.borrow().as_deref() != Some(poll.id.as_str());
                 *current_poll_id_for_loop.borrow_mut() = Some(poll.id.clone());
                 poll_publish_for_loop.set_sensitive(!poll.published);
                 poll_cancel_for_loop.set_sensitive(!poll.ended);
@@ -450,17 +463,24 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     let polls_slot = Arc::clone(&active_polls_for_loop);
                     let rt_p = Arc::clone(&rt_for_media);
                     let tx_p = tx_for_media.clone();
+                    let vote_sgen = Arc::clone(&session_gen_for_loop);
                     vote_btn.connect_clicked(move |_| {
                         let pid = pid.clone();
                         let polls_slot = Arc::clone(&polls_slot);
                         let tx_p = tx_p.clone();
+                        let sgen = vote_sgen.load(std::sync::atomic::Ordering::SeqCst);
                         rt_p.spawn(async move {
                             if let Some(ctrl) = polls_slot.lock().await.clone()
                                 && let Err(e) = ctrl.vote(&pid, vec![oid]).await
                             {
                                 error!(error = %e, "Failed to submit poll vote");
                                 let _ = tx_p
-                                    .send(UiMsg::ActionErrorToast(format!("Poll vote failed: {e}")))
+                                    .send(UiMsg::SessionScoped {
+                                        session_gen: sgen,
+                                        msg: Box::new(UiMsg::ActionErrorToast(format!(
+                                            "Poll vote failed: {e}"
+                                        ))),
+                                    })
                                     .await;
                             }
                         });
@@ -469,7 +489,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 }
                 let on_polls = show_sidebar_for_loop.is_active()
                     && sidebar_stack_for_loop.visible_child_name().as_deref() == Some("polls");
-                if !poll.ended && !on_polls {
+                if !poll.ended && !on_polls && is_new_poll {
                     media.borrow_mut().has_unread_poll = true;
                     set_dock_btn_state(
                         &polls_dock_for_loop,

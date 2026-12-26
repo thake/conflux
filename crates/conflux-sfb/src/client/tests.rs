@@ -36,6 +36,9 @@ async fn organizer_moderation_handle_posts_expected_ucwa_actions() {
         send_message_url: None,
         set_is_typing_url: None,
         media_url: None,
+        conversation_url: None,
+        enable_audience_mute_lock_url: None,
+        local_participant_href: None,
         media_relay_token_url: None,
         media_policies_url: None,
         renegotiations_url: None,
@@ -74,9 +77,22 @@ async fn organizer_moderation_handle_posts_expected_ucwa_actions() {
 
     let paths = seen_paths.lock().await.clone();
     assert_eq!(paths.len(), 8);
-    assert!(paths.iter().any(|p| p.contains("participants/p1/mute ")));
-    assert!(paths.iter().any(|p| p.contains("participants/p1/unmute ")));
-    assert!(paths.iter().any(|p| p.contains("conversations/muteAll ")));
+    assert!(
+        paths
+            .iter()
+            .any(|p| p.contains("participants/p1/audio/mute ")),
+        "real SfB Server SE mutes participantAudio via .../audio/mute, got {paths:?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|p| p.contains("participants/p1/audio/unmute ")),
+        "real SfB Server SE unmutes participantAudio via .../audio/unmute, got {paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p.contains("enableAudienceMuteLock ")),
+        "real SfB Server SE mutes audience via enableAudienceMuteLock, got {paths:?}"
+    );
     assert!(paths.iter().any(|p| p.contains("participants/g2/admit ")));
     assert!(paths.iter().any(|p| p.contains("participants/g3/reject ")));
     assert!(paths.iter().any(|p| p.contains("participants/p4/eject ")));
@@ -84,7 +100,9 @@ async fn organizer_moderation_handle_posts_expected_ucwa_actions() {
     assert!(
         paths
             .iter()
-            .any(|p| p.starts_with("POST /ucwa/oauth/v1/applications/1/participants/rel9/mute "))
+            .any(|p| p
+                .starts_with("POST /ucwa/oauth/v1/applications/1/participants/rel9/audio/mute ")),
+        "root-relative participant href must resolve to .../audio/mute, got {paths:?}"
     );
     server.abort();
 }
@@ -525,5 +543,334 @@ async fn sfb_client_falls_back_to_soap_webticket_ucwa_v1_when_oauth_is_blocked_w
             .iter()
             .any(|(m, p, _, _)| m == "DELETE" && p == "/ucwa/v1/applications/77"),
         "leave() must cleanly DELETE /ucwa/v1 application"
+    );
+}
+
+#[tokio::test]
+async fn sfb_discovers_conversation_mute_lock_and_emits_local_audio_muted_from_participant_audio() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let seen_posts = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let seen_bg = Arc::clone(&seen_posts);
+
+    let srv = tokio::spawn(async move {
+        let mut poll = 0u32;
+        for _ in 0..8 {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("").to_string();
+            let resp = if first.starts_with("POST ") {
+                seen_bg.lock().await.push(first);
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+            } else {
+                poll += 1;
+                let body = if poll == 1 {
+                    serde_json::json!({
+                        "_links": { "next": { "href": "/ucwa/events?ack=2" } },
+                        "sender": [{
+                            "events": [
+                                {
+                                    "type": "updated",
+                                    "link": { "rel": "conversation", "href": "/ucwa/oauth/v1/applications/1/communication/conversations/conv42" },
+                                    "_embedded": {
+                                        "conversation": {
+                                            "state": "Connected",
+                                            "_links": {
+                                                "self": { "href": "/ucwa/oauth/v1/applications/1/communication/conversations/conv42" },
+                                                "enableAudienceMuteLock": { "href": "/ucwa/oauth/v1/applications/1/communication/conversations/conv42/enableAudienceMuteLock" },
+                                                "localParticipant": { "href": "/ucwa/oauth/v1/applications/1/communication/conversations/conv42/participants/me1" }
+                                            }
+                                        }
+                                    }
+                                },
+                                {
+                                    "type": "updated",
+                                    "link": { "rel": "participantAudio", "href": "/ucwa/oauth/v1/applications/1/communication/conversations/conv42/participants/me1/audio" },
+                                    "_embedded": {
+                                        "participantAudio": {
+                                            "audioMuted": true,
+                                            "_links": {
+                                                "participant": { "href": "/ucwa/oauth/v1/applications/1/communication/conversations/conv42/participants/me1" }
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    r#"{"_links":{"next":{"href":"/ucwa/events?ack=3"}},"sender":[]}"#.to_string()
+                };
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            };
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.shutdown().await;
+        }
+    });
+
+    let mut client = MeetingClient::new().unwrap();
+    *client.session.write().await = Some(AnonymousSession {
+        origin: origin.clone(),
+        app_self_url: format!("{origin}/ucwa/oauth/v1/applications/1"),
+        events_url: format!("{origin}/ucwa/events?ack=1"),
+        join_online_meeting_url: None,
+        send_message_url: None,
+        set_is_typing_url: None,
+        media_url: None,
+        conversation_url: None,
+        enable_audience_mute_lock_url: None,
+        local_participant_href: None,
+        media_relay_token_url: None,
+        media_policies_url: None,
+        renegotiations_url: None,
+        add_application_sharing_url: None,
+        app_sharing_renegotiations_url: None,
+        stop_application_sharing_url: None,
+        add_audio_video_url: None,
+        expires_in_secs: 3600,
+        self_identity: None,
+        access_token: "tok".into(),
+        auth_scheme: crate::ucwa::UcwaAuthScheme::Bearer,
+        display_name: "Guest".into(),
+        vbss_enabled: false,
+    });
+    let mut rx = client.subscribe();
+    client.start_event_loop(
+        origin.clone(),
+        format!("{origin}/ucwa/events?ack=1"),
+        crate::ucwa::UcwaAuth::Bearer("tok".into()),
+        "Guest".into(),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+
+    let mut saw_local_muted = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(MeetingEvent::LocalAudioMuted(true))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+        {
+            saw_local_muted = true;
+            break;
+        }
+    }
+    assert!(
+        saw_local_muted,
+        "participantAudio audioMuted=true for localParticipant must emit LocalAudioMuted(true)"
+    );
+
+    client.mute_all().await.unwrap();
+    // Passing a participantAudio href ending in /audio must NOT produce /audio/audio/mute
+    client
+        .mute_participant(
+            "/ucwa/oauth/v1/applications/1/communication/conversations/conv42/participants/p7/audio",
+            true,
+        )
+        .await
+        .unwrap();
+
+    let posts = seen_posts.lock().await.clone();
+    assert!(
+        posts.iter().any(|p| p.starts_with(
+            "POST /ucwa/oauth/v1/applications/1/communication/conversations/conv42/enableAudienceMuteLock "
+        )),
+        "mute_all must use discovered conversation enableAudienceMuteLock href, got {posts:?}"
+    );
+    assert!(
+        posts.iter().any(|p| p.starts_with(
+            "POST /ucwa/oauth/v1/applications/1/communication/conversations/conv42/participants/p7/audio/mute "
+        )),
+        "mute_participant must normalize /audio suffix without doubling, got {posts:?}"
+    );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn sfb_participant_audio_ignores_name_collision_and_prunes_departed_pending_video_fetches() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let fetched_video_paths = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let fetched_bg = Arc::clone(&fetched_video_paths);
+
+    let srv = tokio::spawn(async move {
+        let mut poll = 0u32;
+        for _ in 0..16 {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("").to_string();
+            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+            let body = if path.contains("/events") {
+                poll += 1;
+                if poll == 1 {
+                    serde_json::json!({
+                        "_links": { "next": { "href": "/ucwa/events?ack=2" } },
+                        "sender": [{
+                            "events": [
+                                {
+                                    "type": "updated",
+                                    "link": { "rel": "conversation", "href": "/ucwa/conv/1" },
+                                    "_embedded": {
+                                        "conversation": {
+                                            "state": "Connected",
+                                            "_links": {
+                                                "self": { "href": "/ucwa/conv/1" },
+                                                "localParticipant": { "href": "/ucwa/conv/1/participants/me1" }
+                                            }
+                                        }
+                                    }
+                                },
+                                {
+                                    "type": "added",
+                                    "link": { "rel": "participant", "href": "/ucwa/conv/1/participants/other2", "title": "Guest" },
+                                    "in": { "rel": "attendees" }
+                                },
+                                {
+                                    "type": "updated",
+                                    "link": { "rel": "participantAudio", "href": "/ucwa/conv/1/participants/other2/audio" },
+                                    "_embedded": {
+                                        "participantAudio": {
+                                            "audioMuted": true,
+                                            "_links": {
+                                                "participant": { "href": "/ucwa/conv/1/participants/other2" }
+                                            }
+                                        }
+                                    }
+                                },
+                                {
+                                    "type": "added",
+                                    "link": { "rel": "participantVideo", "href": "/ucwa/conv/1/participants/departed9/video" },
+                                    "_embedded": {
+                                        "participantVideo": {
+                                            "videoDirection": "SendReceive",
+                                            "_links": {
+                                                "participant": { "href": "/ucwa/conv/1/participants/departed9" }
+                                            }
+                                        }
+                                    }
+                                },
+                                {
+                                    "type": "deleted",
+                                    "link": { "rel": "participant", "href": "/ucwa/conv/1/participants/departed9" },
+                                    "in": { "rel": "participants" }
+                                }
+                            ]
+                        }]
+                    })
+                    .to_string()
+                } else if poll == 2 {
+                    // Now AV becomes ready; departed9 must NOT trigger a deferred GET /video!
+                    serde_json::json!({
+                        "_links": { "next": { "href": "/ucwa/events?ack=3" } },
+                        "sender": [{
+                            "events": [{
+                                "type": "updated",
+                                "link": { "rel": "audioVideo", "href": "/ucwa/conv/1/av" },
+                                "_embedded": {
+                                    "audioVideo": {
+                                        "state": "Connected",
+                                        "_links": {
+                                            "audioVideoSession": { "href": "/ucwa/conv/1/av/session" }
+                                        }
+                                    }
+                                }
+                            }]
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    r#"{"_links":{"next":{"href":"/ucwa/events?ack=4"}},"sender":[]}"#.to_string()
+                }
+            } else if path == "/ucwa/conv/1/av/session" {
+                r#"{"state":"Connected","_links":{"renegotiations":{"href":"/ucwa/conv/1/av/reneg"}}}"#.to_string()
+            } else {
+                if path.ends_with("/video") {
+                    fetched_bg.lock().await.push(path);
+                }
+                "{}".to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.shutdown().await;
+        }
+    });
+
+    let mut client = MeetingClient::new().unwrap();
+    *client.session.write().await = Some(AnonymousSession {
+        origin: origin.clone(),
+        app_self_url: format!("{origin}/ucwa/app/1"),
+        events_url: format!("{origin}/ucwa/events?ack=1"),
+        join_online_meeting_url: None,
+        send_message_url: None,
+        set_is_typing_url: None,
+        media_url: None,
+        conversation_url: None,
+        enable_audience_mute_lock_url: None,
+        local_participant_href: None,
+        media_relay_token_url: None,
+        media_policies_url: None,
+        renegotiations_url: None,
+        add_application_sharing_url: None,
+        app_sharing_renegotiations_url: None,
+        stop_application_sharing_url: None,
+        add_audio_video_url: None,
+        expires_in_secs: 3600,
+        self_identity: None,
+        access_token: "tok".into(),
+        auth_scheme: crate::ucwa::UcwaAuthScheme::Bearer,
+        display_name: "Guest".into(),
+        vbss_enabled: false,
+    });
+    let mut rx = client.subscribe();
+    client.start_event_loop(
+        origin.clone(),
+        format!("{origin}/ucwa/events?ack=1"),
+        crate::ucwa::UcwaAuth::Bearer("tok".into()),
+        "Guest".into(),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    let mut false_local_mute = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, MeetingEvent::LocalAudioMuted(_)) {
+            false_local_mute = true;
+        }
+    }
+    let video_fetches = fetched_video_paths.lock().await.clone();
+    srv.abort();
+
+    assert!(
+        !false_local_mute,
+        "muting another participant named 'Guest' must NOT emit LocalAudioMuted when localParticipant href differs"
+    );
+    assert!(
+        video_fetches.is_empty(),
+        "departed participant must be pruned from pending_video_fetches before AV activates, got: {video_fetches:?}"
     );
 }

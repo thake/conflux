@@ -136,16 +136,6 @@ pub fn build_ui(
             &[&main_w, &settings.window, &save_room.window],
         );
     }
-    {
-        let main_w: gtk4::Window = window.clone().upcast();
-        let sw_t = settings.window.clone();
-        let dlg_t = save_room.window.clone();
-        let app_mode = Rc::clone(&active_appearance);
-        stack.connect_visible_child_name_notify(move |s| {
-            let in_meeting = s.visible_child_name().as_deref() == Some("meeting");
-            apply_appearance(*app_mode.borrow(), in_meeting, &[&main_w, &sw_t, &dlg_t]);
-        });
-    }
 
     // --- 2. Lobby Screen ---
     let lobby = LobbyView::new();
@@ -283,13 +273,40 @@ pub fn build_ui(
     }));
 
     {
+        let main_w: gtk4::Window = window.clone().upcast();
+        let sw_t = settings.window.clone();
+        let dlg_t = save_room.window.clone();
+        let app_mode = Rc::clone(&active_appearance);
+        let media_app_vis = Rc::downgrade(&media);
+        stack.connect_visible_child_name_notify(move |s| {
+            let in_meeting = s.visible_child_name().as_deref() == Some("meeting");
+            let mut extra: Vec<gtk4::Window> = Vec::new();
+            if let Some(m_rc) = media_app_vis.upgrade() {
+                let m = m_rc.borrow();
+                if let Some(ref w) = m.popout_window {
+                    extra.push(w.clone());
+                }
+                if let Some(ref pw) = m.presenter_window {
+                    extra.push(pw.window().clone());
+                }
+            }
+            let mut wins: Vec<&gtk4::Window> = vec![&main_w, &sw_t, &dlg_t];
+            wins.extend(extra.iter());
+            apply_appearance(*app_mode.borrow(), in_meeting, &wins);
+        });
+    }
+
+    {
         let e2ee_badge_vis = header.e2ee_badge.clone();
         let controls_wrap_vis = meeting.controls_wrap.clone();
+        let breakout_lbl_vis = meeting.breakout_active_label.clone();
         let media_e2ee_vis = Rc::downgrade(&media);
         stack.connect_visible_child_name_notify(move |s| {
             let in_meeting = s.visible_child_name().as_deref() == Some("meeting");
             if in_meeting {
                 controls_wrap_vis.set_visible(true);
+            } else {
+                breakout_lbl_vis.set_visible(false);
             }
             let e2ee_active = in_meeting
                 && media_e2ee_vis.upgrade().is_some_and(|m| {
@@ -341,6 +358,7 @@ pub fn build_ui(
         active_slide_for_draw: Rc::new(RefCell::new(None)),
         wb_color_idx: Rc::new(Cell::new(0)),
         reaction_toast_gen: Rc::new(Cell::new(0)),
+        probe_gen: Arc::new(AtomicU64::new(0)),
         nice_ice: Arc::new(Mutex::new(None)),
         app_sharing_offer: Arc::new(Mutex::new(None)),
         sharer_frame_rx: Arc::new(Mutex::new(None)),
@@ -408,15 +426,24 @@ pub fn build_ui(
                     UiMsg::Conference(ev) => {
                         conference_events::handle_conference_event(&ctx, ev);
                     }
-                    UiMsg::ProbeResult(Ok(summary)) => {
-                        ctx.prejoin.join_status.set_text(&summary);
-                        ctx.prejoin.join_status.set_visible(true);
-                    }
-                    UiMsg::ProbeResult(Err(err)) => {
-                        ctx.prejoin
-                            .join_status
-                            .set_text(&format!("Probe failed: {err}"));
-                        ctx.prejoin.join_status.set_visible(true);
+                    UiMsg::ProbeResult { probe_gen, result } => {
+                        if probe_gen == ctx.probe_gen.load(Ordering::SeqCst)
+                            && !ctx.join_in_flight.get()
+                            && ctx.stack.visible_child_name().as_deref() == Some("join")
+                        {
+                            match result {
+                                Ok(summary) => {
+                                    ctx.prejoin.join_status.set_text(&summary);
+                                    ctx.prejoin.join_status.set_visible(true);
+                                }
+                                Err(err) => {
+                                    ctx.prejoin
+                                        .join_status
+                                        .set_text(&format!("Probe failed: {err}"));
+                                    ctx.prejoin.join_status.set_visible(true);
+                                }
+                            }
+                        }
                     }
                     UiMsg::JoinError(err) => {
                         let cur_gen = ctx.session_gen.load(Ordering::SeqCst);
@@ -470,6 +497,9 @@ pub fn build_ui(
                         ctx.prejoin.join_status.set_visible(true);
                     }
                     UiMsg::MediaStatus(text) => {
+                        if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
+                            continue;
+                        }
                         ctx.media.borrow_mut().last_media_detail = text.clone();
                         ctx.header.status_pill.set_tooltip_text(Some(&text));
                     }
@@ -538,20 +568,23 @@ pub fn build_ui(
                             set_dock_btn_state(
                                 &ctx.meeting.raise_hand_btn,
                                 "conflux-hand-symbolic",
-                                "Lower Hand",
+                                &tr("dock.lower_hand"),
                                 DockStyle::Active,
                             );
                         } else {
                             set_dock_btn_state(
                                 &ctx.meeting.raise_hand_btn,
                                 "conflux-hand-symbolic",
-                                "Raise Hand",
+                                &tr("dock.raise_hand"),
                                 DockStyle::Normal,
                             );
                         }
                         ctx.show_toast(&format!("Raise hand failed: {error}"), 4);
                     }
                     UiMsg::ActionErrorToast(msg) => {
+                        if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
+                            continue;
+                        }
                         ctx.show_toast(&msg, 4);
                     }
                     UiMsg::BreakoutBroadcastFailed { text, error } => {

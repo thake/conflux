@@ -60,7 +60,8 @@ services:
       - ENABLE_AUTH=0
       - ENABLE_GUESTS=1
       - ENABLE_XMPP_WEBSOCKET=1
-      - ENABLE_LOBBY=0
+      - ENABLE_LOBBY=1
+      - ENABLE_BREAKOUT_ROOMS=1
       - TZ=UTC
     networks:
       meet.jitsi:

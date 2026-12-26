@@ -17,6 +17,8 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
     let people_dock_for_loop = ctx.meeting.people_dock_btn.clone();
     let presenter_dock_for_loop = ctx.meeting.presenter_dock_btn.clone();
     let protocol_badge_for_loop = ctx.header.protocol_badge.clone();
+    let raise_hand_btn_for_loop = ctx.meeting.raise_hand_btn.clone();
+    let raised_state_for_loop = Rc::clone(&ctx.raised_state);
     let reaction_gen_for_loop = Rc::clone(&ctx.reaction_toast_gen);
     let reaction_toast_for_loop = ctx.meeting.reaction_toast_label.clone();
     let rt_for_media = Arc::clone(&ctx.rt);
@@ -64,19 +66,31 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 );
                 if is_self {
                     m.self_participant_id = Some(p.id.clone());
+                    if p.hand_raised {
+                        m.raised_hands.insert(p.id.clone());
+                    }
                 }
-                if !already && !is_self {
+                if !already && !is_self && !p.in_lobby {
                     m.roster_participants
                         .push((p.id.clone(), p.display_name.clone()));
                 }
                 (!already, m.roster_participants.len(), m.unread_chat_count)
             };
+            if is_self && p.hand_raised {
+                *raised_state_for_loop.borrow_mut() = true;
+                set_dock_btn_state(
+                    &raise_hand_btn_for_loop,
+                    "conflux-hand-symbolic",
+                    &tr("dock.lower_hand"),
+                    DockStyle::Active,
+                );
+            }
             if added {
                 let settled = media
                     .borrow()
                     .connected_since
                     .is_some_and(|t| t.elapsed().as_secs() >= 3);
-                if settled && !is_self {
+                if settled && !is_self && !p.in_lobby {
                     dispatch_notification(
                         &app_for_quit,
                         &window_for_loop,
@@ -152,7 +166,12 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     }
                 }
             };
-            let is_self = p.display_name.trim().eq_ignore_ascii_case(&local_name);
+            let is_self = p.display_name.trim().eq_ignore_ascii_case(&local_name)
+                || media
+                    .borrow()
+                    .self_participant_id
+                    .as_deref()
+                    .is_some_and(|sid| sid == p.id.as_str());
             let mut speaker_cleared = false;
             {
                 let mut m = media.borrow_mut();
@@ -216,7 +235,10 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             let mut roster_changed = false;
             if !found {
                 let mut m = media.borrow_mut();
-                if !is_self && !m.roster_participants.iter().any(|(id, _)| id == &p.id) {
+                if !is_self
+                    && !p.in_lobby
+                    && !m.roster_participants.iter().any(|(id, _)| id == &p.id)
+                {
                     m.roster_participants
                         .push((p.id.clone(), p.display_name.clone()));
                     roster_changed = true;
@@ -230,10 +252,22 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 participants_list.append(&row);
             } else {
                 let mut m = media.borrow_mut();
-                if let Some(entry) = m.roster_participants.iter_mut().find(|(id, _)| id == &p.id)
-                    && entry.1 != p.display_name
+                if is_self || p.in_lobby {
+                    let prev_len = m.roster_participants.len();
+                    m.roster_participants.retain(|(id, _)| id != &p.id);
+                    if m.roster_participants.len() != prev_len {
+                        roster_changed = true;
+                    }
+                } else if let Some(entry) =
+                    m.roster_participants.iter_mut().find(|(id, _)| id == &p.id)
                 {
-                    entry.1 = p.display_name.clone();
+                    if entry.1 != p.display_name {
+                        entry.1 = p.display_name.clone();
+                        roster_changed = true;
+                    }
+                } else {
+                    m.roster_participants
+                        .push((p.id.clone(), p.display_name.clone()));
                     roster_changed = true;
                 }
             }
@@ -282,7 +316,28 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     false
                 }
             };
-            if newly_raised_hand && !p.display_name.eq_ignore_ascii_case(&local_name) {
+            if is_self {
+                let prev = *raised_state_for_loop.borrow();
+                if prev != p.hand_raised {
+                    *raised_state_for_loop.borrow_mut() = p.hand_raised;
+                    if p.hand_raised {
+                        set_dock_btn_state(
+                            &raise_hand_btn_for_loop,
+                            "conflux-hand-symbolic",
+                            &tr("dock.lower_hand"),
+                            DockStyle::Active,
+                        );
+                    } else {
+                        set_dock_btn_state(
+                            &raise_hand_btn_for_loop,
+                            "conflux-hand-symbolic",
+                            &tr("dock.raise_hand"),
+                            DockStyle::Normal,
+                        );
+                    }
+                }
+            }
+            if newly_raised_hand && !is_self {
                 dispatch_notification(
                     &app_for_quit,
                     &window_for_loop,
@@ -464,62 +519,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             }
         }
         ConferenceEvent::ScreenShareStopped { presenter_id } => {
-            if ctx.active_sfb_client().is_some() {
-                let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
-                append_chat_row_capped(
-                    &chat_list,
-                    &make_system_divider("Screen sharing stopped", &now_hhmm),
-                    MAX_CHAT_ROWS,
-                );
-                let _ = tx_for_media.try_send(UiMsg::RdpScreenStopped);
-            }
-            let stopped_local = {
-                let mut m = media.borrow_mut();
-                let is_local_presenter = presenter_id.is_empty()
-                    || m.self_participant_id.as_deref() == Some(presenter_id.as_str());
-                if !is_local_presenter || presenter_id.is_empty() {
-                    m.remote_tiles.retain(|t| {
-                        t.label != "Screen Share"
-                            && t.ssrc != 0x5353_0001
-                            && !t.label.ends_with("(Screen Share)")
-                    });
-                    let active_ssrcs: std::collections::HashSet<u32> =
-                        m.remote_tiles.iter().map(|t| t.ssrc).collect();
-                    m.pinned_ssrcs.retain(|s| active_ssrcs.contains(s));
-                }
-                if is_local_presenter {
-                    let was_rdp_sharing = m.screen_capture.take().is_some();
-                    if was_rdp_sharing && let Some(h) = m.rdp_task.take() {
-                        h.abort();
-                    }
-                    let had_sc = m.screencast.take().is_some();
-                    let had_tx = m.webrtc_screen_tx.take().is_some();
-                    let had_fake = std::mem::replace(&mut m.fake_screen_sharing, false);
-                    m.stop_screen_audio();
-                    was_rdp_sharing || had_sc || had_tx || had_fake
-                } else {
-                    false
-                }
-            };
-            if stopped_local {
-                if let Some(pw) = media.borrow().presenter_window.clone() {
-                    pw.hide();
-                }
-                presenter_dock_for_loop.set_visible(false);
-                set_dock_btn_state(
-                    &share_btn_for_loop,
-                    "screen-shared-symbolic",
-                    "Share",
-                    DockStyle::Normal,
-                );
-            }
-            rebuild_stage(
-                &stage_container,
-                &video_picture,
-                &local_preview_for_loop,
-                &media,
-                &layout_btn_for_loop,
-            );
+            super::screen_share::handle_screen_share_stopped(ctx, presenter_id);
         }
         ConferenceEvent::ScreenShareFailed { reason } => {
             super::super::vbss::handle_screen_share_failed(ctx, &reason);

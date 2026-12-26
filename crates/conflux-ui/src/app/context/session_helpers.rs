@@ -1,0 +1,258 @@
+use super::*;
+
+pub(crate) async fn cleanup_failed_join_forwarder(
+    fwd_abort: &tokio::task::AbortHandle,
+    main_task_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    session_gen: &AtomicU64,
+    my_gen: u64,
+) {
+    fwd_abort.abort();
+    let mut slot = main_task_slot.lock().await;
+    if session_gen.load(Ordering::SeqCst) == my_gen
+        && let Some(h) = slot.take()
+    {
+        h.abort();
+    }
+}
+
+pub(crate) fn can_commit_breakout_transition(
+    session_gen: &AtomicU64,
+    expected_session_gen: u64,
+    breakout_gen: &AtomicU64,
+    expected_breakout_gen: u64,
+) -> bool {
+    session_gen.load(Ordering::SeqCst) == expected_session_gen
+        && breakout_gen.load(Ordering::SeqCst) == expected_breakout_gen
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn abort_and_clear_session_slots(
+    gen_ref: &AtomicU64,
+    expected_gen: u64,
+    in_br_slot: &AtomicBool,
+    av_neg_slot: &std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    as_init_slot: &std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    br_task_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    main_task_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    vsr_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    nice_slot: &tokio::sync::Mutex<Option<NiceIceSession>>,
+    offer_slot: &tokio::sync::Mutex<Option<conflux_sfb::AppSharingOffer>>,
+    msis_slot: &tokio::sync::Mutex<HashMap<u32, String>>,
+    labels_slot: &tokio::sync::Mutex<HashMap<u32, String>>,
+    br_slot: &tokio::sync::Mutex<Option<Arc<dyn BreakoutController>>>,
+    polls_slot: &tokio::sync::Mutex<Option<Arc<dyn PollController>>>,
+) -> bool {
+    let still_owner = || gen_ref.load(Ordering::SeqCst) == expected_gen;
+    if !still_owner() {
+        return false;
+    }
+    in_br_slot.store(false, Ordering::SeqCst);
+    if let Ok(mut g) = av_neg_slot.lock() {
+        if !still_owner() {
+            return false;
+        }
+        if let Some(h) = g.take() {
+            h.abort();
+        }
+    }
+    if let Ok(mut g) = as_init_slot.lock() {
+        if !still_owner() {
+            return false;
+        }
+        if let Some(h) = g.take() {
+            h.abort();
+        }
+    }
+    {
+        let mut g = br_task_slot.lock().await;
+        if !still_owner() {
+            return false;
+        }
+        if let Some(h) = g.take() {
+            h.abort();
+        }
+    }
+    {
+        let mut g = main_task_slot.lock().await;
+        if !still_owner() {
+            return false;
+        }
+        if let Some(h) = g.take() {
+            h.abort();
+        }
+    }
+    {
+        let mut g = vsr_slot.lock().await;
+        if !still_owner() {
+            return false;
+        }
+        if let Some(h) = g.take() {
+            h.abort();
+        }
+    }
+    {
+        let mut g = nice_slot.lock().await;
+        if !still_owner() {
+            return false;
+        }
+        *g = None;
+    }
+    {
+        let mut g = offer_slot.lock().await;
+        if !still_owner() {
+            return false;
+        }
+        *g = None;
+    }
+    {
+        let mut g = msis_slot.lock().await;
+        if !still_owner() {
+            return false;
+        }
+        g.clear();
+    }
+    {
+        let mut g = labels_slot.lock().await;
+        if !still_owner() {
+            return false;
+        }
+        g.clear();
+    }
+    {
+        let mut g = br_slot.lock().await;
+        if !still_owner() {
+            return false;
+        }
+        *g = None;
+    }
+    {
+        let mut g = polls_slot.lock().await;
+        if !still_owner() {
+            return false;
+        }
+        *g = None;
+    }
+    still_owner()
+}
+
+#[cfg(test)]
+mod r18_tests {
+    use super::{
+        abort_and_clear_session_slots, can_commit_breakout_transition,
+        cleanup_failed_join_forwarder,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    #[tokio::test]
+    async fn r18_3_stale_join_error_cleanup_must_not_abort_newer_forwarder() {
+        let session_gen = AtomicU64::new(1);
+        let main_task_slot: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>> =
+            tokio::sync::Mutex::new(None);
+
+        let fwd1 = tokio::spawn(std::future::pending::<()>());
+        let fwd1_abort = fwd1.abort_handle();
+        *main_task_slot.lock().await = Some(fwd1);
+
+        session_gen.store(2, Ordering::SeqCst);
+        let fwd2 = tokio::spawn(std::future::pending::<()>());
+        let fwd2_abort = fwd2.abort_handle();
+        if let Some(prev) = main_task_slot.lock().await.replace(fwd2) {
+            prev.abort();
+        }
+
+        cleanup_failed_join_forwarder(&fwd1_abort, &main_task_slot, &session_gen, 1).await;
+        tokio::task::yield_now().await;
+
+        let slot = main_task_slot.lock().await;
+        let still_present = slot.is_some();
+        let still_alive = slot.as_ref().is_some_and(|h| !h.is_finished());
+        drop(slot);
+        fwd2_abort.abort();
+
+        assert!(
+            still_present && still_alive,
+            "R18.3: stale Join #1 error cleanup stole/aborted Join #2's active forwarder (present={still_present}, alive={still_alive})"
+        );
+    }
+
+    #[test]
+    fn r19_3_stale_breakout_join_must_not_commit_after_return_to_main_room() {
+        let session_gen = AtomicU64::new(1);
+        let breakout_gen = AtomicU64::new(1);
+        assert!(can_commit_breakout_transition(
+            &session_gen,
+            1,
+            &breakout_gen,
+            1
+        ));
+        breakout_gen.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            !can_commit_breakout_transition(&session_gen, 1, &breakout_gen, 1),
+            "R19.3: abandoned SwitchToBreakoutRoom(br_gen=1) must NOT commit over ReturnToMainRoom(br_gen=2)"
+        );
+    }
+
+    #[tokio::test]
+    async fn r21_3_cleanup_session_on_exit_must_not_abort_newer_session_slots() {
+        let session_gen = Arc::new(AtomicU64::new(1));
+        let in_br = Arc::new(AtomicBool::new(false));
+        let av_neg = Arc::new(std::sync::Mutex::new(None));
+        let as_init = Arc::new(std::sync::Mutex::new(None));
+        let br_task = Arc::new(tokio::sync::Mutex::new(None));
+        let main_task = Arc::new(tokio::sync::Mutex::new(None));
+        let vsr_task = Arc::new(tokio::sync::Mutex::new(None));
+        let nice_slot = Arc::new(tokio::sync::Mutex::new(None));
+        let offer_slot = Arc::new(tokio::sync::Mutex::new(None));
+        let msis_slot = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let labels_slot = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let br_slot = Arc::new(tokio::sync::Mutex::new(None));
+        let polls_slot = Arc::new(tokio::sync::Mutex::new(None));
+
+        let hold_br = br_task.lock().await;
+        let cleanup_fut = tokio::spawn({
+            let gen_c = Arc::clone(&session_gen);
+            let in_br_c = Arc::clone(&in_br);
+            let av_c = Arc::clone(&av_neg);
+            let as_c = Arc::clone(&as_init);
+            let br_t_c = Arc::clone(&br_task);
+            let main_t_c = Arc::clone(&main_task);
+            let vsr_c = Arc::clone(&vsr_task);
+            let nice_c = Arc::clone(&nice_slot);
+            let offer_c = Arc::clone(&offer_slot);
+            let msis_c = Arc::clone(&msis_slot);
+            let labels_c = Arc::clone(&labels_slot);
+            let br_s_c = Arc::clone(&br_slot);
+            let polls_c = Arc::clone(&polls_slot);
+            async move {
+                abort_and_clear_session_slots(
+                    &gen_c, 1, &in_br_c, &av_c, &as_c, &br_t_c, &main_t_c, &vsr_c, &nice_c,
+                    &offer_c, &msis_c, &labels_c, &br_s_c, &polls_c,
+                )
+                .await
+            }
+        });
+        tokio::task::yield_now().await;
+
+        session_gen.store(2, Ordering::SeqCst);
+        let fwd2 = tokio::spawn(std::future::pending::<()>());
+        let fwd2_abort = fwd2.abort_handle();
+        *main_task.lock().await = Some(fwd2);
+
+        drop(hold_br);
+        let _ = cleanup_fut.await;
+        tokio::task::yield_now().await;
+
+        let slot = main_task.lock().await;
+        let still_present = slot.is_some();
+        let still_alive = slot.as_ref().is_some_and(|h| !h.is_finished());
+        drop(slot);
+        fwd2_abort.abort();
+
+        assert!(
+            still_present && still_alive,
+            "R21.3: delayed cleanup_session_on_exit aborted Session #2's main_task forwarder (present={still_present}, alive={still_alive})"
+        );
+    }
+}

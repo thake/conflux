@@ -169,7 +169,7 @@ def main():
         )
         print("[atspi] Found main window:", main_win.get_name())
 
-        # 1. Verify Join Now button is accessible on Pre-Join screen
+        # 1. Verify Join Now button & icon-only Pre-Join buttons are accessible by name
         join_btn = wait_for(
             "Join Now button",
             lambda: find_node(main_win, name="Join Now", role="button"),
@@ -177,7 +177,19 @@ def main():
             debug_root=main_win,
         )
         assert join_btn is not None
-        print("[atspi] Verified Pre-Join 'Join Now' button")
+        for btn_label in (
+            "Save Room",
+            "How to find meeting links for each platform",
+            "Audio & Video Settings",
+        ):
+            btn_node = wait_for(
+                f"Pre-Join icon button '{btn_label}'",
+                lambda bl=btn_label: find_node(main_win, name=bl, role="button"),
+                timeout=3.0,
+                debug_root=main_win,
+            )
+            assert btn_node is not None
+        print("[atspi] Verified Pre-Join 'Join Now' and icon-only accessible buttons")
 
         # 2. Find and click the Settings gear button via AT-SPI Action
         settings_btn = wait_for(

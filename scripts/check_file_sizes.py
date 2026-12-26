@@ -11,28 +11,8 @@ import sys
 
 DEFAULT_MAX_LINES = 950
 
-# Existing files above DEFAULT_MAX_LINES (ratchet caps; shrink & remove as split).
-LEGACY_CAPS: dict[str, int] = {
-    "crates/conflux-core/src/bbb_backend/sfu_media.rs": 1720,
-    "crates/conflux-ui/src/app/context.rs": 1500,
-    "crates/conflux-media/src/turn.rs": 1470,
-    "crates/conflux-sfb/src/turn.rs": 1425,
-    "crates/conflux-bbb/src/mock_server.rs": 1390,
-    "crates/conflux-ui/src/stage.rs": 1360,
-    "crates/conflux-core/src/livekit_backend.rs": 1360,
-    "crates/conflux-ui/src/app/session_actions.rs": 1275,
-    "crates/conflux-media/src/webrtc/peer_loop.rs": 1245,
-    "crates/conflux-core/tests/live_livekit_av.rs": 1245,
-    "crates/conflux-media/src/webrtc_media/video_sender.rs": 1240,
-    "crates/conflux-media/src/hwaccel.rs": 1190,
-    "crates/conflux-cli/src/main.rs": 1185,
-    "crates/conflux-ui/src/prejoin_view.rs": 1185,
-    "crates/conflux-ui/src/app/media_bridge.rs": 1145,
-    "crates/conflux-ui/src/theme.rs": 1110,
-    "crates/conflux-sfb-mock/src/lib.rs": 1095,
-    "crates/conflux-ui/src/meeting_view.rs": 1060,
-    "crates/conflux-ui/src/app/settings_wiring.rs": 985,
-}
+# Existing files above DEFAULT_MAX_LINES (ratchet caps; all 19 legacy monoliths have been split!).
+LEGACY_CAPS: dict[str, int] = {}
 
 
 def main() -> int:

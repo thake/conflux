@@ -152,6 +152,7 @@ impl SettingsDialog {
 
         let stack = Stack::builder()
             .transition_type(StackTransitionType::Crossfade)
+            .vhomogeneous(false)
             .hexpand(true)
             .vexpand(true)
             .build();
@@ -795,6 +796,12 @@ impl SettingsDialog {
             .vexpand(true)
             .child(&stack)
             .build();
+        {
+            let scroll_reset = content_scroll.clone();
+            stack.connect_visible_child_name_notify(move |_| {
+                scroll_reset.vadjustment().set_value(0.0);
+            });
+        }
 
         let split = GtkBox::new(Orientation::Horizontal, 0);
         split.append(&sidebar_list);

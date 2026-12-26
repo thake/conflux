@@ -83,9 +83,18 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
         ConferenceState::Connecting => {
             // Ignore late `Connecting` events arriving on the Join screen after
             // a fast `JoinError` or `leave()` cleared `join_in_flight`.
-            if join_in_flight_for_loop.get()
-                || stack.visible_child_name().as_deref() != Some("join")
-            {
+            let cur_page = stack.visible_child_name();
+            if cur_page.as_deref() == Some("meeting") {
+                media.borrow_mut().is_reconnecting = true;
+                set_header_status(
+                    &status_pill,
+                    &status_dot,
+                    &status_badge,
+                    StatusKind::Waiting,
+                    "Reconnecting…",
+                    "Reconnecting to meeting",
+                );
+            } else if join_in_flight_for_loop.get() || cur_page.as_deref() != Some("join") {
                 set_header_status(
                     &status_pill,
                     &status_dot,
@@ -100,6 +109,16 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
             join_in_flight_for_loop.set(false);
             join_btn_for_loop.set_sensitive(true);
             join_btn_for_loop.set_label(&tr("prejoin.join_now"));
+            ctx.in_breakout_mode
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            ctx.breakout_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            breakout_banner_for_loop.set_visible(false);
+            ctx.meeting.breakout_active_label.set_visible(false);
+            ctx.reaction_toast_gen
+                .set(ctx.reaction_toast_gen.get().wrapping_add(1));
+            ctx.meeting.reaction_toast_label.set_visible(false);
+            ctx.meeting.reaction_toast_label.set_text("");
             let (preserve_muted, preserve_cam, had_webrtc, had_live_media) = {
                 let m = media.borrow();
                 let muted = m
@@ -160,6 +179,8 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                 let mut m = media.borrow_mut();
                 m.connected_since = None;
                 m.is_reconnecting = false;
+                m.breakout_active_name = None;
+                m.breakout_active_deadline = None;
                 m.prejoin_join_muted = preserve_muted;
                 m.prejoin_cam_wanted = preserve_cam;
                 if had_webrtc {
@@ -190,6 +211,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                 m.acquire_call_inhibit(&app_for_quit, &window_for_loop);
                 m.prejoin_video = None;
                 m.mic_monitor = None;
+                m.settings_test_video = None;
                 m.is_reconnecting = false;
                 m.last_disconnect_error = None;
                 let start_deferred = if m.webrtc_media_pending && !m.webrtc_media_started {
@@ -215,6 +237,13 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
             prejoin_mic_bar_for_loop.set_fraction(0.0);
             test_mic_for_loop.set_label(&tr("settings.test_mic"));
             mic_bar_for_loop.set_fraction(0.0);
+            ctx.settings
+                .test_video_preview
+                .set_paintable(None::<&gdk::Paintable>);
+            ctx.settings.test_video_preview.set_visible(false);
+            ctx.settings
+                .test_video_btn
+                .set_label(&tr("settings.test_video"));
             set_header_status(
                 &status_pill,
                 &status_dot,
@@ -330,6 +359,8 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                         )
                     };
                     let av_neg_slot = Arc::clone(&ctx.av_neg_task);
+                    let mras_session_gen =
+                        session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
                     let handle = rt_for_media.spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                         let mras = c.read().await.fetch_media_relay_token().await.ok();
@@ -341,9 +372,12 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                                 .unwrap_or_else(|| "direct".into());
                             info!(relay = %relay_summary, "GTK4 session acquired MRAS TURN token");
                             let _ = tx
-                                .send(UiMsg::MediaStatus(format!(
-                                    "Connected (ICE / {relay_summary})"
-                                )))
+                                .send(UiMsg::SessionScoped {
+                                    session_gen: mras_session_gen,
+                                    msg: Box::new(UiMsg::MediaStatus(format!(
+                                        "Connected (ICE / {relay_summary})"
+                                    ))),
+                                })
                                 .await;
                         }
                         match start_av_negotiation_rw(
@@ -482,7 +516,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
         }
         ConferenceState::Failed(err) => {
             ctx.teardown_media();
-            ctx.cleanup_session_on_exit(true, true);
+            ctx.cleanup_session_on_exit(true, error_requests_passcode(&err));
             *latest_presentation.borrow_mut() = None;
             stack.set_visible_child_name("join");
             layout_btn_for_loop.set_visible(false);

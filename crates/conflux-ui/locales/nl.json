@@ -235,5 +235,6 @@
   "prejoin.link_help_tooltip": "Hulp bij vergaderlinks per platform",
   "presenter.mode_expanded": "2e scherm",
   "presenter.mode_minimal": "Minimaal",
-  "presenter.expand_tooltip": "Schakel tussen compacte balk en grote galerijweergave voor een tweede scherm"
+  "presenter.expand_tooltip": "Schakel tussen compacte balk en grote galerijweergave voor een tweede scherm",
+  "chat.everyone": "Iedereen (Openbaar)"
 }

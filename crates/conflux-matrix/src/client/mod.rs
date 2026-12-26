@@ -409,6 +409,9 @@ impl MatrixClient {
             s.last_event_id = None;
             s.livekit_grant = None;
             s.participants.clear();
+            s.polls.clear();
+            s.poll_voters.clear();
+            s.typing_users.clear();
         }
 
         // 3. Initial /sync + best-effort MSC4143 /_matrix/client/v1/rtc/transports discovery

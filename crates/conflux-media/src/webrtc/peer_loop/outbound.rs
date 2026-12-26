@@ -1,0 +1,456 @@
+use super::*;
+
+pub(super) struct OutboundWriterState {
+    pub(super) audio_clock: RtpTimestampClock,
+    pub(super) screen_audio_clock: RtpTimestampClock,
+    pub(super) video_base_ts: u64,
+    pub(super) video_ts_by_rid: std::collections::HashMap<Option<Rid>, u64>,
+    pub(super) screen_video_base_ts: u64,
+    pub(super) screen_video_ts: u64,
+    pub(super) vp8_state_by_rid: std::collections::HashMap<Option<Rid>, (u16, u64)>,
+    pub(super) screen_vp8_picture_id: u16,
+    pub(super) screen_vp8_seq_no: u64,
+    pub(super) write_err_logged: bool,
+    pub(super) codec_mismatch_logged: bool,
+    pub(super) first_video_tx_logged: bool,
+    pub(super) first_screen_tx_logged: bool,
+    pub(super) first_screen_audio_tx_logged: bool,
+    pub(super) fallback_active_rids: std::collections::HashMap<String, Instant>,
+    pub(super) local_addr: SocketAddr,
+    pub(super) extended_vp8_descriptor: bool,
+    pub(super) connected_bg: Arc<AtomicBool>,
+    pub(super) tx_audio_bg: Arc<AtomicU64>,
+    pub(super) tx_screen_audio_bg: Arc<AtomicU64>,
+    pub(super) tx_video_bg: Arc<AtomicU64>,
+    pub(super) tx_screen_video_bg: Arc<AtomicU64>,
+    pub(super) tx_simulcast_bg: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+}
+
+impl OutboundWriterState {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        local_addr: SocketAddr,
+        extended_vp8_descriptor: bool,
+        connected_bg: Arc<AtomicBool>,
+        tx_audio_bg: Arc<AtomicU64>,
+        tx_screen_audio_bg: Arc<AtomicU64>,
+        tx_video_bg: Arc<AtomicU64>,
+        tx_screen_video_bg: Arc<AtomicU64>,
+        tx_simulcast_bg: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    ) -> Self {
+        let screen_video_base_ts = random_initial_rtp_timestamp(90_000);
+        Self {
+            audio_clock: RtpTimestampClock::new_randomized(48_000),
+            screen_audio_clock: RtpTimestampClock::new_randomized(48_000),
+            video_base_ts: random_initial_rtp_timestamp(90_000),
+            video_ts_by_rid: std::collections::HashMap::new(),
+            screen_video_base_ts,
+            screen_video_ts: screen_video_base_ts,
+            vp8_state_by_rid: std::collections::HashMap::new(),
+            screen_vp8_picture_id: 0,
+            screen_vp8_seq_no: 1,
+            write_err_logged: false,
+            codec_mismatch_logged: false,
+            first_video_tx_logged: false,
+            first_screen_tx_logged: false,
+            first_screen_audio_tx_logged: false,
+            fallback_active_rids: std::collections::HashMap::new(),
+            local_addr,
+            extended_vp8_descriptor,
+            connected_bg,
+            tx_audio_bg,
+            tx_screen_audio_bg,
+            tx_video_bg,
+            tx_screen_video_bg,
+            tx_simulcast_bg,
+        }
+    }
+
+    pub(super) fn handle_sample(&mut self, peer: &mut WebRtcPeer, sample: WebRtcOutboundSample) {
+        let mid_opt = match sample.kind {
+            WebRtcMediaKind::Audio => peer.audio_mid,
+            WebRtcMediaKind::ScreenAudio => peer.screen_audio_mid,
+            WebRtcMediaKind::Video => peer.video_mid,
+            WebRtcMediaKind::ScreenVideo => peer.screen_video_mid,
+        };
+        if let Some(mid) = mid_opt {
+            // Resolve effective simulcast RID against negotiated `rids_tx()` on `mid`:
+            // - Simulcast negotiated (`Rids::Specific`): validate requested RID, or route
+            //   untagged frames (`sample.rid == None`) to the highest negotiated layer.
+            // - Non-simulcast (`Rids::None`): if a multi-layer sender pushes `q`/`h`/`f`,
+            //   forward only the highest layer (`"f"`) stripped of RID for seamless fallback.
+            let effective_rid: Option<Rid> = if sample.kind == WebRtcMediaKind::Video {
+                match peer.rtc.media(mid).map(|m| m.rids_tx()) {
+                    Some(Rids::Specific(allowed)) => {
+                        if let Some(ref wanted_str) = sample.rid {
+                            let wanted = Rid::from(wanted_str.as_str());
+                            if allowed.contains(&wanted) {
+                                Some(wanted)
+                            } else {
+                                return;
+                            }
+                        } else {
+                            // Route untagged single-layer frames onto the base
+                            // simulcast layer (`q`, first SSRC) so SFUs like JVB
+                            // and LiveKit always have an active primary stream.
+                            allowed.first().copied()
+                        }
+                    }
+                    Some(Rids::Any) => sample.rid.as_deref().map(Rid::from),
+                    _ => {
+                        if let Some(ref wanted_str) = sample.rid {
+                            // Non-simulcast answerer fallback (`C2.2`): track all
+                            // recently-active RIDs (450 ms window) and forward only
+                            // the highest active RID (`"f" > "h" > "q"`) so 2-layer
+                            // configs and low-BWE `"f"`-suspended states never black out!
+                            let now_fb = Instant::now();
+                            self.fallback_active_rids.insert(wanted_str.clone(), now_fb);
+                            self.fallback_active_rids.retain(|_, t| {
+                                now_fb.saturating_duration_since(*t) <= Duration::from_millis(450)
+                            });
+                            let rid_rank = |r: &str| -> u8 {
+                                match r {
+                                    "f" => 3,
+                                    "h" => 2,
+                                    "q" => 1,
+                                    _ => 0,
+                                }
+                            };
+                            let best_rank = self
+                                .fallback_active_rids
+                                .keys()
+                                .map(|k| rid_rank(k))
+                                .max()
+                                .unwrap_or(0);
+                            if rid_rank(wanted_str) < best_rank {
+                                return;
+                            }
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let now_sample = Instant::now();
+            let (clock_hz, ts) = match sample.kind {
+                WebRtcMediaKind::Audio => (
+                    48_000u32,
+                    self.audio_clock
+                        .next_timestamp(now_sample, sample.duration_ms),
+                ),
+                WebRtcMediaKind::ScreenAudio => (
+                    48_000u32,
+                    self.screen_audio_clock
+                        .next_timestamp(now_sample, sample.duration_ms),
+                ),
+                WebRtcMediaKind::Video => {
+                    let entry = self
+                        .video_ts_by_rid
+                        .entry(effective_rid)
+                        .or_insert(self.video_base_ts);
+                    let t = if let Some(pts_90k) = sample.rtp_pts_90k {
+                        let shifted = self.video_base_ts.wrapping_add(pts_90k);
+                        let next = shifted.max(*entry);
+                        *entry = next.wrapping_add(1);
+                        next
+                    } else {
+                        let cur = *entry;
+                        *entry = entry.wrapping_add((sample.duration_ms as u64) * 90);
+                        cur
+                    };
+                    (90_000u32, t)
+                }
+                WebRtcMediaKind::ScreenVideo => {
+                    let t = if let Some(pts_90k) = sample.rtp_pts_90k {
+                        let shifted = self.screen_video_base_ts.wrapping_add(pts_90k);
+                        let next = shifted.max(self.screen_video_ts);
+                        self.screen_video_ts = next.wrapping_add(1);
+                        next
+                    } else {
+                        let cur = self.screen_video_ts;
+                        self.screen_video_ts = self
+                            .screen_video_ts
+                            .wrapping_add((sample.duration_ms as u64) * 90);
+                        cur
+                    };
+                    (90_000u32, t)
+                }
+            };
+            let fallback_pt = peer
+                .rtc
+                .media(mid)
+                .and_then(|m| m.remote_pts().first().copied());
+            if let Some(writer) = peer.rtc.writer(mid) {
+                let is_video_kind = matches!(
+                    sample.kind,
+                    WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo
+                );
+                let chosen = if is_video_kind {
+                    if let Some(wanted) = sample.codec {
+                        let str0m_wanted = match wanted {
+                            VideoCodec::H264 => str0m::format::Codec::H264,
+                            VideoCodec::Vp8 => str0m::format::Codec::Vp8,
+                            VideoCodec::Vp9 => str0m::format::Codec::Vp9,
+                            VideoCodec::Av1 => str0m::format::Codec::Av1,
+                        };
+                        writer
+                            .payload_params()
+                            .find(|p| p.spec().codec == str0m_wanted)
+                            .map(|p| (p.pt(), p.spec().codec))
+                    } else {
+                        writer
+                            .payload_params()
+                            .find(|p| p.spec().codec != str0m::format::Codec::Rtx)
+                            .map(|p| (p.pt(), p.spec().codec))
+                            .or_else(|| fallback_pt.map(|pt| (pt, str0m::format::Codec::Vp8)))
+                    }
+                } else {
+                    writer
+                        .payload_params()
+                        .find(|p| p.spec().codec != str0m::format::Codec::Rtx)
+                        .map(|p| (p.pt(), p.spec().codec))
+                        .or_else(|| fallback_pt.map(|pt| (pt, str0m::format::Codec::Opus)))
+                };
+                if let Some((pt, negotiated_codec)) = chosen {
+                    let is_vp8 = is_video_kind && negotiated_codec == str0m::format::Codec::Vp8;
+                    // Frame-level SFrame / LiveKit / Jitsi AES-128-GCM E2EE
+                    let wire_data = if let Some(ref cryptor) = peer.e2ee
+                        && cryptor.is_enabled()
+                    {
+                        let e2ee_codec = match negotiated_codec {
+                            str0m::format::Codec::Opus => crate::e2ee::E2eeMediaCodec::Opus,
+                            str0m::format::Codec::Vp8 => crate::e2ee::E2eeMediaCodec::Vp8,
+                            str0m::format::Codec::Vp9 => crate::e2ee::E2eeMediaCodec::Vp9,
+                            str0m::format::Codec::H264 => crate::e2ee::E2eeMediaCodec::H264,
+                            str0m::format::Codec::Av1 => crate::e2ee::E2eeMediaCodec::Av1,
+                            _ => crate::e2ee::E2eeMediaCodec::Opus,
+                        };
+                        let Some(enc) = cryptor.encrypt_frame(e2ee_codec, ts as u32, &sample.data)
+                        else {
+                            if !self.write_err_logged {
+                                self.write_err_logged = true;
+                                warn!(
+                                    %self.local_addr,
+                                    kind = ?sample.kind,
+                                    "Dropping outbound frame: E2EE enabled but encrypt_frame returned None"
+                                );
+                            }
+                            return;
+                        };
+                        enc
+                    } else {
+                        sample.data
+                    };
+                    let sample_len = wire_data.len();
+                    let is_keyframe = is_video_kind
+                        && if is_vp8 {
+                            wire_data.first().is_some_and(|b| (b & 0x01) == 0)
+                        } else {
+                            true
+                        };
+                    let res: std::result::Result<(), String> = if is_vp8
+                        && self.extended_vp8_descriptor
+                    {
+                        // mediasoup 3.14.x AND LiveKit VP8 SFU forwarding benefit from
+                        // RFC 7741 extended 15-bit PictureID (`X=1, I=1, M=1`).
+                        // `str0m`'s `DirectApi::stream_tx_by_mid(mid, effective_rid)`
+                        // automatically stamps both `sdes:mid` and `sdes:rtp-stream-id`
+                        // (`rid`) RTP header extensions per simulcast layer!
+                        let (pic_id, seq_start) = if sample.kind == WebRtcMediaKind::ScreenVideo {
+                            let pid = self.screen_vp8_picture_id;
+                            self.screen_vp8_picture_id = pid.wrapping_add(1) & 0x7FFF;
+                            let total = wire_data.len().div_ceil(1160) as u64;
+                            let s = self.screen_vp8_seq_no;
+                            self.screen_vp8_seq_no = self.screen_vp8_seq_no.wrapping_add(total);
+                            (pid, s)
+                        } else {
+                            let st = self.vp8_state_by_rid.entry(effective_rid).or_insert((0, 1));
+                            let pid = st.0;
+                            st.0 = pid.wrapping_add(1) & 0x7FFF;
+                            let total = wire_data.len().div_ceil(1160) as u64;
+                            let s = st.1;
+                            st.1 = st.1.wrapping_add(total);
+                            (pid, s)
+                        };
+                        let now_wc = Instant::now();
+                        let rtp_ts = ts as u32;
+                        if let Some(stream) =
+                            peer.rtc.direct_api().stream_tx_by_mid(mid, effective_rid)
+                        {
+                            const MAX_VP8_PAYLOAD: usize = 1160;
+                            let mut pkt_buf = [0u8; MAX_VP8_PAYLOAD + 4];
+                            let pid_hi = 0x80 | ((pic_id >> 8) as u8 & 0x7F);
+                            let pid_lo = (pic_id & 0xFF) as u8;
+                            let total_chunks = wire_data.len().div_ceil(MAX_VP8_PAYLOAD);
+                            for (idx, chunk) in wire_data.chunks(MAX_VP8_PAYLOAD).enumerate() {
+                                let seq = SeqNo::from(seq_start.wrapping_add(idx as u64));
+                                pkt_buf[0] = if idx == 0 { 0x90 } else { 0x80 };
+                                pkt_buf[1] = 0x80;
+                                pkt_buf[2] = pid_hi;
+                                pkt_buf[3] = pid_lo;
+                                let end = 4 + chunk.len();
+                                pkt_buf[4..end].copy_from_slice(chunk);
+                                stream.write_rtp(
+                                    RtpWrite::new(pt, seq, rtp_ts, now_wc, &pkt_buf[..end])
+                                        .marker(idx + 1 == total_chunks)
+                                        .nackable(true),
+                                );
+                            }
+                            let _ = peer.rtc.handle_input(Input::Timeout(Instant::now()));
+                            Ok(())
+                        } else {
+                            Err("no StreamTx for video mid/rid".into())
+                        }
+                    } else {
+                        let writer = if let Some(rid) = effective_rid {
+                            writer.rid(rid)
+                        } else {
+                            writer
+                        };
+                        writer
+                            .write(
+                                pt,
+                                Instant::now(),
+                                str0m::media::MediaTime::new(
+                                    ts,
+                                    str0m::media::Frequency::new(clock_hz).unwrap(),
+                                ),
+                                wire_data,
+                            )
+                            .map_err(|e| e.to_string())
+                    };
+                    match res {
+                        Ok(()) => match sample.kind {
+                            WebRtcMediaKind::Audio => {
+                                self.tx_audio_bg.fetch_add(1, Ordering::Relaxed);
+                            }
+                            WebRtcMediaKind::ScreenAudio => {
+                                self.tx_audio_bg.fetch_add(1, Ordering::Relaxed);
+                                let n = self.tx_screen_audio_bg.fetch_add(1, Ordering::Relaxed) + 1;
+                                if !self.first_screen_audio_tx_logged
+                                    && self.connected_bg.load(Ordering::Relaxed)
+                                {
+                                    self.first_screen_audio_tx_logged = true;
+                                    info!(
+                                        %self.local_addr,
+                                        ?pt,
+                                        bytes = sample_len,
+                                        pkt_num = n,
+                                        "WebRTC sending outbound screen-share audio over DTLS-SRTP"
+                                    );
+                                }
+                            }
+                            WebRtcMediaKind::Video => {
+                                if let Some(rid) = effective_rid
+                                    && let Ok(mut map) = self.tx_simulcast_bg.lock()
+                                {
+                                    *map.entry(rid.to_string()).or_insert(0) += 1;
+                                }
+                                let n = self.tx_video_bg.fetch_add(1, Ordering::Relaxed) + 1;
+                                if !self.first_video_tx_logged
+                                    && self.connected_bg.load(Ordering::Relaxed)
+                                {
+                                    self.first_video_tx_logged = true;
+                                    info!(
+                                        %self.local_addr,
+                                        ?pt,
+                                        ?negotiated_codec,
+                                        rid = ?effective_rid,
+                                        bytes = sample_len,
+                                        is_keyframe,
+                                        frame_num = n,
+                                        "WebRTC sending outbound video over DTLS-SRTP"
+                                    );
+                                }
+                            }
+                            WebRtcMediaKind::ScreenVideo => {
+                                self.tx_video_bg.fetch_add(1, Ordering::Relaxed);
+                                let n = self.tx_screen_video_bg.fetch_add(1, Ordering::Relaxed) + 1;
+                                if !self.first_screen_tx_logged
+                                    && self.connected_bg.load(Ordering::Relaxed)
+                                {
+                                    self.first_screen_tx_logged = true;
+                                    info!(
+                                        %self.local_addr,
+                                        ?pt,
+                                        ?negotiated_codec,
+                                        bytes = sample_len,
+                                        is_keyframe,
+                                        frame_num = n,
+                                        "WebRTC sending outbound screen share over DTLS-SRTP"
+                                    );
+                                }
+                            }
+                        },
+                        Err(e) if !self.write_err_logged => {
+                            self.write_err_logged = true;
+                            warn!(error = %e, ?pt, kind = ?sample.kind, "WebRTC writer.write error");
+                        }
+                        Err(_) => {}
+                    }
+                } else if is_video_kind && !self.codec_mismatch_logged {
+                    self.codec_mismatch_logged = true;
+                    warn!(
+                        %self.local_addr,
+                        wanted_codec = ?sample.codec,
+                        kind = ?sample.kind,
+                        "Dropping outbound WebRTC video sample: codec not negotiated on transceiver"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Generates a randomized non-zero initial RTP timestamp per RFC 3550 §5.1 using OS-seeded entropy.
+fn random_initial_rtp_timestamp(min_floor: u64) -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(min_floor);
+    let raw = (h.finish() as u32 & 0x7FFF_FFFF) as u64;
+    raw.max(min_floor)
+}
+
+/// Monotonic RTP sample clock that advances smoothly by exact frame durations during contiguous
+/// capture and catches up to wall-clock elapsed time after mute/DTX silence gaps so `str0m`'s
+/// RTCP Sender Report NTP↔RTP mapping never jumps backwards on unmute.
+pub(super) struct RtpTimestampClock {
+    clock_hz: u64,
+    next_ts: u64,
+    last_sent_at: Option<Instant>,
+    last_duration_ms: u32,
+}
+
+impl RtpTimestampClock {
+    fn new_randomized(clock_hz: u64) -> Self {
+        Self {
+            clock_hz,
+            next_ts: random_initial_rtp_timestamp(clock_hz),
+            last_sent_at: None,
+            last_duration_ms: 0,
+        }
+    }
+
+    fn next_timestamp(&mut self, now: Instant, duration_ms: u32) -> u64 {
+        let dur_ticks = (duration_ms as u64).saturating_mul(self.clock_hz) / 1000;
+        if let Some(prev_at) = self.last_sent_at {
+            let elapsed = now.saturating_duration_since(prev_at);
+            let gap_threshold_ms = ((self.last_duration_ms.max(20) as u64) * 4).max(200);
+            if elapsed.as_millis() as u64 > gap_threshold_ms {
+                let elapsed_ticks = (elapsed.as_secs_f64() * self.clock_hz as f64).round() as u64;
+                let prev_dur_ticks =
+                    (self.last_duration_ms as u64).saturating_mul(self.clock_hz) / 1000;
+                let extra_ticks = elapsed_ticks.saturating_sub(prev_dur_ticks);
+                self.next_ts = self.next_ts.wrapping_add(extra_ticks);
+            }
+        }
+        let ts = self.next_ts;
+        self.next_ts = self.next_ts.wrapping_add(dur_ticks.max(1));
+        self.last_sent_at = Some(now);
+        self.last_duration_ms = duration_ms;
+        ts
+    }
+}

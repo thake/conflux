@@ -278,8 +278,10 @@ impl MatrixClient {
         let updated = {
             let mut guard = self.shared.write().await;
             let s = &mut *guard;
-            let voters = s.poll_voters.entry(poll_id.to_string()).or_default();
-            if let Some(poll) = s.polls.get_mut(poll_id) {
+            if let Some(poll) = s.polls.get_mut(poll_id)
+                && !poll.ended
+            {
+                let voters = s.poll_voters.entry(poll_id.to_string()).or_default();
                 apply_matrix_poll_response(poll, voters, &uid, &answer_ids);
                 Some(poll.clone())
             } else {
@@ -329,12 +331,17 @@ impl MatrixClient {
             .error_for_status()?;
         let updated = {
             let mut s = self.shared.write().await;
-            if let Some(poll) = s.polls.get_mut(poll_id) {
+            s.poll_voters.remove(poll_id);
+            let res = if let Some(poll) = s.polls.get_mut(poll_id) {
                 poll.ended = true;
                 Some(poll.clone())
             } else {
                 None
+            };
+            if s.polls.len() > 64 {
+                s.polls.retain(|id, p| id == poll_id || !p.ended);
             }
+            res
         };
         if let Some(p) = updated {
             let _ = self.events_tx.send(MatrixEvent::PollUpdated(Some(p)));

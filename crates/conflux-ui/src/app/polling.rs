@@ -360,20 +360,43 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                         ssrcs.join(", ")
                     ));
                 }
+                let remote_ss_tiles: Vec<&crate::state::RemoteTileData> = m
+                    .remote_tiles
+                    .iter()
+                    .filter(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label))
+                    .collect();
                 if m.webrtc_screen_tx.is_some() || m.fake_screen_sharing {
                     let enc = m
                         .webrtc_screen_tx
                         .as_ref()
                         .map(|v| format!(" ({})", v.encoder_label()))
                         .unwrap_or_else(|| " (WebRTC)".into());
-                    stats_screen_t.set_text(&format!("Screen Share: Sharing your screen{enc}"));
-                } else if let Some(tile) = m.remote_tiles.iter().find(|t| {
-                    t.ssrc == 0x5353_0001
-                        || t.label == "Screen Share"
-                        || t.label.ends_with("(Screen Share)")
-                }) {
-                    stats_screen_t
-                        .set_text(&format!("Screen Share: Viewing {} (WebRTC)", tile.label));
+                    if remote_ss_tiles.is_empty() {
+                        stats_screen_t.set_text(&format!("Screen Share: Sharing your screen{enc}"));
+                    } else {
+                        stats_screen_t.set_text(&format!(
+                            "Screen Share: Sharing your screen{enc} + {} remote",
+                            remote_ss_tiles.len()
+                        ));
+                    }
+                } else if !remote_ss_tiles.is_empty() {
+                    if remote_ss_tiles.len() == 1 {
+                        stats_screen_t.set_text(&format!(
+                            "Screen Share: Viewing {} (WebRTC)",
+                            remote_ss_tiles[0].label
+                        ));
+                    } else {
+                        let names: Vec<&str> = remote_ss_tiles
+                            .iter()
+                            .take(2)
+                            .map(|t| t.label.as_str())
+                            .collect();
+                        stats_screen_t.set_text(&format!(
+                            "Screen Share: Viewing {} screen shares ({}) (WebRTC)",
+                            remote_ss_tiles.len(),
+                            names.join(", ")
+                        ));
+                    }
                 } else if m.rdp_active {
                     let res = m
                         .rdp_resolution
@@ -403,83 +426,105 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                 }
             }
             if diagnostics_hud_t.is_visible() && !is_snapshot_mode {
-                let codec_line = m
-                    .webrtc_video_tx
-                    .as_ref()
-                    .map(|v| format!("{} ({}p)", v.encoder_label(), v.current_encoded_height()))
-                    .or_else(|| {
-                        m.srtp_video_tx.as_ref().map(|s| {
-                            format!(
-                                "H.264 ({}, {})",
-                                s.encoder_name(),
-                                if s.is_hardware_encoder() {
-                                    "GPU"
-                                } else {
-                                    "CPU"
-                                }
-                            )
-                        })
-                    })
-                    .unwrap_or_else(|| format!("{} (camera off)", m.webrtc_video_codec.as_str()));
-                let quality_line = m
-                    .webrtc_quality
-                    .as_ref()
-                    .or(m.srtp_video_quality.as_ref())
-                    .map(|q| {
-                        format!(
-                            "{} · {} kbps · loss {:.1}% · {} adapts",
-                            q.tier().label(),
-                            q.target_bps() / 1000,
-                            q.last_loss_percent(),
-                            q.adaptation_count()
-                        )
-                    })
-                    .unwrap_or_else(|| "Idle".to_string());
-                let sim_line = if let Some(v) = m.webrtc_video_tx.as_ref()
-                    && v.is_simulcast()
-                {
-                    let active = v.active_simulcast_rids();
-                    if active.is_empty() {
-                        format!("{} (paused)", m.webrtc_simulcast_rids.join("/"))
-                    } else {
-                        format!(
-                            "{} (active: {})",
-                            m.webrtc_simulcast_rids.join("/"),
-                            active.join(",")
-                        )
-                    }
-                } else if !m.webrtc_simulcast_rids.is_empty() {
-                    format!("{} (standby)", m.webrtc_simulcast_rids.join("/"))
-                } else {
-                    "Single-stream".to_string()
-                };
-                let audio_tx = m
-                    .webrtc_mic
-                    .as_ref()
-                    .map(|w| w.sent_packet_count())
-                    .unwrap_or(0);
-                let audio_rx = m
-                    .webrtc_audio_rx_packets
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let e2ee_line = if let Some(c) = m.webrtc_e2ee.as_ref().filter(|c| c.is_enabled()) {
-                    let st = c.stats();
-                    format!(
-                        "{} · key #{} · tx {} / rx {} ({} err)",
-                        st.cipher,
-                        st.key_index,
-                        st.encrypted_frames,
-                        st.decrypted_frames,
-                        st.decrypt_failures
-                    )
-                } else {
-                    tr("hud.e2ee_off")
-                };
-                diagnostics_hud_body_t.set_text(&format!(
-                    "Codec:     {codec_line}\nQuality:   {quality_line}\nSimulcast: {sim_line}\nMedia:     {} remote video · audio tx {audio_tx} / rx {audio_rx}\nSecurity:  {e2ee_line}",
-                    m.remote_tiles.len()
-                ));
+                diagnostics_hud_body_t.set_text(&format_diagnostics_hud_text(&m));
             }
             glib::ControlFlow::Continue
         });
     }
+}
+
+pub(crate) fn format_diagnostics_hud_text(m: &crate::state::MediaState) -> String {
+    let codec_line = m
+        .webrtc_video_tx
+        .as_ref()
+        .map(|v| format!("{} ({}p)", v.encoder_label(), v.current_encoded_height()))
+        .or_else(|| {
+            m.srtp_video_tx.as_ref().map(|s| {
+                format!(
+                    "H.264 ({}, {})",
+                    s.encoder_name(),
+                    if s.is_hardware_encoder() {
+                        "GPU"
+                    } else {
+                        "CPU"
+                    }
+                )
+            })
+        })
+        .unwrap_or_else(|| format!("{} (camera off)", m.webrtc_video_codec.as_str()));
+    let quality_line = m
+        .webrtc_quality
+        .as_ref()
+        .or(m.srtp_video_quality.as_ref())
+        .map(|q| {
+            format!(
+                "{} · {} kbps · loss {:.1}% · {} adapts",
+                q.tier().label(),
+                q.target_bps() / 1000,
+                q.last_loss_percent(),
+                q.adaptation_count()
+            )
+        })
+        .unwrap_or_else(|| "Idle".to_string());
+    let sim_line = if let Some(v) = m.webrtc_video_tx.as_ref()
+        && v.is_simulcast()
+    {
+        let active = v.active_simulcast_rids();
+        if active.is_empty() {
+            format!("{} (paused)", m.webrtc_simulcast_rids.join("/"))
+        } else {
+            format!(
+                "{} (active: {})",
+                m.webrtc_simulcast_rids.join("/"),
+                active.join(",")
+            )
+        }
+    } else if !m.webrtc_simulcast_rids.is_empty() {
+        format!("{} (standby)", m.webrtc_simulcast_rids.join("/"))
+    } else {
+        "Single-stream".to_string()
+    };
+    let audio_tx = m
+        .webrtc_mic
+        .as_ref()
+        .map(|w| w.sent_packet_count())
+        .unwrap_or(0);
+    let audio_rx = m
+        .srtp_audio
+        .as_ref()
+        .map(|s| s.rx_decoded_frames())
+        .unwrap_or_else(|| {
+            m.webrtc_audio_rx_packets
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+    let remote_ss_count = m
+        .remote_tiles
+        .iter()
+        .filter(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label))
+        .count()
+        + usize::from(m.rdp_active && !m.stage_is_whiteboard);
+    let local_sharing = m.webrtc_screen_tx.is_some()
+        || m.vbss_video_tx.is_some()
+        || m.screen_capture.is_some()
+        || m.fake_screen_sharing;
+    let screen_line = match (local_sharing, remote_ss_count) {
+        (true, 0) => "Sharing local screen".to_string(),
+        (true, n) => format!("Sharing local screen (+ {n} remote)"),
+        (false, 0) => "Idle".to_string(),
+        (false, 1) => "Viewing 1 remote screen".to_string(),
+        (false, n) => format!("Viewing {n} remote screens"),
+    };
+    let e2ee_line = if let Some(c) = m.webrtc_e2ee.as_ref().filter(|c| c.is_enabled()) {
+        let st = c.stats();
+        format!(
+            "{} · key #{} · tx {} / rx {} ({} err)",
+            st.cipher, st.key_index, st.encrypted_frames, st.decrypted_frames, st.decrypt_failures
+        )
+    } else {
+        tr("hud.e2ee_off")
+    };
+    format!(
+        "Codec:     {codec_line}\nQuality:   {quality_line}\nSimulcast: {sim_line}\nMedia:     {} remote video · audio tx {audio_tx} / rx {audio_rx}\nScreen:    {screen_line}\nSecurity:  {e2ee_line}",
+        m.remote_tiles.len()
+    )
 }

@@ -248,19 +248,27 @@ pub(super) async fn sync_once_inner(
                             .is_some_and(|a| !a.is_empty())
                 });
                 let mut s = shared.write().await;
-                let entry =
-                    s.participants
-                        .entry(sender.to_string())
-                        .or_insert_with(|| MatrixParticipant {
+                let updated = if active {
+                    let entry = s.participants.entry(sender.to_string()).or_insert_with(|| {
+                        MatrixParticipant {
                             user_id: sender.to_string(),
                             display_name: sender.to_string(),
-                            in_rtc_call: active,
+                            in_rtc_call: true,
                             hand_raised: false,
-                        });
-                entry.in_rtc_call = active;
-                let p = entry.clone();
+                        }
+                    });
+                    entry.in_rtc_call = true;
+                    Some(entry.clone())
+                } else if let Some(entry) = s.participants.get_mut(sender) {
+                    entry.in_rtc_call = false;
+                    Some(entry.clone())
+                } else {
+                    None
+                };
                 drop(s);
-                let _ = events_tx.send(MatrixEvent::ParticipantUpdated(p));
+                if let Some(p) = updated {
+                    let _ = events_tx.send(MatrixEvent::ParticipantUpdated(p));
+                }
             }
             "org.matrix.msc4143.raise_hand" | "m.call.raise_hand" => {
                 let uid = ev
@@ -276,19 +284,27 @@ pub(super) async fn sync_once_inner(
                     .and_then(Value::as_bool)
                     .unwrap_or_else(|| ev.pointer("/content/timestamp").is_some());
                 let mut s = shared.write().await;
-                let entry =
-                    s.participants
-                        .entry(uid.to_string())
-                        .or_insert_with(|| MatrixParticipant {
+                let updated = if raised {
+                    let entry = s.participants.entry(uid.to_string()).or_insert_with(|| {
+                        MatrixParticipant {
                             user_id: uid.to_string(),
                             display_name: uid.to_string(),
                             in_rtc_call: true,
-                            hand_raised: raised,
-                        });
-                entry.hand_raised = raised;
-                let p = entry.clone();
+                            hand_raised: true,
+                        }
+                    });
+                    entry.hand_raised = true;
+                    Some(entry.clone())
+                } else if let Some(entry) = s.participants.get_mut(uid) {
+                    entry.hand_raised = false;
+                    Some(entry.clone())
+                } else {
+                    None
+                };
                 drop(s);
-                let _ = events_tx.send(MatrixEvent::ParticipantUpdated(p));
+                if let Some(p) = updated {
+                    let _ = events_tx.send(MatrixEvent::ParticipantUpdated(p));
+                }
             }
             "m.poll.start" | "org.matrix.msc3381.poll.start" => {
                 if let Some(content) = ev.get("content")
@@ -323,8 +339,10 @@ pub(super) async fn sync_once_inner(
                     let updated = {
                         let mut guard = shared.write().await;
                         let s = &mut *guard;
-                        let voters = s.poll_voters.entry(poll_id.to_string()).or_default();
-                        if let Some(poll) = s.polls.get_mut(poll_id) {
+                        if let Some(poll) = s.polls.get_mut(poll_id)
+                            && !poll.ended
+                        {
+                            let voters = s.poll_voters.entry(poll_id.to_string()).or_default();
                             apply_matrix_poll_response(poll, voters, sender, &answers);
                             Some(poll.clone())
                         } else {
@@ -344,12 +362,17 @@ pub(super) async fn sync_once_inner(
                 if !poll_id.is_empty() {
                     let updated = {
                         let mut s = shared.write().await;
-                        if let Some(poll) = s.polls.get_mut(poll_id) {
+                        s.poll_voters.remove(poll_id);
+                        let res = if let Some(poll) = s.polls.get_mut(poll_id) {
                             poll.ended = true;
                             Some(poll.clone())
                         } else {
                             None
+                        };
+                        if s.polls.len() > 64 {
+                            s.polls.retain(|id, p| id == poll_id || !p.ended);
                         }
+                        res
                     };
                     if let Some(p) = updated {
                         let _ = events_tx.send(MatrixEvent::PollUpdated(Some(p)));

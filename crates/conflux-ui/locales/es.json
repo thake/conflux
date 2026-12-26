@@ -235,5 +235,6 @@
   "prejoin.link_help_tooltip": "Ayuda para encontrar enlaces de reunión",
   "presenter.mode_expanded": "2.º monitor",
   "presenter.mode_minimal": "Mínimo",
-  "presenter.expand_tooltip": "Cambiar entre vista compacta y galería grande para segundo monitor"
+  "presenter.expand_tooltip": "Cambiar entre vista compacta y galería grande para segundo monitor",
+  "chat.everyone": "Todos (Público)"
 }
