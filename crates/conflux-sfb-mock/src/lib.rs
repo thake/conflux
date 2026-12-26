@@ -88,6 +88,8 @@ struct CreateAppRequest {
 struct JoinMeetingBody {
     #[serde(rename = "onlineMeetingUri")]
     online_meeting_uri: String,
+    #[serde(rename = "anonymousDisplayName", default)]
+    anonymous_display_name: Option<String>,
 }
 
 pub struct RunningMockServer {
@@ -419,6 +421,12 @@ async fn join_online_meeting(
         let Some(rec) = sessions.get_mut(&sid) else {
             return StatusCode::NOT_FOUND.into_response();
         };
+        if let Some(ref name) = body.anonymous_display_name {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                rec.display_name = trimmed.to_string();
+            }
+        }
         rec.meeting_uri = body.online_meeting_uri.clone();
         let my_name = rec.display_name.clone();
         rec.events.push(json!({
