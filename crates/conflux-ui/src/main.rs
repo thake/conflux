@@ -64,16 +64,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|w| w[1].clone())
         && !filter.trim().is_empty()
     {
-        // SAFETY: called once on the main thread before spawning GTK/tokio worker tasks.
-        unsafe {
-            std::env::set_var("CONFLUX_UX_FILTER", filter.trim());
-        }
+        conflux_ui::set_ux_filter(Some(filter.trim().to_string()));
     }
     let mut initial_url = None;
     let mut skip_next = false;
+    let mut after_double_dash = false;
     for a in &args {
+        if after_double_dash {
+            initial_url = Some(a.clone());
+            break;
+        }
         if skip_next {
             skip_next = false;
+            continue;
+        }
+        if a == "--" {
+            after_double_dash = true;
             continue;
         }
         if a == "--snapshot-dir" || a == "--ux-filter" {

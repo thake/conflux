@@ -10,6 +10,7 @@ name = "conflux"
 path = "src/main.rs"
 
 [dependencies]
+conflux-common.workspace = true
 conflux-sfb.workspace = true
 conflux-media.workspace = true
 conflux-core.workspace = true
@@ -26,9 +27,9 @@ async-channel = "2"
 
 [dev-dependencies]
 conflux-sfb-mock = { path = "../conflux-sfb-mock" }
-conflux-bbb = { path = "../conflux-bbb" }
-conflux-livekit = { path = "../conflux-livekit" }
-conflux-cms = { path = "../conflux-cms" }
+conflux-bbb = { path = "../conflux-bbb", features = ["mock-server"] }
+conflux-livekit = { path = "../conflux-livekit", features = ["mock-server"] }
+conflux-cms = { path = "../conflux-cms", features = ["mock-server"] }
 
 [package.metadata.deb]
 name = "conflux"

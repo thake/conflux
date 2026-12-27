@@ -57,6 +57,8 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["trace", "cors"] }
+zeroize = { version = "1", features = ["derive"] }
+subtle = "2"
 
 # Industry-standard workspace-wide static analysis (convention over configuration).
 # Inherited by every crate via `[lints] workspace = true`.

@@ -377,6 +377,9 @@ impl WebRtcPeer {
 
     /// Full answering peer constructor supporting TWCC/REMB BWE, simulcast subscription mask,
     /// STUN/TURN corporate-firewall traversal, and frame-level SFrame/Insertable-Streams E2EE.
+    ///
+    /// Enforces cryptographic SHA-256 DTLS certificate fingerprint verification (fails closed if
+    /// the remote SDP lacks a `sha-256` fingerprint).
     #[allow(clippy::too_many_arguments)]
     pub async fn accept_offer_with_ice_and_e2ee(
         offer_sdp: &str,
@@ -387,6 +390,34 @@ impl WebRtcPeer {
         stun_servers: &[SocketAddr],
         turn_servers: &[TurnServerConfig],
         e2ee: Option<crate::e2ee::SharedFrameCryptor>,
+    ) -> Result<(Self, String)> {
+        Self::accept_offer_with_ice_e2ee_and_fallback(
+            offer_sdp,
+            bind_addr,
+            bwe_enabled,
+            quality,
+            sfu_subscribed_mask,
+            stun_servers,
+            turn_servers,
+            e2ee,
+            false,
+        )
+        .await
+    }
+
+    /// Answering peer constructor with an explicit opt-in `allow_non_sha256_dtls_fallback`
+    /// reserved exclusively for legacy mediasoup (`bbb-webrtc-sfu`) offers that omit `sha-256`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_offer_with_ice_e2ee_and_fallback(
+        offer_sdp: &str,
+        bind_addr: SocketAddr,
+        bwe_enabled: bool,
+        quality: Option<Arc<AdaptiveVideoQuality>>,
+        sfu_subscribed_mask: Option<Arc<AtomicU8>>,
+        stun_servers: &[SocketAddr],
+        turn_servers: &[TurnServerConfig],
+        e2ee: Option<crate::e2ee::SharedFrameCryptor>,
+        allow_non_sha256_dtls_fallback: bool,
     ) -> Result<(Self, String)> {
         let socket = UdpSocket::bind(bind_addr)
             .await
@@ -403,15 +434,9 @@ impl WebRtcPeer {
             ))
         });
 
-        // `str0m` 0.26 only verifies `sha-256` DTLS fingerprints; mediasoup (`bbb-webrtc-sfu`)
-        // randomly picks from sha-1/sha-224/sha-256/sha-384/sha-512 per worker restart, so
-        // bypass fingerprint hash verification whenever a remote offer uses any non-sha-256 hash.
-        let has_unsupported_hash = offer_sdp.lines().any(|l| {
-            let t = l.trim();
-            t.starts_with("a=fingerprint:")
-                && !t.to_ascii_lowercase().starts_with("a=fingerprint:sha-256 ")
-        });
-        let mut builder = Rtc::builder().set_fingerprint_verification(!has_unsupported_hash);
+        let (effective_offer, verify_dtls) =
+            sanitize_offer_dtls_fingerprints(offer_sdp, allow_non_sha256_dtls_fallback)?;
+        let mut builder = Rtc::builder().set_fingerprint_verification(verify_dtls);
         if bwe_enabled {
             builder = builder.enable_bwe(Some(Bitrate::bps(u64::from(
                 quality
@@ -458,7 +483,7 @@ impl WebRtcPeer {
             turn_relay = Some(alloc);
         }
 
-        let offer = SdpOffer::from_sdp_string(offer_sdp)
+        let offer = SdpOffer::from_sdp_string(&effective_offer)
             .map_err(|e| MediaError::Pipeline(format!("Invalid WebRTC SDP offer: {e}")))?;
         let answer = rtc
             .sdp_api()
@@ -669,9 +694,62 @@ pub fn normalize_outbound_sdp_origin(sdp: &str) -> String {
     out
 }
 
+/// Sanitizes remote SDP `a=fingerprint:` lines for `str0m` 0.26 (which verifies `sha-256`).
+///
+/// - If any `a=fingerprint:sha-256 ` line is present, strips non-`sha-256` lines and keeps
+///   cryptographic DTLS verification enabled (`verify = true`) so an attacker appending a
+///   secondary non-`sha-256` line can never downgrade verification.
+/// - If no `a=fingerprint:sha-256 ` line is present, fails closed unless the caller explicitly
+///   opted into `allow_non_sha256_fallback` (reserved for BBB 3.0 mediasoup SFU).
+pub(crate) fn sanitize_offer_dtls_fingerprints(
+    offer_sdp: &str,
+    allow_non_sha256_fallback: bool,
+) -> Result<(String, bool)> {
+    let mut has_any_fp = false;
+    let mut has_sha256 = false;
+    let mut has_non_sha256 = false;
+    for l in offer_sdp.lines() {
+        let t = l.trim();
+        if t.starts_with("a=fingerprint:") {
+            has_any_fp = true;
+            if t.to_ascii_lowercase().starts_with("a=fingerprint:sha-256 ") {
+                has_sha256 = true;
+            } else {
+                has_non_sha256 = true;
+            }
+        }
+    }
+    if !has_any_fp || !has_non_sha256 {
+        return Ok((offer_sdp.to_string(), true));
+    }
+    if has_sha256 {
+        let mut filtered = String::with_capacity(offer_sdp.len());
+        for line in offer_sdp.split_inclusive('\n') {
+            let t = line.trim();
+            if t.starts_with("a=fingerprint:")
+                && !t.to_ascii_lowercase().starts_with("a=fingerprint:sha-256 ")
+            {
+                continue;
+            }
+            filtered.push_str(line);
+        }
+        return Ok((filtered, true));
+    }
+    if !allow_non_sha256_fallback {
+        return Err(MediaError::Pipeline(
+            "Remote SDP lacks a sha-256 DTLS fingerprint; refusing unverified DTLS handshake"
+                .into(),
+        ));
+    }
+    tracing::warn!(
+        "Remote BBB 3.0 SFU SDP advertises only non-sha-256 DTLS fingerprint; bypassing str0m 0.26 fingerprint check"
+    );
+    Ok((offer_sdp.to_string(), false))
+}
+
 #[cfg(test)]
 mod origin_tests {
-    use super::normalize_outbound_sdp_origin;
+    use super::{normalize_outbound_sdp_origin, sanitize_offer_dtls_fingerprints};
 
     #[test]
     fn rewrites_str0m_origin_and_unspecified_ip_to_chrome_rfc8829_origin() {
@@ -679,5 +757,23 @@ mod origin_tests {
         let norm = normalize_outbound_sdp_origin(raw);
         assert_eq!(norm, "v=0\r\no=- 4294967295 2 IN IP4 127.0.0.1\r\ns=-\r\n");
         assert!(!norm.contains("str0m"));
+    }
+
+    #[test]
+    fn dtls_fingerprint_sanitizer_preserves_verification_and_fails_closed() {
+        // Appending a second non-sha-256 fingerprint must strip it and KEEP verification enabled!
+        let dual = "v=0\r\na=fingerprint:sha-256 AA:BB\r\na=fingerprint:sha-384 CC:DD\r\n";
+        let (clean, verify) = sanitize_offer_dtls_fingerprints(dual, false).unwrap();
+        assert!(verify);
+        assert!(clean.contains("sha-256 AA:BB"));
+        assert!(!clean.contains("sha-384"));
+
+        // Non-sha-256-only offer fails closed by default (Jitsi/LiveKit/Matrix/CMS)
+        let sha384_only = "v=0\r\na=fingerprint:sha-384 CC:DD\r\n";
+        assert!(sanitize_offer_dtls_fingerprints(sha384_only, false).is_err());
+
+        // Explicit BBB 3.0 SFU fallback allows sha-384-only offer with verify=false
+        let (_, verify_bbb) = sanitize_offer_dtls_fingerprints(sha384_only, true).unwrap();
+        assert!(!verify_bbb);
     }
 }

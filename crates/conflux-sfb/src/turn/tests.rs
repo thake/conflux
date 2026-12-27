@@ -112,11 +112,12 @@ async fn allocate_turn_udp_and_bridge_forwards_srtp_packets() {
         let req2 = parse_stun_message(&buf[..n2]).unwrap();
         assert!(req2.attrs.iter().any(|(t, _)| *t == ATTR_MESSAGE_INTEGRITY));
         let relayed: SocketAddr = "198.51.100.10:55000".parse().unwrap();
+        let key = turn_long_term_key("guest", "communicationsserver", "pass");
         let resp2 = build_stun_message(
             MSG_ALLOCATE_SUCCESS,
             req2.tx_id,
             &[(ATTR_XOR_RELAYED_ADDRESS, encode_xor_address(relayed))],
-            None,
+            Some((&key, false)),
         );
         server_sock.send_to(&resp2, src2).await.unwrap();
 

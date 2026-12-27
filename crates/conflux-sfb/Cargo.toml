@@ -27,6 +27,8 @@ crc32fast = "1"
 aes = "0.8"
 ctr = "0.9"
 data-url = "0.3"
+zeroize.workspace = true
+subtle.workspace = true
 
 [lints]
 workspace = true

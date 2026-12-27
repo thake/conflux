@@ -91,6 +91,8 @@ pub(crate) struct AppContext {
     pub(crate) can_assign_presenter: Rc<Cell<bool>>,
     pub(crate) can_whiteboard_draw: Rc<Cell<bool>>,
     pub(crate) can_breakout_control: Rc<Cell<bool>>,
+    pub(crate) can_screenshare: Rc<Cell<bool>>,
+    pub(crate) main_session_scope: Rc<RefCell<Option<(String, String)>>>,
     pub(crate) active_slide_for_draw: Rc<RefCell<Option<conflux_core::PresentationSlide>>>,
     pub(crate) wb_color_idx: Rc<Cell<usize>>,
     pub(crate) reaction_toast_gen: Rc<Cell<u64>>,
@@ -265,6 +267,7 @@ impl AppContext {
                 && !popped
                 && self.active_slide_for_draw.borrow().is_some(),
         );
+        self.can_screenshare.set(caps.screenshare);
         if !caps.screenshare {
             let _ = self.stop_local_screen_share();
         }
@@ -425,6 +428,8 @@ impl AppContext {
         self.can_assign_presenter.set(false);
         self.can_whiteboard_draw.set(false);
         self.can_breakout_control.set(false);
+        self.can_screenshare.set(true);
+        *self.main_session_scope.borrow_mut() = None;
         sync_chat_recipient_dropdown(
             &self.meeting.chat_recipient_dropdown,
             &self.chat_recipients,

@@ -18,9 +18,25 @@ pub(crate) use media_e2e::spawn_media_e2e_test;
 pub(crate) use self_test::spawn_self_test;
 pub(crate) use ux_regression::spawn_ux_regression_test;
 
+static UX_FILTER_OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+
+/// Configures the `--ux-filter` substring without mutating process environment variables.
+pub fn set_ux_filter(filter: Option<String>) {
+    let cleaned = filter
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let _ = UX_FILTER_OVERRIDE.set(cleaned);
+}
+
 /// Returns `true` if the UX regression case `case_id` should run under the active
 /// `CONFLUX_UX_FILTER` / `--ux-filter` setting (case-insensitive substring match).
 pub(crate) fn ux_should_run(case_id: &str) -> bool {
+    if let Some(override_filter) = UX_FILTER_OVERRIDE.get() {
+        return match override_filter {
+            None => true,
+            Some(f) => case_id.to_ascii_lowercase().contains(f),
+        };
+    }
     static FILTER: OnceLock<Option<String>> = OnceLock::new();
     let filter = FILTER.get_or_init(|| {
         std::env::var("CONFLUX_UX_FILTER")

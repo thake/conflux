@@ -460,7 +460,57 @@ pub fn matches_room_query(query: &str, name: &str, url: &str, tags: &[String]) -
 /// and fragment secrets (`jwt`, `e2ee`, `passphrase`, `access_token`, `sessionToken`,
 /// `checksum`, `password`, `passcode`, `token`, `secret`, `key`, `pwd`, `pin`) from a URL
 /// before logging or persisting.
+fn decode_percent_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn filter_query_pairs(qs: &str, depth: u8) -> Vec<String> {
+    qs.split('&')
+        .filter_map(|pair| {
+            let (raw_key, raw_val) = match pair.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (pair, None),
+            };
+            let decoded_key = decode_percent_key(raw_key);
+            if conflux_core::protocol::is_sensitive_url_key(&decoded_key) {
+                return None;
+            }
+            if depth < 2
+                && decoded_key.eq_ignore_ascii_case("url")
+                && let Some(val) = raw_val
+            {
+                let decoded_val = decode_percent_key(val);
+                let redacted_nested = redact_url_secrets_inner(&decoded_val, depth + 1);
+                if redacted_nested != decoded_val {
+                    return Some(format!("{raw_key}={redacted_nested}"));
+                }
+            }
+            Some(pair.to_string())
+        })
+        .collect()
+}
+
 pub fn redact_url_secrets(raw: &str) -> String {
+    redact_url_secrets_inner(raw, 0)
+}
+
+fn redact_url_secrets_inner(raw: &str, depth: u8) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -490,13 +540,7 @@ pub fn redact_url_secrets(raw: &str) -> String {
 
     let mut out = base;
     if let Some(q) = query {
-        let kept: Vec<&str> = q
-            .split('&')
-            .filter(|pair| {
-                let key = pair.split('=').next().unwrap_or("");
-                !conflux_core::protocol::is_sensitive_url_key(key)
-            })
-            .collect();
+        let kept = filter_query_pairs(q, depth);
         if !kept.is_empty() {
             out.push('?');
             out.push_str(&kept.join("&"));
@@ -504,26 +548,14 @@ pub fn redact_url_secrets(raw: &str) -> String {
     }
     if let Some(frag) = fragment {
         let cleaned_frag = if let Some((prefix, qs)) = frag.split_once('?') {
-            let kept: Vec<&str> = qs
-                .split('&')
-                .filter(|pair| {
-                    let key = pair.split('=').next().unwrap_or("");
-                    !conflux_core::protocol::is_sensitive_url_key(key)
-                })
-                .collect();
+            let kept = filter_query_pairs(qs, depth);
             if kept.is_empty() {
                 prefix.to_string()
             } else {
                 format!("{prefix}?{}", kept.join("&"))
             }
         } else if frag.contains('=') {
-            frag.split('&')
-                .filter(|pair| {
-                    let key = pair.split('=').next().unwrap_or("");
-                    !conflux_core::protocol::is_sensitive_url_key(key)
-                })
-                .collect::<Vec<_>>()
-                .join("&")
+            filter_query_pairs(frag, depth).join("&")
         } else {
             frag.to_string()
         };
@@ -735,5 +767,24 @@ mod tests {
         );
         assert!(s.delete_saved_room(&saved.id));
         assert!(s.saved_rooms.is_empty());
+    }
+
+    #[test]
+    fn redacts_access_code_percent_encoded_keys_and_nested_lync15_urls() {
+        assert_eq!(
+            redact_url_secrets("https://bbb.example.org/b/room?access_code=9999&keep=1"),
+            "https://bbb.example.org/b/room?keep=1"
+        );
+        assert_eq!(
+            redact_url_secrets("https://bbb.example.org/b/room?%70asscode=1234&keep=1"),
+            "https://bbb.example.org/b/room?keep=1"
+        );
+        let nested =
+            "lync15:confjoin?url=https%3A%2F%2Fmeet.example.org%2Froom%3Fpasscode%3Dsecret%26x%3D1";
+        let cleaned = redact_url_secrets(nested);
+        assert!(
+            !cleaned.contains("secret"),
+            "nested secret leaked: {cleaned}"
+        );
     }
 }

@@ -8,28 +8,40 @@ use ctr::Ctr128BE;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha1::Sha1;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+use zeroize::Zeroize;
 
 use crate::error::{Result, SfbError};
 use crate::media_negotiation::SrtpKeyMaterial;
 use crate::stun::{
     ATTR_ICE_CONTROLLING, ATTR_PRIORITY, ATTR_USE_CANDIDATE, ATTR_USERNAME,
     ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST, MSG_BINDING_SUCCESS, build_stun_message,
-    decode_xor_address, encode_xor_address, parse_stun_message,
+    decode_xor_address, encode_xor_address, parse_stun_message, verify_stun_integrity,
 };
 
 type Aes128Ctr = Ctr128BE<Aes128>;
 type HmacSha1 = Hmac<Sha1>;
 
 const SRTP_AUTH_TAG_LEN: usize = 10;
+const MAX_SRTP_TX_PACKETS: u64 = 1u64 << 31;
+const MAX_TRACKED_RX_SSRCS: usize = 16;
 pub const XDATA_PAYLOAD_TYPE: u8 = 127;
+
+#[derive(Clone, Copy)]
+struct SsrcReplayState {
+    max_seq: u16,
+    roc: u32,
+    replay_mask: u64,
+}
 
 /// Derived RFC 3711 session keys for `AES_CM_128_HMAC_SHA1_80`.
 #[derive(Clone)]
@@ -43,11 +55,15 @@ pub struct SrtpSession {
     tx_seq: u16,
     tx_roc: u32,
     tx_ts: u32,
-    rx_ssrc: Option<u32>,
-    rx_max_seq: u16,
-    rx_roc: u32,
-    rx_initialized: bool,
-    rx_replay_mask: u64,
+    tx_packets: u64,
+    rx_ssrcs: HashMap<u32, SsrcReplayState>,
+}
+
+impl Drop for SrtpSession {
+    fn drop(&mut self) {
+        self.enc_key.zeroize();
+        self.salt.zeroize();
+    }
 }
 
 impl SrtpSession {
@@ -61,11 +77,12 @@ impl SrtpSession {
             .try_into()
             .expect("SRTP master salt is 14 bytes");
         let enc_key = derive_key_16(&master_key, &master_salt, 0x00);
-        let auth_key = derive_key_20(&master_key, &master_salt, 0x01);
+        let mut auth_key = derive_key_20(&master_key, &master_salt, 0x01);
         let salt = derive_key_14(&master_key, &master_salt, 0x02);
         let mut ssrc_bytes = [0u8; 4];
         rand::rng().fill_bytes(&mut ssrc_bytes);
         let hmac_template = HmacSha1::new_from_slice(&auth_key).expect("HMAC-SHA1 key");
+        auth_key.zeroize();
         Self {
             enc_key,
             hmac_template,
@@ -76,16 +93,21 @@ impl SrtpSession {
             tx_seq: 1,
             tx_roc: 0,
             tx_ts: 0,
-            rx_ssrc: None,
-            rx_max_seq: 0,
-            rx_roc: 0,
-            rx_initialized: false,
-            rx_replay_mask: 0,
+            tx_packets: 0,
+            rx_ssrcs: HashMap::new(),
         }
     }
 
-    /// Encrypts an `x-data` payload into a complete RFC 3711 SRTP packet (`PT=127`).
-    pub fn encrypt_xdata(&mut self, payload: &[u8]) -> Vec<u8> {
+    /// Encrypts an `x-data` payload into a complete RFC 3711 SRTP packet (`PT=127`),
+    /// enforcing the SDP-advertised `2^31` packet master-key lifetime.
+    pub fn try_encrypt_xdata(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
+        if self.tx_packets >= MAX_SRTP_TX_PACKETS {
+            return Err(SfbError::MediaNegotiation(
+                "SRTP master key packet lifetime (2^31) exhausted; refusing to reuse AES-CTR counter"
+                    .into(),
+            ));
+        }
+        self.tx_packets += 1;
         let seq = self.tx_seq;
         let roc = self.tx_roc;
         let ts = self.tx_ts;
@@ -119,7 +141,13 @@ impl SrtpSession {
             pkt.push(self.mki_value);
         }
         pkt.extend_from_slice(&tag);
-        pkt
+        Ok(pkt)
+    }
+
+    /// Encrypts an `x-data` payload into a complete RFC 3711 SRTP packet (`PT=127`).
+    pub fn encrypt_xdata(&mut self, payload: &[u8]) -> Vec<u8> {
+        self.try_encrypt_xdata(payload)
+            .expect("SRTP master key lifetime exhausted")
     }
 
     /// Decrypts and authenticates an incoming SRTP packet.
@@ -168,16 +196,13 @@ impl SrtpSession {
             ));
         }
 
-        // Estimate candidate ROC without mutating receiver state before HMAC authentication succeeds.
-        let is_new_ssrc = !self.rx_initialized || self.rx_ssrc != Some(ssrc);
-        let est_roc = if is_new_ssrc {
-            0
-        } else if self.rx_max_seq > 0xC000 && seq < 0x4000 {
-            self.rx_roc.wrapping_add(1)
-        } else if self.rx_max_seq < 0x4000 && seq > 0xC000 {
-            if self.rx_roc > 0 { self.rx_roc - 1 } else { 0 }
-        } else {
-            self.rx_roc
+        // Estimate candidate ROC per SSRC (RFC 3711 §3.2.1) without mutating state before HMAC auth.
+        let prev_state = self.rx_ssrcs.get(&ssrc).copied();
+        let est_roc = match prev_state {
+            None => 0,
+            Some(st) if st.max_seq > 0xC000 && seq < 0x4000 => st.roc.wrapping_add(1),
+            Some(st) if st.max_seq < 0x4000 && seq > 0xC000 => st.roc.saturating_sub(1),
+            Some(st) => st.roc,
         };
 
         // Verify HMAC-SHA1-80 with configured MKI length, falling back to alternate MKI (0 vs 1)
@@ -187,7 +212,7 @@ impl SrtpSession {
             if pkt.len() >= hdr_len + candidate_mki + SRTP_AUTH_TAG_LEN {
                 let auth_end = pkt.len() - SRTP_AUTH_TAG_LEN - candidate_mki;
                 let expected = compute_auth_tag(&self.hmac_template, &pkt[..auth_end], est_roc);
-                if constant_time_eq(&expected, recv_tag) {
+                if bool::from(expected.as_slice().ct_eq(recv_tag)) {
                     matched_mki = Some(candidate_mki);
                     break;
                 }
@@ -200,33 +225,45 @@ impl SrtpSession {
             ))
         })?;
 
-        // Check & update 64-packet sliding replay window (RFC 3711 §3.3.2) after auth succeeds
+        // Check & update per-SSRC 64-packet sliding replay window (RFC 3711 §3.3.2) after auth succeeds
         let pkt_idx = ((est_roc as u64) << 16) | (seq as u64);
-        if is_new_ssrc {
-            self.rx_ssrc = Some(ssrc);
-            self.rx_roc = est_roc;
-            self.rx_max_seq = seq;
-            self.rx_initialized = true;
-            self.rx_replay_mask = 1;
-        } else {
-            let max_idx = ((self.rx_roc as u64) << 16) | (self.rx_max_seq as u64);
-            if pkt_idx > max_idx {
-                let delta = pkt_idx - max_idx;
-                self.rx_replay_mask = if delta >= 64 {
-                    1
-                } else {
-                    (self.rx_replay_mask << delta) | 1
-                };
-                self.rx_roc = est_roc;
-                self.rx_max_seq = seq;
-            } else {
-                let delta = max_idx - pkt_idx;
-                if delta >= 64 || (self.rx_replay_mask & (1u64 << delta)) != 0 {
-                    return Err(SfbError::MediaNegotiation(format!(
-                        "SRTP replay detected (seq={seq}, ssrc={ssrc:#x})"
-                    )));
+        match prev_state {
+            None => {
+                if self.rx_ssrcs.len() >= MAX_TRACKED_RX_SSRCS
+                    && let Some(&evict_ssrc) = self.rx_ssrcs.keys().next()
+                {
+                    self.rx_ssrcs.remove(&evict_ssrc);
                 }
-                self.rx_replay_mask |= 1u64 << delta;
+                self.rx_ssrcs.insert(
+                    ssrc,
+                    SsrcReplayState {
+                        max_seq: seq,
+                        roc: est_roc,
+                        replay_mask: 1,
+                    },
+                );
+            }
+            Some(mut st) => {
+                let max_idx = ((st.roc as u64) << 16) | (st.max_seq as u64);
+                if pkt_idx > max_idx {
+                    let delta = pkt_idx - max_idx;
+                    st.replay_mask = if delta >= 64 {
+                        1
+                    } else {
+                        (st.replay_mask << delta) | 1
+                    };
+                    st.roc = est_roc;
+                    st.max_seq = seq;
+                } else {
+                    let delta = max_idx - pkt_idx;
+                    if delta >= 64 || (st.replay_mask & (1u64 << delta)) != 0 {
+                        return Err(SfbError::MediaNegotiation(format!(
+                            "SRTP replay detected (seq={seq}, ssrc={ssrc:#x})"
+                        )));
+                    }
+                    st.replay_mask |= 1u64 << delta;
+                }
+                self.rx_ssrcs.insert(ssrc, st);
             }
         }
 
@@ -306,17 +343,6 @@ fn compute_auth_tag(
     let mut tag = [0u8; SRTP_AUTH_TAG_LEN];
     tag.copy_from_slice(&digest[..SRTP_AUTH_TAG_LEN]);
     tag
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// Active bidirectional `x-data` (`PT=127`) byte stream over ICE-TCP + RFC 4571 SRTP.
@@ -437,7 +463,9 @@ pub async fn connect_appsharing_xdata(
         let mut tie_breaker = [0u8; 8];
         rand::rng().fill_bytes(&mut tie_breaker);
         let username_req = format!("{remote_ufrag}:{local_ufrag}");
+        let expected_in_prefix = format!("{local_ufrag}:");
         let mut stun_attempts = 0u32;
+        let mut pending_txs: VecDeque<[u8; 12]> = VecDeque::with_capacity(16);
 
         loop {
             tokio::select! {
@@ -447,6 +475,10 @@ pub async fn connect_appsharing_xdata(
                     if !connected || stun_attempts.is_multiple_of(20) {
                         let mut tx_id = [0u8; 12];
                         rand::rng().fill_bytes(&mut tx_id);
+                        if pending_txs.len() >= 16 {
+                            pending_txs.pop_front();
+                        }
+                        pending_txs.push_back(tx_id);
                         let attrs = vec![
                             (ATTR_USERNAME, username_req.as_bytes().to_vec()),
                             (ATTR_PRIORITY, 1684797439u32.to_be_bytes().to_vec()),
@@ -468,7 +500,10 @@ pub async fn connect_appsharing_xdata(
                     };
                     // Chunk outgoing RDP bytes into <= 1200-byte SRTP x-data packets
                     for chunk in plain.chunks(1200) {
-                        let srtp = srtp_tx.encrypt_xdata(chunk);
+                        let Ok(srtp) = srtp_tx.try_encrypt_xdata(chunk) else {
+                            warn!("SRTP master key lifetime exhausted on AppSharing TX; closing stream");
+                            return;
+                        };
                         if wire_tx.send(srtp).await.is_err() {
                             break;
                         }
@@ -486,6 +521,16 @@ pub async fn connect_appsharing_xdata(
                         if let Some(msg) = parse_stun_message(&payload) {
                             match msg.msg_type {
                                 MSG_BINDING_SUCCESS => {
+                                    if !pending_txs.contains(&msg.tx_id)
+                                        || !verify_stun_integrity(
+                                            &payload,
+                                            remote_pwd.as_bytes(),
+                                            false,
+                                        )
+                                    {
+                                        warn!(%remote_tcp_peer, "Ignoring unauthenticated or mismatched AppSharing STUN Binding Success");
+                                        continue;
+                                    }
                                     if let Some(xor_val) = msg.attr_bytes(ATTR_XOR_MAPPED_ADDRESS)
                                         && let Some(mapped) = decode_xor_address(&xor_val)
                                         && let Ok(mut g) = prflx_slot.lock()
@@ -498,6 +543,19 @@ pub async fn connect_appsharing_xdata(
                                     }
                                 }
                                 MSG_BINDING_REQUEST => {
+                                    let user_ok = msg
+                                        .attr_string(ATTR_USERNAME)
+                                        .is_some_and(|u| u.starts_with(&expected_in_prefix));
+                                    if !user_ok
+                                        || !verify_stun_integrity(
+                                            &payload,
+                                            local_pwd.as_bytes(),
+                                            false,
+                                        )
+                                    {
+                                        warn!(%remote_tcp_peer, "Ignoring unauthenticated inbound AppSharing STUN Binding Request");
+                                        continue;
+                                    }
                                     let xaddr = encode_xor_address(remote_tcp_peer);
                                     let resp = build_stun_message(
                                         MSG_BINDING_SUCCESS,
@@ -615,7 +673,10 @@ pub async fn accept_appsharing_xdata(
                         break;
                     };
                     for chunk in plain.chunks(1200) {
-                        let srtp_pkt = srtp_tx.encrypt_xdata(chunk);
+                        let Ok(srtp_pkt) = srtp_tx.try_encrypt_xdata(chunk) else {
+                            warn!("SRTP master key lifetime exhausted on AppSharing accept TX; closing stream");
+                            return;
+                        };
                         if wire_tx.send(srtp_pkt).await.is_err() {
                             break;
                         }
@@ -633,6 +694,10 @@ pub async fn accept_appsharing_xdata(
                         if let Some(msg) = parse_stun_message(&payload)
                             && msg.msg_type == MSG_BINDING_REQUEST
                         {
+                            if !verify_stun_integrity(&payload, local_pwd.as_bytes(), false) {
+                                warn!(%remote_tcp_peer, "Ignoring unauthenticated inbound AppSharing STUN Binding Request");
+                                continue;
+                            }
                             let xaddr = encode_xor_address(remote_tcp_peer);
                             let resp = build_stun_message(
                                 MSG_BINDING_SUCCESS,
@@ -755,24 +820,15 @@ mod tests {
                 let mut frame = vec![0u8; flen];
                 sock.read_exact(&mut frame).await.unwrap();
 
-                // STUN Binding Request -> respond with STUN Binding Success + XOR-MAPPED-ADDRESS
+                // STUN Binding Request -> respond with authenticated STUN Binding Success + XOR-MAPPED-ADDRESS
                 if flen >= 20 && frame[0] == 0x00 && frame[1] == 0x01 {
-                    let tx_id = &frame[8..20];
-                    let mut resp = vec![0u8; 20];
-                    resp[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
-                    resp[4..8].copy_from_slice(&0x2112A442u32.to_be_bytes());
-                    resp[8..20].copy_from_slice(tx_id);
-                    // XOR-MAPPED-ADDRESS (0x0020)
-                    let port_xor = client_addr.port() ^ 0x2112;
-                    let ip_xor = u32::from_be_bytes([127, 0, 0, 1]) ^ 0x2112A442;
-                    resp.extend_from_slice(&0x0020u16.to_be_bytes());
-                    resp.extend_from_slice(&8u16.to_be_bytes());
-                    resp.push(0);
-                    resp.push(1); // IPv4
-                    resp.extend_from_slice(&port_xor.to_be_bytes());
-                    resp.extend_from_slice(&ip_xor.to_be_bytes());
-                    let attr_len = (resp.len() - 20) as u16;
-                    resp[2..4].copy_from_slice(&attr_len.to_be_bytes());
+                    let req = parse_stun_message(&frame).unwrap();
+                    let resp = build_stun_message(
+                        MSG_BINDING_SUCCESS,
+                        req.tx_id,
+                        &[(ATTR_XOR_MAPPED_ADDRESS, encode_xor_address(client_addr))],
+                        Some((b"remotepwd123456789012345", false)),
+                    );
 
                     let mut framed = (resp.len() as u16).to_be_bytes().to_vec();
                     framed.extend_from_slice(&resp);
@@ -847,5 +903,18 @@ mod tests {
 
         // Legitimate packet 2 must still decrypt cleanly!
         assert_eq!(rx.decrypt_rtp(&pkt2).unwrap().unwrap().1, b"frame-2");
+
+        // Alternating SSRCs under the same master key must NOT reset the first SSRC's replay window!
+        let mut tx_b = SrtpSession::new(&km, 1, 1);
+        let pkt_b1 = tx_b.encrypt_xdata(b"peer-b-1");
+        assert_eq!(rx.decrypt_rtp(&pkt_b1).unwrap().unwrap().1, b"peer-b-1");
+        assert!(
+            rx.decrypt_rtp(&pkt1).is_err(),
+            "SSRC switch must never reset prior SSRC replay window (RFC 3711 §3.2.1)"
+        );
+
+        // Master key packet lifetime (2^31) must fail closed
+        tx.tx_packets = MAX_SRTP_TX_PACKETS;
+        assert!(tx.try_encrypt_xdata(b"over-limit").is_err());
     }
 }

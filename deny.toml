@@ -7,7 +7,7 @@ all-features = true
 
 [advisories]
 version = 2
-yanked = "warn"
+yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; also required transitively by livekit-protocol -> pbjson-types with no upstream replacement yet" },
 ]
@@ -40,6 +40,9 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
+deny = [
+    { name = "native-tls", reason = "Conflux standardizes on rustls + ring for HTTP/WS/TURN TLS" },
+]
 
 [sources]
 unknown-registry = "deny"

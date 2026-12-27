@@ -19,6 +19,7 @@
 
 pub mod client;
 pub mod error;
+#[cfg(any(test, feature = "mock-server"))]
 pub mod mock_server;
 pub mod url;
 
@@ -30,5 +31,6 @@ pub use client::{
     encode_livekit_user_packet,
 };
 pub use error::{LiveKitError, Result};
+#[cfg(any(test, feature = "mock-server"))]
 pub use mock_server::{LiveKitMockConfig, LiveKitMockServer, start_livekit_mock_server};
 pub use url::LiveKitMeetingUrl;

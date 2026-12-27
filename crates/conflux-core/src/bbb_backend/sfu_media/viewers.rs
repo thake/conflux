@@ -293,7 +293,7 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                             match sfu.start_screenshare_viewer(&params).await {
                                 Ok(offer_sdp) => {
                                     let clean_offer = sanitize_sfu_sdp(&offer_sdp, "0");
-                                    match WebRtcPeer::accept_offer_with_ice_and_e2ee(
+                                    match WebRtcPeer::accept_offer_with_ice_e2ee_and_fallback(
                                         &clean_offer,
                                         bind_addr,
                                         false,
@@ -302,6 +302,7 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                                         &[],
                                         &turn_c,
                                         None,
+                                        true,
                                     )
                                     .await
                                     {
@@ -582,16 +583,18 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                                 }
                             };
                             let clean_offer = sanitize_sfu_sdp(&offer_sdp, "0");
-                            let (peer, ans_sdp) = match WebRtcPeer::accept_offer_with_ice_and_e2ee(
-                                &clean_offer,
-                                bind_addr,
-                                false,
-                                None,
-                                None,
-                                &[],
-                                &turn_c,
-                                None,
-                            )
+                            let (peer, ans_sdp) =
+                                match WebRtcPeer::accept_offer_with_ice_e2ee_and_fallback(
+                                    &clean_offer,
+                                    bind_addr,
+                                    false,
+                                    None,
+                                    None,
+                                    &[],
+                                    &turn_c,
+                                    None,
+                                    true,
+                                )
                             .await
                             {
                                 Ok(pair) => pair,

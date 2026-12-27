@@ -5,6 +5,7 @@ use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use sha2::Sha256;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use subtle::ConstantTimeEq;
 
 type HmacSha1 = Hmac<Sha1>;
 type HmacSha256 = Hmac<Sha256>;
@@ -80,21 +81,22 @@ pub fn build_stun_message(
 
     let mut msg = Vec::with_capacity(20 + body.len() + 48);
     msg.extend_from_slice(&msg_type.to_be_bytes());
-    msg.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    let body_len_u16 = u16::try_from(body.len()).unwrap_or(u16::MAX);
+    msg.extend_from_slice(&body_len_u16.to_be_bytes());
     msg.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
     msg.extend_from_slice(&tx_id);
     msg.extend_from_slice(&body);
 
     if let Some((key, use_sha256)) = integrity {
         if use_sha256 {
-            let len_with_mi = (body.len() + 36) as u16;
+            let len_with_mi = u16::try_from(body.len() + 36).unwrap_or(u16::MAX);
             msg[2..4].copy_from_slice(&len_with_mi.to_be_bytes());
             let mut mac = HmacSha256::new_from_slice(key).expect("HMAC-SHA256 key");
             mac.update(&msg);
             let digest = mac.finalize().into_bytes();
             append_attr(&mut msg, ATTR_MESSAGE_INTEGRITY, &digest);
         } else {
-            let len_with_mi = (body.len() + 24) as u16;
+            let len_with_mi = u16::try_from(body.len() + 24).unwrap_or(u16::MAX);
             msg[2..4].copy_from_slice(&len_with_mi.to_be_bytes());
             let mut mac = HmacSha1::new_from_slice(key).expect("HMAC-SHA1 key");
             mac.update(&msg);
@@ -102,13 +104,68 @@ pub fn build_stun_message(
             append_attr(&mut msg, ATTR_MESSAGE_INTEGRITY, &digest);
         }
 
-        let len_with_fp = (msg.len() - 20 + 8) as u16;
+        let len_with_fp = u16::try_from(msg.len() - 20 + 8).unwrap_or(u16::MAX);
         msg[2..4].copy_from_slice(&len_with_fp.to_be_bytes());
         let crc = crc32fast::hash(&msg) ^ 0x5354_554e;
         append_attr(&mut msg, ATTR_FINGERPRINT, &crc.to_be_bytes());
     }
 
     msg
+}
+
+/// Cryptographically verifies a STUN `MESSAGE-INTEGRITY` attribute (RFC 5389 §15.4) using
+/// constant-time MAC comparison. Returns `false` if the attribute is missing, malformed, or
+/// fails HMAC verification.
+pub fn verify_stun_integrity(raw_packet: &[u8], key: &[u8], use_sha256: bool) -> bool {
+    if raw_packet.len() < 20 {
+        return false;
+    }
+    let msg_len = u16::from_be_bytes([raw_packet[2], raw_packet[3]]) as usize;
+    let cookie = u32::from_be_bytes([raw_packet[4], raw_packet[5], raw_packet[6], raw_packet[7]]);
+    if cookie != STUN_MAGIC_COOKIE || raw_packet.len() < 20 + msg_len {
+        return false;
+    }
+    let end = 20 + msg_len;
+    let mut pos = 20usize;
+    let expected_val_len = if use_sha256 { 32 } else { 20 };
+    while pos + 4 <= end {
+        let attr_start = pos;
+        let t = u16::from_be_bytes([raw_packet[pos], raw_packet[pos + 1]]);
+        let l = u16::from_be_bytes([raw_packet[pos + 2], raw_packet[pos + 3]]) as usize;
+        pos += 4;
+        if pos + l > end {
+            return false;
+        }
+        if t == ATTR_MESSAGE_INTEGRITY {
+            if l != expected_val_len {
+                return false;
+            }
+            let recv_mac = &raw_packet[pos..pos + l];
+            let Ok(len_up_to_mi) = u16::try_from((attr_start - 20) + 4 + expected_val_len) else {
+                return false;
+            };
+            let mut prefix = raw_packet[..attr_start].to_vec();
+            prefix[2..4].copy_from_slice(&len_up_to_mi.to_be_bytes());
+            return if use_sha256 {
+                let Ok(mut mac) = HmacSha256::new_from_slice(key) else {
+                    return false;
+                };
+                mac.update(&prefix);
+                let expected = mac.finalize().into_bytes();
+                bool::from(expected.as_slice().ct_eq(recv_mac))
+            } else {
+                let Ok(mut mac) = HmacSha1::new_from_slice(key) else {
+                    return false;
+                };
+                mac.update(&prefix);
+                let expected = mac.finalize().into_bytes();
+                bool::from(expected.as_slice().ct_eq(recv_mac))
+            };
+        }
+        let pad = (4 - (l % 4)) % 4;
+        pos += l + pad;
+    }
+    false
 }
 
 pub fn parse_stun_message(buf: &[u8]) -> Option<ParsedStunMessage> {

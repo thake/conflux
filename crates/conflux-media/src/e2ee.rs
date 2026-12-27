@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Default LiveKit / SFrame PBKDF2 salt for shared-passphrase E2EE rooms.
 pub const LIVEKIT_E2EE_SALT: &[u8] = b"LKFrameEncryptionKey";
@@ -45,7 +46,7 @@ impl KeyType for Aes128KeyLen {
 
 /// Media codec framing hint used to determine how many leading payload bytes stay unencrypted
 /// for SFU routing and whether H.264 Annex-B start-code emulation prevention is applied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum E2eeMediaCodec {
     Opus,
     Vp8,
@@ -66,7 +67,7 @@ impl From<VideoCodec> for E2eeMediaCodec {
 }
 
 /// Raw 128-bit frame encryption key material supporting HKDF-SHA256 ratcheting.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct E2eeKeyMaterial {
     raw: [u8; AES128_KEY_LEN],
 }
@@ -132,6 +133,46 @@ struct KeySlot {
     aead: LessSafeKey,
 }
 
+const MAX_REPLAY_STREAMS: usize = 256;
+
+/// 128-frame sliding replay window keyed by `(key_index, codec, stream_salt)` to block
+/// SFrame replay attacks by an untrusted SFU while tolerating UDP reordering.
+#[derive(Debug, Clone)]
+struct SFrameReplayWindow {
+    max_counter: u32,
+    mask: u128,
+}
+
+impl SFrameReplayWindow {
+    fn new(counter: u32) -> Self {
+        Self {
+            max_counter: counter,
+            mask: 1,
+        }
+    }
+
+    /// Returns `true` if `counter` is fresh and records it; returns `false` on replay/too-old.
+    fn check_and_record(&mut self, counter: u32) -> bool {
+        if counter > self.max_counter {
+            let delta = counter - self.max_counter;
+            self.mask = if delta >= 128 {
+                1
+            } else {
+                (self.mask << delta) | 1
+            };
+            self.max_counter = counter;
+            true
+        } else {
+            let delta = self.max_counter - counter;
+            if delta >= 128 || (self.mask & (1u128 << delta)) != 0 {
+                return false;
+            }
+            self.mask |= 1u128 << delta;
+            true
+        }
+    }
+}
+
 /// Thread-safe WebRTC Insertable Streams / SFrame frame cryptor shared across a peer's
 /// outbound and inbound media paths.
 pub struct FrameCryptor {
@@ -142,7 +183,13 @@ pub struct FrameCryptor {
     encrypted_frames: AtomicU64,
     decrypted_frames: AtomicU64,
     decrypt_failures: AtomicU64,
+    /// Outbound active key isolated from inbound RX key-ring pruning so remote packets
+    /// can never evict the local sender's key.
+    tx_key: RwLock<Option<(u8, KeySlot)>>,
+    /// Inbound decryption key ring (bounded to `MAX_KEY_RING_SIZE`).
     keys: RwLock<HashMap<u8, KeySlot>>,
+    /// Per-stream SFrame replay protection windows.
+    rx_replay: RwLock<HashMap<(u8, E2eeMediaCodec, u32), SFrameReplayWindow>>,
 }
 
 pub type SharedFrameCryptor = Arc<FrameCryptor>;
@@ -158,6 +205,10 @@ impl std::fmt::Debug for FrameCryptor {
 impl FrameCryptor {
     /// Creates an enabled cryptor seeded with `key` at `key_index = 0`.
     pub fn new(key: E2eeKeyMaterial) -> SharedFrameCryptor {
+        let tx_slot = KeySlot {
+            aead: key.to_aead_key(),
+            material: key.clone(),
+        };
         let mut map = HashMap::new();
         let aead = key.to_aead_key();
         map.insert(
@@ -177,7 +228,9 @@ impl FrameCryptor {
             encrypted_frames: AtomicU64::new(0),
             decrypted_frames: AtomicU64::new(0),
             decrypt_failures: AtomicU64::new(0),
+            tx_key: RwLock::new(Some((0, tx_slot))),
             keys: RwLock::new(map),
+            rx_replay: RwLock::new(HashMap::new()),
         })
     }
 
@@ -191,7 +244,9 @@ impl FrameCryptor {
             encrypted_frames: AtomicU64::new(0),
             decrypted_frames: AtomicU64::new(0),
             decrypt_failures: AtomicU64::new(0),
+            tx_key: RwLock::new(None),
             keys: RwLock::new(HashMap::new()),
+            rx_replay: RwLock::new(HashMap::new()),
         })
     }
 
@@ -209,6 +264,13 @@ impl FrameCryptor {
 
     /// Installs or rotates a key at `key_index` and activates it for subsequent outbound frames.
     pub fn set_key(&self, key_index: u8, key: E2eeKeyMaterial) {
+        let tx_slot = KeySlot {
+            aead: key.to_aead_key(),
+            material: key.clone(),
+        };
+        if let Ok(mut tx) = self.tx_key.write() {
+            *tx = Some((key_index, tx_slot));
+        }
         let aead = key.to_aead_key();
         if let Ok(mut map) = self.keys.write() {
             map.insert(
@@ -220,6 +282,7 @@ impl FrameCryptor {
             );
             prune_key_ring(&mut map, key_index);
         }
+        self.tx_counter.store(0, Ordering::Relaxed);
         self.active_key_index.store(key_index, Ordering::Relaxed);
         self.enabled.store(true, Ordering::Relaxed);
     }
@@ -229,23 +292,32 @@ impl FrameCryptor {
     pub fn ratchet_active_key(&self) -> u8 {
         let cur_idx = self.active_key_index.load(Ordering::Relaxed);
         let next_idx = cur_idx.wrapping_add(1);
-        let mut rotated = false;
-        if let Ok(mut map) = self.keys.write()
-            && let Some(cur) = map.get(&cur_idx)
-        {
-            let next_mat = cur.material.ratchet();
+        let next_mat_opt = self.tx_key.write().ok().and_then(|mut tx| {
+            let (_, cur_slot) = tx.as_ref()?;
+            let next_mat = cur_slot.material.ratchet();
             let next_aead = next_mat.to_aead_key();
-            map.insert(
+            *tx = Some((
                 next_idx,
                 KeySlot {
-                    material: next_mat,
+                    material: next_mat.clone(),
                     aead: next_aead,
                 },
-            );
-            prune_key_ring(&mut map, next_idx);
-            rotated = true;
-        }
-        if rotated {
+            ));
+            Some(next_mat)
+        });
+        if let Some(next_mat) = next_mat_opt {
+            if let Ok(mut map) = self.keys.write() {
+                let next_aead = next_mat.to_aead_key();
+                map.insert(
+                    next_idx,
+                    KeySlot {
+                        material: next_mat,
+                        aead: next_aead,
+                    },
+                );
+                prune_key_ring(&mut map, next_idx);
+            }
+            self.tx_counter.store(0, Ordering::Relaxed);
             self.active_key_index.store(next_idx, Ordering::Relaxed);
             next_idx
         } else {
@@ -279,16 +351,32 @@ impl FrameCryptor {
         if plaintext.is_empty() {
             return Some(Vec::new());
         }
-        let key_index = self.active_key_index.load(Ordering::Relaxed);
-        let keys = self.keys.read().ok()?;
-        let slot = keys.get(&key_index)?;
+        // Prevent 32-bit TX nonce counter wraparound by ratcheting before exhaustion.
+        if self.tx_counter.load(Ordering::Relaxed) >= u32::MAX - 1 {
+            self.ratchet_active_key();
+        }
+        let counter = loop {
+            let cur = self.tx_counter.load(Ordering::Relaxed);
+            if cur == u32::MAX {
+                return None;
+            }
+            if self
+                .tx_counter
+                .compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break cur;
+            }
+        };
+
+        let tx_guard = self.tx_key.read().ok()?;
+        let (key_index, slot) = tx_guard.as_ref()?;
 
         let unenc_len = unencrypted_prefix_len(codec, plaintext).min(plaintext.len());
         let header = &plaintext[..unenc_len];
         let body = &plaintext[unenc_len..];
 
         let salt = self.stream_salt.load(Ordering::Relaxed);
-        let counter = self.tx_counter.fetch_add(1, Ordering::Relaxed);
         let mut iv = [0u8; IV_LEN];
         iv[0..4].copy_from_slice(&salt.to_be_bytes());
         iv[4..8].copy_from_slice(&timestamp_hint.to_be_bytes());
@@ -302,7 +390,7 @@ impl FrameCryptor {
             .ok()?;
         sealed.extend_from_slice(&iv);
         sealed.push(IV_LEN as u8);
-        sealed.push(key_index);
+        sealed.push(*key_index);
 
         let mut out = Vec::with_capacity(unenc_len + sealed.len() + 16);
         out.extend_from_slice(header);
@@ -315,9 +403,32 @@ impl FrameCryptor {
         Some(out)
     }
 
+    fn accept_replay(&self, key_index: u8, codec: E2eeMediaCodec, iv: &[u8; IV_LEN]) -> bool {
+        let stream_id = u32::from_be_bytes([iv[0], iv[1], iv[2], iv[3]]);
+        let counter = u32::from_be_bytes([iv[8], iv[9], iv[10], iv[11]]);
+        let Ok(mut replay) = self.rx_replay.write() else {
+            return false;
+        };
+        let key = (key_index, codec, stream_id);
+        if let Some(win) = replay.get_mut(&key) {
+            return win.check_and_record(counter);
+        }
+        if replay.len() >= MAX_REPLAY_STREAMS {
+            // Evict entries belonging to older key indices first, or clear one slot.
+            replay.retain(|(ki, _, _), _| *ki == key_index);
+            if replay.len() >= MAX_REPLAY_STREAMS
+                && let Some(evict_key) = replay.keys().next().copied()
+            {
+                replay.remove(&evict_key);
+            }
+        }
+        replay.insert(key, SFrameReplayWindow::new(counter));
+        true
+    }
+
     /// Decrypts an inbound E2EE audio or video frame. Automatically searches the installed
     /// key ring and performs forward ratchet lookahead (up to 10 steps) if the sender rotated
-    /// keys mid-call. Returns `None` if authentication fails (wrong key / tampered frame).
+    /// keys mid-call. Returns `None` if authentication or replay check fails.
     pub fn decrypt_frame(&self, codec: E2eeMediaCodec, frame: &[u8]) -> Option<Vec<u8>> {
         if !self.is_enabled() {
             return Some(frame.to_vec());
@@ -350,60 +461,78 @@ impl FrameCryptor {
         iv.copy_from_slice(&tail[iv_start..iv_start + IV_LEN]);
         let ciphertext_and_tag = &tail[..iv_start];
 
-        // 1. Fast path: try exact `key_index` in the key ring.
+        // 1. Fast path: if `key_index` is already in the RX ring, authenticate against it ONLY
+        //    (never fall through to 10x ratchet lookahead on forged packets for a known key_index).
         if let Ok(keys) = self.keys.read()
             && let Some(slot) = keys.get(&key_index)
-            && let Some(plain_body) = try_open(&slot.aead, iv, header, ciphertext_and_tag)
         {
-            let mut out = Vec::with_capacity(header.len() + plain_body.len());
-            out.extend_from_slice(header);
-            out.extend_from_slice(&plain_body);
-            self.decrypted_frames.fetch_add(1, Ordering::Relaxed);
-            return Some(out);
+            if let Some(plain_body) = try_open(&slot.aead, iv, header, ciphertext_and_tag) {
+                drop(keys);
+                if !self.accept_replay(key_index, codec, &iv) {
+                    self.decrypt_failures.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                let mut out = Vec::with_capacity(header.len() + plain_body.len());
+                out.extend_from_slice(header);
+                out.extend_from_slice(&plain_body);
+                self.decrypted_frames.fetch_add(1, Ordering::Relaxed);
+                return Some(out);
+            }
+            self.decrypt_failures.fetch_add(1, Ordering::Relaxed);
+            return None;
         }
 
-        // 2. Ratchet lookahead: sender may have ratcheted forward before signaling caught up.
-        // Seed from the closest preceding key already in the ring so lookahead keeps advancing
-        // past 10 rotations in long calls with many participant departures.
-        let seed_material = self.keys.read().ok().and_then(|keys| {
-            let closest = keys
-                .iter()
-                .filter_map(|(&idx, slot)| {
-                    let dist = key_index.wrapping_sub(idx);
-                    (1..=MAX_RATCHET_LOOKAHEAD as u8)
-                        .contains(&dist)
-                        .then_some((dist, slot))
-                })
-                .min_by_key(|(dist, _)| *dist)
-                .map(|(_, slot)| slot.material.clone());
-            closest.or_else(|| {
-                let active_idx = self.active_key_index.load(Ordering::Relaxed);
-                keys.get(&active_idx)
-                    .or_else(|| keys.values().next())
-                    .map(|s| s.material.clone())
-            })
-        });
-        if let Some(mut mat) = seed_material {
-            for _ in 0..MAX_RATCHET_LOOKAHEAD {
-                mat = mat.ratchet();
-                let cand = mat.to_aead_key();
-                if let Some(plain_body) = try_open(&cand, iv, header, ciphertext_and_tag) {
-                    if let Ok(mut keys) = self.keys.write() {
-                        keys.insert(
-                            key_index,
-                            KeySlot {
-                                material: mat,
-                                aead: cand,
-                            },
-                        );
-                        prune_key_ring(&mut keys, key_index);
+        // 2. Ratchet lookahead: only when `key_index` is unknown, locate the closest preceding
+        //    key within `1..=MAX_RATCHET_LOOKAHEAD` and ratchet the exact distance `dist` so an
+        //    unauthenticated `key_index` byte flip cannot install an arbitrary index.
+        let seed_candidate: Option<(u8, E2eeKeyMaterial)> =
+            self.keys.read().ok().and_then(|keys| {
+                let mut best = keys
+                    .iter()
+                    .filter_map(|(&idx, slot)| {
+                        let dist = key_index.wrapping_sub(idx);
+                        (1..=MAX_RATCHET_LOOKAHEAD as u8)
+                            .contains(&dist)
+                            .then_some((dist, slot.material.clone()))
+                    })
+                    .min_by_key(|(dist, _)| *dist);
+                if let Ok(tx_g) = self.tx_key.read()
+                    && let Some((tx_idx, tx_slot)) = tx_g.as_ref()
+                {
+                    let dist = key_index.wrapping_sub(*tx_idx);
+                    if (1..=MAX_RATCHET_LOOKAHEAD as u8).contains(&dist)
+                        && best.as_ref().is_none_or(|(bd, _)| dist < *bd)
+                    {
+                        best = Some((dist, tx_slot.material.clone()));
                     }
-                    let mut out = Vec::with_capacity(header.len() + plain_body.len());
-                    out.extend_from_slice(header);
-                    out.extend_from_slice(&plain_body);
-                    self.decrypted_frames.fetch_add(1, Ordering::Relaxed);
-                    return Some(out);
                 }
+                best
+            });
+        if let Some((dist, mut mat)) = seed_candidate {
+            for _ in 0..dist {
+                mat = mat.ratchet();
+            }
+            let cand = mat.to_aead_key();
+            if let Some(plain_body) = try_open(&cand, iv, header, ciphertext_and_tag) {
+                if !self.accept_replay(key_index, codec, &iv) {
+                    self.decrypt_failures.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                if let Ok(mut keys) = self.keys.write() {
+                    keys.insert(
+                        key_index,
+                        KeySlot {
+                            material: mat,
+                            aead: cand,
+                        },
+                    );
+                    prune_key_ring(&mut keys, key_index);
+                }
+                let mut out = Vec::with_capacity(header.len() + plain_body.len());
+                out.extend_from_slice(header);
+                out.extend_from_slice(&plain_body);
+                self.decrypted_frames.fetch_add(1, Ordering::Relaxed);
+                return Some(out);
             }
         }
 
@@ -519,14 +648,15 @@ fn unescape_annexb(input: &[u8]) -> Vec<u8> {
     out
 }
 
-static GLOBAL_E2EE_PASSPHRASE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static GLOBAL_E2EE_PASSPHRASE: OnceLock<RwLock<Option<Zeroizing<String>>>> = OnceLock::new();
 
-fn global_passphrase_lock() -> &'static RwLock<Option<String>> {
+fn global_passphrase_lock() -> &'static RwLock<Option<Zeroizing<String>>> {
     GLOBAL_E2EE_PASSPHRASE.get_or_init(|| {
         let initial = std::env::var("CONFLUX_E2EE_KEY")
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(Zeroizing::new);
         RwLock::new(initial)
     })
 }
@@ -536,7 +666,8 @@ fn global_passphrase_lock() -> &'static RwLock<Option<String>> {
 pub fn set_global_e2ee_passphrase(passphrase: Option<String>) {
     let cleaned = passphrase
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(Zeroizing::new);
     if let Ok(mut guard) = global_passphrase_lock().write() {
         *guard = cleaned;
     }
@@ -544,7 +675,10 @@ pub fn set_global_e2ee_passphrase(passphrase: Option<String>) {
 
 /// Returns the currently configured process-wide E2EE room passphrase, if any.
 pub fn global_e2ee_passphrase() -> Option<String> {
-    global_passphrase_lock().read().ok().and_then(|g| g.clone())
+    global_passphrase_lock()
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|z| z.as_str().to_string()))
 }
 
 /// Builds a [`SharedFrameCryptor`] from the global E2EE passphrase (if configured) using `salt`.
@@ -764,5 +898,50 @@ mod tests {
             iv_a, iv_b,
             "two peers activated via disabled()+set_key() must not reuse AES-GCM IV"
         );
+    }
+
+    #[test]
+    fn forged_key_index_trailer_cannot_evict_sender_tx_key_and_replays_are_rejected() {
+        let alice = FrameCryptor::from_passphrase("sec-02-pass", LIVEKIT_E2EE_SALT);
+        let bob = FrameCryptor::from_passphrase("sec-02-pass", LIVEKIT_E2EE_SALT);
+        alice.ratchet_active_key();
+        let valid = alice
+            .encrypt_frame(E2eeMediaCodec::Opus, 960, &[0xF8, 1, 2, 3, 4])
+            .unwrap();
+
+        // Tamper unauthenticated key_index trailer from 1 -> 200: must be rejected and NEVER evict bob's TX key
+        let mut forged = valid.clone();
+        *forged.last_mut().unwrap() = 200;
+        assert!(bob.decrypt_frame(E2eeMediaCodec::Opus, &forged).is_none());
+        assert!(
+            bob.encrypt_frame(E2eeMediaCodec::Opus, 960, &[0xF8, 9, 8, 7])
+                .is_some(),
+            "inbound forged key_index must never evict local sender TX key"
+        );
+
+        // Even if Alice ratchets 10 times (evicting idx 0 from bob's RX ring), Bob's TX key still works
+        for step in 2..=12u32 {
+            alice.ratchet_active_key();
+            let enc = alice
+                .encrypt_frame(E2eeMediaCodec::Opus, step * 960, &[0xF8, 1, 2, 3])
+                .unwrap();
+            assert!(bob.decrypt_frame(E2eeMediaCodec::Opus, &enc).is_some());
+            // Replaying the exact same frame must be rejected (SFrame replay protection)
+            assert!(bob.decrypt_frame(E2eeMediaCodec::Opus, &enc).is_none());
+        }
+        assert!(
+            bob.encrypt_frame(E2eeMediaCodec::Opus, 1234, &[0xF8, 5, 6, 7])
+                .is_some(),
+            "remote key rotations must never evict local sender TX key"
+        );
+
+        // Counter exhaustion auto-ratchets instead of wrapping nonce under the same key
+        let prev_idx = bob.stats().key_index;
+        bob.tx_counter.store(u32::MAX - 1, Ordering::Relaxed);
+        assert!(
+            bob.encrypt_frame(E2eeMediaCodec::Opus, 2000, &[0xF8, 7, 8, 9])
+                .is_some()
+        );
+        assert_eq!(bob.stats().key_index, prev_idx.wrapping_add(1));
     }
 }

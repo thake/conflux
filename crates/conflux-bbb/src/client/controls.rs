@@ -615,7 +615,14 @@ impl BbbClient {
             if origin.is_empty() {
                 url
             } else {
-                normalize_bbb_resource_url(&url, &origin)
+                let normalized = normalize_bbb_resource_url(&url, &origin);
+                if !conflux_common::is_same_origin(&origin, &normalized) {
+                    return Err(BbbError::Breakout(format!(
+                        "Refusing cross-origin breakout join URL '{}'",
+                        conflux_common::redact_url_query(&normalized)
+                    )));
+                }
+                normalized
             }
         };
 

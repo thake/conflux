@@ -436,7 +436,7 @@ impl UcwaClient {
 
         info!(
             %app_self_url,
-            %events_url,
+            events_url = %conflux_common::redact_url_query(&events_url),
             join_url = ?join_online_meeting_url,
             vbss_enabled,
             "UCWA 2.0 anonymous application initialized"

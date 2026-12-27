@@ -96,7 +96,7 @@ pub(super) async fn connect_sfu_audio_once(
     {
         Ok(server_offer_sdp) => {
             let clean_offer = sanitize_sfu_sdp(&server_offer_sdp, "0");
-            let (peer, answer_sdp) = WebRtcPeer::accept_offer_with_ice_and_e2ee(
+            let (peer, answer_sdp) = WebRtcPeer::accept_offer_with_ice_e2ee_and_fallback(
                 &clean_offer,
                 bind_addr,
                 false,
@@ -105,6 +105,7 @@ pub(super) async fn connect_sfu_audio_once(
                 &[],
                 turn_servers,
                 None,
+                true,
             )
             .await
             .map_err(|e| CoreError::Media(format!("SFU server-offer accept failed: {e}")))?;

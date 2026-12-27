@@ -116,9 +116,14 @@ impl LiveKitMeetingUrl {
 
         let ws_base_url = if let Some(ov) = server_override {
             let safe_ov = ov.trim().split(['?', '#']).next().unwrap_or(ov.trim());
-            let ov_parsed = Url::parse(ov.trim()).map_err(|e| {
-                LiveKitError::InvalidUrl(format!("invalid server override '{safe_ov}': {e}"))
-            })?;
+            let outer_origin = format!("{ws_scheme}://{host}{port_part}");
+            let ov_parsed =
+                conflux_common::validate_derived_endpoint_url(&outer_origin, ov.trim(), true)
+                    .map_err(|e| {
+                        LiveKitError::InvalidUrl(format!(
+                            "invalid server override '{safe_ov}': {e}"
+                        ))
+                    })?;
             let ov_scheme = match ov_parsed.scheme() {
                 "ws" | "http" => "ws",
                 "wss" | "https" => "wss",
@@ -151,17 +156,12 @@ impl LiveKitMeetingUrl {
             && ws_base_url.starts_with("ws://")
             && let Ok(u) = Url::parse(&ws_base_url)
             && let Some(h) = u.host_str()
+            && !conflux_common::is_loopback_host(h)
         {
-            let h_clean = h.trim_matches(['[', ']']);
-            let is_loopback = h_clean.eq_ignore_ascii_case("localhost")
-                || h_clean == "127.0.0.1"
-                || h_clean == "::1";
-            if !is_loopback {
-                return Err(LiveKitError::InvalidUrl(
-                    "refusing to send LiveKit access_token over plaintext ws:// to a non-loopback host"
-                        .into(),
-                ));
-            }
+            return Err(LiveKitError::InvalidUrl(
+                "refusing to send LiveKit access_token over plaintext ws:// to a non-loopback host"
+                    .into(),
+            ));
         }
 
         let path_trimmed = parsed.path().trim_end_matches('/');

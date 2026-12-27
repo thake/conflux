@@ -48,7 +48,7 @@ pub struct BbbBreakoutParticipant {
     pub display_name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BbbBreakoutRoom {
     pub id: String,
     pub name: String,
@@ -58,6 +58,27 @@ pub struct BbbBreakoutRoom {
     pub is_free_join: bool,
     pub join_url: Option<String>,
     pub participants: Vec<BbbBreakoutParticipant>,
+}
+
+impl std::fmt::Debug for BbbBreakoutRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BbbBreakoutRoom")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("sequence", &self.sequence)
+            .field("duration_secs", &self.duration_secs)
+            .field("remaining_secs", &self.remaining_secs)
+            .field("is_free_join", &self.is_free_join)
+            .field(
+                "join_url",
+                &self
+                    .join_url
+                    .as_deref()
+                    .map(conflux_common::redact_url_query),
+            )
+            .field("participants", &self.participants)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -491,12 +512,26 @@ pub enum BbbEvent {
     Error(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BbbProbeInfo {
     pub url: BbbMeetingUrl,
     pub server_reachable: bool,
     pub resolved_session_token: Option<String>,
     pub server_version: BbbServerVersion,
+}
+
+impl std::fmt::Debug for BbbProbeInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BbbProbeInfo")
+            .field("url", &self.url)
+            .field("server_reachable", &self.server_reachable)
+            .field(
+                "resolved_session_token",
+                &self.resolved_session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("server_version", &self.server_version)
+            .finish()
+    }
 }
 
 pub(super) type PendingMutations = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>;

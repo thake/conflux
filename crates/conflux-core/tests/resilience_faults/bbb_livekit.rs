@@ -321,10 +321,27 @@ async fn webrtc_accepts_non_sha256_dtls_fingerprints_and_rejects_malformed_sdp()
              a=rtcp-mux\r\n\
              a=rtpmap:96 VP8/90000\r\n"
         );
-        let res = WebRtcPeer::accept_offer(&offer, bind).await;
+        // Default accept_offer must fail closed on non-sha-256-only DTLS fingerprints (SEC-01).
+        assert!(
+            WebRtcPeer::accept_offer(&offer, bind).await.is_err(),
+            "WebRtcPeer::accept_offer must fail closed on unverified {alg}-only fingerprint"
+        );
+        // Explicit BBB 3.0 SFU fallback accepts mediasoup non-sha-256 fingerprints.
+        let res = WebRtcPeer::accept_offer_with_ice_e2ee_and_fallback(
+            &offer,
+            bind,
+            false,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            true,
+        )
+        .await;
         assert!(
             res.is_ok(),
-            "WebRtcPeer::accept_offer must accept mediasoup {alg} fingerprint: {:?}",
+            "BBB 3.0 SFU fallback must accept mediasoup {alg} fingerprint: {:?}",
             res.err()
         );
     }

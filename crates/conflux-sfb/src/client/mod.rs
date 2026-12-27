@@ -1,8 +1,11 @@
 mod event_loop;
+mod moderation;
 #[cfg(test)]
 mod security_tests;
 #[cfg(test)]
 mod tests;
+
+pub use moderation::{AppSharingOffer, ProbeReport, SfbModerationHandle};
 
 use crate::conference::{MeetingEvent, MeetingState, Participant};
 use crate::error::{Result, SfbError};
@@ -19,128 +22,6 @@ use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
-
-/// Result of a read-only `probe()` against a Skype for Business server.
-#[derive(Debug, Clone)]
-pub struct ProbeReport {
-    pub meeting_url: MeetingUrl,
-    pub launcher: JoinLauncherInfo,
-    pub oauth_challenge: Option<OAuthChallenge>,
-}
-
-/// Local ICE-TCP & SDES-SRTP parameters for an outbound `applicationSharing` viewer offer.
-#[derive(Debug, Clone)]
-pub struct AppSharingOffer {
-    pub local_ip: String,
-    pub public_ip: Option<String>,
-    pub local_port: u16,
-    pub ice_ufrag: String,
-    pub ice_pwd: String,
-    pub local_srtp_key: SrtpKeyMaterial,
-    pub role: AppSharingRole,
-}
-
-/// Cloneable handle for invoking UCWA/C3P organizer moderation actions without borrowing
-/// [`MeetingClient`].
-#[derive(Clone)]
-pub struct SfbModerationHandle {
-    ucwa: UcwaClient,
-    session: Arc<RwLock<Option<AnonymousSession>>>,
-}
-
-impl SfbModerationHandle {
-    async fn resolve_ucwa_participant_action(
-        &self,
-        participant_id: &str,
-        action: &str,
-    ) -> Result<(String, UcwaAuth)> {
-        let sess = self
-            .session
-            .read()
-            .await
-            .clone()
-            .ok_or(SfbError::NotConnected)?;
-        let trimmed = participant_id.trim();
-        let url = if trimmed.starts_with("http://")
-            || trimmed.starts_with("https://")
-            || trimmed.starts_with('/')
-        {
-            let target = format!("{}/{action}", trimmed.trim_end_matches('/'));
-            crate::ucwa::resolve_href(&sess.origin, &target).ok_or_else(|| {
-                SfbError::Ucwa(format!(
-                    "rejected cross-origin or invalid UCWA participant action URL for '{action}'"
-                ))
-            })?
-        } else {
-            let base = sess.app_self_url.trim_end_matches('/');
-            format!("{base}/communication/conversations/participants/{trimmed}/{action}")
-        };
-        Ok((url, sess.auth()))
-    }
-
-    pub async fn mute_participant(&self, participant_id: &str, muted: bool) -> Result<()> {
-        let trimmed = participant_id.trim().trim_end_matches('/');
-        let base_id = trimmed.strip_suffix("/audio").unwrap_or(trimmed);
-        let action = if muted { "audio/mute" } else { "audio/unmute" };
-        let (url, auth) = self
-            .resolve_ucwa_participant_action(base_id, action)
-            .await?;
-        let action_name = if muted { "muteAudio" } else { "unmuteAudio" };
-        self.ucwa
-            .post_organizer_action(&url, &auth, action_name)
-            .await
-    }
-
-    pub async fn mute_all(&self) -> Result<()> {
-        let sess = self
-            .session
-            .read()
-            .await
-            .clone()
-            .ok_or(SfbError::NotConnected)?;
-        let url = sess
-            .enable_audience_mute_lock_url
-            .clone()
-            .or_else(|| {
-                sess.conversation_url
-                    .as_ref()
-                    .map(|c| format!("{}/enableAudienceMuteLock", c.trim_end_matches('/')))
-            })
-            .unwrap_or_else(|| {
-                format!(
-                    "{}/communication/conversations/enableAudienceMuteLock",
-                    sess.app_self_url.trim_end_matches('/')
-                )
-            });
-        self.ucwa
-            .post_organizer_action(&url, &sess.auth(), "enableAudienceMuteLock")
-            .await
-    }
-
-    pub async fn admit_lobby_guest(&self, participant_id: &str, allow: bool) -> Result<()> {
-        let action = if allow { "admit" } else { "reject" };
-        let (url, auth) = self
-            .resolve_ucwa_participant_action(participant_id, action)
-            .await?;
-        self.ucwa.post_organizer_action(&url, &auth, action).await
-    }
-
-    pub async fn eject_participant(&self, participant_id: &str) -> Result<()> {
-        let (url, auth) = self
-            .resolve_ucwa_participant_action(participant_id, "eject")
-            .await?;
-        self.ucwa.post_organizer_action(&url, &auth, "eject").await
-    }
-
-    pub async fn promote_participant(&self, participant_id: &str) -> Result<()> {
-        let (url, auth) = self
-            .resolve_ucwa_participant_action(participant_id, "promote")
-            .await?;
-        self.ucwa
-            .post_organizer_action(&url, &auth, "promote")
-            .await
-    }
-}
 
 #[derive(Debug, Clone)]
 enum CachedOAuthProbe {
@@ -207,10 +88,11 @@ impl MeetingClient {
                 if prev.scheme() == "https" && attempt.url().scheme() != "https" {
                     return attempt.error("refusing https -> http redirect downgrade");
                 }
-                let prev_path = prev.path();
+                let prev_path = prev.path().to_ascii_lowercase();
                 let is_api_path = prev_path.starts_with("/ucwa/")
-                    || prev_path.starts_with("/WebTicket/")
-                    || prev_path.starts_with("/webticket/");
+                    || prev_path.starts_with("/webticket/")
+                    || prev_path.starts_with("/auth/")
+                    || prev_path.starts_with("/oauth/");
                 if is_api_path && prev.origin() != attempt.url().origin() {
                     return attempt
                         .error("refusing cross-origin redirect on UCWA/WebTicket endpoint");
@@ -263,9 +145,20 @@ impl MeetingClient {
         let launcher = fetch_join_launcher(&self.http, &meeting_url).await?;
         let (oauth_challenge, cached_oauth) =
             if let Some(ucwa_url) = launcher.ucwa_public_url.as_deref() {
-                match self.ucwa.discover_oauth_challenge(ucwa_url).await {
-                    Ok(c) => (Some(c.clone()), CachedOAuthProbe::Challenge(c)),
-                    Err(e) => (None, CachedOAuthProbe::Unavailable(e.to_string())),
+                if let Err(e) = conflux_common::validate_derived_endpoint_url(
+                    &meeting_url.origin(),
+                    ucwa_url,
+                    false,
+                ) {
+                    (
+                        None,
+                        CachedOAuthProbe::Unavailable(format!("unsafe UCWA endpoint URL: {e}")),
+                    )
+                } else {
+                    match self.ucwa.discover_oauth_challenge(ucwa_url).await {
+                        Ok(c) => (Some(c.clone()), CachedOAuthProbe::Challenge(c)),
+                        Err(e) => (None, CachedOAuthProbe::Unavailable(e.to_string())),
+                    }
                 }
             } else {
                 (None, CachedOAuthProbe::NotProbed)
@@ -335,6 +228,9 @@ impl MeetingClient {
             .ucwa_public_url
             .unwrap_or_else(|| format!("{}/ucwa/oauth/v1/applications", meeting.origin()));
 
+        conflux_common::validate_derived_endpoint_url(&meeting.origin(), &ucwa_public_url, false)
+            .map_err(|e| SfbError::Ucwa(format!("unsafe UCWA endpoint URL: {e}")))?;
+
         self.set_state(MeetingState::Joining).await;
 
         let oauth_attempt: Result<AnonymousSession> = async {
@@ -345,7 +241,13 @@ impl MeetingClient {
                     self.ucwa.discover_oauth_challenge(&ucwa_public_url).await?
                 }
             };
-            info!(token_url = %challenge.token_url, "Discovered MsRtcOAuth anonymous token endpoint");
+            conflux_common::validate_derived_endpoint_url(
+                &meeting.origin(),
+                &challenge.token_url,
+                false,
+            )
+            .map_err(|e| SfbError::Ucwa(format!("unsafe MsRtcOAuth token endpoint URL: {e}")))?;
+            info!(token_url = %conflux_common::redact_url_query(&challenge.token_url), "Discovered MsRtcOAuth anonymous token endpoint");
 
             let token = self
                 .ucwa
@@ -390,7 +292,19 @@ impl MeetingClient {
                     "UCWA OAuth anonymous join failed; falling back to SOAP WebTicket /ucwa/v1/applications"
                 );
                 let fallback_res: Result<AnonymousSession> = async {
+                    conflux_common::validate_derived_endpoint_url(
+                        &meeting.origin(),
+                        &ucwa_v1_url,
+                        false,
+                    )
+                    .map_err(|e| SfbError::Ucwa(format!("unsafe UCWA v1 endpoint URL: {e}")))?;
                     let webticket_url = crate::ucwa::derive_webticket_anon_url(&ucwa_v1_url)?;
+                    conflux_common::validate_derived_endpoint_url(
+                        &meeting.origin(),
+                        &webticket_url,
+                        false,
+                    )
+                    .map_err(|e| SfbError::Ucwa(format!("unsafe WebTicket endpoint URL: {e}")))?;
                     let token = self
                         .ucwa
                         .request_anonymous_webticket(

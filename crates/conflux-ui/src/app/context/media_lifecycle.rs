@@ -14,6 +14,28 @@ impl AppContext {
             {
                 h.abort();
             }
+            if let Ok(mut g) = self.av_neg_task.lock()
+                && let Some(h) = g.take()
+            {
+                h.abort();
+            }
+            if let Ok(mut g) = self.as_init_task.lock()
+                && let Some(h) = g.take()
+            {
+                h.abort();
+            }
+            {
+                let vsr_slot = Arc::clone(&self.vsr_task);
+                let nice_slot = Arc::clone(&self.nice_ice);
+                let offer_slot = Arc::clone(&self.app_sharing_offer);
+                self.rt.spawn(async move {
+                    if let Some(h) = vsr_slot.lock().await.take() {
+                        h.abort();
+                    }
+                    *nice_slot.lock().await = None;
+                    *offer_slot.lock().await = None;
+                });
+            }
             let mut m = self.media.borrow_mut();
             m.release_call_inhibit(&self.app);
             m.audio = None;

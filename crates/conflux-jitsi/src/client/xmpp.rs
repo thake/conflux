@@ -55,7 +55,10 @@ impl JitsiClient {
         let req = build_jitsi_ws_request(&ws_with_room, Some("xmpp"))?;
 
         let safe_ws = redact_url_query(&ws_with_room);
-        let (ws_stream, _) = tokio_tungstenite::connect_async(req)
+        let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+        ws_cfg.max_message_size = Some(4 * 1024 * 1024);
+        ws_cfg.max_frame_size = Some(1024 * 1024);
+        let (ws_stream, _) = tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false)
             .await
             .map_err(|e| JitsiError::WebSocket(format!("connect {safe_ws}: {e}")))?;
 
@@ -74,7 +77,7 @@ impl JitsiClient {
         // Send initial RFC 7395 XMPP stream open
         let open_frame = format!(
             "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' to='{}' version='1.0'/>",
-            xml_esc(&domain)
+            xml_escape_attr(&domain)
         );
         let _ = sink.send(Message::Text(open_frame.into())).await;
 
@@ -103,7 +106,7 @@ impl JitsiClient {
                         let ping_id = format!("ping-{}", Uuid::new_v4().simple());
                         let ping_iq = format!(
                             "<iq id='{ping_id}' to='{}' type='get' xmlns='jabber:client'><ping xmlns='urn:xmpp:ping'/></iq>",
-                            xml_esc(&domain)
+                            xml_escape_attr(&domain)
                         );
                         if sink.send(Message::Text(ping_iq.into())).await.is_err() {
                             break;
@@ -131,7 +134,12 @@ impl JitsiClient {
                             Message::Close(_) => break,
                             _ => continue,
                         };
-                        debug!(stanza = %text.chars().take(240).collect::<String>(), "Jitsi XMPP RX");
+                        let redacted_preview = if text.contains("<password") {
+                            "<redacted stanza containing password>".to_string()
+                        } else {
+                            text.chars().take(240).collect::<String>()
+                        };
+                        debug!(stanza = %redacted_preview, "Jitsi XMPP RX");
 
                         let Ok(doc) = Document::parse(&text) else {
                             continue;
@@ -151,7 +159,7 @@ impl JitsiClient {
                                 authed = true;
                                 let reopen = format!(
                                     "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' to='{}' version='1.0'/>",
-                                    xml_esc(&domain)
+                                    xml_escape_attr(&domain)
                                 );
                                 let _ = ws_tx_bg.send(reopen).await;
                             }
@@ -197,8 +205,8 @@ impl JitsiClient {
                                     let conf_iq = format!(
                                         "<iq id='conf-1' to='focus.{}' type='set' xmlns='jabber:client'>\
                                          <conference xmlns='http://jitsi.org/protocol/focus' room='{}'/></iq>",
-                                        xml_esc(&domain),
-                                        xml_esc(&rjid)
+                                        xml_escape_attr(&domain),
+                                        xml_escape_attr(&rjid)
                                     );
                                     let _ = ws_tx_bg.send(conf_iq).await;
                                     continue;
@@ -297,6 +305,17 @@ impl JitsiClient {
                                 if iq_type == "set"
                                     && let Some(jingle) = parse_jingle_iq(&text)
                                 {
+                                    let is_trusted_focus = jingle.from.ends_with("/focus")
+                                        || jingle.from.starts_with("focus@")
+                                        || jingle.from.starts_with("focus.");
+                                    if !is_trusted_focus {
+                                        warn!(
+                                            from = %jingle.from,
+                                            action = %jingle.action,
+                                            "Ignoring Jingle IQ from non-focus XMPP sender"
+                                        );
+                                        continue;
+                                    }
                                     // Acknowledge Jingle IQ receipt per XEP-0166
                                     let ack = format!(
                                         "<iq id='{}' to='{}' type='result' xmlns='jabber:client'/>",
@@ -756,6 +775,20 @@ impl JitsiClient {
                                             continue;
                                         }
                                         "breakout_rooms" | "breakout-rooms" => {
+                                            let rjid_now = shared.read().await.room_jid.clone();
+                                            let trusted_breakout_sender = from
+                                                .eq_ignore_ascii_case(&format!("breakout.{domain}"))
+                                                || from == rjid_now
+                                                || from.ends_with("/focus")
+                                                || from.starts_with("focus.")
+                                                || from.starts_with("focus@");
+                                            if !trusted_breakout_sender {
+                                                warn!(
+                                                    %from,
+                                                    "Ignoring breakout_rooms directive from untrusted XMPP sender"
+                                                );
+                                                continue;
+                                            }
                                             let ev_name = v
                                                 .get("event")
                                                 .and_then(serde_json::Value::as_str)
@@ -795,13 +828,20 @@ impl JitsiClient {
                                                     let join_url = if is_main {
                                                         None
                                                     } else {
-                                                        s.url.as_ref().map(|u| {
-                                                            let slug = target_jid
-                                                                .split('@')
-                                                                .next()
-                                                                .unwrap_or(room_id.as_str());
-                                                            format!("{}/{slug}", u.origin)
-                                                        })
+                                                        let slug = target_jid
+                                                            .split('@')
+                                                            .next()
+                                                            .unwrap_or(room_id.as_str());
+                                                        if !conflux_common::is_safe_room_slug(slug) {
+                                                            warn!(
+                                                                %slug,
+                                                                "Ignoring Jitsi breakout move-to-room with unsafe room slug"
+                                                            );
+                                                            continue;
+                                                        }
+                                                        s.url
+                                                            .as_ref()
+                                                            .map(|u| format!("{}/{slug}", u.origin))
                                                     };
                                                     JitsiEvent::BreakoutMoveRequested {
                                                         room_id,

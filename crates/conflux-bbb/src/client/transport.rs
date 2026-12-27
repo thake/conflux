@@ -3,6 +3,42 @@ use super::*;
 type GraphQlWsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+pub(super) fn build_bbb_http_client(cookie_jar: Arc<reqwest::cookie::Jar>) -> Result<Client> {
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    default_headers.insert(
+        reqwest::header::ACCEPT_LANGUAGE,
+        reqwest::header::HeaderValue::from_static(BBB_ACCEPT_LANGUAGE),
+    );
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        if let Some(prev) = attempt.previous().last() {
+            if prev.scheme() == "https" && attempt.url().scheme() != "https" {
+                return attempt.error("refusing https -> http redirect downgrade");
+            }
+            let prev_path = prev.path().to_ascii_lowercase();
+            let is_sensitive_path = prev_path.starts_with("/api/rest/")
+                || prev_path.starts_with("/bigbluebutton/api/stuns")
+                || prev_path.starts_with("/bigbluebutton/presentation/");
+            if is_sensitive_path && prev.origin() != attempt.url().origin() {
+                return attempt
+                    .error("refusing cross-origin redirect on BBB REST/STUN/slide endpoint");
+            }
+        }
+        attempt.follow()
+    });
+    Ok(Client::builder()
+        .user_agent(BBB_BROWSER_USER_AGENT)
+        .default_headers(default_headers)
+        .referer(false)
+        .cookie_provider(cookie_jar)
+        .redirect(redirect_policy)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?)
+}
+
 pub(super) fn normalize_bbb_resource_url(raw: &str, origin: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.starts_with('/') {
@@ -70,7 +106,10 @@ pub(super) async fn connect_graphql_ws(
         req.headers_mut().insert("Cookie", hv);
     }
 
-    let (ws_stream, _) = tokio_tungstenite::connect_async(req)
+    let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(4 * 1024 * 1024);
+    ws_cfg.max_frame_size = Some(1024 * 1024);
+    let (ws_stream, _) = tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false)
         .await
         .map_err(|e| BbbError::WebSocket(format!("GraphQL WS connect failed: {e}")))?;
     let (mut ws_sink, mut ws_source) = ws_stream.split();

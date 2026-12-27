@@ -24,12 +24,14 @@
 
 pub mod client;
 pub mod error;
+#[cfg(any(test, feature = "mock-server"))]
 pub mod mock_server;
 pub mod types;
 pub mod url;
 
 pub use client::{CmsClient, CmsProbeInfo};
 pub use error::{CmsError, Result};
+#[cfg(any(test, feature = "mock-server"))]
 pub use mock_server::{MockCmsConfig, MockCmsServer};
 pub use types::{
     CmsCallInfo, CmsChatMessage, CmsConfiguration, CmsEvent, CmsIceCandidate, CmsJoinResponse,

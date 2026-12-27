@@ -231,6 +231,13 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
     let gst_sock_arc = std::sync::Arc::new(gst_bridge_sock);
     let gst_sock_rx = std::sync::Arc::clone(&gst_sock_arc);
     let local_pwd_rx = local_pwd.clone();
+    let local_ufrag_rx = local_ufrag.clone();
+    let remote_pwd_rx = remote_pwd.clone();
+    let pending_txs: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<[u8; 12]>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::with_capacity(16),
+        ));
+    let pending_txs_rx = std::sync::Arc::clone(&pending_txs);
 
     let reader_task = tokio::spawn(async move {
         let mut hdr = [0u8; 4];
@@ -317,11 +324,39 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
                     if let Some(msg) = parse_stun_message(&pkt) {
                         match msg.msg_type {
                             MSG_BINDING_SUCCESS => {
+                                let tx_matched = pending_txs_rx
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|g| g.contains(&msg.tx_id));
+                                if !tx_matched
+                                    || !crate::stun::verify_stun_integrity(
+                                        &pkt,
+                                        remote_pwd_rx.as_bytes(),
+                                        false,
+                                    )
+                                {
+                                    tracing::warn!(%remote_peer, "Ignoring unauthenticated or mismatched [MS-TURN] TCP 443 STUN Binding Success");
+                                    continue;
+                                }
                                 if !ice_ok_rx.swap(true, std::sync::atomic::Ordering::Relaxed) {
                                     info!(%remote_peer, "ICE STUN Binding Success over TCP 443 [MS-TURN]!");
                                 }
                             }
                             MSG_BINDING_REQUEST => {
+                                let expected_prefix = format!("{local_ufrag_rx}:");
+                                let user_ok = msg
+                                    .attr_string(ATTR_USERNAME)
+                                    .is_some_and(|u| u.starts_with(&expected_prefix));
+                                if !user_ok
+                                    || !crate::stun::verify_stun_integrity(
+                                        &pkt,
+                                        local_pwd_rx.as_bytes(),
+                                        false,
+                                    )
+                                {
+                                    tracing::warn!(%remote_peer, "Ignoring unauthenticated inbound [MS-TURN] TCP 443 STUN Binding Request");
+                                    continue;
+                                }
                                 let xaddr = encode_xor_address(remote_peer);
                                 let resp = build_stun_message(
                                     MSG_BINDING_SUCCESS,
@@ -367,6 +402,12 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
                     if !connected || attempts.is_multiple_of(20) {
                         let mut tid = [0u8; 12];
                         rand::rng().fill_bytes(&mut tid);
+                        if let Ok(mut g) = pending_txs.lock() {
+                            if g.len() >= 16 {
+                                g.pop_front();
+                            }
+                            g.push_back(tid);
+                        }
                         let attrs = vec![
                             (ATTR_USERNAME, username_req.as_bytes().to_vec()),
                             (ATTR_PRIORITY, 16777215u32.to_be_bytes().to_vec()),

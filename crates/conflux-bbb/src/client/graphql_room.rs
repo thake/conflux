@@ -513,8 +513,16 @@ pub(super) async fn handle_room_media_data(
                 .and_then(Value::as_str)
                 .filter(|u| !u.trim().is_empty())
             {
-                s.ws_livekit_url = Some(lk_url.trim().to_string());
-                updated = true;
+                let trimmed = lk_url.trim();
+                if conflux_common::validate_derived_endpoint_url(origin, trimmed, true).is_ok() {
+                    s.ws_livekit_url = Some(trimmed.to_string());
+                    updated = true;
+                } else {
+                    warn!(
+                        url = %conflux_common::redact_url_query(trimmed),
+                        "Ignoring unsafe BBB public.media.livekit.url"
+                    );
+                }
             }
             if updated {
                 Some((

@@ -24,12 +24,26 @@ pub(super) fn build_tls_client_config() -> rustls::ClientConfig {
         .with_no_client_auth()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub(super) struct TurnAuth {
+    #[zeroize(skip)]
     pub(super) username: String,
+    #[zeroize(skip)]
     pub(super) realm: String,
+    #[zeroize(skip)]
     pub(super) nonce: String,
     pub(super) key: [u8; 16],
+}
+
+impl std::fmt::Debug for TurnAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnAuth")
+            .field("username", &self.username)
+            .field("realm", &self.realm)
+            .field("nonce", &"[REDACTED]")
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl TurnAuth {

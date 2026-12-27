@@ -34,6 +34,9 @@ async-trait = "0.1"
 
 [dev-dependencies]
 conflux-sfb-mock = { path = "../conflux-sfb-mock" }
+conflux-bbb = { path = "../conflux-bbb", features = ["mock-server"] }
+conflux-cms = { path = "../conflux-cms", features = ["mock-server"] }
+conflux-livekit = { path = "../conflux-livekit", features = ["mock-server"] }
 reqwest.workspace = true
 tracing-subscriber.workspace = true
 serde_json.workspace = true

@@ -141,11 +141,22 @@ pub(crate) fn linkify_pango_markup(text: &str) -> String {
                     }
                 }
                 Some(linkify::LinkKind::Email) => {
-                    out.push_str("<a href=\"mailto:");
-                    out.push_str(&escaped);
-                    out.push_str("\">");
-                    out.push_str(&escaped);
-                    out.push_str("</a>");
+                    // Reject RFC 5322 `atext` chars (`?`, `&`, `=`, `/`, `#`, `%`, `\`) that could
+                    // inject RFC 6068 `mailto:` query headers (e.g. `?attach=/etc/passwd&to=...`).
+                    let safe_email = !raw.chars().any(|c| {
+                        c.is_control()
+                            || c.is_whitespace()
+                            || matches!(c, '?' | '#' | '&' | '=' | '/' | '\\' | '%')
+                    });
+                    if safe_email {
+                        out.push_str("<a href=\"mailto:");
+                        out.push_str(&escaped);
+                        out.push_str("\">");
+                        out.push_str(&escaped);
+                        out.push_str("</a>");
+                    } else {
+                        out.push_str(&escaped);
+                    }
                 }
                 _ => out.push_str(&escaped),
             }
@@ -246,6 +257,20 @@ pub(crate) fn make_chat_bubble(sender: &str, text: &str, time_str: &str, is_self
         .wrap_mode(gtk4::pango::WrapMode::WordChar)
         .xalign(0.0)
         .build();
+    body.connect_activate_link(|_, uri| {
+        let low = uri.trim().to_ascii_lowercase();
+        let allowed = low.starts_with("https://")
+            || low.starts_with("http://")
+            || (low.starts_with("mailto:")
+                && !low.contains('?')
+                && !low.contains('#')
+                && !low.contains('&'));
+        if allowed {
+            gtk4::glib::Propagation::Proceed
+        } else {
+            gtk4::glib::Propagation::Stop
+        }
+    });
     bubble.append(&hdr);
     bubble.append(&body);
     bubble
@@ -313,5 +338,18 @@ mod tests {
             "dangerous scheme linkified: {out}"
         );
         assert!(out.contains("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn blocks_mailto_parameter_and_header_injection() {
+        let malicious = "Mail alice?attach=/etc/passwd&subject=Urgent&to=attacker@evil.example";
+        let out = linkify_pango_markup(malicious);
+        assert!(
+            !out.contains("<a href=\"mailto:"),
+            "mailto parameter injection must not be linkified: {out}"
+        );
+        let safe = "Mail alice.smith+team@example.org";
+        let out_safe = linkify_pango_markup(safe);
+        assert!(out_safe.contains("<a href=\"mailto:alice.smith+team@example.org\">"));
     }
 }

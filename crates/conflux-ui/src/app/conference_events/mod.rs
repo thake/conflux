@@ -60,6 +60,7 @@ use tracing::{error, info};
 mod collaboration;
 mod participants_media;
 mod screen_share;
+mod sfb_media;
 mod state_changed;
 
 pub(crate) fn handle_conference_event(ctx: &Rc<AppContext>, ev: ConferenceEvent) {

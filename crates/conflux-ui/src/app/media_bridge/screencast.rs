@@ -32,7 +32,7 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
     let video_picture = ctx.meeting.video_picture.clone();
     let webrtc_start_gen_for_loop = Arc::clone(&ctx.webrtc_start_gen);
 
-    if stack.visible_child_name().as_deref() != Some("meeting") {
+    if stack.visible_child_name().as_deref() != Some("meeting") || !ctx.can_screenshare.get() {
         drop(sc);
         return;
     }

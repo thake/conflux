@@ -331,9 +331,12 @@ pub(super) async fn connect_ws(
     {
         headers.insert("Cookie", val);
     }
+    let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(4 * 1024 * 1024);
+    ws_cfg.max_frame_size = Some(1024 * 1024);
     let (stream, _resp) = tokio::time::timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async_with_config(req, None, true),
+        tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), true),
     )
     .await
     .map_err(|_| CmsError::WebSocket(format!("WebSocket connect timeout ({ws_url})")))?

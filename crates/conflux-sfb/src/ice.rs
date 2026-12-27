@@ -2,9 +2,10 @@ use crate::error::{Result, SfbError};
 use crate::stun::{
     ATTR_ICE_CONTROLLING, ATTR_PRIORITY, ATTR_USE_CANDIDATE, ATTR_USERNAME,
     ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST, MSG_BINDING_SUCCESS, build_stun_message,
-    encode_xor_address, parse_stun_message,
+    encode_xor_address, parse_stun_message, verify_stun_integrity,
 };
 use rand::RngCore;
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -99,6 +100,8 @@ pub async fn spawn_ice_srtp_bridge(
 
         let username_req = format!("{remote_ufrag}:{local_ufrag}");
         let mut stun_attempts = 0u32;
+        let mut pending_txs: VecDeque<[u8; 12]> = VecDeque::with_capacity(16);
+        let expected_in_user_prefix = format!("{local_ufrag}:");
 
         loop {
             tokio::select! {
@@ -109,6 +112,10 @@ pub async fn spawn_ice_srtp_bridge(
                     if !connected || stun_attempts.is_multiple_of(20) {
                         let mut tx_id = [0u8; 12];
                         rand::rng().fill_bytes(&mut tx_id);
+                        if pending_txs.len() >= 16 {
+                            pending_txs.pop_front();
+                        }
+                        pending_txs.push_back(tx_id);
                         let attrs = vec![
                             (ATTR_USERNAME, username_req.as_bytes().to_vec()),
                             (ATTR_PRIORITY, 1845494271u32.to_be_bytes().to_vec()),
@@ -132,7 +139,7 @@ pub async fn spawn_ice_srtp_bridge(
                 }
                 res = local_udp_socket.recv_from(&mut net_buf) => {
                     if let Ok((n, src)) = res {
-                        if n == 0 {
+                        if n == 0 || src != remote_peer {
                             continue;
                         }
                         let first = net_buf[0];
@@ -141,11 +148,34 @@ pub async fn spawn_ice_srtp_bridge(
                             if let Some(msg) = parse_stun_message(&net_buf[..n]) {
                                 match msg.msg_type {
                                     MSG_BINDING_SUCCESS => {
+                                        if !pending_txs.contains(&msg.tx_id)
+                                            || !verify_stun_integrity(
+                                                &net_buf[..n],
+                                                remote_pwd.as_bytes(),
+                                                false,
+                                            )
+                                        {
+                                            warn!(%src, "Ignoring unauthenticated or mismatched ICE STUN Binding Success");
+                                            continue;
+                                        }
                                         if !ice_ok.swap(true, Ordering::Relaxed) {
                                             info!(%src, "ICE STUN Binding Success — Edge A/V pinhole OPEN!");
                                         }
                                     }
                                     MSG_BINDING_REQUEST => {
+                                        let user_ok = msg
+                                            .attr_string(ATTR_USERNAME)
+                                            .is_some_and(|u| u.starts_with(&expected_in_user_prefix));
+                                        if !user_ok
+                                            || !verify_stun_integrity(
+                                                &net_buf[..n],
+                                                local_pwd.as_bytes(),
+                                                false,
+                                            )
+                                        {
+                                            warn!(%src, "Ignoring unauthenticated inbound ICE STUN Binding Request");
+                                            continue;
+                                        }
                                         debug!(%src, "Responding to inbound ICE STUN Binding Request");
                                         let xaddr = encode_xor_address(src);
                                         let resp = build_stun_message(
@@ -272,6 +302,8 @@ pub async fn spawn_ice_tcp_srtp_bridge(
 
         let username_req = format!("{remote_ufrag}:{local_ufrag}");
         let mut stun_attempts = 0u32;
+        let mut pending_txs: VecDeque<[u8; 12]> = VecDeque::with_capacity(16);
+        let expected_in_user_prefix = format!("{local_ufrag}:");
 
         loop {
             tokio::select! {
@@ -281,6 +313,10 @@ pub async fn spawn_ice_tcp_srtp_bridge(
                     if !connected || stun_attempts.is_multiple_of(20) {
                         let mut tx_id = [0u8; 12];
                         rand::rng().fill_bytes(&mut tx_id);
+                        if pending_txs.len() >= 16 {
+                            pending_txs.pop_front();
+                        }
+                        pending_txs.push_back(tx_id);
                         let attrs = vec![
                             (ATTR_USERNAME, username_req.as_bytes().to_vec()),
                             (ATTR_PRIORITY, 1684797439u32.to_be_bytes().to_vec()),
@@ -314,11 +350,34 @@ pub async fn spawn_ice_tcp_srtp_bridge(
                         if let Some(msg) = parse_stun_message(&payload) {
                             match msg.msg_type {
                                 MSG_BINDING_SUCCESS => {
+                                    if !pending_txs.contains(&msg.tx_id)
+                                        || !verify_stun_integrity(
+                                            &payload,
+                                            remote_pwd.as_bytes(),
+                                            false,
+                                        )
+                                    {
+                                        warn!(%remote_tcp_peer, "Ignoring unauthenticated or mismatched ICE-TCP STUN Binding Success");
+                                        continue;
+                                    }
                                     if !ice_ok.swap(true, Ordering::Relaxed) {
                                         info!(%remote_tcp_peer, "ICE-TCP STUN Binding Success — Edge A/V TCP tunnel OPEN!");
                                     }
                                 }
                                 MSG_BINDING_REQUEST => {
+                                    let user_ok = msg
+                                        .attr_string(ATTR_USERNAME)
+                                        .is_some_and(|u| u.starts_with(&expected_in_user_prefix));
+                                    if !user_ok
+                                        || !verify_stun_integrity(
+                                            &payload,
+                                            local_pwd.as_bytes(),
+                                            false,
+                                        )
+                                    {
+                                        warn!(%remote_tcp_peer, "Ignoring unauthenticated inbound ICE-TCP STUN Binding Request");
+                                        continue;
+                                    }
                                     let xaddr = encode_xor_address(remote_tcp_peer);
                                     let resp = build_stun_message(
                                         MSG_BINDING_SUCCESS,

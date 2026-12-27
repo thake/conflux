@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[[bin]]
+name = "conflux-bbb-mock"
+path = "src/bin/conflux-bbb-mock.rs"
+required-features = ["mock-server"]
+
+[features]
+mock-server = ["dep:axum", "dep:clap", "dep:tracing-subscriber", "conflux-livekit/mock-server"]
+
 [dependencies]
 conflux-common.workspace = true
 conflux-livekit.workspace = true
@@ -15,16 +23,20 @@ serde_json.workspace = true
 url.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
-clap.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
 uuid.workspace = true
 chrono.workspace = true
-axum = { workspace = true, features = ["ws"] }
+axum = { workspace = true, features = ["ws"], optional = true }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3"
 livekit-protocol = "0.12"
 prost = "0.14"
 base64 = "0.22"
+
+[dev-dependencies]
+axum = { workspace = true, features = ["ws"] }
+conflux-livekit = { path = "../conflux-livekit", features = ["mock-server"] }
 
 [lints]
 workspace = true

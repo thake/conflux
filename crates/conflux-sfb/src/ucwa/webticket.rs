@@ -65,10 +65,16 @@ impl UcwaAuth {
 pub(crate) fn ensure_https_or_loopback(raw_url: &str, context: &str) -> Result<Url> {
     let parsed =
         Url::parse(raw_url).map_err(|e| SfbError::Ucwa(format!("invalid {context} URL: {e}")))?;
-    let is_loopback = matches!(
-        parsed.host_str(),
-        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
-    );
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| SfbError::Ucwa(format!("{context} URL missing host")))?;
+    if conflux_common::is_link_local_or_unspecified_host(host) {
+        return Err(SfbError::Ucwa(format!(
+            "refusing link-local/unspecified {context} endpoint"
+        )));
+    }
+    let is_loopback = conflux_common::is_loopback_host(host);
     if parsed.scheme() != "https" && !is_loopback {
         return Err(SfbError::Ucwa(format!(
             "refusing to transmit credentials over non-HTTPS {context} endpoint"
@@ -253,7 +259,7 @@ pub fn parse_anon_webticket_response(xml: &str) -> Result<(String, u64)> {
                         .ok()
                         .and_then(|bytes| String::from_utf8(bytes).ok())
                         .map(|s| strip_ascii_whitespace(&s))
-                        .filter(|s| s.len() >= 4 && s[..4].eq_ignore_ascii_case("cwt="))
+                        .filter(|s| s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cwt=")))
                         .unwrap_or(compact)
                 })
         })
@@ -265,7 +271,10 @@ pub fn parse_anon_webticket_response(xml: &str) -> Result<(String, u64)> {
             )
         })?;
 
-    let cwt = if raw_ticket.len() >= 4 && raw_ticket[..4].eq_ignore_ascii_case("cwt=") {
+    let cwt = if raw_ticket
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("cwt="))
+    {
         format!("cwt={}", &raw_ticket[4..])
     } else {
         format!("cwt={raw_ticket}")

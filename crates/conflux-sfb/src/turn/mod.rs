@@ -98,7 +98,6 @@ pub enum TurnTransport {
 }
 
 /// Active MS-TURN allocation on a Skype for Business Edge relay (UDP or Pseudo-TLS TCP 443).
-#[derive(Debug)]
 pub struct TurnAllocation {
     pub transport: TurnTransport,
     pub socket: Option<UdpSocket>,
@@ -118,6 +117,22 @@ pub struct TurnAllocation {
     pub use_sha256: bool,
     /// 24-byte `[MS-TURN]` MS-SEQUENCE-NUMBER (`0x8050`) returned by `Allocate Success` (if any).
     pub ms_seq_num: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for TurnAllocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnAllocation")
+            .field("transport", &self.transport)
+            .field("relay_server", &self.relay_server)
+            .field("relayed_addr", &self.relayed_addr)
+            .field("mapped_addr", &self.mapped_addr)
+            .field("realm", &self.realm)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("md5_key", &"[REDACTED]")
+            .field("use_sha256", &self.use_sha256)
+            .finish()
+    }
 }
 
 impl TurnAllocation {
@@ -358,13 +373,31 @@ pub async fn allocate_turn_udp(
         .map_err(|e| SfbError::MediaNegotiation(format!("TURN send failed: {e}")))?;
 
     let mut buf = [0u8; 2048];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
-        .await
-        .map_err(|_| SfbError::MediaNegotiation(format!("TURN UDP timeout from {server_addr}")))?
-        .map_err(|e| SfbError::MediaNegotiation(format!("TURN recv failed: {e}")))?;
-
-    let resp1 = parse_stun_message(&buf[..n])
-        .ok_or_else(|| SfbError::MediaNegotiation("invalid STUN response".into()))?;
+    let resp1 = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return Err(SfbError::MediaNegotiation(format!(
+                    "TURN UDP timeout from {server_addr}"
+                )));
+            }
+            let (n, src) = tokio::time::timeout(rem, socket.recv_from(&mut buf))
+                .await
+                .map_err(|_| {
+                    SfbError::MediaNegotiation(format!("TURN UDP timeout from {server_addr}"))
+                })?
+                .map_err(|e| SfbError::MediaNegotiation(format!("TURN recv failed: {e}")))?;
+            if src != server_addr {
+                continue;
+            }
+            if let Some(parsed) = parse_stun_message(&buf[..n])
+                && parsed.tx_id == tx1
+            {
+                break parsed;
+            }
+        }
+    };
 
     if resp1.msg_type == MSG_ALLOCATE_SUCCESS {
         let relayed = extract_relayed_addr(&resp1)?;
@@ -416,13 +449,37 @@ pub async fn allocate_turn_udp(
         .await
         .map_err(|e| SfbError::MediaNegotiation(format!("TURN auth send failed: {e}")))?;
 
-    let (n2, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
-        .await
-        .map_err(|_| SfbError::MediaNegotiation(format!("TURN auth timeout from {server_addr}")))?
-        .map_err(|e| SfbError::MediaNegotiation(format!("TURN auth recv failed: {e}")))?;
-
-    let resp2 = parse_stun_message(&buf[..n2])
-        .ok_or_else(|| SfbError::MediaNegotiation("invalid STUN auth response".into()))?;
+    let resp2 = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return Err(SfbError::MediaNegotiation(format!(
+                    "TURN auth timeout from {server_addr}"
+                )));
+            }
+            let (n2, src2) = tokio::time::timeout(rem, socket.recv_from(&mut buf))
+                .await
+                .map_err(|_| {
+                    SfbError::MediaNegotiation(format!("TURN auth timeout from {server_addr}"))
+                })?
+                .map_err(|e| SfbError::MediaNegotiation(format!("TURN auth recv failed: {e}")))?;
+            if src2 != server_addr {
+                continue;
+            }
+            if let Some(parsed) = parse_stun_message(&buf[..n2])
+                && parsed.tx_id == tx2
+            {
+                if parsed.msg_type == MSG_ALLOCATE_SUCCESS
+                    && !crate::stun::verify_stun_integrity(&buf[..n2], &key, use_sha256)
+                {
+                    tracing::warn!(%server_addr, "Ignoring unauthenticated TURN UDP Allocate Success");
+                    continue;
+                }
+                break parsed;
+            }
+        }
+    };
 
     if resp2.msg_type != MSG_ALLOCATE_SUCCESS {
         let err_code = resp2.error_code();

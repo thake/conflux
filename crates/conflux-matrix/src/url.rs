@@ -105,7 +105,9 @@ impl MatrixCallUrl {
                 }
                 "homeserver" | "hs" if !v.is_empty() => homeserver_override = Some(v.into_owned()),
                 "room" | "roomId" if !v.is_empty() => query_room = Some(v.into_owned()),
-                "http" if v == "1" || v == "true" => scheme = "http".to_string(),
+                "http" if (v == "1" || v == "true") && conflux_common::is_loopback_host(&host) => {
+                    scheme = "http".to_string();
+                }
                 _ => {}
             }
         }
@@ -152,6 +154,19 @@ impl MatrixCallUrl {
             .filter(|r| !r.is_empty())
             .ok_or_else(|| MatrixError::InvalidUrl("missing room identifier or slug".into()))?;
 
+        let outer_port_part = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let outer_origin = format!("{scheme}://{host}{outer_port_part}");
+        if let Some(ref hs) = homeserver_override {
+            conflux_common::validate_derived_endpoint_url(&outer_origin, hs.trim(), false)
+                .map_err(|e| MatrixError::InvalidUrl(format!("unsafe homeserver override: {e}")))?;
+        }
+        if let Some(ref lk) = livekit_service_url {
+            conflux_common::validate_derived_endpoint_url(&outer_origin, lk.trim(), false)
+                .map_err(|e| {
+                    MatrixError::InvalidUrl(format!("unsafe livekit_service_url override: {e}"))
+                })?;
+        }
+
         // Derive the Matrix homeserver from `?homeserver=`, `viaServers=`, or the `:server_name`
         // suffix of a room ID/alias (`!room:example.org` / `#room:example.org`) when hosted via
         // a static Element Call SPA (like `call.element.io`).
@@ -165,17 +180,21 @@ impl MatrixCallUrl {
                     .filter(|s| !s.is_empty())
             });
             if let Some(domain) = derived_domain {
-                if domain.starts_with("http://") || domain.starts_with("https://") {
+                let candidate = if domain.starts_with("http://") || domain.starts_with("https://") {
                     domain.trim_end_matches('/').to_string()
                 } else {
                     format!("https://{domain}")
-                }
+                };
+                conflux_common::validate_derived_endpoint_url(&outer_origin, &candidate, false)
+                    .map_err(|e| {
+                        MatrixError::InvalidUrl(format!("unsafe derived homeserver: {e}"))
+                    })?;
+                candidate
             } else {
                 "https://matrix-client.matrix.org".to_string()
             }
         } else {
-            let port_part = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-            format!("{scheme}://{host}{port_part}")
+            outer_origin
         };
 
         Ok(Self {

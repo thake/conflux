@@ -54,6 +54,123 @@ pub fn redact_url_query(raw_url: &str) -> &str {
     without_query.split('#').next().unwrap_or(without_query)
 }
 
+/// Returns `true` if `host` refers to a loopback address (`localhost`, `127.0.0.0/8`, `::1`,
+/// or IPv4-mapped loopback `::ffff:127.0.0.0/104`).
+pub fn is_loopback_host(host: &str) -> bool {
+    let clean = host.trim().trim_matches(['[', ']']);
+    if clean.eq_ignore_ascii_case("localhost") || clean.ends_with(".localhost") {
+        return true;
+    }
+    match clean.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` if `host` is a link-local (`169.254.0.0/16`, `fe80::/10`) or unspecified
+/// (`0.0.0.0/8`, `::`) IP literal (e.g. cloud metadata services).
+pub fn is_link_local_or_unspecified_host(host: &str) -> bool {
+    let clean = host.trim().trim_matches(['[', ']']);
+    match clean.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_link_local() || v4.is_unspecified() || v4.octets()[0] == 0
+                })
+        }
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` when two URLs parse cleanly and share the exact same HTTP(S)/WS(S) tuple origin
+/// (`scheme`, `host`, `port`).
+pub fn is_same_origin(a: &str, b: &str) -> bool {
+    let Ok(ua) = url::Url::parse(a) else {
+        return false;
+    };
+    let Ok(ub) = url::Url::parse(b) else {
+        return false;
+    };
+    ua.origin().is_tuple() && ua.origin() == ub.origin()
+}
+
+/// Validates a server-derived or override endpoint URL (`target_url`) relative to the user-entered
+/// `outer_url`:
+/// - Enforces allowed schemes (`https` or `wss` when `allow_ws`; plaintext `http`/`ws` is allowed
+///   ONLY when both `outer_url` is plaintext AND `target_url` is loopback, preventing `https -> http`
+///   downgrades and non-loopback cleartext token transmission).
+/// - Rejects loopback (`127.0.0.0/8`, `localhost`, `::1`), unspecified (`0.0.0.0/8`, `::`), and
+///   link-local/metadata (`169.254.0.0/16`, `fe80::/10`) targets whenever `outer_url` is remote.
+pub fn validate_derived_endpoint_url(
+    outer_url: &str,
+    target_url: &str,
+    allow_ws: bool,
+) -> Result<url::Url, String> {
+    let outer = url::Url::parse(outer_url).map_err(|e| format!("invalid outer URL: {e}"))?;
+    let outer_host = outer
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "outer URL missing host".to_string())?;
+    let outer_is_loopback = is_loopback_host(outer_host);
+    let outer_is_secure = matches!(outer.scheme(), "https" | "wss");
+
+    let target =
+        url::Url::parse(target_url).map_err(|e| format!("invalid derived endpoint URL: {e}"))?;
+    let target_host = target
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "derived endpoint URL missing host".to_string())?;
+    let target_is_loopback = is_loopback_host(target_host);
+
+    if is_link_local_or_unspecified_host(target_host) {
+        return Err(format!(
+            "refusing link-local/unspecified derived endpoint host '{target_host}'"
+        ));
+    }
+    if !outer_is_loopback && target_is_loopback {
+        return Err(format!(
+            "refusing remote-to-loopback derived endpoint host '{target_host}'"
+        ));
+    }
+
+    let scheme_ok = match target.scheme() {
+        "https" => true,
+        "wss" => allow_ws,
+        "http" => !outer_is_secure && target_is_loopback,
+        "ws" => allow_ws && !outer_is_secure && target_is_loopback,
+        other => {
+            return Err(format!("unsupported derived endpoint scheme '{other}'"));
+        }
+    };
+    if !scheme_ok {
+        return Err(format!(
+            "refusing insecure '{}' derived endpoint for outer scheme '{}'",
+            target.scheme(),
+            outer.scheme()
+        ));
+    }
+    Ok(target)
+}
+
+/// Validates a room slug interpolated into a URL path segment (e.g. Jitsi breakout room slug).
+pub fn is_safe_room_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 256
+        && !slug.contains("..")
+        && !slug.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | '\\' | '?' | '#' | '@' | '\'' | '"')
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +221,96 @@ mod tests {
             redact_url_query("https://meet.example.org/room"),
             "https://meet.example.org/room"
         );
+    }
+
+    #[test]
+    fn validate_derived_endpoint_blocks_ssrf_and_downgrades() {
+        // Remote HTTPS -> remote HTTPS/WSS allowed
+        assert!(
+            validate_derived_endpoint_url(
+                "https://matrix.example.org/room",
+                "https://jwt.example.org",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_derived_endpoint_url(
+                "https://bbb.example.org/b/abc",
+                "wss://sfu.example.org/livekit",
+                true
+            )
+            .is_ok()
+        );
+        // Remote HTTPS -> loopback / metadata / plaintext HTTP/WS blocked
+        assert!(
+            validate_derived_endpoint_url(
+                "https://matrix.example.org/room",
+                "http://127.0.0.1:8080/sfu/get",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_derived_endpoint_url(
+                "https://matrix.example.org/room",
+                "https://127.0.0.1:8443/sfu/get",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_derived_endpoint_url(
+                "https://matrix.example.org/room",
+                "https://169.254.169.254/latest/meta-data/",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_derived_endpoint_url(
+                "https://bbb.example.org/b/abc",
+                "ws://sfu.example.org/livekit",
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_derived_endpoint_url(
+                "https://localhost:8443/b/abc",
+                "http://localhost:8080/api",
+                false
+            )
+            .is_err()
+        );
+        // Local loopback HTTP -> loopback HTTP/WS allowed (for local mocks & Docker Matrix)
+        assert!(
+            validate_derived_endpoint_url(
+                "http://127.0.0.1:8008/room",
+                "http://127.0.0.1:8080",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_derived_endpoint_url(
+                "http://127.0.0.1:8008/room",
+                "ws://127.0.0.1:7880",
+                true
+            )
+            .is_ok()
+        );
+        assert!(is_same_origin(
+            "https://bbb.example.org:8443/a",
+            "https://bbb.example.org:8443/b"
+        ));
+        assert!(!is_same_origin(
+            "https://bbb.example.org/a",
+            "https://evil.example.org/a"
+        ));
+        assert!(is_safe_room_slug("team-alpha_1"));
+        assert!(!is_safe_room_slug("../admin"));
+        assert!(!is_safe_room_slug("room?jwt=evil"));
+        assert!(!is_safe_room_slug("room#frag"));
     }
 }

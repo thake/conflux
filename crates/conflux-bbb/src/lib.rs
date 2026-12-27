@@ -24,6 +24,7 @@
 pub mod client;
 pub mod error;
 pub mod livekit;
+#[cfg(any(test, feature = "mock-server"))]
 pub mod mock_server;
 pub mod sfu;
 pub mod url;
@@ -41,6 +42,7 @@ pub use livekit::{
     BbbLiveKitClient, LiveKitEvent, LiveKitIceServer, LiveKitJoinInfo, LiveKitParticipant,
     LiveKitTarget, LiveKitTrackInfo, LiveKitTrackKind, LiveKitTrackSource,
 };
+#[cfg(any(test, feature = "mock-server"))]
 pub use mock_server::{
     BbbMockConfig, BbbMockServerMode, RunningBbbMockServer, start_bbb_mock_server,
 };

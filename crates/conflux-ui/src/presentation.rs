@@ -72,10 +72,38 @@ fn decode_slide_pixbuf_cached(
     Some(pixbuf)
 }
 
+const MAX_SLIDE_INPUT_DIM: i32 = 8192;
+
+fn sniff_allowed_slide_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(512)]).ok()?;
+    let trimmed = head.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with("<svg")
+        || trimmed.starts_with("<?xml")
+        || trimmed.starts_with("<!DOCTYPE svg")
+    {
+        return Some("image/svg+xml");
+    }
+    None
+}
+
 fn decode_slide_pixbuf(bytes: &[u8], target_w: i32, target_h: i32) -> Option<gdk_pixbuf::Pixbuf> {
-    let loader = gdk_pixbuf::PixbufLoader::new();
+    let mime = sniff_allowed_slide_mime(bytes)?;
+    let loader = gdk_pixbuf::PixbufLoader::with_mime_type(mime).ok()?;
+    let rejected = std::rc::Rc::new(std::cell::Cell::new(false));
+    let rejected_cb = std::rc::Rc::clone(&rejected);
     loader.connect_size_prepared(move |l, img_w, img_h| {
-        if img_w > 0 && img_h > 0 && target_w > 0 && target_h > 0 {
+        if img_w <= 0 || img_h <= 0 || img_w > MAX_SLIDE_INPUT_DIM || img_h > MAX_SLIDE_INPUT_DIM {
+            rejected_cb.set(true);
+            l.set_size(1, 1);
+            return;
+        }
+        if target_w > 0 && target_h > 0 {
             let scale = (target_w as f64 / img_w as f64).min(target_h as f64 / img_h as f64);
             let scaled_w = ((img_w as f64) * scale).round().max(1.0) as i32;
             let scaled_h = ((img_h as f64) * scale).round().max(1.0) as i32;
@@ -84,6 +112,9 @@ fn decode_slide_pixbuf(bytes: &[u8], target_w: i32, target_h: i32) -> Option<gdk
     });
     loader.write(bytes).ok()?;
     loader.close().ok()?;
+    if rejected.get() {
+        return None;
+    }
     loader.pixbuf()
 }
 
@@ -179,6 +210,12 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
                     if !x.is_finite() || !y.is_finite() || !rw.is_finite() || !rh.is_finite() {
                         continue;
                     }
+                    let (x, y, rw, rh) = (
+                        x.clamp(-2.0, 3.0),
+                        y.clamp(-2.0, 3.0),
+                        rw.clamp(-3.0, 3.0),
+                        rh.clamp(-3.0, 3.0),
+                    );
                     cr.rectangle(
                         area_x + x * area_w,
                         area_y + y * area_h,
@@ -191,6 +228,7 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
                     if !cx.is_finite() || !cy.is_finite() || !rx.is_finite() || !ry.is_finite() {
                         continue;
                     }
+                    let (cx, cy) = (cx.clamp(-2.0, 3.0), cy.clamp(-2.0, 3.0));
                     let _ = cr.save();
                     cr.translate(area_x + cx * area_w, area_y + cy * area_h);
                     cr.scale(
@@ -205,15 +243,22 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
                     if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
                         continue;
                     }
-                    cr.move_to(area_x + x1 * area_w, area_y + y1 * area_h);
-                    cr.line_to(area_x + x2 * area_w, area_y + y2 * area_h);
+                    cr.move_to(
+                        area_x + x1.clamp(-2.0, 3.0) * area_w,
+                        area_y + y1.clamp(-2.0, 3.0) * area_h,
+                    );
+                    cr.line_to(
+                        area_x + x2.clamp(-2.0, 3.0) * area_w,
+                        area_y + y2.clamp(-2.0, 3.0) * area_h,
+                    );
                     let _ = cr.stroke();
                 }
                 WhiteboardShapeKind::Polyline { points } => {
                     let mut valid = points
                         .iter()
                         .copied()
-                        .filter(|(px, py)| px.is_finite() && py.is_finite());
+                        .filter(|(px, py)| px.is_finite() && py.is_finite())
+                        .map(|(px, py)| (px.clamp(-2.0, 3.0), py.clamp(-2.0, 3.0)));
                     if let Some((x0, y0)) = valid.next() {
                         cr.move_to(area_x + x0 * area_w, area_y + y0 * area_h);
                         for (px, py) in valid {
@@ -228,7 +273,10 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
                     }
                     cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
                     cr.set_font_size(24.0);
-                    cr.move_to(area_x + x * area_w, area_y + y * area_h + 22.0);
+                    cr.move_to(
+                        area_x + x.clamp(-2.0, 3.0) * area_w,
+                        area_y + y.clamp(-2.0, 3.0) * area_h + 22.0,
+                    );
                     let _ = cr.show_text(text);
                 }
             }

@@ -38,3 +38,8 @@ pub(crate) mod state;
 pub(crate) mod test_harness;
 pub(crate) mod theme;
 pub(crate) mod ui_helpers;
+
+/// Sets the `--ux-filter` substring without mutating process environment variables.
+pub fn set_ux_filter(filter: Option<String>) {
+    test_harness::set_ux_filter(filter);
+}

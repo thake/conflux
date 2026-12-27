@@ -97,18 +97,38 @@ pub struct MatrixServerConfig {
     pub server_reachable: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct LiveKitSfuGrant {
     pub url: String,
     pub jwt: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl std::fmt::Debug for LiveKitSfuGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveKitSfuGrant")
+            .field("url", &conflux_common::redact_url_query(&self.url))
+            .field("jwt", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct OpenIdToken {
     access_token: String,
     expires_in: u64,
     matrix_server_name: String,
     token_type: String,
+}
+
+impl std::fmt::Debug for OpenIdToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenIdToken")
+            .field("access_token", &"[REDACTED]")
+            .field("expires_in", &self.expires_in)
+            .field("matrix_server_name", &self.matrix_server_name)
+            .field("token_type", &self.token_type)
+            .finish()
+    }
 }
 
 #[derive(Default)]
@@ -189,9 +209,29 @@ impl MatrixClient {
             reqwest::header::ACCEPT_LANGUAGE,
             reqwest::header::HeaderValue::from_static(BROWSER_ACCEPT_LANGUAGE),
         );
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            if let Some(prev) = attempt.previous().last() {
+                if prev.scheme() == "https" && attempt.url().scheme() != "https" {
+                    return attempt.error("refusing https -> http redirect downgrade");
+                }
+                let prev_path = prev.path().to_ascii_lowercase();
+                let is_auth_path =
+                    prev_path.starts_with("/_matrix/") || prev_path.starts_with("/sfu/");
+                if is_auth_path && prev.origin() != attempt.url().origin() {
+                    return attempt
+                        .error("refusing cross-origin redirect on authenticated Matrix endpoint");
+                }
+            }
+            attempt.follow()
+        });
         let http = Client::builder()
             .user_agent(BROWSER_USER_AGENT)
             .default_headers(headers)
+            .referer(false)
+            .redirect(redirect_policy)
             .connect_timeout(std::time::Duration::from_secs(12))
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
@@ -250,7 +290,21 @@ impl MatrixClient {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                hs_url = base.trim_end_matches('/').to_string();
+                let candidate = base.trim_end_matches('/');
+                if conflux_common::validate_derived_endpoint_url(
+                    &parsed.homeserver_url,
+                    candidate,
+                    false,
+                )
+                .is_ok()
+                {
+                    hs_url = candidate.to_string();
+                } else {
+                    warn!(
+                        url = %conflux_common::redact_url_query(candidate),
+                        "Ignoring unsafe Matrix .well-known homeserver base_url"
+                    );
+                }
             }
             if lk_svc_url.is_none()
                 && let Some(foci) = v
@@ -262,8 +316,21 @@ impl MatrixClient {
                     if f.get("type").and_then(Value::as_str) == Some("livekit")
                         && let Some(u) = f.get("livekit_service_url").and_then(Value::as_str)
                     {
-                        lk_svc_url = Some(u.trim_end_matches('/').to_string());
-                        break;
+                        let candidate = u.trim_end_matches('/');
+                        if conflux_common::validate_derived_endpoint_url(
+                            &parsed.homeserver_url,
+                            candidate,
+                            false,
+                        )
+                        .is_ok()
+                        {
+                            lk_svc_url = Some(candidate.to_string());
+                            break;
+                        }
+                        warn!(
+                            url = %conflux_common::redact_url_query(candidate),
+                            "Ignoring unsafe Matrix .well-known livekit_service_url"
+                        );
                     }
                 }
             }
@@ -308,6 +375,10 @@ impl MatrixClient {
             .send(MatrixEvent::StateChanged(MatrixState::Connecting));
 
         let hs = cfg.homeserver_url.clone();
+        // Validate homeserver endpoint security BEFORE sending any Bearer token (/whoami, /profile, /join).
+        conflux_common::validate_derived_endpoint_url(&parsed.homeserver_url, &hs, false).map_err(
+            |e| MatrixError::Auth(format!("Refusing unsafe Matrix homeserver URL: {e}")),
+        )?;
         let name_clean = if display_name.trim().is_empty() {
             "Guest".to_string()
         } else {
@@ -372,29 +443,13 @@ impl MatrixClient {
             )
         })?;
 
-        // Reject plaintext HTTP for non-loopback endpoints before transmitting Bearer/OpenID credentials
-        let is_secure_or_loopback = |raw_u: &str| -> bool {
-            url::Url::parse(raw_u).ok().is_some_and(|u| {
-                u.scheme() == "https"
-                    || (u.scheme() == "http"
-                        && u.host_str().is_some_and(|h| {
-                            let h = h.trim_matches(['[', ']']);
-                            h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
-                        }))
-            })
-        };
-        if !is_secure_or_loopback(&hs) {
-            return Err(MatrixError::Auth(
-                "Refusing to send Matrix credentials over plaintext http:// to a non-loopback homeserver"
-                    .into(),
-            ));
-        }
-        if !is_secure_or_loopback(&lk_svc) {
-            return Err(MatrixError::Auth(
-                "Refusing to send Matrix OpenID token over plaintext http:// to a non-loopback LiveKit JWT service"
-                    .into(),
-            ));
-        }
+        // Validate LiveKit JWT service endpoint before transmitting Matrix OpenID credentials
+        conflux_common::validate_derived_endpoint_url(&parsed.homeserver_url, &lk_svc, false)
+            .map_err(|e| {
+                MatrixError::Auth(format!(
+                    "Refusing unsafe Matrix LiveKit JWT service URL: {e}"
+                ))
+            })?;
 
         // Populate room/auth state so initial /sync can populate room members and active foci
         // before requesting LiveKit SFU JWT (matching Element Call join ordering).
@@ -458,7 +513,13 @@ impl MatrixClient {
             )));
         }
         let grant: LiveKitSfuGrant = sfu_resp.json().await?;
-        info!(sfu_url = %grant.url, %room_id, "Obtained MatrixRTC LiveKit SFU JWT from lk-jwt-service");
+        conflux_common::validate_derived_endpoint_url(&parsed.homeserver_url, &grant.url, true)
+            .map_err(|e| {
+                MatrixError::Auth(format!(
+                    "Refusing unsafe LiveKit SFU URL from lk-jwt-service: {e}"
+                ))
+            })?;
+        info!(sfu_url = %conflux_common::redact_url_query(&grant.url), %room_id, "Obtained MatrixRTC LiveKit SFU JWT from lk-jwt-service");
 
         // 5. Publish MSC3401/MSC4143 MatrixRTC `org.matrix.msc3401.call.member` state event
         //    matching Element Call (`membershipID` + `focus_selection: "multi_sfu"`).

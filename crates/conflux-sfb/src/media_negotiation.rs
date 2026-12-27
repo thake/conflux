@@ -82,7 +82,7 @@ impl std::fmt::Debug for TurnCredentials {
 }
 
 /// 30-byte SDES-SRTP master key (16 bytes) + master salt (14 bytes) for `AES_CM_128_HMAC_SHA1_80`.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct SrtpKeyMaterial {
     pub raw: [u8; 30],
 }
@@ -251,6 +251,35 @@ pub fn build_audio_sdp_offer(
         cand_type: "host".into(),
     }
     .to_sdp_line();
+    let mut ice_rand = [0u8; 21];
+    rand::rng().fill_bytes(&mut ice_rand);
+    let ice_ufrag: String = ice_rand[..4]
+        .iter()
+        .map(|b| {
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[(*b as usize) % 62]
+                as char
+        })
+        .collect();
+    let ice_pwd: String = ice_rand[4..21]
+        .iter()
+        .map(|b| {
+            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"[(*b as usize) % 64]
+                as char
+        })
+        .collect();
+    // Ensure RFC 5245 minimum 22-char ice-pwd by padding with 6 more random chars
+    let mut ice_pad = [0u8; 6];
+    rand::rng().fill_bytes(&mut ice_pad);
+    let ice_pwd = format!(
+        "{ice_pwd}{}",
+        ice_pad
+            .iter()
+            .map(
+                |b| b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"
+                    [(*b as usize) % 64] as char
+            )
+            .collect::<String>()
+    );
     format!(
         "v=0\r\n\
          o=- {session_id} 1 IN IP4 {local_ip}\r\n\
@@ -261,8 +290,8 @@ pub fn build_audio_sdp_offer(
          m=audio {rtp_port} RTP/SAVP 9 0 8 101\r\n\
          a=rtcp:{rtcp_port}\r\n\
          a=label:main-audio\r\n\
-         a=ice-ufrag:sfb4\r\n\
-         a=ice-pwd:confluxIceToken123456789\r\n\
+         a=ice-ufrag:{ice_ufrag}\r\n\
+         a=ice-pwd:{ice_pwd}\r\n\
          {cand_rtp}\r\n\
          {cand_rtcp}\r\n\
          {cand_tcp_act}\r\n\

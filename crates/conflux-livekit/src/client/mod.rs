@@ -99,8 +99,30 @@ impl LiveKitClient {
             normalized.push_str("/rtc");
         }
         let mut parsed = Url::parse(&normalized).map_err(|e| {
-            LiveKitError::InvalidUrl(format!("Invalid LiveKit URL '{base_url}': {e}"))
+            let safe = conflux_common::redact_url_query(base_url);
+            LiveKitError::InvalidUrl(format!("Invalid LiveKit URL '{safe}': {e}"))
         })?;
+        let host = parsed
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| LiveKitError::InvalidUrl("LiveKit URL missing host".into()))?;
+        if conflux_common::is_link_local_or_unspecified_host(host) {
+            return Err(LiveKitError::InvalidUrl(format!(
+                "refusing link-local/unspecified LiveKit host '{host}'"
+            )));
+        }
+        if !matches!(parsed.scheme(), "wss" | "ws") {
+            return Err(LiveKitError::InvalidUrl(format!(
+                "unsupported LiveKit scheme '{}'",
+                parsed.scheme()
+            )));
+        }
+        if parsed.scheme() == "ws" && !token.is_empty() && !conflux_common::is_loopback_host(host) {
+            return Err(LiveKitError::InvalidUrl(
+                "refusing to send LiveKit access_token over plaintext ws:// to a non-loopback host"
+                    .into(),
+            ));
+        }
         {
             let mut pairs = parsed.query_pairs_mut();
             pairs
@@ -143,9 +165,13 @@ impl LiveKitClient {
     ) -> Result<(Self, LiveKitJoinInfo, broadcast::Receiver<LiveKitEvent>)> {
         let rtc_url = Self::build_rtc_url(livekit_url, token, auto_subscribe)?;
         let ws_req = build_livekit_ws_request(&rtc_url)?;
-        let (ws_stream, _) = tokio_tungstenite::connect_async(ws_req)
-            .await
-            .map_err(|e| LiveKitError::WebSocket(format!("LiveKit WS connect failed: {e}")))?;
+        let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+        ws_cfg.max_message_size = Some(4 * 1024 * 1024);
+        ws_cfg.max_frame_size = Some(1024 * 1024);
+        let (ws_stream, _) =
+            tokio_tungstenite::connect_async_with_config(ws_req, Some(ws_cfg), false)
+                .await
+                .map_err(|e| LiveKitError::WebSocket(format!("LiveKit WS connect failed: {e}")))?;
         let (mut ws_sink, mut ws_source) = ws_stream.split();
 
         let (events_tx, events_rx) = broadcast::channel(256);
@@ -384,14 +410,35 @@ impl LiveKitClient {
                     tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
                     let (conn, used_fresh_join) = {
                         let recon_res = match build_livekit_ws_request(&reconnect_url) {
-                            Ok(req) => tokio_tungstenite::connect_async(req).await.ok(),
+                            Ok(req) => {
+                                let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+                                ws_cfg.max_message_size = Some(4 * 1024 * 1024);
+                                ws_cfg.max_frame_size = Some(1024 * 1024);
+                                tokio_tungstenite::connect_async_with_config(
+                                    req,
+                                    Some(ws_cfg),
+                                    false,
+                                )
+                                .await
+                                .ok()
+                            }
                             Err(_) => None,
                         };
                         if let Some(ok) = recon_res {
                             (Ok(ok), false)
                         } else {
                             let fresh_res = match build_livekit_ws_request(&fresh_rtc_url) {
-                                Ok(req) => tokio_tungstenite::connect_async(req).await,
+                                Ok(req) => {
+                                    let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+                                    ws_cfg.max_message_size = Some(4 * 1024 * 1024);
+                                    ws_cfg.max_frame_size = Some(1024 * 1024);
+                                    tokio_tungstenite::connect_async_with_config(
+                                        req,
+                                        Some(ws_cfg),
+                                        false,
+                                    )
+                                    .await
+                                }
                                 Err(e) => Err(tokio_tungstenite::tungstenite::Error::Io(
                                     std::io::Error::other(e.to_string()),
                                 )),

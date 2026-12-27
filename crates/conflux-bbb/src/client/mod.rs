@@ -189,20 +189,7 @@ pub struct BbbClient {
 impl BbbClient {
     pub fn new() -> Result<Self> {
         let cookie_jar = Arc::new(reqwest::cookie::Jar::default());
-        let mut default_headers = reqwest::header::HeaderMap::new();
-        default_headers.insert(
-            reqwest::header::ACCEPT_LANGUAGE,
-            reqwest::header::HeaderValue::from_static(BBB_ACCEPT_LANGUAGE),
-        );
-        let http = Client::builder()
-            .user_agent(BBB_BROWSER_USER_AGENT)
-            .default_headers(default_headers)
-            .referer(false)
-            .cookie_provider(Arc::clone(&cookie_jar))
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        let http = transport::build_bbb_http_client(Arc::clone(&cookie_jar))?;
         let (events_tx, _) = broadcast::channel(256);
         Ok(Self {
             http,
@@ -414,21 +401,29 @@ impl BbbClient {
                     }
                 }
 
-                if let Some(join_target) = candidate_join_url
-                    && let Ok(join_resp) = self.http.get(&join_target).send().await
-                {
-                    let cookies: Vec<String> = join_resp
-                        .cookies()
-                        .map(|c| format!("{}={}", c.name(), c.value()))
-                        .collect();
-                    if !cookies.is_empty() {
-                        ws_cookie = Some(cookies.join("; "));
-                    }
-                    if let Ok(resolved) = BbbMeetingUrl::parse(join_resp.url().as_str())
-                        && let Some(tok) = resolved.session_token.clone()
-                    {
-                        parsed = resolved;
-                        resolved_token = Some(tok);
+                if let Some(join_target) = candidate_join_url {
+                    conflux_common::validate_derived_endpoint_url(
+                        &parsed.origin,
+                        &join_target,
+                        false,
+                    )
+                    .map_err(|e| {
+                        BbbError::GraphQl(format!("Refusing unsafe Greenlight join URL: {e}"))
+                    })?;
+                    if let Ok(join_resp) = self.http.get(&join_target).send().await {
+                        let cookies: Vec<String> = join_resp
+                            .cookies()
+                            .map(|c| format!("{}={}", c.name(), c.value()))
+                            .collect();
+                        if !cookies.is_empty() {
+                            ws_cookie = Some(cookies.join("; "));
+                        }
+                        if let Ok(resolved) = BbbMeetingUrl::parse(join_resp.url().as_str())
+                            && let Some(tok) = resolved.session_token.clone()
+                        {
+                            parsed = resolved;
+                            resolved_token = Some(tok);
+                        }
                     }
                 }
             }
@@ -757,7 +752,7 @@ impl BbbClient {
                                 let _ = ws_sink.flush().await;
                                 break;
                             }
-                            debug!(frame = %outgoing, "BBB GraphQL tx frame");
+                            debug!(bytes = outgoing.len(), "BBB GraphQL tx frame");
                             if ws_sink.send(Message::Text(outgoing.into())).await.is_err() {
                                 break;
                             }
@@ -766,7 +761,7 @@ impl BbbClient {
                             match incoming {
                                 Some(Ok(Message::Text(txt))) => {
                                     last_rx_at = tokio::time::Instant::now();
-                                    debug!(frame = %txt, "BBB GraphQL rx frame");
+                                    debug!(bytes = txt.len(), "BBB GraphQL rx frame");
                                     if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                                         if v.get("type").and_then(Value::as_str) == Some("ping") {
                                             const PONG_FRAME: &str =

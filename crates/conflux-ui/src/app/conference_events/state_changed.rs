@@ -121,17 +121,30 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
             ctx.meeting.reaction_toast_label.set_text("");
             let (preserve_muted, preserve_cam, had_webrtc, had_live_media) = {
                 let m = media.borrow();
-                let muted = m
-                    .webrtc_mic
-                    .as_ref()
-                    .map_or(m.prejoin_join_muted, |w| w.is_muted());
-                let cam = m.webrtc_video_tx.is_some() || m.prejoin_cam_wanted;
+                let muted = if let Some(ref w) = m.webrtc_mic {
+                    w.is_muted()
+                } else if let Some(ref s) = m.srtp_audio {
+                    s.is_muted()
+                } else {
+                    m.prejoin_join_muted
+                };
+                let cam = m.webrtc_video_tx.is_some()
+                    || m.srtp_video_tx.is_some()
+                    || m.prejoin_cam_wanted;
                 let had_w = m.webrtc_media_started || m.webrtc_media_pending;
                 let live = m.webrtc_mic.is_some()
                     || m.webrtc_cmd_tx.is_some()
                     || m.webrtc_video_tx.is_some()
                     || m.webrtc_screen_tx.is_some()
                     || m.webrtc_media_started
+                    || m.srtp_audio.is_some()
+                    || m.srtp_video_tx.is_some()
+                    || m.srtp_video_rx.is_some()
+                    || m.vbss_video_tx.is_some()
+                    || m.vbss_video_rx.is_some()
+                    || m.screencast.is_some()
+                    || m.screen_capture.is_some()
+                    || m.rdp_task.is_some()
                     || m.inhibit_active;
                 (muted, cam, had_w, live)
             };

@@ -153,13 +153,25 @@ pub enum JitsiEvent {
     Error(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JitsiServerConfig {
     pub domain: String,
     pub muc_domain: String,
     pub ws_url: String,
     pub stun_urls: Vec<String>,
     pub server_reachable: bool,
+}
+
+impl std::fmt::Debug for JitsiServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JitsiServerConfig")
+            .field("domain", &self.domain)
+            .field("muc_domain", &self.muc_domain)
+            .field("ws_url", &conflux_common::redact_url_query(&self.ws_url))
+            .field("stun_urls", &self.stun_urls)
+            .field("server_reachable", &self.server_reachable)
+            .finish()
+    }
 }
 
 struct ActiveJitsiConn {
@@ -218,9 +230,23 @@ impl JitsiClient {
             reqwest::header::ACCEPT_LANGUAGE,
             reqwest::header::HeaderValue::from_static(BROWSER_ACCEPT_LANGUAGE),
         );
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            if let Some(prev) = attempt.previous().last()
+                && prev.scheme() == "https"
+                && attempt.url().scheme() != "https"
+            {
+                return attempt.error("refusing https -> http redirect downgrade");
+            }
+            attempt.follow()
+        });
         let http = Client::builder()
             .user_agent(BROWSER_USER_AGENT)
             .default_headers(default_headers)
+            .referer(false)
+            .redirect(redirect_policy)
             .connect_timeout(std::time::Duration::from_secs(12))
             .timeout(std::time::Duration::from_secs(20))
             .build()?;
@@ -313,13 +339,26 @@ impl JitsiClient {
     ) -> (mpsc::Sender<String>, tokio::task::JoinHandle<()>) {
         let (tx, mut rx) = mpsc::channel::<String>(32);
         let events_tx = self.events_tx.clone();
+        let shared = Arc::clone(&self.shared);
         let handle = tokio::spawn(async move {
             let safe_url = redact_url_query(&ws_url);
+            let outer_origin = shared.read().await.url.as_ref().map(|u| u.origin.clone());
+            if let Some(ref origin) = outer_origin
+                && let Err(e) = conflux_common::validate_derived_endpoint_url(origin, &ws_url, true)
+            {
+                tracing::warn!(ws_url = %safe_url, error = %e, "Refusing unsafe Jitsi Colibri WebSocket URL");
+                return;
+            }
             let Ok(ws_req) = build_jitsi_ws_request(&ws_url, None) else {
                 tracing::warn!(ws_url = %safe_url, "Invalid Jitsi Colibri WebSocket URL");
                 return;
             };
-            let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(ws_req).await else {
+            let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+            ws_cfg.max_message_size = Some(4 * 1024 * 1024);
+            ws_cfg.max_frame_size = Some(1024 * 1024);
+            let Ok((ws_stream, _)) =
+                tokio_tungstenite::connect_async_with_config(ws_req, Some(ws_cfg), false).await
+            else {
                 tracing::warn!(ws_url = %safe_url, "Failed to connect Jitsi Colibri WebSocket");
                 return;
             };
@@ -409,23 +448,21 @@ impl JitsiClient {
             stun_urls = extract_stun_urls(&body);
             if let Some(w) = extract_js_string(&body, "websocket") {
                 let mut resolved = if w.starts_with("ws://") || w.starts_with("wss://") {
-                    let is_safe = url::Url::parse(&w).ok().is_some_and(|wu| {
-                        let scheme_ok = if parsed.origin.starts_with("https://") {
-                            wu.scheme() == "wss"
-                        } else {
-                            true
-                        };
-                        let host_ok = wu
-                            .host_str()
-                            .is_some_and(|h| h.eq_ignore_ascii_case(&parsed.host));
-                        scheme_ok && (parsed.jwt.is_none() || host_ok)
-                    });
+                    let is_safe =
+                        conflux_common::validate_derived_endpoint_url(&parsed.origin, &w, true)
+                            .ok()
+                            .is_some_and(|wu| {
+                                let host_ok = wu
+                                    .host_str()
+                                    .is_some_and(|h| h.eq_ignore_ascii_case(&parsed.host));
+                                parsed.jwt.is_none() || host_ok
+                            });
                     if is_safe {
                         w
                     } else {
                         warn!(
                             host = %parsed.host,
-                            "Ignoring Jitsi config.js websocket that downgrades TLS or crosses host with JWT"
+                            "Ignoring unsafe Jitsi config.js websocket (TLS downgrade, SSRF, or cross-host JWT)"
                         );
                         parsed.default_ws_url()
                     }

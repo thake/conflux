@@ -81,8 +81,4 @@ install:
 	ls -lh ~/.local/bin/conflux ~/.local/bin/conflux-cli
 
 privacy-scan:
-	@if git diff HEAD -- . ':!Makefile' ':!justfile' | grep -E '^\+' | grep -v '^\+\+\+' | grep -iE "justice\.nsw\.gov|video\.nrw\.de|989890001|Tla\.N04VLX3odSANhwXrSA|dc2plvcse|dc1plvcse|45pjXWHLm|150\.5\.28|93\.184\.139|local.?record|record_meeting|start_recording"; then \
-		echo "ERROR: Forbidden pattern found in git diff HEAD!"; exit 1; \
-	else \
-		echo "PRIVACY_AND_RECORDER_SCAN_CLEAN"; \
-	fi
+	python3 scripts/privacy_scan.py

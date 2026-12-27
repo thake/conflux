@@ -146,8 +146,9 @@ pub(crate) async fn run_join(
                     );
                 }
                 MeetingEvent::AudioVideoNegotiated { sdp_answer } => {
+                    let safe_sdp = conflux_core::protocol::redact_sdp(&sdp_answer);
                     println!(
-                        "[av]    Received remote SDP answer ({} bytes)\n--- REMOTE SDP ---\n{sdp_answer}\n--- END SDP ---",
+                        "[av]    Received remote SDP answer ({} bytes)\n--- REMOTE SDP ---\n{safe_sdp}\n--- END SDP ---",
                         sdp_answer.len()
                     );
                     if let Some(parsed) = parse_sdp_answer(&sdp_answer) {
