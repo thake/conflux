@@ -10,7 +10,7 @@ use crate::config::{
     NotificationSettings, UserSettings, extract_host_key, parse_tags, redact_url_secrets,
     suggest_room_name,
 };
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_fmt};
 use crate::prejoin_view::{
     PassphraseMode, RoomListAction, append_passcode_to_url, detect_url_passphrase_mode,
     error_requests_passcode, extract_url_e2ee_secret, normalize_meeting_url,
@@ -222,37 +222,28 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                 if !entry.meta_label.is_mapped() {
                     continue;
                 }
-                let rem_text = if let Some(deadline) = entry.deadline {
-                    let rem = deadline.saturating_duration_since(now).as_secs();
-                    if rem == 0 {
-                        "Closing…".to_string()
-                    } else {
-                        format!("{} left", format_breakout_countdown(rem))
-                    }
-                } else if entry.duration_secs > 0 {
-                    format!("{}m", entry.duration_secs / 60)
-                } else {
-                    String::new()
-                };
-                if rem_text.is_empty() {
-                    entry
-                        .meta_label
-                        .set_text(&format!("{} participants", entry.participant_count));
-                } else {
-                    entry.meta_label.set_text(&format!(
-                        "{} participants · {rem_text}",
-                        entry.participant_count
+                let rem_secs = entry
+                    .deadline
+                    .map(|d| d.saturating_duration_since(now).as_secs());
+                entry
+                    .meta_label
+                    .set_text(&super::breakout_templates::format_breakout_room_meta(
+                        entry.participant_count,
+                        rem_secs,
+                        entry.duration_secs,
                     ));
-                }
             }
             if let Some(ref name) = m.breakout_active_name {
                 if let Some(deadline) = m.breakout_active_deadline {
                     let rem = deadline.saturating_duration_since(now).as_secs();
                     if rem == 0 {
-                        br_active_lbl_t.set_text(&format!("{name} · Closing…"));
+                        br_active_lbl_t.set_text(&format!("{name} · {}", tr("breakouts.closing")));
                     } else {
-                        br_active_lbl_t
-                            .set_text(&format!("{name} · {} left", format_breakout_countdown(rem)));
+                        let left = tr_fmt(
+                            "breakouts.time_left",
+                            &[("time", &format_breakout_countdown(rem))],
+                        );
+                        br_active_lbl_t.set_text(&format!("{name} · {left}"));
                     }
                 } else {
                     br_active_lbl_t.set_text(name);

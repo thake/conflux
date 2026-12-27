@@ -479,9 +479,13 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     {
         let media_br = Rc::clone(&media);
         let spin_sync = breakout_room_count_spin.clone();
+        let tpl_dd = ctx.meeting.breakout_template_dropdown.clone();
         settings_br_rooms_spin.connect_value_changed(move |s| {
             let val = s.value_as_int().clamp(1, 24) as u32;
-            spin_sync.set_value(f64::from(val));
+            // Don't silently overwrite an actively selected saved breakout template.
+            if tpl_dd.selected() == 0 {
+                spin_sync.set_value(f64::from(val));
+            }
             let mut m = media_br.borrow_mut();
             m.settings.breakout_default_rooms = val;
             if m.persist_settings {

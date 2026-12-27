@@ -297,7 +297,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 }
                 breakouts_list_for_loop.append(
                     &Label::builder()
-                        .label("No active breakout rooms")
+                        .label(tr("breakouts.no_active"))
                         .css_classes(["dim-label"])
                         .margin_top(12)
                         .build(),
@@ -330,19 +330,11 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     {
                         first_deadline = deadline;
                     }
-                    let meta_text = match rem_secs {
-                        Some(s) => format!(
-                            "{} participants · {} left",
-                            room.participants.len(),
-                            format_breakout_countdown(u64::from(s))
-                        ),
-                        None if room.duration_secs > 0 => format!(
-                            "{} participants · {}m",
-                            room.participants.len(),
-                            room.duration_secs / 60
-                        ),
-                        None => format!("{} participants", room.participants.len()),
-                    };
+                    let meta_text = super::super::breakout_templates::format_breakout_room_meta(
+                        room.participants.len(),
+                        rem_secs.map(u64::from),
+                        room.duration_secs,
+                    );
                     let meta = Label::builder()
                         .label(meta_text)
                         .xalign(0.0)
@@ -373,7 +365,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         );
                     }
 
-                    let join_br_btn = Button::with_label("Join");
+                    let join_br_btn = Button::with_label(&tr("breakouts.join"));
                     let rid = room.id.clone();
                     let br_slot = Arc::clone(&active_breakouts_for_loop);
                     let br_gen_click = Arc::clone(&session_gen_for_loop);
@@ -416,11 +408,10 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                                             let _ = tx_br
                                                 .send(UiMsg::SessionScoped {
                                                     session_gen: expected_gen,
-                                                    msg: Box::new(UiMsg::ActionErrorToast(
-                                                        format!(
-                                                            "Failed to join breakout room: {e}"
-                                                        ),
-                                                    )),
+                                                    msg: Box::new(UiMsg::ActionErrorToast(tr_fmt(
+                                                        "breakouts.err_join",
+                                                        &[("err", &e.to_string())],
+                                                    ))),
                                                 })
                                                 .await;
                                         }

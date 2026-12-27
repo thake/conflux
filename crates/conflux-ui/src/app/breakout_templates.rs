@@ -1,9 +1,10 @@
 //! Pure-core breakout room template planner, protocol-aware create-request builder,
-//! and GTK4 Breakouts sidebar template/options wiring.
+//! localized breakout room metadata formatter, and GTK4 Breakouts sidebar template/options wiring.
 
 use super::context::AppContext;
 use crate::config::BreakoutRoomTemplate;
 use crate::i18n::{tr, tr_fmt};
+use crate::state::format_breakout_countdown;
 use conflux_core::CreateBreakoutRoomsRequest;
 use gtk4::prelude::*;
 use gtk4::{Box as GtkBox, Entry, Label, Orientation};
@@ -38,6 +39,70 @@ pub(crate) fn template_dropdown_labels(
     labels
 }
 
+/// Pure-core decision for the template Save/Update button:
+/// returns `(is_sensitive, is_update)`.
+///
+/// - Sensitive when `entry_text` is non-empty OR a saved template is currently selected.
+/// - `is_update == true` when the effective target name matches an existing saved template
+///   (case-insensitive), signaling an in-place update rather than creating a brand-new template.
+pub(crate) fn template_save_action_state(
+    entry_text: &str,
+    selected_template_name: Option<&str>,
+    existing_templates: &[BreakoutRoomTemplate],
+) -> (bool, bool) {
+    let trimmed = entry_text.trim();
+    let effective = if !trimmed.is_empty() {
+        trimmed
+    } else if let Some(sel) = selected_template_name {
+        sel.trim()
+    } else {
+        ""
+    };
+    if effective.is_empty() {
+        return (false, false);
+    }
+    let matches_existing = existing_templates
+        .iter()
+        .any(|t| t.name.eq_ignore_ascii_case(effective));
+    (true, matches_existing)
+}
+
+/// Formats localized participant count + optional remaining countdown / duration for a breakout
+/// room row (shared by initial render in `collaboration.rs` and 1s ticker in `polling.rs`).
+///
+/// - `rem_secs = Some(0)` renders localized `"Closing…"`.
+/// - `rem_secs = Some(s)` renders `"{participants} · {time} left"`.
+/// - `rem_secs = None` with `duration_secs > 0` renders `"{participants} · {m}m"`.
+/// - `rem_secs = None` with `duration_secs == 0` (untimed Jitsi rooms) omits any duration suffix.
+pub(crate) fn format_breakout_room_meta(
+    participant_count: usize,
+    rem_secs: Option<u64>,
+    duration_secs: u32,
+) -> String {
+    let people = if participant_count == 1 {
+        tr("breakouts.participant_one")
+    } else {
+        tr_fmt(
+            "breakouts.participant_many",
+            &[("n", &participant_count.to_string())],
+        )
+    };
+    let time_part = match rem_secs {
+        Some(0) => tr("breakouts.closing"),
+        Some(s) => tr_fmt(
+            "breakouts.time_left",
+            &[("time", &format_breakout_countdown(s))],
+        ),
+        None if duration_secs > 0 => format!("{}m", duration_secs / 60),
+        None => String::new(),
+    };
+    if time_part.is_empty() {
+        people
+    } else {
+        format!("{people} · {time_part}")
+    }
+}
+
 /// Pure-core builder projecting UI breakout options into a protocol-compliant
 /// [`CreateBreakoutRoomsRequest`].
 ///
@@ -46,8 +111,8 @@ pub(crate) fn template_dropdown_labels(
 ///   otherwise `0` (Jitsi Prosody has no breakout timer).
 /// - `free_join` is respected only when `supports_free_join` is `true` (BBB 3.0/4.0),
 ///   otherwise `true`.
-/// - `room_names` is trimmed per room; if every room name is blank, emits `Vec::new()` so
-///   servers apply localized default room names (`isDefaultName: true`).
+/// - `room_names` is trimmed per room (preserving full UTF-8 / emojis); if every room name is
+///   blank, emits `Vec::new()` so servers apply localized default room names (`isDefaultName: true`).
 pub(crate) fn build_create_breakout_request(
     room_count: u32,
     draft_names: &[String],
@@ -83,6 +148,45 @@ pub(crate) fn build_create_breakout_request(
     }
 }
 
+fn selected_template_name(ctx: &AppContext) -> Option<String> {
+    let sel = ctx.meeting.breakout_template_dropdown.selected();
+    if sel == 0 {
+        return None;
+    }
+    let tid = ctx
+        .breakout_template_ids
+        .borrow()
+        .get((sel - 1) as usize)
+        .cloned()?;
+    ctx.media
+        .borrow()
+        .settings
+        .breakout_templates
+        .iter()
+        .find(|t| t.id == tid)
+        .map(|t| t.name.clone())
+}
+
+/// Keeps the template Save/Update button label & sensitivity aligned with the name entry
+/// and currently selected template.
+pub(crate) fn sync_template_save_button_state(ctx: &AppContext) {
+    let entry_txt = ctx.meeting.breakout_template_name_entry.text().to_string();
+    let sel_name = selected_template_name(ctx);
+    let templates = ctx.media.borrow().settings.breakout_templates.clone();
+    let (sensitive, is_update) =
+        template_save_action_state(&entry_txt, sel_name.as_deref(), &templates);
+    ctx.meeting
+        .breakout_template_save_btn
+        .set_sensitive(sensitive);
+    ctx.meeting
+        .breakout_template_save_btn
+        .set_label(&tr(if is_update {
+            "breakouts.template_update"
+        } else {
+            "breakouts.template_save"
+        }));
+}
+
 /// Rebuilds the saved-templates `DropDown` from `media.borrow().settings.breakout_templates`.
 /// If `select_id` is `Some(id)`, selects that saved template; otherwise selects index 0 ("Custom").
 pub(crate) fn rebuild_breakout_template_dropdown(ctx: &Rc<AppContext>, select_id: Option<&str>) {
@@ -108,6 +212,7 @@ pub(crate) fn rebuild_breakout_template_dropdown(ctx: &Rc<AppContext>, select_id
         .breakout_template_delete_btn
         .set_sensitive(target_idx > 0);
     ctx.programmatic_breakout_tpl.set(false);
+    sync_template_save_button_state(ctx);
 }
 
 /// Rebuilds the `1..=room_count` custom room-name `Entry` rows inside `breakout_names_list`.
@@ -116,10 +221,9 @@ pub(crate) fn rebuild_breakout_room_name_rows(ctx: &Rc<AppContext>) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
     }
+    ctx.sync_breakout_phase_visibility();
     let rooms_active = !ctx.active_breakout_rooms.borrow().is_empty();
-    let show = ctx.can_breakout_control.get() && !rooms_active;
-    ctx.meeting.breakout_names_box.set_visible(show);
-    if !show {
+    if !ctx.can_breakout_control.get() || rooms_active {
         return;
     }
 
@@ -147,10 +251,16 @@ pub(crate) fn rebuild_breakout_room_name_rows(ctx: &Rc<AppContext>) {
             .xalign(1.0)
             .css_classes(["dim-label", "chat-time"])
             .build();
+        let seq_s = seq.to_string();
         let entry = Entry::builder()
-            .placeholder_text(tr_fmt("breakouts.room_n", &[("n", &seq.to_string())]))
+            .placeholder_text(tr_fmt("breakouts.room_n", &[("n", &seq_s)]))
+            .enable_emoji_completion(true)
             .hexpand(true)
             .build();
+        entry.update_property(&[gtk4::accessible::Property::Label(&tr_fmt(
+            "breakouts.room_name_a11y",
+            &[("n", &seq_s)],
+        ))]);
         if let Some(val) = snapshot.get(idx)
             && !val.is_empty()
         {
@@ -164,7 +274,8 @@ pub(crate) fn rebuild_breakout_room_name_rows(ctx: &Rc<AppContext>) {
                     names[idx] = e.text().to_string();
                 }
                 drop(names);
-                super::breakout_assign::rebuild_breakout_assignment_panel(&c);
+                // In-place DropDown model sync avoids tearing down Assign Attendees rows on every keystroke.
+                super::breakout_assign::sync_breakout_assignment_room_labels(&c);
             }
         });
         row.append(&num_lbl);
@@ -173,7 +284,7 @@ pub(crate) fn rebuild_breakout_room_name_rows(ctx: &Rc<AppContext>) {
     }
 }
 
-/// Wires the saved breakout templates dropdown, Save/Delete buttons, and initial state.
+/// Wires the saved breakout templates dropdown, Save/Update & Delete buttons, and initial state.
 pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
     let default_mins = ctx
         .media
@@ -187,7 +298,21 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
     rebuild_breakout_template_dropdown(ctx, None);
     rebuild_breakout_room_name_rows(ctx);
 
-    // Selecting a saved template applies its room count + room names immediately.
+    // Keep Save/Update button label & sensitivity live as the user types a template name.
+    {
+        let ctx_w = Rc::downgrade(ctx);
+        ctx.meeting
+            .breakout_template_name_entry
+            .connect_changed(move |_| {
+                if let Some(c) = ctx_w.upgrade() {
+                    sync_template_save_button_state(&c);
+                }
+            });
+    }
+
+    // Selecting a saved template applies its room count + room names immediately;
+    // selecting "Custom Rooms" (0) clears the template name so the previous template isn't
+    // accidentally overwritten on Save.
     {
         let ctx_w = Rc::downgrade(ctx);
         ctx.meeting
@@ -204,6 +329,8 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
                     .breakout_template_delete_btn
                     .set_sensitive(sel > 0);
                 if sel == 0 {
+                    c.meeting.breakout_template_name_entry.set_text("");
+                    sync_template_save_button_state(&c);
                     return;
                 }
                 let tpl_id = c
@@ -212,6 +339,7 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
                     .get((sel - 1) as usize)
                     .cloned();
                 let Some(tid) = tpl_id else {
+                    sync_template_save_button_state(&c);
                     return;
                 };
                 let found = c
@@ -224,6 +352,7 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
                     .cloned();
                 if let Some(tpl) = found {
                     c.meeting.breakout_template_name_entry.set_text(&tpl.name);
+                    let has_custom_names = tpl.room_names.iter().any(|n| !n.trim().is_empty());
                     {
                         let mut names = c.breakout_room_names.borrow_mut();
                         *names = tpl.room_names.clone();
@@ -232,13 +361,17 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
                     c.meeting
                         .breakout_room_count_spin
                         .set_value(f64::from(tpl.room_count.clamp(1, 24)));
+                    if has_custom_names {
+                        c.meeting.breakout_names_expander.set_expanded(true);
+                    }
                     rebuild_breakout_room_name_rows(&c);
                     super::breakout_assign::rebuild_breakout_assignment_panel(&c);
                 }
+                sync_template_save_button_state(&c);
             });
     }
 
-    // Save button: upserts current room count + custom room names into UserSettings.
+    // Save/Update button: upserts current room count + custom room names into UserSettings.
     {
         let ctx_w = Rc::downgrade(ctx);
         ctx.meeting
@@ -254,23 +387,7 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
                     .trim()
                     .to_string();
                 if name.is_empty() {
-                    // If a saved template is selected, update it in place; else prompt focus.
-                    let sel = c.meeting.breakout_template_dropdown.selected();
-                    if sel > 0
-                        && let Some(tid) = c
-                            .breakout_template_ids
-                            .borrow()
-                            .get((sel - 1) as usize)
-                            .cloned()
-                        && let Some(existing) = c
-                            .media
-                            .borrow()
-                            .settings
-                            .breakout_templates
-                            .iter()
-                            .find(|t| t.id == tid)
-                            .map(|t| t.name.clone())
-                    {
+                    if let Some(existing) = selected_template_name(&c) {
                         name = existing;
                     } else {
                         c.meeting.breakout_template_name_entry.grab_focus();
@@ -304,11 +421,14 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
         ctx.meeting
             .breakout_template_name_entry
             .connect_activate(move |_| {
-                save_btn_enter.emit_clicked();
+                if save_btn_enter.is_sensitive() {
+                    save_btn_enter.emit_clicked();
+                }
             });
     }
 
-    // Delete button: removes currently selected saved template.
+    // Delete button: removes currently selected saved template (keeps draft names so user can
+    // re-save immediately on misclick) and shows a confirmation toast.
     {
         let ctx_w = Rc::downgrade(ctx);
         ctx.meeting
@@ -329,17 +449,24 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
                 else {
                     return;
                 };
-                let deleted = {
+                let deleted_name = {
                     let mut m = c.media.borrow_mut();
+                    let name = m
+                        .settings
+                        .breakout_templates
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| t.name.clone());
                     let ok = m.settings.delete_breakout_template(&tid);
                     if ok && m.persist_settings {
                         m.settings.save();
                     }
-                    ok
+                    ok.then_some(name).flatten()
                 };
-                if deleted {
+                if let Some(name) = deleted_name {
                     c.meeting.breakout_template_name_entry.set_text("");
                     rebuild_breakout_template_dropdown(&c, None);
+                    c.show_toast(&tr_fmt("breakouts.template_deleted", &[("name", &name)]), 3);
                 }
             });
     }
@@ -350,8 +477,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_protocol_aware_breakout_requests_for_bbb_vs_jitsi() {
-        let draft = vec![" Design ".into(), "".into(), "Backend".into()];
+    fn builds_protocol_aware_breakout_requests_for_bbb_vs_jitsi_including_emojis() {
+        let draft = vec![" 🚀 Design ".into(), "".into(), "👩‍💻 Backend".into()];
         let assignments = vec![(1, "u1".into()), (3, "u2".into())];
 
         // BBB supports duration & free_join
@@ -361,17 +488,17 @@ mod tests {
         assert_eq!(bbb_req.duration_minutes, 25);
         assert!(!bbb_req.free_join);
         assert!(!bbb_req.record);
-        assert_eq!(bbb_req.room_names, vec!["Design", "", "Backend"]);
+        assert_eq!(bbb_req.room_names, vec!["🚀 Design", "", "👩‍💻 Backend"]);
         assert_eq!(bbb_req.assignments, assignments);
 
-        // Jitsi supports room_count, room_names, assignments, but NOT duration or free_join
+        // Jitsi supports room_count, room_names (with emojis), assignments, but NOT duration/free_join
         let jitsi_req =
             build_create_breakout_request(3, &draft, 25, false, false, false, assignments.clone());
         assert_eq!(jitsi_req.room_count, 3);
         assert_eq!(jitsi_req.duration_minutes, 0);
         assert!(jitsi_req.free_join);
         assert!(!jitsi_req.record);
-        assert_eq!(jitsi_req.room_names, vec!["Design", "", "Backend"]);
+        assert_eq!(jitsi_req.room_names, vec!["🚀 Design", "", "👩‍💻 Backend"]);
 
         // All-blank draft emits empty room_names so servers use default room naming
         let blank_req = build_create_breakout_request(
@@ -387,11 +514,62 @@ mod tests {
     }
 
     #[test]
-    fn display_room_label_uses_custom_name_or_fallback() {
-        let draft = vec!["Design".into(), "   ".into(), "QA".into()];
-        assert_eq!(display_room_label(1, &draft, "Room 1"), "Design");
+    fn display_room_label_uses_custom_emoji_name_or_fallback() {
+        let draft = vec!["🎨 Design".into(), "   ".into(), "🧪 QA".into()];
+        assert_eq!(display_room_label(1, &draft, "Room 1"), "🎨 Design");
         assert_eq!(display_room_label(2, &draft, "Room 2"), "Room 2");
-        assert_eq!(display_room_label(3, &draft, "Room 3"), "QA");
+        assert_eq!(display_room_label(3, &draft, "Room 3"), "🧪 QA");
         assert_eq!(display_room_label(4, &draft, "Room 4"), "Room 4");
+    }
+
+    #[test]
+    fn template_save_action_state_distinguishes_disabled_save_and_update() {
+        let existing = vec![BreakoutRoomTemplate {
+            id: "t1".into(),
+            name: "🚀 Sprint".into(),
+            room_count: 3,
+            room_names: vec![],
+        }];
+        assert_eq!(
+            template_save_action_state("", None, &existing),
+            (false, false)
+        );
+        assert_eq!(
+            template_save_action_state("   ", None, &existing),
+            (false, false)
+        );
+        assert_eq!(
+            template_save_action_state("New Plan", None, &existing),
+            (true, false)
+        );
+        assert_eq!(
+            template_save_action_state("🚀 sprint", None, &existing),
+            (true, true)
+        );
+        assert_eq!(
+            template_save_action_state("", Some("🚀 Sprint"), &existing),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn format_breakout_room_meta_handles_singular_plural_countdown_and_untimed() {
+        // Untimed (Jitsi): no "0m" suffix
+        assert_eq!(format_breakout_room_meta(1, None, 0), "1 participant");
+        assert_eq!(format_breakout_room_meta(0, None, 0), "0 participants");
+        assert_eq!(format_breakout_room_meta(3, None, 0), "3 participants");
+        // Timed (BBB)
+        assert_eq!(
+            format_breakout_room_meta(1, Some(125), 300),
+            "1 participant · 02:05 left"
+        );
+        assert_eq!(
+            format_breakout_room_meta(2, Some(0), 300),
+            "2 participants · Closing…"
+        );
+        assert_eq!(
+            format_breakout_room_meta(4, None, 900),
+            "4 participants · 15m"
+        );
     }
 }

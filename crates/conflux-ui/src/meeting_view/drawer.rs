@@ -17,9 +17,11 @@ pub(super) struct SidebarDrawer {
     pub(super) mod_mute_all_btn: Button,
     pub(super) participants_list: ListBox,
     pub(super) breakouts_list: ListBox,
-    pub(super) breakout_controls_box: GtkBox,
+    pub(super) breakout_setup_box: GtkBox,
+    pub(super) breakout_active_controls_box: GtkBox,
     pub(super) breakout_room_count_spin: gtk4::SpinButton,
     pub(super) breakout_create_btn: Button,
+    pub(super) breakout_extend_btn: Button,
     pub(super) breakout_close_all_btn: Button,
     pub(super) breakout_template_dropdown: gtk4::DropDown,
     pub(super) breakout_template_name_entry: Entry,
@@ -29,7 +31,9 @@ pub(super) struct SidebarDrawer {
     pub(super) breakout_duration_spin: gtk4::SpinButton,
     pub(super) breakout_free_join_check: CheckButton,
     pub(super) breakout_names_box: GtkBox,
+    pub(super) breakout_names_expander: gtk4::Expander,
     pub(super) breakout_names_list: ListBox,
+    pub(super) breakout_broadcast_row: GtkBox,
     pub(super) breakout_broadcast_entry: Entry,
     pub(super) breakout_broadcast_btn: Button,
     pub(super) breakout_assign_box: GtkBox,
@@ -235,58 +239,76 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     people_tab.append(&mod_controls_bar);
     people_tab.append(&participants_scroll);
 
-    // Breakouts tab (capability-driven: shown only when backend advertises `breakout_rooms`)
+    // Breakouts tab (capability-driven & phase-aware: setup vs. active rooms inside one smooth scroll)
     let breakouts_tab = GtkBox::builder()
         .orientation(Orientation::Vertical)
         .spacing(8)
         .vexpand(true)
         .build();
+    let breakouts_content = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(8)
+        .build();
 
-    let breakout_controls_box = GtkBox::builder()
+    // Phase 1: Moderator Setup controls (visible only when can_breakout_control && no active rooms)
+    let breakout_setup_box = GtkBox::builder()
         .orientation(Orientation::Vertical)
         .spacing(6)
         .visible(false)
         .build();
-    let breakout_btn_row = GtkBox::new(Orientation::Horizontal, 6);
-    let breakout_room_count_spin = gtk4::SpinButton::with_range(1.0, 24.0, 1.0);
-    breakout_room_count_spin.set_value(15.0);
-    breakout_room_count_spin.set_width_chars(2);
-    breakout_room_count_spin.set_tooltip_text(Some(&tr("breakouts.room_count_tooltip")));
-    let breakout_create_btn = Button::builder()
-        .label(tr("breakouts.create_rooms"))
-        .css_classes(["suggested-action"])
-        .hexpand(true)
-        .build();
-    let breakout_close_all_btn = Button::builder()
-        .label(tr("breakouts.close_all"))
-        .css_classes(["destructive-action"])
-        .build();
-    breakout_btn_row.append(&breakout_room_count_spin);
-    breakout_btn_row.append(&breakout_create_btn);
-    breakout_btn_row.append(&breakout_close_all_btn);
 
     let breakout_template_row = GtkBox::new(Orientation::Horizontal, 6);
     let breakout_template_dropdown =
         gtk4::DropDown::from_strings(&[&tr("breakouts.template_custom")]);
     breakout_template_dropdown.set_hexpand(true);
     breakout_template_dropdown.set_tooltip_text(Some(&tr("breakouts.template_select_tooltip")));
+    breakout_template_dropdown.update_property(&[gtk4::accessible::Property::Label(&tr(
+        "breakouts.template_select_tooltip",
+    ))]);
     let breakout_template_delete_btn = Button::builder()
         .icon_name("user-trash-symbolic")
         .css_classes(["flat"])
         .tooltip_text(tr("breakouts.template_delete_tooltip"))
         .sensitive(false)
         .build();
+    breakout_template_delete_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
+        "breakouts.template_delete_tooltip",
+    ))]);
     breakout_template_row.append(&breakout_template_dropdown);
     breakout_template_row.append(&breakout_template_delete_btn);
 
     let breakout_template_save_row = GtkBox::new(Orientation::Horizontal, 6);
     let breakout_template_name_entry = Entry::builder()
         .placeholder_text(tr("breakouts.template_name_placeholder"))
+        .enable_emoji_completion(true)
         .hexpand(true)
         .build();
-    let breakout_template_save_btn = Button::with_label(&tr("breakouts.template_save"));
+    breakout_template_name_entry.update_property(&[gtk4::accessible::Property::Label(&tr(
+        "breakouts.template_name_placeholder",
+    ))]);
+    let breakout_template_save_btn = Button::builder()
+        .label(tr("breakouts.template_save"))
+        .sensitive(false)
+        .build();
     breakout_template_save_row.append(&breakout_template_name_entry);
     breakout_template_save_row.append(&breakout_template_save_btn);
+
+    let breakout_rooms_row = GtkBox::new(Orientation::Horizontal, 6);
+    let breakout_rooms_lbl = Label::builder()
+        .label(tr("breakouts.rooms_label"))
+        .xalign(0.0)
+        .hexpand(true)
+        .css_classes(["dim-label", "chat-time"])
+        .build();
+    let breakout_room_count_spin = gtk4::SpinButton::with_range(1.0, 24.0, 1.0);
+    breakout_room_count_spin.set_value(15.0);
+    breakout_room_count_spin.set_width_chars(3);
+    breakout_room_count_spin.set_tooltip_text(Some(&tr("breakouts.room_count_tooltip")));
+    breakout_room_count_spin.update_property(&[gtk4::accessible::Property::Label(&tr(
+        "breakouts.room_count_tooltip",
+    ))]);
+    breakout_rooms_row.append(&breakout_rooms_lbl);
+    breakout_rooms_row.append(&breakout_room_count_spin);
 
     let breakout_duration_row = GtkBox::builder()
         .orientation(Orientation::Horizontal)
@@ -302,6 +324,9 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     let breakout_duration_spin = gtk4::SpinButton::with_range(1.0, 180.0, 1.0);
     breakout_duration_spin.set_value(15.0);
     breakout_duration_spin.set_width_chars(3);
+    breakout_duration_spin.update_property(&[gtk4::accessible::Property::Label(&tr(
+        "breakouts.duration_label",
+    ))]);
     breakout_duration_row.append(&breakout_duration_lbl);
     breakout_duration_row.append(&breakout_duration_spin);
 
@@ -316,32 +341,83 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .spacing(4)
         .visible(false)
         .build();
-    let breakout_names_title = Label::builder()
-        .label(tr("breakouts.room_names_heading"))
-        .xalign(0.0)
-        .css_classes(["dim-label", "chat-time"])
-        .build();
     let breakout_names_list = ListBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
         .css_classes(["chat-list"])
         .build();
     let breakout_names_scroll = ScrolledWindow::builder()
-        .max_content_height(130)
+        .max_content_height(160)
         .propagate_natural_height(true)
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .child(&breakout_names_list)
         .build();
-    breakout_names_box.append(&breakout_names_title);
-    breakout_names_box.append(&breakout_names_scroll);
+    let breakout_names_expander = gtk4::Expander::builder()
+        .label(tr("breakouts.room_names_heading"))
+        .expanded(false)
+        .child(&breakout_names_scroll)
+        .build();
+    breakout_names_box.append(&breakout_names_expander);
 
-    let breakout_broadcast_row = GtkBox::new(Orientation::Horizontal, 6);
+    let breakout_create_btn = Button::builder()
+        .label(tr("breakouts.create_rooms"))
+        .css_classes(["suggested-action"])
+        .hexpand(true)
+        .build();
+
+    breakout_setup_box.append(&breakout_template_row);
+    breakout_setup_box.append(&breakout_template_save_row);
+    breakout_setup_box.append(&breakout_rooms_row);
+    breakout_setup_box.append(&breakout_duration_row);
+    breakout_setup_box.append(&breakout_free_join_check);
+    breakout_setup_box.append(&breakout_names_box);
+    breakout_setup_box.append(&breakout_create_btn);
+    breakout_setup_box.append(&Separator::new(Orientation::Horizontal));
+
+    // Phase 2: Moderator Active-Rooms controls (visible only when can_breakout_control && rooms active)
+    let breakout_active_controls_box = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .visible(false)
+        .build();
+    let breakout_active_btn_row = GtkBox::new(Orientation::Horizontal, 6);
+    let breakout_extend_btn = Button::builder()
+        .label(tr("breakouts.extend_5m"))
+        .tooltip_text(tr("breakouts.extend_tooltip"))
+        .visible(false)
+        .build();
+    breakout_extend_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
+        "breakouts.extend_tooltip",
+    ))]);
+    let breakout_close_all_btn = Button::builder()
+        .label(tr("breakouts.close_all"))
+        .css_classes(["destructive-action"])
+        .hexpand(true)
+        .build();
+    breakout_active_btn_row.append(&breakout_extend_btn);
+    breakout_active_btn_row.append(&breakout_close_all_btn);
+
+    let breakout_broadcast_row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .visible(false)
+        .build();
     let breakout_broadcast_entry = Entry::builder()
         .placeholder_text(tr("breakouts.broadcast_placeholder"))
+        .enable_emoji_completion(true)
         .hexpand(true)
         .build();
     let breakout_broadcast_btn = Button::with_label(&tr("breakouts.send"));
     breakout_broadcast_row.append(&breakout_broadcast_entry);
     breakout_broadcast_row.append(&breakout_broadcast_btn);
+
+    breakout_active_controls_box.append(&breakout_active_btn_row);
+    breakout_active_controls_box.append(&breakout_broadcast_row);
+    breakout_active_controls_box.append(&Separator::new(Orientation::Horizontal));
+
+    let breakouts_list = ListBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .css_classes(["chat-list"])
+        .build();
 
     let breakout_assign_box = GtkBox::builder()
         .orientation(Orientation::Vertical)
@@ -367,7 +443,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .css_classes(["chat-list"])
         .build();
     let breakout_assign_scroll = ScrolledWindow::builder()
-        .max_content_height(150)
+        .max_content_height(180)
         .propagate_natural_height(true)
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .child(&breakout_assign_list)
@@ -375,26 +451,17 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     breakout_assign_box.append(&breakout_assign_header);
     breakout_assign_box.append(&breakout_assign_scroll);
 
-    breakout_controls_box.append(&breakout_btn_row);
-    breakout_controls_box.append(&breakout_template_row);
-    breakout_controls_box.append(&breakout_template_save_row);
-    breakout_controls_box.append(&breakout_duration_row);
-    breakout_controls_box.append(&breakout_free_join_check);
-    breakout_controls_box.append(&breakout_names_box);
-    breakout_controls_box.append(&breakout_broadcast_row);
-    breakout_controls_box.append(&breakout_assign_box);
-    breakout_controls_box.append(&Separator::new(Orientation::Horizontal));
+    breakouts_content.append(&breakout_setup_box);
+    breakouts_content.append(&breakout_active_controls_box);
+    breakouts_content.append(&breakouts_list);
+    breakouts_content.append(&breakout_assign_box);
 
-    let breakouts_list = ListBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .css_classes(["chat-list"])
-        .build();
     let breakouts_scroll = ScrolledWindow::builder()
         .vexpand(true)
-        .child(&breakouts_list)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .child(&breakouts_content)
         .build();
 
-    breakouts_tab.append(&breakout_controls_box);
     breakouts_tab.append(&breakouts_scroll);
 
     // Polls tab (capability-driven: shown only when backend advertises `polls`)
@@ -492,9 +559,11 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         mod_mute_all_btn,
         participants_list,
         breakouts_list,
-        breakout_controls_box,
+        breakout_setup_box,
+        breakout_active_controls_box,
         breakout_room_count_spin,
         breakout_create_btn,
+        breakout_extend_btn,
         breakout_close_all_btn,
         breakout_template_dropdown,
         breakout_template_name_entry,
@@ -504,7 +573,9 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         breakout_duration_spin,
         breakout_free_join_check,
         breakout_names_box,
+        breakout_names_expander,
         breakout_names_list,
+        breakout_broadcast_row,
         breakout_broadcast_entry,
         breakout_broadcast_btn,
         breakout_assign_box,

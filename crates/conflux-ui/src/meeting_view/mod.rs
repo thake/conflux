@@ -46,12 +46,14 @@ pub(crate) struct MeetingView {
     pub(crate) wb_color_btn: Button,
     pub(crate) wb_clear_btn: Button,
     pub(crate) breakouts_list: ListBox,
-    pub(crate) breakout_controls_box: GtkBox,
+    pub(crate) breakout_setup_box: GtkBox,
+    pub(crate) breakout_active_controls_box: GtkBox,
     pub(crate) breakout_active_banner: GtkBox,
     pub(crate) breakout_active_label: Label,
     pub(crate) breakout_leave_btn: Button,
     pub(crate) breakout_room_count_spin: gtk4::SpinButton,
     pub(crate) breakout_create_btn: Button,
+    pub(crate) breakout_extend_btn: Button,
     pub(crate) breakout_close_all_btn: Button,
     pub(crate) breakout_template_dropdown: gtk4::DropDown,
     pub(crate) breakout_template_name_entry: Entry,
@@ -61,7 +63,9 @@ pub(crate) struct MeetingView {
     pub(crate) breakout_duration_spin: gtk4::SpinButton,
     pub(crate) breakout_free_join_check: CheckButton,
     pub(crate) breakout_names_box: GtkBox,
+    pub(crate) breakout_names_expander: gtk4::Expander,
     pub(crate) breakout_names_list: ListBox,
+    pub(crate) breakout_broadcast_row: GtkBox,
     pub(crate) breakout_broadcast_entry: Entry,
     pub(crate) breakout_broadcast_btn: Button,
     pub(crate) breakout_assign_box: GtkBox,
@@ -394,9 +398,11 @@ impl MeetingView {
         let mod_mute_all_btn = drawer.mod_mute_all_btn;
         let participants_list = drawer.participants_list;
         let breakouts_list = drawer.breakouts_list;
-        let breakout_controls_box = drawer.breakout_controls_box;
+        let breakout_setup_box = drawer.breakout_setup_box;
+        let breakout_active_controls_box = drawer.breakout_active_controls_box;
         let breakout_room_count_spin = drawer.breakout_room_count_spin;
         let breakout_create_btn = drawer.breakout_create_btn;
+        let breakout_extend_btn = drawer.breakout_extend_btn;
         let breakout_close_all_btn = drawer.breakout_close_all_btn;
         let breakout_template_dropdown = drawer.breakout_template_dropdown;
         let breakout_template_name_entry = drawer.breakout_template_name_entry;
@@ -406,7 +412,9 @@ impl MeetingView {
         let breakout_duration_spin = drawer.breakout_duration_spin;
         let breakout_free_join_check = drawer.breakout_free_join_check;
         let breakout_names_box = drawer.breakout_names_box;
+        let breakout_names_expander = drawer.breakout_names_expander;
         let breakout_names_list = drawer.breakout_names_list;
+        let breakout_broadcast_row = drawer.breakout_broadcast_row;
         let breakout_broadcast_entry = drawer.breakout_broadcast_entry;
         let breakout_broadcast_btn = drawer.breakout_broadcast_btn;
         let breakout_assign_box = drawer.breakout_assign_box;
@@ -778,12 +786,14 @@ impl MeetingView {
             wb_color_btn,
             wb_clear_btn,
             breakouts_list,
-            breakout_controls_box,
+            breakout_setup_box,
+            breakout_active_controls_box,
             breakout_active_banner,
             breakout_active_label,
             breakout_leave_btn,
             breakout_room_count_spin,
             breakout_create_btn,
+            breakout_extend_btn,
             breakout_close_all_btn,
             breakout_template_dropdown,
             breakout_template_name_entry,
@@ -793,7 +803,9 @@ impl MeetingView {
             breakout_duration_spin,
             breakout_free_join_check,
             breakout_names_box,
+            breakout_names_expander,
             breakout_names_list,
+            breakout_broadcast_row,
             breakout_broadcast_entry,
             breakout_broadcast_btn,
             breakout_assign_box,

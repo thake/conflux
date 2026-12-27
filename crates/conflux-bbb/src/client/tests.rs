@@ -545,7 +545,7 @@ async fn breakout_create_preserves_custom_names_free_join_and_duration_with_blan
                 duration_minutes: 25,
                 free_join: false,
                 record: false,
-                room_names: vec![" Design ".into(), "   ".into(), "Backend".into()],
+                room_names: vec![" 🚀 Design ".into(), "   ".into(), "👩‍💻 Backend".into()],
                 assignments: vec![],
             })
             .await
@@ -567,9 +567,9 @@ async fn breakout_create_preserves_custom_names_free_join_and_duration_with_blan
             3,
             "expected 3 created breakout rooms ({mode:?})"
         );
-        assert_eq!(rooms[0].name, "Design");
+        assert_eq!(rooms[0].name, "🚀 Design");
         assert_eq!(rooms[1].name, "Room 2");
-        assert_eq!(rooms[2].name, "Backend");
+        assert_eq!(rooms[2].name, "👩‍💻 Backend");
         assert_eq!(rooms[0].duration_secs, 25 * 60);
         assert!(!rooms[0].is_free_join);
 

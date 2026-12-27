@@ -77,6 +77,25 @@ pub(crate) struct SnapshotWidgets {
     pub(crate) diagnostics_hud_body: Label,
     pub(crate) breakouts_dock_btn: Button,
     pub(crate) breakouts_list: ListBox,
+    pub(crate) breakout_setup_box: GtkBox,
+    pub(crate) breakout_active_controls_box: GtkBox,
+    pub(crate) breakout_extend_btn: Button,
+    pub(crate) breakout_broadcast_row: GtkBox,
+    pub(crate) breakout_template_dropdown: DropDown,
+    pub(crate) breakout_template_name_entry: Entry,
+    pub(crate) breakout_template_save_btn: Button,
+    pub(crate) breakout_template_delete_btn: Button,
+    pub(crate) breakout_room_count_spin: gtk4::SpinButton,
+    pub(crate) breakout_duration_row: GtkBox,
+    pub(crate) breakout_duration_spin: gtk4::SpinButton,
+    pub(crate) breakout_free_join_check: CheckButton,
+    pub(crate) breakout_names_box: GtkBox,
+    pub(crate) breakout_names_expander: gtk4::Expander,
+    pub(crate) breakout_names_list: ListBox,
+    pub(crate) breakout_assign_box: GtkBox,
+    pub(crate) breakout_assign_title: Label,
+    pub(crate) breakout_auto_assign_btn: Button,
+    pub(crate) breakout_assign_list: ListBox,
     pub(crate) breakout_active_banner: GtkBox,
     pub(crate) breakout_active_label: Label,
     pub(crate) polls_dock_btn: Button,
@@ -500,21 +519,27 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
         w.e2ee_badge.set_visible(false);
         w.chat_recipient_row.set_visible(false);
 
-        // 11. BigBlueButton — Interactive Presentation & Breakouts Drawer
+        // 11. BigBlueButton — Interactive Presentation & Active Breakouts Drawer (with emojis + moderator controls)
         w.protocol_badge.set_text("BBB v4.0.3 · LiveKit");
         w.protocol_badge.set_visible(true);
         w.raise_hand_btn.set_visible(true);
         w.whiteboard_draw_bar.set_visible(true);
         w.breakouts_dock_btn.set_visible(true);
         w.polls_dock_btn.set_visible(true);
+        w.breakout_setup_box.set_visible(false);
+        w.breakout_active_controls_box.set_visible(true);
+        w.breakout_extend_btn.set_visible(true);
+        w.breakout_broadcast_row.set_visible(true);
+        w.breakout_assign_box.set_visible(false);
+        w.breakouts_list.set_visible(true);
         while let Some(child) = w.breakouts_list.first_child() {
             w.breakouts_list.remove(&child);
         }
         for (rname, pcount, rem_txt) in [
-            ("Room 1 — Architecture", 4, "12:45 left"),
-            ("Room 2 — Media Engine", 3, "12:45 left"),
-            ("Room 3 — Frontend GTK4", 2, "12:45 left"),
-            ("Room 4 — QA & Interop", 3, "12:45 left"),
+            ("🚀 Design & Architecture", 4, "12:45 left"),
+            ("👩‍💻 Media Engine", 3, "12:45 left"),
+            ("🎨 Frontend GTK4", 2, "12:45 left"),
+            ("🧪 QA & Interop", 1, "12:45 left"),
         ] {
             let row = GtkBox::builder()
                 .orientation(Orientation::Horizontal)
@@ -533,19 +558,24 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
                     .css_classes(["heading"])
                     .build(),
             );
+            let people_lbl = if pcount == 1 {
+                format!("1 participant · {rem_txt}")
+            } else {
+                format!("{pcount} participants · {rem_txt}")
+            };
             info_col.append(
                 &Label::builder()
-                    .label(format!("{pcount} participants · {rem_txt}"))
+                    .label(people_lbl)
                     .xalign(0.0)
                     .css_classes(["dim-label", "chat-time"])
                     .build(),
             );
             row.append(&info_col);
-            row.append(&Button::with_label("Join"));
+            row.append(&Button::with_label(&tr("breakouts.join")));
             w.breakouts_list.append(&row);
         }
         w.breakout_active_label
-            .set_text("Room 1 — Architecture · 12:45");
+            .set_text("🚀 Design & Architecture · 12:45 left");
         w.breakout_active_banner.set_visible(true);
         {
             let mut m = w.media.borrow_mut();
@@ -576,6 +606,100 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
         {
             error!(error = %e, "Snapshot 11 failed");
         }
+
+        // 20. Breakouts Setup Drawer — Saved Templates, Emoji Room Names, Protocol Options & Assign Attendees
+        w.breakout_active_banner.set_visible(false);
+        w.breakout_active_controls_box.set_visible(false);
+        // Set spin/dropdown values before toggling visibility, because `value-changed` calls
+        // `sync_breakout_phase_visibility()` which checks `can_breakout_control` (false in snapshot mode).
+        w.breakout_room_count_spin.set_value(3.0);
+        w.breakout_duration_spin.set_value(25.0);
+        w.breakout_template_dropdown
+            .set_model(Some(&gtk4::StringList::new(&[
+                &tr("breakouts.template_custom"),
+                "🚀 Sprint Workshop (3)",
+                "🎯 Weekly Retro (4)",
+            ])));
+        w.breakout_template_dropdown.set_selected(1);
+        w.breakout_template_delete_btn.set_sensitive(true);
+        w.breakout_template_name_entry
+            .set_text("🚀 Sprint Workshop");
+        w.breakout_template_save_btn
+            .set_label(&tr("breakouts.template_update"));
+        w.breakout_template_save_btn.set_sensitive(true);
+        w.breakouts_list.set_visible(false);
+        w.breakout_setup_box.set_visible(true);
+        w.breakout_duration_row.set_visible(true);
+        w.breakout_free_join_check.set_visible(true);
+        w.breakout_free_join_check.set_active(true);
+        w.breakout_names_box.set_visible(true);
+        while let Some(child) = w.breakout_names_list.first_child() {
+            w.breakout_names_list.remove(&child);
+        }
+        for (seq, rname) in [(1, "🚀 Design"), (2, "👩‍💻 Backend"), (3, "🧪 QA")] {
+            let row = GtkBox::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(6)
+                .margin_top(2)
+                .margin_bottom(2)
+                .build();
+            row.append(
+                &Label::builder()
+                    .label(format!("{seq}."))
+                    .width_chars(3)
+                    .xalign(1.0)
+                    .css_classes(["dim-label", "chat-time"])
+                    .build(),
+            );
+            let e = Entry::builder().text(rname).hexpand(true).build();
+            row.append(&e);
+            w.breakout_names_list.append(&row);
+        }
+        w.breakout_names_expander.set_expanded(true);
+        w.breakout_assign_box.set_visible(true);
+        w.breakout_assign_title
+            .set_text(&tr("breakouts.assign_heading"));
+        w.breakout_auto_assign_btn.set_visible(true);
+        while let Some(child) = w.breakout_assign_list.first_child() {
+            w.breakout_assign_list.remove(&child);
+        }
+        let room_opts = [
+            tr("breakouts.unassigned"),
+            "🚀 Design".to_string(),
+            "👩‍💻 Backend".to_string(),
+            "🧪 QA".to_string(),
+        ];
+        let room_refs: Vec<&str> = room_opts.iter().map(String::as_str).collect();
+        for (attendee, sel) in [("Anna Weber", 1u32), ("Lukas Meyer", 2), ("Marie Klein", 3)] {
+            let row = GtkBox::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(6)
+                .margin_top(2)
+                .margin_bottom(2)
+                .build();
+            row.append(
+                &Label::builder()
+                    .label(attendee)
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .ellipsize(gtk4::pango::EllipsizeMode::End)
+                    .build(),
+            );
+            let dd = DropDown::from_strings(&room_refs);
+            dd.set_selected(sel);
+            row.append(&dd);
+            w.breakout_assign_list.append(&row);
+        }
+        wait_frame().await;
+        glib::timeout_future(std::time::Duration::from_millis(80)).await;
+        if let Err(e) =
+            capture_window_snapshot(&w.window, &dir.join("20_breakouts_templates_setup.png"))
+        {
+            error!(error = %e, "Snapshot 20 failed");
+        }
+        w.breakout_setup_box.set_visible(false);
+        w.breakout_assign_box.set_visible(false);
+        w.breakouts_list.set_visible(true);
 
         // 12. Live Polls Drawer
         w.breakout_active_banner.set_visible(false);
@@ -638,7 +762,7 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
             }
         }
 
-        info!(dir = %dir.display(), "Captured all 19 UI snapshots");
+        info!(dir = %dir.display(), "Captured all 20 UI snapshots");
         w.app.quit();
     });
 }

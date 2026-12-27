@@ -10,7 +10,7 @@ use crate::config::{
     NotificationSettings, UserSettings, extract_host_key, parse_tags, redact_url_secrets,
     suggest_room_name,
 };
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_fmt};
 use crate::prejoin_view::{
     PassphraseMode, RoomListAction, append_passcode_to_url, detect_url_passphrase_mode,
     error_requests_passcode, extract_url_e2ee_secret, normalize_meeting_url,
@@ -293,11 +293,58 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                     let _ = tx_err
                         .send(UiMsg::SessionScoped {
                             session_gen: sgen,
-                            msg: Box::new(UiMsg::ActionErrorToast(format!(
-                                "Failed to create breakout rooms: {e}"
+                            msg: Box::new(UiMsg::ActionErrorToast(tr_fmt(
+                                "breakouts.err_create",
+                                &[("err", &e.to_string())],
                             ))),
                         })
                         .await;
+                }
+            });
+        });
+    }
+    {
+        let br_slot = Arc::clone(&active_breakouts);
+        let rt_c = Arc::clone(&rt);
+        let tx_err = ui_tx.clone();
+        let sgen_ex = Arc::clone(&session_gen);
+        let ctx_ex = Rc::downgrade(ctx);
+        ctx.meeting.breakout_extend_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            let btn_w = btn.downgrade();
+            let ctx_w = ctx_ex.clone();
+            let br_slot = Arc::clone(&br_slot);
+            let tx_err = tx_err.clone();
+            let sgen = sgen_ex.load(std::sync::atomic::Ordering::SeqCst);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
+            rt_c.spawn(async move {
+                let mut ok = false;
+                if let Some(ctrl) = br_slot.lock().await.clone() {
+                    match ctrl.extend_rooms(5).await {
+                        Ok(()) => ok = true,
+                        Err(e) => {
+                            error!(error = %e, "Failed to extend breakout rooms");
+                            let _ = tx_err
+                                .send(UiMsg::SessionScoped {
+                                    session_gen: sgen,
+                                    msg: Box::new(UiMsg::ActionErrorToast(tr_fmt(
+                                        "breakouts.err_extend",
+                                        &[("err", &e.to_string())],
+                                    ))),
+                                })
+                                .await;
+                        }
+                    }
+                }
+                let _ = done_tx.send(ok);
+            });
+            glib::spawn_future_local(async move {
+                let ok = done_rx.await.unwrap_or(false);
+                if let Some(b) = btn_w.upgrade() {
+                    b.set_sensitive(true);
+                }
+                if ok && let Some(c) = ctx_w.upgrade() {
+                    c.show_toast(&tr("breakouts.extended_toast"), 3);
                 }
             });
         });
@@ -319,8 +366,9 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                     let _ = tx_err
                         .send(UiMsg::SessionScoped {
                             session_gen: sgen,
-                            msg: Box::new(UiMsg::ActionErrorToast(format!(
-                                "Failed to close breakout rooms: {e}"
+                            msg: Box::new(UiMsg::ActionErrorToast(tr_fmt(
+                                "breakouts.err_close",
+                                &[("err", &e.to_string())],
                             ))),
                         })
                         .await;
@@ -354,8 +402,9 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                     let _ = tx_ret
                         .send(UiMsg::SessionScoped {
                             session_gen: sgen,
-                            msg: Box::new(UiMsg::ActionErrorToast(format!(
-                                "Failed to leave breakout room: {e}"
+                            msg: Box::new(UiMsg::ActionErrorToast(tr_fmt(
+                                "breakouts.err_leave",
+                                &[("err", &e.to_string())],
                             ))),
                         })
                         .await;

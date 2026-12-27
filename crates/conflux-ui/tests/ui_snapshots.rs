@@ -22,6 +22,7 @@ const EXPECTED_SNAPSHOTS: &[&str] = &[
     "17_settings_notifications.png",
     "18_settings_help.png",
     "19_presenter_second_monitor.png",
+    "20_breakouts_templates_setup.png",
 ];
 
 #[test]

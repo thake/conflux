@@ -375,7 +375,7 @@ async fn live_bbb_capabilities_suite() {
             duration_minutes: 5,
             free_join: true,
             record: false,
-            room_names: vec!["Alpha Room".into(), "Beta Room".into()],
+            room_names: vec!["🚀 Alpha Room".into(), "🎨 Beta Room".into()],
             assignments: vec![(1, bob_uid.clone())],
         })
         .await
@@ -386,6 +386,8 @@ async fn live_bbb_capabilities_suite() {
         let b_rooms = bob_br.list_rooms().await.unwrap_or_default();
         a_rooms.len() == 2
             && b_rooms.len() == 2
+            && b_rooms[0].name == "🚀 Alpha Room"
+            && b_rooms[1].name == "🎨 Beta Room"
             && b_rooms[0]
                 .join_url
                 .as_deref()

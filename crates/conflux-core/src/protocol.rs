@@ -56,6 +56,8 @@ pub struct Capabilities {
     pub breakout_duration: bool,
     #[serde(default)]
     pub breakout_free_join: bool,
+    #[serde(default)]
+    pub breakout_broadcast: bool,
     pub presentation_view: bool,
     pub whiteboard_draw: bool,
     pub raise_hand: bool,

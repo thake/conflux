@@ -43,6 +43,7 @@ pub fn jitsi_capabilities(is_moderator: bool) -> Capabilities {
         breakout_control: is_moderator,
         breakout_duration: false,
         breakout_free_join: false,
+        breakout_broadcast: false,
         presentation_view: false,
         whiteboard_draw: false,
         raise_hand: true,

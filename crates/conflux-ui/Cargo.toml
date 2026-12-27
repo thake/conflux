@@ -3,6 +3,7 @@ name = "conflux-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Native Linux GTK4 multi-protocol video conferencing client"
 publish = false
 
 [[bin]]
@@ -49,8 +50,8 @@ Server 2019/SE with DeepFilterNet3 AI audio DSP, hardware-accelerated simulcast 
 video, SFrame E2EE, screen sharing, and zero local recording."""
 assets = [
     ["target/release/conflux", "usr/bin/conflux", "755"],
-    ["packaging/org.thake.Conflux.desktop", "usr/share/applications/org.thake.Conflux.desktop", "644"],
-    ["packaging/org.thake.Conflux.svg", "usr/share/icons/hicolor/scalable/apps/org.thake.Conflux.svg", "644"],
+    ["../../packaging/org.thake.Conflux.desktop", "usr/share/applications/org.thake.Conflux.desktop", "644"],
+    ["../../packaging/org.thake.Conflux.svg", "usr/share/icons/hicolor/scalable/apps/org.thake.Conflux.svg", "644"],
 ]
 
 [lints]

@@ -97,7 +97,7 @@ async fn live_jitsi_prosody_breakout_rooms_and_lobby_e2e() {
             duration_minutes: 10,
             free_join: true,
             record: false,
-            room_names: vec!["Team Alpha".into(), "Team Beta".into()],
+            room_names: vec!["🚀 Team Alpha".into(), "🎨 Team Beta".into()],
             assignments: vec![(1, bob_nick.clone())],
         })
         .await
@@ -108,7 +108,8 @@ async fn live_jitsi_prosody_breakout_rooms_and_lobby_e2e() {
             .list_rooms()
             .await
             .map(|r| {
-                r.iter().any(|x| x.name == "Team Alpha") && r.iter().any(|x| x.name == "Team Beta")
+                r.iter().any(|x| x.name == "🚀 Team Alpha")
+                    && r.iter().any(|x| x.name == "🎨 Team Beta")
             })
             .unwrap_or(false)
     })
@@ -117,7 +118,7 @@ async fn live_jitsi_prosody_breakout_rooms_and_lobby_e2e() {
     println!("[JITSI-BR] Breakout rooms listed by Prosody: {rooms:?}");
     assert!(
         br_created,
-        "[JITSI-BR] Breakout rooms 'Team Alpha' & 'Team Beta' did not appear"
+        "[JITSI-BR] Breakout rooms '🚀 Team Alpha' & '🎨 Team Beta' did not appear"
     );
 
     let alpha_move_ok = wait_for(10, || async {
@@ -125,34 +126,34 @@ async fn live_jitsi_prosody_breakout_rooms_and_lobby_e2e() {
             .lock()
             .await
             .iter()
-            .any(|(_, name, url)| name == "Team Alpha" && url.as_deref().is_some())
+            .any(|(_, name, url)| name == "🚀 Team Alpha" && url.as_deref().is_some())
     })
     .await;
     assert!(
         alpha_move_ok,
-        "[JITSI-BR] Bob did not receive Prosody move-to-room for creation-time assignment to Team Alpha (moves={:?})",
+        "[JITSI-BR] Bob did not receive Prosody move-to-room for creation-time assignment to 🚀 Team Alpha (moves={:?})",
         bob_moves.lock().await
     );
 
     let beta_room = rooms
         .iter()
-        .find(|r| r.name == "Team Beta")
-        .expect("[JITSI-BR] Team Beta room missing");
+        .find(|r| r.name == "🎨 Team Beta")
+        .expect("[JITSI-BR] 🎨 Team Beta room missing");
     br_ctl
         .move_participant(&bob_nick, &beta_room.id)
         .await
-        .expect("[JITSI-BR] live move_participant(Bob -> Team Beta) failed");
+        .expect("[JITSI-BR] live move_participant(Bob -> 🎨 Team Beta) failed");
     let beta_move_ok = wait_for(10, || async {
         bob_moves
             .lock()
             .await
             .iter()
-            .any(|(_, name, url)| name == "Team Beta" && url.as_deref().is_some())
+            .any(|(_, name, url)| name == "🎨 Team Beta" && url.as_deref().is_some())
     })
     .await;
     assert!(
         beta_move_ok,
-        "[JITSI-BR] Bob did not receive Prosody move-to-room for live move to Team Beta (moves={:?})",
+        "[JITSI-BR] Bob did not receive Prosody move-to-room for live move to 🎨 Team Beta (moves={:?})",
         bob_moves.lock().await
     );
     println!(

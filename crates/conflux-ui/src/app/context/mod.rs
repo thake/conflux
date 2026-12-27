@@ -99,6 +99,7 @@ pub(crate) struct AppContext {
     pub(crate) can_breakout_control: Rc<Cell<bool>>,
     pub(crate) can_breakout_duration: Rc<Cell<bool>>,
     pub(crate) can_breakout_free_join: Rc<Cell<bool>>,
+    pub(crate) can_breakout_broadcast: Rc<Cell<bool>>,
     pub(crate) can_screenshare: Rc<Cell<bool>>,
     pub(crate) main_session_scope: Rc<RefCell<Option<(String, String)>>>,
     pub(crate) active_slide_for_draw: Rc<RefCell<Option<conflux_core::PresentationSlide>>>,
@@ -189,6 +190,40 @@ impl AppContext {
                 lbl.set_visible(false);
             }
         });
+    }
+
+    /// Single source of truth for Breakouts sidebar phase visibility (Setup vs. Active Rooms)
+    /// and protocol-specific moderator controls (duration, free-join, extend, broadcast).
+    pub(crate) fn sync_breakout_phase_visibility(&self) {
+        let can_ctrl = self.can_breakout_control.get();
+        let rooms_empty = self.active_breakout_rooms.borrow().is_empty();
+        let show_setup = can_ctrl && rooms_empty;
+        let show_active = can_ctrl && !rooms_empty;
+
+        self.meeting.breakout_setup_box.set_visible(show_setup);
+        self.meeting
+            .breakout_duration_row
+            .set_visible(show_setup && self.can_breakout_duration.get());
+        self.meeting
+            .breakout_free_join_check
+            .set_visible(show_setup && self.can_breakout_free_join.get());
+        self.meeting.breakout_names_box.set_visible(show_setup);
+
+        self.meeting
+            .breakout_active_controls_box
+            .set_visible(show_active);
+        self.meeting
+            .breakout_extend_btn
+            .set_visible(show_active && self.can_breakout_duration.get());
+        self.meeting
+            .breakout_broadcast_row
+            .set_visible(show_active && self.can_breakout_broadcast.get());
+
+        // Hide the "No active breakout rooms" placeholder during moderator setup so the setup
+        // form and Assign Attendees list stay clean; viewers and active rooms always see the list.
+        self.meeting
+            .breakouts_list
+            .set_visible(!can_ctrl || !rooms_empty);
     }
 
     /// Single source of truth for applying protocol `Capabilities` to dock buttons,
@@ -293,19 +328,8 @@ impl AppContext {
         self.can_breakout_control.set(caps.breakout_control);
         self.can_breakout_duration.set(caps.breakout_duration);
         self.can_breakout_free_join.set(caps.breakout_free_join);
-        self.meeting
-            .breakout_controls_box
-            .set_visible(caps.breakout_control);
-        self.meeting
-            .breakout_duration_row
-            .set_visible(caps.breakout_control && caps.breakout_duration);
-        self.meeting
-            .breakout_free_join_check
-            .set_visible(caps.breakout_control && caps.breakout_free_join);
-        let rooms_empty = self.active_breakout_rooms.borrow().is_empty();
-        self.meeting
-            .breakout_names_box
-            .set_visible(caps.breakout_control && rooms_empty);
+        self.can_breakout_broadcast.set(caps.breakout_broadcast);
+        self.sync_breakout_phase_visibility();
         self.meeting.polls_dock_btn.set_visible(caps.polls);
         self.meeting
             .poll_controls_box
@@ -518,7 +542,42 @@ impl AppContext {
         }
         self.active_breakout_rooms.borrow_mut().clear();
         self.breakout_plan.borrow_mut().clear();
+        self.breakout_room_names.borrow_mut().clear();
+        self.can_breakout_control.set(false);
+        self.can_breakout_duration.set(false);
+        self.can_breakout_free_join.set(false);
+        self.can_breakout_broadcast.set(false);
+        self.programmatic_breakout_tpl.set(true);
+        self.meeting.breakout_template_dropdown.set_selected(0);
+        self.meeting
+            .breakout_template_delete_btn
+            .set_sensitive(false);
+        self.meeting.breakout_template_name_entry.set_text("");
+        self.meeting
+            .breakout_template_save_btn
+            .set_label(&tr("breakouts.template_save"));
+        self.meeting.breakout_template_save_btn.set_sensitive(false);
+        self.programmatic_breakout_tpl.set(false);
+        let (def_rooms, def_mins) = {
+            let s = &self.media.borrow().settings;
+            (
+                s.breakout_default_rooms.clamp(1, 24),
+                s.breakout_default_minutes.clamp(1, 180),
+            )
+        };
+        self.meeting
+            .breakout_room_count_spin
+            .set_value(f64::from(def_rooms));
+        self.meeting
+            .breakout_duration_spin
+            .set_value(f64::from(def_mins));
+        self.meeting.breakout_free_join_check.set_active(true);
+        self.meeting.breakout_names_expander.set_expanded(false);
+        while let Some(child) = self.meeting.breakout_names_list.first_child() {
+            self.meeting.breakout_names_list.remove(&child);
+        }
         self.meeting.breakout_assign_box.set_visible(false);
+        self.sync_breakout_phase_visibility();
         let expected_gen = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
         if !disconnect_backends {
             return;

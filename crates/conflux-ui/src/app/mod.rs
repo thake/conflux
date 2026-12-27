@@ -276,6 +276,7 @@ pub fn build_ui(
         can_breakout_control: Rc::new(Cell::new(false)),
         can_breakout_duration: Rc::new(Cell::new(false)),
         can_breakout_free_join: Rc::new(Cell::new(false)),
+        can_breakout_broadcast: Rc::new(Cell::new(false)),
         can_screenshare: Rc::new(Cell::new(true)),
         main_session_scope: Rc::new(RefCell::new(None)),
         active_slide_for_draw: Rc::new(RefCell::new(None)),

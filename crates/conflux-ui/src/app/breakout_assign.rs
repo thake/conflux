@@ -101,6 +101,92 @@ pub(crate) fn build_move_target_options(
     opts
 }
 
+/// Creates a compact `DropDown` whose button label ellipsizes long/emoji room names so they
+/// never crush attendee display names inside the 320px sidebar.
+fn make_compact_room_dropdown(items: &[&str]) -> DropDown {
+    let factory = gtk4::SignalListItemFactory::new();
+    factory.connect_setup(|_, obj| {
+        if let Some(item) = obj.downcast_ref::<gtk4::ListItem>() {
+            let lbl = Label::builder()
+                .xalign(0.0)
+                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                .max_width_chars(14)
+                .build();
+            item.set_child(Some(&lbl));
+        }
+    });
+    factory.connect_bind(|_, obj| {
+        if let Some(item) = obj.downcast_ref::<gtk4::ListItem>()
+            && let Some(lbl) = item.child().and_downcast::<Label>()
+            && let Some(so) = item.item().and_downcast::<gtk4::StringObject>()
+        {
+            lbl.set_text(&so.string());
+        }
+    });
+    let list_factory = gtk4::SignalListItemFactory::new();
+    list_factory.connect_setup(|_, obj| {
+        if let Some(item) = obj.downcast_ref::<gtk4::ListItem>() {
+            let lbl = Label::builder().xalign(0.0).build();
+            item.set_child(Some(&lbl));
+        }
+    });
+    list_factory.connect_bind(|_, obj| {
+        if let Some(item) = obj.downcast_ref::<gtk4::ListItem>()
+            && let Some(lbl) = item.child().and_downcast::<Label>()
+            && let Some(so) = item.item().and_downcast::<gtk4::StringObject>()
+        {
+            lbl.set_text(&so.string());
+        }
+    });
+    let dd = DropDown::new(Some(gtk4::StringList::new(items)), gtk4::Expression::NONE);
+    dd.set_factory(Some(&factory));
+    dd.set_list_factory(Some(&list_factory));
+    dd
+}
+
+fn build_precreation_room_labels(ctx: &AppContext, room_count: u32) -> Vec<String> {
+    let names_snap = ctx.breakout_room_names.borrow().clone();
+    let mut labels = Vec::with_capacity(room_count as usize + 1);
+    labels.push(tr("breakouts.unassigned"));
+    for seq in 1..=room_count {
+        let fallback = tr_fmt("breakouts.room_n", &[("n", &seq.to_string())]);
+        labels.push(super::breakout_templates::display_room_label(
+            seq,
+            &names_snap,
+            &fallback,
+        ));
+    }
+    labels
+}
+
+/// Updates pre-creation "Assign Attendees" `DropDown` models in place when room names are edited,
+/// avoiding tearing down rows or resetting scroll position on every keystroke.
+pub(crate) fn sync_breakout_assignment_room_labels(ctx: &Rc<AppContext>) {
+    if !ctx.can_breakout_control.get() || !ctx.active_breakout_rooms.borrow().is_empty() {
+        return;
+    }
+    let room_count = ctx
+        .meeting
+        .breakout_room_count_spin
+        .value_as_int()
+        .clamp(1, 24) as u32;
+    let labels = build_precreation_room_labels(ctx, room_count);
+    let str_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let mut child = ctx.meeting.breakout_assign_list.first_child();
+    while let Some(w) = child {
+        let next = w.next_sibling();
+        if let Some(lbr) = w.downcast_ref::<gtk4::ListBoxRow>()
+            && let Some(hbox) = lbr.child().and_downcast::<GtkBox>()
+            && let Some(dd) = hbox.last_child().and_downcast::<DropDown>()
+        {
+            let cur_sel = dd.selected().min(room_count);
+            dd.set_model(Some(&gtk4::StringList::new(&str_refs)));
+            dd.set_selected(cur_sel);
+        }
+        child = next;
+    }
+}
+
 /// Rebuilds the moderator's "Assign Attendees" (pre-creation) or "Move Attendees" (active rooms)
 /// panel inside the Breakouts sidebar drawer. Safe to call on roster, room-count, capability, or
 /// breakout room list changes.
@@ -148,17 +234,7 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
             );
             return;
         }
-        let names_snap = ctx.breakout_room_names.borrow().clone();
-        let mut labels = Vec::with_capacity(room_count as usize + 1);
-        labels.push(tr("breakouts.unassigned"));
-        for seq in 1..=room_count {
-            let fallback = tr_fmt("breakouts.room_n", &[("n", &seq.to_string())]);
-            labels.push(super::breakout_templates::display_room_label(
-                seq,
-                &names_snap,
-                &fallback,
-            ));
-        }
+        let labels = build_precreation_room_labels(ctx, room_count);
         let str_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         for (uid, dname) in roster {
             let row = GtkBox::builder()
@@ -173,7 +249,7 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
                 .hexpand(true)
                 .ellipsize(gtk4::pango::EllipsizeMode::End)
                 .build();
-            let dd = DropDown::from_strings(&str_refs);
+            let dd = make_compact_room_dropdown(&str_refs);
             let cur_idx = ctx.breakout_plan.borrow().get(&uid).unwrap_or(0);
             dd.set_selected(cur_idx.min(room_count));
             let plan_w = Rc::downgrade(&ctx.breakout_plan);
@@ -223,7 +299,7 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
                 .hexpand(true)
                 .ellipsize(gtk4::pango::EllipsizeMode::End)
                 .build();
-            let dd = DropDown::from_strings(&str_refs);
+            let dd = make_compact_room_dropdown(&str_refs);
             let cur_room = current_breakout_room_for_user(&rooms, &uid);
             let cur_idx = cur_room
                 .and_then(|rid| target_ids.iter().position(|id| id == rid))
@@ -257,8 +333,9 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
                         let _ = tx_err
                             .send(UiMsg::SessionScoped {
                                 session_gen: sgen,
-                                msg: Box::new(UiMsg::ActionErrorToast(format!(
-                                    "Move attendee failed: {e}"
+                                msg: Box::new(UiMsg::ActionErrorToast(tr_fmt(
+                                    "breakouts.err_move",
+                                    &[("err", &e.to_string())],
                                 ))),
                             })
                             .await;

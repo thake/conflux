@@ -649,8 +649,8 @@ async fn jitsi_breakout_custom_names_blank_fallbacks_and_protocol_option_capabil
     let caps = jitsi_capabilities(true);
     assert!(caps.breakout_rooms && caps.breakout_control);
     assert!(
-        !caps.breakout_duration && !caps.breakout_free_join,
-        "Jitsi Prosody breakout rooms must not advertise unsupported BBB timer/free-join options"
+        !caps.breakout_duration && !caps.breakout_free_join && !caps.breakout_broadcast,
+        "Jitsi Prosody breakout rooms must not advertise unsupported BBB timer/free-join/broadcast options"
     );
 
     let captured_adds: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(vec![]));
@@ -689,7 +689,7 @@ async fn jitsi_breakout_custom_names_blank_fallbacks_and_protocol_option_capabil
         duration_minutes: 0,
         free_join: true,
         record: false,
-        room_names: vec![" Design ".into(), "   ".into(), "Backend".into()],
+        room_names: vec![" 🚀 Design ".into(), "   ".into(), "👩‍💻 Backend".into()],
         assignments: vec![],
     })
     .await
@@ -700,7 +700,7 @@ async fn jitsi_breakout_custom_names_blank_fallbacks_and_protocol_option_capabil
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let subjects = captured_adds.lock().unwrap().clone();
-    assert_eq!(subjects, vec!["Design", "Breakout Room 2", "Backend"]);
+    assert_eq!(subjects, vec!["🚀 Design", "Breakout Room 2", "👩‍💻 Backend"]);
     assert!(
         ctrl.extend_rooms(5).await.is_err(),
         "Jitsi extend_rooms must fail cleanly with UnsupportedCapability"

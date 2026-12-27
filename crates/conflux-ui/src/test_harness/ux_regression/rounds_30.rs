@@ -35,6 +35,7 @@ fn find_dropdown_in_row(row: &gtk4::Widget) -> Option<gtk4::DropDown> {
 #[derive(Default)]
 struct RecordingBreakoutCtrl {
     created: std::sync::Mutex<Vec<conflux_core::CreateBreakoutRoomsRequest>>,
+    extended: std::sync::Mutex<Vec<u32>>,
 }
 
 impl conflux_core::BreakoutController for RecordingBreakoutCtrl {
@@ -114,7 +115,7 @@ impl conflux_core::BreakoutController for RecordingBreakoutCtrl {
 
     fn extend_rooms<'life0, 'async_trait>(
         &'life0 self,
-        _extra_minutes: u32,
+        extra_minutes: u32,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = conflux_core::CoreResult<()>> + Send + 'async_trait>,
     >
@@ -122,6 +123,7 @@ impl conflux_core::BreakoutController for RecordingBreakoutCtrl {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
+        self.extended.lock().unwrap().push(extra_minutes);
         Box::pin(async { Ok(()) })
     }
 
@@ -165,6 +167,7 @@ pub(super) async fn run_rounds_30(
             breakout_control: true,
             breakout_duration: true,
             breakout_free_join: true,
+            breakout_broadcast: true,
             ..Default::default()
         };
         let _ = ui_tx
@@ -190,10 +193,14 @@ pub(super) async fn run_rounds_30(
             .await;
         tick().await;
 
+        // Room Names expander starts collapsed; Save button starts disabled until a name is entered.
+        let initially_collapsed = !h.breakout_names_expander.is_expanded();
+        let save_initially_disabled = !h.breakout_template_save_btn.is_sensitive();
+
         h.breakout_room_count_spin.set_value(3.0);
         tick().await;
-        // Fill room names: Design, Backend, QA
-        let expected_names = ["Design", "Backend", "QA"];
+        // Fill emoji + UTF-8 room names: 🚀 Design, 👩‍💻 Backend, 🧪 QA
+        let expected_names = ["🚀 Design", "👩‍💻 Backend", "🧪 QA"];
         let mut row = h.breakout_names_list.first_child();
         let mut idx = 0usize;
         while let Some(r) = row {
@@ -207,29 +214,46 @@ pub(super) async fn run_rounds_30(
         }
         tick().await;
 
-        // Verify custom room names show up immediately in Assign Attendees dropdown
+        // Verify custom emoji room names sync in-place into Assign Attendees dropdown
         let assign_has_design = h
             .breakout_assign_list
             .first_child()
             .and_then(|r| find_dropdown_in_row(&r))
             .and_then(|dd| dd.model())
             .and_then(|m| m.downcast::<gtk4::StringList>().ok())
-            .is_some_and(|sl| sl.string(1).as_deref() == Some("Design"));
+            .is_some_and(|sl| sl.string(1).as_deref() == Some("🚀 Design"));
 
-        // Save template
-        h.breakout_template_name_entry.set_text("Sprint Workshop");
+        // Save template with emoji name -> label flips to "Update" once saved
+        h.breakout_template_name_entry
+            .set_text("🚀 Sprint Workshop");
+        tick().await;
+        let save_enabled_with_name = h.breakout_template_save_btn.is_sensitive();
         h.breakout_template_save_btn.emit_clicked();
         tick().await;
         let saved_count = h.media.borrow().settings.breakout_templates.len();
+        let label_is_update = h.breakout_template_save_btn.label().as_deref() == Some("Update");
 
-        // Switch away to Custom + 1 room, then re-select the saved template -> must restore 3 rooms + names
+        // Tweaking Settings default rooms must NOT overwrite an actively loaded saved template
+        let prev_def_rooms = h.settings_br_rooms_spin.value();
+        h.settings_br_rooms_spin.set_value(7.0);
+        tick().await;
+        let template_count_protected = h.breakout_room_count_spin.value_as_int() == 3;
+        h.settings_br_rooms_spin.set_value(prev_def_rooms);
+
+        // Switch away to Custom -> clears template name entry (prevents accidental overwrite)
         h.breakout_template_dropdown.set_selected(0);
+        tick().await;
+        let custom_cleared_name = h.breakout_template_name_entry.text().is_empty();
+        h.breakout_names_expander.set_expanded(false);
         h.breakout_room_count_spin.set_value(1.0);
         tick().await;
+
+        // Re-select saved template -> restores 3 rooms + emoji names AND auto-expands Room Names
         h.breakout_template_dropdown.set_selected(1);
         tick().await;
 
         let restored_count = h.breakout_room_count_spin.value_as_int();
+        let auto_expanded_on_load = h.breakout_names_expander.is_expanded();
         let mut restored_names = Vec::new();
         let mut row2 = h.breakout_names_list.first_child();
         while let Some(r) = row2 {
@@ -244,23 +268,41 @@ pub(super) async fn run_rounds_30(
         tick().await;
         let after_del_count = h.media.borrow().settings.breakout_templates.len();
 
-        if !assign_has_design
+        if !initially_collapsed
+            || !save_initially_disabled
+            || !save_enabled_with_name
+            || !label_is_update
+            || !template_count_protected
+            || !custom_cleared_name
+            || !auto_expanded_on_load
+            || !assign_has_design
             || saved_count != 1
             || restored_count != 3
-            || restored_names != vec!["Design", "Backend", "QA"]
+            || restored_names != vec!["🚀 Design", "👩‍💻 Backend", "🧪 QA"]
             || after_del_count != 0
         {
             failures.push(format!(
-                "R30.1: Breakout template save/reload/delete failed (assign_has_design={assign_has_design}, saved={saved_count}, restored_count={restored_count}, restored_names={restored_names:?}, after_del={after_del_count})"
+                "R30.1: Breakout template UX failed (collapsed={initially_collapsed}, save_dis={save_initially_disabled}, save_en={save_enabled_with_name}, upd={label_is_update}, prot={template_count_protected}, clr={custom_cleared_name}, auto_exp={auto_expanded_on_load}, assign={assign_has_design}, saved={saved_count}, restored_count={restored_count}, restored_names={restored_names:?}, after_del={after_del_count})"
             ));
         }
 
+        // Leaving must reset stale room names, template state, and expander cleanly (no cross-meeting leak)
         h.leave_btn.emit_clicked();
         tick().await;
+        if !h.breakout_template_name_entry.text().is_empty()
+            || h.breakout_names_expander.is_expanded()
+            || h.breakout_template_dropdown.selected() != 0
+        {
+            failures.push(
+                "R30.1b: Leave did not reset breakout template entry/dropdown/expander state"
+                    .into(),
+            );
+        }
     }
 
-    // R30.2: Per-protocol breakout room options — BBB shows & sends duration + free_join + custom
-    // names; Jitsi hides duration + free_join while still sending room_count + custom names.
+    // R30.2: Phase-aware & per-protocol breakout options — BBB shows Setup (Duration + Free Join)
+    // when idle and Active (+5 min Extend + Broadcast + Close All) when rooms exist; Jitsi hides
+    // Duration, Free Join, Extend, and Broadcast in both phases while sending custom emoji names.
     if crate::test_harness::ux_should_run("R30.2") {
         *ran_cases += 1;
         h.stack.set_visible_child_name("meeting");
@@ -278,18 +320,21 @@ pub(super) async fn run_rounds_30(
             )))
             .await;
 
-        // 1. BBB capabilities: duration + free_join MUST be visible and reflected in request
+        // 1. BBB Setup phase: setup visible, active controls hidden, duration + free_join visible
         let bbb_caps = conflux_core::Capabilities {
             breakout_rooms: true,
             breakout_control: true,
             breakout_duration: true,
             breakout_free_join: true,
+            breakout_broadcast: true,
             ..Default::default()
         };
         let _ = ui_tx.send(UiMsg::CapabilitiesUpdated(bbb_caps)).await;
         tick().await;
         h.breakouts_dock_btn.emit_clicked();
         tick().await;
+        let bbb_setup_vis = h.breakout_setup_box.is_visible();
+        let bbb_active_hidden_idle = !h.breakout_active_controls_box.is_visible();
         let bbb_dur_vis = h.breakout_duration_row.is_visible();
         let bbb_fj_vis = h.breakout_free_join_check.is_visible();
         let bbb_names_vis = h.breakout_names_box.is_visible();
@@ -300,7 +345,7 @@ pub(super) async fn run_rounds_30(
         if let Some(first_row) = h.breakout_names_list.first_child()
             && let Some(e) = find_entry_in_row(&first_row)
         {
-            e.set_text("Alpha");
+            e.set_text("🚀 Alpha");
         }
         tick().await;
         h.breakout_create_btn.emit_clicked();
@@ -312,16 +357,56 @@ pub(super) async fn run_rounds_30(
         }
         let bbb_req = ctrl.created.lock().unwrap().first().cloned();
 
-        // 2. Jitsi capabilities: duration + free_join MUST be hidden; request carries custom names
-        //    with duration_minutes=0 & free_join=true.
+        // 2. BBB Active phase: rooms active -> setup hidden, active (+5m Extend + Broadcast) shown
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::BreakoutRoomsUpdated(
+                vec![conflux_core::BreakoutRoom {
+                    id: "br-1".into(),
+                    name: "🚀 Alpha".into(),
+                    sequence: 1,
+                    duration_secs: 1500,
+                    remaining_secs: Some(1500),
+                    is_free_join: false,
+                    join_url: None,
+                    participants: vec![],
+                }],
+            )))
+            .await;
+        tick().await;
+        let bbb_setup_hidden_active = !h.breakout_setup_box.is_visible();
+        let bbb_active_vis = h.breakout_active_controls_box.is_visible();
+        let bbb_extend_vis = h.breakout_extend_btn.is_visible();
+        let bbb_bc_vis = h.breakout_broadcast_row.is_visible();
+        h.breakout_extend_btn.emit_clicked();
+        for _ in 0..15 {
+            tick().await;
+            if !ctrl.extended.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        let bbb_extended = ctrl.extended.lock().unwrap().clone();
+
+        // 3. Jitsi Active phase: active controls visible, but Extend & Broadcast MUST be hidden
         let jitsi_caps = conflux_core::Capabilities {
             breakout_rooms: true,
             breakout_control: true,
             breakout_duration: false,
             breakout_free_join: false,
+            breakout_broadcast: false,
             ..Default::default()
         };
         let _ = ui_tx.send(UiMsg::CapabilitiesUpdated(jitsi_caps)).await;
+        tick().await;
+        let jitsi_active_vis = h.breakout_active_controls_box.is_visible();
+        let jitsi_extend_hidden = !h.breakout_extend_btn.is_visible();
+        let jitsi_bc_hidden = !h.breakout_broadcast_row.is_visible();
+
+        // 4. Jitsi Setup phase (rooms closed): duration & free_join hidden; request carries emoji name
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::BreakoutRoomsUpdated(
+                vec![],
+            )))
+            .await;
         tick().await;
         let jitsi_dur_vis = h.breakout_duration_row.is_visible();
         let jitsi_fj_vis = h.breakout_free_join_check.is_visible();
@@ -335,17 +420,27 @@ pub(super) async fn run_rounds_30(
         }
         let jitsi_req = ctrl.created.lock().unwrap().get(1).cloned();
 
-        let bbb_ok = bbb_dur_vis
+        let bbb_ok = bbb_setup_vis
+            && bbb_active_hidden_idle
+            && bbb_dur_vis
             && bbb_fj_vis
             && bbb_names_vis
+            && bbb_setup_hidden_active
+            && bbb_active_vis
+            && bbb_extend_vis
+            && bbb_bc_vis
+            && bbb_extended == vec![5]
             && bbb_req.as_ref().is_some_and(|r| {
                 r.room_count == 2
                     && r.duration_minutes == 25
                     && !r.free_join
                     && !r.record
-                    && r.room_names == vec!["Alpha", ""]
+                    && r.room_names == vec!["🚀 Alpha", ""]
             });
-        let jitsi_ok = !jitsi_dur_vis
+        let jitsi_ok = jitsi_active_vis
+            && jitsi_extend_hidden
+            && jitsi_bc_hidden
+            && !jitsi_dur_vis
             && !jitsi_fj_vis
             && jitsi_names_vis
             && jitsi_req.as_ref().is_some_and(|r| {
@@ -353,11 +448,11 @@ pub(super) async fn run_rounds_30(
                     && r.duration_minutes == 0
                     && r.free_join
                     && !r.record
-                    && r.room_names == vec!["Alpha", ""]
+                    && r.room_names == vec!["🚀 Alpha", ""]
             });
         if !bbb_ok || !jitsi_ok {
             failures.push(format!(
-                "R30.2: Per-protocol breakout options mismatch (bbb_vis=({bbb_dur_vis},{bbb_fj_vis}) req={bbb_req:?}; jitsi_vis=({jitsi_dur_vis},{jitsi_fj_vis}) req={jitsi_req:?})"
+                "R30.2: Per-protocol/phase breakout UX mismatch (bbb=({bbb_setup_vis},{bbb_active_hidden_idle},{bbb_dur_vis},{bbb_fj_vis},{bbb_setup_hidden_active},{bbb_active_vis},{bbb_extend_vis},{bbb_bc_vis},ext={bbb_extended:?}) req={bbb_req:?}; jitsi=({jitsi_active_vis},{jitsi_extend_hidden},{jitsi_bc_hidden},{jitsi_dur_vis},{jitsi_fj_vis}) req={jitsi_req:?})"
             ));
         }
 

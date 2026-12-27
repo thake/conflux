@@ -10,7 +10,7 @@ use crate::config::{
     NotificationSettings, UserSettings, extract_host_key, parse_tags, redact_url_secrets,
     suggest_room_name,
 };
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_fmt};
 use crate::prejoin_view::{
     PassphraseMode, RoomListAction, append_passcode_to_url, detect_url_passphrase_mode,
     error_requests_passcode, extract_url_e2ee_secret, normalize_meeting_url,
