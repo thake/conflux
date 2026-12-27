@@ -581,14 +581,20 @@ pub(super) async fn run_rounds_24_28(
                 )))
                 .await;
         }
-        tick().await;
-        tick().await;
         let chat_scroll = h
             .chat_list
             .ancestor(gtk4::ScrolledWindow::static_type())
             .and_then(|w| w.downcast::<gtk4::ScrolledWindow>().ok())
             .expect("chat_list ancestor ScrolledWindow");
         let adj = chat_scroll.vadjustment();
+        for _ in 0..10 {
+            tick().await;
+            if adj.upper() > adj.page_size() + 60.0 {
+                break;
+            }
+        }
+        // Drain any pending idle auto-scrolls from the 30 seeded messages before scrolling up.
+        tick().await;
         adj.set_value(0.0);
         tick().await;
         // Remote message arrives while user is scrolled to top

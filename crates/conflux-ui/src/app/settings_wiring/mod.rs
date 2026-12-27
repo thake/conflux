@@ -395,7 +395,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
             }
         });
     }
-    shortcuts::wire_shortcuts_and_close(ctx);
+    shortcuts::wire_shortcuts(ctx);
     // Wire Settings -> Notifications toggles & Test Sound button
     {
         let wire_notif_check = |chk: &CheckButton, updater: fn(&mut NotificationSettings, bool)| {
@@ -523,6 +523,52 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
         test_speaker_btn.connect_clicked(move |_| {
             let target = media_ts.borrow().selected_speaker.clone();
             play_test_chime(target.as_deref());
+        });
+    }
+
+    // Settings dialog media-test lifecycle (owned alongside Test Mic / Test Video controls):
+    // - Switching away from Settings -> Video stops `settings_test_video`.
+    // - Closing Settings stops `settings_test_video` and stops `mic_monitor` unless the user is
+    //   on the Join screen (where the always-on Pre-Join mic meter remains live).
+    {
+        let media_tab = Rc::clone(&media);
+        let test_vid_btn_tab = ctx.settings.test_video_btn.clone();
+        let test_vid_prev_tab = ctx.settings.test_video_preview.clone();
+        ctx.settings
+            .stack
+            .connect_visible_child_name_notify(move |st| {
+                if st.visible_child_name().as_deref() != Some("video")
+                    && media_tab.borrow_mut().settings_test_video.take().is_some()
+                {
+                    test_vid_prev_tab.set_paintable(None::<&gdk::Paintable>);
+                    test_vid_prev_tab.set_visible(false);
+                    test_vid_btn_tab.set_label(&tr("settings.test_video"));
+                }
+            });
+
+        let media_close = Rc::clone(&media);
+        let test_mic_close = test_mic_btn.clone();
+        let prejoin_test_close = prejoin_mic_test_btn.clone();
+        let mic_bar_close = mic_level_bar.clone();
+        let prejoin_bar_close = prejoin_mic_bar.clone();
+        let test_vid_btn_close = ctx.settings.test_video_btn.clone();
+        let test_vid_prev_close = ctx.settings.test_video_preview.clone();
+        let stack_close = ctx.stack.clone();
+        ctx.settings.window.connect_close_request(move |_| {
+            let on_join = stack_close.visible_child_name().as_deref() == Some("join");
+            let mut m = media_close.borrow_mut();
+            if !on_join && m.mic_monitor.take().is_some() {
+                mic_bar_close.set_fraction(0.0);
+                prejoin_bar_close.set_fraction(0.0);
+                test_mic_close.set_label(&tr("settings.test_mic"));
+                prejoin_test_close.set_label(&tr("prejoin.mic_test"));
+            }
+            if m.settings_test_video.take().is_some() {
+                test_vid_prev_close.set_paintable(None::<&gdk::Paintable>);
+                test_vid_prev_close.set_visible(false);
+                test_vid_btn_close.set_label(&tr("settings.test_video"));
+            }
+            glib::Propagation::Proceed
         });
     }
 

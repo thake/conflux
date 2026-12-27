@@ -1,19 +1,13 @@
 use super::*;
 
-pub(super) fn wire_shortcuts_and_close(ctx: &Rc<AppContext>) {
+pub(super) fn wire_shortcuts(ctx: &Rc<AppContext>) {
     let capturing_shortcut = Rc::clone(&ctx.capturing_shortcut);
     let media = Rc::clone(&ctx.media);
-    let mic_level_bar = ctx.settings.mic_level_bar.clone();
-    let prejoin_mic_bar = ctx.prejoin.prejoin_mic_bar.clone();
-    let prejoin_mic_test_btn = ctx.prejoin.prejoin_mic_test_btn.clone();
     let settings_stack = ctx.settings.stack.clone();
     let settings_window = ctx.settings.window.clone();
     let shortcut_buttons = ctx.settings.shortcut_buttons.clone();
     let shortcuts_reset_btn = ctx.settings.shortcuts_reset_btn.clone();
     let stats_keys_lbl = ctx.header.stats_keys_lbl.clone();
-    let test_mic_btn = ctx.settings.test_mic_btn.clone();
-    let test_video_btn = ctx.settings.test_video_btn.clone();
-    let test_video_preview = ctx.settings.test_video_preview.clone();
     // Wire Settings -> Shortcuts live key capture, conflict resolution & Reset to Defaults
     // (using WeakRefs to buttons & settings_window so destroying settings_window breaks all cycles)
     {
@@ -152,54 +146,20 @@ pub(super) fn wire_shortcuts_and_close(ctx: &Rc<AppContext>) {
             });
             settings_window.add_controller(sw_esc_ctrl);
         }
-        // UX Fix #7 + R26.3: Cancel active shortcut capture and stop Settings test video on tab switch
+        // Cancel active shortcut key capture on Settings tab switch or dialog close
         {
             let cap_tab = Rc::clone(&capturing_shortcut);
             let refresh_tab = Rc::clone(&refresh_shortcut_labels);
-            let media_tab = Rc::clone(&media);
-            let test_vid_btn_tab = test_video_btn.clone();
-            let test_vid_prev_tab = test_video_preview.clone();
-            settings_stack.connect_visible_child_name_notify(move |st| {
+            settings_stack.connect_visible_child_name_notify(move |_| {
                 if cap_tab.borrow_mut().take().is_some() {
                     refresh_tab();
-                }
-                if st.visible_child_name().as_deref() != Some("video")
-                    && media_tab.borrow_mut().settings_test_video.take().is_some()
-                {
-                    test_vid_prev_tab.set_paintable(None::<&gdk::Paintable>);
-                    test_vid_prev_tab.set_visible(false);
-                    test_vid_btn_tab.set_label(&tr("settings.test_video"));
                 }
             });
             let cap_close = Rc::clone(&capturing_shortcut);
             let refresh_close = Rc::clone(&refresh_shortcut_labels);
-            let media_close = Rc::clone(&media);
-            let test_mic_close = test_mic_btn.clone();
-            let prejoin_test_close = prejoin_mic_test_btn.clone();
-            let mic_bar_close = mic_level_bar.clone();
-            let prejoin_bar_close = prejoin_mic_bar.clone();
-            let test_vid_btn_close = test_video_btn.clone();
-            let test_vid_prev_close = test_video_preview.clone();
-            let stack_close = ctx.stack.clone();
             settings_window.connect_close_request(move |_| {
                 if cap_close.borrow_mut().take().is_some() {
                     refresh_close();
-                }
-                // Stop active Test Local Video preview when Settings dialog closes, and stop
-                // Settings' MicLevelMonitor unless the user is on the Join screen (where the
-                // Pre-Join mic meter stays always-on).
-                let on_join = stack_close.visible_child_name().as_deref() == Some("join");
-                let mut m = media_close.borrow_mut();
-                if !on_join && m.mic_monitor.take().is_some() {
-                    mic_bar_close.set_fraction(0.0);
-                    prejoin_bar_close.set_fraction(0.0);
-                    test_mic_close.set_label(&tr("settings.test_mic"));
-                    prejoin_test_close.set_label(&tr("prejoin.mic_test"));
-                }
-                if m.settings_test_video.take().is_some() {
-                    test_vid_prev_close.set_paintable(None::<&gdk::Paintable>);
-                    test_vid_prev_close.set_visible(false);
-                    test_vid_btn_close.set_label(&tr("settings.test_video"));
                 }
                 glib::Propagation::Proceed
             });

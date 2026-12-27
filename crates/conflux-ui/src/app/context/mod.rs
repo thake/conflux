@@ -793,10 +793,7 @@ impl AppContext {
         if m.mic_monitor.is_some() {
             return;
         }
-        if let Ok(mon) = conflux_media::MicLevelMonitor::new_with_dsp(
-            m.selected_mic.as_deref(),
-            Arc::clone(&m.audio_dsp),
-        ) {
+        if let Ok(mon) = conflux_media::MicLevelMonitor::new_raw(m.selected_mic.as_deref()) {
             m.mic_monitor = Some(mon);
         }
     }

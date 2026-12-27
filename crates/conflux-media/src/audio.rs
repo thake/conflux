@@ -87,17 +87,25 @@ pub struct MicLevelMonitor {
 
 impl MicLevelMonitor {
     pub fn new(mic_target: Option<&str>) -> Result<Self> {
-        Self::new_with_dsp(
-            mic_target,
-            crate::audio_dsp::new_shared_audio_processing(
-                crate::audio_dsp::AudioProcessingConfig::default(),
-            ),
-        )
+        Self::new_inner(mic_target, None)
+    }
+
+    /// Lightweight raw RMS level monitor with no neural speech denoiser weights loaded
+    /// (ideal for the always-on Pre-Join start-screen meter without idle CPU/RAM overhead).
+    pub fn new_raw(mic_target: Option<&str>) -> Result<Self> {
+        Self::new_inner(mic_target, None)
     }
 
     pub fn new_with_dsp(
         mic_target: Option<&str>,
         audio_dsp: crate::audio_dsp::SharedAudioProcessing,
+    ) -> Result<Self> {
+        Self::new_inner(mic_target, Some(audio_dsp))
+    }
+
+    fn new_inner(
+        mic_target: Option<&str>,
+        audio_dsp: Option<crate::audio_dsp::SharedAudioProcessing>,
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-mic-level-monitor");
         let start_guard =
@@ -138,15 +146,17 @@ impl MicLevelMonitor {
         gst::Element::link_many([&src, &q_cap, &convert, &resample, &capsfilter, &sink])
             .map_err(|e| MediaError::Pipeline(e.to_string()))?;
 
-        let stats = std::sync::Arc::new(crate::audio_dsp::AudioDspStats::default());
-        let skip_external = crate::audio_dsp::is_external_processed_audio_source(mic_target);
-        crate::audio_dsp::attach_s16le_mono_48k_denoiser_probe(
-            &capsfilter,
-            audio_dsp,
-            stats,
-            None,
-            skip_external,
-        );
+        if let Some(dsp_cfg) = audio_dsp {
+            let stats = std::sync::Arc::new(crate::audio_dsp::AudioDspStats::default());
+            let skip_external = crate::audio_dsp::is_external_processed_audio_source(mic_target);
+            crate::audio_dsp::attach_s16le_mono_48k_denoiser_probe(
+                &capsfilter,
+                dsp_cfg,
+                stats,
+                None,
+                skip_external,
+            );
+        }
 
         let level_bits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let slot = std::sync::Arc::clone(&level_bits);
