@@ -626,4 +626,304 @@ pub(super) async fn run_rounds_29(
         h.leave_btn.emit_clicked();
         tick().await;
     }
+
+    // R29.9: Moderator Breakout Room attendee assignment (pre-creation Auto-Assign ->
+    // CreateBreakoutRoomsRequest.assignments) and live Move Attendees dropdown (move_participant).
+    if crate::test_harness::ux_should_run("R29.9") {
+        *ran_cases += 1;
+        #[derive(Default)]
+        struct RecordingBreakoutCtrl {
+            created: std::sync::Mutex<Vec<conflux_core::CreateBreakoutRoomsRequest>>,
+            moved: std::sync::Mutex<Vec<(String, String)>>,
+        }
+        impl conflux_core::BreakoutController for RecordingBreakoutCtrl {
+            fn list_rooms<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = conflux_core::CoreResult<Vec<conflux_core::BreakoutRoom>>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn create_rooms<'life0, 'async_trait>(
+                &'life0 self,
+                req: conflux_core::CreateBreakoutRoomsRequest,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = conflux_core::CoreResult<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.created.lock().unwrap().push(req);
+                Box::pin(async { Ok(()) })
+            }
+            fn join_room<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _room_id: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = conflux_core::CoreResult<conflux_core::BreakoutJoinTarget>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(conflux_core::CoreError::Protocol("unused".into())) })
+            }
+            fn leave_room<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = conflux_core::CoreResult<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn close_all_rooms<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = conflux_core::CoreResult<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn extend_rooms<'life0, 'async_trait>(
+                &'life0 self,
+                _extra_minutes: u32,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = conflux_core::CoreResult<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn send_broadcast_message<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _message: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = conflux_core::CoreResult<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn move_participant<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                user_id: &'life1 str,
+                target_room_id: &'life2 str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = conflux_core::CoreResult<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.moved
+                    .lock()
+                    .unwrap()
+                    .push((user_id.to_string(), target_room_id.to_string()));
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let ctrl = Arc::new(RecordingBreakoutCtrl::default());
+        {
+            let ctrl_trait: Arc<dyn conflux_core::BreakoutController> = ctrl.clone();
+            let slot = Arc::clone(&h.active_breakouts);
+            h.rt.block_on(async move {
+                *slot.lock().await = Some(ctrl_trait);
+            });
+        }
+        let caps = conflux_core::Capabilities {
+            breakout_rooms: true,
+            breakout_control: true,
+            ..Default::default()
+        };
+        let _ = ui_tx_u
+            .send(UiMsg::Conference(ConferenceEvent::StateChanged(
+                ConferenceState::Connected,
+            )))
+            .await;
+        let _ = ui_tx_u.send(UiMsg::CapabilitiesUpdated(caps)).await;
+        let _ = ui_tx_u
+            .send(UiMsg::Conference(ConferenceEvent::ParticipantJoined(
+                conflux_core::ConferenceParticipant {
+                    id: "att-1".into(),
+                    display_name: "Alice Attendee".into(),
+                    role: conflux_core::ConferenceRole::Attendee,
+                    in_lobby: false,
+                    audio_muted: true,
+                    video_active: false,
+                    screen_sharing: false,
+                    hand_raised: false,
+                    reaction_emoji: None,
+                },
+            )))
+            .await;
+        let _ = ui_tx_u
+            .send(UiMsg::Conference(ConferenceEvent::ParticipantJoined(
+                conflux_core::ConferenceParticipant {
+                    id: "att-2".into(),
+                    display_name: "Bob Attendee".into(),
+                    role: conflux_core::ConferenceRole::Attendee,
+                    in_lobby: false,
+                    audio_muted: true,
+                    video_active: false,
+                    screen_sharing: false,
+                    hand_raised: false,
+                    reaction_emoji: None,
+                },
+            )))
+            .await;
+        tick().await;
+
+        h.breakout_room_count_spin.set_value(2.0);
+        tick().await;
+        let title_before = h.breakout_assign_title.text().to_string();
+        h.breakout_auto_assign_btn.emit_clicked();
+        tick().await;
+        h.breakout_create_btn.emit_clicked();
+        for _ in 0..15 {
+            tick().await;
+            if !ctrl.created.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+
+        let created_assignments = ctrl
+            .created
+            .lock()
+            .unwrap()
+            .first()
+            .map(|r| r.assignments.clone())
+            .unwrap_or_default();
+
+        // Simulate server broadcasting 2 active rooms (att-1 in Room 1) -> panel switches to Move Attendees
+        let _ = ui_tx_u
+            .send(UiMsg::Conference(ConferenceEvent::BreakoutRoomsUpdated(
+                vec![
+                    conflux_core::BreakoutRoom {
+                        id: "br-1".into(),
+                        name: "Room 1".into(),
+                        sequence: 1,
+                        duration_secs: 600,
+                        remaining_secs: Some(600),
+                        is_free_join: true,
+                        join_url: None,
+                        participants: vec![conflux_core::BreakoutParticipant {
+                            user_id: "att-1".into(),
+                            display_name: "Alice Attendee".into(),
+                        }],
+                    },
+                    conflux_core::BreakoutRoom {
+                        id: "br-2".into(),
+                        name: "Room 2".into(),
+                        sequence: 2,
+                        duration_secs: 600,
+                        remaining_secs: Some(600),
+                        is_free_join: true,
+                        join_url: None,
+                        participants: vec![],
+                    },
+                ],
+            )))
+            .await;
+        for _ in 0..15 {
+            tick().await;
+            if h.breakout_assign_title.text() == crate::i18n::tr("breakouts.move_heading") {
+                break;
+            }
+        }
+        let title_active = h.breakout_assign_title.text().to_string();
+
+        // Find first attendee's Move DropDown (FIFO traversal -> att-1) and select Room 2
+        fn find_first_dropdown(root: &gtk4::Widget) -> Option<gtk4::DropDown> {
+            let mut queue = std::collections::VecDeque::from([root.clone()]);
+            while let Some(w) = queue.pop_front() {
+                if let Ok(dd) = w.clone().downcast::<gtk4::DropDown>() {
+                    return Some(dd);
+                }
+                let mut child = w.first_child();
+                while let Some(c) = child {
+                    queue.push_back(c.clone());
+                    child = c.next_sibling();
+                }
+            }
+            None
+        }
+        if let Some(dd) = find_first_dropdown(h.breakout_assign_list.upcast_ref()) {
+            dd.set_selected(2);
+            for _ in 0..15 {
+                tick().await;
+                if !ctrl.moved.lock().unwrap().is_empty() {
+                    break;
+                }
+            }
+        }
+        let moved = ctrl.moved.lock().unwrap().clone();
+
+        let assign_ok = created_assignments == vec![(1, "att-1".into()), (2, "att-2".into())];
+        let move_ok = moved == vec![("att-1".into(), "br-2".into())];
+        if !assign_ok
+            || !move_ok
+            || title_before != crate::i18n::tr("breakouts.assign_heading")
+            || title_active != crate::i18n::tr("breakouts.move_heading")
+        {
+            failures.push(format!(
+                "R29.9: Breakout assign/move UX failed (title_before='{title_before}', title_active='{title_active}', assignments={created_assignments:?}, moved={moved:?})"
+            ));
+        }
+        h.leave_btn.emit_clicked();
+        tick().await;
+    }
 }

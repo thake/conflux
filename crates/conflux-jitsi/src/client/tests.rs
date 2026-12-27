@@ -496,3 +496,201 @@ async fn presence_updates_before_muc_join_are_deferred_until_conf_result() {
     let _ = client.leave().await;
     srv.abort();
 }
+
+#[tokio::test]
+async fn jitsi_breakout_move_resolves_real_occupant_jid_and_handles_inbound_move_request() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sent_move_stanza: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let sent_move_bg = Arc::clone(&sent_move_stanza);
+
+    let srv = tokio::spawn(async move {
+        if let Ok((mut http_sock, _)) = listener.accept().await {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 2048];
+            let _ = http_sock.read(&mut buf).await;
+            let cfg = format!(
+                "var config = {{ hosts: {{ domain: 'meet.jitsi', muc: 'conference.meet.jitsi' }}, websocket: 'ws://127.0.0.1:{port}/xmpp-websocket' }};"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                cfg.len(),
+                cfg
+            );
+            let _ = http_sock.write_all(resp.as_bytes()).await;
+        }
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
+            stream,
+            |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+             mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                resp.headers_mut()
+                    .insert("Sec-WebSocket-Protocol", "xmpp".parse().unwrap());
+                Ok(resp)
+            },
+        )
+        .await
+        else {
+            return;
+        };
+        let mut authed = false;
+        while let Some(Ok(WsMsg::Text(txt))) = ws.next().await {
+            if txt.contains("<open ") {
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' from='meet.jitsi' id='s1' version='1.0'/>".into(),
+                    ))
+                    .await;
+                let features = if !authed {
+                    "<stream:features xmlns:stream='http://etherx.jabber.org/streams'><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>ANONYMOUS</mechanism></mechanisms></stream:features>"
+                } else {
+                    "<stream:features xmlns:stream='http://etherx.jabber.org/streams'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></stream:features>"
+                };
+                let _ = ws.send(WsMsg::Text(features.into())).await;
+            } else if txt.contains("<auth ") {
+                authed = true;
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>".into(),
+                    ))
+                    .await;
+            } else if txt.contains("<bind ") {
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<iq id='bind-1' type='result' xmlns='jabber:client'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><jid>aaaa1111-0000-0000-0000-000000000000@meet.jitsi/r1</jid></bind></iq>".into(),
+                    ))
+                    .await;
+            } else if txt.contains("id='conf-1'") {
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<iq id='conf-1' type='result' xmlns='jabber:client'><conference xmlns='http://jitsi.org/protocol/focus' ready='true'/></iq>".into(),
+                    ))
+                    .await;
+            } else if txt.contains("<presence ") {
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<presence from='room@conference.meet.jitsi/aaaa1111' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><item role='moderator' affiliation='owner'/><status code='110'/></x></presence>".into(),
+                    ))
+                    .await;
+                // Push Prosody `features/breakout-rooms/update` with real full occupant JID for `bbbb2222`
+                let update_json = serde_json::json!({
+                    "type": "breakout_rooms",
+                    "event": "features/breakout-rooms/update",
+                    "rooms": {
+                        "room": {
+                            "id": "room",
+                            "jid": "room@conference.meet.jitsi",
+                            "name": "Main",
+                            "isMainRoom": true,
+                            "participants": {
+                                "room@conference.meet.jitsi/bbbb2222": {
+                                    "jid": "bbbb2222-real@meet.jitsi/res9",
+                                    "role": "participant",
+                                    "displayName": "Bob"
+                                }
+                            }
+                        },
+                        "br-uuid-1": {
+                            "id": "br-uuid-1",
+                            "jid": "br-uuid-1@breakout.meet.jitsi",
+                            "name": "Room 1",
+                            "isMainRoom": false,
+                            "participants": {}
+                        }
+                    }
+                });
+                let _ = ws
+                    .send(WsMsg::Text(format!(
+                        "<message from='breakout.meet.jitsi' xmlns='jabber:client'><json-message xmlns='http://jitsi.org/jitmeet'>{}</json-message></message>",
+                        xml_esc(&update_json.to_string())
+                    ).into()))
+                    .await;
+            } else if txt.contains("features/breakout-rooms/move-to-room") {
+                *sent_move_bg.lock().await = Some(txt.to_string());
+                // Echo a move-to-room directive back to prove attendee-side handling too
+                let move_json = serde_json::json!({
+                    "type": "breakout_rooms",
+                    "event": "features/breakout-rooms/move-to-room",
+                    "roomJid": "br-uuid-1@breakout.meet.jitsi"
+                });
+                let _ = ws
+                    .send(WsMsg::Text(format!(
+                        "<message from='breakout.meet.jitsi' xmlns='jabber:client'><json-message xmlns='http://jitsi.org/jitmeet'>{}</json-message></message>",
+                        xml_esc(&move_json.to_string())
+                    ).into()))
+                    .await;
+            } else if txt.contains("<close ") {
+                break;
+            }
+        }
+    });
+
+    let client = JitsiClient::new().unwrap();
+    let mut rx = client.subscribe();
+    client
+        .join(&format!("http://127.0.0.1:{port}/room"), "Mod")
+        .await
+        .expect("join mock jitsi");
+
+    // Wait for BreakoutRoomsUpdated
+    let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl {
+        if let Ok(Ok(JitsiEvent::BreakoutRoomsUpdated(rooms))) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
+            && rooms.iter().any(|r| r.id == "br-uuid-1")
+        {
+            break;
+        }
+    }
+
+    // Move by short MUC nick `bbbb2222` -> must resolve to real full JID `bbbb2222-real@meet.jitsi/res9`
+    client
+        .move_participant_to_breakout_room("bbbb2222", "br-uuid-1")
+        .await
+        .expect("send move-to-room");
+
+    let mut got_move_ev = None;
+    let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl2 {
+        if let Ok(Ok(JitsiEvent::BreakoutMoveRequested {
+            room_id,
+            room_name,
+            join_url,
+        })) = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
+        {
+            got_move_ev = Some((room_id, room_name, join_url));
+            break;
+        }
+    }
+
+    let stanza = sent_move_stanza
+        .lock()
+        .await
+        .clone()
+        .expect("move-to-room stanza must be sent");
+    assert!(
+        stanza.contains("to='breakout.meet.jitsi'")
+            && stanza.contains("type='features/breakout-rooms/move-to-room'")
+            && stanza.contains("participantJid='bbbb2222-real@meet.jitsi/res9'")
+            && stanza.contains("roomJid='br-uuid-1@breakout.meet.jitsi'"),
+        "Unexpected Jitsi move-to-room stanza: {stanza}"
+    );
+    let (rid, rname, jurl) = got_move_ev.expect("expected BreakoutMoveRequested event");
+    assert_eq!(rid, "br-uuid-1");
+    assert_eq!(rname, "Room 1");
+    assert_eq!(
+        jurl.as_deref(),
+        Some(format!("http://127.0.0.1:{port}/br-uuid-1").as_str())
+    );
+
+    let _ = client.leave().await;
+    srv.abort();
+}

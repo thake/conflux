@@ -241,5 +241,12 @@
   "presenter.full_window_tooltip": "Return to full meeting window (2nd monitor view)",
   "stage.prev_page": "Previous page",
   "stage.next_page": "Next page",
-  "stage.page_of": "Page {current} / {total}"
+  "stage.page_of": "Page {current} / {total}",
+  "breakouts.assign_heading": "Assign Attendees",
+  "breakouts.move_heading": "Move Attendees",
+  "breakouts.auto_assign": "Auto-Assign",
+  "breakouts.unassigned": "Unassigned",
+  "breakouts.main_room": "Main Room",
+  "breakouts.no_attendees": "No other attendees yet",
+  "breakouts.room_n": "Room {n}"
 }

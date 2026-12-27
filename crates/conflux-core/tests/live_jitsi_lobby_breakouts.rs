@@ -45,7 +45,27 @@ async fn live_jitsi_prosody_breakout_rooms_and_lobby_e2e() {
     let mut alice = JitsiBackend::new().expect("Alice");
     let mut bob = JitsiBackend::new().expect("Bob");
     let mut alice_ev = alice.subscribe();
+    let mut bob_ev = bob.subscribe();
+    type MoveLog = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
+    let bob_moves: MoveLog = Arc::new(Mutex::new(Vec::new()));
+    let bm_bg = Arc::clone(&bob_moves);
+    let tb_mv = tokio::spawn(async move {
+        while let Ok(ev) = bob_ev.recv().await {
+            if let ConferenceEvent::BreakoutRoomMoveRequested {
+                room_id,
+                room_name,
+                join_url,
+            } = ev
+            {
+                bm_bg.lock().await.push((room_id, room_name, join_url));
+            }
+        }
+    });
     alice.join(&url, "Alice Mod").await.expect("Alice join");
+    assert!(
+        wait_for(12, || async { alice.inner().is_moderator().await }).await,
+        "[JITSI-LB] Alice was not elected moderator before Bob joined"
+    );
     bob.join(&url, "Bob Member").await.expect("Bob join");
 
     let lobby_guests_seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -67,26 +87,29 @@ async fn live_jitsi_prosody_breakout_rooms_and_lobby_e2e() {
         wait_for(12, || async { !alice.participants().await.is_empty() }).await,
         "[JITSI-LB] Alice did not see Bob in main room"
     );
+    let bob_nick = bob.inner().local_nick().await;
 
-    // 2. Breakout Rooms (`mod_muc_breakout_rooms`): Create -> List -> Join Sub-Room -> Close All
+    // 2. Breakout Rooms (`mod_muc_breakout_rooms`): Create + Assign -> Live Move -> Join Sub-Room -> Close All
     let br_ctl = alice.breakouts().expect("Alice breakout controller");
     br_ctl
         .create_rooms(CreateBreakoutRoomsRequest {
-            room_count: 1,
+            room_count: 2,
             duration_minutes: 10,
             free_join: true,
             record: false,
-            room_names: vec!["Team Alpha".into()],
-            assignments: vec![],
+            room_names: vec!["Team Alpha".into(), "Team Beta".into()],
+            assignments: vec![(1, bob_nick.clone())],
         })
         .await
-        .expect("[JITSI-BR] create_rooms failed");
+        .expect("[JITSI-BR] create_rooms with assignment failed");
 
     let br_created = wait_for(12, || async {
         br_ctl
             .list_rooms()
             .await
-            .map(|r| r.iter().any(|x| x.name == "Team Alpha"))
+            .map(|r| {
+                r.iter().any(|x| x.name == "Team Alpha") && r.iter().any(|x| x.name == "Team Beta")
+            })
             .unwrap_or(false)
     })
     .await;
@@ -94,8 +117,49 @@ async fn live_jitsi_prosody_breakout_rooms_and_lobby_e2e() {
     println!("[JITSI-BR] Breakout rooms listed by Prosody: {rooms:?}");
     assert!(
         br_created,
-        "[JITSI-BR] Breakout room 'Team Alpha' did not appear"
+        "[JITSI-BR] Breakout rooms 'Team Alpha' & 'Team Beta' did not appear"
     );
+
+    let alpha_move_ok = wait_for(10, || async {
+        bob_moves
+            .lock()
+            .await
+            .iter()
+            .any(|(_, name, url)| name == "Team Alpha" && url.as_deref().is_some())
+    })
+    .await;
+    assert!(
+        alpha_move_ok,
+        "[JITSI-BR] Bob did not receive Prosody move-to-room for creation-time assignment to Team Alpha (moves={:?})",
+        bob_moves.lock().await
+    );
+
+    let beta_room = rooms
+        .iter()
+        .find(|r| r.name == "Team Beta")
+        .expect("[JITSI-BR] Team Beta room missing");
+    br_ctl
+        .move_participant(&bob_nick, &beta_room.id)
+        .await
+        .expect("[JITSI-BR] live move_participant(Bob -> Team Beta) failed");
+    let beta_move_ok = wait_for(10, || async {
+        bob_moves
+            .lock()
+            .await
+            .iter()
+            .any(|(_, name, url)| name == "Team Beta" && url.as_deref().is_some())
+    })
+    .await;
+    assert!(
+        beta_move_ok,
+        "[JITSI-BR] Bob did not receive Prosody move-to-room for live move to Team Beta (moves={:?})",
+        bob_moves.lock().await
+    );
+    println!(
+        "[JITSI-BR] PASS: Live Jitsi Prosody creation-time assignment (Team Alpha) + live move (Team Beta) verified! moves={:?}",
+        bob_moves.lock().await
+    );
+    tb_mv.abort();
 
     let target = br_ctl
         .join_room(&rooms[0].id)

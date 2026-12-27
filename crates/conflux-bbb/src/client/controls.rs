@@ -565,21 +565,30 @@ impl BbbClient {
     }
 
     pub async fn join_breakout_room(&self, room_id: &str) -> Result<(String, String)> {
-        let resp = self
-            .execute_mutation(
-                "mutation BreakoutRoomRequestJoinUrl($breakoutRoomMeetingId: String!) { breakoutRoomRequestJoinUrl(breakoutRoomMeetingId: $breakoutRoomMeetingId) }",
-                json!({ "breakoutRoomMeetingId": room_id }),
-            )
-            .await?;
+        let mut join_url: Option<String> = {
+            let s = self.shared.read().await;
+            s.breakout_rooms
+                .iter()
+                .find(|r| r.id == room_id)
+                .and_then(|r| r.join_url.clone())
+        };
+        if join_url.is_none() {
+            let resp = self
+                .execute_mutation(
+                    "mutation BreakoutRoomRequestJoinUrl($breakoutRoomMeetingId: String!) { breakoutRoomRequestJoinUrl(breakoutRoomMeetingId: $breakoutRoomMeetingId) }",
+                    json!({ "breakoutRoomMeetingId": room_id }),
+                )
+                .await?;
 
-        // Official BBB 3.0 & 4.0 return `Boolean` (`true`) from `breakoutRoomRequestJoinUrl`
-        // and deliver the actual `joinURL` asynchronously on the `breakoutRoom` subscription.
-        // Also support a direct string return for lightweight mocks.
-        let mut join_url = resp
-            .pointer("/data/breakoutRoomRequestJoinUrl")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            // Official BBB 3.0 & 4.0 return `Boolean` (`true`) from `breakoutRoomRequestJoinUrl`
+            // and deliver the actual `joinURL` asynchronously on the `breakoutRoom` subscription.
+            // Also support a direct string return for lightweight mocks.
+            join_url = resp
+                .pointer("/data/breakoutRoomRequestJoinUrl")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
 
         let mut room_name = room_id.to_string();
         for attempt in 0..30 {
@@ -672,6 +681,29 @@ impl BbbClient {
         self.execute_mutation(
             "mutation BreakoutRoomSendMessageToAll($message: String!) { breakoutRoomSendMessageToAll(message: $message) }",
             json!({ "message": message }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Moves or invites a participant into a target breakout room (or back to the main room when
+    /// `to_room_id` is empty `""`) using BBB 3.0/4.0's `breakoutRoomMoveUser` GraphQL mutation.
+    pub async fn move_breakout_room_user(&self, user_id: &str, to_room_id: &str) -> Result<()> {
+        let from_room_id = {
+            let s = self.shared.read().await;
+            s.breakout_rooms
+                .iter()
+                .find(|r| r.participants.iter().any(|p| p.user_id == user_id))
+                .map(|r| r.id.clone())
+                .unwrap_or_default()
+        };
+        self.execute_mutation(
+            "mutation BreakoutRoomMoveUser($userId: String!, $fromBreakoutRoomMeetingId: String!, $toBreakoutRoomMeetingId: String!) { breakoutRoomMoveUser(userId: $userId, fromBreakoutRoomMeetingId: $fromBreakoutRoomMeetingId, toBreakoutRoomMeetingId: $toBreakoutRoomMeetingId) }",
+            json!({
+                "userId": user_id,
+                "fromBreakoutRoomMeetingId": from_room_id,
+                "toBreakoutRoomMeetingId": to_room_id,
+            }),
         )
         .await?;
         Ok(())

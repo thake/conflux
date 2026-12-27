@@ -241,5 +241,12 @@
   "presenter.full_window_tooltip": "Zurück zum vollständigen Meeting-Fenster (2.-Monitor-Ansicht)",
   "stage.prev_page": "Vorherige Seite",
   "stage.next_page": "Nächste Seite",
-  "stage.page_of": "Seite {current} / {total}"
+  "stage.page_of": "Seite {current} / {total}",
+  "breakouts.assign_heading": "Teilnehmer zuweisen",
+  "breakouts.move_heading": "Teilnehmer verschieben",
+  "breakouts.auto_assign": "Automatisch zuweisen",
+  "breakouts.unassigned": "Nicht zugewiesen",
+  "breakouts.main_room": "Hauptraum",
+  "breakouts.no_attendees": "Noch keine weiteren Teilnehmer",
+  "breakouts.room_n": "Raum {n}"
 }

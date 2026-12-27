@@ -73,10 +73,22 @@ pub(crate) fn handle_conference_event(ctx: &Rc<AppContext>, ev: ConferenceEvent)
         | ConferenceEvent::BreakoutRoomsUpdated(_)
         | ConferenceEvent::BreakoutRoomJoined { .. }
         | ConferenceEvent::BreakoutRoomLeft
+        | ConferenceEvent::BreakoutRoomMoveRequested { .. }
         | ConferenceEvent::PollUpdated(_)
         | ConferenceEvent::CapabilitiesChanged(_) => {
             collaboration::handle_collaboration(ctx, ev);
         }
-        other => participants_media::handle_participants_media(ctx, other),
+        other => {
+            let is_roster_ev = matches!(
+                other,
+                ConferenceEvent::ParticipantJoined(_)
+                    | ConferenceEvent::ParticipantUpdated(_)
+                    | ConferenceEvent::ParticipantLeft { .. }
+            );
+            participants_media::handle_participants_media(ctx, other);
+            if is_roster_ev && ctx.can_breakout_control.get() {
+                super::breakout_assign::rebuild_breakout_assignment_panel(ctx);
+            }
+        }
     }
 }

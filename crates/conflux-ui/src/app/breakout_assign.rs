@@ -1,0 +1,352 @@
+//! Pure-core breakout room attendee assignment & live move planner plus GTK4 sidebar panel.
+
+use super::context::AppContext;
+use crate::i18n::{tr, tr_fmt};
+use crate::state::UiMsg;
+use conflux_core::BreakoutRoom;
+use gtk4::prelude::*;
+use gtk4::{Box as GtkBox, DropDown, Label, Orientation};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use tracing::error;
+
+/// Pure-core pre-creation attendee-to-room assignment map (`user_id -> 1-based room sequence`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct BreakoutAssignmentPlan {
+    assignments: HashMap<String, u32>,
+}
+
+impl BreakoutAssignmentPlan {
+    pub(crate) fn set(&mut self, user_id: &str, room_seq: Option<u32>) {
+        match room_seq.filter(|&seq| seq >= 1) {
+            Some(seq) => {
+                self.assignments.insert(user_id.to_string(), seq);
+            }
+            None => {
+                self.assignments.remove(user_id);
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, user_id: &str) -> Option<u32> {
+        self.assignments.get(user_id).copied()
+    }
+
+    /// Distributes all `user_ids` evenly across `1..=room_count` in round-robin order.
+    pub(crate) fn auto_assign_round_robin(&mut self, user_ids: &[String], room_count: u32) {
+        self.assignments.clear();
+        let count = room_count.max(1);
+        for (idx, uid) in user_ids.iter().enumerate() {
+            let seq = (idx as u32 % count) + 1;
+            self.assignments.insert(uid.clone(), seq);
+        }
+    }
+
+    /// Removes any pre-assignment targeting a room sequence higher than `room_count`.
+    pub(crate) fn clamp_room_count(&mut self, room_count: u32) {
+        let max_seq = room_count.max(1);
+        self.assignments
+            .retain(|_, seq| *seq >= 1 && *seq <= max_seq);
+    }
+
+    /// Removes pre-assignments for attendees who have left the meeting.
+    pub(crate) fn prune_departed(&mut self, active_user_ids: &[String]) {
+        let active: HashSet<&str> = active_user_ids.iter().map(String::as_str).collect();
+        self.assignments
+            .retain(|uid, _| active.contains(uid.as_str()));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.assignments.clear();
+    }
+
+    /// Builds deterministically sorted `(1_based_room_seq, user_id)` tuples for
+    /// [`conflux_core::CreateBreakoutRoomsRequest::assignments`].
+    pub(crate) fn to_request_assignments(&self, room_count: u32) -> Vec<(u32, String)> {
+        let max_seq = room_count.max(1);
+        let mut out: Vec<(u32, String)> = self
+            .assignments
+            .iter()
+            .filter(|(_, seq)| **seq >= 1 && **seq <= max_seq)
+            .map(|(uid, seq)| (*seq, uid.clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        out
+    }
+}
+
+/// Returns the active breakout room ID currently containing `user_id`, or `None` if in main room.
+pub(crate) fn current_breakout_room_for_user<'a>(
+    rooms: &'a [BreakoutRoom],
+    user_id: &str,
+) -> Option<&'a str> {
+    rooms
+        .iter()
+        .find(|r| r.participants.iter().any(|p| p.user_id == user_id))
+        .map(|r| r.id.as_str())
+}
+
+/// Builds `(target_room_id, display_label)` options for live moderator move dropdowns.
+/// Index 0 is always `("", main_room_label)` (Main Room).
+pub(crate) fn build_move_target_options(
+    rooms: &[BreakoutRoom],
+    main_room_label: &str,
+) -> Vec<(String, String)> {
+    let mut opts = Vec::with_capacity(rooms.len() + 1);
+    opts.push((String::new(), main_room_label.to_string()));
+    for r in rooms {
+        opts.push((r.id.clone(), r.name.clone()));
+    }
+    opts
+}
+
+/// Rebuilds the moderator's "Assign Attendees" (pre-creation) or "Move Attendees" (active rooms)
+/// panel inside the Breakouts sidebar drawer. Safe to call on roster, room-count, capability, or
+/// breakout room list changes.
+pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
+    let list = &ctx.meeting.breakout_assign_list;
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+    if !ctx.can_breakout_control.get() {
+        ctx.meeting.breakout_assign_box.set_visible(false);
+        return;
+    }
+    ctx.meeting.breakout_assign_box.set_visible(true);
+
+    let rooms = ctx.active_breakout_rooms.borrow().clone();
+    let roster: Vec<(String, String)> = ctx.media.borrow().roster_participants.clone();
+    let active_ids: Vec<String> = roster.iter().map(|(id, _)| id.clone()).collect();
+    let room_count = ctx
+        .meeting
+        .breakout_room_count_spin
+        .value_as_int()
+        .clamp(1, 24) as u32;
+    {
+        let mut plan = ctx.breakout_plan.borrow_mut();
+        plan.prune_departed(&active_ids);
+        plan.clamp_room_count(room_count);
+    }
+
+    if rooms.is_empty() {
+        ctx.meeting
+            .breakout_assign_title
+            .set_text(&tr("breakouts.assign_heading"));
+        ctx.meeting
+            .breakout_auto_assign_btn
+            .set_visible(!roster.is_empty());
+        if roster.is_empty() {
+            list.append(
+                &Label::builder()
+                    .label(tr("breakouts.no_attendees"))
+                    .css_classes(["dim-label", "chat-time"])
+                    .xalign(0.0)
+                    .margin_top(4)
+                    .margin_bottom(4)
+                    .build(),
+            );
+            return;
+        }
+        let mut labels = Vec::with_capacity(room_count as usize + 1);
+        labels.push(tr("breakouts.unassigned"));
+        for seq in 1..=room_count {
+            labels.push(tr_fmt("breakouts.room_n", &[("n", &seq.to_string())]));
+        }
+        let str_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        for (uid, dname) in roster {
+            let row = GtkBox::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(6)
+                .margin_top(2)
+                .margin_bottom(2)
+                .build();
+            let name_lbl = Label::builder()
+                .label(&dname)
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                .build();
+            let dd = DropDown::from_strings(&str_refs);
+            let cur_idx = ctx.breakout_plan.borrow().get(&uid).unwrap_or(0);
+            dd.set_selected(cur_idx.min(room_count));
+            let plan_w = Rc::downgrade(&ctx.breakout_plan);
+            let uid_c = uid.clone();
+            dd.connect_selected_notify(move |d| {
+                if let Some(plan_rc) = plan_w.upgrade() {
+                    let sel = d.selected();
+                    let target = (sel > 0).then_some(sel);
+                    plan_rc.borrow_mut().set(&uid_c, target);
+                }
+            });
+            row.append(&name_lbl);
+            row.append(&dd);
+            list.append(&row);
+        }
+    } else {
+        ctx.meeting
+            .breakout_assign_title
+            .set_text(&tr("breakouts.move_heading"));
+        ctx.meeting.breakout_auto_assign_btn.set_visible(false);
+        if roster.is_empty() {
+            list.append(
+                &Label::builder()
+                    .label(tr("breakouts.no_attendees"))
+                    .css_classes(["dim-label", "chat-time"])
+                    .xalign(0.0)
+                    .margin_top(4)
+                    .margin_bottom(4)
+                    .build(),
+            );
+            return;
+        }
+        let main_lbl = tr("breakouts.main_room");
+        let opts = build_move_target_options(&rooms, &main_lbl);
+        let str_refs: Vec<&str> = opts.iter().map(|(_, lbl)| lbl.as_str()).collect();
+        let target_ids: Rc<Vec<String>> = Rc::new(opts.iter().map(|(id, _)| id.clone()).collect());
+        for (uid, dname) in roster {
+            let row = GtkBox::builder()
+                .orientation(Orientation::Horizontal)
+                .spacing(6)
+                .margin_top(2)
+                .margin_bottom(2)
+                .build();
+            let name_lbl = Label::builder()
+                .label(&dname)
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                .build();
+            let dd = DropDown::from_strings(&str_refs);
+            let cur_room = current_breakout_room_for_user(&rooms, &uid);
+            let cur_idx = cur_room
+                .and_then(|rid| target_ids.iter().position(|id| id == rid))
+                .unwrap_or(0) as u32;
+            dd.set_selected(cur_idx);
+            let br_slot = Arc::clone(&ctx.active_breakouts);
+            let rt_c = Arc::clone(&ctx.rt);
+            let tx_err = ctx.ui_tx.clone();
+            let sgen_ref = Arc::clone(&ctx.session_gen);
+            let tids = Rc::clone(&target_ids);
+            let uid_c = uid.clone();
+            let prev_idx = std::cell::Cell::new(cur_idx);
+            dd.connect_selected_notify(move |d| {
+                let sel = d.selected();
+                if sel == prev_idx.get() {
+                    return;
+                }
+                prev_idx.set(sel);
+                let Some(target_id) = tids.get(sel as usize).cloned() else {
+                    return;
+                };
+                let br_slot = Arc::clone(&br_slot);
+                let tx_err = tx_err.clone();
+                let sgen = sgen_ref.load(std::sync::atomic::Ordering::SeqCst);
+                let uid_bg = uid_c.clone();
+                rt_c.spawn(async move {
+                    if let Some(ctrl) = br_slot.lock().await.clone()
+                        && let Err(e) = ctrl.move_participant(&uid_bg, &target_id).await
+                    {
+                        error!(error = %e, user_id = %uid_bg, target_room = %target_id, "Failed to move breakout attendee");
+                        let _ = tx_err
+                            .send(UiMsg::SessionScoped {
+                                session_gen: sgen,
+                                msg: Box::new(UiMsg::ActionErrorToast(format!(
+                                    "Move attendee failed: {e}"
+                                ))),
+                            })
+                            .await;
+                    }
+                });
+            });
+            row.append(&name_lbl);
+            row.append(&dd);
+            list.append(&row);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use conflux_core::BreakoutParticipant;
+
+    #[test]
+    fn breakout_assignment_plan_auto_assign_clamps_prunes_and_exports_deterministically() {
+        let mut plan = BreakoutAssignmentPlan::default();
+        let users: Vec<String> = ["u3", "u1", "u2", "u4"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        plan.auto_assign_round_robin(&users, 2);
+        assert_eq!(plan.get("u3"), Some(1));
+        assert_eq!(plan.get("u1"), Some(2));
+        assert_eq!(plan.get("u2"), Some(1));
+        assert_eq!(plan.get("u4"), Some(2));
+        assert_eq!(
+            plan.to_request_assignments(2),
+            vec![
+                (1, "u2".into()),
+                (1, "u3".into()),
+                (2, "u1".into()),
+                (2, "u4".into()),
+            ]
+        );
+
+        // Moving u1 to room 3, then clamping room_count down to 2 drops u1 cleanly
+        plan.set("u1", Some(3));
+        plan.clamp_room_count(2);
+        assert_eq!(plan.get("u1"), None);
+
+        // Departed u4 is pruned
+        plan.prune_departed(&["u2".into(), "u3".into()]);
+        assert_eq!(plan.get("u4"), None);
+        assert_eq!(
+            plan.to_request_assignments(2),
+            vec![(1, "u2".into()), (1, "u3".into())]
+        );
+
+        // Unassigning u2 removes it
+        plan.set("u2", None);
+        assert_eq!(plan.to_request_assignments(2), vec![(1, "u3".into())]);
+    }
+
+    #[test]
+    fn live_move_target_options_and_current_room_lookup() {
+        let rooms = vec![
+            BreakoutRoom {
+                id: "br-1".into(),
+                name: "Room 1".into(),
+                sequence: 1,
+                duration_secs: 900,
+                remaining_secs: Some(600),
+                is_free_join: true,
+                join_url: None,
+                participants: vec![BreakoutParticipant {
+                    user_id: "bob".into(),
+                    display_name: "Bob".into(),
+                }],
+            },
+            BreakoutRoom {
+                id: "br-2".into(),
+                name: "Room 2".into(),
+                sequence: 2,
+                duration_secs: 900,
+                remaining_secs: Some(600),
+                is_free_join: true,
+                join_url: None,
+                participants: vec![],
+            },
+        ];
+        assert_eq!(current_breakout_room_for_user(&rooms, "bob"), Some("br-1"));
+        assert_eq!(current_breakout_room_for_user(&rooms, "carol"), None);
+        assert_eq!(
+            build_move_target_options(&rooms, "Main Room"),
+            vec![
+                ("".into(), "Main Room".into()),
+                ("br-1".into(), "Room 1".into()),
+                ("br-2".into(), "Room 2".into()),
+            ]
+        );
+    }
+}

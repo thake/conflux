@@ -344,6 +344,59 @@ impl JitsiClient {
         self.send_raw(xml).await
     }
 
+    /// Moves a participant (`participant_id`: MUC nick, `room/nick`, or full JID) into a target
+    /// Prosody breakout room (`target_room_id`: room id, room JID, or `""` / `"main"` for the
+    /// main room) using `mod_muc_breakout_rooms` `features/breakout-rooms/move-to-room`.
+    pub async fn move_participant_to_breakout_room(
+        &self,
+        participant_id: &str,
+        target_room_id: &str,
+    ) -> Result<()> {
+        let (domain, participant_jid, target_room_jid) = {
+            let s = self.shared.read().await;
+            let nick = participant_id.rsplit('/').next().unwrap_or(participant_id);
+            let pjid = s
+                .breakout_participant_jids
+                .get(participant_id)
+                .or_else(|| s.breakout_participant_jids.get(nick))
+                .cloned()
+                .unwrap_or_else(|| {
+                    if participant_id.contains('@') {
+                        participant_id.to_string()
+                    } else {
+                        format!("{}/{}", s.room_jid, participant_id)
+                    }
+                });
+            let tjid = if target_room_id.is_empty() || target_room_id.eq_ignore_ascii_case("main") {
+                s.breakout_rooms
+                    .iter()
+                    .find(|r| r.is_main)
+                    .map(|r| r.jid.clone())
+                    .unwrap_or_else(|| s.room_jid.clone())
+            } else if let Some(room) = s
+                .breakout_rooms
+                .iter()
+                .find(|r| r.id == target_room_id || r.jid == target_room_id)
+            {
+                room.jid.clone()
+            } else if target_room_id.contains('@') {
+                target_room_id.to_string()
+            } else {
+                return Err(JitsiError::Xmpp(format!(
+                    "Jitsi breakout room '{target_room_id}' not found"
+                )));
+            };
+            (s.domain.clone(), pjid, tjid)
+        };
+        let xml = format!(
+            "<message to='breakout.{}' xmlns='jabber:client'><breakout_rooms type='features/breakout-rooms/move-to-room' participantJid='{}' roomJid='{}'/></message>",
+            xml_escape_attr(&domain),
+            xml_escape_attr(&participant_jid),
+            xml_escape_attr(&target_room_jid)
+        );
+        self.send_raw(xml).await
+    }
+
     /// Returns a joinable Jitsi room URL for a given breakout room JID.
     pub async fn breakout_room_join_url(&self, room_id: &str) -> Option<String> {
         let s = self.shared.read().await;
@@ -389,6 +442,7 @@ impl JitsiClient {
             s.lobby_real_jids.clear();
             s.active_poll = None;
             s.breakout_rooms.clear();
+            s.breakout_participant_jids.clear();
             s.stun_urls.clear();
             s.last_jingle_offer = None;
             s.pending_source_adds.clear();
@@ -590,12 +644,13 @@ pub fn parse_jitsi_breakout_rooms(v: &serde_json::Value) -> Option<Vec<JitsiBrea
             .map(|pm| {
                 pm.iter()
                     .map(|(pjid, pv)| {
+                        let nick = pjid.rsplit('/').next().unwrap_or(pjid.as_str()).to_string();
                         let pname = pv
                             .get("displayName")
                             .and_then(serde_json::Value::as_str)
-                            .unwrap_or(pjid.as_str())
+                            .unwrap_or(nick.as_str())
                             .to_string();
-                        (pjid.clone(), pname)
+                        (nick, pname)
                     })
                     .collect()
             })
@@ -610,6 +665,39 @@ pub fn parse_jitsi_breakout_rooms(v: &serde_json::Value) -> Option<Vec<JitsiBrea
     }
     rooms.sort_by(|a, b| a.name.cmp(&b.name));
     Some(rooms)
+}
+
+/// Extracts real full XMPP JIDs (`occupant.jid`) from Prosody `features/breakout-rooms/update`
+/// payloads, keyed by both full room-nick (`room@muc/nick`) and short MUC nick (`nick`).
+pub(super) fn parse_jitsi_breakout_participant_jids(
+    v: &serde_json::Value,
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(rooms_obj) = v.get("rooms").and_then(serde_json::Value::as_object) else {
+        return out;
+    };
+    for val in rooms_obj.values() {
+        let Some(pm) = val
+            .get("participants")
+            .and_then(serde_json::Value::as_object)
+        else {
+            continue;
+        };
+        for (pjid, pv) in pm {
+            let Some(real_jid) = pv
+                .get("jid")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            out.insert(pjid.clone(), real_jid.to_string());
+            if let Some(nick) = pjid.rsplit('/').next().filter(|n| !n.is_empty()) {
+                out.insert(nick.to_string(), real_jid.to_string());
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn extract_js_string(js: &str, key: &str) -> Option<String> {

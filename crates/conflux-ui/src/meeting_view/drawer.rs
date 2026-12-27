@@ -23,6 +23,10 @@ pub(super) struct SidebarDrawer {
     pub(super) breakout_close_all_btn: Button,
     pub(super) breakout_broadcast_entry: Entry,
     pub(super) breakout_broadcast_btn: Button,
+    pub(super) breakout_assign_box: GtkBox,
+    pub(super) breakout_assign_title: Label,
+    pub(super) breakout_auto_assign_btn: Button,
+    pub(super) breakout_assign_list: ListBox,
     pub(super) poll_controls_box: GtkBox,
     pub(super) poll_question_entry: Entry,
     pub(super) poll_start_yn_btn: Button,
@@ -261,8 +265,41 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     breakout_broadcast_row.append(&breakout_broadcast_entry);
     breakout_broadcast_row.append(&breakout_broadcast_btn);
 
+    let breakout_assign_box = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(4)
+        .visible(false)
+        .build();
+    let breakout_assign_header = GtkBox::new(Orientation::Horizontal, 6);
+    let breakout_assign_title = Label::builder()
+        .label(tr("breakouts.assign_heading"))
+        .xalign(0.0)
+        .hexpand(true)
+        .css_classes(["dim-label", "chat-time"])
+        .build();
+    let breakout_auto_assign_btn = Button::builder()
+        .label(tr("breakouts.auto_assign"))
+        .css_classes(["flat"])
+        .visible(false)
+        .build();
+    breakout_assign_header.append(&breakout_assign_title);
+    breakout_assign_header.append(&breakout_auto_assign_btn);
+    let breakout_assign_list = ListBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .css_classes(["chat-list"])
+        .build();
+    let breakout_assign_scroll = ScrolledWindow::builder()
+        .max_content_height(150)
+        .propagate_natural_height(true)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .child(&breakout_assign_list)
+        .build();
+    breakout_assign_box.append(&breakout_assign_header);
+    breakout_assign_box.append(&breakout_assign_scroll);
+
     breakout_controls_box.append(&breakout_btn_row);
     breakout_controls_box.append(&breakout_broadcast_row);
+    breakout_controls_box.append(&breakout_assign_box);
     breakout_controls_box.append(&Separator::new(Orientation::Horizontal));
 
     let breakouts_list = ListBox::builder()
@@ -378,6 +415,10 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         breakout_close_all_btn,
         breakout_broadcast_entry,
         breakout_broadcast_btn,
+        breakout_assign_box,
+        breakout_assign_title,
+        breakout_auto_assign_btn,
+        breakout_assign_list,
         poll_controls_box,
         poll_question_entry,
         poll_start_yn_btn,

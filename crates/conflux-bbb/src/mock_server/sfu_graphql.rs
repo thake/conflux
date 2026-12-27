@@ -616,140 +616,21 @@ pub(super) async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState
                                 "type": "next",
                                 "payload": { "data": { "userSetRaiseHand": raised } }
                             }).to_string().into())).await;
-                        } else if query.contains("breakoutRoomCreate") {
-                            // Strictly enforce official BBB 3.0 (`durationInMinutes`) / 4.0 (`durationInSeconds`) + `inheritLockSettings` + `[BreakoutRoom]!` fields
-                            let dur_secs = if cfg.mode == BbbMockServerMode::V4LiveKit {
-                                vars.get("durationInSeconds").and_then(Value::as_u64)
-                            } else {
-                                vars.get("durationInMinutes").and_then(Value::as_u64).map(|m| m * 60)
-                            };
-                            let has_lock_flag = vars.get("inheritLockSettings").and_then(Value::as_bool).is_some();
-                            let rooms_in = vars.get("rooms").and_then(Value::as_array).cloned().unwrap_or_default();
-                            let rooms_valid = !rooms_in.is_empty() && rooms_in.iter().all(|r| {
-                                r.get("shortName").and_then(Value::as_str).is_some()
-                                    && r.get("captureNotesFilename").and_then(Value::as_str).is_some()
-                                    && r.get("captureSlidesFilename").and_then(Value::as_str).is_some()
-                                    && r.get("allPages").and_then(Value::as_bool).is_some()
-                                    && r.get("presId").and_then(Value::as_str).is_some()
-                            });
-                            if dur_secs.is_none() || !has_lock_flag || !rooms_valid || !query.contains("[BreakoutRoom]!") {
-                                let _ = sink.send(Message::Text(json!({
-                                    "id": id,
-                                    "type": "error",
-                                    "payload": [{ "message": "Invalid breakoutRoomCreate schema for BBB 3.0/4.0" }]
-                                }).to_string().into())).await;
-                                continue;
-                            }
-                            let dur_secs = dur_secs.unwrap_or(900) as u32;
-                            {
-                                let mut s = state.write().await;
-                                s.breakout_rooms.clear();
-                                for (idx, r) in rooms_in.iter().enumerate() {
-                                    let seq = (idx + 1) as u32;
-                                    let rname = r.get("shortName")
-                                        .or_else(|| r.get("name"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("Room")
-                                        .to_string();
-                                    let free = r.get("freeJoin").and_then(Value::as_bool).unwrap_or(true);
-                                    let rid = format!("br-{seq}");
-                                    s.breakout_rooms.push(json!({
-                                        "breakoutRoomMeetingId": rid,
-                                        "shortName": rname,
-                                        "sequence": seq,
-                                        "durationInSeconds": dur_secs,
-                                        "timeRemaining": dur_secs,
-                                        "isFreeJoin": free,
-                                        "isUserCurrentlyInRoom": false,
-                                        "joinURL": Value::Null,
-                                        "participants": []
-                                    }));
-                                }
-                                let _ = s.change_tx.send(());
-                            }
-                            let _ = sink.send(Message::Text(json!({
-                                "id": id,
-                                "type": "next",
-                                "payload": { "data": { "breakoutRoomCreate": true } }
-                            }).to_string().into())).await;
-                        } else if query.contains("breakoutRoomRequestJoinUrl") {
-                            let Some(rid) = vars.get("breakoutRoomMeetingId").and_then(Value::as_str) else {
-                                let _ = sink.send(Message::Text(json!({
-                                    "id": id,
-                                    "type": "error",
-                                    "payload": [{ "message": "Missing breakoutRoomMeetingId argument" }]
-                                }).to_string().into())).await;
-                                continue;
-                            };
-                            let join_url = format!("{base_url}/html5client/?sessionToken=breakout-{rid}");
-                            {
-                                let mut s = state.write().await;
-                                for r in &mut s.breakout_rooms {
-                                    if r.get("breakoutRoomMeetingId").and_then(Value::as_str) == Some(rid) {
-                                        r["joinURL"] = json!(join_url);
-                                        r["isUserCurrentlyInRoom"] = json!(true);
-                                        if let Some(arr) = r.get_mut("participants").and_then(Value::as_array_mut) {
-                                            arr.push(json!({
-                                                "userId": user_id,
-                                                "user": { "name": display_name }
-                                            }));
-                                        }
-                                    }
-                                }
-                                let _ = s.change_tx.send(());
-                            }
-                            // Real BBB 3.0/4.0 returns Boolean `true` and delivers `joinURL` on the `breakoutRoom` subscription
-                            let _ = sink.send(Message::Text(json!({
-                                "id": id,
-                                "type": "next",
-                                "payload": { "data": { "breakoutRoomRequestJoinUrl": true } }
-                            }).to_string().into())).await;
-                        } else if query.contains("breakoutRoomSetTime") {
-                            let new_secs = if cfg.mode == BbbMockServerMode::V4LiveKit {
-                                vars.get("timeInSeconds").and_then(Value::as_u64)
-                            } else {
-                                vars.get("timeInMinutes").and_then(Value::as_u64).map(|m| m * 60)
-                            };
-                            let Some(new_secs) = new_secs else {
-                                let _ = sink.send(Message::Text(json!({
-                                    "id": id,
-                                    "type": "error",
-                                    "payload": [{ "message": "Invalid breakoutRoomSetTime variable for BBB 3.0/4.0" }]
-                                }).to_string().into())).await;
-                                continue;
-                            };
-                            {
-                                let mut s = state.write().await;
-                                for r in &mut s.breakout_rooms {
-                                    r["timeRemaining"] = json!(new_secs);
-                                    r["durationInSeconds"] = json!(new_secs);
-                                }
-                                let _ = s.change_tx.send(());
-                            }
-                            let _ = sink.send(Message::Text(json!({
-                                "id": id,
-                                "type": "next",
-                                "payload": { "data": { "breakoutRoomSetTime": true } }
-                            }).to_string().into())).await;
-                        } else if query.contains("breakoutRoomSendMessageToAll") {
-                            let msg = vars.get("message").and_then(Value::as_str).unwrap_or("").to_string();
-                            state.write().await.broadcasts.push(msg);
-                            let _ = sink.send(Message::Text(json!({
-                                "id": id,
-                                "type": "next",
-                                "payload": { "data": { "breakoutRoomSendMessageToAll": true } }
-                            }).to_string().into())).await;
-                        } else if query.contains("breakoutRoomEndAll") {
-                            {
-                                let mut s = state.write().await;
-                                s.breakout_rooms.clear();
-                                let _ = s.change_tx.send(());
-                            }
-                            let _ = sink.send(Message::Text(json!({
-                                "id": id,
-                                "type": "next",
-                                "payload": { "data": { "breakoutRoomEndAll": true } }
-                            }).to_string().into())).await;
+                        } else if let Some(br_resp) = breakouts::try_handle_breakout_mutation(
+                            &id,
+                            query,
+                            &vars,
+                            &cfg,
+                            &base_url,
+                            &user_id,
+                            &display_name,
+                            &state,
+                        )
+                        .await
+                        {
+                            let _ = sink
+                                .send(Message::Text(br_resp.to_string().into()))
+                                .await;
                         } else if query.contains("pollCreate") {
                             if vars.get("multipleResponse").and_then(Value::as_bool).is_none()
                                 || vars.get("quiz").and_then(Value::as_bool).is_none()

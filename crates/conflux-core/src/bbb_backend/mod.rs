@@ -551,6 +551,13 @@ impl BreakoutController for BbbBreakoutAdapter {
             .await
             .map_err(|e| CoreError::Protocol(e.to_string()))
     }
+
+    async fn move_participant(&self, user_id: &str, target_room_id: &str) -> CoreResult<()> {
+        self.client
+            .move_breakout_room_user(user_id, target_room_id)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
 }
 
 struct BbbPresentationAdapter {

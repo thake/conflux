@@ -2,7 +2,7 @@
 use crate::error::MediaError;
 use crate::error::Result;
 #[cfg(target_os = "linux")]
-use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
+use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 #[cfg(target_os = "linux")]
 use ashpd::desktop::{PersistMode, Session as PortalSession};
 #[cfg(target_os = "linux")]
@@ -21,7 +21,7 @@ pub struct ScreenCastSession {
     /// Keeps the `xdg-desktop-portal` ScreenCast session alive for the entire share duration
     /// (dropping the portal session causes compositors to tear down the PipeWire stream).
     #[cfg(target_os = "linux")]
-    portal_session: Option<PortalSession<'static, Screencast<'static>>>,
+    portal_session: Option<PortalSession<Screencast>>,
     /// Captured Tokio runtime handle so `Drop` on the GTK4 `glib` main thread (where
     /// `Handle::try_current()` is absent) still closes the portal session cleanly.
     #[cfg(target_os = "linux")]
@@ -145,7 +145,7 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
         .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
 
     let session = proxy
-        .create_session()
+        .create_session(Default::default())
         .await
         .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
 
@@ -153,17 +153,17 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
         proxy
             .select_sources(
                 &session,
-                CursorMode::Embedded,
-                SourceType::Monitor | SourceType::Window,
-                false,
-                None,
-                PersistMode::DoNot,
+                SelectSourcesOptions::default()
+                    .set_cursor_mode(CursorMode::EMBEDDED)
+                    .set_sources(SourceType::MONITOR | SourceType::WINDOW)
+                    .set_multiple(false)
+                    .set_persist_mode(PersistMode::DoNot),
             )
             .await
             .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
 
         let response = proxy
-            .start(&session, None)
+            .start(&session, None, Default::default())
             .await
             .map_err(|e| MediaError::ScreenCast(e.to_string()))?
             .response()
@@ -177,10 +177,10 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
         let (width, height) = compute_share_dimensions(stream.size());
         let portal_size = stream.size();
         let position = stream.position();
-        let is_monitor = stream.source_type() == Some(SourceType::Monitor);
+        let is_monitor = stream.source_type() == Some(SourceType::MONITOR);
 
         let pipewire_fd = proxy
-            .open_pipe_wire_remote(&session)
+            .open_pipe_wire_remote(&session, Default::default())
             .await
             .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
 

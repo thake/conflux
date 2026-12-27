@@ -141,6 +141,11 @@ pub enum JitsiEvent {
     },
     PollUpdated(Option<JitsiPoll>),
     BreakoutRoomsUpdated(Vec<JitsiBreakoutRoom>),
+    BreakoutMoveRequested {
+        room_id: String,
+        room_name: String,
+        join_url: Option<String>,
+    },
     LocalAudioMuted(bool),
     RoleChanged {
         is_moderator: bool,
@@ -193,6 +198,9 @@ struct SharedJitsiState {
     lobby_real_jids: HashMap<String, String>,
     active_poll: Option<JitsiPoll>,
     breakout_rooms: Vec<JitsiBreakoutRoom>,
+    /// Maps MUC participant nick (and room/nick key) to the real full XMPP JID reported by
+    /// Prosody `mod_muc_breakout_rooms` (`occupant.jid`), required for `move-to-room` routing.
+    breakout_participant_jids: HashMap<String, String>,
 }
 
 #[derive(Clone)]

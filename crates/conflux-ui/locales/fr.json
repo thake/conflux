@@ -241,5 +241,12 @@
   "presenter.full_window_tooltip": "Revenir à la fenêtre complète de la réunion (vue 2e écran)",
   "stage.prev_page": "Page précédente",
   "stage.next_page": "Page suivante",
-  "stage.page_of": "Page {current} / {total}"
+  "stage.page_of": "Page {current} / {total}",
+  "breakouts.assign_heading": "Attribuer les participants",
+  "breakouts.move_heading": "Déplacer les participants",
+  "breakouts.auto_assign": "Attribution auto",
+  "breakouts.unassigned": "Non attribué",
+  "breakouts.main_room": "Salle principale",
+  "breakouts.no_attendees": "Aucun autre participant pour l'instant",
+  "breakouts.room_n": "Salle {n}"
 }

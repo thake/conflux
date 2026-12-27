@@ -1,3 +1,4 @@
+mod breakout_assign;
 mod breakouts;
 mod conference_events;
 mod context;
@@ -257,12 +258,17 @@ pub fn build_ui(
         raised_state: Rc::new(RefCell::new(false)),
         programmatic_layout: Rc::new(Cell::new(false)),
         active_breakouts: Arc::new(Mutex::new(None)),
+        active_breakout_rooms: Rc::new(RefCell::new(Vec::new())),
+        breakout_plan: Rc::new(RefCell::new(
+            breakout_assign::BreakoutAssignmentPlan::default(),
+        )),
         active_polls: Arc::new(Mutex::new(None)),
         current_poll_id: Rc::new(RefCell::new(None)),
         chat_recipients: Rc::new(RefCell::new(vec![(None, tr("chat.everyone"))])),
         can_moderate: Rc::new(Cell::new(false)),
         can_assign_presenter: Rc::new(Cell::new(false)),
         can_whiteboard_draw: Rc::new(Cell::new(false)),
+        can_breakout_control: Rc::new(Cell::new(false)),
         active_slide_for_draw: Rc::new(RefCell::new(None)),
         wb_color_idx: Rc::new(Cell::new(0)),
         reaction_toast_gen: Rc::new(Cell::new(0)),
@@ -340,6 +346,7 @@ pub fn build_ui(
                     }
                     UiMsg::CapabilitiesUpdated(caps) => {
                         ctx.apply_capabilities(&caps, true);
+                        breakout_assign::rebuild_breakout_assignment_panel(&ctx);
                     }
                     UiMsg::ProtocolBadge(text) => {
                         ctx.header.protocol_badge.set_text(&text);

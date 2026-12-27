@@ -355,12 +355,19 @@ async fn live_bbb_capabilities_suite() {
     );
 
     // -------------------------------------------------------------------------
-    // C6. Breakout Rooms Full Lifecycle (Create -> Countdown -> Join URL -> Broadcast -> Close All)
+    // C6. Breakout Rooms Full Lifecycle (Create + Assign -> Live Move -> Countdown -> Join URL -> Broadcast -> Close All)
     // -------------------------------------------------------------------------
     let alice_br = alice
         .breakouts()
         .expect("BBB must expose BreakoutController");
     let bob_br = bob.breakouts().expect("BBB must expose BreakoutController");
+    let bob_uid = alice
+        .participants()
+        .await
+        .into_iter()
+        .find(|p| p.display_name.contains("Bob"))
+        .map(|p| p.id)
+        .expect("[C6] Bob userId not found on Alice roster");
 
     alice_br
         .create_rooms(CreateBreakoutRoomsRequest {
@@ -369,32 +376,61 @@ async fn live_bbb_capabilities_suite() {
             free_join: true,
             record: false,
             room_names: vec!["Alpha Room".into(), "Beta Room".into()],
-            assignments: Vec::new(),
+            assignments: vec![(1, bob_uid.clone())],
         })
         .await
-        .expect("create_rooms failed");
+        .expect("create_rooms with assignment failed");
 
     let rooms_ok = wait_for(12, || async {
         let a_rooms = alice_br.list_rooms().await.unwrap_or_default();
         let b_rooms = bob_br.list_rooms().await.unwrap_or_default();
-        a_rooms.len() == 2 && b_rooms.len() == 2
+        a_rooms.len() == 2
+            && b_rooms.len() == 2
+            && b_rooms[0]
+                .join_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("http"))
     })
     .await;
     let rooms = bob_br.list_rooms().await.unwrap_or_default();
     println!(
-        "[CAP][C6] Breakout rooms on Bob ({}): {:?}",
+        "[CAP][C6] Breakout rooms on Bob after creation-time assign ({}): {:?}",
         rooms.len(),
         rooms
     );
     assert!(
         rooms_ok && rooms.len() == 2,
-        "[C6] Expected 2 breakout rooms on both clients, got {}",
-        rooms.len()
+        "[C6] Expected 2 breakout rooms + assigned join_url on Room 1 for Bob, got {:?}",
+        rooms
     );
     assert!(
         rooms.iter().all(|r| r.duration_secs >= 60),
         "[C6] Expected breakout duration_secs >= 60, got {:?}",
         rooms
+    );
+
+    // Live move Bob from Alpha Room -> Beta Room via real `breakoutRoomMoveUser` mutation
+    alice_br
+        .move_participant(&bob_uid, &rooms[1].id)
+        .await
+        .expect("[C6] move_participant(Bob -> Beta Room) failed");
+    let moved_ok = wait_for(10, || async {
+        bob_br
+            .list_rooms()
+            .await
+            .unwrap_or_default()
+            .get(1)
+            .and_then(|r| r.join_url.as_deref())
+            .is_some_and(|u| u.starts_with("http"))
+    })
+    .await;
+    assert!(
+        moved_ok,
+        "[C6] Expected live breakoutRoomMoveUser to deliver Beta Room join_url to Bob (rooms={:?})",
+        bob_br.list_rooms().await.unwrap_or_default()
+    );
+    println!(
+        "[CAP][C6] PASS: Creation-time assignment (Alpha Room) + live breakoutRoomMoveUser (Beta Room) proven on live BBB!"
     );
 
     let join_target = bob_br

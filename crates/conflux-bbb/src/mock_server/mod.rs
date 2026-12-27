@@ -8,6 +8,7 @@
 //! - Full interactive **Breakout Rooms** (`breakoutRoomCreate`, `breakoutRoomRequestJoinUrl`,
 //!   `breakoutRoomSetTime`, `breakoutRoomSendMessageToAll`, `breakoutRoomEndAll`).
 
+mod breakouts;
 mod sfu_graphql;
 use sfu_graphql::*;
 

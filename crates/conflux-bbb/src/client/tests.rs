@@ -400,3 +400,111 @@ async fn reaction_snapshot_suppresses_history_preserves_first_live_and_private_c
         Some("PRIVATE-CHAT-42")
     );
 }
+
+#[tokio::test]
+async fn breakout_room_creation_assignments_and_live_move_user_roundtrip_on_mock() {
+    use crate::mock_server::{BbbMockConfig, BbbMockServerMode, start_bbb_mock_server};
+
+    let srv = start_bbb_mock_server(
+        "127.0.0.1:0".parse().unwrap(),
+        BbbMockConfig {
+            mode: BbbMockServerMode::V3Sfu,
+            lobby_delay: std::time::Duration::from_millis(10),
+            moderator: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start mock BBB server");
+
+    let client = BbbClient::new().unwrap();
+    let mut rx = client.subscribe();
+    client
+        .join(&srv.greenlight_url(), "Moderator")
+        .await
+        .expect("join mock BBB");
+
+    // Wait for Connected
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(BbbEvent::StateChanged(BbbState::Connected))) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
+        {
+            break;
+        }
+    }
+
+    // 1. Create 2 rooms with pre-assigned attendee `mod-1` in Room 1
+    client
+        .create_breakout_rooms(BbbCreateBreakoutRoomsRequest {
+            room_count: 2,
+            duration_minutes: 10,
+            free_join: true,
+            record: false,
+            room_names: vec!["Alpha".into(), "Beta".into()],
+            assignments: vec![(1, "mod-1".into())],
+        })
+        .await
+        .expect("create breakout rooms with assignment");
+
+    let mut rooms = Vec::new();
+    let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl {
+        if let Ok(Ok(BbbEvent::BreakoutRoomsUpdated(rs))) =
+            tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv()).await
+            && rs.len() == 2
+        {
+            rooms = rs;
+            break;
+        }
+    }
+    assert_eq!(rooms.len(), 2, "expected 2 breakout rooms");
+    assert!(
+        rooms[0].participants.iter().any(|p| p.user_id == "mod-1"),
+        "expected mod-1 assigned to Room 1, got: {rooms:?}"
+    );
+
+    // 2. Live move `mod-1` from Room 1 (`br-1`) -> Room 2 (`br-2`)
+    let room2_id = rooms[1].id.clone();
+    client
+        .move_breakout_room_user("mod-1", &room2_id)
+        .await
+        .expect("move user to Room 2");
+
+    let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut moved_to_room2 = false;
+    while tokio::time::Instant::now() < dl2 {
+        if let Ok(Ok(BbbEvent::BreakoutRoomsUpdated(rs))) =
+            tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv()).await
+            && !rs[0].participants.iter().any(|p| p.user_id == "mod-1")
+            && rs[1].participants.iter().any(|p| p.user_id == "mod-1")
+        {
+            moved_to_room2 = true;
+            break;
+        }
+    }
+    assert!(moved_to_room2, "expected mod-1 moved to Room 2");
+
+    // 3. Live move `mod-1` back to Main Room (`""`)
+    client
+        .move_breakout_room_user("mod-1", "")
+        .await
+        .expect("move user back to Main Room");
+
+    let dl3 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut back_to_main = false;
+    while tokio::time::Instant::now() < dl3 {
+        if let Ok(Ok(BbbEvent::BreakoutRoomsUpdated(rs))) =
+            tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv()).await
+            && rs
+                .iter()
+                .all(|r| !r.participants.iter().any(|p| p.user_id == "mod-1"))
+        {
+            back_to_main = true;
+            break;
+        }
+    }
+    assert!(back_to_main, "expected mod-1 removed from breakout rooms");
+
+    let _ = client.leave().await;
+}

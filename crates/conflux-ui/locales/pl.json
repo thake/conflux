@@ -241,5 +241,12 @@
   "presenter.full_window_tooltip": "Wróć do pełnego okna spotkania (widok drugiego monitora)",
   "stage.prev_page": "Poprzednia strona",
   "stage.next_page": "Następna strona",
-  "stage.page_of": "Strona {current} / {total}"
+  "stage.page_of": "Strona {current} / {total}",
+  "breakouts.assign_heading": "Przypisz uczestników",
+  "breakouts.move_heading": "Przenieś uczestników",
+  "breakouts.auto_assign": "Przypisz automatycznie",
+  "breakouts.unassigned": "Nieprzypisany",
+  "breakouts.main_room": "Pokój główny",
+  "breakouts.no_attendees": "Brak innych uczestników",
+  "breakouts.room_n": "Pokój {n}"
 }

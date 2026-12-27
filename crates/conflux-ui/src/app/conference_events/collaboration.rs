@@ -267,6 +267,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             );
         }
         ConferenceEvent::BreakoutRoomsUpdated(rooms) => {
+            *ctx.active_breakout_rooms.borrow_mut() = rooms.clone();
             while let Some(child) = breakouts_list_for_loop.first_child() {
                 breakouts_list_for_loop.remove(&child);
             }
@@ -330,6 +331,22 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     });
                     info_col.append(&title);
                     info_col.append(&meta);
+                    if !room.participants.is_empty() {
+                        let names = room
+                            .participants
+                            .iter()
+                            .map(|p| p.display_name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        info_col.append(
+                            &Label::builder()
+                                .label(&names)
+                                .xalign(0.0)
+                                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                                .css_classes(["dim-label", "chat-time"])
+                                .build(),
+                        );
+                    }
 
                     let join_br_btn = Button::with_label("Join");
                     let rid = room.id.clone();
@@ -403,6 +420,23 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 m.breakout_timers = timer_entries;
                 if first_deadline.is_some() {
                     m.breakout_active_deadline = first_deadline;
+                }
+            }
+            super::super::breakout_assign::rebuild_breakout_assignment_panel(ctx);
+        }
+        ConferenceEvent::BreakoutRoomMoveRequested {
+            room_name,
+            join_url,
+            ..
+        } => {
+            if stack.visible_child_name().as_deref() == Some("meeting") {
+                if let Some(url) = join_url {
+                    super::super::breakouts::handle_switch_to_breakout_room(ctx, room_name, url);
+                } else if ctx
+                    .in_breakout_mode
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    super::super::breakouts::handle_return_to_main_room(ctx);
                 }
             }
         }
@@ -531,6 +565,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
         }
         ConferenceEvent::CapabilitiesChanged(caps) => {
             ctx.apply_capabilities(&caps, false);
+            super::super::breakout_assign::rebuild_breakout_assignment_panel(ctx);
         }
         _ => {}
     }

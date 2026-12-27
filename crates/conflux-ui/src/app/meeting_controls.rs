@@ -222,9 +222,43 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         });
     }
     {
+        let ctx_spin = Rc::downgrade(ctx);
+        breakout_room_count_spin.connect_value_changed(move |_| {
+            if let Some(c) = ctx_spin.upgrade() {
+                super::breakout_assign::rebuild_breakout_assignment_panel(&c);
+            }
+        });
+    }
+    {
+        let ctx_auto = Rc::downgrade(ctx);
+        ctx.meeting
+            .breakout_auto_assign_btn
+            .connect_clicked(move |_| {
+                if let Some(c) = ctx_auto.upgrade() {
+                    let room_count = c
+                        .meeting
+                        .breakout_room_count_spin
+                        .value_as_int()
+                        .clamp(1, 24) as u32;
+                    let user_ids: Vec<String> = c
+                        .media
+                        .borrow()
+                        .roster_participants
+                        .iter()
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    c.breakout_plan
+                        .borrow_mut()
+                        .auto_assign_round_robin(&user_ids, room_count);
+                    super::breakout_assign::rebuild_breakout_assignment_panel(&c);
+                }
+            });
+    }
+    {
         let br_slot = Arc::clone(&active_breakouts);
         let count_spin = breakout_room_count_spin.clone();
         let media_br = Rc::clone(&media);
+        let plan_br = Rc::clone(&ctx.breakout_plan);
         let rt_c = Arc::clone(&rt);
         let tx_err = ui_tx.clone();
         let sgen_bc = Arc::clone(&session_gen);
@@ -235,6 +269,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                 .settings
                 .breakout_default_minutes
                 .clamp(1, 180);
+            let assignments = plan_br.borrow().to_request_assignments(room_count);
             let br_slot = Arc::clone(&br_slot);
             let tx_err = tx_err.clone();
             let sgen = sgen_bc.load(std::sync::atomic::Ordering::SeqCst);
@@ -247,7 +282,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                             free_join: true,
                             record: false,
                             room_names: Vec::new(),
-                            assignments: vec![],
+                            assignments,
                         })
                         .await
                 {

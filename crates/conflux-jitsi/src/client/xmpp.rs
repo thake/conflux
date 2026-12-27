@@ -40,6 +40,7 @@ impl JitsiClient {
             s.lobby_real_jids.clear();
             s.active_poll = None;
             s.breakout_rooms.clear();
+            s.breakout_participant_jids.clear();
         }
 
         // Official `lib-jitsi-meet` appends `?room=<room>` so Prosody populates
@@ -755,9 +756,74 @@ impl JitsiClient {
                                             continue;
                                         }
                                         "breakout_rooms" | "breakout-rooms" => {
-                                            if let Some(rooms) = parse_jitsi_breakout_rooms(&v) {
-                                                shared.write().await.breakout_rooms = rooms.clone();
-                                                let _ = events_tx.send(JitsiEvent::BreakoutRoomsUpdated(rooms));
+                                            let ev_name = v
+                                                .get("event")
+                                                .and_then(serde_json::Value::as_str)
+                                                .unwrap_or("");
+                                            if ev_name == "features/breakout-rooms/move-to-room"
+                                                && let Some(target_jid) = v
+                                                    .get("roomJid")
+                                                    .and_then(serde_json::Value::as_str)
+                                                    .filter(|s| !s.is_empty())
+                                            {
+                                                let move_ev = {
+                                                    let s = shared.read().await;
+                                                    let matched = s.breakout_rooms.iter().find(|r| {
+                                                        r.jid == target_jid || r.id == target_jid
+                                                    });
+                                                    let is_main = target_jid == s.room_jid
+                                                        || matched.is_some_and(|r| r.is_main);
+                                                    let room_id = matched
+                                                        .map(|r| r.id.clone())
+                                                        .unwrap_or_else(|| {
+                                                            target_jid
+                                                                .split('@')
+                                                                .next()
+                                                                .unwrap_or(target_jid)
+                                                                .to_string()
+                                                        });
+                                                    let room_name = matched
+                                                        .map(|r| r.name.clone())
+                                                        .filter(|n| !n.is_empty())
+                                                        .unwrap_or_else(|| {
+                                                            if is_main {
+                                                                "Main Room".into()
+                                                            } else {
+                                                                room_id.clone()
+                                                            }
+                                                        });
+                                                    let join_url = if is_main {
+                                                        None
+                                                    } else {
+                                                        s.url.as_ref().map(|u| {
+                                                            let slug = target_jid
+                                                                .split('@')
+                                                                .next()
+                                                                .unwrap_or(room_id.as_str());
+                                                            format!("{}/{slug}", u.origin)
+                                                        })
+                                                    };
+                                                    JitsiEvent::BreakoutMoveRequested {
+                                                        room_id,
+                                                        room_name,
+                                                        join_url,
+                                                    }
+                                                };
+                                                let _ = events_tx.send(move_ev);
+                                            } else if let Some(rooms) =
+                                                parse_jitsi_breakout_rooms(&v)
+                                            {
+                                                let jid_map =
+                                                    parse_jitsi_breakout_participant_jids(&v);
+                                                {
+                                                    let mut s = shared.write().await;
+                                                    s.breakout_rooms = rooms.clone();
+                                                    if !jid_map.is_empty() {
+                                                        s.breakout_participant_jids.extend(jid_map);
+                                                    }
+                                                }
+                                                let _ = events_tx
+                                                    .send(JitsiEvent::BreakoutRoomsUpdated(rooms));
                                             }
                                             continue;
                                         }

@@ -198,6 +198,15 @@ pub trait BreakoutController: Send + Sync {
     async fn close_all_rooms(&self) -> CoreResult<()>;
     async fn extend_rooms(&self, extra_minutes: u32) -> CoreResult<()>;
     async fn send_broadcast_message(&self, message: &str) -> CoreResult<()>;
+    /// Moves or invites an attendee (`user_id`) to `target_room_id` (or back to the main room
+    /// when `target_room_id` is empty `""`).
+    async fn move_participant(&self, user_id: &str, target_room_id: &str) -> CoreResult<()> {
+        let _ = (user_id, target_room_id);
+        Err(CoreError::UnsupportedCapability {
+            backend: "breakouts",
+            capability: "move_participant",
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -402,6 +411,13 @@ pub enum ConferenceEvent {
         room_name: String,
     },
     BreakoutRoomLeft,
+    /// Moderator moved/directed the local participant to a breakout room (or back to the main
+    /// room when `join_url` is `None`).
+    BreakoutRoomMoveRequested {
+        room_id: String,
+        room_name: String,
+        join_url: Option<String>,
+    },
     PresentationUpdated(PresentationSlide),
     PresentationCleared,
     PollUpdated(Option<ConferencePoll>),

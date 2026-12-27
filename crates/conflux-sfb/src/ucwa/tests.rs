@@ -714,3 +714,87 @@ async fn parse_events_emits_screen_share_failed_on_rejected_invitation() {
         MeetingEvent::ScreenShareFailed { reason } if reason == "Presenter role required"
     ));
 }
+
+#[tokio::test]
+async fn participant_video_added_without_embedded_marks_active_for_msi_fetch() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+
+    let batch_json = serde_json::json!({
+        "_links": { "next": { "href": "/ucwa/events?ack=5" } },
+        "sender": [{
+            "rel": "conversation",
+            "events": [
+                {
+                    "type": "added",
+                    "link": { "rel": "participantVideo", "href": "/ucwa/participants/remote-1/video" }
+                },
+                {
+                    "type": "updated",
+                    "link": { "rel": "participantVideo", "href": "/ucwa/participants/remote-2/video" },
+                    "_embedded": {
+                        "participantVideo": { "videoDirection": "ReceiveOnly" }
+                    }
+                },
+                {
+                    "type": "deleted",
+                    "link": { "rel": "participantVideo", "href": "/ucwa/participants/remote-3/video" }
+                }
+            ]
+        }]
+    })
+    .to_string();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            batch_json.len(),
+            batch_json
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+
+    let ucwa = UcwaClient::new(reqwest::Client::new());
+    let batch = ucwa
+        .poll_events(
+            &origin,
+            &format!("{origin}/ucwa/events?ack=4"),
+            &UcwaAuth::Bearer("tok".into()),
+            "Guest",
+        )
+        .await
+        .unwrap();
+    let _ = server.await;
+
+    assert_eq!(batch.events.len(), 3, "got {:?}", batch.events);
+    assert!(matches!(
+        &batch.events[0],
+        MeetingEvent::ParticipantVideoChanged {
+            participant_id,
+            video_msi: None,
+            active: true,
+            ..
+        } if participant_id == "/ucwa/participants/remote-1"
+    ));
+    assert!(matches!(
+        &batch.events[1],
+        MeetingEvent::ParticipantVideoChanged {
+            participant_id,
+            active: false,
+            ..
+        } if participant_id == "/ucwa/participants/remote-2"
+    ));
+    assert!(matches!(
+        &batch.events[2],
+        MeetingEvent::ParticipantVideoChanged {
+            participant_id,
+            active: false,
+            ..
+        } if participant_id == "/ucwa/participants/remote-3"
+    ));
+}

@@ -502,10 +502,14 @@ impl UcwaClient {
                                         .and_then(Value::as_str)
                                 })
                                 .unwrap_or("");
+                            // When UCWA omits `_embedded.participantVideo` on an `added`/`updated`
+                            // link event (standard for participants already streaming video before
+                            // we join), emit `active = true, video_msi = None` so `event_loop.rs`
+                            // fetches `{pid}/video` to resolve `videoDirection` and `sourceId`.
                             let active = ev_type != "deleted"
                                 && (dir.eq_ignore_ascii_case("SendOnly")
                                     || dir.eq_ignore_ascii_case("SendReceive")
-                                    || (dir.is_empty() && msi.is_some()));
+                                    || (dir.is_empty() && (msi.is_some() || pv.is_none())));
                             if !participant_id.is_empty() {
                                 events.push(MeetingEvent::ParticipantVideoChanged {
                                     participant_id,

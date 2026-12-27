@@ -241,5 +241,12 @@
   "presenter.full_window_tooltip": "Terug naar het volledige vergadervenster (2e-schermweergave)",
   "stage.prev_page": "Vorige pagina",
   "stage.next_page": "Volgende pagina",
-  "stage.page_of": "Pagina {current} / {total}"
+  "stage.page_of": "Pagina {current} / {total}",
+  "breakouts.assign_heading": "Deelnemers toewijzen",
+  "breakouts.move_heading": "Deelnemers verplaatsen",
+  "breakouts.auto_assign": "Automatisch toewijzen",
+  "breakouts.unassigned": "Niet toegewezen",
+  "breakouts.main_room": "Hoofdruimte",
+  "breakouts.no_attendees": "Nog geen andere deelnemers",
+  "breakouts.room_n": "Ruimte {n}"
 }

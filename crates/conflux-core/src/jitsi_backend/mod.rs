@@ -187,6 +187,8 @@ impl BreakoutController for JitsiBreakoutAdapter {
 
     async fn create_rooms(&self, req: CreateBreakoutRoomsRequest) -> CoreResult<()> {
         let count = req.room_count.clamp(1, 20);
+        let mut requested_names = Vec::with_capacity(count as usize);
+        let mut rx = (!req.assignments.is_empty()).then(|| self.client.subscribe());
         for i in 0..count {
             let name = req
                 .room_names
@@ -197,6 +199,48 @@ impl BreakoutController for JitsiBreakoutAdapter {
                 .create_breakout_room(&name)
                 .await
                 .map_err(|e| CoreError::Protocol(e.to_string()))?;
+            requested_names.push(name);
+        }
+        if !req.assignments.is_empty() {
+            // Wait briefly for Prosody `mod_muc_breakout_rooms` (~300ms broadcast interval) to
+            // advertise the newly created breakout room JIDs before routing assignments.
+            let mut rooms = self.client.breakout_rooms().await;
+            let has_all = |rs: &[JitsiBreakoutRoom]| {
+                requested_names
+                    .iter()
+                    .all(|n| rs.iter().any(|r| !r.is_main && r.name == *n))
+            };
+            if !has_all(&rooms)
+                && let Some(ref mut ev_rx) = rx
+            {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2500);
+                while tokio::time::Instant::now() < deadline {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    match tokio::time::timeout(rem, ev_rx.recv()).await {
+                        Ok(Ok(JitsiEvent::BreakoutRoomsUpdated(updated))) => {
+                            rooms = updated;
+                            if has_all(&rooms) {
+                                break;
+                            }
+                        }
+                        Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+            let non_main: Vec<&JitsiBreakoutRoom> = rooms.iter().filter(|r| !r.is_main).collect();
+            for (seq, uid) in &req.assignments {
+                let target_name = requested_names.get(seq.saturating_sub(1) as usize);
+                let target_room = target_name
+                    .and_then(|n| non_main.iter().find(|r| r.name == *n))
+                    .or_else(|| non_main.get(seq.saturating_sub(1) as usize));
+                if let Some(room) = target_room {
+                    self.client
+                        .move_participant_to_breakout_room(uid, &room.jid)
+                        .await
+                        .map_err(|e| CoreError::Protocol(e.to_string()))?;
+                }
+            }
         }
         Ok(())
     }
@@ -251,6 +295,13 @@ impl BreakoutController for JitsiBreakoutAdapter {
     async fn send_broadcast_message(&self, message: &str) -> CoreResult<()> {
         self.client
             .send_chat(message)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn move_participant(&self, user_id: &str, target_room_id: &str) -> CoreResult<()> {
+        self.client
+            .move_participant_to_breakout_room(user_id, target_room_id)
             .await
             .map_err(|e| CoreError::Protocol(e.to_string()))
     }
@@ -416,6 +467,17 @@ impl JitsiBackend {
                                 .map(|(i, r)| map_jitsi_breakout(i as u32 + 1, r))
                                 .collect();
                             let _ = tx.send(ConferenceEvent::BreakoutRoomsUpdated(mapped));
+                        }
+                        JitsiEvent::BreakoutMoveRequested {
+                            room_id,
+                            room_name,
+                            join_url,
+                        } => {
+                            let _ = tx.send(ConferenceEvent::BreakoutRoomMoveRequested {
+                                room_id,
+                                room_name,
+                                join_url,
+                            });
                         }
                         JitsiEvent::Error(e) => {
                             let _ = tx.send(ConferenceEvent::Error(e));

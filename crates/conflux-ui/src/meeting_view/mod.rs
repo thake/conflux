@@ -55,6 +55,10 @@ pub(crate) struct MeetingView {
     pub(crate) breakout_close_all_btn: Button,
     pub(crate) breakout_broadcast_entry: Entry,
     pub(crate) breakout_broadcast_btn: Button,
+    pub(crate) breakout_assign_box: GtkBox,
+    pub(crate) breakout_assign_title: Label,
+    pub(crate) breakout_auto_assign_btn: Button,
+    pub(crate) breakout_assign_list: ListBox,
     pub(crate) poll_controls_box: GtkBox,
     pub(crate) poll_question_entry: Entry,
     pub(crate) poll_start_yn_btn: Button,
@@ -387,6 +391,10 @@ impl MeetingView {
         let breakout_close_all_btn = drawer.breakout_close_all_btn;
         let breakout_broadcast_entry = drawer.breakout_broadcast_entry;
         let breakout_broadcast_btn = drawer.breakout_broadcast_btn;
+        let breakout_assign_box = drawer.breakout_assign_box;
+        let breakout_assign_title = drawer.breakout_assign_title;
+        let breakout_auto_assign_btn = drawer.breakout_auto_assign_btn;
+        let breakout_assign_list = drawer.breakout_assign_list;
         let poll_controls_box = drawer.poll_controls_box;
         let poll_question_entry = drawer.poll_question_entry;
         let poll_start_yn_btn = drawer.poll_start_yn_btn;
@@ -761,6 +769,10 @@ impl MeetingView {
             breakout_close_all_btn,
             breakout_broadcast_entry,
             breakout_broadcast_btn,
+            breakout_assign_box,
+            breakout_assign_title,
+            breakout_auto_assign_btn,
+            breakout_assign_list,
             poll_controls_box,
             poll_question_entry,
             poll_start_yn_btn,

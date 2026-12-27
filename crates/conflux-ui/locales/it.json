@@ -241,5 +241,12 @@
   "presenter.full_window_tooltip": "Torna alla finestra completa della riunione (vista 2° monitor)",
   "stage.prev_page": "Pagina precedente",
   "stage.next_page": "Pagina successiva",
-  "stage.page_of": "Pagina {current} / {total}"
+  "stage.page_of": "Pagina {current} / {total}",
+  "breakouts.assign_heading": "Assegna partecipanti",
+  "breakouts.move_heading": "Sposta partecipanti",
+  "breakouts.auto_assign": "Assegna auto",
+  "breakouts.unassigned": "Non assegnato",
+  "breakouts.main_room": "Stanza principale",
+  "breakouts.no_attendees": "Nessun altro partecipante",
+  "breakouts.room_n": "Stanza {n}"
 }

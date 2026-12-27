@@ -82,12 +82,15 @@ pub(crate) struct AppContext {
     pub(crate) raised_state: Rc<RefCell<bool>>,
     pub(crate) programmatic_layout: Rc<Cell<bool>>,
     pub(crate) active_breakouts: Arc<Mutex<Option<Arc<dyn BreakoutController>>>>,
+    pub(crate) active_breakout_rooms: Rc<RefCell<Vec<conflux_core::BreakoutRoom>>>,
+    pub(crate) breakout_plan: Rc<RefCell<super::breakout_assign::BreakoutAssignmentPlan>>,
     pub(crate) active_polls: Arc<Mutex<Option<Arc<dyn PollController>>>>,
     pub(crate) current_poll_id: Rc<RefCell<Option<String>>>,
     pub(crate) chat_recipients: ChatRecipientList,
     pub(crate) can_moderate: Rc<Cell<bool>>,
     pub(crate) can_assign_presenter: Rc<Cell<bool>>,
     pub(crate) can_whiteboard_draw: Rc<Cell<bool>>,
+    pub(crate) can_breakout_control: Rc<Cell<bool>>,
     pub(crate) active_slide_for_draw: Rc<RefCell<Option<conflux_core::PresentationSlide>>>,
     pub(crate) wb_color_idx: Rc<Cell<usize>>,
     pub(crate) reaction_toast_gen: Rc<Cell<u64>>,
@@ -276,6 +279,7 @@ impl AppContext {
         self.meeting
             .breakouts_dock_btn
             .set_visible(caps.breakout_rooms);
+        self.can_breakout_control.set(caps.breakout_control);
         self.meeting
             .breakout_controls_box
             .set_visible(caps.breakout_control);
@@ -420,6 +424,7 @@ impl AppContext {
         self.can_moderate.set(false);
         self.can_assign_presenter.set(false);
         self.can_whiteboard_draw.set(false);
+        self.can_breakout_control.set(false);
         sync_chat_recipient_dropdown(
             &self.meeting.chat_recipient_dropdown,
             &self.chat_recipients,
@@ -475,6 +480,12 @@ impl AppContext {
         while let Some(child) = self.meeting.breakouts_list.first_child() {
             self.meeting.breakouts_list.remove(&child);
         }
+        while let Some(child) = self.meeting.breakout_assign_list.first_child() {
+            self.meeting.breakout_assign_list.remove(&child);
+        }
+        self.active_breakout_rooms.borrow_mut().clear();
+        self.breakout_plan.borrow_mut().clear();
+        self.meeting.breakout_assign_box.set_visible(false);
         let expected_gen = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
         if !disconnect_backends {
             return;

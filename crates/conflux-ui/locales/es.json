@@ -241,5 +241,12 @@
   "presenter.full_window_tooltip": "Volver a la ventana completa de la reunión (vista de 2.º monitor)",
   "stage.prev_page": "Página anterior",
   "stage.next_page": "Página siguiente",
-  "stage.page_of": "Página {current} / {total}"
+  "stage.page_of": "Página {current} / {total}",
+  "breakouts.assign_heading": "Asignar participantes",
+  "breakouts.move_heading": "Mover participantes",
+  "breakouts.auto_assign": "Asignar automáticamente",
+  "breakouts.unassigned": "Sin asignar",
+  "breakouts.main_room": "Sala principal",
+  "breakouts.no_attendees": "Aún no hay otros participantes",
+  "breakouts.room_n": "Sala {n}"
 }
