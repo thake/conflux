@@ -265,9 +265,9 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
     let bem = Arc::clone(&bob_ended_mids);
     let tb_media = tokio::spawn(async move {
         while let Ok(sample) = bridge_b.inbound_rx.recv().await {
-            if sample.ended {
+            if sample.is_ended() {
                 bem.lock().await.push(sample.mid);
-            } else {
+            } else if sample.as_media().is_some() {
                 match sample.kind {
                     WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => {
                         bra.fetch_add(1, Ordering::Relaxed);

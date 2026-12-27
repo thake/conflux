@@ -1,0 +1,209 @@
+//! Pure layout planning for stage rendering (`stage/mod.rs`) and SFU viewport reporting
+//! (`stage/viewport.rs`).
+//!
+//! Single source of truth for spotlight selection, Focus ordering, multi-pin precedence,
+//! and pagination across all 5 [`LayoutMode`]s — zero GTK widgets or mutable UI state.
+
+use super::paging::{GALLERY_AVATAR_PAGE_SIZE, clamp_page, page_range, page_size_for_mode};
+use crate::state::LayoutMode;
+
+/// Lightweight descriptor of a remote video tile passed into [`compute_stage_plan`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StageTileInput {
+    pub(crate) ssrc: u32,
+    pub(crate) is_screenshare: bool,
+    pub(crate) is_speaking: bool,
+}
+
+/// Complete, pure layout & pagination decision consumed by both GTK stage rendering and
+/// receive-side simulcast / BBB 3.0 SFU viewport reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StagePlan {
+    pub(crate) clamped_page: usize,
+    pub(crate) total_pages: usize,
+    /// Indices into `tiles` promoted to the spotlight / primary stage area.
+    pub(crate) spotlight_indices: Vec<usize>,
+    /// Indices into `tiles` visible on the current Gallery page (empty outside Gallery).
+    pub(crate) visible_gallery_indices: Vec<usize>,
+    /// All non-spotlight indices into `tiles` (for strip presence checks).
+    pub(crate) all_strip_indices: Vec<usize>,
+    /// Indices into `tiles` visible on the current filmstrip page (Speaker / TopStrip / SideBySide).
+    pub(crate) visible_strip_indices: Vec<usize>,
+    /// Ordered tile indices for Focus mode (`page 0` = screenshare > active speaker > first tile).
+    pub(crate) focus_order: Vec<usize>,
+}
+
+/// Computes the natural Focus-mode ordering for `tiles` so Page 0 is always the natural spotlight
+/// (active screen share > active speaker > first tile) and Pages 1..N cover every remaining camera.
+pub(crate) fn compute_focus_order(tiles: &[StageTileInput]) -> Vec<usize> {
+    if tiles.is_empty() {
+        return Vec::new();
+    }
+    let default_spot = tiles
+        .iter()
+        .position(|t| t.is_screenshare)
+        .or_else(|| tiles.iter().position(|t| t.is_speaking))
+        .unwrap_or(0);
+    let mut order = Vec::with_capacity(tiles.len());
+    order.push(default_spot);
+    for i in 0..tiles.len() {
+        if i != default_spot {
+            order.push(i);
+        }
+    }
+    order
+}
+
+/// Computes the deterministic [`StagePlan`] for `mode`, `rdp_inline`, `pinned`, `stage_page`,
+/// `tiles`, and `audio_only_count`.
+pub(crate) fn compute_stage_plan(
+    mode: LayoutMode,
+    rdp_inline: bool,
+    pinned: &[u32],
+    stage_page: usize,
+    tiles: &[StageTileInput],
+    audio_only_count: usize,
+) -> StagePlan {
+    let page_size = page_size_for_mode(mode, rdp_inline);
+    match mode {
+        LayoutMode::Gallery => {
+            let (clamped_page, total_pages) = if tiles.is_empty() && !rdp_inline {
+                clamp_page(stage_page, audio_only_count, GALLERY_AVATAR_PAGE_SIZE)
+            } else {
+                clamp_page(stage_page, tiles.len(), page_size)
+            };
+            let visible_gallery_indices: Vec<usize> =
+                page_range(clamped_page, tiles.len(), page_size).collect();
+            StagePlan {
+                clamped_page,
+                total_pages,
+                spotlight_indices: Vec::new(),
+                visible_gallery_indices,
+                all_strip_indices: Vec::new(),
+                visible_strip_indices: Vec::new(),
+                focus_order: Vec::new(),
+            }
+        }
+        LayoutMode::Speaker | LayoutMode::TopStrip | LayoutMode::SideBySide | LayoutMode::Focus => {
+            let pinned_indices: Vec<usize> = pinned
+                .iter()
+                .filter_map(|&s| tiles.iter().position(|t| t.ssrc == s))
+                .collect();
+            let focus_order = if mode == LayoutMode::Focus {
+                compute_focus_order(tiles)
+            } else {
+                Vec::new()
+            };
+
+            let (spotlight_indices, clamped_page, total_pages) = if !pinned_indices.is_empty() {
+                if mode == LayoutMode::Focus {
+                    (pinned_indices, 0, 1)
+                } else {
+                    let strip_len = tiles.len().saturating_sub(pinned_indices.len());
+                    let (cp, tp) = clamp_page(stage_page, strip_len, page_size);
+                    (pinned_indices, cp, tp)
+                }
+            } else if rdp_inline {
+                if mode == LayoutMode::Focus {
+                    (Vec::new(), 0, 1)
+                } else {
+                    let (cp, tp) = clamp_page(stage_page, tiles.len(), page_size);
+                    (Vec::new(), cp, tp)
+                }
+            } else if mode == LayoutMode::Focus {
+                if !focus_order.is_empty() {
+                    let (cp, tp) = clamp_page(stage_page, focus_order.len(), 1);
+                    let spot = focus_order.get(cp).copied().into_iter().collect();
+                    (spot, cp, tp)
+                } else {
+                    let (cp, tp) = clamp_page(stage_page, audio_only_count, 1);
+                    (Vec::new(), cp, tp)
+                }
+            } else {
+                let spot_idx = tiles
+                    .iter()
+                    .position(|t| t.is_screenshare)
+                    .or_else(|| tiles.iter().position(|t| t.is_speaking))
+                    .or_else(|| (!tiles.is_empty()).then_some(0));
+                let spot: Vec<usize> = spot_idx.into_iter().collect();
+                let strip_len = tiles.len().saturating_sub(spot.len());
+                let (cp, tp) = clamp_page(stage_page, strip_len, page_size);
+                (spot, cp, tp)
+            };
+
+            let all_strip_indices: Vec<usize> = (0..tiles.len())
+                .filter(|i| !spotlight_indices.contains(i))
+                .collect();
+            let visible_strip_indices = if mode == LayoutMode::Focus {
+                Vec::new()
+            } else {
+                let range = page_range(clamped_page, all_strip_indices.len(), page_size);
+                all_strip_indices.get(range).unwrap_or(&[]).to_vec()
+            };
+
+            StagePlan {
+                clamped_page,
+                total_pages,
+                spotlight_indices,
+                visible_gallery_indices: Vec::new(),
+                all_strip_indices,
+                visible_strip_indices,
+                focus_order,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_tiles(n: usize) -> Vec<StageTileInput> {
+        (0..n)
+            .map(|i| StageTileInput {
+                ssrc: 9000 + i as u32,
+                is_screenshare: false,
+                is_speaking: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gallery_plan_pages_19_tiles_into_3_pages_and_clamps() {
+        let tiles = make_tiles(19);
+        let p0 = compute_stage_plan(LayoutMode::Gallery, false, &[], 0, &tiles, 0);
+        assert_eq!((p0.clamped_page, p0.total_pages), (0, 3));
+        assert_eq!(p0.visible_gallery_indices, (0..9).collect::<Vec<_>>());
+
+        let p2 = compute_stage_plan(LayoutMode::Gallery, false, &[], 99, &tiles, 0);
+        assert_eq!((p2.clamped_page, p2.total_pages), (2, 3));
+        assert_eq!(p2.visible_gallery_indices, vec![18]);
+    }
+
+    #[test]
+    fn focus_plan_places_screenshare_or_speaker_first_and_pages_remaining() {
+        let mut tiles = make_tiles(4);
+        tiles[2].is_speaking = true;
+        let f0 = compute_stage_plan(LayoutMode::Focus, false, &[], 0, &tiles, 0);
+        assert_eq!((f0.clamped_page, f0.total_pages), (0, 4));
+        assert_eq!(f0.spotlight_indices, vec![2]);
+
+        let f1 = compute_stage_plan(LayoutMode::Focus, false, &[], 1, &tiles, 0);
+        assert_eq!(f1.spotlight_indices, vec![0]);
+
+        tiles[3].is_screenshare = true;
+        let f_ss = compute_stage_plan(LayoutMode::Focus, false, &[], 0, &tiles, 0);
+        assert_eq!(f_ss.spotlight_indices, vec![3]);
+    }
+
+    #[test]
+    fn speaker_and_side_by_side_plans_paginate_strip_excluding_spotlight() {
+        let mut tiles = make_tiles(10);
+        tiles[1].is_speaking = true;
+        let sp = compute_stage_plan(LayoutMode::Speaker, false, &[], 1, &tiles, 0);
+        assert_eq!(sp.spotlight_indices, vec![1]);
+        assert_eq!((sp.clamped_page, sp.total_pages), (1, 2));
+        // 9 strip tiles -> page 0 has 6, page 1 has 3 (indices 7, 8, 9)
+        assert_eq!(sp.visible_strip_indices, vec![7, 8, 9]);
+    }
+}

@@ -180,6 +180,7 @@ struct SharedJitsiState {
     local_jid: String,
     local_nick: String,
     display_name: String,
+    joined_muc: bool,
     is_moderator: bool,
     audio_muted: bool,
     video_muted: bool,
@@ -254,6 +255,16 @@ impl JitsiClient {
             .collect()
     }
 
+    /// Single-participant display name lookup without cloning the entire roster.
+    pub async fn participant_display_name(&self, nick: &str) -> Option<String> {
+        let shared = self.shared.read().await;
+        shared
+            .participants
+            .get(nick)
+            .or_else(|| shared.participants.values().find(|p| p.nick == nick))
+            .map(|p| p.display_name.clone())
+    }
+
     pub async fn last_jingle_offer(&self) -> Option<JingleStanza> {
         self.shared.read().await.last_jingle_offer.clone()
     }
@@ -281,6 +292,17 @@ impl JitsiClient {
         &self,
         ws_url: String,
     ) -> (mpsc::Sender<String>, tokio::task::JoinHandle<()>) {
+        self.spawn_colibri_ws_with_constraints(ws_url, 720, 12)
+    }
+
+    /// Connects a JVB Colibri WebSocket with explicit initial `(default_height, last_n)` receiver
+    /// constraints (e.g. `(0, 0)` in `PublishOnly` mode to suppress all remote video downloads).
+    pub fn spawn_colibri_ws_with_constraints(
+        &self,
+        ws_url: String,
+        default_height: u32,
+        last_n: usize,
+    ) -> (mpsc::Sender<String>, tokio::task::JoinHandle<()>) {
         let (tx, mut rx) = mpsc::channel::<String>(32);
         let events_tx = self.events_tx.clone();
         let handle = tokio::spawn(async move {
@@ -293,9 +315,10 @@ impl JitsiClient {
                 tracing::warn!(ws_url = %safe_url, "Failed to connect Jitsi Colibri WebSocket");
                 return;
             };
-            info!(ws_url = %safe_url, "Connected to Jitsi JVB Colibri WebSocket");
+            info!(ws_url = %safe_url, default_height, last_n, "Connected to Jitsi JVB Colibri WebSocket");
             let (mut sink, mut stream) = ws_stream.split();
-            let initial = build_colibri_receiver_constraints(&[], 720, 12).to_string();
+            let initial =
+                build_colibri_receiver_constraints(&[], default_height, last_n).to_string();
             let _ = sink.send(Message::Text(initial.into())).await;
             let mut iv = tokio::time::interval(std::time::Duration::from_secs(15));
             iv.tick().await;

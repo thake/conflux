@@ -99,7 +99,7 @@ async fn cms_media_rebuild_emits_audio_and_video_ended_and_drops_cleanly() {
     while tokio::time::Instant::now() < deadline && !(saw_audio_ended && saw_video_ended) {
         if let Ok(Ok(sample)) =
             tokio::time::timeout(Duration::from_millis(200), bridge.inbound_rx.recv()).await
-            && sample.ended
+            && sample.is_ended()
         {
             match sample.kind {
                 WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => saw_audio_ended = true,

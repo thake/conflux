@@ -590,14 +590,15 @@ pub(super) async fn run_rounds_6_9(
 
         // Switch to Focus mode and capture SetRemoteVideoViewport commands
         let (vp_tx, mut vp_rx) = tokio::sync::mpsc::channel::<conflux_core::WebRtcMediaCommand>(16);
-        {
+        let pw_to_hide = {
             let mut m = media_u.borrow_mut();
             m.layout_mode = LayoutMode::Focus;
             m.last_viewport_reports.clear();
             m.webrtc_cmd_tx = Some(vp_tx);
-            if let Some(ref pw) = m.presenter_window {
-                pw.hide();
-            }
+            m.presenter_window.clone()
+        };
+        if let Some(pw) = pw_to_hide {
+            pw.hide();
         }
         crate::stage::rebuild_stage(
             &stage_u,
@@ -727,9 +728,10 @@ pub(super) async fn run_rounds_6_9(
             m.layout_mode = LayoutMode::Focus;
             m.last_viewport_reports.clear();
             m.webrtc_cmd_tx = Some(vp_tx);
-            if let Some(ref pw) = m.presenter_window {
-                pw.hide();
-            }
+        }
+        let pw_to_hide = media_u.borrow().presenter_window.clone();
+        if let Some(pw) = pw_to_hide {
+            pw.hide();
         }
         let _ = ui_tx_u
             .send(UiMsg::WebRtcSpeakers(vec![

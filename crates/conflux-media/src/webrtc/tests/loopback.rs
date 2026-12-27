@@ -173,8 +173,9 @@ async fn webrtc_sendonly_vp8_video_sender_loopback_and_mediasoup_answer_compat()
         if let Ok(Some(s)) =
             tokio::time::timeout(Duration::from_millis(200), handle_b.inbound_rx.recv()).await
             && s.kind == WebRtcMediaKind::Video
+            && let Some((_, data, _)) = s.as_media()
         {
-            received_frames.push(s.data);
+            received_frames.push(Arc::clone(data));
         }
     }
     assert!(handle_a.is_connected() && handle_b.is_connected());
@@ -464,8 +465,10 @@ async fn webrtc_bwe_adapts_vp8_encoder_bitrate_under_packet_loss_and_recovers() 
     let rx_drain = tokio::spawn(async move {
         let mut pts_ms = 0u64;
         while let Some(s) = handle_b.inbound_rx.recv().await {
-            if s.kind == WebRtcMediaKind::Video {
-                let mut buf = gst::Buffer::from_slice(s.data);
+            if s.kind == WebRtcMediaKind::Video
+                && let Some((_, data, _)) = s.as_media()
+            {
+                let mut buf = gst::Buffer::from_slice(Arc::clone(data));
                 if let Some(b) = buf.get_mut() {
                     b.set_pts(gst::ClockTime::from_mseconds(pts_ms));
                     b.set_duration(gst::ClockTime::from_mseconds(50));

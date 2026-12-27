@@ -349,3 +349,150 @@ async fn lobby_unavailable_after_main_room_entry_preserves_admitted_participant_
     let _ = client.leave().await;
     srv.abort();
 }
+
+#[tokio::test]
+async fn presence_updates_before_muc_join_are_deferred_until_conf_result() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio::sync::{Mutex, Notify};
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let allow_conf_reply = Arc::new(Notify::new());
+    let allow_conf_bg = Arc::clone(&allow_conf_reply);
+    let saw_premature_presence = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_premature_bg = Arc::clone(&saw_premature_presence);
+    let initial_presence_xml: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let initial_presence_bg = Arc::clone(&initial_presence_xml);
+    let conf_received = Arc::new(Notify::new());
+    let conf_received_bg = Arc::clone(&conf_received);
+
+    let srv = tokio::spawn(async move {
+        if let Ok((mut http_sock, _)) = listener.accept().await {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 2048];
+            let _ = http_sock.read(&mut buf).await;
+            let cfg = format!(
+                "var config = {{ hosts: {{ domain: 'meet.jitsi', muc: 'conference.meet.jitsi' }}, websocket: 'ws://127.0.0.1:{port}/xmpp-websocket' }};"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                cfg.len(),
+                cfg
+            );
+            let _ = http_sock.write_all(resp.as_bytes()).await;
+        }
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
+            stream,
+            |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+             mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                resp.headers_mut()
+                    .insert("Sec-WebSocket-Protocol", "xmpp".parse().unwrap());
+                Ok(resp)
+            },
+        )
+        .await
+        else {
+            return;
+        };
+        let mut authed = false;
+        let mut conf_replied = false;
+        while let Some(Ok(WsMsg::Text(txt))) = ws.next().await {
+            if txt.contains("<presence ") && !conf_replied {
+                saw_premature_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else if txt.contains("<presence ") && conf_replied {
+                *initial_presence_bg.lock().await = Some(txt.to_string());
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<presence from='room@conference.meet.jitsi/peer1' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><item role='moderator'/><status code='110'/></x></presence>".into(),
+                    ))
+                    .await;
+            } else if txt.contains("<open ") {
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' from='meet.jitsi' id='s1' version='1.0'/>".into(),
+                    ))
+                    .await;
+                let features = if !authed {
+                    "<stream:features xmlns:stream='http://etherx.jabber.org/streams'><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>ANONYMOUS</mechanism></mechanisms></stream:features>"
+                } else {
+                    "<stream:features xmlns:stream='http://etherx.jabber.org/streams'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></stream:features>"
+                };
+                let _ = ws.send(WsMsg::Text(features.into())).await;
+            } else if txt.contains("<auth ") {
+                authed = true;
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>".into(),
+                    ))
+                    .await;
+            } else if txt.contains("<bind ") {
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<iq id='bind-1' type='result' xmlns='jabber:client'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><jid>peer1@meet.jitsi/r1</jid></bind></iq>".into(),
+                    ))
+                    .await;
+            } else if txt.contains("id='conf-1'") {
+                conf_received_bg.notify_one();
+                allow_conf_bg.notified().await;
+                conf_replied = true;
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<iq id='conf-1' type='result' xmlns='jabber:client'><conference xmlns='http://jitsi.org/protocol/focus' ready='true'/></iq>".into(),
+                    ))
+                    .await;
+            } else if txt.contains("<close ") {
+                break;
+            }
+        }
+    });
+
+    let client = JitsiClient::new().unwrap();
+    let mut rx = client.subscribe();
+    client
+        .join(&format!("http://127.0.0.1:{port}/room"), "Early Unmuter")
+        .await
+        .expect("join mock jitsi");
+
+    // Wait until `conf-1` reached the mock server (so XMPP handshake is paused before MUC join),
+    // then unmute audio & video — must NOT send premature `<presence>` before `conf-1` result.
+    tokio::time::timeout(std::time::Duration::from_secs(3), conf_received.notified())
+        .await
+        .expect("conf-1 IQ was not sent");
+    client.set_audio_muted(false).await.unwrap();
+    client.set_video_muted(false).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !saw_premature_presence.load(std::sync::atomic::Ordering::SeqCst),
+        "Must never send raw <presence> over XMPP before conf-1 confirms MUC join"
+    );
+
+    allow_conf_reply.notify_one();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(JitsiEvent::StateChanged(JitsiState::Connected))) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
+        {
+            break;
+        }
+    }
+
+    let pres = initial_presence_xml
+        .lock()
+        .await
+        .clone()
+        .expect("initial MUC presence must be sent after conf-1 result");
+    assert!(
+        pres.contains("<audiomuted>false</audiomuted>")
+            && pres.contains("<videomuted>false</videomuted>"),
+        "Initial MUC presence must carry deferred pre-join mute state (got: {pres})"
+    );
+
+    let _ = client.leave().await;
+    srv.abort();
+}

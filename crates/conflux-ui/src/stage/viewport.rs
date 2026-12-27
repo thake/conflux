@@ -1,12 +1,13 @@
 use super::*;
 
-/// Pure layout-to-viewport calculator for receive-side simulcast (LiveKit Adaptive Stream).
+/// Pure layout-to-viewport calculator for receive-side simulcast (LiveKit Adaptive Stream)
+/// and BBB 3.0 SFU on-demand webcam pagination.
 ///
-/// Maps each remote video tile's `(ssrc, mid)` under the active [`LayoutMode`] to
-/// `(mid, phys_width, phys_height, visible, priority)` so SFUs automatically serve:
+/// Maps each remote video tile's `(ssrc, mid)` under the active [`LayoutMode`] and `stage_page`
+/// to `(mid, phys_width, phys_height, visible, priority)` so SFUs automatically serve:
 /// - `HIGH` (`f`) for spotlight / large gallery tiles (`priority = 1`),
-/// - `LOW` / `MEDIUM` (`q` / `h`) for filmstrip thumbnails and dense multi-tile grids (`priority = 2`),
-/// - paused (`visible = false`, `disabled = true`) for tiles hidden off-stage in `Focus` mode.
+/// - `LOW` / `MEDIUM` (`q` / `h`) for visible filmstrip thumbnails and paged gallery grids (`priority = 2`),
+/// - paused (`visible = false`, `disabled = true`) for tiles on other pages or hidden off-stage in `Focus` mode.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_remote_tile_viewports(
     mode: LayoutMode,
@@ -17,55 +18,78 @@ pub(crate) fn compute_remote_tile_viewports(
     pinned: &[u32],
     screen_share_ssrc: Option<u32>,
     active_speaker_ssrc: Option<u32>,
-    presenter_visible: bool,
+    main_window_hidden: bool,
+    presenter_strip_indices: &[usize],
+    stage_page: usize,
     tiles: &[(u32, Option<&str>)],
 ) -> Vec<(String, u32, u32, bool, u32)> {
     let scale = scale_factor.max(1);
     let phys = |v: u32| v.saturating_mul(scale);
     let sw = stage_w.max(320);
     let sh = stage_h.max(240);
+    let presenter_set: std::collections::HashSet<usize> =
+        presenter_strip_indices.iter().copied().collect();
+
+    // When Minimal Presenter Mode hides the main meeting window, ONLY the 1–4 presenter strip
+    // tiles should remain subscribed (preventing >16-camera SFU floods & decoder thrashing).
+    if main_window_hidden {
+        let mut out = Vec::with_capacity(tiles.len());
+        for (idx, &(_, mid_opt)) in tiles.iter().enumerate() {
+            let Some(mid) = mid_opt else {
+                continue;
+            };
+            if presenter_set.contains(&idx) {
+                out.push((mid.to_string(), phys(196), phys(114), true, 2));
+            } else {
+                out.push((mid.to_string(), 0, 0, false, 0));
+            }
+        }
+        return out;
+    }
+
+    let tile_inputs: Vec<super::layout::StageTileInput> = tiles
+        .iter()
+        .map(|&(ssrc, _)| super::layout::StageTileInput {
+            ssrc,
+            is_screenshare: screen_share_ssrc == Some(ssrc),
+            is_speaking: active_speaker_ssrc == Some(ssrc),
+        })
+        .collect();
+    let plan =
+        super::layout::compute_stage_plan(mode, rdp_inline, pinned, stage_page, &tile_inputs, 0);
 
     let mut out = Vec::new();
     match mode {
         LayoutMode::Gallery => {
-            let total = tiles.len() + usize::from(rdp_inline);
-            let cols: u32 = match total {
+            let visible_set: std::collections::HashSet<usize> =
+                plan.visible_gallery_indices.iter().copied().collect();
+            let visible_count = plan.visible_gallery_indices.len() + usize::from(rdp_inline);
+            let cols: u32 = match visible_count {
                 0 | 1 => 1,
                 2..=4 => 2,
                 _ => 3,
             };
-            let rows: u32 = (total as u32).div_ceil(cols).max(1);
+            let rows: u32 = (visible_count as u32).div_ceil(cols).max(1);
             let cell_w = phys((sw / cols).max(160));
             let cell_h = phys((sh / rows).max(120));
-            for &(ssrc, mid_opt) in tiles {
+            for (idx, &(ssrc, mid_opt)) in tiles.iter().enumerate() {
                 if let Some(mid) = mid_opt {
-                    let prio = if pinned.contains(&ssrc) { 1 } else { 2 };
-                    out.push((mid.to_string(), cell_w, cell_h, true, prio));
+                    if visible_set.contains(&idx) {
+                        let prio = if pinned.contains(&ssrc) { 1 } else { 2 };
+                        out.push((mid.to_string(), cell_w, cell_h, true, prio));
+                    } else if presenter_set.contains(&idx) {
+                        out.push((mid.to_string(), phys(196), phys(114), true, 2));
+                    } else {
+                        out.push((mid.to_string(), 0, 0, false, 0));
+                    }
                 }
             }
         }
         LayoutMode::Speaker | LayoutMode::TopStrip | LayoutMode::SideBySide | LayoutMode::Focus => {
-            let pinned_present: Vec<u32> = pinned
-                .iter()
-                .copied()
-                .filter(|&s| tiles.iter().any(|&(ts, _)| ts == s))
-                .collect();
-            let spotlight_ssrcs: Vec<u32> = if !pinned_present.is_empty() {
-                pinned_present
-            } else if rdp_inline {
-                Vec::new()
-            } else {
-                screen_share_ssrc
-                    .filter(|s| tiles.iter().any(|&(ts, _)| ts == *s))
-                    .or_else(|| {
-                        active_speaker_ssrc.filter(|s| tiles.iter().any(|&(ts, _)| ts == *s))
-                    })
-                    .or_else(|| tiles.first().map(|&(s, _)| s))
-                    .map(|s| vec![s])
-                    .unwrap_or_default()
-            };
-            let has_strip = mode != LayoutMode::Focus && tiles.len() > spotlight_ssrcs.len();
-            let spot_n = ((spotlight_ssrcs.len() + usize::from(rdp_inline)) as u32).max(1);
+            let visible_strip_set: std::collections::HashSet<usize> =
+                plan.visible_strip_indices.iter().copied().collect();
+            let has_strip = mode != LayoutMode::Focus && !plan.all_strip_indices.is_empty();
+            let spot_n = ((plan.spotlight_indices.len() + usize::from(rdp_inline)) as u32).max(1);
             let (spot_w, spot_h) = match mode {
                 LayoutMode::Speaker | LayoutMode::TopStrip if has_strip => {
                     ((sw / spot_n).max(240), sh.saturating_sub(132).max(180))
@@ -80,16 +104,22 @@ pub(crate) fn compute_remote_tile_viewports(
             } else {
                 114
             };
-            for &(ssrc, mid_opt) in tiles {
+            for (idx, &(_, mid_opt)) in tiles.iter().enumerate() {
                 let Some(mid) = mid_opt else {
                     continue;
                 };
-                if spotlight_ssrcs.contains(&ssrc) {
+                if plan.spotlight_indices.contains(&idx) {
                     out.push((mid.to_string(), phys(spot_w), phys(spot_h), true, 1));
-                } else if mode == LayoutMode::Focus && !presenter_visible {
-                    out.push((mid.to_string(), 0, 0, false, 0));
-                } else {
+                } else if mode == LayoutMode::Focus {
+                    if presenter_set.contains(&idx) {
+                        out.push((mid.to_string(), phys(196), phys(114), true, 2));
+                    } else {
+                        out.push((mid.to_string(), 0, 0, false, 0));
+                    }
+                } else if visible_strip_set.contains(&idx) || presenter_set.contains(&idx) {
                     out.push((mid.to_string(), phys(196), phys(strip_h), true, 2));
+                } else {
+                    out.push((mid.to_string(), 0, 0, false, 0));
                 }
             }
         }
@@ -116,10 +146,31 @@ pub(crate) fn sync_remote_video_viewports(
     };
     let rdp_inline =
         m.rdp_active && m.popout_window.is_none() && !(m.stage_is_whiteboard && m.hide_whiteboard);
-    let presenter_visible = m
-        .presenter_window
-        .as_ref()
-        .is_some_and(|pw| pw.is_visible());
+    let presenter_strip_indices: Vec<usize> =
+        if let Some(pw) = m.presenter_window.as_ref().filter(|pw| pw.is_visible()) {
+            let cam_labels: Vec<(usize, &str)> = m
+                .remote_tiles
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| !crate::state::is_screen_share_tile(t.ssrc, &t.label))
+                .map(|(i, t)| (i, t.label.as_str()))
+                .collect();
+            let roster_names: Vec<&str> = m
+                .roster_participants
+                .iter()
+                .map(|(_, n)| n.as_str())
+                .collect();
+            crate::presenter_window::select_presenter_strip(
+                &cam_labels,
+                &roster_names,
+                m.active_speaker_name.as_deref(),
+                &m.recent_speakers,
+                pw.is_speaker_only(),
+            )
+            .video_indices
+        } else {
+            Vec::new()
+        };
     let screen_share_ssrc = m
         .remote_tiles
         .iter()
@@ -145,29 +196,54 @@ pub(crate) fn sync_remote_video_viewports(
         &m.pinned_ssrcs,
         screen_share_ssrc,
         active_speaker_ssrc,
-        presenter_visible,
+        m.main_window_hidden_for_share,
+        &presenter_strip_indices,
+        m.stage_page,
         &tile_refs,
     );
 
+    dispatch_viewport_reports(&cmd_tx, &mut m.last_viewport_reports, reports);
+}
+
+/// Dispatches changed viewport reports over `cmd_tx`, recording each entry in `cache` ONLY when
+/// `try_send` succeeds so a temporarily full channel never permanently suppresses a retry.
+pub(crate) fn dispatch_viewport_reports(
+    cmd_tx: &tokio::sync::mpsc::Sender<conflux_core::WebRtcMediaCommand>,
+    cache: &mut std::collections::HashMap<String, (u32, u32, bool, u32)>,
+    reports: Vec<(String, u32, u32, bool, u32)>,
+) -> usize {
     let active_mids: std::collections::HashSet<&str> =
         reports.iter().map(|(mid, ..)| mid.as_str()).collect();
-    m.last_viewport_reports
-        .retain(|mid, _| active_mids.contains(mid.as_str()));
+    cache.retain(|mid, _| active_mids.contains(mid.as_str()));
 
+    let mut sent = 0usize;
     for (mid, width, height, visible, priority) in reports {
         let key = (width, height, visible, priority);
-        if m.last_viewport_reports.get(&mid).copied() == Some(key) {
+        if cache.get(&mid).copied() == Some(key) {
             continue;
         }
-        m.last_viewport_reports.insert(mid.clone(), key);
-        let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetRemoteVideoViewport {
-            mid,
+        match cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetRemoteVideoViewport {
+            mid: mid.clone(),
             width,
             height,
             visible,
             priority,
-        });
+        }) {
+            Ok(()) => {
+                cache.insert(mid, key);
+                sent += 1;
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    %mid,
+                    visible,
+                    "WebRTC command channel full; deferring viewport update for retry"
+                );
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+        }
     }
+    sent
 }
 
 #[cfg(test)]
@@ -193,6 +269,8 @@ mod tests {
             None,
             None,
             false,
+            &[],
+            0,
             &tiles,
         );
         assert_eq!(speaker[0], ("mid_alice".into(), 1280, 588, true, 1));
@@ -210,6 +288,8 @@ mod tests {
             None,
             Some(9001),
             false,
+            &[],
+            0,
             &tiles,
         );
         assert_eq!(speaker_active[0], ("mid_alice".into(), 196, 114, true, 2));
@@ -227,6 +307,8 @@ mod tests {
             Some(9002),
             Some(9001),
             false,
+            &[],
+            0,
             &tiles,
         );
         assert_eq!(ss_spot[1], ("mid_bob".into(), 196, 114, true, 2));
@@ -241,6 +323,8 @@ mod tests {
             Some(9002),
             Some(9000),
             false,
+            &[],
+            0,
             &tiles,
         );
         assert_eq!(dual_pin[0], ("mid_alice".into(), 196, 114, true, 2));
@@ -257,10 +341,31 @@ mod tests {
             None,
             Some(9001),
             false,
+            &[],
+            0,
             &tiles,
         );
         assert_eq!(focus_active[0], ("mid_alice".into(), 0, 0, false, 0));
         assert_eq!(focus_active[1], ("mid_bob".into(), 1280, 720, true, 1));
+
+        // Focus mode page 1 switches to next camera while pausing the active speaker!
+        let focus_page1 = compute_remote_tile_viewports(
+            LayoutMode::Focus,
+            1280,
+            720,
+            1,
+            false,
+            &[],
+            None,
+            Some(9001),
+            false,
+            &[],
+            1,
+            &tiles,
+        );
+        assert_eq!(focus_page1[0], ("mid_alice".into(), 1280, 720, true, 1));
+        assert_eq!(focus_page1[1], ("mid_bob".into(), 0, 0, false, 0));
+        assert_eq!(focus_page1[2], ("mid_carol".into(), 0, 0, false, 0));
 
         // Focus mode without Presenter Companion: hidden tiles paused (0x0, visible=false)
         let focus = compute_remote_tile_viewports(
@@ -273,13 +378,16 @@ mod tests {
             None,
             None,
             false,
+            &[],
+            0,
             &tiles,
         );
         assert_eq!(focus[0], ("mid_alice".into(), 0, 0, false, 0));
         assert_eq!(focus[1], ("mid_bob".into(), 1280, 720, true, 1));
         assert_eq!(focus[2], ("mid_carol".into(), 0, 0, false, 0));
 
-        // Focus mode WITH Presenter Companion visible: off-stage tiles stay alive as thumbnails
+        // Focus mode WITH Presenter Companion visible: ONLY selected presenter strip tiles stay
+        // alive as thumbnails while unselected off-stage tiles stay paused!
         let focus_presenter = compute_remote_tile_viewports(
             LayoutMode::Focus,
             1280,
@@ -289,11 +397,14 @@ mod tests {
             &[9001],
             None,
             None,
-            true,
+            false,
+            &[0],
+            0,
             &tiles,
         );
         assert_eq!(focus_presenter[0], ("mid_alice".into(), 196, 114, true, 2));
         assert_eq!(focus_presenter[1], ("mid_bob".into(), 1280, 720, true, 1));
+        assert_eq!(focus_presenter[2], ("mid_carol".into(), 0, 0, false, 0));
 
         // Dense 9-tile Gallery (3x3): each cell is 426x240 -> MEDIUM (h)
         let nine: Vec<(u32, Option<&str>)> = (1..=9).map(|i| (i, Some("m"))).collect();
@@ -307,9 +418,146 @@ mod tests {
             None,
             None,
             false,
+            &[],
+            0,
             &nine,
         );
         assert_eq!(gallery9.len(), 9);
         assert_eq!(gallery9[0], ("m".into(), 426, 240, true, 2));
+
+        // 19-tile Gallery paging: Page 0 shows 0..9 (visible=true), pauses 9..19 (visible=false);
+        // Page 1 pauses 0..9 and 18..19, and subscribes ONLY to 9..18!
+        let nineteen_mids: Vec<String> = (0..19).map(|i| format!("cam_{i}")).collect();
+        let nineteen: Vec<(u32, Option<&str>)> = nineteen_mids
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (9000 + i as u32, Some(m.as_str())))
+            .collect();
+        let g_p0 = compute_remote_tile_viewports(
+            LayoutMode::Gallery,
+            1280,
+            720,
+            1,
+            false,
+            &[],
+            None,
+            None,
+            false,
+            &[],
+            0,
+            &nineteen,
+        );
+        assert_eq!(g_p0.iter().filter(|r| r.3).count(), 9);
+        assert!(g_p0[0].3 && g_p0[8].3 && !g_p0[9].3 && !g_p0[18].3);
+
+        // Minimal Presenter Mode (`main_window_hidden = true`) with 19 cameras: ONLY the 4
+        // presenter-strip tiles stay subscribed; the other 15 cameras are paused!
+        let presenter_only = compute_remote_tile_viewports(
+            LayoutMode::Gallery,
+            1280,
+            720,
+            1,
+            false,
+            &[],
+            None,
+            None,
+            true,
+            &[2, 5, 11, 17],
+            0,
+            &nineteen,
+        );
+        assert_eq!(presenter_only.iter().filter(|r| r.3).count(), 4);
+        assert!(
+            presenter_only[2].3
+                && presenter_only[5].3
+                && presenter_only[11].3
+                && presenter_only[17].3
+        );
+        assert!(!presenter_only[0].3 && !presenter_only[18].3);
+
+        let g_p1 = compute_remote_tile_viewports(
+            LayoutMode::Gallery,
+            1280,
+            720,
+            1,
+            false,
+            &[],
+            None,
+            None,
+            false,
+            &[],
+            1,
+            &nineteen,
+        );
+        assert_eq!(g_p1.iter().filter(|r| r.3).count(), 9);
+        assert!(!g_p1[0].3 && g_p1[9].3 && g_p1[17].3 && !g_p1[18].3);
+
+        // Speaker / TopStrip filmstrip paging (6 per page + 1 spotlight = 7 visible, 12 paused)
+        let sp_p1 = compute_remote_tile_viewports(
+            LayoutMode::Speaker,
+            1280,
+            720,
+            1,
+            false,
+            &[],
+            None,
+            None,
+            false,
+            &[],
+            1,
+            &nineteen,
+        );
+        assert_eq!(sp_p1.iter().filter(|r| r.3).count(), 7);
+        assert!(sp_p1[0].3 && sp_p1[0].4 == 1); // spotlight always visible
+        assert!(!sp_p1[1].3 && sp_p1[7].3 && sp_p1[12].3 && !sp_p1[13].3);
+
+        // Side-by-Side vertical filmstrip paging (5 per page + 1 spotlight = 6 visible)
+        let sbs_p0 = compute_remote_tile_viewports(
+            LayoutMode::SideBySide,
+            1280,
+            720,
+            1,
+            false,
+            &[],
+            None,
+            None,
+            false,
+            &[],
+            0,
+            &nineteen,
+        );
+        assert_eq!(sbs_p0.iter().filter(|r| r.3).count(), 6);
+        assert!(sbs_p0[0].3 && sbs_p0[5].3 && !sbs_p0[6].3);
+    }
+
+    #[test]
+    fn full_cmd_channel_does_not_poison_viewport_cache() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut cache = std::collections::HashMap::new();
+        let reports = vec![
+            ("mid_0".to_string(), 640, 360, true, 1),
+            ("mid_1".to_string(), 320, 180, true, 2),
+        ];
+
+        // Channel holds only 1 message: mid_0 succeeds and is cached, mid_1 hits Full and must NOT be cached!
+        let sent1 = dispatch_viewport_reports(&tx, &mut cache, reports.clone());
+        assert_eq!(sent1, 1);
+        assert!(cache.contains_key("mid_0"));
+        assert!(
+            !cache.contains_key("mid_1"),
+            "failed try_send(Full) must not poison last_viewport_reports cache"
+        );
+
+        // Drain channel and retry: mid_0 is skipped (already cached), mid_1 is delivered!
+        assert!(rx.try_recv().is_ok());
+        let sent2 = dispatch_viewport_reports(&tx, &mut cache, reports);
+        assert_eq!(sent2, 1);
+        assert!(cache.contains_key("mid_1"));
+        match rx.try_recv().expect("mid_1 retried") {
+            conflux_core::WebRtcMediaCommand::SetRemoteVideoViewport { mid, .. } => {
+                assert_eq!(mid, "mid_1");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

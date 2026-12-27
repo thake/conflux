@@ -105,20 +105,25 @@ async fn live_bbb_40_audio_and_video_rust_and_browser() {
     let rx_video_bg = Arc::clone(&rx_video_by_mid);
     let inbound_collector = tokio::spawn(async move {
         while let Ok(sample) = inbound_rx.recv().await {
+            let conflux_media::webrtc::WebRtcInboundPayload::Media { codec, data, .. } =
+                sample.payload
+            else {
+                continue;
+            };
             match sample.kind {
                 WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => {
                     let mut guard = rx_audio_bg.lock().await;
                     if guard.len() < 400 {
-                        guard.push(sample.data.to_vec());
+                        guard.push(data.to_vec());
                     }
                 }
                 WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
                     let mut guard = rx_video_bg.lock().await;
                     let entry = guard
                         .entry(sample.mid)
-                        .or_insert_with(|| (sample.codec, Vec::new()));
+                        .or_insert_with(|| (codec, Vec::new()));
                     if entry.1.len() < 120 {
-                        entry.1.push(sample.data.to_vec());
+                        entry.1.push(data.to_vec());
                     }
                 }
             }
@@ -561,11 +566,14 @@ async fn live_bbb_interop_av_and_screenshare() {
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
+            let Some((codec, data, _)) = sample.as_media() else {
+                continue;
+            };
             match sample.kind {
                 WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => {
                     let mut g = rx_audio_bg.lock().await;
                     if g.len() < 800 {
-                        g.push(sample.data.to_vec());
+                        g.push(data.to_vec());
                     }
                 }
                 WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
@@ -576,10 +584,10 @@ async fn live_bbb_interop_av_and_screenshare() {
                     let mut g = rx_video_bg.lock().await;
                     let entry = g
                         .entry(key)
-                        .or_insert_with(|| (sample.codec.clone(), Vec::new()));
+                        .or_insert_with(|| (codec.to_string(), Vec::new()));
                     // Keep up to 160 recent frames so late keyframes are always included
                     if entry.1.len() < 160 {
-                        entry.1.push(sample.data.to_vec());
+                        entry.1.push(data.to_vec());
                     }
                 }
             }

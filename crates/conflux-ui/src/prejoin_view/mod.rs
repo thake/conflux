@@ -91,13 +91,23 @@ impl PreJoinView {
         prejoin_placeholder.append(&prejoin_avatar);
         prejoin_placeholder.append(&prejoin_hint);
 
+        let prejoin_canvas = GtkBox::builder()
+            .width_request(430)
+            .height_request(242)
+            .build();
         let prejoin_overlay = Overlay::builder()
             .width_request(430)
             .height_request(242)
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::Center)
             .overflow(Overflow::Hidden)
             .css_classes(["preview-card"])
             .build();
-        prejoin_overlay.set_child(Some(&prejoin_picture));
+        prejoin_overlay.set_child(Some(&prejoin_canvas));
+        // Keep `prejoin_picture` as an unmeasured overlay so receiving a 720p/1080p camera frame
+        // never inflates `prejoin_overlay`'s GTK natural size and causes a Pre-Join layout jump.
+        prejoin_overlay.add_overlay(&prejoin_picture);
+        prejoin_overlay.set_measure_overlay(&prejoin_picture, false);
         prejoin_overlay.add_overlay(&prejoin_placeholder);
         prejoin_overlay.set_measure_overlay(&prejoin_placeholder, false);
 
@@ -115,6 +125,7 @@ impl PreJoinView {
         let prejoin_controls = GtkBox::builder()
             .orientation(Orientation::Horizontal)
             .spacing(10)
+            .homogeneous(true)
             .halign(gtk4::Align::Center)
             .css_classes(["prejoin-controls"])
             .build();
@@ -159,7 +170,7 @@ impl PreJoinView {
             .fraction(0.0)
             .hexpand(true)
             .valign(gtk4::Align::Center)
-            .css_classes(["prejoin-mic-bar"])
+            .css_classes(["mic-level-bar"])
             .build();
         // Kept hidden for backward-compatible test harness references; mic meter runs automatically.
         let prejoin_mic_test_btn = Button::builder()

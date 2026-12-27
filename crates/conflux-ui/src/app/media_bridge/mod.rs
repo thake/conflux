@@ -59,6 +59,7 @@ use std::sync::Arc;
 use tracing::{error, info};
 
 mod screencast;
+mod slot_book;
 mod webrtc_ready;
 
 pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
@@ -128,16 +129,62 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                 );
             }
         }
-        UiMsg::GalleryStreamLabeledAdded { stream, mid, label } => {
+        UiMsg::GalleryStreamAnnounced { ssrc, mid, label } => {
             if stack.visible_child_name().as_deref() != Some("meeting") {
                 return;
             }
             let added = {
                 let mut m = media.borrow_mut();
-                if m.remote_tiles.iter().any(|t| t.ssrc == stream.ssrc) {
-                    false
+                if let Some(existing) = m
+                    .remote_tiles
+                    .iter_mut()
+                    .find(|t| t.ssrc == ssrc || t.mid.as_deref() == Some(mid.as_str()))
+                {
+                    if existing.label != label {
+                        existing.label = label;
+                        true
+                    } else {
+                        false
+                    }
                 } else {
-                    let paintable = stream.sink.property::<gdk::Paintable>("paintable");
+                    let placeholder = shared_standby_placeholder_paintable();
+                    m.remote_tiles.push(RemoteTileData {
+                        ssrc,
+                        mid: Some(mid),
+                        label: label.clone(),
+                        paintable: placeholder,
+                    });
+                    info!(ssrc, %label, tiles = m.remote_tiles.len(), "Registered standby remote WebRTC video tile");
+                    true
+                }
+            };
+            if added {
+                rebuild_stage(
+                    &stage_container,
+                    &video_picture,
+                    &local_preview_for_loop,
+                    &media,
+                    &layout_btn_for_loop,
+                );
+            }
+        }
+        UiMsg::GalleryStreamLabeledAdded { stream, mid, label } => {
+            if stack.visible_child_name().as_deref() != Some("meeting") {
+                return;
+            }
+            let changed = {
+                let mut m = media.borrow_mut();
+                let paintable = stream.sink.property::<gdk::Paintable>("paintable");
+                if let Some(existing) = m.remote_tiles.iter_mut().find(|t| {
+                    t.ssrc == stream.ssrc || (mid.is_some() && t.mid.as_deref() == mid.as_deref())
+                }) {
+                    existing.paintable = paintable;
+                    existing.label = label;
+                    if existing.mid.is_none() {
+                        existing.mid = mid;
+                    }
+                    true
+                } else {
                     m.remote_tiles.push(RemoteTileData {
                         ssrc: stream.ssrc,
                         mid,
@@ -148,7 +195,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     true
                 }
             };
-            if added {
+            if changed {
                 rebuild_stage(
                     &stage_container,
                     &video_picture,
@@ -357,11 +404,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     }
                 }
                 let next_speaker = resolved_names.first().cloned();
-                let mut recorded = false;
-                for name in resolved_names.iter().rev() {
-                    m.record_recent_speaker(name);
-                    recorded = true;
-                }
+                let recorded = m.record_recent_speakers(&resolved_names);
                 if m.active_speaker_name != next_speaker {
                     m.active_speaker_name = next_speaker;
                     (true, recorded)
@@ -379,6 +422,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                 );
             } else if recorded_recent {
                 crate::presenter_window::refresh_presenter_window(&media);
+                crate::stage::sync_remote_video_viewports(&stage_container, &media);
             }
         }
         UiMsg::RdpScreenFrameReady { slot, pending } => {
@@ -592,4 +636,22 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
         }
         _ => {}
     }
+}
+
+/// Reuses a single 2×2 dark placeholder texture across all announced standby remote video tiles
+/// so paging 20+ cameras allocates zero extra GDK textures before live decoders start.
+fn shared_standby_placeholder_paintable() -> gdk::Paintable {
+    thread_local! {
+        static STANDBY_TEXTURE: gdk::MemoryTexture = gdk::MemoryTexture::new(
+            2,
+            2,
+            gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_static(&[
+                0x14, 0x16, 0x1e, 0xff, 0x14, 0x16, 0x1e, 0xff, 0x14, 0x16, 0x1e, 0xff, 0x14,
+                0x16, 0x1e, 0xff,
+            ]),
+            8,
+        );
+    }
+    STANDBY_TEXTURE.with(|tex| tex.clone().upcast())
 }

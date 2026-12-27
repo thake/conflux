@@ -124,6 +124,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     let speaker_targets = ctx.settings.speaker_targets.clone();
     let test_mic_btn = ctx.settings.test_mic_btn.clone();
     let test_speaker_btn = ctx.settings.test_speaker_btn.clone();
+    let app = ctx.app.clone();
     let window = ctx.window.clone();
 
     {
@@ -139,6 +140,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
         let pw = crate::presenter_window::PresenterWindow::new(
             Rc::clone(&media),
             window.clone(),
+            &ctx.meeting.stage_container,
             mic_btn.clone(),
             cam_btn.clone(),
             share_btn.clone(),
@@ -451,13 +453,22 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     }
     {
         let media_pd = Rc::clone(&media);
+        let win_pd = window.clone();
+        let app_pd = app.clone();
         presenter_dock_btn.connect_clicked(move |_| {
-            let pw = media_pd.borrow().presenter_window.clone();
-            if let Some(pw) = pw {
-                if pw.is_visible() {
+            let pw_visible = media_pd
+                .borrow()
+                .presenter_window
+                .as_ref()
+                .map(|pw| (Rc::clone(pw), pw.is_visible()));
+            if let Some((pw, is_vis)) = pw_visible {
+                if is_vis {
+                    crate::presenter_window::restore_main_window_if_hidden(&media_pd, &win_pd);
                     pw.hide();
                 } else {
-                    pw.show(&media_pd);
+                    crate::presenter_window::enter_minimal_presenter_mode(
+                        &media_pd, &app_pd, &win_pd, false,
+                    );
                 }
             }
         });

@@ -489,6 +489,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                             has_audio: false,
                         });
                 }
+                crate::presenter_window::restore_main_window_if_hidden(&media, &ctx.window);
                 if let Some(pw) = pw_to_hide {
                     pw.hide();
                 }

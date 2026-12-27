@@ -256,15 +256,15 @@ pub use conflux_bbb::SlideImageBytes;
 
 #[cfg(not(feature = "protocol-bbb"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SlideImageBytes(std::sync::Arc<Vec<u8>>);
+pub struct SlideImageBytes(std::sync::Arc<[u8]>);
 
 #[cfg(not(feature = "protocol-bbb"))]
 impl SlideImageBytes {
     pub fn new(bytes: Vec<u8>) -> Self {
-        Self(std::sync::Arc::new(bytes))
+        Self(std::sync::Arc::from(bytes))
     }
 
-    pub fn as_arc(&self) -> Option<std::sync::Arc<Vec<u8>>> {
+    pub fn as_arc(&self) -> Option<std::sync::Arc<[u8]>> {
         Some(std::sync::Arc::clone(&self.0))
     }
 }
@@ -429,6 +429,33 @@ pub enum ConferenceEvent {
     Error(String),
 }
 
+/// Default bounded capacity for [`ConferenceMediaBridge::cmd_tx`], large enough to absorb
+/// multi-page viewport bursts (e.g. 40+ tiles across rapid layout switches) without dropping.
+pub const WEBRTC_CMD_CHANNEL_CAPACITY: usize = 128;
+
+/// WebRTC media transport mode requested for a conference session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WebRtcMediaMode {
+    /// Full interactive participant (bidirectional audio, camera, remote viewers, screenshare).
+    #[default]
+    FullDuplex,
+    /// Lightweight headless publisher (e.g. `conflux-cli bots`): disables remote video
+    /// subscriptions and unnecessary inbound audio transports to avoid N×N download load.
+    PublishOnly,
+}
+
+/// Typed outcome of [`MeetingBackend::start_webrtc_media_with_mode`], cleanly separating
+/// "protocol has no WebRTC media" from "signaling metadata is still pending".
+pub enum WebRtcBridgeStatus {
+    /// WebRTC media bridge is live and ready to pump audio/video/screenshare frames.
+    Ready(ConferenceMediaBridge),
+    /// Protocol supports WebRTC media, but server metadata (e.g. BBB GraphQL media bridges)
+    /// has not been delivered yet; caller may retry after the next signaling event.
+    PendingMetadata,
+    /// Backend does not use WebRTC media bridges (e.g. Skype for Business SRTP/RDP).
+    Unsupported,
+}
+
 /// Control commands sent from the UI to an active WebRTC media bridge (LiveKit / SFU).
 #[derive(Debug, Clone)]
 pub enum WebRtcMediaCommand {
@@ -552,10 +579,31 @@ pub trait MeetingBackend: Send + Sync {
         Vec::new()
     }
 
-    /// Connects a protocol-agnostic WebRTC media session (LiveKit / SFU) for live audio,
-    /// webcam, and screen sharing inside the UI. Backends without WebRTC media return `Ok(None)`.
+    /// Configures the desired WebRTC transport mode before [`Self::join`] so protocols that
+    /// connect their SFU during `join()` (LiveKit Meet, MatrixRTC) can opt into
+    /// [`WebRtcMediaMode::PublishOnly`] without subscribing to N×N remote video tracks.
+    fn set_webrtc_media_mode(&self, _mode: WebRtcMediaMode) {}
+
+    /// Connects a protocol-agnostic WebRTC media session (LiveKit / SFU) in the requested
+    /// [`WebRtcMediaMode`], distinguishing [`WebRtcBridgeStatus::PendingMetadata`] from
+    /// [`WebRtcBridgeStatus::Unsupported`].
+    async fn start_webrtc_media_with_mode(
+        &self,
+        _mode: WebRtcMediaMode,
+    ) -> CoreResult<WebRtcBridgeStatus> {
+        Ok(WebRtcBridgeStatus::Unsupported)
+    }
+
+    /// Convenience wrapper starting a full-duplex WebRTC media bridge for interactive UI use.
+    /// Returns `Ok(None)` when metadata is pending or the backend has no WebRTC bridge.
     async fn start_webrtc_media(&self) -> CoreResult<Option<ConferenceMediaBridge>> {
-        Ok(None)
+        match self
+            .start_webrtc_media_with_mode(WebRtcMediaMode::FullDuplex)
+            .await?
+        {
+            WebRtcBridgeStatus::Ready(bridge) => Ok(Some(bridge)),
+            WebRtcBridgeStatus::PendingMetadata | WebRtcBridgeStatus::Unsupported => Ok(None),
+        }
     }
 
     /// Exposes the underlying SfB `MeetingClient` for SRTP A/V & RDP media bridges when

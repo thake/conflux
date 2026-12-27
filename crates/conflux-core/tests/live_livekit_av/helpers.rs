@@ -88,16 +88,24 @@ impl PeerInboundCollector {
             loop {
                 match inbound_rx.recv().await {
                     Ok(sample) => {
-                        if sample.ended {
-                            c1.ended_mids.lock().await.insert(sample.mid);
-                            continue;
-                        }
+                        let (codec, data) = match sample.payload {
+                            conflux_media::webrtc::WebRtcInboundPayload::Ended => {
+                                c1.ended_mids.lock().await.insert(sample.mid);
+                                continue;
+                            }
+                            conflux_media::webrtc::WebRtcInboundPayload::Announced => continue,
+                            conflux_media::webrtc::WebRtcInboundPayload::Media {
+                                codec,
+                                data,
+                                ..
+                            } => (codec, data),
+                        };
                         match sample.kind {
                             WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => {
                                 c1.total_audio_count.fetch_add(1, Ordering::Relaxed);
                                 let mut g = c1.audio_pkts.lock().await;
                                 if g.len() < 500 {
-                                    g.push(sample.data.to_vec());
+                                    g.push(data.to_vec());
                                 }
                             }
                             WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
@@ -107,14 +115,14 @@ impl PeerInboundCollector {
                                     .entry(sample.mid.clone())
                                     .or_insert(0) += 1;
                                 let mut g = c1.video_by_mid.lock().await;
-                                let entry = g.entry(sample.mid).or_insert_with(|| {
-                                    (sample.codec, sample.label.clone(), Vec::new())
-                                });
+                                let entry = g
+                                    .entry(sample.mid)
+                                    .or_insert_with(|| (codec, sample.label.clone(), Vec::new()));
                                 if entry.1.is_none() && sample.label.is_some() {
                                     entry.1 = sample.label;
                                 }
                                 if entry.2.len() < 90 {
-                                    entry.2.push(sample.data.to_vec());
+                                    entry.2.push(data.to_vec());
                                 }
                             }
                         }

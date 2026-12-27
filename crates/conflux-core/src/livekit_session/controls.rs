@@ -4,11 +4,10 @@ impl LiveKitSession {
     /// Resolves a LiveKit participant SID (from `SpeakersChanged`) to the display name or identity
     /// so UI active-speaker highlighting matches BBB 4.0 and MatrixRTC roster entries.
     pub async fn resolve_speaker_key(&self, sid: &str) -> String {
-        self.participant_labels
+        self.registry
             .read()
             .await
-            .get(sid)
-            .cloned()
+            .participant_label(sid)
             .unwrap_or_else(|| sid.to_string())
     }
 
@@ -138,15 +137,8 @@ impl LiveKitSession {
         priority: u32,
     ) -> CoreResult<bool> {
         let key = (width, height, visible, priority);
-        {
-            let mut dvp = self.desired_viewports.lock().await;
-            if dvp.get(mid).copied() == Some(key) {
-                return Ok(false);
-            }
-            dvp.insert(mid.to_string(), key);
-        }
-        let track_sid = self.mid_to_track_sid.lock().await.get(mid).cloned();
-        let Some(track_sid) = track_sid else {
+        let Some((track_sid, prev_vp)) = self.registry.write().await.set_desired_viewport(mid, key)
+        else {
             return Ok(false);
         };
         let settings = build_track_settings(track_sid.clone(), width, height, visible, priority);
@@ -160,10 +152,13 @@ impl LiveKitSession {
             priority = settings.priority,
             "Sending LiveKit receive-side simulcast UpdateTrackSettings"
         );
-        self.client
-            .update_track_settings(&settings)
-            .await
-            .map_err(|e| CoreError::Media(e.to_string()))?;
+        if let Err(e) = self.client.update_track_settings(&settings).await {
+            self.registry
+                .write()
+                .await
+                .restore_desired_viewport(mid, key, prev_vp);
+            return Err(CoreError::Media(e.to_string()));
+        }
         Ok(true)
     }
 

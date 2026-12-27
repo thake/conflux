@@ -168,10 +168,77 @@ pub struct WebRtcDataMessage {
     pub data: Vec<u8>,
 }
 
+/// Zero-extra-copy outbound media payload supporting both uniquely owned `Vec<u8>` buffers
+/// (moved directly from live GStreamer senders and E2EE encryption into `str0m::writer::write`
+/// with zero intermediate copies) and shared `Arc<[u8]>` buffers (shared across headless bots).
+#[derive(Debug, Clone)]
+pub enum OutboundPayload {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl OutboundPayload {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(a) => a.as_ref(),
+        }
+    }
+
+    #[inline]
+    pub fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(a) => a.to_vec(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+impl std::ops::Deref for OutboundPayload {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for OutboundPayload {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl From<Vec<u8>> for OutboundPayload {
+    #[inline]
+    fn from(v: Vec<u8>) -> Self {
+        Self::Owned(v)
+    }
+}
+
+impl From<Arc<[u8]>> for OutboundPayload {
+    #[inline]
+    fn from(a: Arc<[u8]>) -> Self {
+        Self::Shared(a)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WebRtcOutboundSample {
     pub kind: WebRtcMediaKind,
-    pub data: Vec<u8>,
+    pub data: OutboundPayload,
     pub duration_ms: u32,
     /// Optional monotonic 90 kHz RTP presentation timestamp offset from sender start so dynamic
     /// FPS adaptation, 15/30 fps cadences, and simulcast layer resume never drift from wall-clock.
@@ -183,10 +250,10 @@ pub struct WebRtcOutboundSample {
 }
 
 impl WebRtcOutboundSample {
-    pub fn audio(data: Vec<u8>, duration_ms: u32) -> Self {
+    pub fn audio(data: impl Into<OutboundPayload>, duration_ms: u32) -> Self {
         Self {
             kind: WebRtcMediaKind::Audio,
-            data,
+            data: data.into(),
             duration_ms,
             rtp_pts_90k: None,
             codec: None,
@@ -194,10 +261,10 @@ impl WebRtcOutboundSample {
         }
     }
 
-    pub fn screen_audio(data: Vec<u8>, duration_ms: u32) -> Self {
+    pub fn screen_audio(data: impl Into<OutboundPayload>, duration_ms: u32) -> Self {
         Self {
             kind: WebRtcMediaKind::ScreenAudio,
-            data,
+            data: data.into(),
             duration_ms,
             rtp_pts_90k: None,
             codec: None,
@@ -208,12 +275,12 @@ impl WebRtcOutboundSample {
     pub fn video(
         kind: WebRtcMediaKind,
         codec: VideoCodec,
-        data: Vec<u8>,
+        data: impl Into<OutboundPayload>,
         duration_ms: u32,
     ) -> Self {
         Self {
             kind,
-            data,
+            data: data.into(),
             duration_ms,
             rtp_pts_90k: None,
             codec: Some(codec),
@@ -224,13 +291,13 @@ impl WebRtcOutboundSample {
     pub fn video_with_pts(
         kind: WebRtcMediaKind,
         codec: VideoCodec,
-        data: Vec<u8>,
+        data: impl Into<OutboundPayload>,
         duration_ms: u32,
         rtp_pts_90k: u64,
     ) -> Self {
         Self {
             kind,
-            data,
+            data: data.into(),
             duration_ms,
             rtp_pts_90k: Some(rtp_pts_90k),
             codec: Some(codec),
@@ -242,12 +309,12 @@ impl WebRtcOutboundSample {
         kind: WebRtcMediaKind,
         codec: VideoCodec,
         rid: impl Into<String>,
-        data: Vec<u8>,
+        data: impl Into<OutboundPayload>,
         duration_ms: u32,
     ) -> Self {
         Self {
             kind,
-            data,
+            data: data.into(),
             duration_ms,
             rtp_pts_90k: None,
             codec: Some(codec),
@@ -259,13 +326,13 @@ impl WebRtcOutboundSample {
         kind: WebRtcMediaKind,
         codec: VideoCodec,
         rid: impl Into<String>,
-        data: Vec<u8>,
+        data: impl Into<OutboundPayload>,
         duration_ms: u32,
         rtp_pts_90k: u64,
     ) -> Self {
         Self {
             kind,
-            data,
+            data: data.into(),
             duration_ms,
             rtp_pts_90k: Some(rtp_pts_90k),
             codec: Some(codec),
@@ -274,31 +341,72 @@ impl WebRtcOutboundSample {
     }
 }
 
+/// Typed payload carried by [`WebRtcInboundSample`], making live media frames,
+/// standby stream announcements, and stream-ended tombstones mutually exclusive at compile time.
+#[derive(Debug, Clone)]
+pub enum WebRtcInboundPayload {
+    /// Live encoded media packet (Opus audio or VP8/VP9/H.264/AV1 video).
+    Media {
+        /// Optional RFC 8851/8853 Simulcast RTP Stream ID (`"q"`, `"h"`, `"f"`).
+        rid: Option<String>,
+        codec: String,
+        data: Arc<[u8]>,
+    },
+    /// Stream availability announcement before media frames flow (e.g. off-page BBB 3.0 SFU
+    /// webcams so Gallery/Filmstrip paging can expose every page without spawning idle decoders).
+    Announced,
+    /// Stream-ended tombstone so UI layers cleanly close decoders/audio players and remove tiles.
+    Ended,
+}
+
 #[derive(Debug, Clone)]
 pub struct WebRtcInboundSample {
     pub kind: WebRtcMediaKind,
     pub mid: String,
-    /// Optional RFC 8851/8853 Simulcast RTP Stream ID (`"q"`, `"h"`, `"f"`).
-    pub rid: Option<String>,
-    pub codec: String,
-    pub data: Arc<[u8]>,
     /// Optional human-readable tile label (e.g. participant display name or `"Screen Share"`).
     pub label: Option<String>,
-    /// When `true`, signals that the remote stream identified by `mid` has ended and its tile should be removed.
-    pub ended: bool,
+    pub payload: WebRtcInboundPayload,
 }
 
 impl WebRtcInboundSample {
+    /// Constructs a live inbound media frame sample.
+    pub fn media(
+        kind: WebRtcMediaKind,
+        mid: impl Into<String>,
+        rid: Option<String>,
+        codec: impl Into<String>,
+        data: Arc<[u8]>,
+        label: Option<String>,
+    ) -> Self {
+        Self {
+            kind,
+            mid: mid.into(),
+            label,
+            payload: WebRtcInboundPayload::Media {
+                rid,
+                codec: codec.into(),
+                data,
+            },
+        }
+    }
+
+    /// Announces an available remote camera stream before media frames flow.
+    pub fn video_announced(mid: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            kind: WebRtcMediaKind::Video,
+            mid: mid.into(),
+            label: Some(label.into()),
+            payload: WebRtcInboundPayload::Announced,
+        }
+    }
+
     /// Creates a stream-ended tombstone sample so UI layers remove stale remote video tiles cleanly.
     pub fn video_ended(mid: impl Into<String>) -> Self {
         Self {
             kind: WebRtcMediaKind::Video,
             mid: mid.into(),
-            rid: None,
-            codec: String::new(),
-            data: Arc::from([]),
             label: None,
-            ended: true,
+            payload: WebRtcInboundPayload::Ended,
         }
     }
 
@@ -307,14 +415,34 @@ impl WebRtcInboundSample {
         Self {
             kind: WebRtcMediaKind::Audio,
             mid: mid.into(),
-            rid: None,
-            codec: String::new(),
-            data: Arc::from([]),
             label: None,
-            ended: true,
+            payload: WebRtcInboundPayload::Ended,
+        }
+    }
+
+    /// Returns `true` when this sample is a stream-ended tombstone.
+    pub fn is_ended(&self) -> bool {
+        matches!(self.payload, WebRtcInboundPayload::Ended)
+    }
+
+    /// Returns `true` when this sample is a standby stream availability announcement.
+    pub fn is_video_announcement(&self) -> bool {
+        matches!(self.payload, WebRtcInboundPayload::Announced)
+    }
+
+    /// Borrows `(codec, data, rid)` when this sample carries a live encoded media frame.
+    pub fn as_media(&self) -> Option<InboundMediaRef<'_>> {
+        match &self.payload {
+            WebRtcInboundPayload::Media { rid, codec, data } => {
+                Some((codec.as_str(), data, rid.as_deref()))
+            }
+            WebRtcInboundPayload::Announced | WebRtcInboundPayload::Ended => None,
         }
     }
 }
+
+/// Borrowed view of a live [`WebRtcInboundPayload::Media`] frame: `(codec, data, rid)`.
+pub type InboundMediaRef<'a> = (&'a str, &'a Arc<[u8]>, Option<&'a str>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebRtcMediaKind {

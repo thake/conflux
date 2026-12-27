@@ -238,5 +238,8 @@
   "presenter.expand_tooltip": "Alternar entre faixa compacta e galeria grande para segundo monitor",
   "chat.everyone": "Todos (Público)",
   "presenter.full_window": "Janela completa",
-  "presenter.full_window_tooltip": "Voltar à janela completa da reunião (vista do 2.º monitor)"
+  "presenter.full_window_tooltip": "Voltar à janela completa da reunião (vista do 2.º monitor)",
+  "stage.prev_page": "Página anterior",
+  "stage.next_page": "Próxima página",
+  "stage.page_of": "Página {current} / {total}"
 }

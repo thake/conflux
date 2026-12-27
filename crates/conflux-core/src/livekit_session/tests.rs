@@ -69,7 +69,7 @@ a=candidate:1 1 udp 2130706431 127.0.0.1 12345 typ host\r\n";
         if let Ok(Ok(sample)) =
             tokio::time::timeout(Duration::from_millis(120), media_rx.recv()).await
             && sample.mid == "0"
-            && sample.ended
+            && sample.is_ended()
         {
             saw_ended = true;
             break;

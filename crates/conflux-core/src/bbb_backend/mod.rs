@@ -8,14 +8,14 @@ use crate::protocol::{
     ConferenceParticipant, ConferencePoll, ConferenceRole, ConferenceState, CoreError, CoreResult,
     CreateBreakoutRoomsRequest, MeetingBackend, MeetingProvider, ModeratorController,
     PollController, PollOption, PresentationSlide, PresentationViewer, ScreenAudioMode,
-    WebRtcMediaCommand, WhiteboardColor, WhiteboardController, WhiteboardShape,
-    WhiteboardShapeKind,
+    WebRtcBridgeStatus, WebRtcMediaCommand, WebRtcMediaMode, WhiteboardColor, WhiteboardController,
+    WhiteboardShape, WhiteboardShapeKind,
 };
 use async_trait::async_trait;
 use conflux_bbb::{
     BbbBreakoutRoom, BbbClient, BbbColor, BbbCreateBreakoutRoomsRequest, BbbEvent, BbbMeetingUrl,
     BbbPoll, BbbPresentationSlide, BbbRole, BbbSfuClient, BbbState, BbbWhiteboardShape,
-    BbbWhiteboardShapeKind, LiveKitEvent, SfuEvent, SfuMediaType, SfuRole, SfuScreenshareParams,
+    BbbWhiteboardShapeKind, SfuEvent, SfuMediaType, SfuRole, SfuScreenshareParams,
 };
 use conflux_media::webrtc::{
     WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcMediaKind, WebRtcOutboundSample,
@@ -24,7 +24,7 @@ use conflux_media::webrtc::{
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
 pub use crate::livekit_session::LiveKitSession as BbbLiveKitSession;
@@ -157,6 +157,15 @@ impl BbbBackend {
     /// Connects to BigBlueButton's LiveKit RTC server (BBB 4.0 default or LiveKit-enabled BBB 3.0)
     /// using pure-Rust `livekit-protocol` signaling + `str0m` DTLS-SRTP media peers.
     pub async fn connect_livekit(&self, bind_addr: SocketAddr) -> CoreResult<LiveKitSession> {
+        self.connect_livekit_inner(bind_addr, WebRtcMediaMode::FullDuplex)
+            .await
+    }
+
+    pub(super) async fn connect_livekit_inner(
+        &self,
+        bind_addr: SocketAddr,
+        mode: WebRtcMediaMode,
+    ) -> CoreResult<LiveKitSession> {
         let (ws_url, token, _room_name) = self
             .client
             .livekit_connection_info()
@@ -167,7 +176,13 @@ impl BbbBackend {
             self.client.probe_livekit_http(),
             self.client.fetch_turn_servers()
         );
-        LiveKitSession::connect_with_options(&ws_url, &token, bind_addr, false).await
+        let sub_mode = match mode {
+            WebRtcMediaMode::PublishOnly => {
+                crate::livekit_session::LiveKitSubscribeMode::PublishOnly
+            }
+            WebRtcMediaMode::FullDuplex => crate::livekit_session::LiveKitSubscribeMode::Selective,
+        };
+        LiveKitSession::connect_with_mode(&ws_url, &token, bind_addr, sub_mode).await
     }
 
     /// Automatically chooses LiveKit (BBB 4.0 / LiveKit-enabled BBB 3.0) or `bbb-webrtc-sfu`
@@ -830,17 +845,26 @@ impl MeetingBackend for BbbBackend {
             .collect()
     }
 
-    async fn start_webrtc_media(&self) -> CoreResult<Option<ConferenceMediaBridge>> {
+    async fn start_webrtc_media_with_mode(
+        &self,
+        mode: WebRtcMediaMode,
+    ) -> CoreResult<WebRtcBridgeStatus> {
         self.abort_media_tasks();
         let bind_addr =
             std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
         if self.client.livekit_connection_info().await.is_ok() {
-            return self.start_livekit_media_bridge(bind_addr).await.map(Some);
+            return self
+                .start_livekit_media_bridge(bind_addr, mode)
+                .await
+                .map(WebRtcBridgeStatus::Ready);
         }
         if self.client.media_bridges().await.uses_sfu() {
-            return self.start_sfu_media_bridge(bind_addr).await.map(Some);
+            return self
+                .start_sfu_media_bridge(bind_addr, mode)
+                .await
+                .map(WebRtcBridgeStatus::Ready);
         }
-        Ok(None)
+        Ok(WebRtcBridgeStatus::PendingMetadata)
     }
 }
 

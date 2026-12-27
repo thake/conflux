@@ -1,4 +1,17 @@
-use super::*;
+use super::rebuild_stage;
+use crate::i18n::tr;
+use crate::state::{LayoutMode, MediaState};
+use crate::theme::{avatar_color_class, initials_for};
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::{
+    Box as GtkBox, Button, CheckButton, EventControllerScroll, EventControllerScrollFlags,
+    GestureZoom, Label, MenuButton, Orientation, Overflow, Overlay, Picture, ScrolledWindow,
+    Window,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub(crate) fn detach_picture(screen_picture: &Picture) {
     if let Some(parent) = screen_picture.parent() {
@@ -253,12 +266,21 @@ pub(super) fn make_screen_card(
     zoom_bar.append(&zoom_in_btn);
 
     let wire_zoom = |btn: &Button, delta: Option<f64>| {
-        let media = Rc::clone(media);
-        let stage_c = stage_container.clone();
-        let screen_p = screen_picture.clone();
-        let pip_c = local_preview_frame.clone();
-        let layout_b = layout_btn.clone();
+        let media_w = Rc::downgrade(media);
+        let stage_w = stage_container.downgrade();
+        let screen_w = screen_picture.downgrade();
+        let pip_w = local_preview_frame.downgrade();
+        let layout_w = layout_btn.downgrade();
         btn.connect_clicked(move |_| {
+            let (Some(media), Some(stage_c), Some(screen_p), Some(pip_c), Some(layout_b)) = (
+                media_w.upgrade(),
+                stage_w.upgrade(),
+                screen_w.upgrade(),
+                pip_w.upgrade(),
+                layout_w.upgrade(),
+            ) else {
+                return;
+            };
             {
                 let mut m = media.borrow_mut();
                 m.screen_zoom = match delta {
@@ -305,13 +327,13 @@ pub(super) fn make_screen_card(
     {
         let scroll_ctrl = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
         scroll_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        let media_s = Rc::clone(media);
-        let stage_s = stage_container.clone();
-        let screen_s = screen_picture.clone();
-        let pip_s = local_preview_frame.clone();
-        let layout_s = layout_btn.clone();
-        let reset_s = zoom_reset_btn.clone();
-        let bar_s = zoom_bar.clone();
+        let media_w = Rc::downgrade(media);
+        let stage_w = stage_container.downgrade();
+        let screen_w = screen_picture.downgrade();
+        let pip_w = local_preview_frame.downgrade();
+        let layout_w = layout_btn.downgrade();
+        let reset_w = zoom_reset_btn.downgrade();
+        let bar_w = zoom_bar.downgrade();
         scroll_ctrl.connect_scroll(move |ctrl, _dx, dy| {
             if !ctrl
                 .current_event_state()
@@ -319,6 +341,26 @@ pub(super) fn make_screen_card(
             {
                 return glib::Propagation::Proceed;
             }
+            let (
+                Some(media_s),
+                Some(stage_s),
+                Some(screen_s),
+                Some(pip_s),
+                Some(layout_s),
+                Some(reset_s),
+                Some(bar_s),
+            ) = (
+                media_w.upgrade(),
+                stage_w.upgrade(),
+                screen_w.upgrade(),
+                pip_w.upgrade(),
+                layout_w.upgrade(),
+                reset_w.upgrade(),
+                bar_w.upgrade(),
+            )
+            else {
+                return glib::Propagation::Proceed;
+            };
             let step = if dy < 0.0 { 0.25 } else { -0.25 };
             let (changed, prev_zoom, next_zoom, res) = {
                 let mut m = media_s.borrow_mut();
@@ -355,16 +397,26 @@ pub(super) fn make_screen_card(
         let pinch = GestureZoom::new();
         let base_zoom = Rc::new(RefCell::new(zoom));
         let base_zoom_b = Rc::clone(&base_zoom);
-        let media_b = Rc::clone(media);
+        let media_bw = Rc::downgrade(media);
         pinch.connect_begin(move |_, _| {
-            *base_zoom_b.borrow_mut() = media_b.borrow().screen_zoom;
+            if let Some(media_b) = media_bw.upgrade() {
+                *base_zoom_b.borrow_mut() = media_b.borrow().screen_zoom;
+            }
         });
         let base_zoom_s = Rc::clone(&base_zoom);
-        let media_z = Rc::clone(media);
-        let screen_z = screen_picture.clone();
-        let zoom_bar_z = zoom_bar.clone();
-        let zoom_reset_z = zoom_reset_btn.clone();
+        let media_zw = Rc::downgrade(media);
+        let screen_zw = screen_picture.downgrade();
+        let zoom_bar_zw = zoom_bar.downgrade();
+        let zoom_reset_zw = zoom_reset_btn.downgrade();
         pinch.connect_scale_changed(move |_, scale| {
+            let (Some(media_z), Some(screen_z), Some(zoom_bar_z), Some(zoom_reset_z)) = (
+                media_zw.upgrade(),
+                screen_zw.upgrade(),
+                zoom_bar_zw.upgrade(),
+                zoom_reset_zw.upgrade(),
+            ) else {
+                return;
+            };
             let target = ((*base_zoom_s.borrow()) * scale).clamp(1.0, 3.0);
             let (base_w, base_h) = {
                 let mut m = media_z.borrow_mut();
@@ -386,12 +438,21 @@ pub(super) fn make_screen_card(
                 zoom_bar_z.set_visible(false);
             }
         });
-        let media_e = Rc::clone(media);
-        let stage_e = stage_container.clone();
-        let screen_e = screen_picture.clone();
-        let pip_e = local_preview_frame.clone();
-        let layout_e = layout_btn.clone();
+        let media_ew = Rc::downgrade(media);
+        let stage_ew = stage_container.downgrade();
+        let screen_ew = screen_picture.downgrade();
+        let pip_ew = local_preview_frame.downgrade();
+        let layout_ew = layout_btn.downgrade();
         pinch.connect_end(move |_, _| {
+            let (Some(media_e), Some(stage_e), Some(screen_e), Some(pip_e), Some(layout_e)) = (
+                media_ew.upgrade(),
+                stage_ew.upgrade(),
+                screen_ew.upgrade(),
+                pip_ew.upgrade(),
+                layout_ew.upgrade(),
+            ) else {
+                return;
+            };
             let start_zoom = *base_zoom.borrow();
             let final_zoom = media_e.borrow().screen_zoom;
             if (start_zoom > 1.05) != (final_zoom > 1.05) {

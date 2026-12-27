@@ -1,5 +1,26 @@
 use super::*;
 
+/// Fetches fresh BBB 3.0 TURN/ICE servers before opening a new outbound PeerConnection, falling
+/// back to the startup list when the refresh returns none.
+async fn refresh_turn_servers(
+    bbb_client: &conflux_bbb::BbbClient,
+    fallback: &[conflux_media::TurnServerConfig],
+) -> Vec<conflux_media::TurnServerConfig> {
+    let fresh: Vec<conflux_media::TurnServerConfig> = bbb_client
+        .fetch_turn_servers()
+        .await
+        .into_iter()
+        .filter_map(|(url, user, pass)| {
+            conflux_media::TurnServerConfig::parse_ice_url(&url, &user, &pass)
+        })
+        .collect();
+    if fresh.is_empty() {
+        fallback.to_vec()
+    } else {
+        fresh
+    }
+}
+
 pub(super) struct SfuCtrlCtx {
     pub(super) sfu_closed: Arc<std::sync::atomic::AtomicBool>,
     pub(super) outbound_router_task: tokio::task::JoinHandle<()>,
@@ -19,29 +40,18 @@ pub(super) struct SfuCtrlCtx {
     pub(super) keyframe_for_sfu: Arc<std::sync::atomic::AtomicBool>,
     pub(super) screen_keyframe_for_sfu: Arc<std::sync::atomic::AtomicBool>,
     pub(super) quality_for_sfu: Arc<conflux_media::AdaptiveVideoQuality>,
-    pub(super) sfu_self_cmd_tx: mpsc::WeakSender<WebRtcMediaCommand>,
-    pub(super) sfu_watchdog_events_tx: broadcast::Sender<ConferenceEvent>,
     pub(super) ws_sfu_url: String,
     pub(super) token: String,
     pub(super) cookie: Option<String>,
     pub(super) bind_addr: SocketAddr,
     pub(super) turn_servers_for_sfu: Vec<conflux_media::TurnServerConfig>,
-    pub(super) audio_out_tx: tokio::sync::watch::Sender<
-        Option<mpsc::Sender<conflux_media::webrtc::WebRtcOutboundSample>>,
-    >,
-    pub(super) cam_out_tx: tokio::sync::watch::Sender<
-        Option<mpsc::Sender<conflux_media::webrtc::WebRtcOutboundSample>>,
-    >,
-    pub(super) screen_out_tx: tokio::sync::watch::Sender<
-        Option<mpsc::Sender<conflux_media::webrtc::WebRtcOutboundSample>>,
-    >,
+    pub(super) outbound_sinks_tx: tokio::sync::watch::Sender<SfuOutboundSinks>,
     pub(super) inbound_tx: broadcast::Sender<conflux_media::webrtc::WebRtcInboundSample>,
     pub(super) local_sharing_screen: Arc<std::sync::atomic::AtomicBool>,
     pub(super) session_cam_stream_name: String,
     pub(super) self_uid: String,
-    pub(super) viewport_vis_tx: mpsc::Sender<(String, bool)>,
+    pub(super) viewport_bus: Option<ViewportVisibilityBus>,
     pub(super) codec_tx: tokio::sync::watch::Sender<conflux_media::VideoCodec>,
-    pub(super) screen_has_audio_tx: tokio::sync::watch::Sender<bool>,
 }
 
 pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()> {
@@ -64,23 +74,18 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
         keyframe_for_sfu,
         screen_keyframe_for_sfu,
         quality_for_sfu,
-        sfu_self_cmd_tx,
-        sfu_watchdog_events_tx,
         ws_sfu_url,
         token,
         cookie,
         bind_addr,
         turn_servers_for_sfu,
-        audio_out_tx,
-        cam_out_tx,
-        screen_out_tx,
+        outbound_sinks_tx,
         inbound_tx,
         local_sharing_screen,
         session_cam_stream_name,
         self_uid,
-        viewport_vis_tx,
+        viewport_bus,
         codec_tx,
-        screen_has_audio_tx,
     } = ctx;
     tokio::spawn(async move {
         // RAII drop guard guarantees that even if `sfu_ctrl_task` is aborted immediately by
@@ -104,7 +109,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
         impl Drop for SfuAbortGuard {
             fn drop(&mut self) {
                 self.sfu_closed
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                    .store(true, std::sync::atomic::Ordering::Release);
                 for t in self.fixed_tasks.drain(..) {
                     t.abort();
                 }
@@ -138,11 +143,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                         peer.stop();
                     }
                 }
-                if let Ok(mut vsfu) = self.shared_video_sfu.try_lock()
-                    && let Some(sfu) = vsfu.take()
-                {
-                    sfu.close();
-                }
+                self.shared_video_sfu.take_and_close();
                 if let Some(peer) = self.audio_peer_opt.take() {
                     peer.stop();
                 }
@@ -163,7 +164,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
             audio_sfu_watch,
             active_cam_sfu: None,
             active_screen_sfu: None,
-            shared_video_sfu: Arc::clone(&shared_video_sfu_ctrl),
+            shared_video_sfu: shared_video_sfu_ctrl.clone(),
             remote_cam_handles: Arc::clone(&remote_cam_handles),
             remote_screen_handle: Arc::clone(&remote_screen_handle),
         };
@@ -210,10 +211,10 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                             audio_ice_dead,
                             "BBB 3.0 SFU audio unhealthy — rebuilding audio SFU in-place"
                         );
-                        let _ = sfu_watchdog_events_tx.send(ConferenceEvent::Error(
+                        let _ = events_tx_sfu.send(ConferenceEvent::Error(
                             "Connection dropped — reconnecting BBB audio…".into(),
                         ));
-                        let _ = audio_out_tx.send(None);
+                        outbound_sinks_tx.send_modify(|s| s.audio = None);
                         if let Some(h) = guard.audio_rx_task.take() {
                             h.abort();
                         }
@@ -229,39 +230,20 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                         audio_ice_disc_since = None;
                         audio_sfu_ws_dropped
                             .store(false, std::sync::atomic::Ordering::Relaxed);
-                        if let Ok(new_sfu) = BbbSfuClient::connect_with_cookie(
+                        let audio_turn_servers =
+                            refresh_turn_servers(&bbb_client, &turn_servers_for_sfu).await;
+                        match connect_sfu_audio_once(
                             &ws_sfu_url,
                             &token,
                             cookie.as_deref(),
+                            bind_addr,
+                            &audio_turn_servers,
                         )
                         .await
                         {
-                            let rebuilt = match new_sfu
-                                .start_audio_server_offered(SfuRole::SendRecv, true)
-                                .await
-                            {
-                                Ok(server_offer_sdp) => {
-                                    let clean_offer = sanitize_sfu_sdp(&server_offer_sdp, "0");
-                                    match WebRtcPeer::accept_offer(&clean_offer, bind_addr).await
-                                    {
-                                        Ok((peer, answer_sdp))
-                                            if new_sfu
-                                                .send_audio_subscriber_answer(
-                                                    SfuRole::SendRecv,
-                                                    &answer_sdp,
-                                                )
-                                                .await
-                                                .is_ok() =>
-                                        {
-                                            Some(peer.start())
-                                        }
-                                        _ => None,
-                                    }
-                                }
-                                Err(_) => None,
-                            };
-                            if let Some(mut new_peer) = rebuilt {
-                                let _ = audio_out_tx.send(Some(new_peer.outbound_tx.clone()));
+                            Ok((new_sfu, mut new_peer, new_audio_ev)) => {
+                                outbound_sinks_tx
+                                    .send_modify(|s| s.audio = Some(new_peer.outbound_tx.clone()));
                                 let mut new_in_rx = std::mem::replace(
                                     &mut new_peer.inbound_rx,
                                     mpsc::channel(1).1,
@@ -272,40 +254,26 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                         let _ = fwd_tx.send(sample);
                                     }
                                 }));
-                                let mut watch_rx = new_sfu.subscribe();
-                                let drop_flag = Arc::clone(&audio_sfu_ws_dropped);
-                                let ev_tx = sfu_watchdog_events_tx.clone();
-                                guard.audio_sfu_watch = Some(tokio::spawn(async move {
-                                    while let Ok(ev) = watch_rx.recv().await {
-                                        if let SfuEvent::Disconnected { reason } = ev {
-                                            drop_flag.store(
-                                                true,
-                                                std::sync::atomic::Ordering::Relaxed,
-                                            );
-                                            let _ = ev_tx.send(ConferenceEvent::Error(format!(
-                                                "BBB audio stream interrupted — reconnecting… ({reason})"
-                                            )));
-                                            break;
-                                        }
-                                    }
-                                }));
+                                guard.audio_sfu_watch = Some(spawn_audio_sfu_watch(
+                                    &new_sfu,
+                                    new_audio_ev,
+                                    Arc::clone(&audio_sfu_ws_dropped),
+                                    events_tx_sfu.clone(),
+                                ));
                                 guard.audio_peer_opt = Some(new_peer);
                                 guard.audio_sfu_opt = Some(new_sfu);
                                 sfu_backoff.record_success();
-                                let _ = sfu_watchdog_events_tx.send(
-                                    ConferenceEvent::StateChanged(ConferenceState::Connected),
-                                );
+                                let _ = events_tx_sfu.send(ConferenceEvent::StateChanged(
+                                    ConferenceState::Connected,
+                                ));
                                 info!("Reconnected BBB 3.0 SFU audio in-place");
-                            } else {
-                                new_sfu.close();
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "BBB 3.0 SFU audio in-place reconnect failed");
                                 audio_sfu_ws_dropped
                                     .store(true, std::sync::atomic::Ordering::Relaxed);
                                 sfu_backoff.record_failure();
                             }
-                        } else {
-                            audio_sfu_ws_dropped
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                            sfu_backoff.record_failure();
                         }
                     }
                     let cam_dead = guard.active_cam_sfu.as_ref().is_some_and(|(_, _, h)| {
@@ -322,11 +290,14 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                     if cam_dead || (want_cam && guard.active_cam_sfu.is_none()) {
                         if cam_dead {
                             warn!("BBB 3.0 SFU camera ICE disconnected — rebuilding camera SFU in-place");
-                            let _ = sfu_watchdog_events_tx.send(ConferenceEvent::Error(
+                            let _ = events_tx_sfu.send(ConferenceEvent::Error(
                                 "Connection dropped — reconnecting BBB camera…".into(),
                             ));
+                            if let Some(h) = guard.cam_announce_task.take() {
+                                h.abort();
+                            }
                             if let Some((old_name, old_sfu, old_h)) = guard.active_cam_sfu.take() {
-                                let _ = cam_out_tx.send(None);
+                                outbound_sinks_tx.send_modify(|s| s.cam = None);
                                 old_h.stop_graceful().await;
                                 let _ = old_sfu
                                     .stop_media(
@@ -341,7 +312,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                         }
                         sfu_backoff.record_failure();
                         let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
-                        if let Some(tx) = sfu_self_cmd_tx.upgrade() {
+                        if let Some(tx) = cmd_tx_self.upgrade() {
                             let _ = tx.try_send(WebRtcMediaCommand::SetCameraActive {
                                 active: true,
                                 width: cam_w as u32,
@@ -363,18 +334,24 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                     if ss_dead || (want_screen && guard.active_screen_sfu.is_none()) {
                         if ss_dead {
                             warn!("BBB 3.0 SFU screen share ICE disconnected — rebuilding screen share SFU in-place");
-                            let _ = sfu_watchdog_events_tx.send(ConferenceEvent::Error(
+                            let _ = events_tx_sfu.send(ConferenceEvent::Error(
                                 "Connection dropped — reconnecting BBB screen share…".into(),
                             ));
+                            if let Some(h) = guard.screen_watch_task.take() {
+                                h.abort();
+                            }
                             if let Some((old_sfu, old_h)) = guard.active_screen_sfu.take() {
-                                let _ = screen_out_tx.send(None);
+                                outbound_sinks_tx.send_modify(|s| {
+                                    s.screen_has_audio = false;
+                                    s.screen = None;
+                                });
                                 old_h.stop_graceful().await;
                                 old_sfu.close();
                             }
                             screen_ice_disc_since = None;
                         }
                         sfu_backoff.record_failure();
-                        if let Some(tx) = sfu_self_cmd_tx.upgrade() {
+                        if let Some(tx) = cmd_tx_self.upgrade() {
                             let _ = tx.try_send(WebRtcMediaCommand::SetScreenShareActive {
                                 active: true,
                                 width: last_screen_dims.0,
@@ -394,15 +371,18 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                     want_cam = active;
                     if active {
                         if let Some((_, _, ref handle)) = guard.active_cam_sfu {
-                            let _ = cam_out_tx.send(Some(handle.outbound_tx.clone()));
+                            outbound_sinks_tx
+                                .send_modify(|s| s.cam = Some(handle.outbound_tx.clone()));
                             continue;
                         }
                         let cam_stream_name = session_cam_stream_name.clone();
                         // Refresh `/bigbluebutton/api/stuns` before opening the camera PeerConnection
-                        // to match official BBB 3.0 HTML5 ICE config fetching.
-                        let _ = bbb_client.fetch_turn_servers().await;
+                        // to match official BBB 3.0 HTML5 ICE config fetching and rotate TURN creds.
+                        let cam_turn_servers =
+                            refresh_turn_servers(&bbb_client, &turn_servers_for_sfu).await;
                         match get_or_connect_video_sfu(
                             &shared_video_sfu_ctrl,
+                            &guard.sfu_closed,
                             &ws_sfu_url,
                             &token,
                             cookie.as_deref(),
@@ -428,12 +408,15 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                     enable_bwe: false,
                                     keyframe_flag: Some(Arc::clone(&keyframe_for_sfu)),
                                     quality: Some(Arc::clone(&quality_for_sfu)),
-                                    turn_servers: turn_servers_for_sfu.clone(),
+                                    turn_servers: cam_turn_servers,
                                     ..Default::default()
                                 })
                                 .await
                                 {
                                     Ok((mut peer, offer_sdp)) => {
+                                        // Subscribe BEFORE `start_media` so immediate `playStart`/
+                                        // `playStop`/`error` events are never missed.
+                                        let mut cam_ev = cam_sfu.subscribe();
                                         match cam_sfu
                                             .start_media(
                                                 SfuMediaType::Video,
@@ -453,8 +436,10 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                                         let _ = codec_tx
                                                             .send(peer.negotiated_video_codec());
                                                         let handle = peer.start();
-                                                        let _ = cam_out_tx
-                                                            .send(Some(handle.outbound_tx.clone()));
+                                                        outbound_sinks_tx.send_modify(|s| {
+                                                            s.cam =
+                                                                Some(handle.outbound_tx.clone());
+                                                        });
                                                         sfu_backoff.record_success();
                                                         let _ = events_tx_sfu.send(
                                                             ConferenceEvent::StateChanged(
@@ -464,11 +449,6 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                                         let cam_connected = handle.connected_flag();
                                                         let cam_tx_frames =
                                                             handle.tx_video_counter();
-                                                        // Wait for `bbb-webrtc-sfu` `playStart` (media FLOWING) before
-                                                        // announcing `cameraBroadcastStart` via GraphQL, matching official
-                                                        // BBB 3.0 `VideoProvider.handlePlayStart` so viewers subscribe to a
-                                                        // live flowing producer instead of a not-yet-connected peer.
-                                                        let mut cam_ev = cam_sfu.subscribe();
                                                         let bbb_ann = bbb_client.clone();
                                                         let stream_ann = cam_stream_name.clone();
                                                         if let Some(prev) =
@@ -625,7 +605,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                         if let Some(h) = guard.cam_announce_task.take() {
                             h.abort();
                         }
-                        let _ = cam_out_tx.send(None);
+                        outbound_sinks_tx.send_modify(|s| s.cam = None);
                         cam_ice_disc_since = None;
                         handle.stop_graceful().await;
                         let _ = cam_sfu
@@ -660,7 +640,8 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                             );
                             continue;
                         };
-                        let _ = bbb_client.fetch_turn_servers().await;
+                        let ss_turn_servers =
+                            refresh_turn_servers(&bbb_client, &turn_servers_for_sfu).await;
                         // Try native `hasAudio: true` (dual m=audio + m=video) first when requested;
                         // if a BBB 3.0 server rejects screen audio, fall back transparently to video-only.
                         let attempts: &[bool] = if has_audio { &[true, false] } else { &[false] };
@@ -694,7 +675,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                         &screen_keyframe_for_sfu,
                                     )),
                                     quality: Some(Arc::clone(&quality_for_sfu)),
-                                    turn_servers: turn_servers_for_sfu.clone(),
+                                    turn_servers: ss_turn_servers.clone(),
                                     ..Default::default()
                                 })
                                 .await
@@ -714,6 +695,9 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                 width,
                                 height,
                             };
+                            // Subscribe BEFORE `start_screenshare_sender` so immediate server
+                            // rejections, `stopSharing`, or disconnects are never missed.
+                            let mut ss_ev = ss_sfu.subscribe();
                             match ss_sfu.start_screenshare_sender(&params, &offer_sdp).await {
                                 Ok(ans_sdp) => {
                                     let first_mid = if try_audio {
@@ -730,9 +714,10 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                         Ok(_) => {
                                             let _ = codec_tx.send(peer.negotiated_video_codec());
                                             let handle = peer.start();
-                                            let _ = screen_has_audio_tx.send(try_audio);
-                                            let _ = screen_out_tx
-                                                .send(Some(handle.outbound_tx.clone()));
+                                            outbound_sinks_tx.send_modify(|s| {
+                                                s.screen_has_audio = try_audio;
+                                                s.screen = Some(handle.outbound_tx.clone());
+                                            });
                                             sfu_backoff.record_success();
                                             let _ =
                                                 events_tx_sfu.send(ConferenceEvent::StateChanged(
@@ -742,7 +727,6 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                                 .store(true, std::sync::atomic::Ordering::Relaxed);
                                             let ss_connected = handle.connected_flag();
                                             let ss_tx_frames = handle.tx_video_counter();
-                                            let mut ss_ev = ss_sfu.subscribe();
                                             let ss_cmd_tx = cmd_tx_self.clone();
                                             let ss_events_tx = events_tx_sfu.clone();
                                             let ss_uid = self_uid.clone();
@@ -846,8 +830,10 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                             h.abort();
                         }
                         local_sharing_screen.store(false, std::sync::atomic::Ordering::Relaxed);
-                        let _ = screen_has_audio_tx.send(false);
-                        let _ = screen_out_tx.send(None);
+                        outbound_sinks_tx.send_modify(|s| {
+                            s.screen_has_audio = false;
+                            s.screen = None;
+                        });
                         screen_ice_disc_since = None;
                         handle.stop_graceful().await;
                         let _ = ss_sfu
@@ -858,7 +844,9 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                     }
                 }
                 WebRtcMediaCommand::SetRemoteVideoViewport { mid, visible, .. } => {
-                    let _ = viewport_vis_tx.try_send((mid, visible));
+                    if let Some(ref vbus) = viewport_bus {
+                        vbus.update(mid, visible);
+                    }
                 }
                 WebRtcMediaCommand::Close => {
                     break;
@@ -869,7 +857,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
         // `stop_media` before `guard` drops (and abrupt aborts still run `SfuAbortGuard::drop`).
         guard
             .sfu_closed
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(true, std::sync::atomic::Ordering::Release);
         for h in guard.fixed_tasks.drain(..) {
             h.abort();
         }
@@ -879,9 +867,15 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
         if let Some(h) = guard.screen_watch_task.take() {
             h.abort();
         }
+        if let Some(h) = guard.audio_rx_task.take() {
+            h.abort();
+        }
+        if let Some(h) = guard.audio_sfu_watch.take() {
+            h.abort();
+        }
         if let Some((ss_sfu, handle)) = guard.active_screen_sfu.take() {
             local_sharing_screen.store(false, std::sync::atomic::Ordering::Relaxed);
-            let _ = screen_out_tx.send(None);
+            outbound_sinks_tx.send_modify(|s| s.screen = None);
             handle.stop_graceful().await;
             let _ = ss_sfu
                 .stop_media(SfuMediaType::Screenshare, SfuRole::Send, None)
@@ -889,7 +883,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
             ss_sfu.close();
         }
         if let Some((active_cam_name, cam_sfu, handle)) = guard.active_cam_sfu.take() {
-            let _ = cam_out_tx.send(None);
+            outbound_sinks_tx.send_modify(|s| s.cam = None);
             handle.stop_graceful().await;
             let _ = cam_sfu
                 .stop_media(SfuMediaType::Video, SfuRole::Share, Some(&active_cam_name))
@@ -919,9 +913,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                 .stop_media(SfuMediaType::Video, SfuRole::Viewer, Some(&stream))
                 .await;
         }
-        if let Some(video_sfu) = guard.shared_video_sfu.lock().await.take() {
-            video_sfu.close();
-        }
+        guard.shared_video_sfu.take_and_close();
         if let Some(audio_peer) = guard.audio_peer_opt.take() {
             audio_peer.stop_graceful().await;
         }

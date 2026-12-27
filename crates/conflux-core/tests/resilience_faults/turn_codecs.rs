@@ -382,11 +382,11 @@ async fn multi_codec_h264_and_vp8_negotiation_and_dtls_srtp_streaming() {
                             if matches!(
                                 sample.kind,
                                 WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo
-                            ) && !sample.ended
+                            ) && let Some((_, data, _)) = sample.as_media()
                             {
                                 let mut g = frames_slot.lock().await;
                                 if g.len() < 30 {
-                                    g.push(sample.data.to_vec());
+                                    g.push(data.to_vec());
                                 }
                             }
                         }

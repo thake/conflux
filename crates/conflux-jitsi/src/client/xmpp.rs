@@ -28,6 +28,7 @@ impl JitsiClient {
             s.room_jid = room_jid.clone();
             s.local_nick = local_nick.clone();
             s.display_name = name_clean.clone();
+            s.joined_muc = false;
             s.participants.clear();
             s.last_jingle_offer = None;
             s.pending_source_adds.clear();
@@ -204,22 +205,26 @@ impl JitsiClient {
 
                                 // 1a. Jicofo confirmed conference allocation -> join XEP-0045 MUC now
                                 if iq_type == "result" && iq_id == "conf-1" && !joined_muc {
-                                    let (rjid, dname, lnick, room_pw) = {
-                                        let s = shared.read().await;
+                                    let (rjid, dname, lnick, room_pw, am, vm, hr) = {
+                                        let mut s = shared.write().await;
+                                        s.joined_muc = true;
                                         (
                                             s.room_jid.clone(),
                                             s.display_name.clone(),
                                             s.local_nick.clone(),
                                             s.url.as_ref().and_then(|u| u.password.clone()),
+                                            s.audio_muted,
+                                            s.video_muted,
+                                            s.hand_raised_ts,
                                         )
                                     };
                                     let pres = build_muc_presence_with_password(
                                         &rjid,
                                         &lnick,
                                         &dname,
-                                        true,
-                                        true,
-                                        None,
+                                        am,
+                                        vm,
+                                        hr,
                                         room_pw.as_deref(),
                                     );
                                     let _ = ws_tx_bg.send(pres).await;

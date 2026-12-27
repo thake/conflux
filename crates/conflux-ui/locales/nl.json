@@ -238,5 +238,8 @@
   "presenter.expand_tooltip": "Schakel tussen compacte balk en grote galerijweergave voor een tweede scherm",
   "chat.everyone": "Iedereen (Openbaar)",
   "presenter.full_window": "Volledig venster",
-  "presenter.full_window_tooltip": "Terug naar het volledige vergadervenster (2e-schermweergave)"
+  "presenter.full_window_tooltip": "Terug naar het volledige vergadervenster (2e-schermweergave)",
+  "stage.prev_page": "Vorige pagina",
+  "stage.next_page": "Volgende pagina",
+  "stage.page_of": "Pagina {current} / {total}"
 }

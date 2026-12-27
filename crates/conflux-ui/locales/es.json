@@ -238,5 +238,8 @@
   "presenter.expand_tooltip": "Cambiar entre vista compacta y galería grande para segundo monitor",
   "chat.everyone": "Todos (Público)",
   "presenter.full_window": "Ventana completa",
-  "presenter.full_window_tooltip": "Volver a la ventana completa de la reunión (vista de 2.º monitor)"
+  "presenter.full_window_tooltip": "Volver a la ventana completa de la reunión (vista de 2.º monitor)",
+  "stage.prev_page": "Página anterior",
+  "stage.next_page": "Página siguiente",
+  "stage.page_of": "Página {current} / {total}"
 }

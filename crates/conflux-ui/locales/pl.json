@@ -238,5 +238,8 @@
   "presenter.expand_tooltip": "Przełącz między kompaktowym paskiem a dużym widokiem galerii na drugi monitor",
   "chat.everyone": "Wszyscy (Publiczny)",
   "presenter.full_window": "Pełne okno",
-  "presenter.full_window_tooltip": "Wróć do pełnego okna spotkania (widok drugiego monitora)"
+  "presenter.full_window_tooltip": "Wróć do pełnego okna spotkania (widok drugiego monitora)",
+  "stage.prev_page": "Poprzednia strona",
+  "stage.next_page": "Następna strona",
+  "stage.page_of": "Strona {current} / {total}"
 }

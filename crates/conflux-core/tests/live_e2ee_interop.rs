@@ -38,24 +38,31 @@ impl E2eeCollector {
         let task = tokio::spawn(async move {
             loop {
                 match rx.recv().await {
-                    Ok(s) if !s.ended => match s.kind {
-                        WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => {
-                            let mut a = bg.audio.lock().await;
-                            if a.len() < 200 {
-                                a.push(s.data.to_vec());
+                    Ok(s) => {
+                        let conflux_media::webrtc::WebRtcInboundPayload::Media {
+                            codec, data, ..
+                        } = s.payload
+                        else {
+                            continue;
+                        };
+                        match s.kind {
+                            WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => {
+                                let mut a = bg.audio.lock().await;
+                                if a.len() < 200 {
+                                    a.push(data.to_vec());
+                                }
+                            }
+                            WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
+                                let mut v = bg.video.lock().await;
+                                let entry = v
+                                    .entry(s.mid.clone())
+                                    .or_insert_with(|| (codec, Vec::new()));
+                                if entry.1.len() < 80 {
+                                    entry.1.push(data.to_vec());
+                                }
                             }
                         }
-                        WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
-                            let mut v = bg.video.lock().await;
-                            let entry = v
-                                .entry(s.mid.clone())
-                                .or_insert_with(|| (s.codec.clone(), Vec::new()));
-                            if entry.1.len() < 80 {
-                                entry.1.push(s.data.to_vec());
-                            }
-                        }
-                    },
-                    Ok(_) => {}
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }

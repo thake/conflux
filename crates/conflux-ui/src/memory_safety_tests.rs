@@ -63,9 +63,11 @@ pub fn run_gtk4_memory_safety_suite(app: &Application) {
         let media = Rc::new(RefCell::new(MediaState::new_headless()));
         let media_weak = Rc::downgrade(&media);
 
+        let stage_dummy = GtkBox::new(Orientation::Vertical, 0);
         let pw = PresenterWindow::new(
             Rc::clone(&media),
             main_win.clone(),
+            &stage_dummy,
             main_mic,
             main_cam,
             main_share,
@@ -113,10 +115,12 @@ pub fn run_gtk4_memory_safety_suite(app: &Application) {
     //    must keep widget counts bounded via the "+N others" overflow card/chip.
     {
         let stage_box = GtkBox::new(Orientation::Vertical, 0);
+        let stage_weak = stage_box.downgrade();
         let video_pic = Picture::new();
         let local_pip = Overlay::new();
         let layout_btn = MenuButton::new();
         let media = Rc::new(RefCell::new(MediaState::new_headless()));
+        let media_weak = Rc::downgrade(&media);
         {
             let mut m = media.borrow_mut();
             m.roster_participants = (0..200)
@@ -146,10 +150,26 @@ pub fn run_gtk4_memory_safety_suite(app: &Application) {
             m.layout_mode = LayoutMode::SideBySide;
         }
         rebuild_stage(&stage_box, &video_pic, &local_pip, &media, &layout_btn);
-        let sbs_widgets = count_descendant_widgets(&stage_box.upcast::<gtk4::Widget>());
+        let sbs_widgets = count_descendant_widgets(&stage_box.clone().upcast::<gtk4::Widget>());
         assert!(
             sbs_widgets < 120,
             "SideBySide stage with 200 attendees created unbounded widgets ({sbs_widgets})"
+        );
+        // Verify weak-ref tile/pager/zoom closures allow stage_box & MediaState to drop cleanly
+        // even without clearing stage_box first (no GObject <-> Rc reference cycle!).
+        drop(stage_box);
+        drop(video_pic);
+        drop(local_pip);
+        drop(layout_btn);
+        drop(media);
+        pump_glib_events(12);
+        assert!(
+            stage_weak.upgrade().is_none(),
+            "stage_box leaked via strong GObject closure cycle!"
+        );
+        assert!(
+            media_weak.upgrade().is_none(),
+            "MediaState leaked via stage tile/pager closures!"
         );
     }
 

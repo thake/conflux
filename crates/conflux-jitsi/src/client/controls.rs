@@ -15,6 +15,13 @@ impl JitsiClient {
     async fn broadcast_presence(&self) -> Result<()> {
         let (rjid, lnick, dname, am, vm, hr) = {
             let s = self.shared.read().await;
+            if !s.joined_muc {
+                // Never transmit raw `<presence>` over an unauthenticated / unbound XMPP stream;
+                // Prosody closes the socket with `<not-authorized/>`. The updated mute/hand flags
+                // stay in `SharedJitsiState` and will be sent in the initial MUC presence once
+                // Jicofo confirms `conf-1`.
+                return Ok(());
+            }
             (
                 s.room_jid.clone(),
                 s.local_nick.clone(),
@@ -353,11 +360,11 @@ impl JitsiClient {
         if let Some(conn) = self.conn.lock().await.take() {
             conn.leaving
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            let (rjid, lnick) = {
+            let (rjid, lnick, joined) = {
                 let s = self.shared.read().await;
-                (s.room_jid.clone(), s.local_nick.clone())
+                (s.room_jid.clone(), s.local_nick.clone(), s.joined_muc)
             };
-            if !rjid.is_empty() && !lnick.is_empty() {
+            if joined && !rjid.is_empty() && !lnick.is_empty() {
                 let _ = conn
                     .ws_tx
                     .send(format!(
@@ -376,6 +383,7 @@ impl JitsiClient {
         }
         {
             let mut s = self.shared.write().await;
+            s.joined_muc = false;
             s.participants.clear();
             s.lobby_room_jid = None;
             s.lobby_real_jids.clear();

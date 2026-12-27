@@ -44,6 +44,8 @@ fn initial_gtk_prefer_dark() -> bool {
     })
 }
 
+static CACHED_SYSTEM_DARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 fn detect_system_dark() -> bool {
     let gtk_init_dark = initial_gtk_prefer_dark();
     if let Ok(theme) = std::env::var("GTK_THEME") {
@@ -55,21 +57,24 @@ fn detect_system_dark() -> bool {
             return false;
         }
     }
-    // Check freedesktop / GNOME desktop color-scheme preference (GNOME 42+, KDE 5.24+/6, Cosmic)
-    if let Ok(out) = std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-        .output()
-        && out.status.success()
-    {
-        let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-        if s.contains("prefer-dark") {
-            return true;
+    // Cache desktop color-scheme detection once per process so switching pages back to
+    // Pre-Join/Lobby never spawns a blocking `gsettings` subprocess on the GTK main thread.
+    *CACHED_SYSTEM_DARK.get_or_init(|| {
+        if let Ok(out) = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+            .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            if s.contains("prefer-dark") {
+                return true;
+            }
+            if s.contains("prefer-light") || s.contains("default") {
+                return false;
+            }
         }
-        if s.contains("prefer-light") || s.contains("default") {
-            return false;
-        }
-    }
-    gtk_init_dark
+        gtk_init_dark
+    })
 }
 
 /// Applies `.conflux-dark` or `.conflux-light` CSS class to a single top-level window.
@@ -293,5 +298,20 @@ mod tests {
         let tex = gdk::Texture::from_bytes(&gtk4::glib::Bytes::from_static(HAND_ICON_SVG))
             .expect("HAND_ICON_SVG must decode into a valid GDK texture");
         assert!(tex.width() > 0 && tex.height() > 0);
+    }
+
+    #[test]
+    fn mic_level_bar_css_clears_theme_accent_borders() {
+        // Normalize whitespace so CSS indentation changes do not break the invariant test.
+        let normalized: String = include_str!("app.css")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            normalized.contains(
+                "progressbar.mic-level-bar, progressbar.mic-level-bar > trough, progressbar.mic-level-bar > trough > progress { border: none;"
+            ),
+            "mic-level-bar must clear desktop theme borders on progressbar, trough, and progress"
+        );
     }
 }

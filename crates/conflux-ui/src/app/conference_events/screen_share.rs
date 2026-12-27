@@ -78,7 +78,12 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
         stopped_local
     };
     if stopped_local {
-        if let Some(pw) = media.borrow().presenter_window.clone() {
+        // Restore main window BEFORE hiding `PresenterWindow` so `connect_hide` ->
+        // `sync_remote_video_viewports` sees `main_window_hidden_for_share == false` and
+        // releases `main_window_hold_guard`; bind `pw` separately so `Ref` drops before `hide()`.
+        crate::presenter_window::restore_main_window_if_hidden(&media, &ctx.window);
+        let pw = media.borrow().presenter_window.clone();
+        if let Some(pw) = pw {
             pw.hide();
         }
         presenter_dock_for_loop.set_visible(false);

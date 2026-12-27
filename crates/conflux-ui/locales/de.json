@@ -238,5 +238,8 @@
   "presenter.expand_tooltip": "Zwischen kompaktem Streifen und großer 2.-Monitor-Ansicht wechseln",
   "chat.everyone": "Alle (Öffentlich)",
   "presenter.full_window": "Vollfenster",
-  "presenter.full_window_tooltip": "Zurück zum vollständigen Meeting-Fenster (2.-Monitor-Ansicht)"
+  "presenter.full_window_tooltip": "Zurück zum vollständigen Meeting-Fenster (2.-Monitor-Ansicht)",
+  "stage.prev_page": "Vorherige Seite",
+  "stage.next_page": "Nächste Seite",
+  "stage.page_of": "Seite {current} / {total}"
 }

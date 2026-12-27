@@ -77,13 +77,15 @@ test-all: check
 verify-live proto="bbb4":
     ./docker/verify-live.sh {{proto}}
 
-# Build release binary and atomically install to ~/.local/bin/conflux
+# Build release binaries and atomically install to ~/.local/bin/conflux and ~/.local/bin/conflux-cli
 install:
-    cargo build --release -p conflux-ui
+    cargo build --release -p conflux-ui -p conflux-cli
     mkdir -p ~/.local/bin
     cp target/release/conflux ~/.local/bin/conflux.new
     mv -f ~/.local/bin/conflux.new ~/.local/bin/conflux
-    ls -lh ~/.local/bin/conflux
+    cp target/release/conflux-cli ~/.local/bin/conflux-cli.new
+    mv -f ~/.local/bin/conflux-cli.new ~/.local/bin/conflux-cli
+    ls -lh ~/.local/bin/conflux ~/.local/bin/conflux-cli
 
 # Verify git diff HEAD added lines have zero forbidden CMS domains/secrets and zero local recorders
 privacy-scan:

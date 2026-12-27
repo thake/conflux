@@ -63,3 +63,25 @@ fn dropping_unhandled_vbss_media_ready_aborts_vsr_task() {
         );
     });
 }
+
+#[test]
+fn record_recent_speakers_is_noop_when_prefix_unchanged_and_caps_at_16() {
+    let mut m = super::MediaState::new_headless();
+    assert!(!m.record_recent_speakers(&["   "]));
+    assert!(m.record_recent_speakers(&["Alice"]));
+    // Repeated steady-state single-speaker heartbeat must be a no-op.
+    assert!(!m.record_recent_speakers(&["Alice"]));
+    assert!(!m.record_recent_speakers(&["alice"]));
+    // Concurrent multi-speaker overlap (`["Alice", "Bob"]`) updates once, then repeated
+    // heartbeats with the same active speakers MUST be a no-op (no 2-5 Hz Presenter rebuilds).
+    assert!(m.record_recent_speakers(&["Alice", "Bob"]));
+    assert!(!m.record_recent_speakers(&["Alice", "Bob"]));
+    assert!(!m.record_recent_speakers(&["alice", "BOB"]));
+    // Reversing speaker prominence IS a real change.
+    assert!(m.record_recent_speakers(&["Bob", "Alice"]));
+    assert!(!m.record_recent_speakers(&["Bob", "Alice"]));
+    for i in 0..30 {
+        assert!(m.record_recent_speakers(&[format!("User {i}")]));
+    }
+    assert_eq!(m.recent_speakers.len(), 16);
+}

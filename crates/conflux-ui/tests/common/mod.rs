@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,6 +65,8 @@ impl HeadlessDisplay {
                 ]);
                 c
             };
+            #[cfg(unix)]
+            gs_cmd.process_group(0);
             let child = gs_cmd
                 .env_remove("DISPLAY")
                 .env_remove("WAYLAND_DISPLAY")
@@ -131,13 +135,21 @@ impl HeadlessDisplay {
 impl Drop for HeadlessDisplay {
     fn drop(&mut self) {
         if let HeadlessBackend::GnomeHeadless { child, socket_name } = &mut self.backend {
-            let pid = child.id().to_string();
+            // Kill the entire process group (`-<pid>`) so `dbus-run-session`'s children
+            // (`dbus-daemon`, `gnome-shell --headless`, `xdg-desktop-portal*`) never leak
+            // across headless UI test runs and exhaust UID D-Bus connection limits.
+            let pgid = format!("-{}", child.id());
             let _ = Command::new("kill")
-                .args(["-TERM", &pid])
+                .args(["-TERM", "--", &pgid])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
             std::thread::sleep(Duration::from_millis(150));
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &pgid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
             let _ = child.kill();
             let _ = child.wait();
             if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {

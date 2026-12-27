@@ -126,7 +126,53 @@ async fn bbb_user_list_emits_active_speakers_and_repeated_same_emoji_reactions()
     let wrap =
         |data: Value| json!({ "id": "sub-users", "type": "next", "payload": { "data": data } });
 
-    // Update 1: Echo Bot joins quiet with 👍 at T1; self is talking (must not mask remote speakers)
+    // Regression guard: ensure post-join UserListSubscription never requests `reactionEmojiTime`
+    // (rejected by BBB 3.0.44 Hasura `bbb_client` permissions) and subscribes to `user_reaction`.
+    let join_ack = wrap(json!({
+        "user_current": [{
+            "userId": "w_self",
+            "name": "Local User",
+            "joined": true,
+            "guestStatus": "ALLOW",
+            "isModerator": true,
+            "presenter": true,
+            "loggedOut": false,
+            "ejected": false
+        }]
+    }));
+    let mut sub_out = Vec::new();
+    handle_graphql_frame(
+        &join_ack,
+        &events_tx,
+        &shared,
+        &pending,
+        &http,
+        origin,
+        &mut sub_out,
+    )
+    .await;
+    assert!(
+        sub_out
+            .iter()
+            .any(|f| f.contains("UserListSubscription") && !f.contains("reactionEmojiTime")),
+        "UserListSubscription must omit reactionEmojiTime so BBB 3.0 Hasura accepts it"
+    );
+    assert!(
+        sub_out
+            .iter()
+            .any(|f| f.contains("UserReactionSubscription") && f.contains("user_reaction")),
+        "BBB client must subscribe to user_reaction for repeated same-emoji reactions"
+    );
+
+    // Seed initial user_reaction snapshot (historical reactions must not replay on join)
+    let rx_init = wrap(json!({ "user_reaction": [] }));
+    let mut out = Vec::new();
+    handle_graphql_frame(
+        &rx_init, &events_tx, &shared, &pending, &http, origin, &mut out,
+    )
+    .await;
+
+    // Update 1: Echo Bot joins quiet; self is talking (must not mask remote speakers)
     let d1 = wrap(json!({
         "user": [
             {
@@ -136,7 +182,6 @@ async fn bbb_user_list_emits_active_speakers_and_repeated_same_emoji_reactions()
                 "presenter": true,
                 "raiseHand": false,
                 "reactionEmoji": "none",
-                "reactionEmojiTime": null,
                 "voice": { "joined": true, "listenOnly": false, "deafened": false, "muted": false, "talking": true },
                 "cameras": []
             },
@@ -146,15 +191,26 @@ async fn bbb_user_list_emits_active_speakers_and_repeated_same_emoji_reactions()
                 "role": "VIEWER",
                 "presenter": false,
                 "raiseHand": false,
-                "reactionEmoji": "👍",
-                "reactionEmojiTime": "2026-12-27T00:01:00.000Z",
+                "reactionEmoji": "none",
                 "voice": { "joined": true, "listenOnly": false, "deafened": false, "muted": false, "talking": false },
                 "cameras": []
             }
         ]
     }));
-    let mut out = Vec::new();
     handle_graphql_frame(&d1, &events_tx, &shared, &pending, &http, origin, &mut out).await;
+
+    // Reaction #1: Echo Bot sends 👍 at T1 via `user_reaction`
+    let r1 = wrap(json!({
+        "user_reaction": [
+            {
+                "userId": "w_echo",
+                "reactionEmoji": "👍",
+                "createdAt": "2026-12-27T00:01:00.000Z",
+                "user": { "name": "Echo Bot" }
+            }
+        ]
+    }));
+    handle_graphql_frame(&r1, &events_tx, &shared, &pending, &http, origin, &mut out).await;
 
     // Update 2: Echo Bot starts talking AND sends the exact same 👍 emoji again at T2!
     let d2 = wrap(json!({
@@ -166,7 +222,6 @@ async fn bbb_user_list_emits_active_speakers_and_repeated_same_emoji_reactions()
                 "presenter": true,
                 "raiseHand": false,
                 "reactionEmoji": "none",
-                "reactionEmojiTime": null,
                 "voice": { "joined": true, "listenOnly": false, "deafened": false, "muted": false, "talking": false },
                 "cameras": []
             },
@@ -177,13 +232,23 @@ async fn bbb_user_list_emits_active_speakers_and_repeated_same_emoji_reactions()
                 "presenter": false,
                 "raiseHand": false,
                 "reactionEmoji": "👍",
-                "reactionEmojiTime": "2026-12-27T00:01:05.000Z",
                 "voice": { "joined": true, "listenOnly": false, "deafened": false, "muted": false, "talking": true },
                 "cameras": []
             }
         ]
     }));
     handle_graphql_frame(&d2, &events_tx, &shared, &pending, &http, origin, &mut out).await;
+    let r2 = wrap(json!({
+        "user_reaction": [
+            {
+                "userId": "w_echo",
+                "reactionEmoji": "👍",
+                "createdAt": "2026-12-27T00:01:05.000Z",
+                "user": { "name": "Echo Bot" }
+            }
+        ]
+    }));
+    handle_graphql_frame(&r2, &events_tx, &shared, &pending, &http, origin, &mut out).await;
 
     // Update 3: Echo Bot stops talking -> emits empty ActiveSpeakersChanged to clear highlight.
     let d3 = wrap(json!({
@@ -195,7 +260,6 @@ async fn bbb_user_list_emits_active_speakers_and_repeated_same_emoji_reactions()
                 "presenter": false,
                 "raiseHand": false,
                 "reactionEmoji": "👍",
-                "reactionEmojiTime": "2026-12-27T00:01:05.000Z",
                 "voice": { "joined": true, "listenOnly": false, "deafened": false, "muted": false, "talking": false },
                 "cameras": []
             }
@@ -221,4 +285,118 @@ async fn bbb_user_list_emits_active_speakers_and_repeated_same_emoji_reactions()
     assert_eq!(speaker_updates[0].len(), 1);
     assert_eq!(speaker_updates[0][0].0, "Echo Bot");
     assert!(speaker_updates[1].is_empty());
+}
+
+#[tokio::test]
+async fn reaction_snapshot_suppresses_history_preserves_first_live_and_private_chat_id() {
+    let (events_tx, mut events_rx) = broadcast::channel(64);
+    let mut initial = SharedBbbState::default();
+    initial.self_user_id = Some("w_self".into());
+    initial.joined_at = DateTime::parse_from_rfc3339("2026-12-27T10:00:00.000Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let shared = Arc::new(RwLock::new(initial));
+    let pending: PendingMutations = Arc::new(Mutex::new(HashMap::new()));
+    let http = reqwest::Client::new();
+    let origin = "https://bbb.example.org";
+    let mut out = Vec::new();
+    let wrap = |data: Value| json!({ "id": "sub-1", "type": "next", "payload": { "data": data } });
+
+    // 1. Initial `user` snapshot arrives BEFORE `user_reaction` with a stale `reactionEmoji`:
+    //    must NOT fire a spurious historical ReactionReceived toast!
+    let initial_roster = wrap(json!({
+        "user": [{
+            "userId": "w_old",
+            "name": "Existing Peer",
+            "role": "VIEWER",
+            "presenter": false,
+            "raiseHand": false,
+            "reactionEmoji": "👏",
+            "voice": null,
+            "cameras": []
+        }]
+    }));
+    handle_graphql_frame(
+        &initial_roster,
+        &events_tx,
+        &shared,
+        &pending,
+        &http,
+        origin,
+        &mut out,
+    )
+    .await;
+
+    // 2. First `user_reaction` frame contains one historical row (before joined_at) AND one
+    //    live row (after joined_at): historical is skipped, live is emitted!
+    let first_rx = wrap(json!({
+        "user_reaction": [
+            {
+                "userId": "w_live",
+                "reactionEmoji": "🎉",
+                "createdAt": "2026-12-27T10:00:05.000Z",
+                "user": { "name": "Live Peer" }
+            },
+            {
+                "userId": "w_old",
+                "reactionEmoji": "👏",
+                "createdAt": "2026-12-27T09:50:00.000Z",
+                "user": { "name": "Existing Peer" }
+            }
+        ]
+    }));
+    handle_graphql_frame(
+        &first_rx, &events_tx, &shared, &pending, &http, origin, &mut out,
+    )
+    .await;
+
+    // 3. Repeated timestamp-less reaction clicks must NOT be suppressed by a timeless dedup key.
+    let no_ts = wrap(json!({
+        "user_reaction": [{
+            "userId": "w_live",
+            "reactionEmoji": "❤️",
+            "user": { "name": "Live Peer" }
+        }]
+    }));
+    handle_graphql_frame(
+        &no_ts, &events_tx, &shared, &pending, &http, origin, &mut out,
+    )
+    .await;
+    handle_graphql_frame(
+        &no_ts, &events_tx, &shared, &pending, &http, origin, &mut out,
+    )
+    .await;
+
+    // 4. Private chat message must record its actual `chatId`, not MAIN-PUBLIC-GROUP-CHAT.
+    let priv_msg = wrap(json!({
+        "chat_message_private": [{
+            "messageId": "pm-1",
+            "chatId": "PRIVATE-CHAT-42",
+            "senderId": "w_live",
+            "senderName": "Live Peer",
+            "message": "hello privately",
+            "createdAt": "2026-12-27T10:01:00.000Z"
+        }]
+    }));
+    handle_graphql_frame(
+        &priv_msg, &events_tx, &shared, &pending, &http, origin, &mut out,
+    )
+    .await;
+
+    let mut emojis = Vec::new();
+    while let Ok(ev) = events_rx.try_recv() {
+        if let BbbEvent::ReactionReceived { emoji, .. } = ev {
+            emojis.push(emoji);
+        }
+    }
+    assert_eq!(emojis, vec!["🎉", "❤️", "❤️"]);
+    assert_eq!(
+        shared
+            .read()
+            .await
+            .pending_chat_last_seen
+            .as_ref()
+            .map(|(cid, _)| cid.as_str()),
+        Some("PRIVATE-CHAT-42")
+    );
 }

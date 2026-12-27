@@ -72,7 +72,10 @@ async fn live_cms_web_bridge_3_join_and_bidirectional_av() {
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(300), bridge.inbound_rx.recv()).await {
                 Ok(Ok(sample)) => {
-                    rx_bytes += sample.data.len();
+                    let Some((_, data, _)) = sample.as_media() else {
+                        continue;
+                    };
+                    rx_bytes += data.len();
                     match sample.kind {
                         WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => rx_audio += 1,
                         WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => rx_video += 1,

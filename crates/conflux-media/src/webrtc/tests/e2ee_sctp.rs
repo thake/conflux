@@ -123,11 +123,12 @@ async fn webrtc_e2ee_sframe_encrypts_vp8_and_opus_and_rejects_wrong_key() {
     while tokio::time::Instant::now() < deadline && (rx_audio.len() < 5 || rx_video.len() < 5) {
         if let Ok(Some(s)) =
             tokio::time::timeout(Duration::from_millis(200), handle_b.inbound_rx.recv()).await
+            && let Some((_, data, _)) = s.as_media()
         {
             if s.kind == WebRtcMediaKind::Audio {
-                rx_audio.push(s.data.to_vec());
+                rx_audio.push(data.to_vec());
             } else {
-                rx_video.push(s.data.to_vec());
+                rx_video.push(data.to_vec());
             }
         }
     }

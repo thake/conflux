@@ -756,10 +756,16 @@ impl BbbClient {
                 bytes.clear();
             }
             s.seen_chat_ids.clear();
-            s.seen_chat_order.clear();
+            s.seen_reaction_events.clear();
+            s.reactions_stream_active = false;
+            s.roster_initialized = false;
             s.participants.clear();
             s.active_cameras.clear();
             s.active_typers.clear();
+            s.private_chats_by_user.clear();
+            s.private_chat_peers.clear();
+            s.breakout_rooms.clear();
+            s.pending_chat_last_seen = None;
         }
         if self.conn.lock().await.is_some() {
             let _ = self

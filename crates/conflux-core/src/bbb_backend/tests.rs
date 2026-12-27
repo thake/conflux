@@ -297,7 +297,7 @@ async fn bbb3_paused_remote_camera_emits_video_ended_when_remote_stops() {
         if let Ok(Ok(sample)) =
             tokio::time::timeout(Duration::from_millis(120), bridge.inbound_rx.recv()).await
             && sample.mid == "cam-1"
-            && sample.ended
+            && sample.is_ended()
         {
             saw_ended = true;
             break;

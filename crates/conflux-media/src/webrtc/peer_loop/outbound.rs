@@ -239,7 +239,7 @@ impl OutboundWriterState {
                             }
                             return;
                         };
-                        enc
+                        OutboundPayload::Owned(enc)
                     } else {
                         sample.data
                     };
@@ -317,7 +317,7 @@ impl OutboundWriterState {
                                     ts,
                                     str0m::media::Frequency::new(clock_hz).unwrap(),
                                 ),
-                                wire_data,
+                                wire_data.into_vec(),
                             )
                             .map_err(|e| e.to_string())
                     };
@@ -346,7 +346,11 @@ impl OutboundWriterState {
                                 if let Some(rid) = effective_rid
                                     && let Ok(mut map) = self.tx_simulcast_bg.lock()
                                 {
-                                    *map.entry(rid.to_string()).or_insert(0) += 1;
+                                    if let Some(cnt) = map.get_mut(&*rid) {
+                                        *cnt += 1;
+                                    } else {
+                                        map.insert(rid.to_string(), 1);
+                                    }
                                 }
                                 let n = self.tx_video_bg.fetch_add(1, Ordering::Relaxed) + 1;
                                 if !self.first_video_tx_logged

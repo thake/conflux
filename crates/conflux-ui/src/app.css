@@ -111,7 +111,7 @@
         window.conflux-dark .dim-label {
             color: #a1a1aa;
         }
-        window.conflux-dark .prejoin-mic-bar trough {
+        window.conflux-dark progressbar.mic-level-bar > trough {
             background-color: rgba(255, 255, 255, 0.12);
         }
         window.conflux-light .prejoin-controls .dock-btn {
@@ -242,13 +242,20 @@
             background-color: rgba(37, 99, 235, 0.90);
             color: #ffffff;
         }
-        .prejoin-mic-bar trough {
+        progressbar.mic-level-bar,
+        progressbar.mic-level-bar > trough,
+        progressbar.mic-level-bar > trough > progress {
+            border: none;
+            box-shadow: none;
+            outline: none;
+        }
+        progressbar.mic-level-bar > trough {
             min-height: 8px;
             border-radius: 999px;
             background-image: none;
             background-color: rgba(127, 127, 127, 0.22);
         }
-        .prejoin-mic-bar progress {
+        progressbar.mic-level-bar > trough > progress {
             min-height: 8px;
             border-radius: 999px;
             background-image: none;
@@ -856,5 +863,51 @@
         .hand-chip-badge {
             font-size: 12px;
             margin-left: 2px;
+        }
+        .stage-pager {
+            padding: 3px 10px;
+            border-radius: 999px;
+            background-color: rgba(24, 24, 27, 0.86);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+        }
+        .stage-pager-compact {
+            padding: 2px 6px;
+        }
+        .stage-pager-btn {
+            min-width: 26px;
+            min-height: 24px;
+            padding: 2px 6px;
+            border-radius: 999px;
+            border: none;
+            background-image: none;
+            background-color: rgba(255, 255, 255, 0.10);
+            color: #f4f4f5;
+            box-shadow: none;
+        }
+        .stage-pager-btn:hover:not(:disabled) {
+            background-color: rgba(255, 255, 255, 0.22);
+        }
+        .stage-pager-btn:disabled {
+            opacity: 0.35;
+        }
+        .stage-pager-label {
+            font-size: 12px;
+            font-weight: 600;
+            color: #f4f4f5;
+            padding: 0 4px;
+        }
+        window.conflux-light .stage-pager {
+            background-color: rgba(248, 250, 252, 0.94);
+            border-color: rgba(15, 23, 42, 0.14);
+        }
+        window.conflux-light .stage-pager-btn {
+            background-color: rgba(15, 23, 42, 0.08);
+            color: #18181b;
+        }
+        window.conflux-light .stage-pager-btn:hover:not(:disabled) {
+            background-color: rgba(15, 23, 42, 0.16);
+        }
+        window.conflux-light .stage-pager-label {
+            color: #18181b;
         }
         

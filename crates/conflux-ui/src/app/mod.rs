@@ -26,8 +26,6 @@ use crate::theme::{
     AppearanceMode, DockStyle, StatusKind, apply_appearance, load_app_css, set_dock_btn_state,
     set_header_status,
 };
-use conflux_media::{new_shared_audio_processing, new_shared_background_effect};
-use conflux_sfb::SrtpKeyMaterial;
 use context::{AppContext, HeaderWidgets};
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -171,110 +169,16 @@ pub fn build_ui(
     let initial_bg_effect = settings.initial_bg_effect.clone();
     let initial_audio_dsp = settings.initial_audio_dsp.clone();
 
-    let media = Rc::new(RefCell::new(MediaState {
-        audio: None,
-        srtp_audio: None,
-        srtp_video_rx: None,
-        remote_tiles: Vec::new(),
-        roster_participants: Vec::new(),
-        participant_meta: HashMap::new(),
-        self_participant_id: None,
-        local_display_name: loaded_settings.display_name.clone(),
-        has_unread_poll: false,
-        webrtc_mic_wanted_muted: loaded_settings.join_muted,
-        layout_mode: initial_layout,
-        pinned_ssrcs: Vec::new(),
-        hide_self_view: loaded_settings.hide_self_view,
-        hide_non_video: loaded_settings.hide_non_video,
-        hide_whiteboard: loaded_settings.hide_whiteboard,
-        screen_popped_out: false,
-        popout_window: None,
-        presenter_window: None,
-        srtp_video_tx: None,
-        srtp_video_quality: None,
-        video_tx_port: None,
-        video_payload_type: 96,
-        local_audio_ssrc: None,
-        local_video_ssrc: None,
-        sdp_version: 0,
-        av_started: false,
-        app_sharing_started: false,
-        rdp_active: false,
-        rdp_task: None,
-        vbss_video_tx: None,
-        vbss_video_rx: None,
-        vbss_vsr_task: None,
-        vbss_slot: Arc::new(Mutex::new(None)),
-        local_audio_port: 54300,
-        local_srtp_key: SrtpKeyMaterial::generate(),
-        local_video_srtp_key: SrtpKeyMaterial::generate(),
-        video: None,
-        screencast: None,
-        screen_capture: None,
-        fake_screen_sharing: false,
-        selected_mic: initial_selected_mic,
-        selected_speaker: initial_selected_speaker,
-        selected_camera: initial_selected_camera,
-        audio_endpoint: None,
-        prejoin_join_muted: loaded_settings.join_muted,
-        prejoin_cam_wanted: false,
-        unread_chat_count: 0,
-        active_speaker_name: None,
-        recent_speakers: std::collections::VecDeque::new(),
-        main_window_hidden_for_share: false,
-        main_window_hold_guard: None,
-        connected_since: None,
-        prejoin_video: None,
-        mic_monitor: None,
-        screen_zoom: 1.0,
-        rdp_resolution: None,
-        ptt_active: false,
-        typing_users: HashMap::new(),
-        raised_hands: std::collections::HashSet::new(),
-        last_typing_sent: None,
-        last_media_detail: "Not connected".into(),
-        background_effect: new_shared_background_effect(initial_bg_effect),
-        audio_dsp: new_shared_audio_processing(initial_audio_dsp),
-        webrtc_echo_probe: None,
-        settings: loaded_settings,
+    let media = Rc::new(RefCell::new(MediaState::with_settings(
+        loaded_settings,
         persist_settings,
-        webrtc_outbound_tx: None,
-        webrtc_cmd_tx: None,
-        webrtc_keyframe_flag: None,
-        webrtc_screen_keyframe_flag: None,
-        webrtc_quality: None,
-        webrtc_screen_quality: None,
-        webrtc_sfu_subscribed_mask: None,
-        webrtc_e2ee: None,
-        notification_test_log: Vec::new(),
-        webrtc_mic: None,
-        webrtc_video_tx: None,
-        webrtc_screen_tx: None,
-        webrtc_screen_audio_mode: conflux_core::ScreenAudioMode::DedicatedTrack,
-        webrtc_screen_audio_tx: None,
-        screen_audio_capture: None,
-        screen_audio_active: false,
-        webrtc_video_codec: conflux_media::VideoCodec::Vp8,
-        webrtc_simulcast_rids: Vec::new(),
-        last_viewport_reports: HashMap::new(),
-        webrtc_audio_rx_packets: Arc::new(AtomicU64::new(0)),
-        webrtc_speaker_muted: Arc::new(AtomicBool::new(false)),
-        webrtc_speaker_dev_tx: None,
-        webrtc_rx_task: None,
-        settings_test_video: None,
-        is_reconnecting: false,
-        last_disconnect_error: None,
-        e2ee_mismatch_warned: false,
-        webrtc_speakers_task: None,
-        webrtc_media_started: false,
-        webrtc_media_pending: false,
-        stage_is_whiteboard: false,
-        breakout_timers: Vec::new(),
-        breakout_active_name: None,
-        breakout_active_deadline: None,
-        inhibit_cookie: None,
-        inhibit_active: false,
-    }));
+        initial_layout,
+        initial_selected_mic,
+        initial_selected_speaker,
+        initial_selected_camera,
+        initial_bg_effect,
+        initial_audio_dsp,
+    )));
 
     {
         let main_w: gtk4::Window = window.clone().upcast();
@@ -422,7 +326,8 @@ pub fn build_ui(
                     UiMsg::SessionScoped { .. } => {}
                     UiMsg::Quit => {
                         ctx.teardown_media();
-                        if let Some(pw) = ctx.media.borrow_mut().presenter_window.take() {
+                        let pw = ctx.media.borrow_mut().presenter_window.take();
+                        if let Some(pw) = pw {
                             pw.destroy();
                         }
                         ctx.settings.window.set_hide_on_close(false);
@@ -542,6 +447,7 @@ pub fn build_ui(
                         }
                     }
                     m @ (UiMsg::GalleryStreamAdded(_)
+                    | UiMsg::GalleryStreamAnnounced { .. }
                     | UiMsg::GalleryStreamLabeledAdded { .. }
                     | UiMsg::GalleryStreamRemoved(_)
                     | UiMsg::WebRtcMediaReady { .. }

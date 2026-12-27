@@ -293,8 +293,12 @@ pub(super) async fn run_rounds_29(
 
         let pw_opt = media_u.borrow().presenter_window.clone();
         if let Some(pw) = pw_opt {
-            pw.show(&media_u);
+            // Clicking Minimal Mode dock toggle must open Minimal Presenter AND hide the main window
+            // (main window and Minimal Presenter are strictly mutually exclusive).
+            h.presenter_dock_btn.set_visible(true);
+            h.presenter_dock_btn.emit_clicked();
             tick().await;
+            let main_hidden_in_minimal = !h.window.is_visible() && pw.is_visible();
             let mut labels = Vec::new();
             collect_all_labels(pw.tiles_box().upcast_ref(), &mut labels);
             let recent_order_ok = labels.first().map(String::as_str) == Some("Echo")
@@ -304,21 +308,19 @@ pub(super) async fn run_rounds_29(
                 .child()
                 .is_some_and(|c| c.halign() == gtk4::Align::Center);
 
-            // Hide main window as if auto-hidden for share, then click "Full Window"
-            {
-                let mut m = media_u.borrow_mut();
-                m.main_window_hold_guard = Some(h.app.hold());
-                m.main_window_hidden_for_share = true;
-            }
-            h.window.set_visible(false);
-            tick().await;
             pw.full_window_btn().emit_clicked();
             tick().await;
             let main_restored = h.window.is_visible();
             let pw_hidden = !pw.is_visible();
-            if !recent_order_ok || !chat_centered || !main_restored || !pw_hidden {
+            h.presenter_dock_btn.set_visible(false);
+            if !main_hidden_in_minimal
+                || !recent_order_ok
+                || !chat_centered
+                || !main_restored
+                || !pw_hidden
+            {
                 failures.push(format!(
-                    "R29.5: Minimal Presenter Companion failed (labels={labels:?}, chat_centered={chat_centered}, main_restored={main_restored}, pw_hidden={pw_hidden})"
+                    "R29.5: Minimal Presenter Companion failed (main_hidden={main_hidden_in_minimal}, labels={labels:?}, chat_centered={chat_centered}, main_restored={main_restored}, pw_hidden={pw_hidden})"
                 ));
             }
         } else {
@@ -402,6 +404,223 @@ pub(super) async fn run_rounds_29(
         {
             failures.push(format!(
                 "R29.6: external screen-share stop / auto-hide recovery failed (hidden={hidden_during_share}, pw_open={pw_open_during_share}, restored={main_restored}, pw_closed={pw_closed}, dock_hidden={dock_hidden}, cleared={share_cleared}, stop_cmd={got_stop_cmd})"
+            ));
+        }
+        h.leave_btn.emit_clicked();
+        tick().await;
+    }
+
+    // R29.7: Activating the Pre-Join camera preview with a high-res (1280x720) frame must NOT
+    // cause a UI layout jump (the preview card must keep its exact 430x242 natural & allocated size).
+    if crate::test_harness::ux_should_run("R29.7") {
+        *ran_cases += 1;
+        h.stack.set_visible_child_name("join");
+        h.prejoin_picture.set_paintable(gdk::Paintable::NONE);
+        h.prejoin_placeholder.set_visible(true);
+        tick().await;
+
+        let overlay = h
+            .prejoin_picture
+            .parent()
+            .expect("R29.7: prejoin_picture must be inside prejoin_overlay");
+        let (min_w_before, nat_w_before, _, _) = overlay.measure(gtk4::Orientation::Horizontal, -1);
+        let (min_h_before, nat_h_before, _, _) = overlay.measure(gtk4::Orientation::Vertical, -1);
+        let alloc_w_before = overlay.width();
+        let alloc_h_before = overlay.height();
+
+        let hd_pixels = vec![0x33u8; 1280 * 720 * 4];
+        let hd_tex: gdk::Paintable = gdk::MemoryTexture::new(
+            1280,
+            720,
+            gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from(&hd_pixels),
+            1280 * 4,
+        )
+        .upcast();
+        h.prejoin_picture.set_paintable(Some(&hd_tex));
+        h.prejoin_placeholder.set_visible(false);
+        tick().await;
+
+        let (min_w_after, nat_w_after, _, _) = overlay.measure(gtk4::Orientation::Horizontal, -1);
+        let (min_h_after, nat_h_after, _, _) = overlay.measure(gtk4::Orientation::Vertical, -1);
+        let alloc_w_after = overlay.width();
+        let alloc_h_after = overlay.height();
+
+        h.prejoin_picture.set_paintable(gdk::Paintable::NONE);
+        h.prejoin_placeholder.set_visible(true);
+        tick().await;
+
+        if nat_w_before != nat_w_after
+            || nat_h_before != nat_h_after
+            || min_w_before != min_w_after
+            || min_h_before != min_h_after
+            || alloc_w_before != alloc_w_after
+            || alloc_h_before != alloc_h_after
+            || alloc_w_after != 430
+            || alloc_h_after != 242
+        {
+            failures.push(format!(
+                "R29.7: Pre-Join camera activation caused layout jump (before: min={min_w_before}x{min_h_before} nat={nat_w_before}x{nat_h_before} alloc={alloc_w_before}x{alloc_h_before}, after: min={min_w_after}x{min_h_after} nat={nat_w_after}x{nat_h_after} alloc={alloc_w_after}x{alloc_h_after})"
+            ));
+        }
+    }
+
+    // R29.8: Gallery/Filmstrip paging works across ALL 5 view modes (Gallery, Speaker, TopStrip,
+    // SideBySide, Focus) with 19 remote cameras: renders pager controls, advances pages on click,
+    // updates SetRemoteVideoViewport visibility (pausing off-page streams), and clamps on removal.
+    if crate::test_harness::ux_should_run("R29.8") {
+        *ran_cases += 1;
+        let _ = ui_tx_u
+            .send(UiMsg::Conference(ConferenceEvent::StateChanged(
+                ConferenceState::Connected,
+            )))
+            .await;
+        tick().await;
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(128);
+        let mk_tex = || -> gdk::Paintable {
+            gdk::MemoryTexture::new(
+                2,
+                2,
+                gdk::MemoryFormat::R8g8b8a8,
+                &glib::Bytes::from(&[0u8; 16]),
+                8,
+            )
+            .upcast()
+        };
+        {
+            let mut m = media_u.borrow_mut();
+            m.webrtc_cmd_tx = Some(cmd_tx);
+            m.last_viewport_reports.clear();
+            m.pinned_ssrcs.clear();
+            m.stage_page = 0;
+            m.remote_tiles = (1..=19)
+                .map(|i| crate::state::RemoteTileData {
+                    ssrc: 9500 + i as u32,
+                    mid: Some(format!("cam_{i}")),
+                    label: format!("Participant {i:02}"),
+                    paintable: mk_tex(),
+                })
+                .collect();
+        }
+
+        fn find_pager_next_btn(root: &gtk4::Widget) -> Option<gtk4::Button> {
+            let next_tip = crate::i18n::tr("stage.next_page");
+            let mut stack = vec![root.clone()];
+            while let Some(w) = stack.pop() {
+                if let Ok(btn) = w.clone().downcast::<gtk4::Button>()
+                    && btn.tooltip_text().as_deref() == Some(next_tip.as_str())
+                {
+                    return Some(btn);
+                }
+                let mut child = w.first_child();
+                while let Some(c) = child {
+                    stack.push(c.clone());
+                    child = c.next_sibling();
+                }
+            }
+            None
+        }
+
+        let mut mode_errors = Vec::new();
+        for (mode, expected_p0_label, expected_p1_label) in [
+            (
+                crate::state::LayoutMode::Gallery,
+                "Participant 01",
+                "Participant 10",
+            ),
+            (
+                crate::state::LayoutMode::Speaker,
+                "Participant 02",
+                "Participant 08",
+            ),
+            (
+                crate::state::LayoutMode::TopStrip,
+                "Participant 02",
+                "Participant 08",
+            ),
+            (
+                crate::state::LayoutMode::SideBySide,
+                "Participant 02",
+                "Participant 07",
+            ),
+            (
+                crate::state::LayoutMode::Focus,
+                "Participant 01",
+                "Participant 02",
+            ),
+        ] {
+            {
+                let mut m = media_u.borrow_mut();
+                m.layout_mode = mode;
+                m.stage_page = 0;
+                m.last_viewport_reports.clear();
+            }
+            while cmd_rx.try_recv().is_ok() {}
+            rebuild_stage(
+                &h.stage_container,
+                &h.video_picture,
+                &h.local_preview_frame,
+                &media_u,
+                &h.layout_btn,
+            );
+            tick().await;
+            let mut p0_labels = Vec::new();
+            collect_all_labels(h.stage_container.upcast_ref(), &mut p0_labels);
+            let p0_ok = p0_labels.iter().any(|l| l == expected_p0_label)
+                && !p0_labels.iter().any(|l| l == expected_p1_label);
+            let next_btn = find_pager_next_btn(h.stage_container.upcast_ref());
+            if let Some(btn) = next_btn {
+                while cmd_rx.try_recv().is_ok() {}
+                btn.emit_clicked();
+                tick().await;
+                let mut p1_labels = Vec::new();
+                collect_all_labels(h.stage_container.upcast_ref(), &mut p1_labels);
+                let p1_ok = p1_labels.iter().any(|l| l == expected_p1_label);
+                let mut paused_any = false;
+                let mut activated_any = false;
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    if let conflux_core::WebRtcMediaCommand::SetRemoteVideoViewport {
+                        visible,
+                        ..
+                    } = cmd
+                    {
+                        if visible {
+                            activated_any = true;
+                        } else {
+                            paused_any = true;
+                        }
+                    }
+                }
+                if !p0_ok || !p1_ok || !paused_any || !activated_any {
+                    mode_errors.push(format!(
+                        "{mode:?}(p0_ok={p0_ok}, p1_ok={p1_ok}, paused={paused_any}, activated={activated_any})"
+                    ));
+                }
+            } else {
+                mode_errors.push(format!("{mode:?}(missing_pager_next_btn)"));
+            }
+        }
+
+        // Verify page clamps cleanly when tiles shrink back to 1
+        {
+            let mut m = media_u.borrow_mut();
+            m.layout_mode = crate::state::LayoutMode::Gallery;
+            m.stage_page = 5;
+            m.remote_tiles.truncate(1);
+        }
+        rebuild_stage(
+            &h.stage_container,
+            &h.video_picture,
+            &h.local_preview_frame,
+            &media_u,
+            &h.layout_btn,
+        );
+        tick().await;
+        let clamped_zero = media_u.borrow().stage_page == 0;
+
+        if !mode_errors.is_empty() || !clamped_zero {
+            failures.push(format!(
+                "R29.8: Stage paging failed (mode_errors={mode_errors:?}, clamped_zero={clamped_zero})"
             ));
         }
         h.leave_btn.emit_clicked();

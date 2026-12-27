@@ -36,7 +36,8 @@ cmd_up() {
     echo "[jitsi-ctl] Waiting for Jitsi web + Prosody + Jicofo + JVB to become ready ..."
     for i in $(seq 1 60); do
         if curl -sk --max-time 3 "https://localhost:${JITSI_PORT}/config.js" | grep -q "meet.jitsi" \
-           && curl -sf --max-time 3 "http://127.0.0.1:8085/about/health" >/dev/null 2>&1; then
+           && curl -sf --max-time 3 "http://127.0.0.1:8085/about/health" >/dev/null 2>&1 \
+           && docker logs conflux-jitsi-jicofo-1 2>&1 | grep -q "Added new videobridge"; then
             echo "[jitsi-ctl] Jitsi Meet stack is READY at https://localhost:${JITSI_PORT}!"
             return 0
         fi
@@ -75,12 +76,13 @@ cmd_test() {
         CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
         cargo test -p conflux-core --test live_jitsi_av -- --ignored --nocapture
     )
+    local ui_url="https://localhost:${JITSI_PORT}/${room}-ui"
     echo ""
-    echo "=== [JITSI GTK4 UI LIVE] Running real headless GTK4 desktop binary against ${url} ==="
+    echo "=== [JITSI GTK4 UI LIVE] Running real headless GTK4 desktop binary against ${ui_url} ==="
     (
         cd "$REPO_ROOT"
         SSL_CERT_FILE="$CERTS_DIR/ca.crt" \
-        CONFLUX_LIVE_JITSI_URL="$url" \
+        CONFLUX_LIVE_JITSI_URL="$ui_url" \
         CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
         cargo test -p conflux-ui --test ui_e2e headless_gtk4_ui_live_jitsi_e2e -- --ignored --nocapture
     )

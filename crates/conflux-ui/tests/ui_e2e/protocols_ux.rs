@@ -35,17 +35,31 @@ fn headless_gtk4_ui_live_jitsi_e2e() {
         peer.join(&url_peer, "Remote Jitsi Peer")
             .await
             .expect("Remote Jitsi peer join");
+        let join_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let mut peer_connected = false;
+        while tokio::time::Instant::now() < join_deadline {
+            match tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await {
+                Ok(Ok(ConferenceEvent::StateChanged(conflux_core::ConferenceState::Connected))) => {
+                    peer_connected = true;
+                    break;
+                }
+                Ok(Ok(ConferenceEvent::StateChanged(conflux_core::ConferenceState::Failed(
+                    reason,
+                )))) => {
+                    panic!("Remote Jitsi peer failed before MUC join: {reason}");
+                }
+                _ => {}
+            }
+        }
+        assert!(peer_connected, "Remote Jitsi peer did not reach Connected");
         let bridge = peer
             .start_webrtc_media()
             .await
             .expect("peer start_webrtc_media")
             .expect("peer media bridge");
-        let _ = bridge
-            .cmd_tx
-            .send(WebRtcMediaCommand::SetMicMuted(false))
-            .await;
-        let _ = bridge
-            .cmd_tx
+        let cmd_tx = bridge.cmd_tx;
+        let _ = cmd_tx.send(WebRtcMediaCommand::SetMicMuted(false)).await;
+        let _ = cmd_tx
             .send(WebRtcMediaCommand::SetCameraActive {
                 active: true,
                 width: 640,
@@ -73,7 +87,7 @@ fn headless_gtk4_ui_live_jitsi_e2e() {
                     }
                 }
                 Ok(sample) = inbound.recv() => {
-                    if !sample.ended {
+                    if sample.as_media().is_some() {
                         match sample.kind {
                             conflux_media::webrtc::WebRtcMediaKind::Audio
                             | conflux_media::webrtc::WebRtcMediaKind::ScreenAudio => {
@@ -89,6 +103,8 @@ fn headless_gtk4_ui_live_jitsi_e2e() {
             }
         }
         producer.stop();
+        let _ = cmd_tx.send(WebRtcMediaCommand::Close).await;
+        drop(cmd_tx);
         let _ = peer.leave().await;
         (rx_audio_pkts, rx_video_frames, got_gtk_chat)
     });
@@ -182,12 +198,9 @@ fn headless_gtk4_ui_live_matrix_e2e() {
             .await
             .expect("peer start_webrtc_media")
             .expect("peer media bridge");
-        let _ = bridge
-            .cmd_tx
-            .send(WebRtcMediaCommand::SetMicMuted(false))
-            .await;
-        let _ = bridge
-            .cmd_tx
+        let cmd_tx = bridge.cmd_tx;
+        let _ = cmd_tx.send(WebRtcMediaCommand::SetMicMuted(false)).await;
+        let _ = cmd_tx
             .send(WebRtcMediaCommand::SetCameraActive {
                 active: true,
                 width: 640,
@@ -215,7 +228,7 @@ fn headless_gtk4_ui_live_matrix_e2e() {
                     }
                 }
                 Ok(sample) = inbound.recv() => {
-                    if !sample.ended {
+                    if sample.as_media().is_some() {
                         match sample.kind {
                             conflux_media::webrtc::WebRtcMediaKind::Audio
                             | conflux_media::webrtc::WebRtcMediaKind::ScreenAudio => {
@@ -231,6 +244,8 @@ fn headless_gtk4_ui_live_matrix_e2e() {
             }
         }
         producer.stop();
+        let _ = cmd_tx.send(WebRtcMediaCommand::Close).await;
+        drop(cmd_tx);
         let _ = peer.leave().await;
         (rx_audio_pkts, rx_video_frames, got_gtk_chat)
     });

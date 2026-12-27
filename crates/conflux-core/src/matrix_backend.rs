@@ -11,18 +11,16 @@
 use crate::livekit_session::LiveKitSession;
 use crate::protocol::{
     BackendProbeReport, Capabilities, ConferenceChatMessage, ConferenceEvent,
-    ConferenceMediaBridge, ConferenceParticipant, ConferencePoll, ConferenceRole, ConferenceState,
-    CoreError, CoreResult, MeetingBackend, MeetingProvider, ModeratorController, PollController,
-    PollOption, ScreenAudioMode, WebRtcMediaCommand,
+    ConferenceParticipant, ConferencePoll, ConferenceRole, ConferenceState, CoreError, CoreResult,
+    MeetingBackend, MeetingProvider, ModeratorController, PollController, PollOption,
 };
 use async_trait::async_trait;
-use conflux_livekit::LiveKitEvent;
 use conflux_matrix::{
     MatrixCallUrl, MatrixClient, MatrixEvent, MatrixParticipant, MatrixPoll, MatrixState,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast};
 use tracing::{info, warn};
 
 pub fn matrix_capabilities() -> Capabilities {
@@ -180,6 +178,7 @@ pub struct MatrixBackend {
     bridge_task: tokio::task::JoinHandle<()>,
     session: Arc<Mutex<Option<Arc<LiveKitSession>>>>,
     media_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    publish_only: std::sync::atomic::AtomicBool,
 }
 
 impl MatrixBackend {
@@ -269,6 +268,7 @@ impl MatrixBackend {
             bridge_task,
             session: Arc::new(Mutex::new(None)),
             media_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            publish_only: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -349,14 +349,22 @@ impl MeetingBackend for MatrixBackend {
 
         // Connect shared LiveKitSession using the signed SFU JWT obtained via Matrix OpenID -> lk-jwt-service
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        let lk_session = match LiveKitSession::connect(&grant.url, &grant.jwt, bind_addr).await {
-            Ok(s) => Arc::new(s),
-            Err(e) => {
-                // Prevent leaving an active Matrix room + /sync loop behind on LiveKit connect error.
-                let _ = self.client.leave().await;
-                return Err(e);
-            }
+        let sub_mode = if self.publish_only.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::livekit_session::LiveKitSubscribeMode::PublishOnly
+        } else {
+            crate::livekit_session::LiveKitSubscribeMode::Auto
         };
+        let lk_session =
+            match LiveKitSession::connect_with_mode(&grant.url, &grant.jwt, bind_addr, sub_mode)
+                .await
+            {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    // Prevent leaving an active Matrix room + /sync loop behind on LiveKit connect error.
+                    let _ = self.client.leave().await;
+                    return Err(e);
+                }
+            };
         // MatrixRTC `lk-jwt-service` intentionally omits `CanUpdateOwnMetadata` (display names
         // are carried via Matrix `m.room.member`), so do not issue `UpdateParticipantMetadata`.
         if let Some(old) = self.session.lock().await.replace(lk_session) {
@@ -438,278 +446,63 @@ impl MeetingBackend for MatrixBackend {
             .map_err(|e| CoreError::Protocol(e.to_string()))
     }
 
-    async fn start_webrtc_media(&self) -> CoreResult<Option<ConferenceMediaBridge>> {
+    fn set_webrtc_media_mode(&self, mode: crate::protocol::WebRtcMediaMode) {
+        self.publish_only.store(
+            mode == crate::protocol::WebRtcMediaMode::PublishOnly,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    async fn start_webrtc_media_with_mode(
+        &self,
+        _mode: crate::protocol::WebRtcMediaMode,
+    ) -> CoreResult<crate::protocol::WebRtcBridgeStatus> {
         let Some(session) = self.session.lock().await.clone() else {
-            return Ok(None);
+            return Ok(crate::protocol::WebRtcBridgeStatus::PendingMetadata);
         };
         self.abort_media_tasks();
-        let mut lk_events = session.client.subscribe();
-        let mut lk_events_recovery = session.client.subscribe();
+        let lk_events = session.client.subscribe();
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
         let _ = session
             .publish_audio_and_video("", cam_w as u32, cam_h as u32, bind_addr)
             .await?;
-        let outbound_tx = session.publisher_outbound_tx().await.ok_or_else(|| {
-            CoreError::Media("MatrixRTC LiveKit publisher outbound_tx missing".into())
-        })?;
-        let inbound_rx = session.subscribe_inbound_media();
-        let keyframe_requested = session.keyframe_flag();
-        let screen_keyframe_requested = session.screen_keyframe_flag();
-        let quality = session.quality();
-        let negotiated_video_codec = session.negotiated_video_codec_rx();
-        let negotiated_simulcast_rids = session.negotiated_simulcast_rids_rx();
-        let sfu_subscribed_simulcast_mask = session.sfu_subscribed_mask();
-        let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
 
-        let lk_events_tx = self.events_tx.clone();
-        let lk_cmd_tx = cmd_tx.downgrade();
-        let session_for_ev = Arc::downgrade(&session);
-        let speakers_task = tokio::spawn(async move {
-            loop {
-                match lk_events.recv().await {
-                    Ok(LiveKitEvent::SpeakersChanged(s)) => {
-                        let resolved = if let Some(sess) = session_for_ev.upgrade() {
-                            let mut out = Vec::with_capacity(s.len());
-                            for (sid, lvl) in s {
-                                let raw = sess.resolve_speaker_key(&sid).await;
-                                out.push((normalize_matrix_speaker_key(&raw), lvl));
-                            }
-                            out
-                        } else {
-                            s
-                        };
-                        let _ = speakers_tx.send(resolved);
-                    }
-                    Ok(LiveKitEvent::TrackMuted { sid, muted }) => {
-                        if let Some(sess) = session_for_ev.upgrade() {
-                            if sess.is_local_audio_sid(&sid).await {
-                                let _ = lk_events_tx.send(ConferenceEvent::LocalAudioMuted(muted));
-                            } else if muted && sess.is_local_screen_sid(&sid).await {
-                                if let Some(tx) = lk_cmd_tx.upgrade() {
-                                    let _ = tx
-                                        .send(WebRtcMediaCommand::SetScreenShareActive {
-                                            active: false,
-                                            width: 0,
-                                            height: 0,
-                                            has_audio: false,
-                                        })
-                                        .await;
-                                }
-                                let _ = lk_events_tx.send(ConferenceEvent::ScreenShareStopped {
-                                    presenter_id: String::new(),
-                                });
-                            }
-                        }
-                    }
-                    Ok(LiveKitEvent::TrackUnpublished { sid }) => {
-                        if let Some(sess) = session_for_ev.upgrade()
-                            && sess.is_local_screen_sid(&sid).await
-                        {
-                            sess.clear_cached_screenshare().await;
-                            if let Some(tx) = lk_cmd_tx.upgrade() {
-                                let _ = tx
-                                    .send(WebRtcMediaCommand::SetScreenShareActive {
-                                        active: false,
-                                        width: 0,
-                                        height: 0,
-                                        has_audio: false,
-                                    })
-                                    .await;
-                            }
-                            let _ = lk_events_tx.send(ConferenceEvent::ScreenShareStopped {
-                                presenter_id: String::new(),
-                            });
-                        }
-                    }
-                    Ok(LiveKitEvent::Reconnecting { attempt }) => {
-                        let _ = lk_events_tx.send(ConferenceEvent::Error(format!(
-                            "Reconnecting MatrixRTC LiveKit (attempt {attempt})…"
-                        )));
-                    }
-                    Ok(LiveKitEvent::Disconnected { reason }) => {
-                        let _ = lk_events_tx.send(ConferenceEvent::StateChanged(
-                            ConferenceState::Failed(format!(
-                                "MatrixRTC LiveKit media disconnected: {reason}"
-                            )),
-                        ));
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                    _ => {}
-                }
+        struct MatrixLiveKitHooks {
+            session_slot: Arc<Mutex<Option<Arc<LiveKitSession>>>>,
+        }
+        #[async_trait]
+        impl crate::livekit_session::bridge::LiveKitBridgeHooks for MatrixLiveKitHooks {
+            fn label(&self) -> &'static str {
+                "MatrixRTC LiveKit"
             }
-        });
-
-        let session_ctrl = Arc::clone(&session);
-        let session_slot_ctrl = Arc::clone(&self.session);
-        let events_for_recovery = self.events_tx.clone();
-        let ctrl_task = tokio::spawn(async move {
-            let mut sharing_active = false;
-            let mut sharing_audio_active = false;
-            let mut backoff = crate::resilience::ReconnectBackoff::new(1, 6);
-            let mut watchdog = tokio::time::interval(std::time::Duration::from_secs(2));
-            watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            watchdog.tick().await;
-            loop {
-                tokio::select! {
-                    maybe_cmd = cmd_rx.recv() => {
-                        let Some(cmd) = maybe_cmd else {
-                            break;
-                        };
-                        match cmd {
-                            WebRtcMediaCommand::SetMicMuted(muted) => {
-                                session_ctrl.set_mic_muted(muted).await;
-                            }
-                            WebRtcMediaCommand::SetCameraActive { active, .. } => {
-                                session_ctrl.set_camera_active(active).await;
-                            }
-                            WebRtcMediaCommand::SetScreenShareActive {
-                                active,
-                                width,
-                                height,
-                                has_audio,
-                            } => {
-                                if active {
-                                    if !sharing_active {
-                                        match session_ctrl
-                                            .publish_screenshare_on_existing_publisher(
-                                                "screenshare",
-                                                width.max(1280),
-                                                height.max(720),
-                                            )
-                                            .await
-                                        {
-                                            Ok(_) => sharing_active = true,
-                                            Err(e) => {
-                                                tracing::warn!(error = %e, "Failed to publish MatrixRTC ScreenShare track");
-                                                let _ = events_for_recovery.send(
-                                                    ConferenceEvent::ScreenShareFailed {
-                                                        reason: e.to_string(),
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    }
-                                    if has_audio {
-                                        if !sharing_audio_active
-                                            && session_ctrl
-                                                .publish_screenshare_audio_on_existing_publisher(
-                                                    "screenshare_audio",
-                                                )
-                                                .await
-                                                .is_ok()
-                                        {
-                                            sharing_audio_active = true;
-                                        }
-                                    } else if sharing_audio_active {
-                                        session_ctrl.stop_screenshare_audio().await;
-                                        sharing_audio_active = false;
-                                    }
-                                } else {
-                                    if sharing_active {
-                                        session_ctrl.stop_screenshare_video().await;
-                                        session_ctrl.mark_screenshare_stopped().await;
-                                        sharing_active = false;
-                                    }
-                                    if sharing_audio_active {
-                                        session_ctrl.stop_screenshare_audio().await;
-                                        sharing_audio_active = false;
-                                    }
-                                }
-                            }
-                            WebRtcMediaCommand::SetRemoteVideoViewport {
-                                mid,
-                                width,
-                                height,
-                                visible,
-                                priority,
-                            } => {
-                                let _ = session_ctrl
-                                    .set_remote_video_viewport(&mid, width, height, visible, priority)
-                                    .await;
-                            }
-                            WebRtcMediaCommand::Close => {
-                                session_ctrl.close().await;
-                                *session_slot_ctrl.lock().await = None;
-                                break;
-                            }
-                        }
-                    }
-                    ev = lk_events_recovery.recv() => {
-                        if let Ok(LiveKitEvent::Reconnected { full_rejoin }) = ev {
-                            if full_rejoin
-                                || session_ctrl
-                                    .publisher_needs_recovery_after_ws_reconnect()
-                                    .await
-                            {
-                                let _ = events_for_recovery.send(ConferenceEvent::Error(
-                                    "Connection dropped — reconnecting MatrixRTC media…".into(),
-                                ));
-                                if session_ctrl
-                                    .rebuild_publisher_media("MatrixRTC LiveKit WS reconnected")
-                                    .await
-                                    .is_ok()
-                                {
-                                    backoff.record_success();
-                                    let _ = events_for_recovery.send(
-                                        ConferenceEvent::StateChanged(ConferenceState::Connected),
-                                    );
-                                } else {
-                                    backoff.record_failure();
-                                }
-                            } else {
-                                session_ctrl.request_keyframes().await;
-                                let _ = events_for_recovery.send(
-                                    ConferenceEvent::StateChanged(ConferenceState::Connected),
-                                );
-                            }
-                        }
-                    }
-                    _ = watchdog.tick() => {
-                        if !backoff.is_ready() {
-                            continue;
-                        }
-                        if let crate::resilience::MediaHealthDecision::NeedRebuild { reason } =
-                            session_ctrl.publisher_health_decision().await
-                        {
-                            let _ = events_for_recovery.send(ConferenceEvent::Error(
-                                "Connection dropped — reconnecting MatrixRTC media…".into(),
-                            ));
-                            if session_ctrl.rebuild_publisher_media(reason).await.is_ok() {
-                                backoff.record_success();
-                                let _ = events_for_recovery.send(ConferenceEvent::StateChanged(
-                                    ConferenceState::Connected,
-                                ));
-                            } else {
-                                backoff.record_failure();
-                            }
-                        }
-                    }
-                }
+            fn normalize_speaker_key(&self, raw: String) -> String {
+                normalize_matrix_speaker_key(&raw)
             }
-        });
-
-        if let Ok(mut tasks) = self.media_tasks.lock() {
-            tasks.push(speakers_task);
-            tasks.push(ctrl_task);
+            fn disconnect_is_fatal(&self) -> bool {
+                true
+            }
+            async fn on_bridge_closed(&self) {
+                *self.session_slot.lock().await = None;
+            }
         }
 
-        Ok(Some(ConferenceMediaBridge {
-            outbound_tx,
-            inbound_rx,
-            speakers_rx,
-            cmd_tx,
-            keyframe_requested,
-            screen_keyframe_requested,
-            quality,
-            negotiated_video_codec,
-            negotiated_simulcast_rids,
-            sfu_subscribed_simulcast_mask,
-            screen_audio_mode: ScreenAudioMode::DedicatedTrack,
-            e2ee: session.e2ee(),
-        }))
+        let (bridge, handles) = crate::livekit_session::bridge::spawn_livekit_media_bridge(
+            crate::livekit_session::bridge::LiveKitBridgeConfig {
+                session,
+                lk_events,
+                events_tx: self.events_tx.clone(),
+                hooks: MatrixLiveKitHooks {
+                    session_slot: Arc::clone(&self.session),
+                },
+            },
+        )
+        .await?;
+
+        if let Ok(mut tasks) = self.media_tasks.lock() {
+            tasks.extend(handles);
+        }
+        Ok(crate::protocol::WebRtcBridgeStatus::Ready(bridge))
     }
 }
 
@@ -743,6 +536,7 @@ fn normalize_matrix_speaker_key(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::WebRtcMediaCommand;
     use conflux_livekit::{LiveKitMockConfig, start_livekit_mock_server};
     use std::time::Duration;
 

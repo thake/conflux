@@ -98,16 +98,19 @@ impl TestPeer {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
-                if sample.ended {
+                if sample.is_ended() {
                     let key = sample.label.unwrap_or(sample.mid);
                     ended_bg.lock().await.push(key);
                     continue;
                 }
+                let Some((codec, data, _)) = sample.as_media() else {
+                    continue;
+                };
                 match sample.kind {
                     WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => {
                         let mut g = rx_a.lock().await;
                         if g.len() < 400 {
-                            g.push(sample.data.to_vec());
+                            g.push(data.to_vec());
                         }
                     }
                     WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
@@ -118,9 +121,9 @@ impl TestPeer {
                         let mut g = rx_v.lock().await;
                         let entry = g
                             .entry(key)
-                            .or_insert_with(|| (sample.codec.clone(), Vec::new()));
+                            .or_insert_with(|| (codec.to_string(), Vec::new()));
                         if entry.1.len() < 120 {
-                            entry.1.push(sample.data.to_vec());
+                            entry.1.push(data.to_vec());
                         }
                     }
                 }

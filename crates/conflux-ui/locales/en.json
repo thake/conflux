@@ -238,5 +238,8 @@
   "presenter.expand_tooltip": "Switch between minimal floating strip and large 2nd-monitor gallery view",
   "chat.everyone": "Everyone (Public)",
   "presenter.full_window": "Full Window",
-  "presenter.full_window_tooltip": "Return to full meeting window (2nd monitor view)"
+  "presenter.full_window_tooltip": "Return to full meeting window (2nd monitor view)",
+  "stage.prev_page": "Previous page",
+  "stage.next_page": "Next page",
+  "stage.page_of": "Page {current} / {total}"
 }

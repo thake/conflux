@@ -176,7 +176,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(s1.data, vec![1, 2, 3]);
+        assert_eq!(s1.data.as_ref(), &[1, 2, 3]);
 
         // Hot-swap to new peer sink transparently!
         pump.swap_sink(Some(tx2));
@@ -190,7 +190,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(s2.data, vec![4, 5, 6]);
+        assert_eq!(s2.data.as_ref(), &[4, 5, 6]);
         pump.abort();
     }
 

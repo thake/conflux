@@ -224,7 +224,7 @@ async fn live_matrix_rtc_element_call_signaling_and_livekit_sfu_suite() {
     let brvm = Arc::clone(&bob_rx_video_by_mid);
     let tb_media = tokio::spawn(async move {
         while let Ok(sample) = bridge_b.inbound_rx.recv().await {
-            if !sample.ended {
+            if sample.as_media().is_some() {
                 match sample.kind {
                     WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => {
                         bra.fetch_add(1, Ordering::Relaxed);

@@ -122,13 +122,18 @@ impl MeetingBackend for JitsiBackend {
             .map_err(|e| CoreError::Protocol(e.to_string()))
     }
 
-    async fn start_webrtc_media(&self) -> CoreResult<Option<ConferenceMediaBridge>> {
+    async fn start_webrtc_media_with_mode(
+        &self,
+        mode: crate::protocol::WebRtcMediaMode,
+    ) -> CoreResult<crate::protocol::WebRtcBridgeStatus> {
+        let publish_only = mode == crate::protocol::WebRtcMediaMode::PublishOnly;
         self.abort_media_tasks();
         let _ = self.active_peer.lock().await.take();
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let (inbound_tx, inbound_rx) = broadcast::channel::<WebRtcInboundSample>(256);
         let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(16);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
+        let (cmd_tx, mut cmd_rx) =
+            mpsc::channel::<WebRtcMediaCommand>(crate::protocol::WEBRTC_CMD_CHANNEL_CAPACITY);
         let (codec_tx, codec_rx) = tokio::sync::watch::channel(VideoCodec::Vp8);
         let (sim_tx, sim_rx) = tokio::sync::watch::channel(Vec::<String>::new());
         let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
@@ -188,6 +193,7 @@ impl MeetingBackend for JitsiBackend {
             sim_tx,
             simulcast_rids,
             e2ee: e2ee.clone(),
+            publish_only,
         };
 
         // Pre-allocate `JITSI_LOCAL_SCREEN_MID` as `a=inactive` from the very first offer so its
@@ -353,6 +359,7 @@ impl MeetingBackend for JitsiBackend {
         });
 
         let client_ctrl = self.client.clone();
+        let events_tx_ctrl = self.events_tx.clone();
         let active_peer_ctrl = Arc::clone(&self.active_peer);
         let ctrl_task = tokio::spawn(async move {
             let mut close_tx = Some(close_tx);
@@ -371,82 +378,117 @@ impl MeetingBackend for JitsiBackend {
                             .await;
                     }
                     WebRtcMediaCommand::SetScreenShareActive { active, .. } => {
-                        screen_active = active;
-                        let _ = client_ctrl
-                            .set_video_muted(!(cam_active || screen_active))
-                            .await;
                         let base_opt = base_offer_ctrl.lock().await.clone();
-                        if let Some(base) = base_opt {
-                            if active {
-                                let tracks_snap = remote_tracks_ctrl.lock().await.clone();
-                                let reoffer_sdp = jingle_to_unified_plan_sdp_full(
-                                    &base,
-                                    &tracks_snap,
-                                    &simulcast_rids_ctrl,
-                                    Some(true),
+                        if active {
+                            let Some(base) = base_opt else {
+                                warn!(
+                                    "Cannot start Jitsi screen share before Jingle session-initiate"
                                 );
-                                let ans_res =
-                                    if let Some(peer) = active_peer_ctrl.lock().await.as_ref() {
-                                        peer.handle.accept_reoffer(reoffer_sdp).await
-                                    } else {
-                                        Err(conflux_media::MediaError::Pipeline(
-                                            "No active Jitsi WebRTC peer".into(),
-                                        ))
-                                    };
-                                match ans_res {
-                                    Ok(ans_sdp) => {
-                                        let (ssrcs, groups) = extract_sdp_section_ssrcs(
-                                            &ans_sdp,
-                                            JITSI_LOCAL_SCREEN_MID,
+                                let _ = events_tx_ctrl.send(ConferenceEvent::ScreenShareFailed {
+                                    reason: "Jitsi media session is not ready yet".into(),
+                                });
+                                continue;
+                            };
+                            let tracks_snap = remote_tracks_ctrl.lock().await.clone();
+                            let reoffer_sdp = jingle_to_unified_plan_sdp_full(
+                                &base,
+                                &tracks_snap,
+                                &simulcast_rids_ctrl,
+                                Some(true),
+                            );
+                            let ans_res = if let Some(peer) = active_peer_ctrl.lock().await.as_ref()
+                            {
+                                peer.handle.accept_reoffer(reoffer_sdp).await
+                            } else {
+                                Err(conflux_media::MediaError::Pipeline(
+                                    "No active Jitsi WebRTC peer".into(),
+                                ))
+                            };
+                            match ans_res {
+                                Ok(ans_sdp) => {
+                                    let (ssrcs, groups) =
+                                        extract_sdp_section_ssrcs(&ans_sdp, JITSI_LOCAL_SCREEN_MID);
+                                    if ssrcs.is_empty() {
+                                        warn!(
+                                            "Jitsi screen share reoffer answer produced no SSRCs"
                                         );
-                                        if !ssrcs.is_empty() {
-                                            let our_jid = client_ctrl.local_jid().await;
-                                            let ep_id = base
-                                                .to
-                                                .rsplit('/')
-                                                .next()
-                                                .filter(|s| !s.is_empty())
-                                                .unwrap_or("local");
-                                            let source_name = format!("{ep_id}-v1");
-                                            let iq_id = format!(
-                                                "src-add-{}",
-                                                uuid::Uuid::new_v4().simple()
-                                            );
-                                            let msid = format!("{ep_id}-screen screen0");
-                                            let xml = build_jingle_source_stanza(
-                                                "source-add",
-                                                &iq_id,
-                                                &base,
-                                                &our_jid,
-                                                &ssrcs,
-                                                &groups,
-                                                Some(&msid),
-                                                Some(&source_name),
-                                                Some("desktop"),
-                                            );
+                                        let _ = events_tx_ctrl.send(
+                                            ConferenceEvent::ScreenShareFailed {
+                                                reason: "Jitsi screen share negotiated no SSRCs"
+                                                    .into(),
+                                            },
+                                        );
+                                        continue;
+                                    }
+                                    let our_jid = client_ctrl.local_jid().await;
+                                    let ep_id = base
+                                        .to
+                                        .rsplit('/')
+                                        .next()
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("local");
+                                    let source_name = format!("{ep_id}-v1");
+                                    let iq_id =
+                                        format!("src-add-{}", uuid::Uuid::new_v4().simple());
+                                    let msid = format!("{ep_id}-screen screen0");
+                                    let xml = build_jingle_source_stanza(
+                                        "source-add",
+                                        &iq_id,
+                                        &base,
+                                        &our_jid,
+                                        &ssrcs,
+                                        &groups,
+                                        Some(&msid),
+                                        Some(&source_name),
+                                        Some("desktop"),
+                                    );
+                                    match client_ctrl.send_jingle_xml(xml).await {
+                                        Ok(()) => {
+                                            screen_active = true;
+                                            let _ = client_ctrl
+                                                .set_video_muted(!(cam_active || screen_active))
+                                                .await;
                                             *local_screen_ctrl.lock().await =
                                                 Some((true, ssrcs.clone(), groups));
-                                            if let Err(e) = client_ctrl.send_jingle_xml(xml).await {
-                                                warn!(
-                                                    error = %e,
-                                                    "Failed to send Jitsi screen share source-add IQ"
-                                                );
-                                            } else {
-                                                info!(
-                                                    ssrc_count = ssrcs.len(),
-                                                    "Advertised simultaneous Jitsi screen share track via Jingle source-add"
-                                                );
-                                            }
+                                            info!(
+                                                ssrc_count = ssrcs.len(),
+                                                "Advertised simultaneous Jitsi screen share track via Jingle source-add"
+                                            );
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                error = %e,
+                                                "Failed to send Jitsi screen share source-add IQ"
+                                            );
+                                            let _ = events_tx_ctrl.send(
+                                                ConferenceEvent::ScreenShareFailed {
+                                                    reason: format!(
+                                                        "Jitsi screen share source-add failed: {e}"
+                                                    ),
+                                                },
+                                            );
                                         }
                                     }
-                                    Err(e) => {
-                                        warn!(
-                                            error = %e,
-                                            "Failed to negotiate secondary Jitsi screen share m-section"
-                                        );
-                                    }
                                 }
-                            } else {
+                                Err(e) => {
+                                    warn!(
+                                        error = %e,
+                                        "Failed to negotiate secondary Jitsi screen share m-section"
+                                    );
+                                    let _ =
+                                        events_tx_ctrl.send(ConferenceEvent::ScreenShareFailed {
+                                            reason: format!(
+                                                "Jitsi screen share negotiation failed: {e}"
+                                            ),
+                                        });
+                                }
+                            }
+                        } else {
+                            screen_active = false;
+                            let _ = client_ctrl
+                                .set_video_muted(!(cam_active || screen_active))
+                                .await;
+                            if let Some(base) = base_opt {
                                 let prev = {
                                     let mut guard = local_screen_ctrl.lock().await;
                                     match guard.take() {
@@ -536,15 +578,30 @@ impl MeetingBackend for JitsiBackend {
                             })
                             .collect();
                         drop(owner_map);
+                        let (default_h, last_n) = if publish_only { (0, 0) } else { (720, 12) };
                         let msg_str =
-                            build_colibri_receiver_constraints(&entries, 720, 12).to_string();
-                        let sent_over_ws =
-                            if let Some(ws_tx) = colibri_tx_ctrl.lock().await.as_ref() {
-                                let _ = ws_tx.try_send(msg_str.clone());
-                                true
+                            build_colibri_receiver_constraints(&entries, default_h, last_n)
+                                .to_string();
+                        let sent_over_ws = {
+                            let mut ws_slot = colibri_tx_ctrl.lock().await;
+                            if let Some(ws_tx) = ws_slot.as_ref() {
+                                match ws_tx.try_send(msg_str.clone()) {
+                                    Ok(()) => true,
+                                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                        warn!(
+                                            "Jitsi Colibri WS send queue full; dropping stale ReceiverVideoConstraints"
+                                        );
+                                        true
+                                    }
+                                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                        *ws_slot = None;
+                                        false
+                                    }
+                                }
                             } else {
                                 false
-                            };
+                            }
+                        };
                         if !sent_over_ws && let Some(peer) = active_peer_ctrl.lock().await.as_ref()
                         {
                             let _ = peer
@@ -554,16 +611,18 @@ impl MeetingBackend for JitsiBackend {
                         }
                     }
                     WebRtcMediaCommand::Close => {
-                        let _ = sink_tx_ctrl.send(None);
-                        *colibri_tx_ctrl.lock().await = None;
-                        let _ = colibri_task_ctrl.lock().await.take();
-                        let _ = active_peer_ctrl.lock().await.take();
-                        if let Some(tx) = close_tx.take() {
-                            let _ = tx.send(());
-                        }
                         break;
                     }
                 }
+            }
+            // Unified teardown on BOTH explicit `WebRtcMediaCommand::Close` and dropped `cmd_tx`
+            // so `active_peer` / Colibri WS are always released even if `try_send(Close)` hit Full.
+            let _ = sink_tx_ctrl.send(None);
+            *colibri_tx_ctrl.lock().await = None;
+            let _ = colibri_task_ctrl.lock().await.take();
+            let _ = active_peer_ctrl.lock().await.take();
+            if let Some(tx) = close_tx.take() {
+                let _ = tx.send(());
             }
         });
 
@@ -572,19 +631,21 @@ impl MeetingBackend for JitsiBackend {
             tasks.push(ctrl_task);
         }
 
-        Ok(Some(ConferenceMediaBridge {
-            outbound_tx,
-            inbound_rx,
-            speakers_rx,
-            cmd_tx,
-            keyframe_requested,
-            screen_keyframe_requested,
-            quality,
-            negotiated_video_codec: codec_rx,
-            negotiated_simulcast_rids: sim_rx,
-            sfu_subscribed_simulcast_mask,
-            screen_audio_mode: ScreenAudioMode::MixIntoMainAudio,
-            e2ee,
-        }))
+        Ok(crate::protocol::WebRtcBridgeStatus::Ready(
+            ConferenceMediaBridge {
+                outbound_tx,
+                inbound_rx,
+                speakers_rx,
+                cmd_tx,
+                keyframe_requested,
+                screen_keyframe_requested,
+                quality,
+                negotiated_video_codec: codec_rx,
+                negotiated_simulcast_rids: sim_rx,
+                sfu_subscribed_simulcast_mask,
+                screen_audio_mode: ScreenAudioMode::MixIntoMainAudio,
+                e2ee,
+            },
+        ))
     }
 }

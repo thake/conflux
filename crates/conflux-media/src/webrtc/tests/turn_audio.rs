@@ -128,10 +128,11 @@ async fn webrtc_h264_hw_or_sw_loopback_decodes_non_black_frames() {
         if let Ok(Some(sample)) =
             tokio::time::timeout(Duration::from_millis(150), handle_b.inbound_rx.recv()).await
             && sample.kind == WebRtcMediaKind::Video
+            && let Some((codec, data, _)) = sample.as_media()
         {
-            assert_eq!(sample.codec, "H264");
+            assert_eq!(codec, "H264");
             h264_samples += 1;
-            let mut buf = gst::Buffer::from_slice(sample.data);
+            let mut buf = gst::Buffer::from_slice(Arc::clone(data));
             if let Some(b) = buf.get_mut() {
                 b.set_pts(gst::ClockTime::from_mseconds(pts));
                 pts += 66;
@@ -360,9 +361,10 @@ async fn webrtc_dedicated_screen_audio_track_transports_over_dtls_srtp() {
             tokio::time::timeout(Duration::from_millis(200), handle_b.inbound_rx.recv()).await
             && sample.kind == WebRtcMediaKind::Audio
             && sample.mid == sa_mid
+            && let Some((codec, data, _)) = sample.as_media()
         {
-            assert_eq!(sample.codec, "Opus");
-            assert!(!sample.data.is_empty());
+            assert_eq!(codec, "Opus");
+            assert!(!data.is_empty());
             received_on_sa_mid += 1;
         }
     }

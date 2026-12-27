@@ -72,11 +72,13 @@ verify-live:
 	./docker/verify-live.sh "$(PROTO)"
 
 install:
-	cargo build --release -p conflux-ui
+	cargo build --release -p conflux-ui -p conflux-cli
 	mkdir -p ~/.local/bin
 	cp target/release/conflux ~/.local/bin/conflux.new
 	mv -f ~/.local/bin/conflux.new ~/.local/bin/conflux
-	ls -lh ~/.local/bin/conflux
+	cp target/release/conflux-cli ~/.local/bin/conflux-cli.new
+	mv -f ~/.local/bin/conflux-cli.new ~/.local/bin/conflux-cli
+	ls -lh ~/.local/bin/conflux ~/.local/bin/conflux-cli
 
 privacy-scan:
 	@if git diff HEAD -- . ':!Makefile' ':!justfile' | grep -E '^\+' | grep -v '^\+\+\+' | grep -iE "justice\.nsw\.gov|video\.nrw\.de|989890001|Tla\.N04VLX3odSANhwXrSA|dc2plvcse|dc1plvcse|45pjXWHLm|150\.5\.28|93\.184\.139|local.?record|record_meeting|start_recording"; then \

@@ -617,7 +617,7 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
                     let mut m = w.media.borrow_mut();
                     m.unread_chat_count = 2;
                     m.active_speaker_name = Some("Anna Weber".into());
-                    m.record_recent_speaker("Anna Weber");
+                    m.record_recent_speakers(&["Anna Weber"]);
                 }
                 pw.show(&w.media);
                 wait_frame().await;

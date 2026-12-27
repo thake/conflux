@@ -756,7 +756,7 @@ async fn cms_remote_screen_share_stop_selection_emits_video_ended_for_screen_mid
     while tokio::time::Instant::now() < deadline {
         if let Ok(Ok(sample)) =
             tokio::time::timeout(Duration::from_millis(120), bridge.inbound_rx.recv()).await
-            && sample.ended
+            && sample.is_ended()
         {
             saw_ended = true;
             break;

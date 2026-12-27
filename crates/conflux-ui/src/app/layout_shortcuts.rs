@@ -125,6 +125,9 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                     let is_programmatic = prog_flag.get();
                     {
                         let mut m = media.borrow_mut();
+                        if m.layout_mode != mode {
+                            m.stage_page = 0;
+                        }
                         m.layout_mode = mode;
                         if !is_programmatic {
                             m.settings.default_layout = mode.as_key().to_string();

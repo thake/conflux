@@ -19,6 +19,7 @@ use std::rc::Rc;
 /// and the main window's **Minimal Mode** dock button toggles back anytime.
 pub(crate) struct PresenterWindow {
     window: Window,
+    stage_container: glib::WeakRef<GtkBox>,
     mode_btn: Button,
     full_window_btn: Button,
     speaker_only: Cell<bool>,
@@ -35,6 +36,7 @@ impl PresenterWindow {
     pub(crate) fn new(
         media: Rc<RefCell<MediaState>>,
         main_window: ApplicationWindow,
+        stage_container: &GtkBox,
         main_mic_btn: Button,
         main_cam_btn: Button,
         main_share_btn: Button,
@@ -90,11 +92,11 @@ impl PresenterWindow {
             let main_w = main_window.downgrade();
             let media_c = Rc::downgrade(&media);
             close_btn.connect_clicked(move |_| {
+                if let (Some(mw), Some(m_rc)) = (main_w.upgrade(), media_c.upgrade()) {
+                    restore_main_window_if_hidden(&m_rc, &mw);
+                }
                 if let Some(w) = win_c.upgrade() {
                     w.set_visible(false);
-                }
-                if let (Some(mw), Some(m_rc)) = (main_w.upgrade(), media_c.upgrade()) {
-                    m_rc.borrow_mut().restore_main_window_if_hidden(&mw);
                 }
             });
         }
@@ -216,6 +218,7 @@ impl PresenterWindow {
 
         let pw = Rc::new(Self {
             window,
+            stage_container: stage_container.downgrade(),
             mode_btn,
             full_window_btn,
             speaker_only: Cell::new(false),
@@ -270,16 +273,21 @@ impl PresenterWindow {
             });
         }
         {
+            let pw_c = Rc::downgrade(&pw);
             let main_win_weak = main_window.downgrade();
             let media_c = Rc::downgrade(&media);
             pw.chat_btn.connect_clicked(move |_| {
                 on_open_chat();
                 if let Some(main_win) = main_win_weak.upgrade() {
                     if let Some(m_rc) = media_c.upgrade() {
-                        m_rc.borrow_mut().restore_main_window_if_hidden(&main_win);
+                        restore_and_present_main_window(&m_rc, &main_win);
+                    } else {
+                        main_win.set_visible(true);
+                        main_win.present();
                     }
-                    main_win.set_visible(true);
-                    main_win.present();
+                }
+                if let Some(p) = pw_c.upgrade() {
+                    p.hide();
                 }
             });
         }
@@ -296,16 +304,11 @@ impl PresenterWindow {
             let media_c = Rc::downgrade(&media);
             pw.mode_btn.connect_clicked(move |_| {
                 if let (Some(p), Some(media_rc)) = (pw_c.upgrade(), media_c.upgrade()) {
-                    let next = !p.speaker_only.get();
-                    p.speaker_only.set(next);
-                    p.mode_btn.set_label(&tr(if next {
-                        "presenter.mode_speaker"
-                    } else {
-                        "presenter.mode_strip"
-                    }));
-                    p.window.set_default_size(256, if next { 218 } else { 482 });
-                    let m = media_rc.borrow();
-                    p.refresh(&m);
+                    {
+                        let m = media_rc.borrow();
+                        p.set_speaker_only(!p.speaker_only.get(), &m);
+                    }
+                    p.sync_viewports(&media_rc);
                 }
             });
         }
@@ -314,23 +317,41 @@ impl PresenterWindow {
             let main_win_weak = main_window.downgrade();
             let media_c = Rc::downgrade(&media);
             pw.full_window_btn.connect_clicked(move |_| {
-                if let Some(p) = pw_c.upgrade() {
-                    p.hide();
-                }
                 if let Some(main_win) = main_win_weak.upgrade() {
                     if let Some(m_rc) = media_c.upgrade() {
-                        m_rc.borrow_mut().restore_main_window_if_hidden(&main_win);
+                        restore_and_present_main_window(&m_rc, &main_win);
+                    } else {
+                        main_win.set_visible(true);
+                        main_win.present();
                     }
-                    main_win.set_visible(true);
-                    main_win.present();
+                }
+                if let Some(p) = pw_c.upgrade() {
+                    p.hide();
                 }
             });
         }
         {
+            // Restore main window if the user dismisses Minimal Mode via Alt+F4 / WM close so
+            // they are never stranded with zero visible windows while `main_window_hold_guard`
+            // keeps Conflux running in the background.
+            let main_win_weak = main_window.downgrade();
+            let media_c = Rc::downgrade(&media);
+            pw.window.connect_close_request(move |_| {
+                if let (Some(mw), Some(m_rc)) = (main_win_weak.upgrade(), media_c.upgrade()) {
+                    restore_main_window_if_hidden(&m_rc, &mw);
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        {
             let pw_h = Rc::downgrade(&pw);
+            let media_h = Rc::downgrade(&media);
             pw.window.connect_hide(move |_| {
                 if let Some(p) = pw_h.upgrade() {
                     p.clear_tiles();
+                    if let Some(m_rc) = media_h.upgrade() {
+                        p.sync_viewports(&m_rc);
+                    }
                 }
             });
         }
@@ -366,6 +387,10 @@ impl PresenterWindow {
         &self.tiles_box
     }
 
+    pub(crate) fn is_speaker_only(&self) -> bool {
+        self.speaker_only.get()
+    }
+
     pub(crate) fn set_speaker_only(&self, speaker_only: bool, m: &MediaState) {
         self.speaker_only.set(speaker_only);
         self.mode_btn.set_label(&tr(if speaker_only {
@@ -378,6 +403,12 @@ impl PresenterWindow {
         self.refresh(m);
     }
 
+    pub(crate) fn sync_viewports(&self, media: &Rc<RefCell<MediaState>>) {
+        if let Some(stage) = self.stage_container.upgrade() {
+            crate::stage::sync_remote_video_viewports(&stage, media);
+        }
+    }
+
     pub(crate) fn show(&self, media: &Rc<RefCell<MediaState>>) {
         {
             let m = media.borrow();
@@ -386,6 +417,7 @@ impl PresenterWindow {
         // Present AFTER releasing `MediaState` borrow so synchronous GDK focus-change signals
         // (`window.connect_is_active_notify`) can borrow `media.borrow_mut()` safely (`C1`).
         self.window.present();
+        self.sync_viewports(media);
     }
 
     pub(crate) fn clear_tiles(&self) {
@@ -468,13 +500,27 @@ impl PresenterWindow {
             self.tiles_box.remove(&child);
         }
 
-        // Exclude synthetic/remote screen-share tiles so the presenter sees people's cameras
-        let mut cam_tiles: Vec<RemoteTileData> = m
+        // Pure speaker-prioritized strip selection (unit-tested independently of GTK).
+        let cam_labels: Vec<(usize, &str)> = m
             .remote_tiles
             .iter()
-            .filter(|t| !crate::state::is_screen_share_tile(t.ssrc, &t.label))
-            .cloned()
+            .enumerate()
+            .filter(|(_, t)| !crate::state::is_screen_share_tile(t.ssrc, &t.label))
+            .map(|(i, t)| (i, t.label.as_str()))
             .collect();
+        let roster_names: Vec<&str> = m
+            .roster_participants
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .collect();
+        let speaker_only = self.speaker_only.get();
+        let strip_plan = select_presenter_strip(
+            &cam_labels,
+            &roster_names,
+            m.active_speaker_name.as_deref(),
+            &m.recent_speakers,
+            speaker_only,
+        );
 
         let is_speaking_name = |name: &str| -> bool {
             m.active_speaker_name
@@ -484,79 +530,42 @@ impl PresenterWindow {
         let raised_names = m.raised_hand_display_names();
         let is_hand_raised =
             |name: &str| -> bool { raised_names.iter().any(|n| n.eq_ignore_ascii_case(name)) };
-        // Rank: (0 = currently speaking, 1 = recent speaker by MRU position, 2 = silent)
-        let speaker_rank = |name: &str| -> (u8, usize) {
-            if is_speaking_name(name) {
-                (0, 0)
-            } else if let Some(idx) = m
-                .recent_speakers
-                .iter()
-                .position(|r| r.eq_ignore_ascii_case(name))
-            {
-                (1, idx)
-            } else {
-                (2, usize::MAX)
-            }
-        };
 
-        cam_tiles.sort_by_key(|t| speaker_rank(&t.label));
-
-        let speaker_only = self.speaker_only.get();
-        let max_video_tiles = if speaker_only { 1 } else { 4 };
         let mut count = 0usize;
-
-        // Audio-only roster participants (deduplicated case-insensitively, ranked by recent speakers)
-        let mut audio_only: Vec<String> = m
-            .roster_participants
-            .iter()
-            .filter(|(_, name)| !cam_tiles.iter().any(|t| t.label.eq_ignore_ascii_case(name)))
-            .map(|(_, name)| name.clone())
-            .collect();
-        audio_only.sort_by_key(|n| speaker_rank(n));
-
-        for tile in cam_tiles.iter().take(max_video_tiles) {
-            let is_speaking = is_speaking_name(&tile.label);
-            let hand_raised = is_hand_raised(&tile.label);
-            let card = make_presenter_video_card(tile, is_speaking, hand_raised, speaker_only);
+        for tile_idx in &strip_plan.video_indices {
+            let tile = &m.remote_tiles[*tile_idx];
+            let card = make_presenter_video_card(
+                tile,
+                is_speaking_name(&tile.label),
+                is_hand_raised(&tile.label),
+                speaker_only,
+            );
             self.tiles_box.append(&card);
             count += 1;
         }
 
-        if count == 0 && !audio_only.is_empty() {
-            let first = &audio_only[0];
+        if let Some(ref avatar_name) = strip_plan.primary_avatar {
             self.tiles_box.append(&make_presenter_avatar_card(
-                first,
-                is_speaking_name(first),
-                is_hand_raised(first),
+                avatar_name,
+                is_speaking_name(avatar_name),
+                is_hand_raised(avatar_name),
             ));
             count += 1;
-            if !speaker_only {
-                for name in audio_only.iter().skip(1).take(3) {
-                    self.tiles_box.append(&make_presenter_audio_chip(
-                        name,
-                        is_speaking_name(name),
-                        is_hand_raised(name),
-                    ));
-                    count += 1;
-                }
-            }
-        } else if !speaker_only && !audio_only.is_empty() {
-            for name in audio_only.iter().take(3) {
-                self.tiles_box.append(&make_presenter_audio_chip(
-                    name,
-                    is_speaking_name(name),
-                    is_hand_raised(name),
-                ));
-                count += 1;
-            }
+        }
+        for name in &strip_plan.audio_chips {
+            self.tiles_box.append(&make_presenter_audio_chip(
+                name,
+                is_speaking_name(name),
+                is_hand_raised(name),
+            ));
+            count += 1;
         }
 
-        if cam_tiles.len() > max_video_tiles {
-            let extra = cam_tiles.len() - max_video_tiles;
+        if strip_plan.extra_cameras > 0 {
             let more_lbl = Label::builder()
                 .label(tr_fmt(
                     "presenter.more_on_camera",
-                    &[("count", &extra.to_string())],
+                    &[("count", &strip_plan.extra_cameras.to_string())],
                 ))
                 .halign(gtk4::Align::Center)
                 .css_classes(["dim-label", "chat-time"])
@@ -731,6 +740,156 @@ pub(crate) fn refresh_presenter_window(media: &Rc<RefCell<MediaState>>) {
     }
 }
 
+/// Restores `main_window` if it was hidden for Minimal Presenter Mode, strictly releasing the
+/// `RefCell<MediaState>` borrow BEFORE invoking GTK window presentation so synchronous GDK
+/// focus/visibility signals never trigger a `RefCell` re-entrancy panic.
+pub(crate) fn restore_main_window_if_hidden(
+    media: &Rc<RefCell<MediaState>>,
+    main_window: &gtk4::ApplicationWindow,
+) {
+    let (was_hidden, pw) = {
+        let mut m = media.borrow_mut();
+        (m.take_restore_main_window(), m.presenter_window.clone())
+    };
+    if was_hidden {
+        main_window.set_visible(true);
+        main_window.present();
+        if let Some(pw) = pw {
+            pw.sync_viewports(media);
+        }
+    }
+}
+
+/// Clears any hidden-for-share state and unconditionally presents `main_window` once, after
+/// dropping the `RefCell<MediaState>` borrow.
+pub(crate) fn restore_and_present_main_window(
+    media: &Rc<RefCell<MediaState>>,
+    main_window: &gtk4::ApplicationWindow,
+) {
+    let pw = {
+        let mut m = media.borrow_mut();
+        let _ = m.take_restore_main_window();
+        m.presenter_window.clone()
+    };
+    main_window.set_visible(true);
+    main_window.present();
+    if let Some(pw) = pw {
+        pw.sync_viewports(media);
+    }
+}
+
+/// Single entry point for switching from the full main window into Minimal Presenter Mode:
+/// holds `app.hold()`, marks `main_window_hidden_for_share`, drops the borrow, hides `main_window`,
+/// and shows the Presenter Companion window (either deferred via idle or immediately).
+pub(crate) fn enter_minimal_presenter_mode(
+    media: &Rc<RefCell<MediaState>>,
+    app: &gtk4::Application,
+    main_window: &gtk4::ApplicationWindow,
+    deferred: bool,
+) {
+    let pw = {
+        let mut m = media.borrow_mut();
+        let Some(pw) = m.presenter_window.clone() else {
+            return;
+        };
+        m.main_window_hold_guard = Some(app.hold());
+        m.main_window_hidden_for_share = true;
+        pw
+    };
+    main_window.set_visible(false);
+    if deferred {
+        show_presenter_window_deferred(media, true);
+    } else {
+        pw.show(media);
+    }
+}
+
+/// Pure speaker-prioritized strip selection result for [`PresenterWindow::refresh`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PresenterStripPlan {
+    pub(crate) video_indices: Vec<usize>,
+    pub(crate) primary_avatar: Option<String>,
+    pub(crate) audio_chips: Vec<String>,
+    pub(crate) extra_cameras: usize,
+}
+
+/// Pure ranking & capping logic selecting which remote camera tiles and audio-only participants
+/// appear in the Minimal Presenter window (`active speaker > recent speakers > others`).
+pub(crate) fn select_presenter_strip(
+    cam_labels: &[(usize, &str)],
+    roster_names: &[&str],
+    active_speaker: Option<&str>,
+    recent_speakers: &std::collections::VecDeque<String>,
+    speaker_only: bool,
+) -> PresenterStripPlan {
+    let speaker_rank = |name: &str| -> (u8, usize) {
+        if active_speaker.is_some_and(|s| s.eq_ignore_ascii_case(name)) {
+            (0, 0)
+        } else if let Some(idx) = recent_speakers
+            .iter()
+            .position(|r| r.eq_ignore_ascii_case(name))
+        {
+            (1, idx)
+        } else {
+            (2, usize::MAX)
+        }
+    };
+
+    let mut ranked_cams: Vec<(usize, &str)> = cam_labels.to_vec();
+    ranked_cams.sort_by_key(|&(_, lbl)| speaker_rank(lbl));
+    let max_video_tiles = if speaker_only { 1 } else { 4 };
+    let video_indices: Vec<usize> = ranked_cams
+        .iter()
+        .take(max_video_tiles)
+        .map(|&(idx, _)| idx)
+        .collect();
+    let extra_cameras = ranked_cams.len().saturating_sub(max_video_tiles);
+
+    let mut audio_only: Vec<&str> = roster_names
+        .iter()
+        .copied()
+        .filter(|name| {
+            !ranked_cams
+                .iter()
+                .any(|(_, lbl)| lbl.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    audio_only.sort_by_key(|name| speaker_rank(name));
+
+    let (primary_avatar, audio_chips) = if video_indices.is_empty() && !audio_only.is_empty() {
+        let primary = Some(audio_only[0].to_string());
+        let chips = if speaker_only {
+            Vec::new()
+        } else {
+            audio_only
+                .iter()
+                .skip(1)
+                .take(3)
+                .map(|s| (*s).to_string())
+                .collect()
+        };
+        (primary, chips)
+    } else if !speaker_only && !audio_only.is_empty() {
+        (
+            None,
+            audio_only
+                .iter()
+                .take(3)
+                .map(|s| (*s).to_string())
+                .collect(),
+        )
+    } else {
+        (None, Vec::new())
+    };
+
+    PresenterStripPlan {
+        video_indices,
+        primary_avatar,
+        audio_chips,
+        extra_cameras,
+    }
+}
+
 /// Ensures the Presenter Companion window opens cleanly (when enabled in settings) after
 /// the current borrow of `MediaState` is released.
 pub(crate) fn show_presenter_window_deferred(media: &Rc<RefCell<MediaState>>, force: bool) {
@@ -741,6 +900,7 @@ pub(crate) fn show_presenter_window_deferred(media: &Rc<RefCell<MediaState>>, fo
             let still_sharing = m.webrtc_screen_tx.is_some()
                 || m.screen_capture.is_some()
                 || m.screencast.is_some()
+                || m.vbss_video_tx.is_some()
                 || m.fake_screen_sharing;
             (
                 m.presenter_window.clone(),
@@ -751,4 +911,34 @@ pub(crate) fn show_presenter_window_deferred(media: &Rc<RefCell<MediaState>>, fo
             pw.show(&media_c);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn presenter_strip_prioritizes_active_then_recent_speakers_and_caps_count() {
+        let cams = vec![
+            (0, "Alice"),
+            (1, "Bob"),
+            (2, "Cara"),
+            (3, "Dan"),
+            (4, "Eve"),
+        ];
+        let roster = vec!["Alice", "Bob", "Cara", "Dan", "Eve", "AudioOnly"];
+        let recent = VecDeque::from(vec!["Dan".to_string(), "Bob".to_string()]);
+
+        let strip = select_presenter_strip(&cams, &roster, Some("Eve"), &recent, false);
+        assert_eq!(strip.video_indices, vec![4, 3, 1, 0]);
+        assert_eq!(strip.extra_cameras, 1);
+        assert_eq!(strip.primary_avatar, None);
+        assert_eq!(strip.audio_chips, vec!["AudioOnly".to_string()]);
+
+        let speaker_only = select_presenter_strip(&cams, &roster, Some("Eve"), &recent, true);
+        assert_eq!(speaker_only.video_indices, vec![4]);
+        assert_eq!(speaker_only.extra_cameras, 4);
+        assert!(speaker_only.audio_chips.is_empty());
+    }
 }

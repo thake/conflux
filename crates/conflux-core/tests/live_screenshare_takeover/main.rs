@@ -41,13 +41,21 @@ impl ScreenCollector {
             loop {
                 match rx.recv().await {
                     Ok(s) => {
-                        if s.ended {
-                            bg.ended_mids.lock().await.insert(s.mid.clone());
-                            if let Some(l) = s.label {
-                                bg.ended_mids.lock().await.insert(l);
+                        let (codec, data) = match s.payload {
+                            conflux_media::webrtc::WebRtcInboundPayload::Ended => {
+                                bg.ended_mids.lock().await.insert(s.mid.clone());
+                                if let Some(l) = s.label {
+                                    bg.ended_mids.lock().await.insert(l);
+                                }
+                                continue;
                             }
-                            continue;
-                        }
+                            conflux_media::webrtc::WebRtcInboundPayload::Announced => continue,
+                            conflux_media::webrtc::WebRtcInboundPayload::Media {
+                                codec,
+                                data,
+                                ..
+                            } => (codec, data),
+                        };
                         if matches!(
                             s.kind,
                             WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo
@@ -60,12 +68,12 @@ impl ScreenCollector {
                             let mut map = bg.video_by_mid.lock().await;
                             let entry = map
                                 .entry(s.mid.clone())
-                                .or_insert_with(|| (s.codec.clone(), s.label.clone(), Vec::new()));
+                                .or_insert_with(|| (codec, s.label.clone(), Vec::new()));
                             if entry.1.is_none() && s.label.is_some() {
                                 entry.1 = s.label.clone();
                             }
                             if entry.2.len() < 90 {
-                                entry.2.push(s.data.to_vec());
+                                entry.2.push(data.to_vec());
                             }
                         }
                     }

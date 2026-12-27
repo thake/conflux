@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 
 impl LiveKitSession {
     /// Publishes BOTH a Microphone Opus audio track AND a Camera VP8 video track on one
@@ -232,9 +233,12 @@ impl LiveKitSession {
         width: u32,
         height: u32,
     ) -> CoreResult<LiveKitTrackInfo> {
-        *self.last_screen_params.lock().await = Some((stream_name.to_string(), width, height));
         if let Some((existing_info, _existing_mid)) = self.screen_video_track.lock().await.clone() {
-            let _ = self.client.mute_track(&existing_info.sid, false).await;
+            self.client
+                .mute_track(&existing_info.sid, false)
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?;
+            *self.last_screen_params.lock().await = Some((stream_name.to_string(), width, height));
             return Ok(existing_info);
         }
 
@@ -305,6 +309,7 @@ impl LiveKitSession {
                 .map_err(|e| CoreError::Media(e.to_string()))?;
         }
         *self.screen_video_track.lock().await = Some((video_track.clone(), new_mid));
+        *self.last_screen_params.lock().await = Some((stream_name.to_string(), width, height));
         Ok(video_track)
     }
 
@@ -315,9 +320,12 @@ impl LiveKitSession {
         &self,
         stream_name: &str,
     ) -> CoreResult<LiveKitTrackInfo> {
-        *self.last_screen_audio_name.lock().await = Some(stream_name.to_string());
         if let Some((existing_info, _existing_mid)) = self.screen_audio_track.lock().await.clone() {
-            let _ = self.client.mute_track(&existing_info.sid, false).await;
+            self.client
+                .mute_track(&existing_info.sid, false)
+                .await
+                .map_err(|e| CoreError::Media(e.to_string()))?;
+            *self.last_screen_audio_name.lock().await = Some(stream_name.to_string());
             return Ok(existing_info);
         }
 
@@ -388,6 +396,7 @@ impl LiveKitSession {
                 .map_err(|e| CoreError::Media(e.to_string()))?;
         }
         *self.screen_audio_track.lock().await = Some((audio_track.clone(), new_mid));
+        *self.last_screen_audio_name.lock().await = Some(stream_name.to_string());
         info!(sid = %audio_track.sid, %stream_name, "Published dedicated LiveKit ScreenShareAudio track");
         Ok(audio_track)
     }
@@ -493,6 +502,7 @@ impl LiveKitSession {
     }
 
     pub async fn close(&self) {
+        self.subscriber_closed.store(true, Ordering::Release);
         self.signal_task.abort();
         if let Ok(mut slot) = self.sub_fwd_task.lock()
             && let Some(h) = slot.take()

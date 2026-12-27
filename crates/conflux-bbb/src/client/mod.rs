@@ -30,6 +30,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 mod controls;
+mod graphql_chat;
 mod graphql_room;
 mod graphql_users;
 #[cfg(test)]
@@ -59,7 +60,6 @@ pub(crate) use conflux_common::{
     BROWSER_ACCEPT_LANGUAGE as BBB_ACCEPT_LANGUAGE, BROWSER_USER_AGENT as BBB_BROWSER_USER_AGENT,
 };
 
-#[derive(Default)]
 struct SharedBbbState {
     origin: String,
     client_session_uuid: String,
@@ -90,6 +90,8 @@ struct SharedBbbState {
     current_slide: Option<BbbPresentationSlide>,
     slide_fetch_task: Option<tokio::task::JoinHandle<()>>,
     participants: HashMap<String, BbbParticipant>,
+    roster_initialized: bool,
+    joined_at: DateTime<Utc>,
     active_cameras: Vec<(String, String, String)>,
     camera_quality_policy: BbbCameraQualityPolicy,
     last_self_role: Option<(bool, bool)>,
@@ -98,13 +100,68 @@ struct SharedBbbState {
     voice_joined_notify: Arc<tokio::sync::Notify>,
     last_app_rtt_ms: Option<f64>,
     pending_chat_last_seen: Option<(String, String)>,
-    seen_chat_ids: std::collections::HashSet<String>,
-    seen_chat_order: std::collections::VecDeque<String>,
+    seen_chat_ids: BoundedSeenSet,
+    seen_reaction_events: BoundedSeenSet,
+    reactions_stream_active: bool,
     private_chats_by_user: HashMap<String, String>,
     private_chat_peers: HashMap<String, (String, String)>,
     active_typers: HashMap<String, String>,
     seen_screenshare: bool,
     screenshare_has_audio: bool,
+}
+
+impl Default for SharedBbbState {
+    fn default() -> Self {
+        Self {
+            origin: String::new(),
+            client_session_uuid: String::new(),
+            self_user_id: None,
+            self_display_name: None,
+            is_moderator: false,
+            is_presenter: false,
+            meeting_id: None,
+            voice_conf: None,
+            join_sent: false,
+            in_meeting_subscribed: false,
+            livekit_v4_sub_id: None,
+            livekit_v3_fallback_sent: false,
+            session_token: None,
+            ws_cookie: None,
+            ws_sfu_url: None,
+            ws_livekit_url: None,
+            livekit_token: None,
+            livekit_room_name: None,
+            server_version: BbbServerVersion::default(),
+            media_bridges: BbbMediaBridges::default(),
+            state: None,
+            breakout_rooms: Vec::new(),
+            breakout_duration_secs: None,
+            breakout_started_at: None,
+            breakout_free_join: None,
+            active_breakout_id: None,
+            current_slide: None,
+            slide_fetch_task: None,
+            participants: HashMap::new(),
+            roster_initialized: false,
+            joined_at: Utc::now(),
+            active_cameras: Vec::new(),
+            camera_quality_policy: BbbCameraQualityPolicy::default(),
+            last_self_role: None,
+            last_self_muted: None,
+            self_voice_joined: false,
+            voice_joined_notify: Arc::new(tokio::sync::Notify::new()),
+            last_app_rtt_ms: None,
+            pending_chat_last_seen: None,
+            seen_chat_ids: BoundedSeenSet::new(MAX_SEEN_CHAT_IDS),
+            seen_reaction_events: BoundedSeenSet::new(128),
+            reactions_stream_active: false,
+            private_chats_by_user: HashMap::new(),
+            private_chat_peers: HashMap::new(),
+            active_typers: HashMap::new(),
+            seen_screenshare: false,
+            screenshare_has_audio: false,
+        }
+    }
 }
 
 impl Drop for SharedBbbState {

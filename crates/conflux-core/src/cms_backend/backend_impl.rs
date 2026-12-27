@@ -321,9 +321,12 @@ impl MeetingBackend for CmsBackend {
         Ok(())
     }
 
-    async fn start_webrtc_media(&self) -> CoreResult<Option<ConferenceMediaBridge>> {
+    async fn start_webrtc_media_with_mode(
+        &self,
+        _mode: crate::protocol::WebRtcMediaMode,
+    ) -> CoreResult<crate::protocol::WebRtcBridgeStatus> {
         let Some(client) = self.client.lock().await.clone() else {
-            return Ok(None);
+            return Ok(crate::protocol::WebRtcBridgeStatus::PendingMetadata);
         };
 
         let keyframe_requested = Arc::new(AtomicBool::new(false));
@@ -364,7 +367,8 @@ impl MeetingBackend for CmsBackend {
             tokio::sync::watch::channel(initial_peer.handle.negotiated_video_codec());
         *self.peer.lock().await = Some(initial_peer);
 
-        let (cmd_tx, cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
+        let (cmd_tx, cmd_rx) =
+            mpsc::channel::<WebRtcMediaCommand>(crate::protocol::WEBRTC_CMD_CHANNEL_CAPACITY);
         self.media_active.store(true, Ordering::Relaxed);
         let ctrl_and_recovery_task =
             spawn_cms_media_control_loop(media_loop::CmsMediaControlLoopParams {
@@ -391,19 +395,21 @@ impl MeetingBackend for CmsBackend {
         let sfu_subscribed_simulcast_mask = Arc::new(std::sync::atomic::AtomicU8::new(
             conflux_media::SIMULCAST_MASK_ALL,
         ));
-        Ok(Some(ConferenceMediaBridge {
-            outbound_tx: bridge_outbound_tx,
-            inbound_rx,
-            speakers_rx,
-            cmd_tx,
-            keyframe_requested,
-            screen_keyframe_requested,
-            quality,
-            negotiated_video_codec,
-            negotiated_simulcast_rids,
-            sfu_subscribed_simulcast_mask,
-            screen_audio_mode: ScreenAudioMode::MixIntoMainAudio,
-            e2ee: None,
-        }))
+        Ok(crate::protocol::WebRtcBridgeStatus::Ready(
+            ConferenceMediaBridge {
+                outbound_tx: bridge_outbound_tx,
+                inbound_rx,
+                speakers_rx,
+                cmd_tx,
+                keyframe_requested,
+                screen_keyframe_requested,
+                quality,
+                negotiated_video_codec,
+                negotiated_simulcast_rids,
+                sfu_subscribed_simulcast_mask,
+                screen_audio_mode: ScreenAudioMode::MixIntoMainAudio,
+                e2ee: None,
+            },
+        ))
     }
 }

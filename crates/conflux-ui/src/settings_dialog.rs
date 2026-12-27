@@ -424,7 +424,11 @@ impl SettingsDialog {
             .label(tr("settings.mic_level"))
             .xalign(0.0)
             .build();
-        let mic_level_bar = ProgressBar::builder().fraction(0.0).hexpand(true).build();
+        let mic_level_bar = ProgressBar::builder()
+            .fraction(0.0)
+            .hexpand(true)
+            .css_classes(["mic-level-bar"])
+            .build();
         let audio_test_row = GtkBox::new(Orientation::Horizontal, 8);
         let test_mic_btn = Button::builder()
             .label(tr("settings.test_mic"))

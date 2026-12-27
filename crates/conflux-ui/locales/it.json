@@ -238,5 +238,8 @@
   "presenter.expand_tooltip": "Passa dalla striscia compatta alla vista galleria per secondo monitor",
   "chat.everyone": "Tutti (Pubblico)",
   "presenter.full_window": "Finestra completa",
-  "presenter.full_window_tooltip": "Torna alla finestra completa della riunione (vista 2° monitor)"
+  "presenter.full_window_tooltip": "Torna alla finestra completa della riunione (vista 2° monitor)",
+  "stage.prev_page": "Pagina precedente",
+  "stage.next_page": "Pagina successiva",
+  "stage.page_of": "Pagina {current} / {total}"
 }

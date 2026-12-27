@@ -28,7 +28,6 @@ pub struct BbbParticipant {
     pub video_active: bool,
     pub hand_raised: bool,
     pub reaction_emoji: Option<String>,
-    pub reaction_emoji_time: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,7 +263,11 @@ impl BbbCameraQualityPolicy {
                 let Some(id) = p.get("id").and_then(Value::as_str) else {
                     continue;
                 };
-                let bitrate_kbps = p.get("bitrate").and_then(Value::as_u64).unwrap_or(150) as u32;
+                let bitrate_kbps = p
+                    .get("bitrate")
+                    .and_then(Value::as_u64)
+                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                    .unwrap_or(150);
                 let width =
                     parse_media_constraint_u32(p.pointer("/constraints/width")).unwrap_or(0);
                 let height =
@@ -297,7 +300,8 @@ impl BbbCameraQualityPolicy {
                 let mut parsed_t: Vec<BbbCameraQualityThreshold> = arr
                     .iter()
                     .filter_map(|t| {
-                        let threshold = t.get("threshold").and_then(Value::as_u64)? as usize;
+                        let threshold =
+                            usize::try_from(t.get("threshold").and_then(Value::as_u64)?).ok()?;
                         let profile = t.get("profile").and_then(Value::as_str)?.to_string();
                         Some(BbbCameraQualityThreshold { threshold, profile })
                     })
@@ -311,14 +315,14 @@ impl BbbCameraQualityPolicy {
         policy
     }
 
-    /// Resolves the outbound camera bitrate cap in bits/sec for `active_camera_count` streams,
-    /// matching stock BBB 3.0 `cameraQualityThresholds`. Returns `None` when uncapped (below all
-    /// thresholds, disabled, or exempted as a privileged/presenter stream).
-    pub fn resolve_bitrate_cap_bps(
+    /// Shared threshold lookup matching stock BBB 3.0 `cameraQualityThresholds`.
+    /// Returns `None` when disabled, exempted as a privileged stream, below all thresholds,
+    /// or mapped to `"original"`.
+    fn matched_threshold_profile(
         &self,
         active_camera_count: usize,
         is_privileged: bool,
-    ) -> Option<u32> {
+    ) -> Option<&str> {
         if !self.enabled || (is_privileged && self.privileged_streams) {
             return None;
         }
@@ -330,15 +334,27 @@ impl BbbCameraQualityPolicy {
         if matched.profile.eq_ignore_ascii_case("original") {
             return None;
         }
+        Some(matched.profile.as_str())
+    }
+
+    /// Resolves the outbound camera bitrate cap in bits/sec for `active_camera_count` streams,
+    /// matching stock BBB 3.0 `cameraQualityThresholds`. Returns `None` when uncapped (below all
+    /// thresholds, disabled, or exempted as a privileged/presenter stream).
+    pub fn resolve_bitrate_cap_bps(
+        &self,
+        active_camera_count: usize,
+        is_privileged: bool,
+    ) -> Option<u32> {
+        let profile = self.matched_threshold_profile(active_camera_count, is_privileged)?;
         let kbps = self
             .profiles
             .iter()
-            .find(|p| p.id.eq_ignore_ascii_case(&matched.profile))
+            .find(|p| p.id.eq_ignore_ascii_case(profile))
             .map(|p| p.bitrate_kbps)
             .unwrap_or_else(|| {
-                if matched.profile.contains("12") || matched.profile.contains("16") {
+                if profile.contains("12") || profile.contains("16") {
                     100
-                } else if matched.profile.contains("low") {
+                } else if profile.contains("low") {
                     150
                 } else {
                     250
@@ -354,33 +370,62 @@ impl BbbCameraQualityPolicy {
         active_camera_count: usize,
         is_privileged: bool,
     ) -> Option<u32> {
-        if !self.enabled || (is_privileged && self.privileged_streams) {
-            return None;
-        }
-        let matched = self
-            .thresholds
-            .iter()
-            .filter(|t| active_camera_count >= t.threshold)
-            .max_by_key(|t| t.threshold)?;
-        if matched.profile.eq_ignore_ascii_case("original") {
-            return None;
-        }
+        let profile = self.matched_threshold_profile(active_camera_count, is_privileged)?;
         let height = self
             .profiles
             .iter()
-            .find(|p| p.id.eq_ignore_ascii_case(&matched.profile))
+            .find(|p| p.id.eq_ignore_ascii_case(profile))
             .map(|p| p.height)
             .filter(|&h| h > 0)
             .unwrap_or_else(|| {
-                if matched.profile.contains("12") || matched.profile.contains("16") {
+                if profile.contains("12") || profile.contains("16") {
                     180
-                } else if matched.profile.contains("low") {
+                } else if profile.contains("low") {
                     240
                 } else {
                     480
                 }
             });
         Some(height.clamp(120, 1080))
+    }
+}
+
+/// Bounded FIFO deduplication ring (`HashSet` + `VecDeque`) preventing unbounded memory growth
+/// across long-lived meetings while deduplicating re-delivered GraphQL subscription snapshots.
+#[derive(Debug)]
+pub(super) struct BoundedSeenSet {
+    set: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
+    max_len: usize,
+}
+
+impl BoundedSeenSet {
+    pub(super) fn new(max_len: usize) -> Self {
+        Self {
+            set: std::collections::HashSet::new(),
+            order: std::collections::VecDeque::new(),
+            max_len: max_len.max(1),
+        }
+    }
+
+    /// Inserts `key` and returns `true` if it was not already present, evicting the oldest entry
+    /// once the ring exceeds `max_len`.
+    pub(super) fn insert(&mut self, key: String) -> bool {
+        if !self.set.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > self.max_len {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
     }
 }
 
@@ -392,7 +437,7 @@ pub(super) fn parse_media_constraint_u32(val: Option<&Value>) -> Option<u32> {
         .or_else(|| v.get("ideal").and_then(Value::as_u64))
         .or_else(|| v.get("max").and_then(Value::as_u64))
         .or_else(|| v.get("exact").and_then(Value::as_u64))
-        .map(|n| n as u32)
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 #[derive(Debug, Clone)]

@@ -288,6 +288,7 @@ impl WebRtcPeer {
                                             WebRtcInboundSample::audio_ended(c.mid.to_string());
                                         if let Err(mpsc::error::TrySendError::Full(s)) =
                                             inbound_tx.try_send(ended)
+                                            && pending_ended.len() < 256
                                         {
                                             pending_ended.push_back(s);
                                         }
@@ -297,11 +298,32 @@ impl WebRtcPeer {
                                             WebRtcInboundSample::video_ended(c.mid.to_string());
                                         if let Err(mpsc::error::TrySendError::Full(s)) =
                                             inbound_tx.try_send(ended)
+                                            && pending_ended.len() < 256
                                         {
                                             pending_ended.push_back(s);
                                         }
                                     }
                                     debug!(mid = %c.mid, was_audio, was_video, "Pruned inactive WebRTC media mid");
+                                } else if let Some(media) = self.rtc.media(c.mid) {
+                                    // Re-register recycled inactive m-sections when re-activated by
+                                    // LiveKit / Jitsi Unified Plan re-offers so audio mids are
+                                    // never misclassified as video.
+                                    match media.kind() {
+                                        MediaKind::Audio => {
+                                            video_mids.remove(&c.mid);
+                                            audio_mids.insert(c.mid);
+                                        }
+                                        MediaKind::Video => {
+                                            audio_mids.remove(&c.mid);
+                                            video_mids.insert(c.mid);
+                                            if let Some(mut writer) = self.rtc.writer(c.mid) {
+                                                let _ = writer.request_keyframe(
+                                                    None,
+                                                    KeyframeRequestKind::Pli,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Event::ChannelOpen(cid, label) => {
@@ -338,7 +360,15 @@ impl WebRtcPeer {
                             }
                             Event::MediaData(data) => {
                                 let now_rx = Instant::now();
-                                let kind = if audio_mids.contains(&data.mid) {
+                                let is_audio = audio_mids.contains(&data.mid)
+                                    || data.params.spec().codec == str0m::format::Codec::Opus
+                                    || self
+                                        .rtc
+                                        .media(data.mid)
+                                        .is_some_and(|m| m.kind() == MediaKind::Audio);
+                                let kind = if is_audio {
+                                    video_mids.remove(&data.mid);
+                                    audio_mids.insert(data.mid);
                                     rx_audio_bg.fetch_add(1, Ordering::Relaxed);
                                     WebRtcMediaKind::Audio
                                 } else {
@@ -386,15 +416,14 @@ impl WebRtcPeer {
                                 };
                                 rx_samples_bg.fetch_add(1, Ordering::Relaxed);
                                 if inbound_tx
-                                    .try_send(WebRtcInboundSample {
+                                    .try_send(WebRtcInboundSample::media(
                                         kind,
-                                        mid: data.mid.to_string(),
-                                        rid: data.rid.map(|r| r.to_string()),
+                                        data.mid.to_string(),
+                                        data.rid.map(|r| r.to_string()),
                                         codec,
-                                        data: payload_bytes,
-                                        label: None,
-                                        ended: false,
-                                    })
+                                        payload_bytes,
+                                        None,
+                                    ))
                                     .is_err()
                                     && kind == WebRtcMediaKind::Video
                                 {

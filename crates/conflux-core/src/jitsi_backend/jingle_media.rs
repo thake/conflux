@@ -20,6 +20,7 @@ pub(super) struct JingleMediaCtx {
     pub(super) sim_tx: tokio::sync::watch::Sender<Vec<String>>,
     pub(super) simulcast_rids: Vec<&'static str>,
     pub(super) e2ee: Option<conflux_media::SharedFrameCryptor>,
+    pub(super) publish_only: bool,
 }
 
 /// Applies a JVB Colibri `SenderVideoConstraints` `idealHeight` cap to both
@@ -71,11 +72,8 @@ pub(super) async fn emit_jitsi_dominant_speaker(
         return;
     }
     let resolved = client
-        .participants()
+        .participant_display_name(endpoint_id)
         .await
-        .into_iter()
-        .find(|p| p.nick == endpoint_id)
-        .map(|p| p.display_name)
         .unwrap_or_else(|| endpoint_id.to_string());
     let _ = speakers_tx.send(vec![(resolved, 0.9)]);
 }
@@ -153,13 +151,16 @@ pub(super) async fn accept_jingle_offer(
         .map_err(|e| CoreError::Protocol(e.to_string()))?;
 
     // If JVB advertised a Colibri WebSocket URL, connect and wire dynamic Receiver/Sender constraints
+    let (init_default_h, init_last_n) = if ctx.publish_only { (0, 0) } else { (720, 12) };
     let has_colibri_ws = if let Some(ws_url) = offer
         .contents
         .iter()
         .find_map(|c| c.colibri_ws_url.as_ref())
         .cloned()
     {
-        let (ws_tx, h) = ctx.client.spawn_colibri_ws(ws_url);
+        let (ws_tx, h) =
+            ctx.client
+                .spawn_colibri_ws_with_constraints(ws_url, init_default_h, init_last_n);
         *ctx.colibri_tx.lock().await = Some(ws_tx);
         *ctx.colibri_task.lock().await = Some(AbortOnDrop(h));
         true
@@ -181,7 +182,7 @@ pub(super) async fn accept_jingle_offer(
     // Send initial ReceiverVideoConstraints over Colibri SCTP DataChannel when Colibri WS is absent
     // (using Chrome/lib-jitsi-meet's exact DataChannel label `"JVB data channel"`).
     if !has_colibri_ws {
-        let constraints_json = build_colibri_receiver_constraints(&[], 720, 12)
+        let constraints_json = build_colibri_receiver_constraints(&[], init_default_h, init_last_n)
             .to_string()
             .into_bytes();
         let _ = handle
@@ -201,6 +202,10 @@ pub(super) async fn accept_jingle_offer(
     let sim_tx_bg = ctx.sim_tx.clone();
     let fwd_task = tokio::spawn(async move {
         let mut kf_iv = tokio::time::interval(std::time::Duration::from_millis(50));
+        // Task-local label cache avoids per-video-frame async mutex & full-roster clones
+        // (eliminating hundreds of lock acquisitions & thousands of String allocs/sec).
+        let mut label_cache: HashMap<String, String> = HashMap::new();
+        let mut dc_open = true;
         loop {
             tokio::select! {
                 _ = kf_iv.tick() => {
@@ -221,26 +226,34 @@ pub(super) async fn accept_jingle_offer(
                     let Some(mut sample) = maybe_sample else {
                         break;
                     };
-                    if sample.kind != WebRtcMediaKind::Audio && sample.label.is_none() {
-                        let owner = mid_map.lock().await.get(&sample.mid).cloned();
-                        let resolved = if let Some(nick) = owner {
-                            client_lbl
-                                .participants()
-                                .await
-                                .into_iter()
-                                .find(|p| p.nick == nick)
-                                .map(|p| p.display_name)
-                                .unwrap_or(nick)
+                    if sample.is_ended() {
+                        label_cache.remove(&sample.mid);
+                    } else if sample.kind != WebRtcMediaKind::Audio && sample.label.is_none() {
+                        if let Some(cached) = label_cache.get(&sample.mid) {
+                            sample.label = Some(cached.clone());
                         } else {
-                            "Jitsi Participant".to_string()
-                        };
-                        sample.label = Some(resolved);
+                            let owner = mid_map.lock().await.get(&sample.mid).cloned();
+                            if let Some(nick) = owner {
+                                let resolved = client_lbl
+                                    .participant_display_name(&nick)
+                                    .await
+                                    .unwrap_or(nick);
+                                if label_cache.len() >= 128 {
+                                    label_cache.clear();
+                                }
+                                label_cache.insert(sample.mid.clone(), resolved.clone());
+                                sample.label = Some(resolved);
+                            } else {
+                                sample.label = Some("Jitsi Participant".to_string());
+                            }
+                        }
                     }
                     let _ = fwd_tx.send(sample);
                 }
-                maybe_dc = data_rx.recv() => {
+                maybe_dc = data_rx.recv(), if dc_open => {
                     let Some(dc) = maybe_dc else {
-                        break;
+                        dc_open = false;
+                        continue;
                     };
                     if let Ok(txt) = std::str::from_utf8(&dc.data) {
                         if let Some(ideal_h) = parse_colibri_sender_constraints(txt) {
@@ -324,7 +337,11 @@ pub(super) async fn apply_jingle_source_add(
                 .take(12)
                 .collect();
             let mid = format!("r-{}-{sanitized}-{primary_ssrc}", &content.media[..1]);
-            if tracks.iter().any(|t| t.mid == mid && t.active) {
+            // Deduplicate by both `mid` and active `primary_ssrc` so re-sent `source-add` after
+            // inactive-slot reuse (which retains the prior slot's `mid`) never creates duplicates.
+            if tracks.iter().any(|t| {
+                t.active && (t.mid == mid || t.ssrcs.iter().any(|s| s.ssrc == primary_ssrc))
+            }) {
                 continue;
             }
             let ssrc_set: std::collections::HashSet<&str> =
@@ -452,6 +469,10 @@ pub(super) async fn deactivate_tracks_for_participant(
     simulcast_rids: &[&str],
     local_screen: Option<bool>,
 ) {
+    // Acquire locks in canonical order (`base_offer` -> `remote_tracks` -> `mid_to_owner`)
+    // matching `apply_jingle_source_add` / `apply_jingle_source_remove`.
+    let base_guard = base_offer.lock().await;
+    let mut tracks = remote_tracks.lock().await;
     let mut owner_map = mid_to_owner.lock().await;
     let gone_mids: std::collections::HashSet<String> = owner_map
         .iter()
@@ -464,7 +485,6 @@ pub(super) async fn deactivate_tracks_for_participant(
     for m in &gone_mids {
         owner_map.remove(m);
     }
-    let mut tracks = remote_tracks.lock().await;
     let mut ended_video_mids = Vec::new();
     let mut ended_audio_mids = Vec::new();
     for t in tracks.iter_mut() {
@@ -479,12 +499,12 @@ pub(super) async fn deactivate_tracks_for_participant(
             }
         }
     }
-    let reoffer_sdp =
-        base_offer.lock().await.as_ref().map(|base| {
-            jingle_to_unified_plan_sdp_full(base, &tracks, simulcast_rids, local_screen)
-        });
-    drop(tracks);
+    let reoffer_sdp = base_guard
+        .as_ref()
+        .map(|base| jingle_to_unified_plan_sdp_full(base, &tracks, simulcast_rids, local_screen));
     drop(owner_map);
+    drop(tracks);
+    drop(base_guard);
 
     for mid in ended_video_mids {
         let _ = inbound_tx.send(WebRtcInboundSample::video_ended(mid));

@@ -238,5 +238,8 @@
   "presenter.expand_tooltip": "Basculer entre la bande compacte et la grande vue sur second écran",
   "chat.everyone": "Tout le monde (Public)",
   "presenter.full_window": "Fenêtre complète",
-  "presenter.full_window_tooltip": "Revenir à la fenêtre complète de la réunion (vue 2e écran)"
+  "presenter.full_window_tooltip": "Revenir à la fenêtre complète de la réunion (vue 2e écran)",
+  "stage.prev_page": "Page précédente",
+  "stage.next_page": "Page suivante",
+  "stage.page_of": "Page {current} / {total}"
 }

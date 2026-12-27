@@ -249,6 +249,9 @@ pub(super) async fn handle_graphql_frame(
                 let sub_now = new_state == BbbState::Connected && !s.in_meeting_subscribed;
                 if sub_now {
                     s.in_meeting_subscribed = true;
+                    // Refresh `joined_at` upon lobby admission so reactions sent while waiting in
+                    // the lobby are filtered as historical on initial `user_reaction` sync.
+                    s.joined_at = chrono::Utc::now();
                 }
                 let ch = if s.state.as_ref() != Some(&new_state) {
                     s.state = Some(new_state.clone());
@@ -312,7 +315,12 @@ pub(super) async fn handle_graphql_frame(
                     ),
                     (
                         "UserListSubscription",
-                        "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter raiseHand reactionEmoji reactionEmojiTime voice { joined listenOnly deafened muted talking } cameras { streamId } } }",
+                        "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter raiseHand reactionEmoji voice { joined listenOnly deafened muted talking } cameras { streamId } } }",
+                        json!({}),
+                    ),
+                    (
+                        "UserReactionSubscription",
+                        "subscription UserReactionSubscription { user_reaction(order_by: [{createdAt: desc}], limit: 25) { userId reactionEmoji createdAt user { name } } }",
                         json!({}),
                     ),
                     (
@@ -483,12 +491,6 @@ pub(super) async fn handle_graphql_frame(
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
                 .map(str::to_string);
-            let reaction_emoji_time = u
-                .get("reactionEmojiTime")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
             new_map.insert(
                 uid.to_string(),
                 BbbParticipant {
@@ -500,7 +502,6 @@ pub(super) async fn handle_graphql_frame(
                     video_active,
                     hand_raised,
                     reaction_emoji,
-                    reaction_emoji_time,
                 },
             );
         }
@@ -544,7 +545,13 @@ pub(super) async fn handle_graphql_frame(
                 match s.participants.get(uid) {
                     None => {
                         events_to_send.push(BbbEvent::ParticipantJoined(p.clone()));
-                        if let Some(ref emoji) = p.reaction_emoji {
+                        // Only fall back to `user.reactionEmoji` after initial roster hydration
+                        // so pre-existing historical reactions on already-present users never fire
+                        // spurious toasts if `user` arrives before `user_reaction`.
+                        if s.roster_initialized
+                            && !s.reactions_stream_active
+                            && let Some(ref emoji) = p.reaction_emoji
+                        {
                             events_to_send.push(BbbEvent::ReactionReceived {
                                 participant_id: p.id.clone(),
                                 participant_name: p.display_name.clone(),
@@ -553,9 +560,9 @@ pub(super) async fn handle_graphql_frame(
                         }
                     }
                     Some(prev) if prev != p => {
-                        if p.reaction_emoji.is_some()
-                            && (p.reaction_emoji != prev.reaction_emoji
-                                || p.reaction_emoji_time != prev.reaction_emoji_time)
+                        if !s.reactions_stream_active
+                            && p.reaction_emoji.is_some()
+                            && p.reaction_emoji != prev.reaction_emoji
                             && let Some(ref emoji) = p.reaction_emoji
                         {
                             events_to_send.push(BbbEvent::ReactionReceived {
@@ -574,6 +581,7 @@ pub(super) async fn handle_graphql_frame(
                     new_speakers.into_iter().map(|name| (name, 0.85)).collect(),
                 ));
             }
+            s.roster_initialized = true;
             s.participants = new_map;
         }
         for ev in events_to_send {
@@ -581,276 +589,13 @@ pub(super) async fn handle_graphql_frame(
         }
     }
 
-    // 3. `chat_message_public`
-    if let Some(msgs) = data.get("chat_message_public").and_then(Value::as_array) {
-        let mut to_emit = Vec::new();
-        {
-            let mut s = shared.write().await;
-            let self_uid = s.self_user_id.clone();
-            for m in msgs {
-                let Some(mid) = m.get("messageId").and_then(Value::as_str) else {
-                    continue;
-                };
-                if !s.seen_chat_ids.insert(mid.to_string()) {
-                    continue;
-                }
-                s.seen_chat_order.push_back(mid.to_string());
-                while s.seen_chat_order.len() > MAX_SEEN_CHAT_IDS {
-                    if let Some(old) = s.seen_chat_order.pop_front() {
-                        s.seen_chat_ids.remove(&old);
-                    }
-                }
-                let sender_id = m
-                    .get("senderId")
-                    .or_else(|| m.pointer("/user/userId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let msg_type = m
-                    .get("messageType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("default");
-                let mut text = m
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let mut sender_name = m
-                    .get("senderName")
-                    .or_else(|| m.pointer("/user/name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Participant")
-                    .to_string();
-                if text.trim().is_empty() && msg_type == "poll" {
-                    let meta_val = m.get("messageMetadata").and_then(|v| {
-                        v.as_str()
-                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                            .or_else(|| v.is_object().then(|| v.clone()))
-                    });
-                    if let Some(meta) = meta_val {
-                        let q = meta
-                            .get("questionText")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Poll");
-                        let parts: Vec<String> = meta
-                            .get("answers")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|a| {
-                                        let key = a.get("key").and_then(Value::as_str)?;
-                                        let votes =
-                                            a.get("numVotes").and_then(Value::as_u64).unwrap_or(0);
-                                        Some(format!("{key}: {votes}"))
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if !parts.is_empty() {
-                            text = format!("Poll results ({q}): {}", parts.join(", "));
-                            if sender_name.trim().is_empty() || sender_name == "Participant" {
-                                sender_name = "Poll".to_string();
-                            }
-                        }
-                    }
-                }
-                if text.trim().is_empty() {
-                    continue;
-                }
-                let ts = m
-                    .get("createdAt")
-                    .and_then(Value::as_str)
-                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(Utc::now);
-                let is_self = self_uid.as_deref() == Some(sender_id.as_str());
-                to_emit.push(BbbChatMessage {
-                    id: mid.to_string(),
-                    sender_id,
-                    sender_name,
-                    text,
-                    timestamp: ts,
-                    is_self,
-                    recipient_id: None,
-                    recipient_name: None,
-                });
-            }
-        }
-        let mut latest_seen_ts: Option<String> = None;
-        for chat in to_emit {
-            // Match JavaScript `Date.prototype.toISOString()` (`...Z` with millisecond precision).
-            latest_seen_ts = Some(
-                chat.timestamp
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            );
-            let _ = events_tx.send(BbbEvent::ChatReceived(chat));
-        }
-        if let Some(last_seen_at) = latest_seen_ts {
-            shared.write().await.pending_chat_last_seen =
-                Some(("MAIN-PUBLIC-GROUP-CHAT".to_string(), last_seen_at));
-        }
-    }
-
-    // 3b. `chat` -> Private 1:1 chat ID index (`chatId` <-> peer `(userId, name)`)
-    if let Some(chats) = data.get("chat").and_then(Value::as_array) {
+    // 2b–4. `user_reaction`, `chat_message_public`, `chat`, `chat_message_private`, `user_typing_public`
+    let chat_and_reaction_events = {
         let mut s = shared.write().await;
-        for c in chats {
-            let Some(cid) = c.get("chatId").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some(uid) = c.pointer("/participant/userId").and_then(Value::as_str) {
-                let name = c
-                    .pointer("/participant/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Participant")
-                    .to_string();
-                s.private_chats_by_user
-                    .insert(uid.to_string(), cid.to_string());
-                s.private_chat_peers
-                    .insert(cid.to_string(), (uid.to_string(), name));
-            }
-        }
-    }
-
-    // 3c. `chat_message_private` -> Direct 1:1 chat messages
-    if let Some(msgs) = data.get("chat_message_private").and_then(Value::as_array) {
-        let mut to_emit = Vec::new();
-        {
-            let mut s = shared.write().await;
-            let self_uid = s.self_user_id.clone();
-            let self_name = s.self_display_name.clone();
-            for m in msgs {
-                let Some(mid) = m.get("messageId").and_then(Value::as_str) else {
-                    continue;
-                };
-                if !s.seen_chat_ids.insert(mid.to_string()) {
-                    continue;
-                }
-                s.seen_chat_order.push_back(mid.to_string());
-                while s.seen_chat_order.len() > MAX_SEEN_CHAT_IDS {
-                    if let Some(old) = s.seen_chat_order.pop_front() {
-                        s.seen_chat_ids.remove(&old);
-                    }
-                }
-                let text = m
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if text.trim().is_empty() {
-                    continue;
-                }
-                let chat_id = m.get("chatId").and_then(Value::as_str).unwrap_or("");
-                let sender_id = m
-                    .get("senderId")
-                    .or_else(|| m.pointer("/user/userId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let sender_name = m
-                    .get("senderName")
-                    .or_else(|| m.pointer("/user/name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Participant")
-                    .to_string();
-                let is_self = self_uid.as_deref() == Some(sender_id.as_str());
-                let (recipient_id, recipient_name) = if is_self {
-                    s.private_chat_peers
-                        .get(chat_id)
-                        .cloned()
-                        .map(|(uid, nm)| (Some(uid), Some(nm)))
-                        .unwrap_or((Some(chat_id.to_string()), Some("Direct".to_string())))
-                } else {
-                    (
-                        self_uid.clone().or_else(|| Some("self".to_string())),
-                        self_name.clone().or_else(|| Some("You".to_string())),
-                    )
-                };
-                let ts = m
-                    .get("createdAt")
-                    .and_then(Value::as_str)
-                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(Utc::now);
-                to_emit.push(BbbChatMessage {
-                    id: mid.to_string(),
-                    sender_id,
-                    sender_name,
-                    text,
-                    timestamp: ts,
-                    is_self,
-                    recipient_id,
-                    recipient_name,
-                });
-            }
-        }
-        let mut latest_seen_ts: Option<String> = None;
-        for chat in to_emit {
-            // Match JavaScript `Date.prototype.toISOString()` (`...Z` with millisecond precision).
-            latest_seen_ts = Some(
-                chat.timestamp
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            );
-            let _ = events_tx.send(BbbEvent::ChatReceived(chat));
-        }
-        if let Some(last_seen_at) = latest_seen_ts {
-            shared.write().await.pending_chat_last_seen =
-                Some(("MAIN-PUBLIC-GROUP-CHAT".to_string(), last_seen_at));
-        }
-    }
-
-    // 4. `user_typing_public` (official BBB `IsTyping` pushes active typers list without `isTyping` bool)
-    if let Some(typers) = data.get("user_typing_public").and_then(Value::as_array) {
-        let mut events_to_send = Vec::new();
-        {
-            let mut s = shared.write().await;
-            let self_uid = s.self_user_id.clone();
-            let mut current_typers: HashMap<String, String> = HashMap::new();
-            for t in typers {
-                let uid = t
-                    .get("userId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let name = t
-                    .pointer("/user/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Someone")
-                    .to_string();
-                if let Some(explicit) = t.get("isTyping").and_then(Value::as_bool) {
-                    events_to_send.push(BbbEvent::TypingStatus {
-                        participant_name: name,
-                        is_typing: explicit,
-                    });
-                    continue;
-                }
-                if !uid.is_empty() && self_uid.as_deref() == Some(uid.as_str()) {
-                    continue;
-                }
-                let key = if uid.is_empty() { name.clone() } else { uid };
-                current_typers.insert(key, name);
-            }
-            for (k, prev_name) in &s.active_typers {
-                if !current_typers.contains_key(k) {
-                    events_to_send.push(BbbEvent::TypingStatus {
-                        participant_name: prev_name.clone(),
-                        is_typing: false,
-                    });
-                }
-            }
-            for (k, name) in &current_typers {
-                if !s.active_typers.contains_key(k) {
-                    events_to_send.push(BbbEvent::TypingStatus {
-                        participant_name: name.clone(),
-                        is_typing: true,
-                    });
-                }
-            }
-            s.active_typers = current_typers;
-        }
-        for ev in events_to_send {
-            let _ = events_tx.send(ev);
-        }
+        super::graphql_chat::reduce_chat_and_reactions(data, &mut s, Utc::now())
+    };
+    for ev in chat_and_reaction_events {
+        let _ = events_tx.send(ev);
     }
 
     super::graphql_room::handle_room_media_data(id, data, events_tx, shared, http, origin).await;

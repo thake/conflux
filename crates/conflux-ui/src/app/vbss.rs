@@ -128,7 +128,7 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
     if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
         return;
     }
-    let (popout_to_close, pw_to_hide) = {
+    let (popout_to_close, pw_to_hide, should_restore_main) = {
         let mut m = ctx.media.borrow_mut();
         m.rdp_active = false;
         m.rdp_resolution = None;
@@ -138,17 +138,25 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
         m.stop_screen_audio();
         m.screen_capture = None;
         m.screencast = None;
-        m.restore_main_window_if_hidden(&ctx.window);
         if let Some(h) = m.rdp_task.take() {
             h.abort();
         }
         clear_vbss_state(&mut m, &ctx.rt);
-        m.restore_main_window_if_hidden(&ctx.window);
+        let should_restore = m.take_restore_main_window();
         if m.layout_mode == LayoutMode::SideBySide {
             m.layout_mode = LayoutMode::Gallery;
         }
-        (m.popout_window.take(), m.presenter_window.clone())
+        (
+            m.popout_window.take(),
+            m.presenter_window.clone(),
+            should_restore,
+        )
     };
+    if should_restore_main {
+        ctx.window.set_visible(true);
+        ctx.window.present();
+        crate::stage::sync_remote_video_viewports(&ctx.meeting.stage_container, &ctx.media);
+    }
     if let Some(pw) = pw_to_hide {
         pw.hide();
     }
@@ -196,20 +204,29 @@ pub(crate) fn handle_screen_share_failed(ctx: &Rc<AppContext>, reason: &str) {
     if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
         return;
     }
-    let (pw_to_hide, webrtc_cmd_tx) = {
+    let (pw_to_hide, webrtc_cmd_tx, should_restore_main) = {
         let mut m = ctx.media.borrow_mut();
         m.fake_screen_sharing = false;
         m.stop_screen_audio();
         m.screen_capture = None;
         m.screencast = None;
-        m.restore_main_window_if_hidden(&ctx.window);
+        let should_restore = m.take_restore_main_window();
         m.webrtc_screen_tx = None;
         if let Some(h) = m.rdp_task.take() {
             h.abort();
         }
         clear_vbss_state(&mut m, &ctx.rt);
-        (m.presenter_window.clone(), m.webrtc_cmd_tx.clone())
+        (
+            m.presenter_window.clone(),
+            m.webrtc_cmd_tx.clone(),
+            should_restore,
+        )
     };
+    if should_restore_main {
+        ctx.window.set_visible(true);
+        ctx.window.present();
+        crate::stage::sync_remote_video_viewports(&ctx.meeting.stage_container, &ctx.media);
+    }
     if let Some(cmd_tx) = webrtc_cmd_tx {
         let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
             active: false,

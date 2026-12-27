@@ -92,15 +92,15 @@ async fn run_live_coturn_transport(label: &str, turn_url: &str, expected_transpo
     {
         if let Ok(Some(sample)) =
             tokio::time::timeout(Duration::from_millis(250), handle_b.inbound_rx.recv()).await
-            && !sample.ended
+            && let Some((codec, data, _)) = sample.as_media()
         {
             match sample.kind {
                 WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio => {
-                    rx_audio.push(sample.data.to_vec());
+                    rx_audio.push(data.to_vec());
                 }
                 WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo => {
-                    rx_video_codec = sample.codec;
-                    rx_video.push(sample.data.to_vec());
+                    rx_video_codec = codec.to_string();
+                    rx_video.push(data.to_vec());
                 }
             }
         }

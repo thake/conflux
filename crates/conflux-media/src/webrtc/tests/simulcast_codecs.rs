@@ -81,10 +81,10 @@ async fn webrtc_live_multilayer_simulcast_encodes_transports_all_rids_and_suspen
         if let Ok(Some(sample)) =
             tokio::time::timeout(Duration::from_millis(200), handle_b.inbound_rx.recv()).await
             && sample.kind == WebRtcMediaKind::Video
-            && let Some(rid) = sample.rid
+            && let Some((_, data, Some(rid))) = sample.as_media()
         {
-            assert!(!sample.data.is_empty());
-            *rx_by_rid.entry(rid).or_insert(0) += 1;
+            assert!(!data.is_empty());
+            *rx_by_rid.entry(rid.to_string()).or_insert(0) += 1;
             if rx_by_rid.get("q").copied().unwrap_or(0) >= 4
                 && rx_by_rid.get("h").copied().unwrap_or(0) >= 4
                 && rx_by_rid.get("f").copied().unwrap_or(0) >= 4
@@ -393,8 +393,9 @@ async fn webrtc_vp9_temporal_svc_loopback_encodes_adapts_bitrate_and_decodes_fra
         if let Ok(Some(s)) =
             tokio::time::timeout(Duration::from_millis(200), handle_b.inbound_rx.recv()).await
             && s.kind == WebRtcMediaKind::Video
+            && let Some((_, data, _)) = s.as_media()
         {
-            rx_frames.push(s.data.to_vec());
+            rx_frames.push(data.to_vec());
         }
     }
     assert!(

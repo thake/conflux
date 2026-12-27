@@ -114,7 +114,7 @@ async fn jitsi_source_add_remove_churn_reuses_slots_and_prevents_leaks() {
 
     let mut ended_count = 0usize;
     while let Ok(sample) = inbound_rx.try_recv() {
-        if sample.ended {
+        if sample.is_ended() {
             ended_count += 1;
         }
     }
@@ -337,7 +337,7 @@ async fn jitsi_jingle_terminated_emits_video_ended_for_active_tracks() {
     while tokio::time::Instant::now() < deadline {
         if let Ok(Ok(sample)) =
             tokio::time::timeout(Duration::from_millis(120), bridge.inbound_rx.recv()).await
-            && sample.ended
+            && sample.is_ended()
             && sample.mid.contains("5001")
         {
             saw_ended = true;
@@ -493,7 +493,7 @@ async fn jitsi_source_remove_and_participant_left_emit_audio_ended() {
 
     let mut ended_audio = Vec::new();
     while let Ok(sample) = inbound_rx.try_recv() {
-        if sample.ended && sample.kind == WebRtcMediaKind::Audio {
+        if sample.is_ended() && sample.kind == WebRtcMediaKind::Audio {
             ended_audio.push(sample.mid);
         }
     }

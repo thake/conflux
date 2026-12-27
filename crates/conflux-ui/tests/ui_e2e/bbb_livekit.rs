@@ -342,7 +342,7 @@ fn headless_gtk4_ui_live_standalone_livekit_e2e() {
             tokio::select! {
                 _ = &mut wait_stop => break,
                 Ok(sample) = inbound.recv() => {
-                    if !sample.ended {
+                    if sample.as_media().is_some() {
                         match sample.kind {
                             conflux_media::webrtc::WebRtcMediaKind::Audio
                             | conflux_media::webrtc::WebRtcMediaKind::ScreenAudio => {

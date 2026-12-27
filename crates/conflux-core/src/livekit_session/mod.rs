@@ -4,11 +4,15 @@
 //! (`livekit_backend`) so both protocols share identical dual-PC WebRTC negotiation,
 //! Trickle ICE buffering, and Opus/VP8 media transport.
 
+pub(crate) mod bridge;
 mod controls;
 mod publish;
+mod registry;
 mod sdp_helpers;
 #[cfg(test)]
 mod tests;
+pub use registry::LiveKitSessionStateCounts;
+use registry::LiveKitTrackRegistry;
 use sdp_helpers::*;
 
 use crate::protocol::{CoreError, CoreResult};
@@ -30,15 +34,37 @@ use conflux_media::{
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tracing::{debug, info, warn};
 
 /// Maximum queued remote trickle ICE candidates retained per PeerConnection before SDP bind.
 pub const MAX_PENDING_TRICKLE_CANDIDATES: usize = 128;
 
+/// Remote track subscription strategy for [`LiveKitSession`], making invalid boolean
+/// combinations (e.g. `auto_subscribe=true` + `subscribe_remote=false`) unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveKitSubscribeMode {
+    /// Server auto-subscribes all remote tracks (`auto_subscribe=1`, standard LiveKit Meet / MatrixRTC).
+    Auto,
+    /// Explicit per-track `UpdateSubscription` (`auto_subscribe=0`, matching official BBB 4.0).
+    Selective,
+    /// Headless publisher (`auto_subscribe=0`, zero remote subscriptions, avoiding N×N download load).
+    PublishOnly,
+}
+
+impl LiveKitSubscribeMode {
+    pub(super) fn auto_subscribe(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    pub(super) fn needs_explicit_subscribe(self) -> bool {
+        matches!(self, Self::Selective)
+    }
+}
+
 /// Cached `(width, height, visible, priority)` receive-side viewport preference for a remote video `mid`.
-type ViewportSpec = (u32, u32, bool, u32);
+pub(super) type ViewportSpec = (u32, u32, bool, u32);
 
 #[derive(Debug, Clone)]
 struct PublishVideoParams {
@@ -54,6 +80,7 @@ pub struct LiveKitSession {
     pub client: Arc<LiveKitClient>,
     pub join_info: LiveKitJoinInfo,
     subscriber: Arc<Mutex<Option<WebRtcHandle>>>,
+    subscriber_closed: Arc<AtomicBool>,
     sub_fwd_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     publisher: Arc<Mutex<Option<WebRtcHandle>>>,
     rebuild_lock: Mutex<()>,
@@ -67,14 +94,7 @@ pub struct LiveKitSession {
     screen_audio_track: Arc<Mutex<Option<(LiveKitTrackInfo, String)>>>,
     pending_pub_candidates: Arc<Mutex<Vec<String>>>,
     pending_sub_candidates: Arc<Mutex<Vec<String>>>,
-    track_labels: Arc<RwLock<HashMap<String, String>>>,
-    participant_labels: Arc<RwLock<HashMap<String, String>>>,
-    mid_labels: Arc<RwLock<HashMap<String, String>>>,
-    track_to_mid: Arc<Mutex<HashMap<String, String>>>,
-    mid_to_track_sid: Arc<Mutex<HashMap<String, String>>>,
-    desired_viewports: Arc<Mutex<HashMap<String, ViewportSpec>>>,
-    participant_video_tracks: Arc<Mutex<HashMap<String, HashSet<String>>>>,
-    participant_audio_tracks: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    registry: Arc<RwLock<LiveKitTrackRegistry>>,
     inbound_media_tx: broadcast::Sender<WebRtcInboundSample>,
     inbound_data_tx: broadcast::Sender<LiveKitDataMessage>,
     keyframe_requested: Arc<AtomicBool>,
@@ -93,27 +113,26 @@ pub struct LiveKitSession {
 }
 
 impl LiveKitSession {
-    /// Connects to a LiveKit RTC endpoint with `auto_subscribe = true` and starts the background
-    /// Subscriber/Trickle ICE loop.
+    /// Connects to a LiveKit RTC endpoint in [`LiveKitSubscribeMode::Auto`] mode.
     pub async fn connect(ws_url: &str, token: &str, bind_addr: SocketAddr) -> CoreResult<Self> {
-        Self::connect_with_options(ws_url, token, bind_addr, true).await
+        Self::connect_with_mode(ws_url, token, bind_addr, LiveKitSubscribeMode::Auto).await
     }
 
-    /// Connects to a LiveKit RTC endpoint with explicit `auto_subscribe` control (`false` matches
-    /// official BBB 4.0 selective track subscription via `UpdateSubscription`) and starts the
+    /// Connects to a LiveKit RTC endpoint with an explicit [`LiveKitSubscribeMode`] and starts the
     /// background Subscriber/Trickle ICE loop.
-    pub async fn connect_with_options(
+    pub async fn connect_with_mode(
         ws_url: &str,
         token: &str,
         bind_addr: SocketAddr,
-        auto_subscribe: bool,
+        mode: LiveKitSubscribeMode,
     ) -> CoreResult<Self> {
         let (lk_client, join_info, mut rx) =
-            LiveKitClient::connect_with_options(ws_url, token, auto_subscribe)
+            LiveKitClient::connect_with_options(ws_url, token, mode.auto_subscribe())
                 .await
                 .map_err(|e| CoreError::Media(e.to_string()))?;
         let client = Arc::new(lk_client);
         let subscriber: Arc<Mutex<Option<WebRtcHandle>>> = Arc::new(Mutex::new(None));
+        let subscriber_closed = Arc::new(AtomicBool::new(false));
         let sub_fwd_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
             Arc::new(std::sync::Mutex::new(None));
         let publisher: Arc<Mutex<Option<WebRtcHandle>>> = Arc::new(Mutex::new(None));
@@ -121,95 +140,38 @@ impl LiveKitSession {
         let pending_sub_candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let (inbound_media_tx, _) = broadcast::channel::<WebRtcInboundSample>(512);
         let (inbound_data_tx, _) = broadcast::channel::<LiveKitDataMessage>(128);
-        let track_labels: Arc<RwLock<HashMap<String, String>>> =
-            Arc::new(RwLock::new(HashMap::new()));
-        let participant_labels: Arc<RwLock<HashMap<String, String>>> =
-            Arc::new(RwLock::new(HashMap::new()));
-        let mid_labels: Arc<RwLock<HashMap<String, String>>> =
-            Arc::new(RwLock::new(HashMap::new()));
-        let track_to_mid: Arc<Mutex<HashMap<String, String>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let mid_to_track_sid: Arc<Mutex<HashMap<String, String>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let desired_viewports: Arc<Mutex<HashMap<String, ViewportSpec>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let participant_video_tracks: Arc<Mutex<HashMap<String, HashSet<String>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let participant_audio_tracks: Arc<Mutex<HashMap<String, HashSet<String>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let registry: Arc<RwLock<LiveKitTrackRegistry>> =
+            Arc::new(RwLock::new(LiveKitTrackRegistry::default()));
         let cam_track_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let sfu_subscribed_mask = Arc::new(AtomicU8::new(SIMULCAST_MASK_ALL));
         let e2ee = conflux_media::global_frame_cryptor(conflux_media::LIVEKIT_E2EE_SALT);
         let e2ee_sub = e2ee.clone();
-        let muted_video_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-        let active_video_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-        let active_audio_mids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-        let mut initial_sub_requests: Vec<(String, Vec<String>)> = Vec::new();
-        let subscribed_remote_tracks: Arc<Mutex<HashSet<String>>> =
-            Arc::new(Mutex::new(HashSet::new()));
-        {
-            let mut tl = track_labels.write().await;
-            let mut pl = participant_labels.write().await;
-            let mut pvt = participant_video_tracks.lock().await;
-            let mut pat = participant_audio_tracks.lock().await;
-            let mut sub_set = subscribed_remote_tracks.lock().await;
-            for p in &join_info.other_participants {
-                let display_lbl = effective_participant_label(&p.name, &p.identity, &p.sid);
-                pl.insert(p.sid.clone(), display_lbl.clone());
-                let v_entry = pvt.entry(p.sid.clone()).or_default();
-                let a_entry = pat.entry(p.sid.clone()).or_default();
-                let mut to_sub = Vec::new();
-                for t in &p.tracks {
-                    let lbl = if t.source == LiveKitTrackSource::ScreenShare {
-                        format!("{display_lbl} (Screen Share)")
-                    } else {
-                        display_lbl.clone()
-                    };
-                    tl.insert(t.sid.clone(), lbl);
-                    match t.kind {
-                        LiveKitTrackKind::Video => {
-                            v_entry.insert(t.sid.clone());
-                        }
-                        LiveKitTrackKind::Audio => {
-                            a_entry.insert(t.sid.clone());
-                        }
-                        _ => {}
-                    }
-                    if !auto_subscribe && !t.sid.is_empty() && sub_set.insert(t.sid.clone()) {
-                        to_sub.push(t.sid.clone());
-                    }
-                }
-                if !to_sub.is_empty() {
-                    initial_sub_requests.push((p.sid.clone(), to_sub));
-                }
-            }
-        }
+
+        let initial_sub_requests = registry.write().await.hydrate_from_join(&join_info, mode);
         for (psid, sids) in initial_sub_requests {
-            let _ = client.update_subscription(&psid, sids, true).await;
+            if let Err(e) = client.update_subscription(&psid, sids.clone(), true).await {
+                warn!(
+                    participant_sid = %psid,
+                    error = %e,
+                    "Initial LiveKit selective update_subscription failed; rolling back for retry"
+                );
+                registry.write().await.rollback_subscribed_tracks(&sids);
+            }
         }
 
         let client_bg = Arc::clone(&client);
         let sub_bg = Arc::clone(&subscriber);
+        let sub_closed_bg = Arc::clone(&subscriber_closed);
         let sub_fwd_bg = Arc::clone(&sub_fwd_task);
         let pub_bg = Arc::clone(&publisher);
         let pending_pub_bg = Arc::clone(&pending_pub_candidates);
         let pending_sub_bg = Arc::clone(&pending_sub_candidates);
         let inbound_tx_bg = inbound_media_tx.clone();
         let inbound_data_bg = inbound_data_tx.clone();
-        let track_labels_bg = Arc::clone(&track_labels);
-        let participant_labels_bg = Arc::clone(&participant_labels);
-        let mid_labels_bg = Arc::clone(&mid_labels);
-        let track_to_mid_bg = Arc::clone(&track_to_mid);
-        let mid_to_track_bg = Arc::clone(&mid_to_track_sid);
-        let desired_vp_bg = Arc::clone(&desired_viewports);
-        let pvt_bg = Arc::clone(&participant_video_tracks);
-        let pat_bg = Arc::clone(&participant_audio_tracks);
+        let registry_bg = Arc::clone(&registry);
+        let label_version = Arc::new(AtomicU64::new(0));
         let cam_sid_bg = Arc::clone(&cam_track_sid);
         let sfu_mask_bg = Arc::clone(&sfu_subscribed_mask);
-        let muted_mids_bg = Arc::clone(&muted_video_mids);
-        let active_mids_bg = Arc::clone(&active_video_mids);
-        let active_audio_bg = Arc::clone(&active_audio_mids);
-        let sub_tracks_bg = Arc::clone(&subscribed_remote_tracks);
         let sub_turn_servers: Vec<conflux_media::TurnServerConfig> = join_info
             .ice_servers
             .iter()
@@ -232,295 +194,106 @@ impl LiveKitSession {
                 };
                 match ev {
                     LiveKitEvent::ParticipantUpdated(p) => {
-                        let mut video_ended_to_emit: Vec<String> = Vec::new();
-                        let mut audio_ended_to_emit: Vec<String> = Vec::new();
-                        let mut newly_published_remote: Vec<String> = Vec::new();
-                        let is_remote = p.sid != local_sid_bg;
-                        {
-                            let mut tl = track_labels_bg.write().await;
-                            let mut pl = participant_labels_bg.write().await;
-                            let mut ml = mid_labels_bg.write().await;
-                            let mut t2m = track_to_mid_bg.lock().await;
-                            let mut m2t = mid_to_track_bg.lock().await;
-                            let mut dvp = desired_vp_bg.lock().await;
-                            let mut pvt = pvt_bg.lock().await;
-                            let mut pat = pat_bg.lock().await;
-                            let mut muted_mids = muted_mids_bg.lock().await;
-                            let mut active_v = active_mids_bg.lock().await;
-                            let mut active_a = active_audio_bg.lock().await;
-                            let mut sub_set = sub_tracks_bg.lock().await;
-                            let mut current_video_sids = HashSet::new();
-                            let mut current_audio_sids = HashSet::new();
-                            let display_lbl =
-                                effective_participant_label(&p.name, &p.identity, &p.sid);
-                            pl.insert(p.sid.clone(), display_lbl.clone());
-                            for t in &p.tracks {
-                                let lbl = if t.source == LiveKitTrackSource::ScreenShare {
-                                    format!("{display_lbl} (Screen Share)")
-                                } else {
-                                    display_lbl.clone()
-                                };
-                                tl.insert(t.sid.clone(), lbl.clone());
-                                if let Some(mid) = t2m.get(&t.sid) {
-                                    ml.insert(mid.clone(), lbl);
-                                }
-                                if !auto_subscribe
-                                    && is_remote
-                                    && !t.sid.is_empty()
-                                    && sub_set.insert(t.sid.clone())
-                                {
-                                    newly_published_remote.push(t.sid.clone());
-                                }
-                                match t.kind {
-                                    LiveKitTrackKind::Video => {
-                                        current_video_sids.insert(t.sid.clone());
-                                        if let Some(mid) = t2m.get(&t.sid) {
-                                            if t.muted {
-                                                if muted_mids.insert(mid.clone()) {
-                                                    video_ended_to_emit.push(mid.clone());
-                                                }
-                                            } else {
-                                                muted_mids.remove(mid);
-                                            }
-                                        }
-                                    }
-                                    LiveKitTrackKind::Audio => {
-                                        current_audio_sids.insert(t.sid.clone());
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if let Some(prev_sids) =
-                                pvt.insert(p.sid.clone(), current_video_sids.clone())
-                            {
-                                for removed_sid in prev_sids.difference(&current_video_sids) {
-                                    sub_set.remove(removed_sid);
-                                    tl.remove(removed_sid);
-                                    if let Some(mid) = t2m.remove(removed_sid) {
-                                        active_v.remove(&mid);
-                                        m2t.remove(&mid);
-                                        dvp.remove(&mid);
-                                        ml.remove(&mid);
-                                        muted_mids.remove(&mid);
-                                        video_ended_to_emit.push(mid);
-                                    }
-                                }
-                            }
-                            if let Some(prev_audio_sids) =
-                                pat.insert(p.sid.clone(), current_audio_sids.clone())
-                            {
-                                for removed_sid in prev_audio_sids.difference(&current_audio_sids) {
-                                    sub_set.remove(removed_sid);
-                                    tl.remove(removed_sid);
-                                    if let Some(mid) = t2m.remove(removed_sid) {
-                                        active_a.remove(&mid);
-                                        m2t.remove(&mid);
-                                        ml.remove(&mid);
-                                        audio_ended_to_emit.push(mid);
-                                    }
-                                }
-                            }
-                        }
-                        for mid in video_ended_to_emit {
+                        let outcome = registry_bg.write().await.apply_participant_updated(
+                            &p,
+                            &local_sid_bg,
+                            mode,
+                        );
+                        label_version.fetch_add(1, Ordering::Release);
+                        for mid in outcome.video_ended {
                             let _ = inbound_tx_bg.send(WebRtcInboundSample::video_ended(mid));
                         }
-                        for mid in audio_ended_to_emit {
+                        for mid in outcome.audio_ended {
                             let _ = inbound_tx_bg.send(WebRtcInboundSample::audio_ended(mid));
                         }
-                        if !newly_published_remote.is_empty() {
-                            let _ = client_bg
-                                .update_subscription(&p.sid, newly_published_remote, true)
-                                .await;
+                        if !outcome.tracks_to_subscribe.is_empty() {
+                            let sids = outcome.tracks_to_subscribe;
+                            if let Err(e) = client_bg
+                                .update_subscription(&p.sid, sids.clone(), true)
+                                .await
+                            {
+                                warn!(
+                                    participant_sid = %p.sid,
+                                    error = %e,
+                                    "LiveKit selective update_subscription failed; rolling back for retry"
+                                );
+                                registry_bg.write().await.rollback_subscribed_tracks(&sids);
+                            }
                         }
                     }
                     LiveKitEvent::ParticipantLeft { sid } => {
-                        let mut video_ended_to_emit: Vec<String> = Vec::new();
-                        let mut audio_ended_to_emit: Vec<String> = Vec::new();
-                        {
-                            let mut tl = track_labels_bg.write().await;
-                            participant_labels_bg.write().await.remove(&sid);
-                            let mut ml = mid_labels_bg.write().await;
-                            let mut t2m = track_to_mid_bg.lock().await;
-                            let mut m2t = mid_to_track_bg.lock().await;
-                            let mut dvp = desired_vp_bg.lock().await;
-                            let mut pvt = pvt_bg.lock().await;
-                            let mut pat = pat_bg.lock().await;
-                            let mut muted_mids = muted_mids_bg.lock().await;
-                            let mut active_v = active_mids_bg.lock().await;
-                            let mut active_a = active_audio_bg.lock().await;
-                            let mut sub_set = sub_tracks_bg.lock().await;
-                            if let Some(sids) = pvt.remove(&sid) {
-                                for track_sid in sids {
-                                    sub_set.remove(&track_sid);
-                                    tl.remove(&track_sid);
-                                    if let Some(mid) = t2m.remove(&track_sid) {
-                                        active_v.remove(&mid);
-                                        m2t.remove(&mid);
-                                        dvp.remove(&mid);
-                                        ml.remove(&mid);
-                                        muted_mids.remove(&mid);
-                                        video_ended_to_emit.push(mid);
-                                    }
-                                }
-                            }
-                            if let Some(audio_sids) = pat.remove(&sid) {
-                                for track_sid in audio_sids {
-                                    sub_set.remove(&track_sid);
-                                    tl.remove(&track_sid);
-                                    if let Some(mid) = t2m.remove(&track_sid) {
-                                        active_a.remove(&mid);
-                                        m2t.remove(&mid);
-                                        ml.remove(&mid);
-                                        audio_ended_to_emit.push(mid);
-                                    }
-                                }
-                            }
-                        }
-                        for mid in video_ended_to_emit {
+                        let (video_ended, audio_ended) =
+                            registry_bg.write().await.apply_participant_left(&sid);
+                        label_version.fetch_add(1, Ordering::Release);
+                        for mid in video_ended {
                             let _ = inbound_tx_bg.send(WebRtcInboundSample::video_ended(mid));
                         }
-                        for mid in audio_ended_to_emit {
+                        for mid in audio_ended {
                             let _ = inbound_tx_bg.send(WebRtcInboundSample::audio_ended(mid));
                         }
                     }
                     LiveKitEvent::OfferReceived { sdp, id } => {
-                        // Parse active & inactive video AND audio mids from LiveKit's Subscriber SDP offer
                         let (parsed_video, inactive_video, parsed_audio, inactive_audio) =
                             parse_livekit_mids(&sdp);
-                        let parsed_v_mids: std::collections::HashSet<String> =
+                        let parsed_v_mids: HashSet<String> =
                             parsed_video.iter().map(|(m, _)| m.clone()).collect();
-                        let parsed_a_mids: std::collections::HashSet<String> =
+                        let parsed_a_mids: HashSet<String> =
                             parsed_audio.iter().map(|(m, _)| m.clone()).collect();
-                        let mut newly_added_tracks: Vec<(String, String)> = Vec::new();
-                        {
-                            let tl = track_labels_bg.read().await;
-                            let mut ml = mid_labels_bg.write().await;
-                            let mut t2m = track_to_mid_bg.lock().await;
-                            let mut m2t = mid_to_track_bg.lock().await;
-                            let mut dvp = desired_vp_bg.lock().await;
-                            let mut muted_mids = muted_mids_bg.lock().await;
-                            let mut active_v = active_mids_bg.lock().await;
-                            let mut active_a = active_audio_bg.lock().await;
-                            for (mid, track_id) in parsed_video {
-                                // If an existing mid is reassigned to a different track_id, emit
-                                // `video_ended` first so the UI recreates the tile with the new label.
-                                if let Some(prev_tid) = m2t.get(&mid)
-                                    && prev_tid != &track_id
-                                    && active_v.contains(&mid)
-                                {
-                                    ml.remove(&mid);
-                                    dvp.remove(&mid);
-                                    muted_mids.remove(&mid);
-                                    let _ = inbound_tx_bg
-                                        .send(WebRtcInboundSample::video_ended(mid.clone()));
-                                }
-                                let is_new = active_v.insert(mid.clone());
-                                t2m.insert(track_id.clone(), mid.clone());
-                                m2t.insert(mid.clone(), track_id.clone());
-                                if is_new {
-                                    newly_added_tracks.push((mid.clone(), track_id.clone()));
-                                }
-                                if let Some(lbl) = tl.get(&track_id) {
-                                    ml.insert(mid, lbl.clone());
-                                }
-                            }
-                            for (mid, track_id) in parsed_audio {
-                                if let Some(prev_tid) = m2t.get(&mid)
-                                    && prev_tid != &track_id
-                                    && active_a.contains(&mid)
-                                {
-                                    ml.remove(&mid);
-                                    let _ = inbound_tx_bg
-                                        .send(WebRtcInboundSample::audio_ended(mid.clone()));
-                                }
-                                active_a.insert(mid.clone());
-                                t2m.insert(track_id.clone(), mid.clone());
-                                m2t.insert(mid.clone(), track_id.clone());
-                                if let Some(lbl) = tl.get(&track_id) {
-                                    ml.insert(mid, lbl.clone());
-                                }
-                            }
-                            for ended_mid in inactive_video {
-                                if active_v.remove(&ended_mid) {
-                                    ml.remove(&ended_mid);
-                                    m2t.remove(&ended_mid);
-                                    dvp.remove(&ended_mid);
-                                    muted_mids.remove(&ended_mid);
-                                    t2m.retain(|_, m| m != &ended_mid);
-                                    let _ = inbound_tx_bg
-                                        .send(WebRtcInboundSample::video_ended(ended_mid));
-                                }
-                            }
-                            for ended_mid in inactive_audio {
-                                if active_a.remove(&ended_mid) {
-                                    ml.remove(&ended_mid);
-                                    m2t.remove(&ended_mid);
-                                    t2m.retain(|_, m| m != &ended_mid);
-                                    let _ = inbound_tx_bg
-                                        .send(WebRtcInboundSample::audio_ended(ended_mid));
-                                }
-                            }
+                        let offer_outcome = registry_bg.write().await.apply_offer_mids(
+                            parsed_video,
+                            inactive_video,
+                            parsed_audio,
+                            inactive_audio,
+                        );
+                        label_version.fetch_add(1, Ordering::Release);
+                        for mid in offer_outcome.video_ended {
+                            let _ = inbound_tx_bg.send(WebRtcInboundSample::video_ended(mid));
+                        }
+                        for mid in offer_outcome.audio_ended {
+                            let _ = inbound_tx_bg.send(WebRtcInboundSample::audio_ended(mid));
                         }
 
-                        let mut guard = sub_bg.lock().await;
+                        // Attempt in-place reoffer if a Subscriber PC already exists; drop the
+                        // subscriber mutex BEFORE any network STUN/TURN offer acceptance so
+                        // concurrent trickle ICE candidates and `close()` are never blocked.
                         let mut recreated_sub = false;
-                        let reoffer_attempt = if let Some(existing) = guard.as_ref() {
-                            match existing.accept_reoffer(&sdp).await {
-                                Ok(ans) => Some(Ok(ans)),
-                                Err(e) => {
-                                    warn!(
-                                        error = %e,
-                                        "LiveKit Subscriber accept_reoffer failed; recreating fresh Subscriber PeerConnection"
-                                    );
-                                    if let Some(old) = guard.take() {
-                                        old.stop();
+                        let reoffer_attempt = {
+                            let mut guard = sub_bg.lock().await;
+                            if let Some(existing) = guard.as_ref() {
+                                match existing.accept_reoffer(&sdp).await {
+                                    Ok(ans) => Some(Ok(ans)),
+                                    Err(e) => {
+                                        warn!(
+                                            error = %e,
+                                            "LiveKit Subscriber accept_reoffer failed; recreating fresh Subscriber PeerConnection"
+                                        );
+                                        if let Some(old) = guard.take() {
+                                            old.stop();
+                                        }
+                                        recreated_sub = true;
+                                        None
                                     }
-                                    recreated_sub = true;
-                                    None
                                 }
+                            } else {
+                                None
                             }
-                        } else {
-                            None
                         };
                         if recreated_sub {
-                            // Emit ended tombstones for any stale mids absent from the fresh Subscriber offer.
-                            let mut ml = mid_labels_bg.write().await;
-                            let mut t2m = track_to_mid_bg.lock().await;
-                            let mut m2t = mid_to_track_bg.lock().await;
-                            let mut dvp = desired_vp_bg.lock().await;
-                            let mut muted_mids = muted_mids_bg.lock().await;
-                            let mut active_v = active_mids_bg.lock().await;
-                            let mut active_a = active_audio_bg.lock().await;
-                            let stale_v: Vec<String> = active_v
-                                .iter()
-                                .filter(|m| !parsed_v_mids.contains(*m))
-                                .cloned()
-                                .collect();
+                            let (stale_v, stale_a) = registry_bg
+                                .write()
+                                .await
+                                .prune_stale_after_sub_recreate(&parsed_v_mids, &parsed_a_mids);
                             for mid in stale_v {
-                                active_v.remove(&mid);
-                                ml.remove(&mid);
-                                m2t.remove(&mid);
-                                dvp.remove(&mid);
-                                muted_mids.remove(&mid);
-                                t2m.retain(|_, m| m != &mid);
                                 let _ = inbound_tx_bg.send(WebRtcInboundSample::video_ended(mid));
                             }
-                            let stale_a: Vec<String> = active_a
-                                .iter()
-                                .filter(|m| !parsed_a_mids.contains(*m))
-                                .cloned()
-                                .collect();
                             for mid in stale_a {
-                                active_a.remove(&mid);
-                                ml.remove(&mid);
-                                m2t.remove(&mid);
-                                t2m.retain(|_, m| m != &mid);
                                 let _ = inbound_tx_bg.send(WebRtcInboundSample::audio_ended(mid));
                             }
                         }
                         let answer_res = if let Some(res) = reoffer_attempt {
                             res
                         } else {
+                            // Network ICE/STUN/TURN negotiation runs with ZERO locks held!
                             match WebRtcPeer::accept_offer_with_ice_and_e2ee(
                                 &sdp,
                                 bind_addr,
@@ -545,8 +318,16 @@ impl LiveKitSession {
                                     );
                                     let fwd_tx = inbound_tx_bg.clone();
                                     let fwd_data_tx = inbound_data_bg.clone();
-                                    let ml_fwd = Arc::clone(&mid_labels_bg);
+                                    let reg_fwd = Arc::clone(&registry_bg);
+                                    let lbl_ver_fwd = Arc::clone(&label_version);
                                     let fwd_handle = tokio::spawn(async move {
+                                        // Task-local label cache keyed by `mid` avoids contending
+                                        // on `registry_bg.read().await` on every video frame;
+                                        // invalidated automatically when `label_version` bumps.
+                                        let mut label_cache: HashMap<String, Option<String>> =
+                                            HashMap::new();
+                                        let mut cached_ver = u64::MAX;
+                                        let mut dc_open = true;
                                         loop {
                                             tokio::select! {
                                                 maybe_sample = sub_rx.recv() => {
@@ -556,29 +337,48 @@ impl LiveKitSession {
                                                     if sample.kind
                                                         != conflux_media::webrtc::WebRtcMediaKind::Audio
                                                         && sample.label.is_none()
-                                                        && let Some(lbl) =
-                                                            ml_fwd.read().await.get(&sample.mid)
                                                     {
-                                                        sample.label = Some(lbl.clone());
+                                                        let ver = lbl_ver_fwd.load(Ordering::Acquire);
+                                                        if ver != cached_ver {
+                                                            label_cache.clear();
+                                                            cached_ver = ver;
+                                                        }
+                                                        if let Some(lbl_opt) =
+                                                            label_cache.get(&sample.mid)
+                                                        {
+                                                            sample.label = lbl_opt.clone();
+                                                        } else {
+                                                            let lbl_opt = reg_fwd
+                                                                .read()
+                                                                .await
+                                                                .mid_label(&sample.mid);
+                                                            if label_cache.len() >= 256 {
+                                                                label_cache.clear();
+                                                            }
+                                                            label_cache.insert(
+                                                                sample.mid.clone(),
+                                                                lbl_opt.clone(),
+                                                            );
+                                                            sample.label = lbl_opt;
+                                                        }
                                                     }
                                                     let _ = fwd_tx.send(sample);
                                                 }
-                                                maybe_dc = sub_data_rx.recv() => {
-                                                    if let Some(dc) = maybe_dc
-                                                        && let Some(parsed) =
-                                                            decode_livekit_data_packet(&dc.data)
-                                                    {
-                                                        let _ = fwd_data_tx.send(parsed);
+                                                maybe_dc = sub_data_rx.recv(), if dc_open => {
+                                                    match maybe_dc {
+                                                        Some(dc) => {
+                                                            if let Some(parsed) =
+                                                                decode_livekit_data_packet(&dc.data)
+                                                            {
+                                                                let _ = fwd_data_tx.send(parsed);
+                                                            }
+                                                        }
+                                                        None => dc_open = false,
                                                     }
                                                 }
                                             }
                                         }
                                     });
-                                    if let Ok(mut slot) = sub_fwd_bg.lock()
-                                        && let Some(prev) = slot.replace(fwd_handle)
-                                    {
-                                        prev.abort();
-                                    }
                                     let queued = {
                                         let mut q = pending_sub_bg.lock().await;
                                         std::mem::take(&mut *q)
@@ -586,13 +386,26 @@ impl LiveKitSession {
                                     for cand in queued {
                                         let _ = handle.add_remote_candidate(cand).await;
                                     }
-                                    *guard = Some(handle);
+                                    let mut guard = sub_bg.lock().await;
+                                    if sub_closed_bg.load(Ordering::Acquire) {
+                                        drop(guard);
+                                        fwd_handle.abort();
+                                        handle.stop();
+                                        continue;
+                                    }
+                                    if let Ok(mut slot) = sub_fwd_bg.lock()
+                                        && let Some(prev) = slot.replace(fwd_handle)
+                                    {
+                                        prev.abort();
+                                    }
+                                    if let Some(prev_sub) = guard.replace(handle) {
+                                        prev_sub.stop();
+                                    }
                                     Ok(ans)
                                 }
                                 Err(e) => Err(e),
                             }
                         };
-                        drop(guard);
                         match answer_res {
                             Ok(answer_sdp) => {
                                 info!(
@@ -601,19 +414,28 @@ impl LiveKitSession {
                                 );
                                 if let Err(e) = client_bg.send_answer(&answer_sdp, id).await {
                                     warn!(error = %e, "Failed to send LiveKit Subscriber Answer");
-                                } else if !newly_added_tracks.is_empty() {
-                                    // With `adaptive_stream=1`, LiveKit starts subscribed video tracks
-                                    // waiting for initial viewport dimensions. Send any UI-reported
-                                    // viewport immediately, or default to unpaused 1280x720 HIGH until
-                                    // the UI layout narrows individual tiles (e.g. filmstrip thumbnails).
-                                    let dvp = desired_vp_bg.lock().await.clone();
-                                    for (mid, track_sid) in newly_added_tracks {
-                                        let settings =
-                                            if let Some(&(w, h, vis, prio)) = dvp.get(&mid) {
-                                                build_track_settings(track_sid, w, h, vis, prio)
-                                            } else {
-                                                build_track_settings(track_sid, 1280, 720, true, 0)
-                                            };
+                                } else if !offer_outcome.newly_added_video.is_empty() {
+                                    // Snapshot desired viewports under a brief read lock before network I/O.
+                                    let settings_batch: Vec<(String, LiveKitTrackSettings)> = {
+                                        let reg = registry_bg.read().await;
+                                        offer_outcome
+                                            .newly_added_video
+                                            .into_iter()
+                                            .map(|(mid, track_sid)| {
+                                                let s = if let Some((w, h, vis, prio)) =
+                                                    reg.desired_viewport(&mid)
+                                                {
+                                                    build_track_settings(track_sid, w, h, vis, prio)
+                                                } else {
+                                                    build_track_settings(
+                                                        track_sid, 1280, 720, true, 0,
+                                                    )
+                                                };
+                                                (mid, s)
+                                            })
+                                            .collect()
+                                    };
+                                    for (mid, settings) in settings_batch {
                                         if let Err(e) =
                                             client_bg.update_track_settings(&settings).await
                                         {
@@ -693,17 +515,9 @@ impl LiveKitSession {
                                 old_sub.stop();
                             }
                             pending_sub_bg.lock().await.clear();
-                            let stale_v: Vec<String> =
-                                active_mids_bg.lock().await.drain().collect();
-                            let stale_a: Vec<String> =
-                                active_audio_bg.lock().await.drain().collect();
-                            mid_labels_bg.write().await.clear();
-                            participant_labels_bg.write().await.clear();
-                            track_to_mid_bg.lock().await.clear();
-                            mid_to_track_bg.lock().await.clear();
-                            desired_vp_bg.lock().await.clear();
-                            muted_mids_bg.lock().await.clear();
-                            sub_tracks_bg.lock().await.clear();
+                            let (stale_v, stale_a) =
+                                registry_bg.write().await.clear_on_full_rejoin();
+                            label_version.fetch_add(1, Ordering::Release);
                             for mid in stale_v {
                                 let _ = inbound_tx_bg.send(WebRtcInboundSample::video_ended(mid));
                             }
@@ -730,6 +544,7 @@ impl LiveKitSession {
             client,
             join_info,
             subscriber,
+            subscriber_closed,
             sub_fwd_task,
             publisher,
             rebuild_lock: Mutex::new(()),
@@ -743,14 +558,7 @@ impl LiveKitSession {
             screen_audio_track: Arc::new(Mutex::new(None)),
             pending_pub_candidates,
             pending_sub_candidates,
-            track_labels,
-            participant_labels,
-            mid_labels,
-            track_to_mid,
-            mid_to_track_sid,
-            desired_viewports,
-            participant_video_tracks,
-            participant_audio_tracks,
+            registry,
             inbound_media_tx,
             inbound_data_tx,
             keyframe_requested: Arc::new(AtomicBool::new(false)),
@@ -770,10 +578,18 @@ impl LiveKitSession {
             signal_task,
         })
     }
+
+    /// Returns live counts of all internal tracking maps/queues for churn-leak verification.
+    pub async fn debug_state_counts(&self) -> LiveKitSessionStateCounts {
+        let pending_pub = self.pending_pub_candidates.lock().await.len();
+        let pending_sub = self.pending_sub_candidates.lock().await.len();
+        self.registry.read().await.counts(pending_pub, pending_sub)
+    }
 }
 
 impl Drop for LiveKitSession {
     fn drop(&mut self) {
+        self.subscriber_closed.store(true, Ordering::Release);
         self.signal_task.abort();
         if let Ok(mut slot) = self.sub_fwd_task.lock()
             && let Some(h) = slot.take()
@@ -806,38 +622,5 @@ fn build_track_settings(
         quality,
         fps,
         priority,
-    }
-}
-
-/// Snapshot of internal map sizes for memory-leak / churn regression testing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LiveKitSessionStateCounts {
-    pub track_labels: usize,
-    pub participant_labels: usize,
-    pub mid_labels: usize,
-    pub track_to_mid: usize,
-    pub mid_to_track_sid: usize,
-    pub desired_viewports: usize,
-    pub participant_video_tracks: usize,
-    pub participant_audio_tracks: usize,
-    pub pending_pub_candidates: usize,
-    pub pending_sub_candidates: usize,
-}
-
-impl LiveKitSession {
-    /// Returns live counts of all internal tracking maps/queues for churn-leak verification.
-    pub async fn debug_state_counts(&self) -> LiveKitSessionStateCounts {
-        LiveKitSessionStateCounts {
-            track_labels: self.track_labels.read().await.len(),
-            participant_labels: self.participant_labels.read().await.len(),
-            mid_labels: self.mid_labels.read().await.len(),
-            track_to_mid: self.track_to_mid.lock().await.len(),
-            mid_to_track_sid: self.mid_to_track_sid.lock().await.len(),
-            desired_viewports: self.desired_viewports.lock().await.len(),
-            participant_video_tracks: self.participant_video_tracks.lock().await.len(),
-            participant_audio_tracks: self.participant_audio_tracks.lock().await.len(),
-            pending_pub_candidates: self.pending_pub_candidates.lock().await.len(),
-            pending_sub_candidates: self.pending_sub_candidates.lock().await.len(),
-        }
     }
 }

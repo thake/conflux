@@ -3,74 +3,22 @@ use crate::presenter_window::PresenterWindow;
 use conflux_media::{
     AdaptiveVideoQuality, AudioPipeline, MicLevelMonitor, MultiStreamVideoReceiver, RdpFrame,
     RemoteVideoStream, ScreenAudioCapture, ScreenCaptureSource, ScreenCastSession,
-    SharedAudioProcessing, SharedBackgroundEffect, SrtpAudioTransport, SrtpEndpointConfig,
-    SrtpVideoReceiver, SrtpVideoSender, VideoPipeline, WebRtcMicSender, WebRtcScreenAudioSender,
-    WebRtcVideoSender,
+    SharedAudioProcessing, SharedBackgroundEffect, SrtpAudioTransport, SrtpVideoReceiver,
+    SrtpVideoSender, VideoPipeline, WebRtcMicSender, WebRtcScreenAudioSender, WebRtcVideoSender,
 };
 use conflux_sfb::{AppSharingRole, NiceIceSession, SrtpKeyMaterial};
-use gtk4::gdk;
+use gtk4::Window;
 use gtk4::prelude::*;
-use gtk4::{Overlay, Picture, Window};
 use std::collections::HashMap;
 use std::rc::Rc;
 use tracing::{error, info};
 
-/// Returns `true` when a remote gallery tile represents a screen-share stream rather than a
-/// participant webcam (covers primary `0x5353_0001` as well as additional concurrent SFU shares).
-pub(crate) fn is_screen_share_tile(ssrc: u32, label: &str) -> bool {
-    ssrc == 0x5353_0001 || label == "Screen Share" || label.ends_with("(Screen Share)")
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LayoutMode {
-    Gallery,
-    Speaker,
-    TopStrip,
-    SideBySide,
-    Focus,
-}
-
-impl LayoutMode {
-    pub(crate) fn label(self) -> String {
-        match self {
-            LayoutMode::Gallery => crate::i18n::tr("view.gallery"),
-            LayoutMode::Speaker => crate::i18n::tr("view.speaker"),
-            LayoutMode::TopStrip => crate::i18n::tr("view.top_strip"),
-            LayoutMode::SideBySide => crate::i18n::tr("view.side_by_side"),
-            LayoutMode::Focus => crate::i18n::tr("view.focus"),
-        }
-    }
-
-    pub(crate) fn as_key(self) -> &'static str {
-        match self {
-            LayoutMode::Gallery => "gallery",
-            LayoutMode::Speaker => "speaker",
-            LayoutMode::TopStrip => "top_strip",
-            LayoutMode::SideBySide => "side_by_side",
-            LayoutMode::Focus => "focus",
-        }
-    }
-
-    pub(crate) fn from_key(key: &str) -> Self {
-        match key {
-            "speaker" => LayoutMode::Speaker,
-            "top_strip" => LayoutMode::TopStrip,
-            "side_by_side" => LayoutMode::SideBySide,
-            "focus" => LayoutMode::Focus,
-            _ => LayoutMode::Gallery,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct RemoteTileData {
-    pub(crate) ssrc: u32,
-    /// Optional WebRTC SDP `mid` (set for LiveKit / BBB / CMS WebRTC tracks so the stage
-    /// can report rendered tile dimensions for receive-side simulcast / Adaptive Stream).
-    pub(crate) mid: Option<String>,
-    pub(crate) label: String,
-    pub(crate) paintable: gdk::Paintable,
-}
+mod device_switch;
+mod types;
+pub(crate) use device_switch::{
+    hot_switch_audio_devices, hot_switch_audio_devices_selective, hot_switch_camera_device,
+};
+pub(crate) use types::{LayoutMode, RemoteTileData, is_screen_share_tile};
 
 #[derive(Debug)]
 pub(crate) enum UiMsg {
@@ -100,6 +48,11 @@ pub(crate) enum UiMsg {
     ScreenCastReady(Result<ScreenCastSession, String>),
     ScreenCastEndedExternally,
     GalleryStreamAdded(RemoteVideoStream),
+    GalleryStreamAnnounced {
+        ssrc: u32,
+        mid: String,
+        label: String,
+    },
     GalleryStreamLabeledAdded {
         stream: RemoteVideoStream,
         mid: Option<String>,
@@ -221,6 +174,7 @@ pub(crate) struct MediaState {
     pub(crate) has_unread_poll: bool,
     pub(crate) webrtc_mic_wanted_muted: bool,
     pub(crate) layout_mode: LayoutMode,
+    pub(crate) stage_page: usize,
     pub(crate) pinned_ssrcs: Vec<u32>,
     pub(crate) hide_self_view: bool,
     pub(crate) hide_non_video: bool,
@@ -333,16 +287,56 @@ impl Drop for MediaState {
             pop.set_child(None::<&gtk4::Widget>);
             pop.destroy();
         }
+        if let Some(pw) = self.presenter_window.take() {
+            pw.destroy();
+        }
         if let Some(h) = self.vbss_vsr_task.take() {
             h.abort();
         }
         if let Some(h) = self.rdp_task.take() {
             h.abort();
         }
+        if let Some(h) = self.webrtc_rx_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.webrtc_speakers_task.take() {
+            h.abort();
+        }
     }
 }
 
 impl MediaState {
+    /// Builds [`MediaState`] populated from persisted [`UserSettings`] and resolved initial
+    /// hardware/DSP/layout choices (single constructor shared by interactive startup and tests).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_settings(
+        settings: UserSettings,
+        persist_settings: bool,
+        initial_layout: LayoutMode,
+        selected_mic: Option<String>,
+        selected_speaker: Option<String>,
+        selected_camera: Option<String>,
+        initial_bg_effect: conflux_media::BackgroundEffect,
+        initial_audio_dsp: conflux_media::AudioProcessingConfig,
+    ) -> Self {
+        let mut m = Self::new_headless();
+        m.local_display_name = settings.display_name.clone();
+        m.webrtc_mic_wanted_muted = settings.join_muted;
+        m.layout_mode = initial_layout;
+        m.hide_self_view = settings.hide_self_view;
+        m.hide_non_video = settings.hide_non_video;
+        m.hide_whiteboard = settings.hide_whiteboard;
+        m.selected_mic = selected_mic;
+        m.selected_speaker = selected_speaker;
+        m.selected_camera = selected_camera;
+        m.prejoin_join_muted = settings.join_muted;
+        m.background_effect = conflux_media::new_shared_background_effect(initial_bg_effect);
+        m.audio_dsp = conflux_media::new_shared_audio_processing(initial_audio_dsp);
+        m.settings = settings;
+        m.persist_settings = persist_settings;
+        m
+    }
+
     pub(crate) fn new_headless() -> Self {
         Self {
             audio: None,
@@ -356,6 +350,7 @@ impl MediaState {
             has_unread_poll: false,
             webrtc_mic_wanted_muted: true,
             layout_mode: LayoutMode::Gallery,
+            stage_page: 0,
             pinned_ssrcs: Vec::new(),
             hide_self_view: false,
             hide_non_video: false,
@@ -666,254 +661,39 @@ impl MediaState {
                 .collect();
         if specs.len() >= 2 { specs } else { Vec::new() }
     }
-}
 
-/// Hot-switches the active SRTP or WebRTC/LiveKit audio pipeline to the newly chosen
-/// PipeWire mic/speaker without dropping the call, causing cross-device dropouts, or losing
-/// recovery ability if a chosen device fails to open.
-pub(crate) fn hot_switch_audio_devices_selective(
-    m: &mut MediaState,
-    switch_mic: bool,
-    switch_speaker: bool,
-) -> bool {
-    let mut ok = true;
-    // 1. WebRTC / LiveKit speaker hot-switch (never interrupts outbound mic)
-    if switch_speaker && let Some(ref tx) = m.webrtc_speaker_dev_tx {
-        let _ = tx.send(m.selected_speaker.clone());
-        info!(speaker = ?m.selected_speaker, "Hot-switched WebRTC speaker device mid-call");
-    }
-    // 2. WebRTC / LiveKit mic hot-switch (never interrupts remote speaker playback, and still
-    //    recovers even if a prior switch failed and left `webrtc_mic == None`!)
-    if switch_mic && m.webrtc_outbound_tx.is_some() {
-        let was_muted = if let Some(old_mic) = m.webrtc_mic.take() {
-            let mu = old_mic.is_muted();
-            drop(old_mic);
-            m.webrtc_mic_wanted_muted = mu;
-            mu
-        } else {
-            m.webrtc_mic_wanted_muted
-        };
-        if let Some(outbound_tx) = m.webrtc_outbound_tx.clone() {
-            match WebRtcMicSender::start_with_dsp(
-                outbound_tx,
-                m.selected_mic.as_deref(),
-                was_muted,
-                std::sync::Arc::clone(&m.audio_dsp),
-                m.webrtc_echo_probe.as_deref(),
-            ) {
-                Ok(new_mic) => {
-                    info!(mic = ?m.selected_mic, "Hot-switched WebRTC mic device mid-call");
-                    if let Some(old_cap) = m.screen_audio_capture.take() {
-                        let was_sa_muted = old_cap.is_muted();
-                        drop(old_cap);
-                        if let Ok(new_cap) = ScreenAudioCapture::start(new_mic.screen_audio_mixer())
-                        {
-                            new_cap.set_muted(was_sa_muted);
-                            m.screen_audio_capture = Some(new_cap);
-                        }
-                    }
-                    m.webrtc_mic = Some(new_mic);
-                }
-                Err(e) => {
-                    error!(error = %e, "Failed to restart WebRTC mic on new device");
-                    ok = false;
-                }
+    /// Records `names` (most prominent speaker first) at the front of `recent_speakers` (capped at
+    /// 16). Returns `true` only when the resulting speaker order actually changed so steady-state
+    /// LiveKit `SpeakersChanged` heartbeats — including multi-speaker overlap — never allocate or
+    /// trigger redundant Presenter Companion widget rebuilds.
+    pub(crate) fn record_recent_speakers<S: AsRef<str>>(&mut self, names: &[S]) -> bool {
+        let mut deduped: Vec<&str> = Vec::new();
+        for raw in names {
+            let trimmed = raw.as_ref().trim();
+            if !trimmed.is_empty() && !deduped.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                deduped.push(trimmed);
             }
         }
-    }
-
-    // 3. SfB SRTP audio hot-switch (still recovers if `srtp_audio` previously failed to open)
-    let Some((local_rx_port, remote_tx_port, remote_key)) = m.audio_endpoint else {
-        return ok;
-    };
-    let (mic_muted, spk_muted) = if let Some(old) = m.srtp_audio.take() {
-        let mm = old.is_muted();
-        let sm = old.is_speaker_muted();
-        drop(old);
-        m.webrtc_mic_wanted_muted = mm;
-        (mm, sm)
-    } else {
-        (m.webrtc_mic_wanted_muted, false)
-    };
-
-    let cfg = SrtpEndpointConfig {
-        local_bind_port: local_rx_port,
-        remote_host: "127.0.0.1".into(),
-        remote_port: remote_tx_port,
-        local_key: m.local_srtp_key.raw,
-        remote_key,
-    };
-    match SrtpAudioTransport::new_with_devices_dsp_and_ssrc(
-        &cfg,
-        false,
-        m.selected_mic.as_deref(),
-        m.selected_speaker.as_deref(),
-        std::sync::Arc::clone(&m.audio_dsp),
-        m.local_audio_ssrc,
-    ) {
-        Ok(mut transport) => {
-            transport.set_muted(mic_muted);
-            transport.set_speaker_muted(spk_muted);
-            if let Err(e) = transport.start() {
-                error!(error = %e, "Failed to restart SRTP audio on new device");
-                ok = false;
-            } else {
-                info!(
-                    mic = ?m.selected_mic,
-                    speaker = ?m.selected_speaker,
-                    "Hot-switched SRTP audio device mid-call"
-                );
-                if let Some(old_cap) = m.screen_audio_capture.take() {
-                    let was_sa_muted = old_cap.is_muted();
-                    drop(old_cap);
-                    if let Ok(new_cap) = ScreenAudioCapture::start(transport.screen_audio_mixer()) {
-                        new_cap.set_muted(was_sa_muted);
-                        m.screen_audio_capture = Some(new_cap);
-                    }
-                }
-                m.srtp_audio = Some(transport);
-            }
+        if deduped.is_empty() {
+            return false;
         }
-        Err(e) => {
-            error!(error = %e, "Failed to re-init SRTP audio on new device");
-            ok = false;
+        let unchanged = self.recent_speakers.len() >= deduped.len()
+            && deduped
+                .iter()
+                .zip(self.recent_speakers.iter())
+                .all(|(n, existing)| existing.eq_ignore_ascii_case(n));
+        if unchanged {
+            return false;
         }
-    }
-    ok
-}
-
-pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
-    let _ = hot_switch_audio_devices_selective(m, true, true);
-}
-
-/// Hot-switches the active live webcam sender (SRTP or WebRTC/LiveKit) to the newly chosen
-/// V4L2/PipeWire camera mid-call. Returns `false` if a previously active camera failed to reopen.
-pub(crate) fn hot_switch_camera_device(
-    m: &mut MediaState,
-    local_preview_picture: &Picture,
-    local_preview_frame: &Overlay,
-) -> bool {
-    // 1. WebRTC / LiveKit webcam hot-switch (independent of active screen share!)
-    if m.webrtc_video_tx.is_some()
-        && let Some(outbound_tx) = m.webrtc_outbound_tx.clone()
-    {
-        m.webrtc_video_tx = None;
-        let preset = conflux_media::camera_resolution_preset();
-        let (cw, ch) = preset.dimensions();
-        let cfps = preset.fps();
-        let sim_specs = m.desired_webcam_simulcast_specs(cw, ch, cfps);
-        match WebRtcVideoSender::start_with_simulcast(
-            conflux_media::VideoSource::Webcam,
-            outbound_tx,
-            conflux_media::webrtc::WebRtcMediaKind::Video,
-            m.webrtc_video_codec,
-            &sim_specs,
-            m.selected_camera.as_deref(),
-            Some(std::sync::Arc::clone(&m.background_effect)),
-            cw,
-            ch,
-            cfps,
-        ) {
-            Ok(vtx) => {
-                if let Some(ref kf) = m.webrtc_keyframe_flag {
-                    vtx.set_keyframe_flag(std::sync::Arc::clone(kf));
-                }
-                if let Some(ref q) = m.webrtc_quality {
-                    vtx.set_quality_controller(std::sync::Arc::clone(q));
-                }
-                if let Some(ref mask) = m.webrtc_sfu_subscribed_mask {
-                    vtx.set_sfu_subscribed_mask(std::sync::Arc::clone(mask));
-                }
-                if let Some(sink) = vtx.preview_sink_element() {
-                    let paintable = sink.property::<gdk::Paintable>("paintable");
-                    local_preview_picture.set_paintable(Some(&paintable));
-                    local_preview_frame.set_visible(!m.hide_self_view);
-                }
-                info!(camera = ?m.selected_camera, "Hot-switched live WebRTC webcam mid-call");
-                m.webrtc_video_tx = Some(vtx);
-                return true;
-            }
-            Err(e) => {
-                error!(error = %e, "Failed to restart WebRTC webcam on newly selected camera");
-                local_preview_picture.set_paintable(None::<&gdk::Paintable>);
-                local_preview_frame.set_visible(false);
-                if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
-                    let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetCameraActive {
-                        active: false,
-                        width: 0,
-                        height: 0,
-                    });
-                }
-                return false;
-            }
+        for trimmed in deduped.into_iter().rev() {
+            self.recent_speakers
+                .retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
+            self.recent_speakers.push_front(trimmed.to_string());
         }
-    }
-
-    // 2. SfB SRTP webcam hot-switch
-    let Some(v_tx_port) = m.video_tx_port else {
-        return true;
-    };
-    if m.srtp_video_tx.is_none() {
-        return true;
-    }
-    m.srtp_video_tx = None;
-
-    let vcfg = SrtpEndpointConfig {
-        local_bind_port: 0,
-        remote_host: "127.0.0.1".into(),
-        remote_port: v_tx_port,
-        local_key: m.local_video_srtp_key.raw,
-        remote_key: m.local_video_srtp_key.raw,
-    };
-    match SrtpVideoSender::new_webcam_with_device_effect_and_ssrc(
-        &vcfg,
-        m.video_payload_type,
-        true,
-        m.selected_camera.as_deref(),
-        Some(std::sync::Arc::clone(&m.background_effect)),
-        m.local_video_ssrc,
-    ) {
-        Ok(tx) => {
-            if let Some(sink) = tx.preview_sink_element() {
-                let paintable = sink.property::<gdk::Paintable>("paintable");
-                local_preview_picture.set_paintable(Some(&paintable));
-                local_preview_frame.set_visible(!m.hide_self_view);
-            }
-            if let Some(ref q) = m.srtp_video_quality {
-                tx.set_quality_controller(std::sync::Arc::clone(q));
-            }
-            if let Err(e) = tx.start() {
-                error!(error = %e, "Failed to restart SRTP webcam on new camera");
-                local_preview_picture.set_paintable(None::<&gdk::Paintable>);
-                local_preview_frame.set_visible(false);
-                false
-            } else {
-                info!(camera = ?m.selected_camera, "Hot-switched live webcam mid-call");
-                m.srtp_video_tx = Some(tx);
-                true
-            }
-        }
-        Err(e) => {
-            error!(error = %e, "Failed to open newly selected camera");
-            local_preview_picture.set_paintable(None::<&gdk::Paintable>);
-            local_preview_frame.set_visible(false);
-            false
-        }
-    }
-}
-
-impl MediaState {
-    pub(crate) fn record_recent_speaker(&mut self, name: &str) {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        self.recent_speakers
-            .retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
-        self.recent_speakers.push_front(trimmed.to_string());
         while self.recent_speakers.len() > 16 {
             self.recent_speakers.pop_back();
         }
+        true
     }
 
     pub(crate) fn raised_hand_display_names(&self) -> Vec<String> {
@@ -930,13 +710,12 @@ impl MediaState {
         names
     }
 
-    pub(crate) fn restore_main_window_if_hidden(&mut self, main_window: &gtk4::ApplicationWindow) {
+    /// Pure state transition clearing Minimal Presenter Mode flags and returning whether the main
+    /// window was hidden for sharing. Callers MUST drop the `RefCell` borrow BEFORE calling
+    /// `main_window.set_visible(true)` / `main_window.present()`.
+    pub(crate) fn take_restore_main_window(&mut self) -> bool {
         self.main_window_hold_guard = None;
-        if self.main_window_hidden_for_share {
-            self.main_window_hidden_for_share = false;
-            main_window.set_visible(true);
-            main_window.present();
-        }
+        std::mem::replace(&mut self.main_window_hidden_for_share, false)
     }
 }
 

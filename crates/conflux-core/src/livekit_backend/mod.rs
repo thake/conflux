@@ -6,9 +6,8 @@
 
 use crate::livekit_session::LiveKitSession;
 use crate::protocol::{
-    BackendProbeReport, Capabilities, ConferenceEvent, ConferenceMediaBridge,
-    ConferenceParticipant, ConferenceRole, ConferenceState, CoreError, CoreResult, MeetingBackend,
-    MeetingProvider, ScreenAudioMode, WebRtcMediaCommand,
+    BackendProbeReport, Capabilities, ConferenceEvent, ConferenceParticipant, ConferenceRole,
+    ConferenceState, CoreError, CoreResult, MeetingBackend, MeetingProvider,
 };
 use async_trait::async_trait;
 use conflux_livekit::{
@@ -18,7 +17,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, broadcast};
 
 pub fn livekit_capabilities() -> Capabilities {
     Capabilities {
@@ -76,6 +75,7 @@ pub struct LiveKitBackend {
     event_task: Option<tokio::task::JoinHandle<()>>,
     media_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     media_active: Arc<AtomicBool>,
+    publish_only: AtomicBool,
 }
 
 impl Default for LiveKitBackend {
@@ -95,6 +95,7 @@ impl LiveKitBackend {
             event_task: None,
             media_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
             media_active: Arc::new(AtomicBool::new(false)),
+            publish_only: AtomicBool::new(false),
         }
     }
 
@@ -203,8 +204,15 @@ impl MeetingBackend for LiveKitBackend {
             .send(ConferenceEvent::StateChanged(ConferenceState::Connecting));
 
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        let session =
-            Arc::new(LiveKitSession::connect(&parsed.ws_base_url, &token, bind_addr).await?);
+        let sub_mode = if self.publish_only.load(Ordering::Relaxed) {
+            crate::livekit_session::LiveKitSubscribeMode::PublishOnly
+        } else {
+            crate::livekit_session::LiveKitSubscribeMode::Auto
+        };
+        let session = Arc::new(
+            LiveKitSession::connect_with_mode(&parsed.ws_base_url, &token, bind_addr, sub_mode)
+                .await?,
+        );
 
         if session.join_info.can_update_own_metadata
             && !display_name.trim().is_empty()
@@ -333,9 +341,7 @@ impl MeetingBackend for LiveKitBackend {
                                 }
                             }
                             LiveKitEvent::Disconnected { reason } => {
-                                let clean = reason.trim().is_empty()
-                                    || reason.eq_ignore_ascii_case("client_initiated")
-                                    || reason.eq_ignore_ascii_case("left");
+                                let clean = crate::livekit_session::bridge::is_clean_disconnect_reason(&reason);
                                 if clean {
                                     let _ = tx
                                         .send(ConferenceEvent::StateChanged(ConferenceState::Left));
@@ -622,6 +628,7 @@ impl MeetingBackend for LiveKitBackend {
         }
         self.abort_media_tasks();
         self.participants.lock().await.clear();
+        self.sid_to_identity.lock().await.clear();
         if let Some(sess) = self.session.lock().await.take() {
             sess.close().await;
         }
@@ -631,249 +638,62 @@ impl MeetingBackend for LiveKitBackend {
         Ok(())
     }
 
-    async fn start_webrtc_media(&self) -> CoreResult<Option<ConferenceMediaBridge>> {
+    fn set_webrtc_media_mode(&self, mode: crate::protocol::WebRtcMediaMode) {
+        self.publish_only.store(
+            mode == crate::protocol::WebRtcMediaMode::PublishOnly,
+            Ordering::Relaxed,
+        );
+    }
+
+    async fn start_webrtc_media_with_mode(
+        &self,
+        _mode: crate::protocol::WebRtcMediaMode,
+    ) -> CoreResult<crate::protocol::WebRtcBridgeStatus> {
         let Some(session) = self.session.lock().await.clone() else {
-            return Ok(None);
+            return Ok(crate::protocol::WebRtcBridgeStatus::PendingMetadata);
         };
         self.abort_media_tasks();
-        let mut lk_events = session.client.subscribe();
-        let mut lk_health_events = session.client.subscribe();
+        let lk_events = session.client.subscribe();
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
         let _ = session
             .publish_audio_and_video("", cam_w as u32, cam_h as u32, bind_addr)
             .await?;
-        let outbound_tx = session
-            .publisher_outbound_tx()
-            .await
-            .ok_or_else(|| CoreError::Media("LiveKit publisher outbound_tx missing".into()))?;
-        let inbound_rx = session.subscribe_inbound_media();
-        let keyframe_requested = session.keyframe_flag();
-        let screen_keyframe_requested = session.screen_keyframe_flag();
-        let quality = session.quality();
-        let negotiated_video_codec = session.negotiated_video_codec_rx();
-        let negotiated_simulcast_rids = session.negotiated_simulcast_rids_rx();
-        let sfu_subscribed_simulcast_mask = session.sfu_subscribed_mask();
-        let e2ee = session.e2ee();
-        let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(32);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
 
-        let lk_events_tx = self.events_tx.clone();
-        let lk_cmd_tx = cmd_tx.downgrade();
-        let session_for_ev = Arc::downgrade(&session);
-        let speakers_task = tokio::spawn(async move {
-            loop {
-                match lk_events.recv().await {
-                    Ok(LiveKitEvent::SpeakersChanged(s)) => {
-                        let _ = speakers_tx.send(s);
-                    }
-                    Ok(LiveKitEvent::TrackMuted { sid, muted }) => {
-                        if let Some(sess) = session_for_ev.upgrade() {
-                            if sess.is_local_audio_sid(&sid).await {
-                                let _ = lk_events_tx.send(ConferenceEvent::LocalAudioMuted(muted));
-                            } else if muted && sess.is_local_screen_sid(&sid).await {
-                                if let Some(tx) = lk_cmd_tx.upgrade() {
-                                    let _ = tx
-                                        .send(WebRtcMediaCommand::SetScreenShareActive {
-                                            active: false,
-                                            width: 0,
-                                            height: 0,
-                                            has_audio: false,
-                                        })
-                                        .await;
-                                }
-                                let _ = lk_events_tx.send(ConferenceEvent::ScreenShareStopped {
-                                    presenter_id: String::new(),
-                                });
-                            }
-                        }
-                    }
-                    Ok(LiveKitEvent::TrackUnpublished { sid }) => {
-                        if let Some(sess) = session_for_ev.upgrade()
-                            && sess.is_local_screen_sid(&sid).await
-                        {
-                            sess.clear_cached_screenshare().await;
-                            if let Some(tx) = lk_cmd_tx.upgrade() {
-                                let _ = tx
-                                    .send(WebRtcMediaCommand::SetScreenShareActive {
-                                        active: false,
-                                        width: 0,
-                                        height: 0,
-                                        has_audio: false,
-                                    })
-                                    .await;
-                            }
-                            let _ = lk_events_tx.send(ConferenceEvent::ScreenShareStopped {
-                                presenter_id: String::new(),
-                            });
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped, "LiveKit speakers receiver lagged");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
-
-        let mut sharing_active = false;
-        let mut sharing_audio_active = false;
-        let events_for_recovery = self.events_tx.clone();
         self.media_active.store(true, Ordering::Relaxed);
-        let media_active_ctrl = Arc::clone(&self.media_active);
-        let cmd_task = tokio::spawn(async move {
-            let mut backoff = crate::resilience::ReconnectBackoff::new(1, 6);
-            let mut watchdog = tokio::time::interval(std::time::Duration::from_secs(2));
-            watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            watchdog.tick().await;
-            loop {
-                tokio::select! {
-                    maybe_cmd = cmd_rx.recv() => {
-                        let Some(cmd) = maybe_cmd else {
-                            break;
-                        };
-                        match cmd {
-                            WebRtcMediaCommand::SetMicMuted(muted) => {
-                                session.set_mic_muted(muted).await;
-                            }
-                            WebRtcMediaCommand::SetCameraActive { active, .. } => {
-                                session.set_camera_active(active).await;
-                            }
-                            WebRtcMediaCommand::SetScreenShareActive {
-                                active,
-                                width,
-                                height,
-                                has_audio,
-                            } => {
-                                if active {
-                                    if !sharing_active {
-                                        match session
-                                            .publish_screenshare_on_existing_publisher(
-                                                "screenshare",
-                                                width.max(1280),
-                                                height.max(720),
-                                            )
-                                            .await
-                                        {
-                                            Ok(_) => sharing_active = true,
-                                            Err(e) => {
-                                                tracing::warn!(error = %e, "Failed to publish LiveKit ScreenShare track");
-                                                let _ = events_for_recovery.send(
-                                                    ConferenceEvent::ScreenShareFailed {
-                                                        reason: e.to_string(),
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    }
-                                    if has_audio {
-                                        if !sharing_audio_active
-                                            && session
-                                                .publish_screenshare_audio_on_existing_publisher(
-                                                    "screenshare_audio",
-                                                )
-                                                .await
-                                                .is_ok()
-                                        {
-                                            sharing_audio_active = true;
-                                        }
-                                    } else if sharing_audio_active {
-                                        session.stop_screenshare_audio().await;
-                                        sharing_audio_active = false;
-                                    }
-                                } else {
-                                    if sharing_active {
-                                        session.stop_screenshare_video().await;
-                                        session.mark_screenshare_stopped().await;
-                                        sharing_active = false;
-                                    }
-                                    if sharing_audio_active {
-                                        session.stop_screenshare_audio().await;
-                                        sharing_audio_active = false;
-                                    }
-                                }
-                            }
-                            WebRtcMediaCommand::SetRemoteVideoViewport {
-                                mid,
-                                width,
-                                height,
-                                visible,
-                                priority,
-                            } => {
-                                let _ = session
-                                    .set_remote_video_viewport(
-                                        &mid, width, height, visible, priority,
-                                    )
-                                    .await;
-                            }
-                            WebRtcMediaCommand::Close => {
-                                media_active_ctrl.store(false, Ordering::Relaxed);
-                                break;
-                            }
-                        }
-                    }
-                    ev_res = lk_health_events.recv() => {
-                        if let Ok(LiveKitEvent::Reconnected { full_rejoin }) = ev_res {
-                            if full_rejoin || session.publisher_needs_recovery_after_ws_reconnect().await {
-                                let _ = events_for_recovery.send(ConferenceEvent::Error(
-                                    "Connection dropped — reconnecting LiveKit media…".into(),
-                                ));
-                                if session.rebuild_publisher_media("LiveKit WS reconnected").await.is_ok() {
-                                    backoff.record_success();
-                                    let _ = events_for_recovery.send(ConferenceEvent::StateChanged(ConferenceState::Connected));
-                                } else {
-                                    backoff.record_failure();
-                                }
-                            } else {
-                                session.request_keyframes().await;
-                                let _ = events_for_recovery
-                                    .send(ConferenceEvent::StateChanged(ConferenceState::Connected));
-                            }
-                        }
-                    }
-                    _ = watchdog.tick() => {
-                        if !backoff.is_ready() {
-                            continue;
-                        }
-                        if let crate::resilience::MediaHealthDecision::NeedRebuild { reason } =
-                            session.publisher_health_decision().await
-                        {
-                            let _ = events_for_recovery.send(ConferenceEvent::Error(
-                                "Connection dropped — reconnecting LiveKit media…".into(),
-                            ));
-                            if session.rebuild_publisher_media(reason).await.is_ok() {
-                                backoff.record_success();
-                                let _ = events_for_recovery.send(ConferenceEvent::StateChanged(ConferenceState::Connected));
-                            } else {
-                                backoff.record_failure();
-                            }
-                        }
-                    }
-                }
+        struct StandaloneLiveKitHooks {
+            media_active: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl crate::livekit_session::bridge::LiveKitBridgeHooks for StandaloneLiveKitHooks {
+            fn label(&self) -> &'static str {
+                "LiveKit"
             }
-            session.close().await;
-        });
-
-        if let Ok(mut tasks) = self.media_tasks.lock() {
-            tasks.push(speakers_task);
-            tasks.push(cmd_task);
+            fn forward_lifecycle_events(&self) -> bool {
+                // `LiveKitBackend::join`'s `event_task` already owns Reconnecting/Disconnected.
+                false
+            }
+            async fn on_bridge_closed(&self) {
+                self.media_active.store(false, Ordering::Relaxed);
+            }
         }
 
-        Ok(Some(ConferenceMediaBridge {
-            outbound_tx,
-            inbound_rx,
-            speakers_rx,
-            cmd_tx,
-            keyframe_requested,
-            screen_keyframe_requested,
-            quality,
-            negotiated_video_codec,
-            negotiated_simulcast_rids,
-            sfu_subscribed_simulcast_mask,
-            screen_audio_mode: ScreenAudioMode::DedicatedTrack,
-            e2ee,
-        }))
+        let (bridge, handles) = crate::livekit_session::bridge::spawn_livekit_media_bridge(
+            crate::livekit_session::bridge::LiveKitBridgeConfig {
+                session,
+                lk_events,
+                events_tx: self.events_tx.clone(),
+                hooks: StandaloneLiveKitHooks {
+                    media_active: Arc::clone(&self.media_active),
+                },
+            },
+        )
+        .await?;
+
+        if let Ok(mut tasks) = self.media_tasks.lock() {
+            tasks.extend(handles);
+        }
+        Ok(crate::protocol::WebRtcBridgeStatus::Ready(bridge))
     }
 }
 

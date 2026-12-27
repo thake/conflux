@@ -287,6 +287,9 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
         let av_neg_close = Arc::clone(&av_neg_task);
         let as_init_close = Arc::clone(&as_init_task);
         let nice_close = Arc::clone(&nice_ice);
+        let webrtc_start_gen_close = Arc::clone(&ctx.webrtc_start_gen);
+        let webrtc_start_task_close = Arc::clone(&ctx.webrtc_start_task);
+        let stage_close = ctx.meeting.stage_container.clone();
         let settings_win_close = settings_window.clone();
         let save_room_win_close = save_room_dialog.window.clone();
         let ui_tx_close = ui_tx.clone();
@@ -297,11 +300,21 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
             // Closing `ui_tx` immediately terminates the `glib::spawn_future_local` event loop
             // so `window`, `stack`, `media`, and all GLib timers drop cleanly on window close.
             ui_tx_close.close();
+            webrtc_start_gen_close.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut g) = webrtc_start_task_close.lock()
+                && let Some(h) = g.take()
+            {
+                h.abort();
+            }
+            while let Some(child) = stage_close.first_child() {
+                stage_close.remove(&child);
+            }
             conflux_media::set_global_e2ee_passphrase(None);
             clear_slide_pixbuf_cache();
             let (popout_to_close, pw_to_destroy) = {
                 let mut m = media.borrow_mut();
                 m.release_call_inhibit(&app_close);
+                let _ = m.take_restore_main_window();
                 m.audio = None;
                 m.srtp_audio = None;
                 m.srtp_video_tx = None;
