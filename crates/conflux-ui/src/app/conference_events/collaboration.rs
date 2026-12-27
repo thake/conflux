@@ -55,23 +55,34 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 None => chat.sender_name.clone(),
             };
             let adj = chat_scroll_for_loop.vadjustment();
-            let should_autoscroll = chat.is_self
+            let prev_val = adj.value();
+            let is_self = chat.is_self;
+            let should_autoscroll = is_self
                 || (adj.upper() - adj.page_size()) <= 1.0
-                || (adj.value() + adj.page_size() >= adj.upper() - 48.0);
+                || (prev_val + adj.page_size() >= adj.upper() - 48.0);
             append_chat_row_capped(
                 &chat_list,
-                &make_chat_bubble(&display_sender, &chat.text, &time, chat.is_self),
+                &make_chat_bubble(&display_sender, &chat.text, &time, is_self),
                 MAX_CHAT_ROWS,
             );
             if should_autoscroll {
                 let scroll_c = chat_scroll_for_loop.clone();
                 glib::idle_add_local_once(move || {
                     let adj = scroll_c.vadjustment();
-                    adj.set_value(adj.upper() - adj.page_size());
+                    // Respect a user who scrolled upward before this idle callback ran.
+                    if !is_self && adj.value() + 48.0 < prev_val {
+                        return;
+                    }
+                    let snapped = (adj.upper() - adj.page_size()).max(0.0);
+                    adj.set_value(snapped);
                     let scroll_c2 = scroll_c.clone();
                     glib::timeout_add_local_once(std::time::Duration::from_millis(25), move || {
                         let adj = scroll_c2.vadjustment();
-                        adj.set_value(adj.upper() - adj.page_size());
+                        // Never yank the viewport back down if the user scrolled up during the 25ms layout settle window.
+                        if !is_self && adj.value() + 48.0 < snapped {
+                            return;
+                        }
+                        adj.set_value((adj.upper() - adj.page_size()).max(0.0));
                     });
                 });
             }

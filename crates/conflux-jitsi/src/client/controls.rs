@@ -13,6 +13,9 @@ impl JitsiClient {
     }
 
     async fn broadcast_presence(&self) -> Result<()> {
+        if self.conn.lock().await.is_none() {
+            return Err(JitsiError::NotConnected);
+        }
         let (rjid, lnick, dname, am, vm, hr) = {
             let s = self.shared.read().await;
             if !s.joined_muc {

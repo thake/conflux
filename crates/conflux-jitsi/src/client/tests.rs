@@ -453,6 +453,15 @@ async fn presence_updates_before_muc_join_are_deferred_until_conf_result() {
     });
 
     let client = JitsiClient::new().unwrap();
+    // Disconnected client must still return Err(NotConnected) (R2.16 UI revert invariant).
+    assert!(
+        matches!(
+            client.set_raise_hand(true).await,
+            Err(JitsiError::NotConnected)
+        ),
+        "disconnected JitsiClient::set_raise_hand must return NotConnected"
+    );
+    client.shared.write().await.hand_raised_ts = None;
     let mut rx = client.subscribe();
     client
         .join(&format!("http://127.0.0.1:{port}/room"), "Early Unmuter")
