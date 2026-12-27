@@ -220,6 +220,9 @@ pub fn build_ui(
         prejoin_cam_wanted: false,
         unread_chat_count: 0,
         active_speaker_name: None,
+        recent_speakers: std::collections::VecDeque::new(),
+        main_window_hidden_for_share: false,
+        main_window_hold_guard: None,
         connected_since: None,
         prejoin_video: None,
         mic_monitor: None,
@@ -240,6 +243,7 @@ pub fn build_ui(
         webrtc_keyframe_flag: None,
         webrtc_screen_keyframe_flag: None,
         webrtc_quality: None,
+        webrtc_screen_quality: None,
         webrtc_sfu_subscribed_mask: None,
         webrtc_e2ee: None,
         notification_test_log: Vec::new(),
@@ -375,6 +379,7 @@ pub fn build_ui(
         session_sm: RefCell::new(SessionMachine::new()),
         latest_presentation: Rc::new(RefCell::new(None)),
         presentation_render_pending: Rc::new(Cell::new(false)),
+        auto_prejoin_mic: snapshot_dir.is_none(),
     });
 
     // Wire all UI sub-modules
@@ -384,6 +389,20 @@ pub fn build_ui(
     layout_shortcuts::wire_layout_and_shortcuts(&ctx);
     meeting_controls::wire_meeting_controls(&ctx);
     session_actions::wire_session_actions(&ctx);
+
+    // Keep the Pre-Join microphone level bar always live on the Join screen (skipped during
+    // deterministic headless snapshot captures).
+    if snapshot_dir.is_none() {
+        ctx.ensure_prejoin_mic_monitor();
+        let ctx_mic = Rc::downgrade(&ctx);
+        ctx.stack.connect_visible_child_name_notify(move |s| {
+            if s.visible_child_name().as_deref() == Some("join")
+                && let Some(c) = ctx_mic.upgrade()
+            {
+                c.ensure_prejoin_mic_monitor();
+            }
+        });
+    }
 
     // Main GTK event loop dispatcher
     {
@@ -433,14 +452,16 @@ pub fn build_ui(
                         {
                             match result {
                                 Ok(summary) => {
-                                    ctx.prejoin.join_status.set_text(&summary);
-                                    ctx.prejoin.join_status.set_visible(true);
+                                    crate::prejoin_view::set_join_status_info(
+                                        &ctx.prejoin.join_status,
+                                        &summary,
+                                    );
                                 }
                                 Err(err) => {
-                                    ctx.prejoin
-                                        .join_status
-                                        .set_text(&format!("Probe failed: {err}"));
-                                    ctx.prejoin.join_status.set_visible(true);
+                                    crate::prejoin_view::set_join_status_error(
+                                        &ctx.prejoin.join_status,
+                                        &format!("Probe failed: {err}"),
+                                    );
                                 }
                             }
                         }
@@ -457,6 +478,7 @@ pub fn build_ui(
                         ctx.cleanup_session_on_exit(true, false);
                         *ctx.latest_presentation.borrow_mut() = None;
                         ctx.stack.set_visible_child_name("join");
+                        ctx.ensure_prejoin_mic_monitor();
                         ctx.header.layout_btn.set_visible(false);
                         ctx.header.protocol_badge.set_visible(false);
                         ctx.header.protocol_badge.set_text("");
@@ -480,21 +502,23 @@ pub fn build_ui(
                             ctx.prejoin.passphrase_box.set_visible(true);
                             if already_tried_passcode {
                                 ctx.prejoin.e2ee_entry.set_text("");
-                                ctx.prejoin
-                                    .join_status
-                                    .set_text("Incorrect passcode — please try again.");
+                                crate::prejoin_view::set_join_status_error(
+                                    &ctx.prejoin.join_status,
+                                    "Incorrect passcode — please try again.",
+                                );
                             } else {
-                                ctx.prejoin
-                                    .join_status
-                                    .set_text(&tr("prejoin.passcode_detected_hint"));
+                                crate::prejoin_view::set_join_status_info(
+                                    &ctx.prejoin.join_status,
+                                    &tr("prejoin.passcode_detected_hint"),
+                                );
                             }
                             ctx.prejoin.e2ee_entry.grab_focus();
                         } else {
-                            ctx.prejoin
-                                .join_status
-                                .set_text(&format!("Join failed: {err}"));
+                            crate::prejoin_view::set_join_status_error(
+                                &ctx.prejoin.join_status,
+                                &format!("Join failed: {err}"),
+                            );
                         }
-                        ctx.prejoin.join_status.set_visible(true);
                     }
                     UiMsg::MediaStatus(text) => {
                         if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
@@ -511,6 +535,11 @@ pub fn build_ui(
                     }
                     UiMsg::ReturnToMainRoom => {
                         breakouts::handle_return_to_main_room(&ctx);
+                    }
+                    UiMsg::ScreenCastEndedExternally => {
+                        if ctx.stack.visible_child_name().as_deref() == Some("meeting") {
+                            let _ = ctx.stop_local_screen_share();
+                        }
                     }
                     m @ (UiMsg::GalleryStreamAdded(_)
                     | UiMsg::GalleryStreamLabeledAdded { .. }
@@ -564,6 +593,9 @@ pub fn build_ui(
                             continue;
                         }
                         *ctx.raised_state.borrow_mut() = reverted_to;
+                        ctx.meeting
+                            .local_preview_hand_badge
+                            .set_visible(reverted_to);
                         if reverted_to {
                             set_dock_btn_state(
                                 &ctx.meeting.raise_hand_btn,

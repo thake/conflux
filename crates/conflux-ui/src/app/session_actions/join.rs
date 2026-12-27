@@ -61,8 +61,10 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
         probe_btn.connect_clicked(move |_| {
             let raw_url = url_entry.text().to_string();
             if raw_url.trim().is_empty() {
-                join_status_p.set_text("Please enter a meeting link first.");
-                join_status_p.set_visible(true);
+                crate::prejoin_view::set_join_status_error(
+                    &join_status_p,
+                    "Please enter a meeting link first.",
+                );
                 url_entry.grab_focus();
                 return;
             }
@@ -141,8 +143,10 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
             let raw_name = name_entry.text().to_string();
             let raw_url = normalize_meeting_url(&url_entry.text());
             if raw_url.is_empty() {
-                join_status_j.set_text("Please enter a meeting link first.");
-                join_status_j.set_visible(true);
+                crate::prejoin_view::set_join_status_error(
+                    &join_status_j,
+                    "Please enter a meeting link first.",
+                );
                 url_entry.grab_focus();
                 return;
             }
@@ -156,8 +160,10 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
             };
             if passphrase_mode_j.get() == PassphraseMode::E2ee && effective_secret.trim().is_empty()
             {
-                join_status_j.set_text("This link requires an E2EE passphrase before joining.");
-                join_status_j.set_visible(true);
+                crate::prejoin_view::set_join_status_error(
+                    &join_status_j,
+                    "This link requires an E2EE passphrase before joining.",
+                );
                 e2ee_entry_j.grab_focus();
                 return;
             }
@@ -173,10 +179,10 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
             // Synchronous protocol validation BEFORE locking join_btn, destroying Green Room
             // preview, or polluting Recent Rooms / host_display_names with unsupported URLs!
             if default_registry().detect(&url).is_none() {
-                join_status_j.set_text(
+                crate::prejoin_view::set_join_status_error(
+                    &join_status_j,
                     "Join failed: Unsupported meeting link. Open Settings → Meeting Links to see supported URL formats.",
                 );
-                join_status_j.set_visible(true);
                 url_entry.grab_focus();
                 return;
             }
@@ -191,8 +197,7 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
             join_in_flight_j.set(true);
             join_btn_self.set_sensitive(false);
             join_btn_self.set_label(&tr("app.status.joining"));
-            join_status_j.set_text(&tr("app.status.joining"));
-            join_status_j.set_visible(true);
+            crate::prejoin_view::set_join_status_info(&join_status_j, &tr("app.status.joining"));
             let my_gen = session_gen_join.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let name = if raw_name.trim().is_empty() {
                 UserSettings::default().display_name

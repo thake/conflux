@@ -149,7 +149,7 @@ impl BbbBackend {
 
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<WebRtcOutboundSample>(128);
         let (inbound_tx, inbound_rx) = broadcast::channel::<WebRtcInboundSample>(512);
-        let (_speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(16);
+        let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(16);
         let (cmd_tx, cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
         let (codec_tx, negotiated_video_codec) =
             tokio::sync::watch::channel(conflux_media::VideoCodec::Vp8);
@@ -299,6 +299,7 @@ impl BbbBackend {
             remote_screen_bg,
             shared_video_sfu_view,
             bind_addr,
+            speakers_tx,
         });
 
         // Control command loop: mic mute, outbound camera share/stop, outbound screenshare send/stop, clean close

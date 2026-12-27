@@ -4,6 +4,7 @@ pub(super) struct JingleMediaCtx {
     pub(super) client: JitsiClient,
     pub(super) bind_addr: SocketAddr,
     pub(super) inbound_tx: broadcast::Sender<WebRtcInboundSample>,
+    pub(super) speakers_tx: broadcast::Sender<Vec<(String, f32)>>,
     pub(super) sink_tx: tokio::sync::watch::Sender<
         Option<mpsc::Sender<conflux_media::webrtc::WebRtcOutboundSample>>,
     >,
@@ -54,6 +55,29 @@ pub(crate) fn apply_jitsi_sender_video_constraints(
         max_height = max_h,
         "Applied Jitsi Colibri SenderVideoConstraints"
     );
+}
+
+/// Resolves a JVB Colibri `DominantSpeakerEndpointChangeEvent` endpoint ID (MUC nick) to the
+/// participant's display name and publishes it on `speakers_tx` (clearing remote highlight when
+/// the local endpoint becomes dominant speaker).
+pub(super) async fn emit_jitsi_dominant_speaker(
+    client: &JitsiClient,
+    speakers_tx: &broadcast::Sender<Vec<(String, f32)>>,
+    endpoint_id: &str,
+) {
+    let local_nick = client.local_nick().await;
+    if endpoint_id == local_nick {
+        let _ = speakers_tx.send(Vec::new());
+        return;
+    }
+    let resolved = client
+        .participants()
+        .await
+        .into_iter()
+        .find(|p| p.nick == endpoint_id)
+        .map(|p| p.display_name)
+        .unwrap_or_else(|| endpoint_id.to_string());
+    let _ = speakers_tx.send(vec![(resolved, 0.9)]);
 }
 
 pub(super) async fn accept_jingle_offer(
@@ -166,6 +190,7 @@ pub(super) async fn accept_jingle_offer(
     }
 
     let fwd_tx = ctx.inbound_tx.clone();
+    let speakers_tx_dc = ctx.speakers_tx.clone();
     let mid_map = Arc::clone(&ctx.mid_to_owner);
     let client_lbl = ctx.client.clone();
     let bridge_kf = Arc::clone(&ctx.bridge_keyframe_flag);
@@ -217,10 +242,13 @@ pub(super) async fn accept_jingle_offer(
                     let Some(dc) = maybe_dc else {
                         break;
                     };
-                    if let Ok(txt) = std::str::from_utf8(&dc.data)
-                        && let Some(ideal_h) = parse_colibri_sender_constraints(txt)
-                    {
-                        apply_jitsi_sender_video_constraints(ideal_h, &quality_dc, &mask_dc);
+                    if let Ok(txt) = std::str::from_utf8(&dc.data) {
+                        if let Some(ideal_h) = parse_colibri_sender_constraints(txt) {
+                            apply_jitsi_sender_video_constraints(ideal_h, &quality_dc, &mask_dc);
+                        } else if let Some(endpoint_id) = parse_colibri_dominant_speaker(txt) {
+                            emit_jitsi_dominant_speaker(&client_lbl, &speakers_tx_dc, &endpoint_id)
+                                .await;
+                        }
                     }
                 }
             }

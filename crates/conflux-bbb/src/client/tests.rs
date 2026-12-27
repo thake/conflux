@@ -114,3 +114,111 @@ fn connection_alive_tracelog_is_never_null_and_parses_real_app_rtt() {
     let v2 = build_connection_alive_variables("req-2", "sess-1", 3.0, Some(185.0), recv_now);
     assert_eq!(v2["applicationRttInMs"], json!(185.0));
 }
+
+#[tokio::test]
+async fn bbb_user_list_emits_active_speakers_and_repeated_same_emoji_reactions() {
+    let shared = Arc::new(RwLock::new(SharedBbbState::default()));
+    shared.write().await.self_user_id = Some("w_self".into());
+    let (events_tx, mut events_rx) = broadcast::channel::<BbbEvent>(32);
+    let pending: PendingMutations = Arc::new(Mutex::new(HashMap::new()));
+    let http = reqwest::Client::new();
+    let origin = "https://bbb.example.test";
+    let wrap =
+        |data: Value| json!({ "id": "sub-users", "type": "next", "payload": { "data": data } });
+
+    // Update 1: Echo Bot joins quiet with 👍 at T1; self is talking (must not mask remote speakers)
+    let d1 = wrap(json!({
+        "user": [
+            {
+                "userId": "w_self",
+                "name": "Local User",
+                "role": "MODERATOR",
+                "presenter": true,
+                "raiseHand": false,
+                "reactionEmoji": "none",
+                "reactionEmojiTime": null,
+                "voice": { "joined": true, "listenOnly": false, "deafened": false, "muted": false, "talking": true },
+                "cameras": []
+            },
+            {
+                "userId": "w_echo",
+                "name": "Echo Bot",
+                "role": "VIEWER",
+                "presenter": false,
+                "raiseHand": false,
+                "reactionEmoji": "👍",
+                "reactionEmojiTime": "2026-12-27T00:01:00.000Z",
+                "voice": { "joined": true, "listenOnly": false, "deafened": false, "muted": false, "talking": false },
+                "cameras": []
+            }
+        ]
+    }));
+    let mut out = Vec::new();
+    handle_graphql_frame(&d1, &events_tx, &shared, &pending, &http, origin, &mut out).await;
+
+    // Update 2: Echo Bot starts talking AND sends the exact same 👍 emoji again at T2!
+    let d2 = wrap(json!({
+        "user": [
+            {
+                "userId": "w_self",
+                "name": "Local User",
+                "role": "MODERATOR",
+                "presenter": true,
+                "raiseHand": false,
+                "reactionEmoji": "none",
+                "reactionEmojiTime": null,
+                "voice": { "joined": true, "listenOnly": false, "deafened": false, "muted": false, "talking": false },
+                "cameras": []
+            },
+            {
+                "userId": "w_echo",
+                "name": "Echo Bot",
+                "role": "VIEWER",
+                "presenter": false,
+                "raiseHand": false,
+                "reactionEmoji": "👍",
+                "reactionEmojiTime": "2026-12-27T00:01:05.000Z",
+                "voice": { "joined": true, "listenOnly": false, "deafened": false, "muted": false, "talking": true },
+                "cameras": []
+            }
+        ]
+    }));
+    handle_graphql_frame(&d2, &events_tx, &shared, &pending, &http, origin, &mut out).await;
+
+    // Update 3: Echo Bot stops talking -> emits empty ActiveSpeakersChanged to clear highlight.
+    let d3 = wrap(json!({
+        "user": [
+            {
+                "userId": "w_echo",
+                "name": "Echo Bot",
+                "role": "VIEWER",
+                "presenter": false,
+                "raiseHand": false,
+                "reactionEmoji": "👍",
+                "reactionEmojiTime": "2026-12-27T00:01:05.000Z",
+                "voice": { "joined": true, "listenOnly": false, "deafened": false, "muted": false, "talking": false },
+                "cameras": []
+            }
+        ]
+    }));
+    handle_graphql_frame(&d3, &events_tx, &shared, &pending, &http, origin, &mut out).await;
+
+    let mut reactions = Vec::new();
+    let mut speaker_updates = Vec::new();
+    while let Ok(ev) = events_rx.try_recv() {
+        match ev {
+            BbbEvent::ReactionReceived { emoji, .. } => reactions.push(emoji),
+            BbbEvent::ActiveSpeakersChanged(sp) => speaker_updates.push(sp),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        reactions,
+        vec!["👍".to_string(), "👍".to_string()],
+        "repeated same-emoji reactions with new reactionEmojiTime must emit each time"
+    );
+    assert_eq!(speaker_updates.len(), 2);
+    assert_eq!(speaker_updates[0].len(), 1);
+    assert_eq!(speaker_updates[0][0].0, "Echo Bot");
+    assert!(speaker_updates[1].is_empty());
+}

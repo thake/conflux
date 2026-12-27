@@ -99,6 +99,7 @@ impl PreJoinView {
             .build();
         prejoin_overlay.set_child(Some(&prejoin_picture));
         prejoin_overlay.add_overlay(&prejoin_placeholder);
+        prejoin_overlay.set_measure_overlay(&prejoin_placeholder, false);
 
         let prejoin_pill = Label::builder()
             .label(tr("prejoin.preview"))
@@ -109,6 +110,7 @@ impl PreJoinView {
             .css_classes(["name-pill"])
             .build();
         prejoin_overlay.add_overlay(&prejoin_pill);
+        prejoin_overlay.set_measure_overlay(&prejoin_pill, false);
 
         let prejoin_controls = GtkBox::builder()
             .orientation(Orientation::Horizontal)
@@ -143,11 +145,15 @@ impl PreJoinView {
         prejoin_controls.append(&prejoin_mic_btn);
         prejoin_controls.append(&prejoin_cam_btn);
 
-        // Live Green Room microphone meter + quick test toggle
+        // Always-on Green Room microphone level meter (no manual "Test Mic" button required)
         let prejoin_mic_row = GtkBox::builder()
             .orientation(Orientation::Horizontal)
             .spacing(8)
             .valign(gtk4::Align::Center)
+            .build();
+        let prejoin_mic_icon = gtk4::Image::builder()
+            .icon_name("audio-input-microphone-symbolic")
+            .tooltip_text(tr("prejoin.mic_test"))
             .build();
         let prejoin_mic_bar = ProgressBar::builder()
             .fraction(0.0)
@@ -155,12 +161,14 @@ impl PreJoinView {
             .valign(gtk4::Align::Center)
             .css_classes(["prejoin-mic-bar"])
             .build();
+        // Kept hidden for backward-compatible test harness references; mic meter runs automatically.
         let prejoin_mic_test_btn = Button::builder()
             .label(tr("prejoin.mic_test"))
             .css_classes(["flat"])
+            .visible(false)
             .build();
+        prejoin_mic_row.append(&prejoin_mic_icon);
         prejoin_mic_row.append(&prejoin_mic_bar);
-        prejoin_mic_row.append(&prejoin_mic_test_btn);
 
         // Quick Green Room background blur / virtual background selector + device settings button
         let prejoin_bg_row = GtkBox::builder()
@@ -369,10 +377,13 @@ impl PreJoinView {
         let join_status = Label::builder()
             .wrap(true)
             .xalign(0.0)
-            .visible(plugin_warning.is_some())
+            .visible(false)
             .css_classes(["dim-label", "chat-time"])
-            .label(plugin_warning.as_deref().unwrap_or(""))
+            .label("")
             .build();
+        if let Some(ref warn_txt) = plugin_warning {
+            set_join_status_error(&join_status, warn_txt);
+        }
 
         // Always-visible Conference Rooms browser (Quick Search + Saved Rooms w/ Tags + Recent Rooms)
         let rooms_header = Label::builder()
@@ -505,6 +516,35 @@ impl LobbyView {
             lobby_cancel_btn,
         }
     }
+}
+
+pub(crate) fn set_join_status_error(lbl: &Label, text: &str) {
+    lbl.remove_css_class("dim-label");
+    lbl.remove_css_class("chat-time");
+    lbl.add_css_class("join-status-error");
+    let formatted = if text.starts_with('⚠') {
+        text.to_string()
+    } else {
+        format!("⚠ {text}")
+    };
+    lbl.set_text(&formatted);
+    lbl.set_visible(true);
+}
+
+pub(crate) fn set_join_status_info(lbl: &Label, text: &str) {
+    lbl.remove_css_class("join-status-error");
+    lbl.add_css_class("dim-label");
+    lbl.add_css_class("chat-time");
+    lbl.set_text(text);
+    lbl.set_visible(true);
+}
+
+pub(crate) fn clear_join_status(lbl: &Label) {
+    lbl.remove_css_class("join-status-error");
+    lbl.add_css_class("dim-label");
+    lbl.add_css_class("chat-time");
+    lbl.set_text("");
+    lbl.set_visible(false);
 }
 
 #[cfg(test)]

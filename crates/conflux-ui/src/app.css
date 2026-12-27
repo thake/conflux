@@ -829,4 +829,32 @@
         window.presenter-window.conflux-light button.presenter-close-btn {
             color: #52525b;
         }
+        .join-status-error {
+            padding: 8px 12px;
+            margin-top: 4px;
+            border-radius: 8px;
+            background-color: rgba(220, 38, 38, 0.16);
+            border: 1px solid rgba(239, 68, 68, 0.55);
+            color: #fecaca;
+            font-size: 12px;
+            font-weight: 600;
+        }
+        window.conflux-light .join-status-error {
+            background-color: rgba(220, 38, 38, 0.10);
+            border: 1px solid rgba(220, 38, 38, 0.50);
+            color: #991b1b;
+        }
+        .hand-badge {
+            padding: 2px 7px;
+            border-radius: 999px;
+            background-color: rgba(245, 158, 11, 0.94);
+            color: #18181b;
+            font-size: 12px;
+            font-weight: 700;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+        }
+        .hand-chip-badge {
+            font-size: 12px;
+            margin-left: 2px;
+        }
         

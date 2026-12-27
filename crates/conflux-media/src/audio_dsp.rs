@@ -263,6 +263,15 @@ impl SpeechDenoiser {
         }
     }
 
+    /// Pre-loads the neural model weights for `mode` ahead of the first captured PCM buffer.
+    pub fn prewarm(&mut self, mode: NoiseSuppressionMode) {
+        match mode {
+            NoiseSuppressionMode::AiStudio => self.ensure_df3(),
+            NoiseSuppressionMode::AiFast => self.ensure_rnnoise(),
+            NoiseSuppressionMode::Off | NoiseSuppressionMode::Standard => {}
+        }
+    }
+
     fn ensure_rnnoise(&mut self) {
         if self.rnnoise.is_none() {
             info!("Loaded RNNoise (AI Fast) neural speech denoiser");
@@ -288,7 +297,7 @@ impl SpeechDenoiser {
             NoiseSuppressionMode::AiStudio => {
                 if let Some(row) = self.df_in.as_slice_mut() {
                     for (d, &s) in row.iter_mut().zip(src.iter()) {
-                        *d = f32::from(s) * (1.0 / 32768.0);
+                        *d = normalize_s16_for_df3(s);
                     }
                 }
                 self.ensure_df3();
@@ -481,8 +490,14 @@ pub fn attach_s16le_mono_48k_denoiser_probe_with_dsp(
 
     let dsp_weak = webrtc_dsp.map(|el| el.downgrade());
     let initial_cfg = config.read().map(|c| c.clone()).unwrap_or_default();
+    let mut initial_denoiser = SpeechDenoiser::new();
+    // Pre-warm neural weights on worker threads (call audio start) so the first live PCM buffer
+    // never stalls capture; keep GTK main thread (pre-join monitor) non-blocking via queue.
+    if std::thread::current().name() != Some("main") {
+        initial_denoiser.prewarm(initial_cfg.noise_suppression);
+    }
     let denoiser = Arc::new(Mutex::new((
-        SpeechDenoiser::new(),
+        initial_denoiser,
         Vec::<i16>::with_capacity(DSP_FRAME_SAMPLES * 2),
         initial_cfg,
         false,
@@ -542,6 +557,13 @@ pub fn attach_s16le_mono_48k_denoiser_probe_with_dsp(
         }
         gst::PadProbeReturn::Ok
     });
+}
+
+/// Normalizes an `S16LE` sample for DeepFilterNet3 with ~0.17 dB headroom (`±0.98`) so
+/// full-scale AGC peaks (`-32768` / `32767`) never trigger `deep_filter_rt::tract` clipping logs.
+#[inline]
+pub(crate) fn normalize_s16_for_df3(sample: i16) -> f32 {
+    (f32::from(sample) * (1.0 / 32768.0)).clamp(-0.98, 0.98)
 }
 
 #[cfg(test)]
@@ -904,5 +926,16 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn df3_normalizer_avoids_clipping_and_prewarm_loads_model() {
+        assert!((normalize_s16_for_df3(i16::MIN) - (-0.98)).abs() < 1e-6);
+        assert!((normalize_s16_for_df3(i16::MAX) - 0.98).abs() < 1e-6);
+        assert!(normalize_s16_for_df3(0).abs() < 1e-6);
+        let mut d = SpeechDenoiser::new();
+        assert!(!d.has_df3_loaded());
+        d.prewarm(NoiseSuppressionMode::AiStudio);
+        assert!(d.has_df3_loaded());
     }
 }

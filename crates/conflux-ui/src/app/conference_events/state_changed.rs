@@ -142,6 +142,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                 }
                 popout_check_for_loop.set_active(false);
                 *raised_state_for_loop.borrow_mut() = false;
+                ctx.meeting.local_preview_hand_badge.set_visible(false);
                 set_dock_btn_state(
                     &raise_hand_for_loop,
                     "conflux-hand-symbolic",
@@ -445,11 +446,14 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
             ctx.cleanup_session_on_exit(true, true);
             *latest_presentation.borrow_mut() = None;
             stack.set_visible_child_name("join");
+            ctx.ensure_prejoin_mic_monitor();
             layout_btn_for_loop.set_visible(false);
             protocol_badge_for_loop.set_visible(false);
             breakout_banner_for_loop.set_visible(false);
-            join_status.set_text(&format!("Entry denied: {reason}"));
-            join_status.set_visible(true);
+            crate::prejoin_view::set_join_status_error(
+                &join_status,
+                &format!("Entry denied: {reason}"),
+            );
             if error_requests_passcode(&reason) {
                 pp_mode_for_loop.set(PassphraseMode::Passcode);
                 pp_lbl_for_loop.set_text(&tr("prejoin.passcode_required"));
@@ -479,13 +483,12 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                 ctx.cleanup_session_on_exit(true, true);
                 *latest_presentation.borrow_mut() = None;
                 if let Some(reason) = disconnect_reason {
-                    join_status.set_text(&reason);
-                    join_status.set_visible(true);
+                    crate::prejoin_view::set_join_status_error(&join_status, &reason);
                 } else {
-                    join_status.set_visible(false);
-                    join_status.set_text("");
+                    crate::prejoin_view::clear_join_status(&join_status);
                 }
                 stack.set_visible_child_name("join");
+                ctx.ensure_prejoin_mic_monitor();
                 layout_btn_for_loop.set_visible(false);
                 protocol_badge_for_loop.set_visible(false);
                 breakout_banner_for_loop.set_visible(false);
@@ -519,11 +522,14 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
             ctx.cleanup_session_on_exit(true, error_requests_passcode(&err));
             *latest_presentation.borrow_mut() = None;
             stack.set_visible_child_name("join");
+            ctx.ensure_prejoin_mic_monitor();
             layout_btn_for_loop.set_visible(false);
             protocol_badge_for_loop.set_visible(false);
             breakout_banner_for_loop.set_visible(false);
-            join_status.set_text(&format!("Connection failed: {err}"));
-            join_status.set_visible(true);
+            crate::prejoin_view::set_join_status_error(
+                &join_status,
+                &format!("Connection failed: {err}"),
+            );
             if error_requests_passcode(&err) {
                 pp_mode_for_loop.set(PassphraseMode::Passcode);
                 pp_lbl_for_loop.set_text(&tr("prejoin.passcode_required"));

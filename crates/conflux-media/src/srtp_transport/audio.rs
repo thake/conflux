@@ -95,6 +95,13 @@ impl SrtpAudioTransport {
         } else {
             crate::platform::make_audio_source(mic_target)?
         };
+        let q_tx = gst::ElementFactory::make("queue")
+            .property("max-size-buffers", 0u32)
+            .property("max-size-bytes", 0u32)
+            .property("max-size-time", 300_000_000u64)
+            .property_from_str("leaky", "downstream")
+            .build()
+            .map_err(|_| MediaError::MissingElement("queue".into()))?;
 
         let conv_tx = make("audioconvert")?;
         let resamp_tx = make("audioresample")?;
@@ -224,6 +231,7 @@ impl SrtpAudioTransport {
         pipeline
             .add_many([
                 &src,
+                &q_tx,
                 &conv_tx,
                 &resamp_tx,
                 &caps_48k_pre,
@@ -259,6 +267,7 @@ impl SrtpAudioTransport {
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             gst::Element::link_many([
                 &src,
+                &q_tx,
                 &conv_tx,
                 &resamp_tx,
                 &caps_48k_pre,
@@ -299,6 +308,7 @@ impl SrtpAudioTransport {
         } else {
             gst::Element::link_many([
                 &src,
+                &q_tx,
                 &conv_tx,
                 &resamp_tx,
                 &caps_48k_pre,

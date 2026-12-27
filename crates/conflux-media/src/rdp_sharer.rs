@@ -38,6 +38,7 @@ pub struct ScreenCaptureSource {
     pipeline: gst::Pipeline,
     pub width: u16,
     pub height: u16,
+    on_stream_ended: crate::pipeline::StreamEndedCallbackSlot,
 }
 
 impl ScreenCaptureSource {
@@ -56,7 +57,7 @@ impl ScreenCaptureSource {
              ! video/x-raw,format=RGBA,width={width},height={height} \
              ! appsink name=sink max-buffers=2 drop=true sync=false"
         );
-        Self::from_launch(&launch, width, height)
+        Self::from_launch(&launch, width, height, true)
     }
 
     /// Starts capturing synthetic RGBA test frames (e.g. `"smpte"` or `"ball"`) for
@@ -71,21 +72,32 @@ impl ScreenCaptureSource {
              ! video/x-raw,format=RGBA,width={width},height={height},framerate=5/1 \
              ! appsink name=sink max-buffers=2 drop=true sync=true"
         );
-        Self::from_launch(&launch, width, height)
+        Self::from_launch(&launch, width, height, false)
     }
 
     fn from_launch(
         launch: &str,
         width: u16,
         height: u16,
+        is_pipewire: bool,
     ) -> Result<(Self, mpsc::Receiver<RdpFrame>)> {
         gst::init()?;
         let elem = gst::parse::launch(launch)?;
         let pipeline = elem.downcast::<gst::Pipeline>().map_err(|_| {
             MediaError::Pipeline("screen capture pipeline is not a gst::Pipeline".into())
         })?;
-        let start_guard =
-            crate::pipeline::PipelineStartGuard::new(&pipeline, "sfb-rdp-screen-capture");
+        let on_stream_ended: crate::pipeline::StreamEndedCallbackSlot =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let start_guard = if is_pipewire {
+            crate::pipeline::PipelineStartGuard::new_with_stream_end(
+                &pipeline,
+                "sfb-rdp-screen-capture",
+                std::sync::Arc::clone(&on_stream_ended),
+                true,
+            )
+        } else {
+            crate::pipeline::PipelineStartGuard::new(&pipeline, "sfb-rdp-screen-capture")
+        };
 
         let sink = pipeline
             .by_name("sink")
@@ -131,9 +143,18 @@ impl ScreenCaptureSource {
                 pipeline,
                 width,
                 height,
+                on_stream_ended,
             },
             rx,
         ))
+    }
+
+    /// Registers a one-shot callback invoked when an external desktop-shell stop terminates the
+    /// PipeWire screen-share stream.
+    pub fn set_on_stream_ended<F: FnOnce() + Send + 'static>(&self, cb: F) {
+        if let Ok(mut guard) = self.on_stream_ended.lock() {
+            *guard = Some(Box::new(cb));
+        }
     }
 
     pub fn stop(&self) {

@@ -14,8 +14,8 @@ use conflux_jitsi::{
     JITSI_LOCAL_SCREEN_MID, JingleSsrc, JingleSsrcGroup, JingleStanza, JitsiBreakoutRoom,
     JitsiClient, JitsiEvent, JitsiMeetingUrl, JitsiParticipant, JitsiPoll, JitsiState,
     UnifiedPlanRemoteTrack, build_colibri_receiver_constraints, build_jingle_source_stanza,
-    extract_sdp_section_ssrcs, jingle_to_unified_plan_sdp_full, parse_colibri_sender_constraints,
-    sdp_answer_to_jingle_accept,
+    extract_sdp_section_ssrcs, jingle_to_unified_plan_sdp_full, parse_colibri_dominant_speaker,
+    parse_colibri_sender_constraints, sdp_answer_to_jingle_accept,
 };
 use conflux_media::hwaccel::VideoCodec;
 use conflux_media::webrtc::{WebRtcHandle, WebRtcInboundSample, WebRtcMediaKind, WebRtcPeer};
@@ -483,4 +483,5 @@ mod tests;
 use jingle_media::{
     JingleMediaCtx, accept_jingle_offer, apply_jingle_source_add, apply_jingle_source_remove,
     apply_jitsi_sender_video_constraints, deactivate_tracks_for_participant,
+    emit_jitsi_dominant_speaker,
 };

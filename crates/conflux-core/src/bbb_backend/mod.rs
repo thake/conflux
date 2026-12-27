@@ -433,7 +433,9 @@ fn map_bbb_event(ev: BbbEvent) -> Option<ConferenceEvent> {
         BbbEvent::PresentationUpdated(sl) => ConferenceEvent::PresentationUpdated(map_slide(sl)),
         BbbEvent::PresentationCleared => ConferenceEvent::PresentationCleared,
         BbbEvent::PollUpdated(poll) => ConferenceEvent::PollUpdated(poll.map(map_poll)),
-        BbbEvent::CameraStreamsUpdated(_) | BbbEvent::CameraQualityPolicyUpdated(_) => {
+        BbbEvent::CameraStreamsUpdated(_)
+        | BbbEvent::CameraQualityPolicyUpdated(_)
+        | BbbEvent::ActiveSpeakersChanged(_) => {
             return None;
         }
         BbbEvent::SelfRoleUpdated {

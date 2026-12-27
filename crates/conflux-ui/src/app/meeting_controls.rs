@@ -113,12 +113,14 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         let sgen_rh = Arc::clone(&session_gen);
         let raised_state = Rc::clone(&raised_state);
         let btn_c = raise_hand_btn.clone();
+        let self_hand_badge = ctx.meeting.local_preview_hand_badge.clone();
         raise_hand_btn.connect_clicked(move |_| {
             let next = {
                 let mut r = raised_state.borrow_mut();
                 *r = !*r;
                 *r
             };
+            self_hand_badge.set_visible(next);
             if next {
                 set_dock_btn_state(
                     &btn_c,

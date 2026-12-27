@@ -39,6 +39,7 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
     let node_id = sc.node_id;
     let fd = sc.raw_fd();
     let (share_w, share_h) = (sc.width, sc.height);
+    let (sc_is_monitor, sc_pos, sc_size) = (sc.is_monitor, sc.position, sc.portal_size);
     let (webrtc_outbound, webrtc_codec) = {
         let m = media.borrow();
         (m.webrtc_outbound_tx.clone(), m.webrtc_video_codec)
@@ -52,11 +53,22 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
             webrtc_codec,
             None,
             None,
-            (share_w as i32).clamp(320, 1280),
-            (share_h as i32).clamp(240, 720),
+            (share_w as i32).clamp(320, 1920),
+            (share_h as i32).clamp(240, 1080),
             15,
         ) {
             Ok(vtx) => {
+                let end_tx = tx_for_media.clone();
+                let end_gen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
+                vtx.set_on_stream_ended(move || {
+                    let _ = end_tx.try_send(UiMsg::SessionScoped {
+                        session_gen: end_gen,
+                        msg: Box::new(UiMsg::ScreenCastEndedExternally),
+                    });
+                });
+                let screen_quality = Arc::new(conflux_media::AdaptiveVideoQuality::new(
+                    conflux_media::AdaptiveBitrateConfig::webrtc_screenshare(),
+                ));
                 let mut m = media.borrow_mut();
                 if let Some(kf) = m
                     .webrtc_screen_keyframe_flag
@@ -65,9 +77,8 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
                 {
                     vtx.set_keyframe_flag(Arc::clone(kf));
                 }
-                if let Some(ref q) = m.webrtc_quality {
-                    vtx.set_quality_controller(Arc::clone(q));
-                }
+                vtx.set_quality_controller(Arc::clone(&screen_quality));
+                m.webrtc_screen_quality = Some(screen_quality);
                 m.webrtc_screen_tx = Some(vtx);
                 m.screencast = Some(sc);
                 let has_audio = m.start_screen_audio();
@@ -91,7 +102,7 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
                     "Sharing screen over WebRTC ({share_w}x{share_h})"
                 )));
                 drop(m);
-                crate::presenter_window::show_presenter_window_deferred(&media, false);
+                ctx.apply_share_started_window_mode(sc_is_monitor, sc_pos, sc_size);
             }
             Err(e) => {
                 error!(error = %e, "WebRTC PipeWire screen share start failed");
@@ -141,6 +152,14 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
     let sc = sc_opt.expect("screencast preserved for RDP");
     match ScreenCaptureSource::new_pipewire(fd, node_id, share_w, share_h) {
         Ok((cap, frame_rx)) => {
+            let end_tx = tx_for_media.clone();
+            let end_gen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
+            cap.set_on_stream_ended(move || {
+                let _ = end_tx.try_send(UiMsg::SessionScoped {
+                    session_gen: end_gen,
+                    msg: Box::new(UiMsg::ScreenCastEndedExternally),
+                });
+            });
             let cleared_rdp = {
                 let mut m = media.borrow_mut();
                 if let Some(h) = m.rdp_task.take() {
@@ -180,7 +199,7 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
                 DockStyle::Active,
             );
             status_pill.set_tooltip_text(Some(&format!("Sharing screen ({share_w}x{share_h})")));
-            crate::presenter_window::show_presenter_window_deferred(&media, false);
+            ctx.apply_share_started_window_mode(sc_is_monitor, sc_pos, sc_size);
             let Some(c) = ctx.active_sfb_client() else {
                 return;
             };

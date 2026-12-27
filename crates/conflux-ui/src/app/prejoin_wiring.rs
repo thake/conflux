@@ -421,8 +421,7 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
             probe_gen_u.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let txt = e.text();
             if join_status_u.is_visible() {
-                join_status_u.set_visible(false);
-                join_status_u.set_text("");
+                crate::prejoin_view::clear_join_status(&join_status_u);
             }
             apply_host_name(&txt);
             apply_url_passphrase_detection(&txt);

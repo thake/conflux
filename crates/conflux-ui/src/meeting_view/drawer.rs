@@ -130,6 +130,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     let chat_input_overlay = Overlay::builder().hexpand(true).build();
     chat_input_overlay.set_child(Some(&chat_input_scroll));
     chat_input_overlay.add_overlay(&chat_placeholder);
+    chat_input_overlay.set_measure_overlay(&chat_placeholder, false);
 
     let emoji_chooser = EmojiChooser::new();
     {

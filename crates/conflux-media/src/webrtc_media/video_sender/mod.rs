@@ -25,6 +25,7 @@ pub struct WebRtcVideoSender {
     sfu_subscribed_mask: Arc<std::sync::Mutex<Option<Arc<AtomicU8>>>>,
     applied_bitrate_bps: Arc<AtomicU32>,
     applied_height: Arc<AtomicU32>,
+    on_stream_ended: crate::pipeline::StreamEndedCallbackSlot,
 }
 
 impl WebRtcVideoSender {
@@ -194,10 +195,20 @@ impl WebRtcVideoSender {
         } else {
             "conflux-webrtc-video-tx"
         });
-        let start_guard =
-            crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-webrtc-video-tx");
         let is_webcam_source = matches!(source, VideoSource::Webcam);
         let is_pipewire_screen = matches!(source, VideoSource::PipeWireNode { .. });
+        let on_stream_ended: crate::pipeline::StreamEndedCallbackSlot =
+            Arc::new(std::sync::Mutex::new(None));
+        let start_guard = if is_pipewire_screen {
+            crate::pipeline::PipelineStartGuard::new_with_stream_end(
+                &pipeline,
+                "conflux-webrtc-screen-tx",
+                Arc::clone(&on_stream_ended),
+                true,
+            )
+        } else {
+            crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-webrtc-video-tx")
+        };
         let src = match source {
             VideoSource::Webcam => platform::make_camera_source(camera_device)?,
             VideoSource::PipeWireNode { fd, node_id } => {
@@ -628,7 +639,16 @@ impl WebRtcVideoSender {
             sfu_subscribed_mask,
             applied_bitrate_bps,
             applied_height,
+            on_stream_ended,
         })
+    }
+
+    /// Registers a one-shot callback invoked when an external desktop-shell stop (e.g. GNOME
+    /// top-bar "Stop Sharing" button) terminates a PipeWire screen-share stream.
+    pub fn set_on_stream_ended<F: FnOnce() + Send + 'static>(&self, cb: F) {
+        if let Ok(mut guard) = self.on_stream_ended.lock() {
+            *guard = Some(Box::new(cb));
+        }
     }
 
     pub fn current_encoded_height(&self) -> u32 {

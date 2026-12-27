@@ -107,6 +107,7 @@ pub(crate) struct AppContext {
     pub(crate) session_sm: RefCell<SessionMachine>,
     pub(crate) latest_presentation: Rc<RefCell<Option<conflux_core::PresentationSlide>>>,
     pub(crate) presentation_render_pending: Rc<Cell<bool>>,
+    pub(crate) auto_prejoin_mic: bool,
 }
 
 impl AppContext {
@@ -261,48 +262,7 @@ impl AppContext {
                 && self.active_slide_for_draw.borrow().is_some(),
         );
         if !caps.screenshare {
-            let (stopped_local, cmd_tx_opt, pw_to_hide) = {
-                let mut m = self.media.borrow_mut();
-                let was_sc = m.screencast.take().is_some();
-                let was_vtx = m.webrtc_screen_tx.take().is_some();
-                let was_cap = m.screen_capture.take().is_some();
-                let was_vbss = m.vbss_video_tx.is_some();
-                let was_fake = std::mem::replace(&mut m.fake_screen_sharing, false);
-                let was_sharing = was_sc || was_vtx || was_cap || was_vbss || was_fake;
-                if was_sharing {
-                    m.stop_screen_audio();
-                    crate::app::vbss::clear_vbss_state(&mut m, &self.rt);
-                    if was_cap && let Some(h) = m.rdp_task.take() {
-                        h.abort();
-                    }
-                }
-                (
-                    was_sharing,
-                    m.webrtc_cmd_tx.clone(),
-                    m.presenter_window.clone(),
-                )
-            };
-            if stopped_local {
-                if let Some(cmd_tx) = cmd_tx_opt {
-                    let _ =
-                        cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
-                            active: false,
-                            width: 0,
-                            height: 0,
-                            has_audio: false,
-                        });
-                }
-                if let Some(pw) = pw_to_hide {
-                    pw.hide();
-                }
-                self.meeting.presenter_dock_btn.set_visible(false);
-                set_dock_btn_state(
-                    &self.meeting.share_btn,
-                    "screen-shared-symbolic",
-                    &tr("dock.share"),
-                    DockStyle::Normal,
-                );
-            }
+            let _ = self.stop_local_screen_share();
         }
         self.meeting.share_btn.set_visible(caps.screenshare);
         if !caps.reactions {
@@ -439,6 +399,9 @@ impl AppContext {
             m.webrtc_mic = None;
             m.webrtc_video_tx = None;
             m.webrtc_screen_tx = None;
+            m.webrtc_screen_quality = None;
+            m.recent_speakers.clear();
+            m.restore_main_window_if_hidden(&self.window);
             m.webrtc_simulcast_rids.clear();
             m.webrtc_video_codec = conflux_media::VideoCodec::Vp8;
             m.webrtc_echo_probe = None;
@@ -476,6 +439,7 @@ impl AppContext {
         self.meeting
             .local_preview_picture
             .set_paintable(None::<&gdk::Paintable>);
+        self.meeting.local_preview_hand_badge.set_visible(false);
         self.meeting.local_preview_frame.set_visible(false);
         self.meeting.typing_label.set_visible(false);
         self.meeting.typing_label.set_text("");
@@ -538,6 +502,7 @@ impl AppContext {
         self.meeting.poll_question_entry.set_text("");
         self.meeting.breakout_broadcast_entry.set_text("");
         *self.raised_state.borrow_mut() = false;
+        self.meeting.local_preview_hand_badge.set_visible(false);
         set_dock_btn_state(
             &self.meeting.raise_hand_btn,
             "conflux-hand-symbolic",
@@ -730,8 +695,7 @@ impl AppContext {
     pub(crate) fn leave_session(&self) {
         self.probe_gen.fetch_add(1, Ordering::SeqCst);
         let _ = self.drive_session(SessionInput::LeaveRequested);
-        self.prejoin.join_status.set_visible(false);
-        self.prejoin.join_status.set_text("");
+        crate::prejoin_view::clear_join_status(&self.prejoin.join_status);
         self.meeting.breakout_active_banner.set_visible(false);
         *self.latest_presentation.borrow_mut() = None;
         self.teardown_media();
@@ -743,6 +707,7 @@ impl AppContext {
             m.last_media_detail = "Not connected".into();
         }
         self.stack.set_visible_child_name("join");
+        self.ensure_prejoin_mic_monitor();
         self.header.layout_btn.set_visible(false);
         self.rebuild_rooms();
         set_header_status(
@@ -815,4 +780,169 @@ impl AppContext {
             *g = Some(leave_handle);
         }
     }
+
+    /// Starts the always-on Pre-Join microphone level monitor whenever on the `"join"` screen.
+    pub(crate) fn ensure_prejoin_mic_monitor(&self) {
+        if !self.auto_prejoin_mic
+            || self.stack.visible_child_name().as_deref() != Some("join")
+            || std::env::var("CONFLUX_NO_AUTO_MIC_MONITOR").is_ok()
+        {
+            return;
+        }
+        let mut m = self.media.borrow_mut();
+        if m.mic_monitor.is_some() {
+            return;
+        }
+        if let Ok(mon) = conflux_media::MicLevelMonitor::new_with_dsp(
+            m.selected_mic.as_deref(),
+            Arc::clone(&m.audio_dsp),
+        ) {
+            m.mic_monitor = Some(mon);
+        }
+    }
+
+    /// Single source of truth for stopping an active local screen share across ALL protocols
+    /// (WebRTC, SfB VbSS, SfB Legacy RDP) — invoked from the dock Share button, Minimal Mode Stop,
+    /// capability revocation, and external GNOME/Wayland PipeWire termination.
+    pub(crate) fn stop_local_screen_share(&self) -> bool {
+        let (was_sharing, was_webrtc, cleared_rdp, pw_to_hide) = {
+            let mut m = self.media.borrow_mut();
+            let active = m.screencast.is_some()
+                || m.screen_capture.is_some()
+                || m.vbss_video_tx.is_some()
+                || m.webrtc_screen_tx.is_some()
+                || m.fake_screen_sharing;
+            if !active {
+                m.restore_main_window_if_hidden(&self.window);
+                return false;
+            }
+            if let Some(h) = m.rdp_task.take() {
+                h.abort();
+            }
+            crate::app::vbss::clear_vbss_state(&mut m, &self.rt);
+            let was_webrtc = m.webrtc_cmd_tx.is_some();
+            m.stop_screen_audio();
+            if was_webrtc {
+                m.webrtc_screen_tx = None;
+                m.webrtc_screen_quality = None;
+                if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                    let _ =
+                        cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+                            active: false,
+                            width: 0,
+                            height: 0,
+                            has_audio: false,
+                        });
+                }
+            }
+            m.screen_capture = None;
+            m.screencast = None;
+            m.fake_screen_sharing = false;
+            let cleared_rdp = if !m.stage_is_whiteboard && m.rdp_active {
+                m.rdp_active = false;
+                m.screen_popped_out = false;
+                m.rdp_resolution = None;
+                m.screen_zoom = 1.0;
+                true
+            } else {
+                false
+            };
+            m.restore_main_window_if_hidden(&self.window);
+            (true, was_webrtc, cleared_rdp, m.presenter_window.clone())
+        };
+        if cleared_rdp {
+            self.meeting
+                .video_picture
+                .set_paintable(None::<&gdk::Paintable>);
+            self.header.popout_screen_check.set_active(false);
+            crate::stage::sync_popout_window(
+                &self.meeting.stage_container,
+                &self.meeting.video_picture,
+                &self.meeting.local_preview_frame,
+                &self.media,
+                &self.header.layout_btn,
+                &self.header.popout_screen_check,
+            );
+        }
+        if let Some(pw) = pw_to_hide {
+            pw.hide();
+        }
+        self.meeting.presenter_dock_btn.set_visible(false);
+        set_dock_btn_state(
+            &self.meeting.share_btn,
+            "screen-shared-symbolic",
+            &tr("dock.share"),
+            DockStyle::Normal,
+        );
+        self.header
+            .status_pill
+            .set_tooltip_text(Some("Connected to meeting"));
+        if !was_webrtc && let Some(client) = self.active_sfb_client() {
+            let offer_slot = Arc::clone(&self.app_sharing_offer);
+            self.rt.spawn(async move {
+                *offer_slot.lock().await = None;
+                if let Err(e) = client.read().await.stop_application_sharing().await {
+                    tracing::error!(error = %e, "Stop RDP screen sharing failed");
+                }
+            });
+        }
+        was_sharing
+    }
+
+    /// Applies multi-monitor & auto-hide behavior when starting a local screen share:
+    /// - Full-monitor share on the same monitor as Conflux (or single-monitor): hides `main_window`
+    ///   (holding the GTK Application alive) so Conflux is not captured, and opens Minimal Mode.
+    /// - Full-monitor share while Conflux is already on a different monitor: keeps the full main
+    ///   window visible as the 2nd-monitor view (with the Minimal Mode dock toggle ready).
+    /// - Window share: keeps `main_window` visible and respects `presenter_window_on_share`.
+    pub(crate) fn apply_share_started_window_mode(
+        &self,
+        is_monitor: bool,
+        shared_pos: Option<(i32, i32)>,
+        shared_size: Option<(i32, i32)>,
+    ) {
+        let on_shared_monitor = is_window_on_shared_monitor(&self.window, shared_pos, shared_size);
+        if is_monitor && on_shared_monitor {
+            {
+                let mut m = self.media.borrow_mut();
+                m.main_window_hold_guard = Some(self.app.hold());
+                m.main_window_hidden_for_share = true;
+            }
+            self.window.set_visible(false);
+            crate::presenter_window::show_presenter_window_deferred(&self.media, true);
+        } else if !is_monitor {
+            crate::presenter_window::show_presenter_window_deferred(&self.media, false);
+        }
+    }
+}
+
+fn is_window_on_shared_monitor(
+    window: &gtk4::ApplicationWindow,
+    shared_pos: Option<(i32, i32)>,
+    shared_size: Option<(i32, i32)>,
+) -> bool {
+    let Some(display) = gdk::Display::default() else {
+        return true;
+    };
+    let monitors = display.monitors();
+    if monitors.n_items() < 2 {
+        return true;
+    }
+    let Some(surface) = window.surface() else {
+        return true;
+    };
+    let Some(win_mon) = display.monitor_at_surface(&surface) else {
+        return true;
+    };
+    let wg = win_mon.geometry();
+    if let Some((px, py)) = shared_pos {
+        let (sw, sh) = shared_size.unwrap_or((1, 1));
+        let cx = px + sw / 2;
+        let cy = py + sh / 2;
+        return cx >= wg.x()
+            && cx < wg.x() + wg.width()
+            && cy >= wg.y()
+            && cy < wg.y() + wg.height();
+    }
+    true
 }

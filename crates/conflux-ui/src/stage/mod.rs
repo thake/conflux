@@ -21,7 +21,9 @@ mod cards;
 mod viewport;
 
 pub(crate) use cards::{detach_picture, sync_popout_window};
-use cards::{make_avatar_tile, make_compact_audio_chip, make_screen_card, position_self_pip};
+use cards::{
+    make_avatar_tile, make_compact_audio_chip, make_hand_badge, make_screen_card, position_self_pip,
+};
 #[allow(unused_imports)]
 pub(crate) use viewport::{compute_remote_tile_viewports, sync_remote_video_viewports};
 
@@ -32,7 +34,7 @@ pub(crate) fn rebuild_stage(
     media: &Rc<RefCell<MediaState>>,
     layout_btn: &MenuButton,
 ) {
-    let (mode, pinned, rdp_inline, tiles, audio_only_names, active_speaker) = {
+    let (mode, pinned, rdp_inline, tiles, audio_only_names, active_speaker, raised_names) = {
         let m = media.borrow();
         let rdp_inline = m.rdp_active
             && m.popout_window.is_none()
@@ -50,6 +52,7 @@ pub(crate) fn rebuild_stage(
                 .map(|(_, name)| name.clone())
                 .collect()
         };
+        let raised_names = m.raised_hand_display_names();
         (
             m.layout_mode,
             m.pinned_ssrcs.clone(),
@@ -57,6 +60,7 @@ pub(crate) fn rebuild_stage(
             m.remote_tiles.clone(),
             audio_only,
             m.active_speaker_name.clone(),
+            raised_names,
         )
     };
     let is_speaking_name = |name: &str| -> bool {
@@ -64,6 +68,8 @@ pub(crate) fn rebuild_stage(
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case(name))
     };
+    let is_hand_raised_name =
+        |name: &str| -> bool { raised_names.iter().any(|n| n.eq_ignore_ascii_case(name)) };
 
     // Only detach screen_picture if it is not currently hosted in the pop-out window
     if rdp_inline || media.borrow().popout_window.is_none() {
@@ -75,102 +81,111 @@ pub(crate) fn rebuild_stage(
 
     layout_btn.set_label(&mode.label());
 
-    let make_tile =
-        |t: &RemoteTileData, is_pinned: bool, strip_size: Option<(i32, i32)>| -> Overlay {
-            let is_speaking = is_speaking_name(&t.label);
-            let pic = Picture::builder()
-                .paintable(&t.paintable)
-                .hexpand(true)
-                .vexpand(true)
-                .can_shrink(true)
-                .content_fit(ContentFit::Contain)
-                .build();
-            let pill_margin = if strip_size.is_some() { 4 } else { 6 };
-            let pill = Label::builder()
-                .label(&t.label)
-                .halign(gtk4::Align::Start)
-                .valign(gtk4::Align::End)
-                .margin_start(pill_margin)
-                .margin_bottom(pill_margin)
-                .css_classes(["name-pill"])
-                .build();
-            let pin_badge = Label::builder()
-                .label(if is_pinned { "Pinned" } else { "Pin" })
-                .halign(gtk4::Align::End)
-                .valign(gtk4::Align::Start)
-                .margin_end(10)
-                .margin_top(10)
-                .visible(is_pinned)
-                .css_classes(if is_pinned {
-                    &["pin-badge", "pin-badge-active"][..]
+    let make_tile = |t: &RemoteTileData,
+                     is_pinned: bool,
+                     strip_size: Option<(i32, i32)>|
+     -> Overlay {
+        let is_speaking = is_speaking_name(&t.label);
+        let pic = Picture::builder()
+            .paintable(&t.paintable)
+            .hexpand(true)
+            .vexpand(true)
+            .can_shrink(true)
+            .content_fit(ContentFit::Contain)
+            .build();
+        let pill_margin = if strip_size.is_some() { 4 } else { 6 };
+        let pill = Label::builder()
+            .label(&t.label)
+            .halign(gtk4::Align::Start)
+            .valign(gtk4::Align::End)
+            .margin_start(pill_margin)
+            .margin_bottom(pill_margin)
+            .css_classes(["name-pill"])
+            .build();
+        let pin_badge = Label::builder()
+            .label(if is_pinned { "Pinned" } else { "Pin" })
+            .halign(gtk4::Align::End)
+            .valign(gtk4::Align::Start)
+            .margin_end(10)
+            .margin_top(10)
+            .visible(is_pinned)
+            .css_classes(if is_pinned {
+                &["pin-badge", "pin-badge-active"][..]
+            } else {
+                &["pin-badge"][..]
+            })
+            .build();
+
+        let mut tile_classes = vec!["video-tile"];
+        if is_speaking {
+            tile_classes.push("video-tile-speaking");
+        } else if is_pinned {
+            tile_classes.push("video-tile-pinned");
+        }
+        let card = Overlay::builder()
+            .hexpand(strip_size.is_none())
+            .vexpand(strip_size.is_none())
+            .overflow(Overflow::Hidden)
+            .tooltip_text(if is_pinned {
+                "Click to unpin"
+            } else {
+                "Click to pin to spotlight"
+            })
+            .css_classes(tile_classes)
+            .build();
+        if let Some((w, h)) = strip_size {
+            card.set_width_request(w);
+            card.set_height_request(h);
+        }
+        card.set_child(Some(&pic));
+        card.add_overlay(&pill);
+        card.set_measure_overlay(&pill, false);
+        card.add_overlay(&pin_badge);
+        card.set_measure_overlay(&pin_badge, false);
+        if !crate::state::is_screen_share_tile(t.ssrc, &t.label) && is_hand_raised_name(&t.label) {
+            let hand = make_hand_badge();
+            card.add_overlay(&hand);
+            card.set_measure_overlay(&hand, false);
+        }
+
+        // Reveal subtle "Pin" badge on pointer hover
+        if !is_pinned {
+            let motion = EventControllerMotion::new();
+            let badge_enter = pin_badge.clone();
+            motion.connect_enter(move |_, _, _| badge_enter.set_visible(true));
+            let badge_leave = pin_badge.clone();
+            motion.connect_leave(move |_| badge_leave.set_visible(false));
+            card.add_controller(motion);
+        }
+
+        // Click any participant tile to toggle multi-pin (up to 4 pinned spotlight tiles)
+        let click = GestureClick::new();
+        let ssrc = t.ssrc;
+        let media = Rc::clone(media);
+        let stage_c = stage_container.clone();
+        let screen_p = screen_picture.clone();
+        let pip_c = local_preview_frame.clone();
+        let layout_b = layout_btn.clone();
+        click.connect_released(move |_, _, _, _| {
+            {
+                let mut m = media.borrow_mut();
+                if let Some(pos) = m.pinned_ssrcs.iter().position(|&s| s == ssrc) {
+                    m.pinned_ssrcs.remove(pos);
                 } else {
-                    &["pin-badge"][..]
-                })
-                .build();
-
-            let mut tile_classes = vec!["video-tile"];
-            if is_speaking {
-                tile_classes.push("video-tile-speaking");
-            } else if is_pinned {
-                tile_classes.push("video-tile-pinned");
-            }
-            let card = Overlay::builder()
-                .hexpand(strip_size.is_none())
-                .vexpand(strip_size.is_none())
-                .overflow(Overflow::Hidden)
-                .tooltip_text(if is_pinned {
-                    "Click to unpin"
-                } else {
-                    "Click to pin to spotlight"
-                })
-                .css_classes(tile_classes)
-                .build();
-            if let Some((w, h)) = strip_size {
-                card.set_width_request(w);
-                card.set_height_request(h);
-            }
-            card.set_child(Some(&pic));
-            card.add_overlay(&pill);
-            card.add_overlay(&pin_badge);
-
-            // Reveal subtle "Pin" badge on pointer hover
-            if !is_pinned {
-                let motion = EventControllerMotion::new();
-                let badge_enter = pin_badge.clone();
-                motion.connect_enter(move |_, _, _| badge_enter.set_visible(true));
-                let badge_leave = pin_badge.clone();
-                motion.connect_leave(move |_| badge_leave.set_visible(false));
-                card.add_controller(motion);
-            }
-
-            // Click any participant tile to toggle multi-pin (up to 4 pinned spotlight tiles)
-            let click = GestureClick::new();
-            let ssrc = t.ssrc;
-            let media = Rc::clone(media);
-            let stage_c = stage_container.clone();
-            let screen_p = screen_picture.clone();
-            let pip_c = local_preview_frame.clone();
-            let layout_b = layout_btn.clone();
-            click.connect_released(move |_, _, _, _| {
-                {
-                    let mut m = media.borrow_mut();
-                    if let Some(pos) = m.pinned_ssrcs.iter().position(|&s| s == ssrc) {
-                        m.pinned_ssrcs.remove(pos);
-                    } else {
-                        if m.pinned_ssrcs.len() >= 4 {
-                            m.pinned_ssrcs.remove(0);
-                        }
-                        m.pinned_ssrcs.push(ssrc);
-                        if m.layout_mode == LayoutMode::Gallery {
-                            m.layout_mode = LayoutMode::Speaker;
-                        }
+                    if m.pinned_ssrcs.len() >= 4 {
+                        m.pinned_ssrcs.remove(0);
+                    }
+                    m.pinned_ssrcs.push(ssrc);
+                    if m.layout_mode == LayoutMode::Gallery {
+                        m.layout_mode = LayoutMode::Speaker;
                     }
                 }
-                rebuild_stage(&stage_c, &screen_p, &pip_c, &media, &layout_b);
-            });
-            card.add_controller(click);
-            card
-        };
+            }
+            rebuild_stage(&stage_c, &screen_p, &pip_c, &media, &layout_b);
+        });
+        card.add_controller(click);
+        card
+    };
 
     let empty_placeholder = || {
         Label::builder()
@@ -268,79 +283,87 @@ pub(crate) fn rebuild_stage(
             None
         };
 
-    let build_horizontal_strip =
-        |strip_tiles: &[RemoteTileData], avatars: &[String]| -> Option<ScrolledWindow> {
-            if strip_tiles.is_empty() && avatars.is_empty() {
-                return None;
+    let build_horizontal_strip = |strip_tiles: &[RemoteTileData],
+                                  avatars: &[String]|
+     -> Option<ScrolledWindow> {
+        if strip_tiles.is_empty() && avatars.is_empty() {
+            return None;
+        }
+        const MAX_STRIP_AVATARS: usize = 6;
+        let has_video_tiles = !strip_tiles.is_empty();
+        let strip = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(10)
+            .valign(gtk4::Align::Center)
+            .height_request(if has_video_tiles { 118 } else { 44 })
+            .build();
+        for t in strip_tiles {
+            strip.append(&make_tile(t, pinned.contains(&t.ssrc), Some((196, 114))));
+        }
+        if has_video_tiles && !avatars.is_empty() {
+            // Pack audio-only chips 2-per-column vertically so they fit inside the video
+            // thumbnail height with zero wasted vertical space and half the width.
+            let mut chip_widgets: Vec<gtk4::Widget> = avatars
+                .iter()
+                .take(MAX_STRIP_AVATARS)
+                .map(|name| {
+                    make_compact_audio_chip(name, is_speaking_name(name), is_hand_raised_name(name))
+                        .upcast()
+                })
+                .collect();
+            if avatars.len() > MAX_STRIP_AVATARS {
+                let extra = avatars.len() - MAX_STRIP_AVATARS;
+                chip_widgets.push(
+                    Label::builder()
+                        .label(format!("+{extra} others"))
+                        .css_classes(["audio-chip", "audio-chip-name"])
+                        .build()
+                        .upcast(),
+                );
             }
-            const MAX_STRIP_AVATARS: usize = 6;
-            let has_video_tiles = !strip_tiles.is_empty();
-            let strip = GtkBox::builder()
-                .orientation(Orientation::Horizontal)
-                .spacing(10)
-                .valign(gtk4::Align::Center)
-                .height_request(if has_video_tiles { 118 } else { 44 })
-                .build();
-            for t in strip_tiles {
-                strip.append(&make_tile(t, pinned.contains(&t.ssrc), Some((196, 114))));
+            for pair in chip_widgets.chunks(2) {
+                let col = GtkBox::builder()
+                    .orientation(Orientation::Vertical)
+                    .spacing(6)
+                    .valign(gtk4::Align::Center)
+                    .build();
+                for w in pair {
+                    col.append(w);
+                }
+                strip.append(&col);
             }
-            if has_video_tiles && !avatars.is_empty() {
-                // Pack audio-only chips 2-per-column vertically so they fit inside the video
-                // thumbnail height with zero wasted vertical space and half the width.
-                let mut chip_widgets: Vec<gtk4::Widget> = avatars
-                    .iter()
-                    .take(MAX_STRIP_AVATARS)
-                    .map(|name| make_compact_audio_chip(name, is_speaking_name(name)).upcast())
-                    .collect();
-                if avatars.len() > MAX_STRIP_AVATARS {
-                    let extra = avatars.len() - MAX_STRIP_AVATARS;
-                    chip_widgets.push(
-                        Label::builder()
-                            .label(format!("+{extra} others"))
-                            .css_classes(["audio-chip", "audio-chip-name"])
-                            .build()
-                            .upcast(),
-                    );
-                }
-                for pair in chip_widgets.chunks(2) {
-                    let col = GtkBox::builder()
-                        .orientation(Orientation::Vertical)
-                        .spacing(6)
-                        .valign(gtk4::Align::Center)
-                        .build();
-                    for w in pair {
-                        col.append(w);
-                    }
-                    strip.append(&col);
-                }
-            } else {
-                for name in avatars.iter().take(MAX_STRIP_AVATARS) {
-                    let chip = make_compact_audio_chip(name, is_speaking_name(name));
-                    chip.set_hexpand(false);
-                    chip.set_vexpand(false);
-                    strip.append(&chip);
-                }
-                if avatars.len() > MAX_STRIP_AVATARS {
-                    let extra = avatars.len() - MAX_STRIP_AVATARS;
-                    strip.append(
-                        &Label::builder()
-                            .label(format!("+{extra} others"))
-                            .css_classes(["audio-chip", "audio-chip-name"])
-                            .build(),
-                    );
-                }
+        } else {
+            for name in avatars.iter().take(MAX_STRIP_AVATARS) {
+                let chip = make_compact_audio_chip(
+                    name,
+                    is_speaking_name(name),
+                    is_hand_raised_name(name),
+                );
+                chip.set_hexpand(false);
+                chip.set_vexpand(false);
+                strip.append(&chip);
             }
-            Some(
-                ScrolledWindow::builder()
-                    .hexpand(true)
-                    .vexpand(false)
-                    .hscrollbar_policy(gtk4::PolicyType::Automatic)
-                    .vscrollbar_policy(gtk4::PolicyType::Never)
-                    .height_request(if has_video_tiles { 124 } else { 48 })
-                    .child(&strip)
-                    .build(),
-            )
-        };
+            if avatars.len() > MAX_STRIP_AVATARS {
+                let extra = avatars.len() - MAX_STRIP_AVATARS;
+                strip.append(
+                    &Label::builder()
+                        .label(format!("+{extra} others"))
+                        .css_classes(["audio-chip", "audio-chip-name"])
+                        .build(),
+                );
+            }
+        }
+        Some(
+            ScrolledWindow::builder()
+                .hexpand(true)
+                .vexpand(false)
+                .hscrollbar_policy(gtk4::PolicyType::Automatic)
+                .vscrollbar_policy(gtk4::PolicyType::Never)
+                .height_request(if has_video_tiles { 124 } else { 48 })
+                .child(&strip)
+                .build(),
+        )
+    };
 
     let has_anything = rdp_inline || !tiles.is_empty() || !audio_only_names.is_empty();
 
@@ -384,19 +407,37 @@ pub(crate) fn rebuild_stage(
                         let mut v: Vec<gtk4::Widget> = audio_only_names
                             .iter()
                             .take(MAX_GALLERY_AVATARS - 1)
-                            .map(|name| make_avatar_tile(name, is_speaking_name(name)).upcast())
+                            .map(|name| {
+                                make_avatar_tile(
+                                    name,
+                                    is_speaking_name(name),
+                                    is_hand_raised_name(name),
+                                )
+                                .upcast()
+                            })
                             .collect();
                         let overflow = audio_only_names.len() - (MAX_GALLERY_AVATARS - 1);
-                        v.push(make_avatar_tile(&format!("+{overflow} others"), false).upcast());
+                        v.push(
+                            make_avatar_tile(&format!("+{overflow} others"), false, false).upcast(),
+                        );
                         v
                     } else {
                         audio_only_names
                             .iter()
-                            .map(|name| make_avatar_tile(name, is_speaking_name(name)).upcast())
+                            .map(|name| {
+                                make_avatar_tile(
+                                    name,
+                                    is_speaking_name(name),
+                                    is_hand_raised_name(name),
+                                )
+                                .upcast()
+                            })
                             .collect()
                     };
                     if items.is_empty() {
-                        items.push(make_avatar_tile("Waiting for participants", false).upcast());
+                        items.push(
+                            make_avatar_tile("Waiting for participants", false, false).upcast(),
+                        );
                     }
                     let cols: i32 = match items.len() {
                         0 | 1 => 1,
@@ -458,7 +499,11 @@ pub(crate) fn rebuild_stage(
                             .margin_bottom(52)
                             .build();
                         for name in audio_only_names.iter().take(MAX_VISIBLE_CHIPS) {
-                            chip_row.append(&make_compact_audio_chip(name, is_speaking_name(name)));
+                            chip_row.append(&make_compact_audio_chip(
+                                name,
+                                is_speaking_name(name),
+                                is_hand_raised_name(name),
+                            ));
                         }
                         if audio_only_names.len() > MAX_VISIBLE_CHIPS {
                             let extra = audio_only_names.len() - MAX_VISIBLE_CHIPS;
@@ -515,7 +560,11 @@ pub(crate) fn rebuild_stage(
                         .filter(|&(i, _)| i != spot_idx)
                         .map(|(_, n)| n.clone())
                         .collect();
-                    vbox.append(&make_avatar_tile(spot_name, is_speaking_name(spot_name)));
+                    vbox.append(&make_avatar_tile(
+                        spot_name,
+                        is_speaking_name(spot_name),
+                        is_hand_raised_name(spot_name),
+                    ));
                     if let Some(strip) = build_horizontal_strip(&[], &rest) {
                         has_strip = true;
                         vbox.append(&strip);
@@ -564,7 +613,11 @@ pub(crate) fn rebuild_stage(
                     if let Some(strip) = build_horizontal_strip(&[], &rest) {
                         vbox.append(&strip);
                     }
-                    vbox.append(&make_avatar_tile(spot_name, is_speaking_name(spot_name)));
+                    vbox.append(&make_avatar_tile(
+                        spot_name,
+                        is_speaking_name(spot_name),
+                        is_hand_raised_name(spot_name),
+                    ));
                 }
                 stage_container.append(&vbox);
             }
@@ -596,7 +649,12 @@ pub(crate) fn rebuild_stage(
                         .map(|(_, n)| n.clone())
                         .collect();
                     (
-                        make_avatar_tile(&first, is_speaking_name(&first)).upcast(),
+                        make_avatar_tile(
+                            &first,
+                            is_speaking_name(&first),
+                            is_hand_raised_name(&first),
+                        )
+                        .upcast(),
                         Vec::new(),
                         rest,
                     )
@@ -627,7 +685,11 @@ pub(crate) fn rebuild_stage(
                         remaining_avatars.len()
                     };
                     for name in remaining_avatars.iter().take(show_count) {
-                        let chip = make_compact_audio_chip(name, is_speaking_name(name));
+                        let chip = make_compact_audio_chip(
+                            name,
+                            is_speaking_name(name),
+                            is_hand_raised_name(name),
+                        );
                         chip.set_vexpand(false);
                         strip.append(&chip);
                     }
@@ -682,7 +744,11 @@ pub(crate) fn rebuild_stage(
                     .position(|n| is_speaking_name(n))
                     .unwrap_or(0);
                 let spot_name = &audio_only_names[spot_idx];
-                let av = make_avatar_tile(spot_name, is_speaking_name(spot_name));
+                let av = make_avatar_tile(
+                    spot_name,
+                    is_speaking_name(spot_name),
+                    is_hand_raised_name(spot_name),
+                );
                 av.set_margin_top(6);
                 av.set_margin_bottom(6);
                 av.set_margin_start(6);

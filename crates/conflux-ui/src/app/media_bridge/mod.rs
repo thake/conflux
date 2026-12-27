@@ -287,12 +287,13 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                                     fd: sc.raw_fd(),
                                     node_id: sc.node_id,
                                 },
-                                (sc.width as i32).clamp(320, 1280),
-                                (sc.height as i32).clamp(240, 720),
+                                (sc.width as i32).clamp(320, 1920),
+                                (sc.height as i32).clamp(240, 1080),
                             )
                         })
                     };
                     if let Some((src, sw, sh)) = restart_src {
+                        let is_pw = matches!(src, VideoSource::PipeWireNode { .. });
                         m.webrtc_screen_tx = None;
                         if let Ok(stx) = WebRtcVideoSender::start_with_codec(
                             src,
@@ -305,6 +306,17 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                             sh,
                             15,
                         ) {
+                            if is_pw {
+                                let end_tx = tx_for_media.clone();
+                                let end_gen =
+                                    ctx.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+                                stx.set_on_stream_ended(move || {
+                                    let _ = end_tx.try_send(UiMsg::SessionScoped {
+                                        session_gen: end_gen,
+                                        msg: Box::new(UiMsg::ScreenCastEndedExternally),
+                                    });
+                                });
+                            }
                             if let Some(kf) = m
                                 .webrtc_screen_keyframe_flag
                                 .as_ref()
@@ -312,9 +324,12 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                             {
                                 stx.set_keyframe_flag(Arc::clone(kf));
                             }
-                            if let Some(ref q) = m.webrtc_quality {
-                                stx.set_quality_controller(Arc::clone(q));
-                            }
+                            let sq = m.webrtc_screen_quality.get_or_insert_with(|| {
+                                Arc::new(conflux_media::AdaptiveVideoQuality::new(
+                                    conflux_media::AdaptiveBitrateConfig::webrtc_screenshare(),
+                                ))
+                            });
+                            stx.set_quality_controller(Arc::clone(sq));
                             m.webrtc_screen_tx = Some(stx);
                         }
                     }
@@ -322,10 +337,12 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             }
         }
         UiMsg::WebRtcSpeakers(ids) => {
-            let changed = {
+            let (changed, recorded_recent) = {
                 let mut m = media.borrow_mut();
-                let next_speaker = ids.iter().find_map(|sid| {
-                    m.roster_participants
+                let mut resolved_names = Vec::new();
+                for sid in &ids {
+                    if let Some(name) = m
+                        .roster_participants
                         .iter()
                         .find(|(id, name)| id == sid || name.eq_ignore_ascii_case(sid))
                         .map(|(_, name)| name.clone())
@@ -335,12 +352,21 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                                 .find(|t| t.label.eq_ignore_ascii_case(sid))
                                 .map(|t| t.label.clone())
                         })
-                });
+                    {
+                        resolved_names.push(name);
+                    }
+                }
+                let next_speaker = resolved_names.first().cloned();
+                let mut recorded = false;
+                for name in resolved_names.iter().rev() {
+                    m.record_recent_speaker(name);
+                    recorded = true;
+                }
                 if m.active_speaker_name != next_speaker {
                     m.active_speaker_name = next_speaker;
-                    true
+                    (true, recorded)
                 } else {
-                    false
+                    (false, recorded)
                 }
             };
             if changed {
@@ -351,6 +377,8 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     &media,
                     &layout_btn_for_loop,
                 );
+            } else if recorded_recent {
+                crate::presenter_window::refresh_presenter_window(&media);
             }
         }
         UiMsg::RdpScreenFrameReady { slot, pending } => {

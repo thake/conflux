@@ -29,6 +29,13 @@ pub struct ScreenCastSession {
     pub node_id: u32,
     pub width: u16,
     pub height: u16,
+    /// `true` when the user selected an entire physical monitor (`SourceType::Monitor`),
+    /// `false` when sharing a single application window.
+    pub is_monitor: bool,
+    /// Logical monitor/window origin `(x, y)` reported by `xdg-desktop-portal` when available.
+    pub position: Option<(i32, i32)>,
+    /// Unscaled monitor/window logical size `(w, h)` reported by `xdg-desktop-portal` when available.
+    pub portal_size: Option<(i32, i32)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -63,6 +70,25 @@ impl ScreenCastSession {
     /// Creates a lightweight synthetic `ScreenCastSession` (backed by `/dev/null`, no portal call)
     /// for headless UI regression tests.
     pub fn synthetic_for_test(width: u16, height: u16) -> Option<Self> {
+        Self::synthetic_with_meta_for_test(width, height, false, None)
+    }
+
+    /// Creates a synthetic monitor `ScreenCastSession` with explicit `is_monitor` & portal origin
+    /// for headless multi-monitor / auto-hide Presenter Companion regression tests.
+    pub fn synthetic_monitor_for_test(
+        width: u16,
+        height: u16,
+        position: Option<(i32, i32)>,
+    ) -> Option<Self> {
+        Self::synthetic_with_meta_for_test(width, height, true, position)
+    }
+
+    fn synthetic_with_meta_for_test(
+        width: u16,
+        height: u16,
+        is_monitor: bool,
+        position: Option<(i32, i32)>,
+    ) -> Option<Self> {
         #[cfg(target_os = "linux")]
         {
             let file = std::fs::File::open("/dev/null").ok()?;
@@ -73,6 +99,9 @@ impl ScreenCastSession {
                 node_id: 0,
                 width,
                 height,
+                is_monitor,
+                position,
+                portal_size: Some((i32::from(width), i32::from(height))),
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -81,6 +110,9 @@ impl ScreenCastSession {
                 node_id: 0,
                 width,
                 height,
+                is_monitor,
+                position,
+                portal_size: Some((i32::from(width), i32::from(height))),
             })
         }
     }
@@ -144,17 +176,27 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
         let node_id = stream.pipe_wire_node_id();
         let (width, height) = compute_share_dimensions(stream.size());
         let portal_size = stream.size();
+        let position = stream.position();
+        let is_monitor = stream.source_type() == Some(SourceType::Monitor);
 
         let pipewire_fd = proxy
             .open_pipe_wire_remote(&session)
             .await
             .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
 
-        Ok::<_, MediaError>((pipewire_fd, node_id, width, height, portal_size))
+        Ok::<_, MediaError>((
+            pipewire_fd,
+            node_id,
+            width,
+            height,
+            is_monitor,
+            position,
+            portal_size,
+        ))
     }
     .await;
 
-    let (pipewire_fd, node_id, width, height, portal_size) = match acquire {
+    let (pipewire_fd, node_id, width, height, is_monitor, position, portal_size) = match acquire {
         Ok(vals) => vals,
         Err(err) => {
             // Explicitly close the portal session on any early error or user cancellation so
@@ -168,6 +210,8 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
         node_id,
         width,
         height,
+        is_monitor,
+        ?position,
         ?portal_size,
         "Wayland ScreenCast PipeWire stream acquired"
     );
@@ -178,6 +222,9 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
         node_id,
         width,
         height,
+        is_monitor,
+        position,
+        portal_size,
     })
 }
 
@@ -193,6 +240,9 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
         node_id: 0,
         width,
         height,
+        is_monitor: true,
+        position: None,
+        portal_size: Some((i32::from(width), i32::from(height))),
     })
 }
 

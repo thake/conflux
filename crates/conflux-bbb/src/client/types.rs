@@ -24,9 +24,11 @@ pub struct BbbParticipant {
     pub display_name: String,
     pub role: BbbRole,
     pub audio_muted: bool,
+    pub talking: bool,
     pub video_active: bool,
     pub hand_raised: bool,
     pub reaction_emoji: Option<String>,
+    pub reaction_emoji_time: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,6 +431,7 @@ pub enum BbbEvent {
     PollUpdated(Option<BbbPoll>),
     CameraStreamsUpdated(Vec<(String, String, String)>),
     CameraQualityPolicyUpdated(BbbCameraQualityPolicy),
+    ActiveSpeakersChanged(Vec<(String, f32)>),
     SelfRoleUpdated {
         is_moderator: bool,
         is_presenter: bool,

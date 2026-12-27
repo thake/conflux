@@ -26,8 +26,9 @@ mod xmpp;
 
 use controls::*;
 pub use controls::{
-    apply_jitsi_poll_answer, build_colibri_receiver_constraints, parse_colibri_sender_constraints,
-    parse_jitsi_breakout_rooms, parse_jitsi_new_poll, snap_jvb_height,
+    apply_jitsi_poll_answer, build_colibri_receiver_constraints, parse_colibri_dominant_speaker,
+    parse_colibri_sender_constraints, parse_jitsi_breakout_rooms, parse_jitsi_new_poll,
+    snap_jvb_height,
 };
 
 fn build_jitsi_ws_request(
@@ -134,6 +135,9 @@ pub enum JitsiEvent {
     },
     SenderVideoConstraints {
         ideal_height: u32,
+    },
+    DominantSpeakerChanged {
+        endpoint_id: String,
     },
     PollUpdated(Option<JitsiPoll>),
     BreakoutRoomsUpdated(Vec<JitsiBreakoutRoom>),
@@ -318,6 +322,11 @@ impl JitsiClient {
                                     let _ = events_tx.send(JitsiEvent::SenderVideoConstraints {
                                         ideal_height: ideal_h,
                                     });
+                                } else if let Some(endpoint_id) =
+                                    parse_colibri_dominant_speaker(&t)
+                                {
+                                    let _ = events_tx
+                                        .send(JitsiEvent::DominantSpeakerChanged { endpoint_id });
                                 }
                             }
                             Some(Ok(Message::Ping(p))) => {

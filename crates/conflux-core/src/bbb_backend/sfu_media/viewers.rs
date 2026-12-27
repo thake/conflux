@@ -16,6 +16,7 @@ pub(super) struct RemoteViewersCtx {
     pub(super) remote_screen_bg: Arc<std::sync::Mutex<Option<(BbbSfuClient, WebRtcHandle)>>>,
     pub(super) shared_video_sfu_view: SharedVideoSfuSlot,
     pub(super) bind_addr: SocketAddr,
+    pub(super) speakers_tx: broadcast::Sender<Vec<(String, f32)>>,
 }
 
 pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::JoinHandle<()> {
@@ -35,6 +36,7 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
         remote_screen_bg,
         shared_video_sfu_view,
         bind_addr,
+        speakers_tx,
     } = ctx;
     tokio::spawn(async move {
         // Seed with already-active remote cameras & screenshare so late-starting media bridges
@@ -49,6 +51,16 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                 presenter_id: "presenter".into(),
                 presenter_name: "Presenter".into(),
             });
+        }
+        let initial_speakers: Vec<(String, f32)> = bbb_client_view
+            .participants()
+            .await
+            .into_iter()
+            .filter(|p| p.talking && p.id != self_uid_view)
+            .map(|p| (p.display_name, 0.85))
+            .collect();
+        if !initial_speakers.is_empty() {
+            let _ = speakers_tx.send(initial_speakers);
         }
         let connecting_cams: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let shared_wanted_ids: Arc<std::sync::Mutex<HashSet<String>>> =
@@ -216,6 +228,9 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                     BbbEvent::CameraStreamsUpdated(streams) => {
                         latest_streams = streams;
                         reconcile_cameras = true;
+                    }
+                    BbbEvent::ActiveSpeakersChanged(speakers) => {
+                        let _ = speakers_tx.send(speakers);
                     }
                     _ => {}
                 }

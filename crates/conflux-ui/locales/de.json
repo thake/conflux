@@ -47,8 +47,8 @@
   "dock.rooms_tooltip": "Gruppenräume & Steuerung",
   "dock.polls": "Umfragen",
   "dock.polls_tooltip": "Live-Umfragen & Abstimmung",
-  "dock.presenter_view": "Präsentationsfenster",
-  "dock.presenter_view_tooltip": "Kompaktes Präsentationsfenster ein- oder ausblenden",
+  "dock.presenter_view": "Minimalmodus",
+  "dock.presenter_view_tooltip": "Kompaktes Minimalmodus-Fenster ein- oder ausblenden",
   "dock.chat": "Chat",
   "dock.chat_tooltip": "Meeting-Chat umschalten",
   "dock.leave": "Verlassen",
@@ -236,5 +236,7 @@
   "presenter.mode_expanded": "2. Monitor",
   "presenter.mode_minimal": "Minimal",
   "presenter.expand_tooltip": "Zwischen kompaktem Streifen und großer 2.-Monitor-Ansicht wechseln",
-  "chat.everyone": "Alle (Öffentlich)"
+  "chat.everyone": "Alle (Öffentlich)",
+  "presenter.full_window": "Vollfenster",
+  "presenter.full_window_tooltip": "Zurück zum vollständigen Meeting-Fenster (2.-Monitor-Ansicht)"
 }

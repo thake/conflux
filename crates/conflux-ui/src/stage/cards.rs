@@ -100,9 +100,20 @@ pub(crate) fn sync_popout_window(
     );
 }
 
+pub(super) fn make_hand_badge() -> Label {
+    Label::builder()
+        .label("✋")
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::Start)
+        .margin_start(6)
+        .margin_top(6)
+        .css_classes(["hand-badge"])
+        .build()
+}
+
 /// Compact pill chip for audio-only (camera-off) participants so they stay visible
 /// without stealing space from active video feeds.
-pub(super) fn make_compact_audio_chip(name: &str, is_speaking: bool) -> GtkBox {
+pub(super) fn make_compact_audio_chip(name: &str, is_speaking: bool, hand_raised: bool) -> GtkBox {
     let chip = GtkBox::builder()
         .orientation(Orientation::Horizontal)
         .spacing(8)
@@ -127,10 +138,18 @@ pub(super) fn make_compact_audio_chip(name: &str, is_speaking: bool) -> GtkBox {
         .build();
     chip.append(&avatar);
     chip.append(&lbl);
+    if hand_raised {
+        chip.append(
+            &Label::builder()
+                .label("✋")
+                .css_classes(["hand-chip-badge"])
+                .build(),
+        );
+    }
     chip
 }
 
-pub(super) fn make_avatar_tile(name: &str, is_speaking: bool) -> Overlay {
+pub(super) fn make_avatar_tile(name: &str, is_speaking: bool, hand_raised: bool) -> Overlay {
     let center = GtkBox::builder()
         .orientation(Orientation::Vertical)
         .spacing(8)
@@ -170,6 +189,12 @@ pub(super) fn make_avatar_tile(name: &str, is_speaking: bool) -> Overlay {
         .build();
     card.set_child(Some(&center));
     card.add_overlay(&pill);
+    card.set_measure_overlay(&pill, false);
+    if hand_raised {
+        let hand = make_hand_badge();
+        card.add_overlay(&hand);
+        card.set_measure_overlay(&hand, false);
+    }
     card
 }
 
@@ -270,7 +295,9 @@ pub(super) fn make_screen_card(
         card.set_child(Some(screen_picture));
     }
     card.add_overlay(&pill);
+    card.set_measure_overlay(&pill, false);
     card.add_overlay(&zoom_bar);
+    card.set_measure_overlay(&zoom_bar, false);
 
     // Ctrl + Scroll wheel zooming on the shared screen / whiteboard card:
     // resizes in-place when staying on the same side of the 105% ScrolledWindow threshold

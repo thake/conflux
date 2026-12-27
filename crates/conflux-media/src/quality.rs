@@ -305,16 +305,17 @@ impl AdaptiveVideoQuality {
     /// normal BWE-governed quality.
     pub fn set_external_cap_bps(&self, cap_bps: u32) -> u32 {
         let prev_cap = self.vsr_cap_bps.swap(cap_bps, Ordering::Relaxed);
+        let eff_prev_cap = prev_cap.max(self.config.min_bps);
         let cur = self.target_bps();
         if cap_bps > 0 {
-            if prev_cap > 0 && cap_bps > prev_cap && cur <= prev_cap {
-                // Cap was raised (e.g. Jitsi 180p -> 360p or SfB VSR 240p -> 720p):
+            if prev_cap > 0 && cap_bps > prev_cap && cur <= eff_prev_cap {
+                // Cap was raised (e.g. Jitsi 180p -> 360p, BBB 3.0 100k -> 400k, or SfB VSR):
                 // restore bitrate toward `min(start_bps, cap_bps)` instead of staying stuck low.
                 self.apply_target(self.config.start_bps.min(cap_bps).max(cur))
             } else {
                 self.apply_target(cur.min(cap_bps))
             }
-        } else if prev_cap > 0 && cur <= prev_cap {
+        } else if prev_cap > 0 && cur <= eff_prev_cap {
             self.apply_target(self.config.start_bps.max(cur))
         } else {
             cur
@@ -835,6 +836,29 @@ mod tests {
                 max_height: 1080,
             }),
             "unexpected VSR parsed ceiling: {parsed:?}"
+        );
+    }
+
+    #[test]
+    fn lifting_sub_floor_external_cap_restores_bitrate_to_start_bps() {
+        // Regression for BBB 3.0 `cameraQualityThresholds` (cap=100 kbps < min_bps=120 kbps):
+        // when the user becomes presenter and the cap is lifted (`0`) or raised (`400 kbps`),
+        // `target_bps` must rebound instead of staying permanently stuck at `120 kbps (Low)`.
+        let cfg = AdaptiveBitrateConfig::webrtc_camera();
+        let q = AdaptiveVideoQuality::new(cfg);
+        assert_eq!(q.set_external_cap_bps(100_000), cfg.min_bps);
+
+        let raised = q.set_external_cap_bps(400_000);
+        assert_eq!(
+            raised, 400_000,
+            "raising sub-floor external cap 100k->400k must rebound target_bps"
+        );
+
+        assert_eq!(q.set_external_cap_bps(100_000), cfg.min_bps);
+        let lifted = q.set_external_cap_bps(0);
+        assert_eq!(
+            lifted, cfg.start_bps,
+            "lifting sub-floor external cap 100k->0 must restore start_bps"
         );
     }
 }

@@ -127,7 +127,7 @@ impl MeetingBackend for JitsiBackend {
         let _ = self.active_peer.lock().await.take();
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let (inbound_tx, inbound_rx) = broadcast::channel::<WebRtcInboundSample>(256);
-        let (_speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(16);
+        let (speakers_tx, speakers_rx) = broadcast::channel::<Vec<(String, f32)>>(16);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WebRtcMediaCommand>(32);
         let (codec_tx, codec_rx) = tokio::sync::watch::channel(VideoCodec::Vp8);
         let (sim_tx, sim_rx) = tokio::sync::watch::channel(Vec::<String>::new());
@@ -174,6 +174,7 @@ impl MeetingBackend for JitsiBackend {
             client: self.client.clone(),
             bind_addr,
             inbound_tx: inbound_tx.clone(),
+            speakers_tx: speakers_tx.clone(),
             sink_tx: sink_tx_j,
             active_peer: Arc::clone(&self.active_peer),
             mid_to_owner: Arc::clone(&mid_to_owner),
@@ -312,6 +313,14 @@ impl MeetingBackend for JitsiBackend {
                             &media_ctx.quality,
                             &media_ctx.sfu_subscribed_mask,
                         );
+                    }
+                    JitsiEvent::DominantSpeakerChanged { endpoint_id } => {
+                        emit_jitsi_dominant_speaker(
+                            &media_ctx.client,
+                            &media_ctx.speakers_tx,
+                            &endpoint_id,
+                        )
+                        .await;
                     }
                     JitsiEvent::JingleTerminated { .. } => {
                         let _ = media_ctx.sink_tx.send(None);

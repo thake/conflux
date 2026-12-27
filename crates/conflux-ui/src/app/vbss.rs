@@ -34,6 +34,7 @@ pub(crate) fn try_start_vbss_screencast(
         return false;
     };
     let (share_w, share_h) = (sc.width, sc.height);
+    let (sc_is_monitor, sc_pos, sc_size) = (sc.is_monitor, sc.position, sc.portal_size);
     let cleared_rdp = {
         let mut m = ctx.media.borrow_mut();
         if let Some(h) = m.rdp_task.take() {
@@ -75,7 +76,7 @@ pub(crate) fn try_start_vbss_screencast(
     ctx.header
         .status_pill
         .set_tooltip_text(Some(&format!("Sharing screen ({share_w}x{share_h})")));
-    crate::presenter_window::show_presenter_window_deferred(&ctx.media, false);
+    ctx.apply_share_started_window_mode(sc_is_monitor, sc_pos, sc_size);
     spawn_sfb_screen_sharer(ctx, c, None, true);
     true
 }
@@ -137,10 +138,12 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
         m.stop_screen_audio();
         m.screen_capture = None;
         m.screencast = None;
+        m.restore_main_window_if_hidden(&ctx.window);
         if let Some(h) = m.rdp_task.take() {
             h.abort();
         }
         clear_vbss_state(&mut m, &ctx.rt);
+        m.restore_main_window_if_hidden(&ctx.window);
         if m.layout_mode == LayoutMode::SideBySide {
             m.layout_mode = LayoutMode::Gallery;
         }
@@ -199,6 +202,7 @@ pub(crate) fn handle_screen_share_failed(ctx: &Rc<AppContext>, reason: &str) {
         m.stop_screen_audio();
         m.screen_capture = None;
         m.screencast = None;
+        m.restore_main_window_if_hidden(&ctx.window);
         m.webrtc_screen_tx = None;
         if let Some(h) = m.rdp_task.take() {
             h.abort();

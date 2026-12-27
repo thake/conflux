@@ -4,25 +4,24 @@ use crate::theme::{avatar_color_class, initials_for};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    ApplicationWindow, Box as GtkBox, Button, ContentFit, FlowBox, Label, Orientation, Overflow,
-    Overlay, Picture, PolicyType, ScrolledWindow, SelectionMode, Separator, Window, WindowHandle,
+    ApplicationWindow, Box as GtkBox, Button, ContentFit, Label, Orientation, Overflow, Overlay,
+    Picture, PolicyType, ScrolledWindow, Separator, Window, WindowHandle,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-/// Pop-out companion window shown while sharing your screen so the presenter
-/// can keep watching remote participants' camera streams and toggle mic/cam/chat/stop
-/// without switching back to the main meeting window.
+/// Compact Minimal Mode companion window shown while sharing your screen so the presenter
+/// can keep watching the active & most-recent speakers and toggle mic/cam/chat/stop without
+/// showing the full meeting window on the shared monitor.
 ///
-/// Supports two window footprints:
-/// - **Minimal** (default): compact vertical Strip (`256×482`) or Speaker (`256×218`) strip for single-monitor sharing.
-/// - **2nd Monitor** (Expanded): roomy resizable multi-column gallery (`920×620`) showing up to 16 large participant cameras for dual-monitor setups.
+/// For 2nd-monitor setups, clicking **Full Window** switches straight back to the normal Conflux
+/// main window (which already provides native Maximize, all 5 layouts, Chat, People, Polls, etc.),
+/// and the main window's **Minimal Mode** dock button toggles back anytime.
 pub(crate) struct PresenterWindow {
     window: Window,
     mode_btn: Button,
-    expand_btn: Button,
+    full_window_btn: Button,
     speaker_only: Cell<bool>,
-    expanded: Cell<bool>,
     tiles_box: GtkBox,
     mic_btn: Button,
     cam_btn: Button,
@@ -50,7 +49,6 @@ impl PresenterWindow {
             .css_classes(["presenter-window"])
             .build();
 
-        // Ultra-slim minimal window frame (WindowHandle for native dragging + close-only chrome)
         let title_bar = GtkBox::builder()
             .orientation(Orientation::Horizontal)
             .spacing(6)
@@ -73,9 +71,9 @@ impl PresenterWindow {
             .focus_on_click(false)
             .css_classes(["presenter-mode-btn"])
             .build();
-        let expand_btn = Button::builder()
-            .label(tr("presenter.mode_expanded"))
-            .tooltip_text(tr("presenter.expand_tooltip"))
+        let full_window_btn = Button::builder()
+            .label(tr("presenter.full_window"))
+            .tooltip_text(tr("presenter.full_window_tooltip"))
             .valign(gtk4::Align::Center)
             .focus_on_click(false)
             .css_classes(["presenter-mode-btn"])
@@ -89,15 +87,20 @@ impl PresenterWindow {
             .build();
         {
             let win_c = window.downgrade();
+            let main_w = main_window.downgrade();
+            let media_c = Rc::downgrade(&media);
             close_btn.connect_clicked(move |_| {
                 if let Some(w) = win_c.upgrade() {
                     w.set_visible(false);
+                }
+                if let (Some(mw), Some(m_rc)) = (main_w.upgrade(), media_c.upgrade()) {
+                    m_rc.borrow_mut().restore_main_window_if_hidden(&mw);
                 }
             });
         }
         title_bar.append(&live_dot);
         title_bar.append(&title_lbl);
-        title_bar.append(&expand_btn);
+        title_bar.append(&full_window_btn);
         title_bar.append(&mode_btn);
         title_bar.append(&close_btn);
 
@@ -165,7 +168,11 @@ impl PresenterWindow {
             .css_classes(["presenter-ctrl-btn"])
             .build();
 
-        let chat_inner = GtkBox::new(Orientation::Horizontal, 4);
+        let chat_inner = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(4)
+            .halign(gtk4::Align::Center)
+            .build();
         let chat_icon = gtk4::Image::from_icon_name("chat-message-new-symbolic");
         let chat_badge = Label::builder()
             .label("")
@@ -181,7 +188,11 @@ impl PresenterWindow {
             .css_classes(["presenter-ctrl-btn"])
             .build();
 
-        let stop_inner = GtkBox::new(Orientation::Horizontal, 4);
+        let stop_inner = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(4)
+            .halign(gtk4::Align::Center)
+            .build();
         stop_inner.append(&gtk4::Image::from_icon_name("media-playback-stop-symbolic"));
         stop_inner.append(&Label::new(Some(&tr("presenter.stop"))));
         let stop_share_btn = Button::builder()
@@ -206,9 +217,8 @@ impl PresenterWindow {
         let pw = Rc::new(Self {
             window,
             mode_btn,
-            expand_btn,
+            full_window_btn,
             speaker_only: Cell::new(false),
-            expanded: Cell::new(false),
             tiles_box,
             mic_btn,
             cam_btn,
@@ -261,9 +271,14 @@ impl PresenterWindow {
         }
         {
             let main_win_weak = main_window.downgrade();
+            let media_c = Rc::downgrade(&media);
             pw.chat_btn.connect_clicked(move |_| {
                 on_open_chat();
                 if let Some(main_win) = main_win_weak.upgrade() {
+                    if let Some(m_rc) = media_c.upgrade() {
+                        m_rc.borrow_mut().restore_main_window_if_hidden(&main_win);
+                    }
+                    main_win.set_visible(true);
                     main_win.present();
                 }
             });
@@ -288,9 +303,7 @@ impl PresenterWindow {
                     } else {
                         "presenter.mode_strip"
                     }));
-                    if !p.expanded.get() {
-                        p.window.set_default_size(256, if next { 218 } else { 482 });
-                    }
+                    p.window.set_default_size(256, if next { 218 } else { 482 });
                     let m = media_rc.borrow();
                     p.refresh(&m);
                 }
@@ -298,12 +311,18 @@ impl PresenterWindow {
         }
         {
             let pw_c = Rc::downgrade(&pw);
+            let main_win_weak = main_window.downgrade();
             let media_c = Rc::downgrade(&media);
-            pw.expand_btn.connect_clicked(move |_| {
-                if let (Some(p), Some(media_rc)) = (pw_c.upgrade(), media_c.upgrade()) {
-                    let next_expanded = !p.expanded.get();
-                    let m = media_rc.borrow();
-                    p.set_expanded(next_expanded, &m);
+            pw.full_window_btn.connect_clicked(move |_| {
+                if let Some(p) = pw_c.upgrade() {
+                    p.hide();
+                }
+                if let Some(main_win) = main_win_weak.upgrade() {
+                    if let Some(m_rc) = media_c.upgrade() {
+                        m_rc.borrow_mut().restore_main_window_if_hidden(&main_win);
+                    }
+                    main_win.set_visible(true);
+                    main_win.present();
                 }
             });
         }
@@ -321,6 +340,14 @@ impl PresenterWindow {
 
     pub(crate) fn window(&self) -> &Window {
         &self.window
+    }
+
+    pub(crate) fn full_window_btn(&self) -> &Button {
+        &self.full_window_btn
+    }
+
+    pub(crate) fn chat_btn(&self) -> &Button {
+        &self.chat_btn
     }
 
     pub(crate) fn set_chat_visible(&self, visible: bool) {
@@ -346,35 +373,9 @@ impl PresenterWindow {
         } else {
             "presenter.mode_strip"
         }));
-        if !self.expanded.get() {
-            self.window
-                .set_default_size(256, if speaker_only { 218 } else { 482 });
-        }
+        self.window
+            .set_default_size(256, if speaker_only { 218 } else { 482 });
         self.refresh(m);
-    }
-
-    /// Switches between Minimal floating strip (`256×482`) and Expanded 2nd-Monitor gallery (`920×620`).
-    pub(crate) fn set_expanded(&self, expanded: bool, m: &MediaState) {
-        self.expanded.set(expanded);
-        self.expand_btn.set_label(&tr(if expanded {
-            "presenter.mode_minimal"
-        } else {
-            "presenter.mode_expanded"
-        }));
-        self.mode_btn.set_visible(!expanded);
-        // Rebuild tiles BEFORE shrinking window size so a 3-column FlowBox never prevents shrinking to 256px.
-        self.refresh(m);
-        if expanded {
-            self.window.set_default_size(920, 620);
-        } else {
-            self.window.unmaximize();
-            self.window
-                .set_default_size(256, if self.speaker_only.get() { 218 } else { 482 });
-        }
-    }
-
-    pub(crate) fn is_expanded(&self) -> bool {
-        self.expanded.get()
     }
 
     pub(crate) fn show(&self, media: &Rc<RefCell<MediaState>>) {
@@ -459,7 +460,7 @@ impl PresenterWindow {
     }
 
     /// Rebuilds the compact participant video strip from live `MediaState` paintables
-    /// (zero extra video decoding) and syncs bottom control button states.
+    /// (zero extra video decoding), prioritized by active speaker then most recent speakers.
     pub(crate) fn refresh(&self, m: &MediaState) {
         self.sync_control_states(m);
 
@@ -471,11 +472,7 @@ impl PresenterWindow {
         let mut cam_tiles: Vec<RemoteTileData> = m
             .remote_tiles
             .iter()
-            .filter(|t| {
-                t.label != "Screen Share"
-                    && !t.label.ends_with("(Screen Share)")
-                    && t.ssrc != 0x5353_0001
-            })
+            .filter(|t| !crate::state::is_screen_share_tile(t.ssrc, &t.label))
             .cloned()
             .collect();
 
@@ -484,102 +481,73 @@ impl PresenterWindow {
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case(name))
         };
-
-        // Keep the active speaker at the very top of the companion strip
-        if let Some(pos) = cam_tiles.iter().position(|t| is_speaking_name(&t.label))
-            && pos > 0
-        {
-            let tile = cam_tiles.remove(pos);
-            cam_tiles.insert(0, tile);
-        }
-
-        let expanded = self.expanded.get();
-        let speaker_only = !expanded && self.speaker_only.get();
-        let max_video_tiles = if expanded {
-            16
-        } else if speaker_only {
-            1
-        } else {
-            4
+        let raised_names = m.raised_hand_display_names();
+        let is_hand_raised =
+            |name: &str| -> bool { raised_names.iter().any(|n| n.eq_ignore_ascii_case(name)) };
+        // Rank: (0 = currently speaking, 1 = recent speaker by MRU position, 2 = silent)
+        let speaker_rank = |name: &str| -> (u8, usize) {
+            if is_speaking_name(name) {
+                (0, 0)
+            } else if let Some(idx) = m
+                .recent_speakers
+                .iter()
+                .position(|r| r.eq_ignore_ascii_case(name))
+            {
+                (1, idx)
+            } else {
+                (2, usize::MAX)
+            }
         };
+
+        cam_tiles.sort_by_key(|t| speaker_rank(&t.label));
+
+        let speaker_only = self.speaker_only.get();
+        let max_video_tiles = if speaker_only { 1 } else { 4 };
         let mut count = 0usize;
 
-        // Audio-only roster participants (deduplicated case-insensitively, active speaker first)
+        // Audio-only roster participants (deduplicated case-insensitively, ranked by recent speakers)
         let mut audio_only: Vec<String> = m
             .roster_participants
             .iter()
             .filter(|(_, name)| !cam_tiles.iter().any(|t| t.label.eq_ignore_ascii_case(name)))
             .map(|(_, name)| name.clone())
             .collect();
-        if let Some(pos) = audio_only.iter().position(|n| is_speaking_name(n))
-            && pos > 0
-        {
-            let name = audio_only.remove(pos);
-            audio_only.insert(0, name);
+        audio_only.sort_by_key(|n| speaker_rank(n));
+
+        for tile in cam_tiles.iter().take(max_video_tiles) {
+            let is_speaking = is_speaking_name(&tile.label);
+            let hand_raised = is_hand_raised(&tile.label);
+            let card = make_presenter_video_card(tile, is_speaking, hand_raised, speaker_only);
+            self.tiles_box.append(&card);
+            count += 1;
         }
 
-        if expanded {
-            // 2nd-Monitor Expanded Mode: spacious multi-column gallery grid of all remote cameras + avatar cards
-            let total_cards = cam_tiles.len().min(max_video_tiles)
-                + audio_only
-                    .len()
-                    .min(16usize.saturating_sub(cam_tiles.len().min(max_video_tiles)));
-            let min_cols = if total_cards >= 5 { 3 } else { 2 };
-            let gallery = FlowBox::builder()
-                .selection_mode(SelectionMode::None)
-                .homogeneous(true)
-                .row_spacing(10)
-                .column_spacing(10)
-                .min_children_per_line(min_cols)
-                .max_children_per_line(4)
-                .hexpand(true)
-                .vexpand(true)
-                .margin_top(6)
-                .margin_bottom(6)
-                .margin_start(6)
-                .margin_end(6)
-                .build();
-            for tile in cam_tiles.iter().take(max_video_tiles) {
-                let is_speaking = is_speaking_name(&tile.label);
-                let card = make_presenter_video_card(tile, is_speaking, false, true);
-                gallery.insert(&card, -1);
-                count += 1;
-            }
-            for name in audio_only.iter().take(16usize.saturating_sub(count)) {
-                let spk = is_speaking_name(name);
-                gallery.insert(&make_presenter_avatar_card(name, spk, true), -1);
-                count += 1;
-            }
-            if count > 0 {
-                self.tiles_box.append(&gallery);
-            }
-        } else {
-            for tile in cam_tiles.iter().take(max_video_tiles) {
-                let is_speaking = is_speaking_name(&tile.label);
-                let card = make_presenter_video_card(tile, is_speaking, speaker_only, false);
-                self.tiles_box.append(&card);
-                count += 1;
-            }
-
-            if count == 0 && !audio_only.is_empty() {
-                let first = &audio_only[0];
-                let is_speaking = is_speaking_name(first);
-                self.tiles_box
-                    .append(&make_presenter_avatar_card(first, is_speaking, false));
-                count += 1;
-                if !speaker_only {
-                    for name in audio_only.iter().skip(1).take(3) {
-                        let spk = is_speaking_name(name);
-                        self.tiles_box.append(&make_presenter_audio_chip(name, spk));
-                        count += 1;
-                    }
-                }
-            } else if !speaker_only && !audio_only.is_empty() {
-                for name in audio_only.iter().take(3) {
-                    let spk = is_speaking_name(name);
-                    self.tiles_box.append(&make_presenter_audio_chip(name, spk));
+        if count == 0 && !audio_only.is_empty() {
+            let first = &audio_only[0];
+            self.tiles_box.append(&make_presenter_avatar_card(
+                first,
+                is_speaking_name(first),
+                is_hand_raised(first),
+            ));
+            count += 1;
+            if !speaker_only {
+                for name in audio_only.iter().skip(1).take(3) {
+                    self.tiles_box.append(&make_presenter_audio_chip(
+                        name,
+                        is_speaking_name(name),
+                        is_hand_raised(name),
+                    ));
                     count += 1;
                 }
+            }
+        } else if !speaker_only && !audio_only.is_empty() {
+            for name in audio_only.iter().take(3) {
+                self.tiles_box.append(&make_presenter_audio_chip(
+                    name,
+                    is_speaking_name(name),
+                    is_hand_raised(name),
+                ));
+                count += 1;
             }
         }
 
@@ -611,22 +579,29 @@ impl PresenterWindow {
     }
 }
 
+fn make_presenter_hand_badge() -> Label {
+    Label::builder()
+        .label("✋")
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::Start)
+        .margin_start(6)
+        .margin_top(6)
+        .css_classes(["hand-badge"])
+        .build()
+}
+
 fn make_presenter_video_card(
     tile: &RemoteTileData,
     is_speaking: bool,
+    hand_raised: bool,
     speaker_only: bool,
-    expanded: bool,
 ) -> Overlay {
     let pic = Picture::for_paintable(&tile.paintable);
     pic.set_can_shrink(true);
     pic.set_content_fit(ContentFit::Cover);
     pic.set_hexpand(true);
-    pic.set_vexpand(speaker_only || expanded);
-    if expanded {
-        pic.set_size_request(280, 176);
-    } else {
-        pic.set_size_request(236, if speaker_only { 132 } else { 116 });
-    }
+    pic.set_vexpand(speaker_only);
+    pic.set_size_request(236, if speaker_only { 132 } else { 116 });
 
     let pill = Label::builder()
         .label(&tile.label)
@@ -635,13 +610,13 @@ fn make_presenter_video_card(
         .margin_start(4)
         .margin_bottom(4)
         .ellipsize(gtk4::pango::EllipsizeMode::End)
-        .max_width_chars(if expanded { 28 } else { 20 })
+        .max_width_chars(20)
         .css_classes(["name-pill"])
         .build();
 
     let card = Overlay::builder()
         .hexpand(true)
-        .vexpand(speaker_only || expanded)
+        .vexpand(speaker_only)
         .overflow(Overflow::Hidden)
         .css_classes(if is_speaking {
             &["video-tile", "video-tile-speaking"][..]
@@ -651,18 +626,23 @@ fn make_presenter_video_card(
         .build();
     card.set_child(Some(&pic));
     card.add_overlay(&pill);
+    card.set_measure_overlay(&pill, false);
+    if hand_raised {
+        let hand = make_presenter_hand_badge();
+        card.add_overlay(&hand);
+        card.set_measure_overlay(&hand, false);
+    }
     card
 }
 
-fn make_presenter_avatar_card(name: &str, is_speaking: bool, expanded: bool) -> Overlay {
+fn make_presenter_avatar_card(name: &str, is_speaking: bool, hand_raised: bool) -> Overlay {
     let center = GtkBox::builder()
         .orientation(Orientation::Vertical)
         .halign(gtk4::Align::Fill)
         .valign(gtk4::Align::Fill)
-        .height_request(if expanded { 176 } else { 118 })
-        .width_request(if expanded { 260 } else { 236 })
+        .height_request(118)
+        .width_request(236)
         .hexpand(true)
-        .vexpand(expanded)
         .build();
     let avatar = Label::builder()
         .label(initials_for(name))
@@ -696,10 +676,16 @@ fn make_presenter_avatar_card(name: &str, is_speaking: bool, expanded: bool) -> 
         .build();
     card.set_child(Some(&center));
     card.add_overlay(&pill);
+    card.set_measure_overlay(&pill, false);
+    if hand_raised {
+        let hand = make_presenter_hand_badge();
+        card.add_overlay(&hand);
+        card.set_measure_overlay(&hand, false);
+    }
     card
 }
 
-fn make_presenter_audio_chip(name: &str, is_speaking: bool) -> GtkBox {
+fn make_presenter_audio_chip(name: &str, is_speaking: bool, hand_raised: bool) -> GtkBox {
     let chip = GtkBox::builder()
         .orientation(Orientation::Horizontal)
         .spacing(8)
@@ -723,6 +709,14 @@ fn make_presenter_audio_chip(name: &str, is_speaking: bool) -> GtkBox {
         .build();
     chip.append(&avatar);
     chip.append(&lbl);
+    if hand_raised {
+        chip.append(
+            &Label::builder()
+                .label("✋")
+                .css_classes(["hand-chip-badge"])
+                .build(),
+        );
+    }
     chip
 }
 

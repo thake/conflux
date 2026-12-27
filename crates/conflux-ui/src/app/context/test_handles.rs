@@ -70,6 +70,7 @@ impl AppContext {
             link_help_btn: self.prejoin.link_help_btn.clone(),
             lobby_label: self.lobby.lobby_label.clone(),
             local_preview_frame: self.meeting.local_preview_frame.clone(),
+            local_preview_hand_badge: self.meeting.local_preview_hand_badge.clone(),
             local_preview_picture: self.meeting.local_preview_picture.clone(),
             media: Rc::clone(&self.media),
             mic_btn: self.meeting.mic_btn.clone(),

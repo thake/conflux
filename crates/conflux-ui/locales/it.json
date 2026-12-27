@@ -47,8 +47,8 @@
   "dock.rooms_tooltip": "Stanze per gruppi e controlli",
   "dock.polls": "Sondaggi",
   "dock.polls_tooltip": "Sondaggi dal vivo e votazioni",
-  "dock.presenter_view": "Vista relatore",
-  "dock.presenter_view_tooltip": "Mostra o nascondi la finestra compatta del relatore",
+  "dock.presenter_view": "Modalità minima",
+  "dock.presenter_view_tooltip": "Mostra o nascondi la finestra compatta in modalità minima",
   "dock.chat": "Chat",
   "dock.chat_tooltip": "Mostra o nascondi la chat",
   "dock.leave": "Esci",
@@ -236,5 +236,7 @@
   "presenter.mode_expanded": "2° monitor",
   "presenter.mode_minimal": "Minimale",
   "presenter.expand_tooltip": "Passa dalla striscia compatta alla vista galleria per secondo monitor",
-  "chat.everyone": "Tutti (Pubblico)"
+  "chat.everyone": "Tutti (Pubblico)",
+  "presenter.full_window": "Finestra completa",
+  "presenter.full_window_tooltip": "Torna alla finestra completa della riunione (vista 2° monitor)"
 }

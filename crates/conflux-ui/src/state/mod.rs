@@ -98,6 +98,7 @@ pub(crate) enum UiMsg {
         video_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
     },
     ScreenCastReady(Result<ScreenCastSession, String>),
+    ScreenCastEndedExternally,
     GalleryStreamAdded(RemoteVideoStream),
     GalleryStreamLabeledAdded {
         stream: RemoteVideoStream,
@@ -257,6 +258,13 @@ pub(crate) struct MediaState {
     pub(crate) prejoin_cam_wanted: bool,
     pub(crate) unread_chat_count: usize,
     pub(crate) active_speaker_name: Option<String>,
+    /// Most-recently-active speakers (MRU front, bounded) so Minimal Presenter Mode keeps recent
+    /// speakers visible even between speech bursts.
+    pub(crate) recent_speakers: std::collections::VecDeque<String>,
+    /// True when the main meeting window was auto-hidden upon starting a full-monitor screen share.
+    pub(crate) main_window_hidden_for_share: bool,
+    /// Keeps the `gtk4::Application` alive while `main_window` is hidden during full-monitor share.
+    pub(crate) main_window_hold_guard: Option<gtk4::gio::ApplicationHoldGuard>,
     pub(crate) connected_since: Option<std::time::Instant>,
     pub(crate) prejoin_video: Option<VideoPipeline>,
     pub(crate) mic_monitor: Option<MicLevelMonitor>,
@@ -278,6 +286,9 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_keyframe_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) webrtc_screen_keyframe_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) webrtc_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
+    /// Dedicated HD bitrate controller for outbound screen share so webcam room-size thresholds
+    /// (e.g. BBB 3.0 `cameraQualityThresholds`) never throttle shared desktop video to Low.
+    pub(crate) webrtc_screen_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
     pub(crate) webrtc_sfu_subscribed_mask: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     pub(crate) webrtc_e2ee: Option<conflux_media::SharedFrameCryptor>,
     pub(crate) notification_test_log: Vec<String>,
@@ -382,6 +393,9 @@ impl MediaState {
             prejoin_cam_wanted: false,
             unread_chat_count: 0,
             active_speaker_name: None,
+            recent_speakers: std::collections::VecDeque::new(),
+            main_window_hidden_for_share: false,
+            main_window_hold_guard: None,
             connected_since: None,
             prejoin_video: None,
             mic_monitor: None,
@@ -406,6 +420,7 @@ impl MediaState {
             webrtc_keyframe_flag: None,
             webrtc_screen_keyframe_flag: None,
             webrtc_quality: None,
+            webrtc_screen_quality: None,
             webrtc_sfu_subscribed_mask: None,
             webrtc_e2ee: None,
             notification_test_log: Vec::new(),
@@ -883,6 +898,44 @@ pub(crate) fn hot_switch_camera_device(
             local_preview_picture.set_paintable(None::<&gdk::Paintable>);
             local_preview_frame.set_visible(false);
             false
+        }
+    }
+}
+
+impl MediaState {
+    pub(crate) fn record_recent_speaker(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_speakers
+            .retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
+        self.recent_speakers.push_front(trimmed.to_string());
+        while self.recent_speakers.len() > 16 {
+            self.recent_speakers.pop_back();
+        }
+    }
+
+    pub(crate) fn raised_hand_display_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for id in &self.raised_hands {
+            if let Some((name, _, _)) = self.participant_meta.get(id) {
+                names.push(name.clone());
+            } else if let Some((_, name)) =
+                self.roster_participants.iter().find(|(pid, _)| pid == id)
+            {
+                names.push(name.clone());
+            }
+        }
+        names
+    }
+
+    pub(crate) fn restore_main_window_if_hidden(&mut self, main_window: &gtk4::ApplicationWindow) {
+        self.main_window_hold_guard = None;
+        if self.main_window_hidden_for_share {
+            self.main_window_hidden_for_share = false;
+            main_window.set_visible(true);
+            main_window.present();
         }
     }
 }

@@ -47,8 +47,8 @@
   "dock.rooms_tooltip": "Breakout-kamers en beheer",
   "dock.polls": "Peilingen",
   "dock.polls_tooltip": "Live peilingen en stemmen",
-  "dock.presenter_view": "Presentatorvenster",
-  "dock.presenter_view_tooltip": "Compact presentatorvenster tonen of verbergen",
+  "dock.presenter_view": "Minimale modus",
+  "dock.presenter_view_tooltip": "Compact venster voor minimale modus tonen of verbergen",
   "dock.chat": "Chat",
   "dock.chat_tooltip": "Vergaderchat tonen of verbergen",
   "dock.leave": "Verlaten",
@@ -236,5 +236,7 @@
   "presenter.mode_expanded": "2e scherm",
   "presenter.mode_minimal": "Minimaal",
   "presenter.expand_tooltip": "Schakel tussen compacte balk en grote galerijweergave voor een tweede scherm",
-  "chat.everyone": "Iedereen (Openbaar)"
+  "chat.everyone": "Iedereen (Openbaar)",
+  "presenter.full_window": "Volledig venster",
+  "presenter.full_window_tooltip": "Terug naar het volledige vergadervenster (2e-schermweergave)"
 }

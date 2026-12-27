@@ -66,9 +66,9 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 );
                 if is_self {
                     m.self_participant_id = Some(p.id.clone());
-                    if p.hand_raised {
-                        m.raised_hands.insert(p.id.clone());
-                    }
+                }
+                if p.hand_raised {
+                    m.raised_hands.insert(p.id.clone());
                 }
                 if !already && !is_self && !p.in_lobby {
                     m.roster_participants
@@ -78,6 +78,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             };
             if is_self && p.hand_raised {
                 *raised_state_for_loop.borrow_mut() = true;
+                ctx.meeting.local_preview_hand_badge.set_visible(true);
                 set_dock_btn_state(
                     &raise_hand_btn_for_loop,
                     "conflux-hand-symbolic",
@@ -298,7 +299,16 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     unread,
                 );
             }
-            if roster_changed || speaker_cleared {
+            let (newly_raised_hand, hand_changed) = {
+                let mut m = media.borrow_mut();
+                if p.hand_raised {
+                    let ins = m.raised_hands.insert(p.id.clone());
+                    (ins, ins)
+                } else {
+                    (false, m.raised_hands.remove(&p.id))
+                }
+            };
+            if roster_changed || speaker_cleared || (hand_changed && !is_self) {
                 rebuild_stage(
                     &stage_container,
                     &video_picture,
@@ -307,16 +317,10 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     &layout_btn_for_loop,
                 );
             }
-            let newly_raised_hand = {
-                let mut m = media.borrow_mut();
-                if p.hand_raised {
-                    m.raised_hands.insert(p.id.clone())
-                } else {
-                    m.raised_hands.remove(&p.id);
-                    false
-                }
-            };
             if is_self {
+                ctx.meeting
+                    .local_preview_hand_badge
+                    .set_visible(p.hand_raised);
                 let prev = *raised_state_for_loop.borrow();
                 if prev != p.hand_raised {
                     *raised_state_for_loop.borrow_mut() = p.hand_raised;

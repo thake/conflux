@@ -18,6 +18,7 @@ pub(crate) struct MeetingView {
     pub(crate) video_picture: Picture,
     pub(crate) local_preview_picture: Picture,
     pub(crate) local_preview_frame: Overlay,
+    pub(crate) local_preview_hand_badge: Label,
     pub(crate) fullscreen_overlay_btn: Button,
     pub(crate) diagnostics_hud: GtkBox,
     pub(crate) diagnostics_hud_body: Label,
@@ -149,6 +150,15 @@ impl MeetingView {
             .visible(false)
             .css_classes(["pip-close-btn"])
             .build();
+        let local_preview_hand_badge = Label::builder()
+            .label("✋")
+            .halign(gtk4::Align::Start)
+            .valign(gtk4::Align::Start)
+            .margin_start(6)
+            .margin_top(6)
+            .visible(false)
+            .css_classes(["hand-badge"])
+            .build();
         let local_preview_frame = Overlay::builder()
             .width_request(184)
             .height_request(104)
@@ -162,7 +172,11 @@ impl MeetingView {
             .build();
         local_preview_frame.set_child(Some(&local_preview_clamp));
         local_preview_frame.add_overlay(&local_preview_pill);
+        local_preview_frame.set_measure_overlay(&local_preview_pill, false);
+        local_preview_frame.add_overlay(&local_preview_hand_badge);
+        local_preview_frame.set_measure_overlay(&local_preview_hand_badge, false);
         local_preview_frame.add_overlay(&local_preview_hide_btn);
+        local_preview_frame.set_measure_overlay(&local_preview_hide_btn, false);
         {
             let pip_motion = EventControllerMotion::new();
             let hide_enter = local_preview_hide_btn.clone();
@@ -710,6 +724,7 @@ impl MeetingView {
             video_picture,
             local_preview_picture,
             local_preview_frame,
+            local_preview_hand_badge,
             fullscreen_overlay_btn,
             diagnostics_hud,
             diagnostics_hud_body,

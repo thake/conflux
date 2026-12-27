@@ -36,6 +36,8 @@ fn parses_colibri_sender_video_constraints() {
     assert_eq!(parse_colibri_sender_constraints(zero), Some(0));
     let other = r#"{"colibriClass":"DominantSpeakerEndpointChangeEvent","dominantSpeakerEndpoint":"alice"}"#;
     assert_eq!(parse_colibri_sender_constraints(other), None);
+    assert_eq!(parse_colibri_dominant_speaker(other), Some("alice".into()));
+    assert_eq!(parse_colibri_dominant_speaker(json), None);
 }
 
 #[tokio::test]

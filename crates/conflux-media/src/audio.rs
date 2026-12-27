@@ -103,6 +103,13 @@ impl MicLevelMonitor {
         let start_guard =
             crate::pipeline::PipelineStartGuard::new(&pipeline, "sfb-mic-level-monitor");
         let src = crate::platform::make_audio_source(mic_target)?;
+        let q_cap = gst::ElementFactory::make("queue")
+            .property("max-size-buffers", 0u32)
+            .property("max-size-bytes", 0u32)
+            .property("max-size-time", 300_000_000u64)
+            .property_from_str("leaky", "downstream")
+            .build()
+            .map_err(|_| MediaError::MissingElement("queue".into()))?;
         let convert = gst::ElementFactory::make("audioconvert")
             .build()
             .map_err(|_| MediaError::MissingElement("audioconvert".into()))?;
@@ -126,9 +133,9 @@ impl MicLevelMonitor {
             .map_err(|_| MediaError::MissingElement("fakesink".into()))?;
 
         pipeline
-            .add_many([&src, &convert, &resample, &capsfilter, &sink])
+            .add_many([&src, &q_cap, &convert, &resample, &capsfilter, &sink])
             .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-        gst::Element::link_many([&src, &convert, &resample, &capsfilter, &sink])
+        gst::Element::link_many([&src, &q_cap, &convert, &resample, &capsfilter, &sink])
             .map_err(|e| MediaError::Pipeline(e.to_string()))?;
 
         let stats = std::sync::Arc::new(crate::audio_dsp::AudioDspStats::default());

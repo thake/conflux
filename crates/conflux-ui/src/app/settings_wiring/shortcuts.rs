@@ -180,13 +180,17 @@ pub(super) fn wire_shortcuts_and_close(ctx: &Rc<AppContext>) {
             let prejoin_bar_close = prejoin_mic_bar.clone();
             let test_vid_btn_close = test_video_btn.clone();
             let test_vid_prev_close = test_video_preview.clone();
+            let stack_close = ctx.stack.clone();
             settings_window.connect_close_request(move |_| {
                 if cap_close.borrow_mut().take().is_some() {
                     refresh_close();
                 }
-                // Stop active MicLevelMonitor & Test Local Video preview when Settings dialog closes
+                // Stop active Test Local Video preview when Settings dialog closes, and stop
+                // Settings' MicLevelMonitor unless the user is on the Join screen (where the
+                // Pre-Join mic meter stays always-on).
+                let on_join = stack_close.visible_child_name().as_deref() == Some("join");
                 let mut m = media_close.borrow_mut();
-                if m.mic_monitor.take().is_some() {
+                if !on_join && m.mic_monitor.take().is_some() {
                     mic_bar_close.set_fraction(0.0);
                     prejoin_bar_close.set_fraction(0.0);
                     test_mic_close.set_label(&tr("settings.test_mic"));

@@ -312,7 +312,7 @@ pub(super) async fn handle_graphql_frame(
                     ),
                     (
                         "UserListSubscription",
-                        "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter raiseHand reactionEmoji voice { joined listenOnly deafened muted } cameras { streamId } } }",
+                        "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter raiseHand reactionEmoji reactionEmojiTime voice { joined listenOnly deafened muted talking } cameras { streamId } } }",
                         json!({}),
                     ),
                     (
@@ -468,6 +468,10 @@ pub(super) async fn handle_graphql_frame(
                             .and_then(Value::as_bool)
                             .unwrap_or(false)
                 });
+            let talking = u
+                .pointer("/voice/talking")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let video_active = u
                 .get("cameras")
                 .and_then(Value::as_array)
@@ -479,6 +483,12 @@ pub(super) async fn handle_graphql_frame(
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
                 .map(str::to_string);
+            let reaction_emoji_time = u
+                .get("reactionEmojiTime")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             new_map.insert(
                 uid.to_string(),
                 BbbParticipant {
@@ -486,9 +496,11 @@ pub(super) async fn handle_graphql_frame(
                     display_name: name.to_string(),
                     role,
                     audio_muted,
+                    talking,
                     video_active,
                     hand_raised,
                     reaction_emoji,
+                    reaction_emoji_time,
                 },
             );
         }
@@ -503,6 +515,17 @@ pub(super) async fn handle_graphql_frame(
                 }
             }
             let self_uid = s.self_user_id.clone();
+            let collect_remote_speakers = |map: &HashMap<String, BbbParticipant>| -> Vec<String> {
+                let mut names: Vec<String> = map
+                    .iter()
+                    .filter(|(uid, p)| p.talking && self_uid.as_deref() != Some(uid.as_str()))
+                    .map(|(_, p)| p.display_name.clone())
+                    .collect();
+                names.sort();
+                names
+            };
+            let prev_speakers = collect_remote_speakers(&s.participants);
+            let new_speakers = collect_remote_speakers(&new_map);
             for old_id in s.participants.keys() {
                 if !new_map.contains_key(old_id) {
                     events_to_send.push(BbbEvent::ParticipantLeft { id: old_id.clone() });
@@ -531,7 +554,8 @@ pub(super) async fn handle_graphql_frame(
                     }
                     Some(prev) if prev != p => {
                         if p.reaction_emoji.is_some()
-                            && p.reaction_emoji != prev.reaction_emoji
+                            && (p.reaction_emoji != prev.reaction_emoji
+                                || p.reaction_emoji_time != prev.reaction_emoji_time)
                             && let Some(ref emoji) = p.reaction_emoji
                         {
                             events_to_send.push(BbbEvent::ReactionReceived {
@@ -544,6 +568,11 @@ pub(super) async fn handle_graphql_frame(
                     }
                     _ => {}
                 }
+            }
+            if prev_speakers != new_speakers {
+                events_to_send.push(BbbEvent::ActiveSpeakersChanged(
+                    new_speakers.into_iter().map(|name| (name, 0.85)).collect(),
+                ));
             }
             s.participants = new_map;
         }

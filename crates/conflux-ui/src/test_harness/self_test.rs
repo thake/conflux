@@ -147,21 +147,22 @@ pub(crate) fn spawn_self_test(h: TestHarnessHandles) {
         }
         settings_stack_t.set_visible_child_name("general");
         tick().await;
-        // Verify Presenter Companion Minimal <-> 2nd Monitor expanded mode toggle
-        if let Some(pw) = media_t.borrow().presenter_window.clone() {
+        // Verify Presenter Companion Minimal Mode (Strip <-> Speaker + Full Window return)
+        let pw_opt = media_t.borrow().presenter_window.clone();
+        if let Some(pw) = pw_opt {
+            pw.show(&media_t);
+            tick().await;
             {
                 let m = media_t.borrow();
-                pw.set_expanded(true, &m);
+                pw.set_speaker_only(true, &m);
+                pw.set_speaker_only(false, &m);
             }
-            if !pw.is_expanded() {
-                fail("Presenter Companion failed to enter 2nd-Monitor expanded mode");
-            }
-            {
-                let m = media_t.borrow();
-                pw.set_expanded(false, &m);
-            }
-            if pw.is_expanded() {
-                fail("Presenter Companion failed to return to Minimal mode");
+            pw.full_window_btn().emit_clicked();
+            tick().await;
+            if pw.is_visible() || !window_t.is_visible() {
+                fail(
+                    "Presenter Companion Full Window button failed to hide Minimal Mode and show main window",
+                );
             }
         }
         // Live Appearance switching: Dark -> Light -> Dark across all windows

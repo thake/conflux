@@ -9,9 +9,16 @@
 //!    when upstream capture stalls or hits EOS) and drops routine `Qos` / `StateChanged` / `Tag`
 //!    messages instead of accumulating them in memory for the duration of a call.
 
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+
+pub(crate) type StreamEndedCallbackSlot = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 /// Configures a live `appsrc` with bounded downstream-leaky backpressure so a stalled downstream
 /// decoder or sink drops stale buffers instead of growing memory without bound.
@@ -29,6 +36,7 @@ pub(crate) fn configure_live_appsrc(appsrc: &gst_app::AppSrc, max_buffers: u64, 
 /// RAII guard that resets `pipeline` to `gst::State::Null` if dropped before [`Self::disarm`].
 pub(crate) struct PipelineStartGuard<'a> {
     pipeline: Option<&'a gst::Pipeline>,
+    startup_complete: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> PipelineStartGuard<'a> {
@@ -36,10 +44,38 @@ impl<'a> PipelineStartGuard<'a> {
         install_bus_drain_handler(pipeline, label);
         Self {
             pipeline: Some(pipeline),
+            startup_complete: None,
+        }
+    }
+
+    /// Installs a bus handler that treats post-startup `Eos` and (when `treat_pipewire_error_as_end`
+    /// is true) `pipewiresrc` `Error` messages as clean external desktop-shell stream termination.
+    pub fn new_with_stream_end(
+        pipeline: &'a gst::Pipeline,
+        label: &'static str,
+        on_stream_ended: StreamEndedCallbackSlot,
+        treat_pipewire_error_as_end: bool,
+    ) -> Self {
+        let startup_complete = Arc::new(AtomicBool::new(false));
+        install_bus_drain_handler_inner(
+            pipeline,
+            label,
+            Some((
+                on_stream_ended,
+                Arc::clone(&startup_complete),
+                treat_pipewire_error_as_end,
+            )),
+        );
+        Self {
+            pipeline: Some(pipeline),
+            startup_complete: Some(startup_complete),
         }
     }
 
     pub fn disarm(mut self) {
+        if let Some(flag) = self.startup_complete.take() {
+            flag.store(true, Ordering::Release);
+        }
         self.pipeline = None;
     }
 }
@@ -55,16 +91,56 @@ impl Drop for PipelineStartGuard<'_> {
 /// Attaches a zero-allocation `GstBus` sync handler that logs errors/warnings immediately and
 /// drops all bus messages so long-running pipelines never leak queued `GstMessage` objects.
 pub(crate) fn install_bus_drain_handler(pipeline: &gst::Pipeline, label: &'static str) {
+    install_bus_drain_handler_inner(pipeline, label, None);
+}
+
+fn install_bus_drain_handler_inner(
+    pipeline: &gst::Pipeline,
+    label: &'static str,
+    stream_end: Option<(StreamEndedCallbackSlot, Arc<AtomicBool>, bool)>,
+) {
     let Some(bus) = pipeline.bus() else {
         return;
     };
     bus.set_sync_handler(move |_, msg| {
         match msg.view() {
+            gst::MessageView::Eos(_) => {
+                if let Some((ref slot, ref started, _)) = stream_end
+                    && started.load(Ordering::Acquire)
+                {
+                    tracing::info!(
+                        pipeline = label,
+                        "Screen share stream reached EOS (stopped externally)"
+                    );
+                    if let Ok(mut g) = slot.lock()
+                        && let Some(cb) = g.take()
+                    {
+                        cb();
+                    }
+                }
+            }
             gst::MessageView::Error(e) => {
                 let src = e
                     .src()
                     .map(|s| s.path_string().to_string())
                     .unwrap_or_default();
+                if let Some((ref slot, ref started, true)) = stream_end
+                    && started.load(Ordering::Acquire)
+                    && src.to_ascii_lowercase().contains("pipewiresrc")
+                {
+                    tracing::info!(
+                        pipeline = label,
+                        source = %src,
+                        error = %e.error(),
+                        "Screen share stopped externally by desktop shell"
+                    );
+                    if let Ok(mut g) = slot.lock()
+                        && let Some(cb) = g.take()
+                    {
+                        cb();
+                    }
+                    return gst::BusSyncReply::Drop;
+                }
                 tracing::error!(
                     pipeline = label,
                     source = %src,
@@ -91,4 +167,59 @@ pub(crate) fn install_bus_drain_handler(pipeline: &gst::Pipeline, label: &'stati
         }
         gst::BusSyncReply::Drop
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn pipewire_external_stop_fires_callback_after_startup_only() {
+        let _ = gst::init();
+        let pipeline = gst::Pipeline::with_name("test-pipewire-stop");
+        let fake_pw = gst::ElementFactory::make("fakesrc")
+            .name("pipewiresrc0")
+            .build()
+            .unwrap();
+        pipeline.add(&fake_pw).unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let slot: StreamEndedCallbackSlot = Arc::new(Mutex::new(Some(Box::new(move || {
+            calls_cb.fetch_add(1, Ordering::Relaxed);
+        }))));
+
+        let guard =
+            PipelineStartGuard::new_with_stream_end(&pipeline, "test-screen-tx", slot, true);
+        let bus = pipeline.bus().unwrap();
+
+        // During startup (before disarm), a pipewiresrc error must pass through, NOT fire ended.
+        let err_during_start = gst::message::Error::builder_from_error(gst::glib::Error::new(
+            gst::CoreError::Negotiation,
+            "not-negotiated",
+        ))
+        .src(&fake_pw)
+        .build();
+        let _ = bus.post(err_during_start);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let _ = bus.pop_filtered(&[gst::MessageType::Error]);
+
+        // After disarm, pipewiresrc not-negotiated error triggers external-stop callback once.
+        guard.disarm();
+        let err_after_start = gst::message::Error::builder_from_error(gst::glib::Error::new(
+            gst::CoreError::Negotiation,
+            "not-negotiated",
+        ))
+        .src(&fake_pw)
+        .build();
+        let _ = bus.post(err_after_start);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        // Should be dropped (not left as an unhandled pipeline Error on the bus).
+        assert!(bus.pop_filtered(&[gst::MessageType::Error]).is_none());
+
+        // Subsequent EOS must not double-fire the oneshot callback.
+        let _ = bus.post(gst::message::Eos::builder().src(&fake_pw).build());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
 }

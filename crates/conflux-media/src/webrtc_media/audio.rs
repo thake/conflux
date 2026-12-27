@@ -35,6 +35,15 @@ impl WebRtcMicSender {
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("conflux-webrtc-mic-tx");
         let src = platform::make_audio_source(mic_device)?;
+        // Decouple live PulseAudio/PipeWire capture from downstream AEC + DeepFilterNet3 + Opus
+        // threads so transient CPU spikes never cause `pulsesrc` sample drops.
+        let q_cap = gst::ElementFactory::make("queue")
+            .property("max-size-buffers", 0u32)
+            .property("max-size-bytes", 0u32)
+            .property("max-size-time", 300_000_000u64)
+            .property_from_str("leaky", "downstream")
+            .build()
+            .map_err(|_| MediaError::MissingElement("queue".into()))?;
         let conv = gst::ElementFactory::make("audioconvert")
             .build()
             .map_err(|_| MediaError::MissingElement("audioconvert".into()))?;
@@ -87,6 +96,7 @@ impl WebRtcMicSender {
             pipeline
                 .add_many([
                     &src,
+                    &q_cap,
                     &conv,
                     &resample,
                     &caps_pre_dsp,
@@ -100,6 +110,7 @@ impl WebRtcMicSender {
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             gst::Element::link_many([
                 &src,
+                &q_cap,
                 &conv,
                 &resample,
                 &caps_pre_dsp,
@@ -115,6 +126,7 @@ impl WebRtcMicSender {
             pipeline
                 .add_many([
                     &src,
+                    &q_cap,
                     &conv,
                     &resample,
                     &caps_pre_dsp,
@@ -126,6 +138,7 @@ impl WebRtcMicSender {
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             gst::Element::link_many([
                 &src,
+                &q_cap,
                 &conv,
                 &resample,
                 &caps_pre_dsp,

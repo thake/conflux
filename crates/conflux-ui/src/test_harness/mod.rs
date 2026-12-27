@@ -95,6 +95,7 @@ pub(crate) struct TestHarnessHandles {
     pub(crate) link_help_btn: gtk4::Button,
     pub(crate) lobby_label: gtk4::Label,
     pub(crate) local_preview_frame: gtk4::Overlay,
+    pub(crate) local_preview_hand_badge: gtk4::Label,
     pub(crate) local_preview_picture: gtk4::Picture,
     pub(crate) media: Rc<RefCell<MediaState>>,
     pub(crate) mic_btn: gtk4::Button,

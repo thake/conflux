@@ -129,90 +129,14 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
         let ctx_share = Rc::clone(ctx);
         share_btn.connect_clicked(move |_| {
             {
-                let mut m = media.borrow_mut();
-                if m.screencast.is_some()
-                    || m.screen_capture.is_some()
-                    || m.vbss_video_tx.is_some()
-                    || m.webrtc_screen_tx.is_some()
-                    || m.fake_screen_sharing
-                {
-                    if let Some(h) = m.rdp_task.take() {
-                        h.abort();
-                    }
-                    crate::app::vbss::clear_vbss_state(&mut m, &rt);
-                    let was_webrtc = m.webrtc_cmd_tx.is_some();
-                    m.stop_screen_audio();
-                    if was_webrtc {
-                        m.webrtc_screen_tx = None;
-                        if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
-                            let _ = cmd_tx.try_send(
-                                conflux_core::WebRtcMediaCommand::SetScreenShareActive {
-                                    active: false,
-                                    width: 0,
-                                    height: 0,
-                                    has_audio: false,
-                                },
-                            );
-                        }
-                    }
-                    m.screen_capture = None;
-                    m.screencast = None;
-                    m.fake_screen_sharing = false;
-                    let cleared_rdp = if !m.stage_is_whiteboard && m.rdp_active {
-                        m.rdp_active = false;
-                        m.screen_popped_out = false;
-                        m.rdp_resolution = None;
-                        m.screen_zoom = 1.0;
-                        true
-                    } else {
-                        false
-                    };
-                    let pw_to_hide = m.presenter_window.clone();
-                    drop(m);
-                    if cleared_rdp {
-                        ctx_share
-                            .meeting
-                            .video_picture
-                            .set_paintable(None::<&gdk::Paintable>);
-                        ctx_share.header.popout_screen_check.set_active(false);
-                        sync_popout_window(
-                            &ctx_share.meeting.stage_container,
-                            &ctx_share.meeting.video_picture,
-                            &ctx_share.meeting.local_preview_frame,
-                            &ctx_share.media,
-                            &ctx_share.header.layout_btn,
-                            &ctx_share.header.popout_screen_check,
-                        );
-                    }
-                    if let Some(pw) = pw_to_hide {
-                        pw.hide();
-                    }
-                    presenter_dock_share.set_visible(false);
-                    set_dock_btn_state(
-                        &share_btn_clone,
-                        "screen-shared-symbolic",
-                        "Share",
-                        DockStyle::Normal,
-                    );
-                    status_pill_share.set_tooltip_text(Some("Connected to meeting"));
-                    if was_webrtc {
-                        return;
-                    }
-                    if let Some(client) = sfb_share.lock().ok().and_then(|g| g.clone()) {
-                        let offer_slot = Arc::clone(&offer_slot);
-                        rt.spawn(async move {
-                            *offer_slot.lock().await = None;
-                            if let Err(e) = client.read().await.stop_application_sharing().await {
-                                error!(error = %e, "Stop RDP screen sharing failed");
-                            }
-                        });
-                    }
+                if ctx_share.stop_local_screen_share() {
                     return;
                 }
                 // Headless/synthetic test mode (`CONFLUX_FAKE_MEDIA=1`): drive the exact same
                 // WebRTC or SfB screen-share pipeline with a test pattern instead of opening
                 // an interactive Wayland xdg-desktop-portal picker, while keeping webcam active!
                 if std::env::var("CONFLUX_FAKE_MEDIA").is_ok() {
+                    let mut m = media.borrow_mut();
                     if let Some(outbound_tx) = m.webrtc_outbound_tx.clone() {
                         if let Ok(vtx) = WebRtcVideoSender::start_with_codec(
                             VideoSource::TestPattern,
@@ -232,9 +156,11 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                             {
                                 vtx.set_keyframe_flag(Arc::clone(kf));
                             }
-                            if let Some(ref q) = m.webrtc_quality {
-                                vtx.set_quality_controller(Arc::clone(q));
-                            }
+                            let sq = Arc::new(conflux_media::AdaptiveVideoQuality::new(
+                                conflux_media::AdaptiveBitrateConfig::webrtc_screenshare(),
+                            ));
+                            vtx.set_quality_controller(Arc::clone(&sq));
+                            m.webrtc_screen_quality = Some(sq);
                             m.webrtc_screen_tx = Some(vtx);
                             m.fake_screen_sharing = true;
                             let has_audio = m.start_screen_audio();

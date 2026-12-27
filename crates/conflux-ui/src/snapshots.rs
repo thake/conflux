@@ -609,7 +609,7 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
             }
         }
 
-        // 13 & 19. Presenter Companion Window — Minimal floating strip AND 2nd-Monitor expanded gallery
+        // 13 & 19. Presenter Companion Minimal Mode + Main Window 2nd-Monitor Presenting View
         {
             let pw = w.media.borrow().presenter_window.clone();
             if let Some(pw) = pw {
@@ -617,6 +617,7 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
                     let mut m = w.media.borrow_mut();
                     m.unread_chat_count = 2;
                     m.active_speaker_name = Some("Anna Weber".into());
+                    m.record_recent_speaker("Anna Weber");
                 }
                 pw.show(&w.media);
                 wait_frame().await;
@@ -626,23 +627,14 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
                 {
                     error!(error = %e, "Snapshot 13 failed");
                 }
-                {
-                    let m = w.media.borrow();
-                    pw.set_expanded(true, &m);
-                }
+                pw.hide();
                 wait_frame().await;
                 glib::timeout_future(std::time::Duration::from_millis(120)).await;
-                if let Err(e) = capture_window_snapshot(
-                    pw.window(),
-                    &dir.join("19_presenter_second_monitor.png"),
-                ) {
+                if let Err(e) =
+                    capture_window_snapshot(&w.window, &dir.join("19_presenter_second_monitor.png"))
+                {
                     error!(error = %e, "Snapshot 19 failed");
                 }
-                {
-                    let m = w.media.borrow();
-                    pw.set_expanded(false, &m);
-                }
-                pw.hide();
             }
         }
 

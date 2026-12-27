@@ -717,6 +717,22 @@ pub fn parse_colibri_sender_constraints(raw_json: &str) -> Option<u32> {
         .map(|h| h as u32)
 }
 
+/// Parses a JVB Colibri `DominantSpeakerEndpointChangeEvent` message and returns the endpoint ID
+/// (MUC nick) of the current dominant speaker.
+pub fn parse_colibri_dominant_speaker(raw_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    if v.get("colibriClass").and_then(serde_json::Value::as_str)
+        != Some("DominantSpeakerEndpointChangeEvent")
+    {
+        return None;
+    }
+    v.get("dominantSpeakerEndpoint")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 pub(crate) fn build_disco_info_reply(iq_id: &str, iq_from: &str, node: Option<&str>) -> String {
     let node_attr = node
         .map(|n| format!(" node='{}'", xml_escape_attr(n)))

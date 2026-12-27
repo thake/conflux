@@ -47,8 +47,8 @@
   "dock.rooms_tooltip": "Breakout rooms & controls",
   "dock.polls": "Polls",
   "dock.polls_tooltip": "Live polls & voting",
-  "dock.presenter_view": "Presenter View",
-  "dock.presenter_view_tooltip": "Show or hide compact Presenter Companion window",
+  "dock.presenter_view": "Minimal Mode",
+  "dock.presenter_view_tooltip": "Show or hide compact Minimal Mode companion window",
   "dock.chat": "Chat",
   "dock.chat_tooltip": "Toggle meeting chat",
   "dock.leave": "Leave",
@@ -236,5 +236,7 @@
   "presenter.mode_expanded": "2nd Monitor",
   "presenter.mode_minimal": "Minimal",
   "presenter.expand_tooltip": "Switch between minimal floating strip and large 2nd-monitor gallery view",
-  "chat.everyone": "Everyone (Public)"
+  "chat.everyone": "Everyone (Public)",
+  "presenter.full_window": "Full Window",
+  "presenter.full_window_tooltip": "Return to full meeting window (2nd monitor view)"
 }

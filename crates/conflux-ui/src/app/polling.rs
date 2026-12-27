@@ -397,7 +397,7 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                             names.join(", ")
                         ));
                     }
-                } else if m.rdp_active {
+                } else if m.rdp_active && !m.stage_is_whiteboard {
                     let res = m
                         .rdp_resolution
                         .map(|(w, h)| format!("{w}x{h}"))

@@ -791,7 +791,6 @@ pub(super) async fn run_rounds_6_9(
             }
             {
                 let m = media_u.borrow();
-                pw.set_expanded(false, &m);
                 pw.set_speaker_only(true, &m);
             }
             fn collect_labels_r92(w: &gtk4::Widget, out: &mut Vec<String>) {
