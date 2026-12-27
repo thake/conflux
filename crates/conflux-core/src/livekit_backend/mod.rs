@@ -383,8 +383,8 @@ impl MeetingBackend for LiveKitBackend {
                                             sender_identity.clone()
                                         }
                                     });
-                                let ts = chrono::DateTime::from_timestamp_millis(timestamp_ms)
-                                    .unwrap_or_else(chrono::Utc::now);
+                                let ts = jiff::Timestamp::from_millisecond(timestamp_ms)
+                                    .unwrap_or_else(|_| jiff::Timestamp::now());
                                 let _ = tx.send(ConferenceEvent::ChatReceived(
                                     crate::protocol::ConferenceChatMessage {
                                         id,
@@ -436,8 +436,10 @@ impl MeetingBackend for LiveKitBackend {
                                             let ts = v
                                                 .get("timestamp")
                                                 .and_then(serde_json::Value::as_i64)
-                                                .and_then(chrono::DateTime::from_timestamp_millis)
-                                                .unwrap_or_else(chrono::Utc::now);
+                                                .and_then(|ms| {
+                                                    jiff::Timestamp::from_millisecond(ms).ok()
+                                                })
+                                                .unwrap_or_else(jiff::Timestamp::now);
                                             let _ = tx.send(ConferenceEvent::ChatReceived(
                                                 crate::protocol::ConferenceChatMessage {
                                                     id,
@@ -516,7 +518,7 @@ impl MeetingBackend for LiveKitBackend {
                 sender_id: session.join_info.local_identity.clone(),
                 sender_name: self_name,
                 text: trimmed.to_string(),
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
                 is_self: true,
                 recipient_id: None,
                 recipient_name: None,
@@ -550,7 +552,7 @@ impl MeetingBackend for LiveKitBackend {
             }
         };
         let id = uuid::Uuid::new_v4().to_string();
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         let payload = serde_json::json!({
             "id": id,
             "timestamp": now_ms,
@@ -572,7 +574,7 @@ impl MeetingBackend for LiveKitBackend {
                 sender_id: session.join_info.local_identity.clone(),
                 sender_name: self_name,
                 text: trimmed.to_string(),
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
                 is_self: true,
                 recipient_id: Some(dest_identity),
                 recipient_name: Some(recipient_name),

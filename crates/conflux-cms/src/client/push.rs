@@ -157,9 +157,8 @@ pub(super) fn handle_server_push(
                     let timestamp = parsed
                         .get("timestamp")
                         .and_then(Value::as_str)
-                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| dt.with_timezone(&Utc))
-                        .unwrap_or_else(Utc::now);
+                        .and_then(|s| s.parse::<Timestamp>().ok())
+                        .unwrap_or_else(Timestamp::now);
                     let _ = events_tx.send(CmsEvent::ChatMessage(CmsChatMessage {
                         message_guid,
                         participant_guid,

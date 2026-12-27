@@ -125,6 +125,7 @@ pub(crate) fn hot_switch_audio_devices_selective(
     ok
 }
 
+#[cfg(any(debug_assertions, feature = "test-harness"))]
 pub(crate) fn hot_switch_audio_devices(m: &mut MediaState) {
     let _ = hot_switch_audio_devices_selective(m, true, true);
 }

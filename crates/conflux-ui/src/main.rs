@@ -5,6 +5,12 @@ use std::sync::Arc;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
+        #[cfg(any(debug_assertions, feature = "test-harness"))]
+        let extra_opts = "\n  \
+               --snapshot-dir <DIR>       Capture headless UI snapshots into <DIR>\n  \
+               --ux-filter <PATTERN>      Filter cases in --ux-regression-test (e.g. R22.3)";
+        #[cfg(not(any(debug_assertions, feature = "test-harness")))]
+        let extra_opts = "";
         println!(
             "Conflux {} — Native multi-protocol video conferencing client\n\n\
              Usage: conflux [OPTIONS] [MEETING_URL]\n\n\
@@ -18,10 +24,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              Options:\n  \
                -h, --help                 Show this help message and exit\n  \
                -V, --version              Show version and exit\n  \
-               --no-hw-accel              Disable GPU hardware video acceleration (CPU only)\n  \
-               --snapshot-dir <DIR>       Capture headless UI snapshots into <DIR>\n  \
-               --ux-filter <PATTERN>      Filter cases in --ux-regression-test (e.g. R22.3)",
-            env!("CARGO_PKG_VERSION")
+               --no-hw-accel              Disable GPU hardware video acceleration (CPU only){}",
+            env!("CARGO_PKG_VERSION"),
+            extra_opts,
         );
         return Ok(());
     }
@@ -49,23 +54,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
-    let self_test = args.iter().any(|a| a == "--self-test");
-    let media_e2e_test = args.iter().any(|a| a == "--media-e2e-test");
-    let bbb_e2e_test = args.iter().any(|a| a == "--bbb-e2e-test");
-    let memory_safety_test = args.iter().any(|a| a == "--memory-safety-test");
-    let ux_regression_test = args.iter().any(|a| a == "--ux-regression-test");
-    let snapshot_dir = args
-        .windows(2)
-        .find(|w| w[0] == "--snapshot-dir")
-        .map(|w| std::path::PathBuf::from(&w[1]));
-    if let Some(filter) = args
-        .windows(2)
-        .find(|w| w[0] == "--ux-filter")
-        .map(|w| w[1].clone())
-        && !filter.trim().is_empty()
-    {
-        conflux_ui::set_ux_filter(Some(filter.trim().to_string()));
-    }
+
+    #[cfg(any(debug_assertions, feature = "test-harness"))]
+    let (
+        self_test,
+        media_e2e_test,
+        bbb_e2e_test,
+        memory_safety_test,
+        ux_regression_test,
+        snapshot_dir,
+    ) = {
+        let self_test = args.iter().any(|a| a == "--self-test");
+        let media_e2e_test = args.iter().any(|a| a == "--media-e2e-test");
+        let bbb_e2e_test = args.iter().any(|a| a == "--bbb-e2e-test");
+        let memory_safety_test = args.iter().any(|a| a == "--memory-safety-test");
+        let ux_regression_test = args.iter().any(|a| a == "--ux-regression-test");
+        let snapshot_dir = args
+            .windows(2)
+            .find(|w| w[0] == "--snapshot-dir")
+            .map(|w| std::path::PathBuf::from(&w[1]));
+        if let Some(filter) = args
+            .windows(2)
+            .find(|w| w[0] == "--ux-filter")
+            .map(|w| w[1].clone())
+            && !filter.trim().is_empty()
+        {
+            conflux_ui::set_ux_filter(Some(filter.trim().to_string()));
+        }
+        (
+            self_test,
+            media_e2e_test,
+            bbb_e2e_test,
+            memory_safety_test,
+            ux_regression_test,
+            snapshot_dir,
+        )
+    };
+    #[cfg(not(any(debug_assertions, feature = "test-harness")))]
+    let (
+        self_test,
+        media_e2e_test,
+        bbb_e2e_test,
+        memory_safety_test,
+        ux_regression_test,
+        snapshot_dir,
+    ): (bool, bool, bool, bool, bool, Option<std::path::PathBuf>) =
+        (false, false, false, false, false, None);
+
     let mut initial_url = None;
     let mut skip_next = false;
     let mut after_double_dash = false;
@@ -82,6 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             after_double_dash = true;
             continue;
         }
+        #[cfg(any(debug_assertions, feature = "test-harness"))]
         if a == "--snapshot-dir" || a == "--ux-filter" {
             skip_next = true;
             continue;
@@ -105,6 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gtk_app = app_builder.build();
 
     gtk_app.connect_activate(move |application| {
+        #[cfg(any(debug_assertions, feature = "test-harness"))]
         if memory_safety_test {
             conflux_ui::memory_safety_tests::run_gtk4_memory_safety_suite(application);
             application.quit();

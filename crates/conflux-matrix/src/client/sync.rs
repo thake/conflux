@@ -24,7 +24,10 @@ pub(super) async fn sync_once_inner(
     if let Some(tok) = since {
         url.push_str(&format!("&since={}", percent_encode(tok)));
     } else {
-        url.push_str(&format!("&_cacheBuster={}", Utc::now().timestamp_millis()));
+        url.push_str(&format!(
+            "&_cacheBuster={}",
+            Timestamp::now().as_millisecond()
+        ));
     }
 
     let resp = http
@@ -405,8 +408,8 @@ pub(super) async fn sync_once_inner(
                 let ts = ev
                     .get("origin_server_ts")
                     .and_then(Value::as_i64)
-                    .and_then(DateTime::from_timestamp_millis)
-                    .unwrap_or_else(Utc::now);
+                    .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+                    .unwrap_or_else(Timestamp::now);
                 let _ = events_tx.send(MatrixEvent::ChatReceived(MatrixChatMessage {
                     id: if ev_id.is_empty() {
                         Uuid::new_v4().to_string()

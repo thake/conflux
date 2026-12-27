@@ -9,6 +9,11 @@ publish = false
 name = "conflux"
 path = "src/main.rs"
 
+[features]
+# Enables headless test harness, UI snapshot capture, and memory-safety test suite in
+# release builds. Always enabled automatically in debug / `cargo test` builds.
+test-harness = []
+
 [dependencies]
 conflux-common.workspace = true
 conflux-sfb.workspace = true
@@ -20,7 +25,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 linkify = "0.10"
 directories = "6"
 async-channel = "2"

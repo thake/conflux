@@ -890,7 +890,7 @@ impl JitsiClient {
                                             sender_nick,
                                             sender_name,
                                             text: body.to_string(),
-                                            timestamp: Utc::now(),
+                                            timestamp: Timestamp::now(),
                                             is_self,
                                             recipient_nick: is_private.then_some(lnick),
                                             recipient_name: is_private.then_some(dname),

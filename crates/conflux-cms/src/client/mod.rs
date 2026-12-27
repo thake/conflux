@@ -15,8 +15,8 @@ use crate::types::{
 };
 use crate::url::CmsMeetingUrl;
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;

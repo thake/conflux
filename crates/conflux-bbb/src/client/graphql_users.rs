@@ -251,7 +251,7 @@ pub(super) async fn handle_graphql_frame(
                     s.in_meeting_subscribed = true;
                     // Refresh `joined_at` upon lobby admission so reactions sent while waiting in
                     // the lobby are filtered as historical on initial `user_reaction` sync.
-                    s.joined_at = chrono::Utc::now();
+                    s.joined_at = Timestamp::now();
                 }
                 let ch = if s.state.as_ref() != Some(&new_state) {
                     s.state = Some(new_state.clone());
@@ -300,7 +300,7 @@ pub(super) async fn handle_graphql_frame(
                             "query": "mutation UpdateChatLastSeen($chatId: String, $lastSeenAt: String) { chatSetLastSeen(chatId: $chatId, lastSeenAt: $lastSeenAt) }",
                             "variables": {
                                 "chatId": "MAIN-PUBLIC-GROUP-CHAT",
-                                "lastSeenAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                                "lastSeenAt": format_rfc3339_millis(Timestamp::now()),
                             },
                             "extensions": {}
                         }
@@ -432,7 +432,7 @@ pub(super) async fn handle_graphql_frame(
     if let Some(statuses) = data.get("user_connectionStatus").and_then(Value::as_array) {
         for st in statuses {
             if let Some(trace) = st.get("traceLog").and_then(Value::as_str)
-                && let Some(app_rtt) = parse_tracelog_app_rtt_ms(trace, Utc::now())
+                && let Some(app_rtt) = parse_tracelog_app_rtt_ms(trace, Timestamp::now())
             {
                 shared.write().await.last_app_rtt_ms = Some(app_rtt);
             }
@@ -592,7 +592,7 @@ pub(super) async fn handle_graphql_frame(
     // 2b–4. `user_reaction`, `chat_message_public`, `chat`, `chat_message_private`, `user_typing_public`
     let chat_and_reaction_events = {
         let mut s = shared.write().await;
-        super::graphql_chat::reduce_chat_and_reactions(data, &mut s, Utc::now())
+        super::graphql_chat::reduce_chat_and_reactions(data, &mut s, Timestamp::now())
     };
     for ev in chat_and_reaction_events {
         let _ = events_tx.send(ev);

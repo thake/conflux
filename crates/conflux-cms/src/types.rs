@@ -1,5 +1,5 @@
 use base64::Engine;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Decoded CMS Web Bridge 3 server configuration returned by `GET /api/configuration` (base64 JSON).
@@ -238,7 +238,7 @@ pub struct CmsChatMessage {
     pub username: String,
     pub display_name: String,
     pub body: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub is_direct: bool,
 }
 

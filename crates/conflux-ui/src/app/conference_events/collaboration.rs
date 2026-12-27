@@ -46,7 +46,11 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
     let window_for_loop = ctx.window.clone();
     match ev {
         ConferenceEvent::ChatReceived(chat) => {
-            let time = chat.timestamp.format("%H:%M").to_string();
+            let time = chat
+                .timestamp
+                .to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%H:%M")
+                .to_string();
             let display_sender = match &chat.recipient_name {
                 Some(rec) if chat.is_self => {
                     format!("{} (Private → {})", chat.sender_name, rec)

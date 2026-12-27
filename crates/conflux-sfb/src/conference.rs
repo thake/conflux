@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +41,7 @@ pub struct ChatMessage {
     pub sender_id: String,
     pub sender_name: String,
     pub text: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub is_self: bool,
 }
 

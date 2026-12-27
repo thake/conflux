@@ -50,7 +50,7 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
     let url = std::env::var("CONFLUX_LIVE_JITSI_URL").unwrap_or_else(|_| {
         format!(
             "https://localhost:8444/conflux-jitsi-{}",
-            chrono::Utc::now().timestamp_millis()
+            jiff::Timestamp::now().as_millisecond()
         )
     });
 

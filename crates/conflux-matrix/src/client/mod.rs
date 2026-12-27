@@ -7,7 +7,7 @@
 
 use crate::error::{MatrixError, Result};
 use crate::url::MatrixCallUrl;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -63,7 +63,7 @@ pub struct MatrixChatMessage {
     pub sender_id: String,
     pub sender_name: String,
     pub text: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub is_self: bool,
 }
 
@@ -169,7 +169,7 @@ use conflux_common::{BROWSER_ACCEPT_LANGUAGE, BROWSER_USER_AGENT, derive_http_or
 static TXN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn next_txn_id() -> String {
-    let ms = Utc::now().timestamp_millis().max(0);
+    let ms = Timestamp::now().as_millisecond().max(0);
     let seq = TXN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("m{ms}.{seq}")
 }

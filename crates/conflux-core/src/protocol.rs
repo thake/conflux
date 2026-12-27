@@ -7,7 +7,7 @@
 //! branching.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -115,7 +115,7 @@ pub struct ConferenceChatMessage {
     pub sender_id: String,
     pub sender_name: String,
     pub text: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub is_self: bool,
     /// When `Some`, this message is a private / direct 1:1 message rather than public room chat.
     #[serde(default)]

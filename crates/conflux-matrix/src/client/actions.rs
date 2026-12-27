@@ -124,7 +124,7 @@ impl MatrixClient {
         let body = if raised {
             json!({
                 "raised": true,
-                "timestamp": Utc::now().timestamp_millis(),
+                "timestamp": Timestamp::now().as_millisecond(),
             })
         } else {
             json!({ "raised": false })

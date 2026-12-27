@@ -3,8 +3,8 @@
 use crate::error::{JitsiError, Result};
 use crate::jingle::{JingleStanza, parse_jingle_iq};
 use crate::url::JitsiMeetingUrl;
-use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
+use jiff::Timestamp;
 use regex::Regex;
 use reqwest::Client;
 use roxmltree::Document;
@@ -107,7 +107,7 @@ pub struct JitsiChatMessage {
     pub sender_nick: String,
     pub sender_name: String,
     pub text: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub is_self: bool,
     pub recipient_nick: Option<String>,
     pub recipient_name: Option<String>,

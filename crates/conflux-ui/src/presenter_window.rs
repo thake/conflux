@@ -363,10 +363,12 @@ impl PresenterWindow {
         &self.window
     }
 
+    #[cfg(any(debug_assertions, feature = "test-harness"))]
     pub(crate) fn full_window_btn(&self) -> &Button {
         &self.full_window_btn
     }
 
+    #[cfg(any(debug_assertions, feature = "test-harness"))]
     pub(crate) fn chat_btn(&self) -> &Button {
         &self.chat_btn
     }
@@ -379,10 +381,12 @@ impl PresenterWindow {
         self.window.is_visible()
     }
 
+    #[cfg(any(debug_assertions, feature = "test-harness"))]
     pub(crate) fn tile_count(&self) -> usize {
         self.rendered_tile_count.get()
     }
 
+    #[cfg(any(debug_assertions, feature = "test-harness"))]
     pub(crate) fn tiles_box(&self) -> &GtkBox {
         &self.tiles_box
     }

@@ -93,8 +93,17 @@ async fn live_standalone_livekit_multiparty_simulcast_and_screenshare_suite() {
     // Exercise all 3 supported Standalone LiveKit URL formats against the REAL server!
     let url_alice = format!("livekit://{lk_host_path}/rtc?token={jwt_alice}");
     let url_bob = format!("{lk_ws_base}/rtc?access_token={jwt_bob}");
+    // Use an RFC 6761 `.localhost` outer host when targeting a local loopback LiveKit server via
+    // `?livekitUrl=`: remote-to-loopback overrides are intentionally blocked by SSRF hardening.
     let url_carol = format!(
+        "https://meet.livekit.localhost/rooms/{room_name}?livekitUrl={lk_ws_base}&token={jwt_carol}"
+    );
+    let ssrf_url = format!(
         "https://meet.livekit.example/rooms/{room_name}?livekitUrl={lk_ws_base}&token={jwt_carol}"
+    );
+    assert!(
+        conflux_livekit::LiveKitMeetingUrl::parse(&ssrf_url).is_err(),
+        "[L1] Remote outer URL with loopback ?livekitUrl= override must be rejected (SSRF guard)"
     );
 
     // -------------------------------------------------------------------------

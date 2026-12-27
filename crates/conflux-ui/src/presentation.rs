@@ -33,6 +33,7 @@ pub fn clear_slide_pixbuf_cache() {
     });
 }
 
+#[cfg(any(debug_assertions, feature = "test-harness"))]
 pub(crate) fn has_cached_slide_pixbuf() -> bool {
     SLIDE_PIXBUF_CACHE.with(|c| c.borrow().is_some())
 }

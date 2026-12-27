@@ -300,15 +300,15 @@ pub fn parse_anon_webticket_response(xml: &str) -> Result<(String, u64)> {
     let expires_in = created_re
         .captures(lifetime_scope)
         .and_then(|c| c.get(1))
-        .and_then(|m| chrono::DateTime::parse_from_rfc3339(m.as_str().trim()).ok())
+        .and_then(|m| m.as_str().trim().parse::<jiff::Timestamp>().ok())
         .zip(
             expires_re
                 .captures(lifetime_scope)
                 .and_then(|c| c.get(1))
-                .and_then(|m| chrono::DateTime::parse_from_rfc3339(m.as_str().trim()).ok()),
+                .and_then(|m| m.as_str().trim().parse::<jiff::Timestamp>().ok()),
         )
         .and_then(|(created, expires)| {
-            let secs = (expires - created).num_seconds();
+            let secs = expires.duration_since(created).as_secs();
             (secs >= 60).then_some(secs as u64)
         })
         .unwrap_or(3600);

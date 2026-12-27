@@ -51,7 +51,7 @@ async fn live_matrix_rtc_element_call_signaling_and_livekit_sfu_suite() {
     let room_url = std::env::var("CONFLUX_LIVE_MATRIX_URL").unwrap_or_else(|_| {
         format!(
             "matrix://localhost:8445/conflux-matrix-{}",
-            chrono::Utc::now().timestamp_millis()
+            jiff::Timestamp::now().as_millisecond()
         )
     });
 

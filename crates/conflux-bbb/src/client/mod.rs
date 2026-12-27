@@ -14,8 +14,8 @@ use crate::error::{BbbError, Result};
 use crate::url::BbbMeetingUrl;
 use crate::version::{BbbGeneration, BbbMediaBridge, BbbMediaBridges, BbbServerVersion};
 use crate::whiteboard::{BbbWhiteboardShape, encode_tldraw_annotation, parse_tldraw_annotation};
-use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
+use jiff::Timestamp;
 use reqwest::Client;
 use reqwest::cookie::CookieStore;
 use serde::{Deserialize, Serialize};
@@ -84,14 +84,14 @@ struct SharedBbbState {
     state: Option<BbbState>,
     breakout_rooms: Vec<BbbBreakoutRoom>,
     breakout_duration_secs: Option<u32>,
-    breakout_started_at: Option<DateTime<Utc>>,
+    breakout_started_at: Option<Timestamp>,
     breakout_free_join: Option<bool>,
     active_breakout_id: Option<String>,
     current_slide: Option<BbbPresentationSlide>,
     slide_fetch_task: Option<tokio::task::JoinHandle<()>>,
     participants: HashMap<String, BbbParticipant>,
     roster_initialized: bool,
-    joined_at: DateTime<Utc>,
+    joined_at: Timestamp,
     active_cameras: Vec<(String, String, String)>,
     camera_quality_policy: BbbCameraQualityPolicy,
     last_self_role: Option<(bool, bool)>,
@@ -143,7 +143,7 @@ impl Default for SharedBbbState {
             slide_fetch_task: None,
             participants: HashMap::new(),
             roster_initialized: false,
-            joined_at: Utc::now(),
+            joined_at: Timestamp::now(),
             active_cameras: Vec::new(),
             camera_quality_policy: BbbCameraQualityPolicy::default(),
             last_self_role: None,
@@ -710,7 +710,7 @@ impl BbbClient {
                                         &client_session_uuid_bg,
                                         net_rtt_ms,
                                         last_app_rtt_ms,
-                                        Utc::now(),
+                                        Timestamp::now(),
                                     );
                                     let alive_mut = json!({
                                         "id": Uuid::new_v4().to_string(),

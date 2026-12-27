@@ -50,7 +50,7 @@ impl LiveKitSession {
     /// Publishes a standard LiveKit room chat message over the Publisher `_reliable` DataChannel.
     pub async fn send_chat_message(&self, text: &str) -> CoreResult<String> {
         let id = uuid::Uuid::new_v4().to_string();
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = jiff::Timestamp::now().as_millisecond();
         let payload = encode_livekit_chat_packet(&id, now_ms, text, &self.join_info.local_identity);
         let pub_guard = self.publisher.lock().await;
         let Some(handle) = pub_guard.as_ref() else {

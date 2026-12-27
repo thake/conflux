@@ -37,7 +37,7 @@ async fn live_jitsi_prosody_breakout_rooms_and_lobby_e2e() {
     let url = std::env::var("CONFLUX_LIVE_JITSI_URL").unwrap_or_else(|_| {
         format!(
             "https://localhost:8444/conflux-jitsi-lb-{}",
-            chrono::Utc::now().timestamp_millis()
+            jiff::Timestamp::now().as_millisecond()
         )
     });
 

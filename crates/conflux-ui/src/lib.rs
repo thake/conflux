@@ -24,6 +24,7 @@ pub(crate) mod chat;
 pub(crate) mod config;
 pub(crate) mod i18n;
 pub(crate) mod meeting_view;
+#[cfg(any(debug_assertions, feature = "test-harness"))]
 pub mod memory_safety_tests;
 pub(crate) mod prejoin_view;
 pub(crate) mod presentation;
@@ -31,15 +32,19 @@ pub(crate) mod presenter_window;
 pub mod session_machine;
 pub(crate) mod settings_dialog;
 pub(crate) mod shortcuts;
+#[cfg(any(debug_assertions, feature = "test-harness"))]
 pub(crate) mod snapshot_demo;
+#[cfg(any(debug_assertions, feature = "test-harness"))]
 pub(crate) mod snapshots;
 pub(crate) mod stage;
 pub(crate) mod state;
+#[cfg(any(debug_assertions, feature = "test-harness"))]
 pub(crate) mod test_harness;
 pub(crate) mod theme;
 pub(crate) mod ui_helpers;
 
 /// Sets the `--ux-filter` substring without mutating process environment variables.
+#[cfg(any(debug_assertions, feature = "test-harness"))]
 pub fn set_ux_filter(filter: Option<String>) {
     test_harness::set_ux_filter(filter);
 }

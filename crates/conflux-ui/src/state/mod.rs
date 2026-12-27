@@ -15,9 +15,9 @@ use tracing::{error, info};
 
 mod device_switch;
 mod types;
-pub(crate) use device_switch::{
-    hot_switch_audio_devices, hot_switch_audio_devices_selective, hot_switch_camera_device,
-};
+#[cfg(any(debug_assertions, feature = "test-harness"))]
+pub(crate) use device_switch::hot_switch_audio_devices;
+pub(crate) use device_switch::{hot_switch_audio_devices_selective, hot_switch_camera_device};
 pub(crate) use types::{LayoutMode, RemoteTileData, is_screen_share_tile};
 
 #[derive(Debug)]
@@ -630,6 +630,7 @@ impl MediaState {
     }
 
     /// Number of encoded screen-audio packets (dedicated track) or captured 48 kHz chunks (mixed mode).
+    #[cfg(any(debug_assertions, feature = "test-harness"))]
     pub(crate) fn screen_audio_tx_packets(&self) -> u64 {
         if let Some(ref sa) = self.webrtc_screen_audio_tx {
             sa.sent_packet_count()

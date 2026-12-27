@@ -9,7 +9,7 @@ all-features = true
 version = 2
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; also required transitively by livekit-protocol -> pbjson-types with no upstream replacement yet" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; zero direct Conflux dependencies remain — pulled only transitively by livekit-protocol -> pbjson-types with no upstream replacement yet" },
 ]
 
 [licenses]

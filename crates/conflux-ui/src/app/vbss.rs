@@ -264,7 +264,7 @@ pub(crate) fn handle_screen_share_failed(ctx: &Rc<AppContext>, reason: &str) {
             lbl.set_visible(false);
         }
     });
-    let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
+    let now_hhmm = jiff::Zoned::now().strftime("%H:%M").to_string();
     append_chat_row_capped(
         &ctx.meeting.chat_list,
         &make_system_divider(&msg, &now_hhmm),

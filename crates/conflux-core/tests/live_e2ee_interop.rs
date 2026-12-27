@@ -328,7 +328,7 @@ mod jitsi_e2ee {
         let url = std::env::var("CONFLUX_LIVE_JITSI_URL").unwrap_or_else(|_| {
             format!(
                 "https://localhost:8444/conflux-jitsi-e2ee-{}",
-                chrono::Utc::now().timestamp_millis()
+                jiff::Timestamp::now().as_millisecond()
             )
         });
 
@@ -452,7 +452,7 @@ mod matrix_e2ee {
         let room_url = std::env::var("CONFLUX_LIVE_MATRIX_URL").unwrap_or_else(|_| {
             format!(
                 "matrix://localhost:8445/conflux-matrix-e2ee-{}",
-                chrono::Utc::now().timestamp_millis()
+                jiff::Timestamp::now().as_millisecond()
             )
         });
 

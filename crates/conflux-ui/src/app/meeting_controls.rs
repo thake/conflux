@@ -577,7 +577,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             };
             // Privacy guard: block sending if the previously selected DM recipient has left
             if selected_recipient_id.as_deref() == Some(DEPARTED_RECIPIENT_SENTINEL) {
-                let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
+                let now_hhmm = jiff::Zoned::now().strftime("%H:%M").to_string();
                 append_chat_row_capped(
                     &chat_list_for_send,
                     &make_system_divider(

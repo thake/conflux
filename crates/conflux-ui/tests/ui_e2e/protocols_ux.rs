@@ -10,7 +10,7 @@ fn headless_gtk4_ui_live_jitsi_e2e() {
     let url = std::env::var("CONFLUX_LIVE_JITSI_URL").unwrap_or_else(|_| {
         format!(
             "https://localhost:8444/conflux-jitsi-ui-{}",
-            chrono::Utc::now().timestamp_millis()
+            jiff::Timestamp::now().as_millisecond()
         )
     });
     let Some(headless) = common::HeadlessDisplay::start() else {
@@ -168,7 +168,7 @@ fn headless_gtk4_ui_live_matrix_e2e() {
     let url = std::env::var("CONFLUX_LIVE_MATRIX_URL").unwrap_or_else(|_| {
         format!(
             "matrix://localhost:8445/conflux-matrix-ui-{}",
-            chrono::Utc::now().timestamp_millis()
+            jiff::Timestamp::now().as_millisecond()
         )
     });
     let Some(headless) = common::HeadlessDisplay::start() else {

@@ -573,7 +573,7 @@ pub(super) async fn run_rounds_24_28(
                         text: format!(
                             "Message #{i} with enough text to wrap and fill chat viewport nicely."
                         ),
-                        timestamp: chrono::Utc::now(),
+                        timestamp: jiff::Timestamp::now(),
                         is_self: false,
                         recipient_id: None,
                         recipient_name: None,
@@ -605,7 +605,7 @@ pub(super) async fn run_rounds_24_28(
                     sender_id: "bob".into(),
                     sender_name: "Bob".into(),
                     text: "Incoming message while reading history".into(),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                     is_self: false,
                     recipient_id: None,
                     recipient_name: None,
@@ -623,7 +623,7 @@ pub(super) async fn run_rounds_24_28(
                     sender_id: "me".into(),
                     sender_name: "Me".into(),
                     text: "My own reply".into(),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                     is_self: true,
                     recipient_id: None,
                     recipient_name: None,

@@ -561,7 +561,7 @@ pub(super) async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState
                                     "senderId": user_id,
                                     "senderName": display_name,
                                     "message": text,
-                                    "createdAt": Utc::now().to_rfc3339()
+                                    "createdAt": Timestamp::now().to_string()
                                 }));
                                 let _ = s.change_tx.send(());
                             }

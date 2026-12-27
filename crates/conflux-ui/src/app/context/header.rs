@@ -27,6 +27,7 @@ pub(crate) fn format_shortcut_hint(sc: &ShortcutSettings) -> String {
 }
 
 pub(crate) struct HeaderWidgets {
+    #[cfg_attr(not(any(debug_assertions, feature = "test-harness")), allow(dead_code))]
     pub(crate) devices_btn: Button,
     pub(crate) layout_popover: Popover,
     pub(crate) layout_btn: MenuButton,
@@ -43,6 +44,7 @@ pub(crate) struct HeaderWidgets {
     pub(crate) fullscreen_check: CheckButton,
     pub(crate) diagnostics_hud_check: CheckButton,
     pub(crate) unpin_btn: Button,
+    #[cfg_attr(not(any(debug_assertions, feature = "test-harness")), allow(dead_code))]
     pub(crate) stats_popover: Popover,
     pub(crate) stats_conn_lbl: Label,
     pub(crate) stats_audio_lbl: Label,

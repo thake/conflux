@@ -16,7 +16,7 @@ regex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 roxmltree = "0.20"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3"

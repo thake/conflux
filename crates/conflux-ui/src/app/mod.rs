@@ -21,6 +21,7 @@ use crate::prejoin_view::{
 };
 use crate::session_machine::{SessionInput, SessionMachine};
 use crate::settings_dialog::SettingsDialog;
+#[cfg(any(debug_assertions, feature = "test-harness"))]
 use crate::snapshots::spawn_snapshot_capture;
 use crate::state::{LayoutMode, MediaState, UiMsg};
 use crate::theme::{
@@ -488,7 +489,7 @@ pub fn build_ui(
                         if current.trim().is_empty() {
                             ctx.meeting.chat_buffer.set_text(&text);
                         }
-                        let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
+                        let now_hhmm = jiff::Zoned::now().strftime("%H:%M").to_string();
                         append_chat_row_capped(
                             &ctx.meeting.chat_list,
                             &make_system_divider(
@@ -565,23 +566,34 @@ pub fn build_ui(
 
     window.present();
 
-    if self_test || media_e2e_test || bbb_e2e_test || ux_regression_test {
-        let harness_handles = ctx.to_test_harness_handles();
-        if self_test {
-            crate::test_harness::spawn_self_test(harness_handles.clone());
+    #[cfg(any(debug_assertions, feature = "test-harness"))]
+    {
+        if self_test || media_e2e_test || bbb_e2e_test || ux_regression_test {
+            let harness_handles = ctx.to_test_harness_handles();
+            if self_test {
+                crate::test_harness::spawn_self_test(harness_handles.clone());
+            }
+            if media_e2e_test {
+                crate::test_harness::spawn_media_e2e_test(harness_handles.clone());
+            }
+            if bbb_e2e_test {
+                crate::test_harness::spawn_bbb_e2e_test(harness_handles.clone());
+            }
+            if ux_regression_test {
+                crate::test_harness::spawn_ux_regression_test(harness_handles);
+            }
         }
-        if media_e2e_test {
-            crate::test_harness::spawn_media_e2e_test(harness_handles.clone());
-        }
-        if bbb_e2e_test {
-            crate::test_harness::spawn_bbb_e2e_test(harness_handles.clone());
-        }
-        if ux_regression_test {
-            crate::test_harness::spawn_ux_regression_test(harness_handles);
-        }
-    }
 
-    if let Some(dir) = snapshot_dir {
-        spawn_snapshot_capture(ctx.to_snapshot_widgets(), dir);
+        if let Some(dir) = snapshot_dir {
+            spawn_snapshot_capture(ctx.to_snapshot_widgets(), dir);
+        }
     }
+    #[cfg(not(any(debug_assertions, feature = "test-harness")))]
+    let _ = (
+        self_test,
+        media_e2e_test,
+        bbb_e2e_test,
+        ux_regression_test,
+        snapshot_dir,
+    );
 }

@@ -11,7 +11,7 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
     let local_preview_for_loop = ctx.meeting.local_preview_frame.clone();
     let layout_btn_for_loop = ctx.header.layout_btn.clone();
     if ctx.active_sfb_client().is_some() {
-        let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
+        let now_hhmm = jiff::Zoned::now().strftime("%H:%M").to_string();
         append_chat_row_capped(
             &chat_list,
             &make_system_divider("Screen sharing stopped", &now_hhmm),

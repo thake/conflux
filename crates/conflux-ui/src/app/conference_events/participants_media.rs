@@ -505,7 +505,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             if let Some(sfb_c) = ctx.active_sfb_client() {
                 let is_self_sharer = presenter_name.trim().eq_ignore_ascii_case(&local_name);
                 if !is_self_sharer {
-                    let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
+                    let now_hhmm = jiff::Zoned::now().strftime("%H:%M").to_string();
                     append_chat_row_capped(
                         &chat_list,
                         &make_system_divider(

@@ -5,7 +5,7 @@ use super::*;
 pub(super) fn reduce_chat_and_reactions(
     data: &Value,
     s: &mut SharedBbbState,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Vec<BbbEvent> {
     let mut events = Vec::new();
     reduce_user_reactions(data, s, &mut events);
@@ -23,7 +23,7 @@ fn reduce_user_reactions(data: &Value, s: &mut SharedBbbState, events: &mut Vec<
     let was_active = s.reactions_stream_active;
     s.reactions_stream_active = true;
     // Allow 2s clock skew between server timestamps and local `joined_at`.
-    let historical_cutoff = s.joined_at - chrono::Duration::seconds(2);
+    let historical_cutoff = s.joined_at - jiff::SignedDuration::from_secs(2);
     // Process oldest-first so burst reactions emit in chronological order.
     for row in rows.iter().rev() {
         let Some(uid) = row.get("userId").and_then(Value::as_str) else {
@@ -45,9 +45,7 @@ fn reduce_user_reactions(data: &Value, s: &mut SharedBbbState, events: &mut Vec<
         let parsed_ts = if created_at_raw.is_empty() {
             None
         } else {
-            DateTime::parse_from_rfc3339(created_at_raw)
-                .ok()
-                .map(|dt| dt.with_timezone(&Utc))
+            created_at_raw.parse::<Timestamp>().ok()
         };
         // Only deduplicate timestamped rows; missing timestamps must not permanently block
         // repeated clicks of the same emoji in the next 128 events.
@@ -83,7 +81,7 @@ fn reduce_user_reactions(data: &Value, s: &mut SharedBbbState, events: &mut Vec<
 fn reduce_public_chat(
     data: &Value,
     s: &mut SharedBbbState,
-    now: DateTime<Utc>,
+    now: Timestamp,
     events: &mut Vec<BbbEvent>,
 ) {
     let Some(msgs) = data.get("chat_message_public").and_then(Value::as_array) else {
@@ -157,12 +155,11 @@ fn reduce_public_chat(
         let ts = m
             .get("createdAt")
             .and_then(Value::as_str)
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-            .map(|dt| dt.with_timezone(&Utc))
+            .and_then(|t| t.parse::<Timestamp>().ok())
             .unwrap_or(now);
         let is_self = self_uid.as_deref() == Some(sender_id.as_str());
         // Match JavaScript `Date.prototype.toISOString()` (`...Z` with millisecond precision).
-        latest_seen_ts = Some(ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        latest_seen_ts = Some(format_rfc3339_millis(ts));
         events.push(BbbEvent::ChatReceived(BbbChatMessage {
             id: mid.to_string(),
             sender_id,
@@ -204,7 +201,7 @@ fn reduce_private_chat_index(data: &Value, s: &mut SharedBbbState) {
 fn reduce_private_chat_messages(
     data: &Value,
     s: &mut SharedBbbState,
-    now: DateTime<Utc>,
+    now: Timestamp,
     events: &mut Vec<BbbEvent>,
 ) {
     let Some(msgs) = data.get("chat_message_private").and_then(Value::as_array) else {
@@ -257,14 +254,10 @@ fn reduce_private_chat_messages(
         let ts = m
             .get("createdAt")
             .and_then(Value::as_str)
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-            .map(|dt| dt.with_timezone(&Utc))
+            .and_then(|t| t.parse::<Timestamp>().ok())
             .unwrap_or(now);
         if !chat_id.is_empty() {
-            latest_seen = Some((
-                chat_id.to_string(),
-                ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            ));
+            latest_seen = Some((chat_id.to_string(), format_rfc3339_millis(ts)));
         }
         events.push(BbbEvent::ChatReceived(BbbChatMessage {
             id: mid.to_string(),

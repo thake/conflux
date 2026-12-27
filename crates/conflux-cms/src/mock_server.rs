@@ -14,8 +14,8 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
-use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -291,7 +291,7 @@ fn make_mock_jwt(participant_guid: &str, call_guid: &str, name: &str) -> String 
         "callGuid": call_guid,
         "name": name,
         "sub": name.to_ascii_lowercase().replace(' ', "."),
-        "exp": Utc::now().timestamp() + 3600,
+        "exp": Timestamp::now().as_second() + 3600,
     })
     .to_string();
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
@@ -873,7 +873,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
                                     "participantGuid": self_guid,
                                     "username": self_name.to_ascii_lowercase(),
                                     "displayName": self_name,
-                                    "timestamp": Utc::now().to_rfc3339(),
+                                    "timestamp": Timestamp::now().to_string(),
                                     "avatar": { "text": "CF", "colour": "Blue" }
                                 })
                                 .to_string(),

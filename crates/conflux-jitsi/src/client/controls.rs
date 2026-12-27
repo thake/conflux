@@ -81,7 +81,7 @@ impl JitsiClient {
                 sender_nick: lnick,
                 sender_name: dname,
                 text: text.to_string(),
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 is_self: true,
                 recipient_nick: Some(target_nick.to_string()),
                 recipient_name: Some(target_name),
@@ -115,7 +115,8 @@ impl JitsiClient {
     }
 
     pub async fn set_raise_hand(&self, raised: bool) -> Result<()> {
-        self.shared.write().await.hand_raised_ts = raised.then(|| Utc::now().timestamp_millis());
+        self.shared.write().await.hand_raised_ts =
+            raised.then(|| Timestamp::now().as_millisecond());
         self.broadcast_presence().await
     }
 

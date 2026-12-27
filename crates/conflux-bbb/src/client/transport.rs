@@ -207,22 +207,25 @@ pub(super) async fn detect_server_version(http: &Client, origin: &str) -> BbbSer
     BbbServerVersion::default()
 }
 
-pub(super) fn parse_bbb_timestamp(ts: &str) -> Option<DateTime<Utc>> {
+pub(super) fn format_rfc3339_millis(ts: Timestamp) -> String {
+    ts.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+pub(super) fn parse_bbb_timestamp(ts: &str) -> Option<Timestamp> {
     let trimmed = ts.trim();
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.with_timezone(&Utc));
+    if let Ok(parsed) = trimmed.parse::<Timestamp>() {
+        return Some(parsed);
     }
-    for fmt in [
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S%.f%#z",
-        "%Y-%m-%d %H:%M:%S%.f%#z",
-    ] {
-        if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
-            return Some(dt.with_timezone(&Utc));
-        }
-        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
-            return Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
+    if let Ok(naive) = trimmed.parse::<jiff::civil::DateTime>()
+        && let Ok(zoned) = naive.to_zoned(jiff::tz::TimeZone::UTC)
+    {
+        return Some(zoned.timestamp());
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%.f%z"] {
+        if let Ok(parsed) = jiff::fmt::strtime::parse(fmt, trimmed)
+            && let Ok(ts_val) = parsed.to_timestamp()
+        {
+            return Some(ts_val);
         }
     }
     None
@@ -230,13 +233,13 @@ pub(super) fn parse_bbb_timestamp(ts: &str) -> Option<DateTime<Utc>> {
 
 pub(super) fn compute_breakout_remaining_secs(
     duration_secs: Option<u32>,
-    started_at: Option<DateTime<Utc>>,
+    started_at: Option<Timestamp>,
 ) -> Option<u32> {
     let dur = duration_secs?;
     let Some(start) = started_at else {
         return Some(dur);
     };
-    let elapsed = (Utc::now() - start).num_seconds().max(0) as u32;
+    let elapsed = Timestamp::now().duration_since(start).as_secs().max(0) as u32;
     Some(dur.saturating_sub(elapsed))
 }
 
@@ -245,12 +248,9 @@ pub(super) fn build_connection_alive_variables(
     client_session_uuid: &str,
     network_rtt_ms: f64,
     last_application_rtt_ms: Option<f64>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Value {
-    let trace_log = format!(
-        "traceLog@client|{}",
-        now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-    );
+    let trace_log = format!("traceLog@client|{}", format_rfc3339_millis(now));
     json!({
         "serverRequestId": server_request_id,
         "clientSessionUUID": client_session_uuid,
@@ -260,11 +260,11 @@ pub(super) fn build_connection_alive_variables(
     })
 }
 
-pub(super) fn parse_tracelog_app_rtt_ms(trace_log: &str, now: DateTime<Utc>) -> Option<f64> {
+pub(super) fn parse_tracelog_app_rtt_ms(trace_log: &str, now: Timestamp) -> Option<f64> {
     let rest = trace_log.strip_prefix("traceLog@client|")?;
     let client_ts_str = rest.split('@').next()?.trim();
     let sent_at = parse_bbb_timestamp(client_ts_str)?;
-    let elapsed_ms = (now - sent_at).num_milliseconds();
+    let elapsed_ms = now.duration_since(sent_at).as_millis();
     if (0..=60_000).contains(&elapsed_ms) {
         Some(elapsed_ms.max(1) as f64)
     } else {

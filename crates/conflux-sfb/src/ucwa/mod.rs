@@ -5,7 +5,7 @@ use crate::media_negotiation::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use chrono::Utc;
+use jiff::Timestamp;
 use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -683,7 +683,7 @@ fn parse_chat_message(v: &Value, self_display_name: &str) -> Option<ChatMessage>
         sender_id,
         sender_name,
         text,
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         is_self,
     })
 }

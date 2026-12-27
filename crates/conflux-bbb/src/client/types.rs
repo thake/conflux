@@ -36,7 +36,7 @@ pub struct BbbChatMessage {
     pub sender_id: String,
     pub sender_name: String,
     pub text: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub is_self: bool,
     pub recipient_id: Option<String>,
     pub recipient_name: Option<String>,

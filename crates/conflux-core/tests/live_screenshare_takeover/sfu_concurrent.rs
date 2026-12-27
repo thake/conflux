@@ -238,7 +238,7 @@ mod jitsi_takeover {
         let url = std::env::var("CONFLUX_LIVE_JITSI_URL").unwrap_or_else(|_| {
             format!(
                 "https://localhost:8444/conflux-jitsi-takeover-{}",
-                chrono::Utc::now().timestamp_millis()
+                jiff::Timestamp::now().as_millisecond()
             )
         });
 
@@ -529,7 +529,7 @@ mod matrix_takeover {
         let room_url = std::env::var("CONFLUX_LIVE_MATRIX_URL").unwrap_or_else(|_| {
             format!(
                 "matrix://localhost:8445/conflux-matrix-takeover-{}",
-                chrono::Utc::now().timestamp_millis()
+                jiff::Timestamp::now().as_millisecond()
             )
         });
 

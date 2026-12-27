@@ -799,7 +799,7 @@ pub(super) async fn run_rounds_3_5(
                     sender_id: "sip:bob@contoso.com".into(),
                     sender_name: "Bob SfB".into(),
                     text: "Hello from lobby".into(),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                     is_self: false,
                     recipient_id: None,
                     recipient_name: None,

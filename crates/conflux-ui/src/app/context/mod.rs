@@ -8,9 +8,11 @@ use crate::presentation::clear_slide_pixbuf_cache;
 use crate::session_machine::{SessionEffect, SessionInput, SessionMachine};
 use crate::settings_dialog::SettingsDialog;
 use crate::shortcuts::ShortcutAction;
+#[cfg(any(debug_assertions, feature = "test-harness"))]
 use crate::snapshots::SnapshotWidgets;
 use crate::stage::rebuild_stage;
 use crate::state::{LayoutMode, MediaState, UiMsg};
+#[cfg(any(debug_assertions, feature = "test-harness"))]
 use crate::test_harness::TestHarnessHandles;
 use crate::theme::{AppearanceMode, DockStyle, StatusKind, set_dock_btn_state, set_header_status};
 use crate::ui_helpers::{ChatRecipientList, attach_moderator_menu, sync_chat_recipient_dropdown};
@@ -44,6 +46,7 @@ pub(crate) type SharerFrameSlot = Arc<
 mod header;
 mod media_lifecycle;
 mod session_helpers;
+#[cfg(any(debug_assertions, feature = "test-harness"))]
 mod test_handles;
 
 pub(crate) use header::{HeaderWidgets, format_shortcut_hint};

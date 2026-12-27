@@ -8,7 +8,7 @@ fn parses_rfc3339_and_postgres_utc_breakout_timestamps() {
     assert!(parse_bbb_timestamp("2026-12-18 22:15:30.123456").is_some());
     assert!(parse_bbb_timestamp("not-a-timestamp").is_none());
 
-    let started = Utc::now() - chrono::Duration::seconds(90);
+    let started = Timestamp::now() - jiff::SignedDuration::from_secs(90);
     let rem = compute_breakout_remaining_secs(Some(900), Some(started)).unwrap();
     assert!((808..=812).contains(&rem), "expected ~810s left, got {rem}");
 }
@@ -292,9 +292,7 @@ async fn reaction_snapshot_suppresses_history_preserves_first_live_and_private_c
     let (events_tx, mut events_rx) = broadcast::channel(64);
     let mut initial = SharedBbbState::default();
     initial.self_user_id = Some("w_self".into());
-    initial.joined_at = DateTime::parse_from_rfc3339("2026-12-27T10:00:00.000Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    initial.joined_at = "2026-12-27T10:00:00.000Z".parse::<Timestamp>().unwrap();
     let shared = Arc::new(RwLock::new(initial));
     let pending: PendingMutations = Arc::new(Mutex::new(HashMap::new()));
     let http = reqwest::Client::new();
