@@ -24,7 +24,7 @@ Conflux automatically detects the right protocol from any meeting link you paste
 - **Conference Rooms & Smart Join:** Pre-join camera & mic check, **Saved Rooms** with custom names and `#tags`, **Recent Rooms**, instant **Quick Search**, automatic **per-host display-name recall**, built-in **Meeting Links Help**, and auto-detected E2EE passphrase / meeting passcode prompts.
 - **Studio-Grade Audio & Video:** **DeepFilterNet3 AI Studio** noise suppression (default) + AEC3/AGC, halo-free guided-filter background blur & virtual backgrounds, GPU hardware acceleration (VA-API / NVENC / VideoToolbox / D3D11 with one-click disable), 360p–1080p presets, and adaptive simulcast.
 - **Flexible Layouts & Dual-Monitor Presenter Mode:** 5 meeting layouts (Gallery, Speaker, Gallery at Top, Side-by-Side, Focus), multi-pin spotlight, dual-monitor screen pop-out, simultaneous webcam + screen share with system audio, and a **Presenter Companion** supporting both **Minimal** floating strip and **2nd Monitor** gallery modes.
-- **Security & Ergonomics:** Optional **SFrame AES-128-GCM** end-to-end encryption, Live Diagnostics HUD (`Ctrl+Shift+I`), configurable keyboard shortcuts, rich harmonic notifications, GNOME-style sidebar Settings, and 8 languages (`en`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`).
+- **Security & Ergonomics:** Optional **SFrame AES-128-GCM** end-to-end encryption (with HKDF ratcheting & replay protection), strict TLS + same-origin redirect / SSRF guards, automated `cargo-deny` supply-chain checks & untrusted wire-parser fuzzing, Live Diagnostics HUD (`Ctrl+Shift+I`), configurable keyboard shortcuts, rich harmonic notifications, GNOME-style sidebar Settings, and 8 languages (`en`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`).
 
 ---
 
@@ -84,12 +84,17 @@ Conflux automatically detects the right protocol from any meeting link you paste
 
 ### Install on Linux
 ```bash
-# Build & install the desktop launcher + URL handlers (sfb://, lync15://)
+# Build & install stripped release binaries (`conflux` + `conflux-cli`) to ~/.local/bin
+make install
+
+# Or build & install the desktop launcher + URL handlers (sfb://, lync15://, livekit://)
 ./packaging/install-desktop.sh
 
 # Or build a Debian / Ubuntu package
 cargo deb -p conflux-ui
 ```
+
+Tagged releases (`v*`) automatically publish auditable `.deb` packages, standalone Linux `.tar.gz` archives (including `conflux` + `conflux-cli`), and `SHA256SUMS.txt` via GitHub Actions.
 
 ### Run from Source
 ```bash

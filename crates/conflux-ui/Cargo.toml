@@ -43,9 +43,10 @@ section = "net"
 priority = "optional"
 depends = "$auto, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-gtk4, libnice10"
 extended-description = """Conflux — native Linux GTK4 multi-protocol video conferencing client \
-(starting with Skype for Business Server 2019) featuring full-duplex G.722 audio, \
-H.264/X-H264UC multi-participant gallery video, AI background blur & virtual backgrounds, \
-bidirectional RDP screen sharing, and meeting chat."""
+supporting BigBlueButton 3.0 & 4.0, Jitsi Meet, MatrixRTC / Element Call, \
+Standalone LiveKit, Cisco Meeting Server Web Bridge 3, and Skype for Business \
+Server 2019/SE with DeepFilterNet3 AI audio DSP, hardware-accelerated simulcast \
+video, SFrame E2EE, screen sharing, and zero local recording."""
 assets = [
     ["target/release/conflux", "usr/bin/conflux", "755"],
     ["packaging/org.thake.Conflux.desktop", "usr/share/applications/org.thake.Conflux.desktop", "644"],

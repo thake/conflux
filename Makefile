@@ -6,10 +6,10 @@ export CARGO_BUILD_JOBS
 FILTER ?=
 PROTO ?= bbb4
 
-.PHONY: help check size-check fmt test-fast test-parity test-core test-ux test-ui test-all verify-live install privacy-scan
+.PHONY: help check size-check fmt test-fast test-parity test-core test-ux test-ui test-all fuzz-smoke verify-live install privacy-scan
 
 help:
-	@echo "Targets: check, size-check, fmt, test-fast, test-parity, test-core, test-ux [FILTER=R22.3], test-ui, test-all, verify-live [PROTO=bbb3|bbb4|jitsi|matrix|livekit], install, privacy-scan"
+	@echo "Targets: check, size-check, fmt, test-fast, test-parity, test-core, test-ux [FILTER=R22.3], test-ui, test-all, fuzz-smoke, verify-live [PROTO=bbb3|bbb4|jitsi|matrix|livekit], install, privacy-scan"
 
 size-check:
 	python3 scripts/check_file_sizes.py
@@ -82,3 +82,6 @@ install:
 
 privacy-scan:
 	python3 scripts/privacy_scan.py
+
+fuzz-smoke:
+	cargo test -p conflux-core --test parser_fuzz_smoke -- --nocapture

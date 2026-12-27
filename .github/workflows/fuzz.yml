@@ -1,0 +1,61 @@
+name: Fuzz
+
+on:
+  schedule:
+    # Weekly 4-target libFuzzer smoke sweep (Sundays at 03:30 UTC)
+    - cron: "30 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: "Seconds to fuzz each target"
+        required: false
+        default: "60"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz-parsers:
+    runs-on: ubuntu-24.04
+    container:
+      image: buildpack-deps:trixie
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - sframe_e2ee
+          - sfb_wire
+          - jitsi_jingle
+          - cms_bbb_json
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install native media build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            pkg-config \
+            libssl-dev \
+            libnice-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev
+
+      - name: Install Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # nightly
+        with:
+          toolchain: nightly
+
+      - name: Install pinned cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.1 --locked
+
+      - name: Run libFuzzer target (${{ matrix.target }})
+        run: |
+          SECS="${{ github.event.inputs.duration_seconds || '60' }}"
+          cargo +nightly fuzz run "${{ matrix.target }}" -- \
+            -max_total_time="${SECS}" \
+            -max_len=8192

@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,7 +13,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-deb:
+  build-artifacts:
     runs-on: ubuntu-24.04
     container:
       image: buildpack-deps:trixie
@@ -35,7 +36,8 @@ jobs:
             gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad \
             gstreamer1.0-libav \
-            gstreamer1.0-gtk4
+            gstreamer1.0-gtk4 \
+            desktop-file-utils
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -48,25 +50,51 @@ jobs:
       - name: Static Analysis — Privacy & No-Recorder Policy Scan
         run: python3 scripts/privacy_scan.py
 
-      - name: Install pinned cargo-deb
-        run: cargo install cargo-deb --version 3.8.0 --locked
+      - name: Validate Freedesktop .desktop entry
+        run: desktop-file-validate packaging/org.thake.Conflux.desktop
 
-      - name: Build release .deb package (locked)
+      - name: Install pinned cargo-auditable & cargo-deb
         run: |
-          cargo deb --locked -p conflux-ui
-          (cd target/debian && sha256sum *.deb > SHA256SUMS.txt)
+          cargo install cargo-auditable --version 0.7.2 --locked
+          cargo install cargo-deb --version 3.8.0 --locked
+
+      - name: Build auditable release binaries (locked)
+        run: cargo auditable build --release --locked -p conflux-ui -p conflux-cli
+
+      - name: Package Debian .deb and standalone Linux tarball
+        run: |
+          mkdir -p dist
+          cargo deb --no-build --locked -p conflux-ui
+          cp target/debian/*.deb dist/
+
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          STAGE="conflux-${VERSION}-linux-x86_64"
+          mkdir -p "dist/${STAGE}/share/applications" "dist/${STAGE}/share/icons/hicolor/scalable/apps"
+          install -m 755 target/release/conflux "dist/${STAGE}/conflux"
+          install -m 755 target/release/conflux-cli "dist/${STAGE}/conflux-cli"
+          install -m 644 packaging/org.thake.Conflux.desktop "dist/${STAGE}/share/applications/org.thake.Conflux.desktop"
+          install -m 644 packaging/org.thake.Conflux.svg "dist/${STAGE}/share/icons/hicolor/scalable/apps/org.thake.Conflux.svg"
+          install -m 644 LICENSE-MIT LICENSE-APACHE README.md "dist/${STAGE}/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+
+          (cd dist && sha256sum *.deb *.tar.gz > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: conflux-deb
+          name: conflux-release-linux-x86_64
           path: |
-            target/debian/*.deb
-            target/debian/SHA256SUMS.txt
+            dist/*.deb
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
           if-no-files-found: error
 
   publish-release:
-    needs: build-deb
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-artifacts
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -74,13 +102,14 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: conflux-deb
+          name: conflux-release-linux-x86_64
           path: release-artifacts
 
-      - name: Upload .deb and checksums to GitHub Release
+      - name: Upload .deb, tarball, and checksums to GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             release-artifacts/*.deb
+            release-artifacts/*.tar.gz
             release-artifacts/SHA256SUMS.txt
           generate_release_notes: true

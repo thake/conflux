@@ -93,24 +93,43 @@ Side-by-side comparison making it immediately clear whether a quality-scaling me
 
 ---
 
-## 4. Reproducible Verification Commands
+## 4. Security, Fuzzing & Supply-Chain Verification
+
+| Security Control / Audit Area | Proof Tier | Proven By |
+|---|---|---|
+| **DTLS Fingerprint Fail-Closed Default** (strict `sha-256` unless BBB 3.0 SFU opt-in) | ✅ Core · 🐳 Live (BBB 3.0/4.0, LiveKit, Jitsi, MatrixRTC) | `webrtc_accepts_non_sha256_dtls_fingerprints_and_rejects_malformed_sdp`, live Docker sweeps |
+| **SFrame E2EE Separated TX/RX Key Ring, Monotonic Replay Window & HKDF Ratchet** | ✅ Core · 🐳 Live (LiveKit, Jitsi, MatrixRTC) | `forged_key_index_trailer_cannot_evict_sender_tx_key_and_replays_are_rejected`, `live_e2ee_interop.rs` |
+| **Same-Origin HTTP Redirects & Derived-Endpoint SSRF / Downgrade Guards** | ✅ Core · 🐳 Live (BBB 3.0/4.0, LiveKit, MatrixRTC, SfB SE) | `validate_derived_endpoint_blocks_ssrf_and_downgrades`, `sfb_redirect_policy_blocks_cross_origin_ucwa_redirect_before_leaking_credentials`, `live_livekit_av` |
+| **Jitsi Focus JID, Breakout Sender JID, Room-Slug & XML Attribute Escaping** | ✅ Core · 🐳 Live (Docker Prosody/Jicofo) | `conflux-jitsi::client::tests`, `live_jitsi_lobby_breakouts.rs` |
+| **SfB Authenticated STUN `MESSAGE-INTEGRITY`, Per-SSRC SRTP Replay Protection & Loopback-Pinned `127.0.0.1` `udpsrc`** | ✅ Core · 🐳 Live (KVM SfB Server SE `RTCAVMCU`/`RTCASMCU`) | `srtp_rejects_replay_and_preserves_state_on_spoofed_auth_failure`, `srtp_loopback_udpsrc_binds_127_0_0_1_without_wildcard_port_collision`, `live_sfb_av.rs` |
+| **Untrusted Wire-Parser Fuzzing** (SFrame, SfB SDP/HTML/STUN/RTCP/PACSI, Jitsi Jingle/Colibri, CMS/BBB/LiveKit/Matrix URLs/JWT/tldraw/polls) | ✅ Core (12,000+ deterministic mutations on every CI run + weekly `cargo-fuzz` libFuzzer workflow) | `crates/conflux-core/tests/parser_fuzz_smoke.rs`, `fuzz/fuzz_targets/*.rs`, `.github/workflows/fuzz.yml` |
+| **Supply Chain, Secret Redaction, No-Recorder Policy & Release Hardening** (`cargo-deny` `yanked = "deny"`, `native-tls` banned, zero direct `chrono`, release test-harness gating, `cargo-auditable` `.deb` + tarball) | ✅ Core · CI (`ci.yml`, `release.yml`, CodeQL) | `deny.toml`, `scripts/privacy_scan.py`, `cargo clippy --release -p conflux-ui -p conflux-cli` |
+
+### Honest Verification Scope & Known Limitations
+- **Proven on real live servers (post-security-hardening regression sweep):** BigBlueButton 3.0 (`bbb-webrtc-sfu` + Official Chrome HTML5), BigBlueButton 4.0 (LiveKit + Official Chrome HTML5), Standalone LiveKit (`livekit:v1.13.11`), Jitsi Meet (Prosody + Jicofo + JVB + Lobby/Breakouts), MatrixRTC (Synapse + `lk-jwt-service` + LiveKit), SFrame E2EE across LiveKit/Jitsi/MatrixRTC, and local KVM Skype for Business Server SE (`7.0.2046.828` `RTCAVMCU` + `RTCASMCU` + GTK4 UI).
+- **Mock / unit tests only (not re-run against a live server in the latest sweep):**
+  - **Cisco Meeting Server Web Bridge 3:** Verified against Conflux's deterministic CMS mock server + real `str0m` DTLS-SRTP (`resilience_faults`, `ui_e2e`) because no local CMS OVA/server is hosted in CI or the local lab.
+  - **Legacy SfB IronRDP `x-data` screen sharing:** Verified via unit/mock loopback tests (`rdp_sharer`, `ui_e2e`); live SfB Server SE screen sharing uses VbSS (`RTCASMCU`), which is live-verified.
+  - **SfB organizer `unmute` & `enableAudienceMuteLock`:** Verified on mock/unit tests (`enableAudienceMuteLock` returned `403` on the open-lobby lab room; organizer audio `mute` is live-verified).
+  - **Transitive upstream dependencies:** Zero direct `chrono` dependencies remain in Conflux crates (migrated to `jiff`), but `chrono` is still pulled transitively by `livekit-protocol -> pbjson-types` (`RUSTSEC-2026-0543` ignored in `deny.toml` for that transitive edge only). Upstream `ironrdp-server`/`ironrdp-connector` unconditionally depend on `picky` and `reqwest 0.13.5` when RDP support is compiled.
+
+---
+
+## 5. Reproducible Verification Commands
 
 ```bash
-# 1. Static analysis, formatting, single-protocol feature isolation & full automated workspace suite
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo check -p conflux-core --no-default-features --features protocol-sfb
-cargo check -p conflux-core --no-default-features --features protocol-bbb
-cargo check -p conflux-core --no-default-features --features protocol-livekit
-cargo check -p conflux-core --no-default-features --features protocol-cms
-cargo check -p conflux-core --no-default-features --features protocol-jitsi
-cargo check -p conflux-core --no-default-features --features protocol-matrix
-cargo test --workspace -- --test-threads=1
+# 1. Static analysis, formatting, single-protocol feature isolation, fuzz smoke & full automated workspace suite
+make check
+make privacy-scan
+make fuzz-smoke
+make test-all
 
-# 2. Local Docker LIVE suites
-./docker/bbb-ctl.sh up all && ./docker/bbb-ctl.sh capabilities all && ./docker/bbb-ctl.sh ui-live all && ./docker/bbb-ctl.sh livekit
-./docker/jitsi-ctl.sh up   && ./docker/jitsi-ctl.sh test
-./docker/matrix-ctl.sh up  && ./docker/matrix-ctl.sh test
+# 2. Local Docker LIVE suites (auto-teardown on exit)
+make verify-live PROTO=bbb3
+make verify-live PROTO=bbb4
+make verify-live PROTO=livekit
+make verify-live PROTO=jitsi
+make verify-live PROTO=matrix
 
 # 3. Optional live Cisco Meeting Server Web Bridge 3 A/V test (pass your own CMS join URL)
 CONFLUX_LIVE_CMS_URL="https://<host>/en-US/meeting/<id>?passcode=<passcode>" \

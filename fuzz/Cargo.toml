@@ -1,0 +1,47 @@
+[package]
+name = "conflux-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+conflux-bbb = { path = "../crates/conflux-bbb" }
+conflux-cms = { path = "../crates/conflux-cms" }
+conflux-jitsi = { path = "../crates/conflux-jitsi" }
+conflux-livekit = { path = "../crates/conflux-livekit" }
+conflux-matrix = { path = "../crates/conflux-matrix" }
+conflux-media = { path = "../crates/conflux-media" }
+conflux-sfb = { path = "../crates/conflux-sfb" }
+
+[[bin]]
+name = "sframe_e2ee"
+path = "fuzz_targets/sframe_e2ee.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sfb_wire"
+path = "fuzz_targets/sfb_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jitsi_jingle"
+path = "fuzz_targets/jitsi_jingle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cms_bbb_json"
+path = "fuzz_targets/cms_bbb_json.rs"
+test = false
+doc = false
+bench = false
