@@ -63,15 +63,29 @@ SKIP_EXTENSIONS = {
 
 
 def list_repo_files() -> list[Path]:
-    out = subprocess.check_output(
-        ["git", "ls-files", "-co", "--exclude-standard", "-z"],
-        cwd=ROOT,
-    )
+    try:
+        out = subprocess.check_output(
+            [
+                "git",
+                "-c",
+                f"safe.directory={ROOT}",
+                "ls-files",
+                "-co",
+                "--exclude-standard",
+                "-z",
+            ],
+            cwd=ROOT,
+            stderr=subprocess.DEVNULL,
+        )
+        raw_rels = [raw.decode("utf-8", errors="replace") for raw in out.split(b"\0") if raw]
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        raw_rels = [
+            p.relative_to(ROOT).as_posix()
+            for p in ROOT.rglob("*")
+            if p.is_file()
+        ]
     paths: list[Path] = []
-    for raw in out.split(b"\0"):
-        if not raw:
-            continue
-        rel = raw.decode("utf-8", errors="replace")
+    for rel in raw_rels:
         if any(rel == p or rel.startswith(p) for p in SKIP_PREFIXES):
             continue
         p = ROOT / rel
