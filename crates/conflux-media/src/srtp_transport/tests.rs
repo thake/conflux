@@ -88,3 +88,33 @@ fn srtp_video_sender_dynamically_scales_resolution_and_bitrate_on_ms_rtp_vsr() {
     sender.stop();
     drop(udp);
 }
+
+#[test]
+fn srtp_loopback_udpsrc_binds_127_0_0_1_without_wildcard_port_collision() {
+    let _ = crate::init();
+    // Reserve an ephemeral port on a distinct non-127.0.0.1 IP (127.0.0.2 on Linux loopback),
+    // mirroring libnice holding an interface-specific IP on the same UDP port number.
+    // A wildcard 0.0.0.0 bind on that port MUST fail with EADDRINUSE, whereas our loopback-pinned
+    // `udpsrc` (`address="127.0.0.1"`) MUST bind and start cleanly.
+    let other_ip_sock = std::net::UdpSocket::bind("127.0.0.2:0").expect("bind 127.0.0.2:0");
+    let shared_port = other_ip_sock.local_addr().unwrap().port();
+    assert!(
+        std::net::UdpSocket::bind(("0.0.0.0", shared_port)).is_err(),
+        "expected wildcard 0.0.0.0:{shared_port} bind to collide with 127.0.0.2:{shared_port}"
+    );
+
+    let dummy_sink = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind dummy sink");
+    let cfg = SrtpEndpointConfig {
+        local_bind_port: shared_port,
+        remote_host: "127.0.0.1".to_string(),
+        remote_port: dummy_sink.local_addr().unwrap().port(),
+        local_key: [0x33u8; 30],
+        remote_key: [0x44u8; 30],
+    };
+    let audio = SrtpAudioTransport::new(&cfg, true).expect("create SrtpAudioTransport");
+    audio
+        .start()
+        .expect("SrtpAudioTransport udpsrc must bind 127.0.0.1 without colliding on 0.0.0.0");
+    audio.stop();
+    drop(other_ip_sock);
+}

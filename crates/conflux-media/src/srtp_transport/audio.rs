@@ -155,6 +155,7 @@ impl SrtpAudioTransport {
             .build();
 
         let udpsrc = gst::ElementFactory::make("udpsrc")
+            .property("address", "127.0.0.1")
             .property("port", i32::from(cfg.local_bind_port))
             .property("caps", &srtp_caps)
             .build()
