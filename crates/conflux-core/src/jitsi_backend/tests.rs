@@ -643,3 +643,67 @@ async fn jitsi_pre_muc_drop_emits_failed_and_clean_leave_does_not_emit_failed() 
         "R17.3b: clean JitsiClient::leave() must NOT emit spurious JitsiState::Failed when server closes WS promptly on <close/>"
     );
 }
+
+#[tokio::test]
+async fn jitsi_breakout_custom_names_blank_fallbacks_and_protocol_option_capabilities() {
+    let caps = jitsi_capabilities(true);
+    assert!(caps.breakout_rooms && caps.breakout_control);
+    assert!(
+        !caps.breakout_duration && !caps.breakout_free_join,
+        "Jitsi Prosody breakout rooms must not advertise unsupported BBB timer/free-join options"
+    );
+
+    let captured_adds: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(vec![]));
+    let adds_bg = Arc::clone(&captured_adds);
+    let server = MockJitsiServer::start(move |s| {
+        if s.starts_with("<presence") && !s.contains("unavailable") {
+            let to_attr = s
+                .find("to='")
+                .and_then(|i| s[i + 4..].split('\'').next())
+                .unwrap_or("brroom@conference.meet.jitsi/local");
+            MockJitsiAction::Reply(vec![format!(
+                "<presence from='{to_attr}' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><item affiliation='owner' role='moderator'/><status code='110'/></x></presence>"
+            )])
+        } else if s.contains("features/breakout-rooms/add") {
+            if let Some(subj) = s
+                .find("subject='")
+                .and_then(|i| s[i + 9..].split('\'').next())
+            {
+                adds_bg.lock().unwrap().push(subj.to_string());
+            }
+            MockJitsiAction::Ignore
+        } else {
+            MockJitsiAction::Ignore
+        }
+    })
+    .await;
+
+    let mut backend = JitsiBackend::new().expect("jitsi backend");
+    backend
+        .join(&server.url("brroom"), "Moderator")
+        .await
+        .expect("join mock jitsi");
+    let ctrl = backend.breakouts().expect("breakouts controller");
+    ctrl.create_rooms(CreateBreakoutRoomsRequest {
+        room_count: 3,
+        duration_minutes: 0,
+        free_join: true,
+        record: false,
+        room_names: vec![" Design ".into(), "   ".into(), "Backend".into()],
+        assignments: vec![],
+    })
+    .await
+    .expect("create jitsi breakout rooms");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && captured_adds.lock().unwrap().len() < 3 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let subjects = captured_adds.lock().unwrap().clone();
+    assert_eq!(subjects, vec!["Design", "Breakout Room 2", "Backend"]);
+    assert!(
+        ctrl.extend_rooms(5).await.is_err(),
+        "Jitsi extend_rooms must fail cleanly with UnsupportedCapability"
+    );
+    let _ = backend.leave().await;
+}

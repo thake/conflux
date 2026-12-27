@@ -248,5 +248,14 @@
   "breakouts.unassigned": "Unassigned",
   "breakouts.main_room": "Main Room",
   "breakouts.no_attendees": "No other attendees yet",
-  "breakouts.room_n": "Room {n}"
+  "breakouts.room_n": "Room {n}",
+  "breakouts.template_custom": "Custom Rooms",
+  "breakouts.template_select_tooltip": "Load a saved breakout room template",
+  "breakouts.template_delete_tooltip": "Delete selected template",
+  "breakouts.template_name_placeholder": "Template name…",
+  "breakouts.template_save": "Save",
+  "breakouts.template_saved": "Saved breakout template \"{name}\"",
+  "breakouts.duration_label": "Duration (min):",
+  "breakouts.free_join": "Allow attendees to choose room",
+  "breakouts.room_names_heading": "Room Names"
 }

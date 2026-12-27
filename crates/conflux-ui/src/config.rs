@@ -3,6 +3,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 const MAX_RECENT_MEETINGS: usize = 8;
+const MAX_BREAKOUT_TEMPLATES: usize = 50;
+
+/// A user-saved breakout room template (number of rooms + optional custom room names).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BreakoutRoomTemplate {
+    pub id: String,
+    pub name: String,
+    pub room_count: u32,
+    pub room_names: Vec<String>,
+}
 
 /// A user-saved conference room bookmark with a custom name and optional searchable tags.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -106,6 +117,8 @@ pub struct UserSettings {
     pub notifications: NotificationSettings,
     pub recent_meetings: Vec<String>,
     pub saved_rooms: Vec<SavedRoom>,
+    /// User-saved breakout room templates (custom room names + room count).
+    pub breakout_templates: Vec<BreakoutRoomTemplate>,
     /// Last chosen display name per conferencing installation hostname (lowercased `host[:port]`).
     pub host_display_names: HashMap<String, String>,
 }
@@ -139,6 +152,7 @@ impl Default for UserSettings {
             notifications: NotificationSettings::default(),
             recent_meetings: Vec::new(),
             saved_rooms: Vec::new(),
+            breakout_templates: Vec::new(),
             host_display_names: HashMap::new(),
         }
     }
@@ -238,6 +252,65 @@ impl UserSettings {
             .retain(|u| !u.eq_ignore_ascii_case(&clean));
         self.recent_meetings.insert(0, clean);
         self.recent_meetings.truncate(MAX_RECENT_MEETINGS);
+    }
+
+    /// Saves or updates a breakout room template by case-insensitive name.
+    /// Clamps `room_count` to `1..=24`, trims per-room custom names, and caps total templates.
+    pub fn save_breakout_template(
+        &mut self,
+        name: &str,
+        room_count: u32,
+        room_names: &[String],
+    ) -> Option<BreakoutRoomTemplate> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return None;
+        }
+        let count = room_count.clamp(1, 24);
+        let mut normalized_names: Vec<String> = (0..count as usize)
+            .map(|i| {
+                room_names
+                    .get(i)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            })
+            .collect();
+        if normalized_names.iter().all(String::is_empty) {
+            normalized_names.clear();
+        }
+        if let Some(pos) = self
+            .breakout_templates
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(clean_name))
+        {
+            let mut existing = self.breakout_templates.remove(pos);
+            existing.name = clean_name.to_string();
+            existing.room_count = count;
+            existing.room_names = normalized_names;
+            self.breakout_templates.insert(0, existing.clone());
+            return Some(existing);
+        }
+        static TPL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let seq = TPL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tpl = BreakoutRoomTemplate {
+            id: format!("brtpl-{now_ms}-{seq}"),
+            name: clean_name.to_string(),
+            room_count: count,
+            room_names: normalized_names,
+        };
+        self.breakout_templates.insert(0, tpl.clone());
+        self.breakout_templates.truncate(MAX_BREAKOUT_TEMPLATES);
+        Some(tpl)
+    }
+
+    pub fn delete_breakout_template(&mut self, id: &str) -> bool {
+        let before = self.breakout_templates.len();
+        self.breakout_templates.retain(|t| t.id != id);
+        self.breakout_templates.len() < before
     }
 
     /// Saves or updates a conference room bookmark (secret query parameters are stripped).
@@ -599,6 +672,47 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let parsed: UserSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, s);
+    }
+
+    #[test]
+    fn breakout_templates_upsert_normalize_persist_and_delete() {
+        let mut s = UserSettings::default();
+        assert!(s.save_breakout_template("   ", 3, &[]).is_none());
+
+        let t1 = s
+            .save_breakout_template(
+                " Sprint Teams ",
+                3,
+                &[
+                    " Design ".into(),
+                    "".into(),
+                    "Backend".into(),
+                    "Ignored4".into(),
+                ],
+            )
+            .expect("save template");
+        assert_eq!(t1.name, "Sprint Teams");
+        assert_eq!(t1.room_count, 3);
+        assert_eq!(t1.room_names, vec!["Design", "", "Backend"]);
+
+        // Updating by case-insensitive name preserves id and replaces count/names.
+        let t1_upd = s
+            .save_breakout_template("sprint teams", 99, &["Alpha".into(), "Beta".into()])
+            .expect("update template");
+        assert_eq!(t1_upd.id, t1.id);
+        assert_eq!(t1_upd.room_count, 24);
+        assert_eq!(t1_upd.room_names.len(), 24);
+        assert_eq!(t1_upd.room_names[0], "Alpha");
+        assert_eq!(t1_upd.room_names[1], "Beta");
+        assert_eq!(s.breakout_templates.len(), 1);
+
+        // JSON roundtrip + delete
+        let raw = serde_json::to_string(&s).unwrap();
+        let mut parsed: UserSettings = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.breakout_templates, s.breakout_templates);
+        assert!(parsed.delete_breakout_template(&t1.id));
+        assert!(parsed.breakout_templates.is_empty());
+        assert!(!parsed.delete_breakout_template(&t1.id));
     }
 
     #[test]

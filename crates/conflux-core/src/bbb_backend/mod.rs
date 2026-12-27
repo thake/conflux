@@ -44,6 +44,8 @@ pub fn bbb_capabilities_for_roles(is_moderator: bool, is_presenter: bool) -> Cap
         typing_indicator: true,
         breakout_rooms: true,
         breakout_control: is_moderator,
+        breakout_duration: is_moderator,
+        breakout_free_join: is_moderator,
         presentation_view: true,
         whiteboard_draw: is_presenter,
         raise_hand: true,

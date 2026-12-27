@@ -248,5 +248,14 @@
   "breakouts.unassigned": "Não atribuído",
   "breakouts.main_room": "Sala principal",
   "breakouts.no_attendees": "Ainda sem outros participantes",
-  "breakouts.room_n": "Sala {n}"
+  "breakouts.room_n": "Sala {n}",
+  "breakouts.template_custom": "Salas personalizadas",
+  "breakouts.template_select_tooltip": "Carregar modelo de salas salvo",
+  "breakouts.template_delete_tooltip": "Excluir modelo selecionado",
+  "breakouts.template_name_placeholder": "Nome do modelo…",
+  "breakouts.template_save": "Salvar",
+  "breakouts.template_saved": "Modelo \"{name}\" salvo",
+  "breakouts.duration_label": "Duração (min):",
+  "breakouts.free_join": "Permitir que participantes escolham a sala",
+  "breakouts.room_names_heading": "Nomes das salas"
 }

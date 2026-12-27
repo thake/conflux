@@ -506,3 +506,73 @@ async fn breakout_room_creation_assignments_and_live_move_user_roundtrip_on_mock
 
     let _ = client.leave().await;
 }
+
+#[tokio::test]
+async fn breakout_create_preserves_custom_names_free_join_and_duration_with_blank_fallbacks() {
+    use crate::mock_server::{BbbMockConfig, BbbMockServerMode, start_bbb_mock_server};
+
+    for mode in [BbbMockServerMode::V3Sfu, BbbMockServerMode::V4LiveKit] {
+        let srv = start_bbb_mock_server(
+            "127.0.0.1:0".parse().unwrap(),
+            BbbMockConfig {
+                mode,
+                lobby_delay: std::time::Duration::from_millis(10),
+                moderator: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start mock BBB server");
+
+        let client = BbbClient::new().expect("client");
+        let mut rx = client.subscribe();
+        client
+            .join(&srv.greenlight_url(), "Alice Mod")
+            .await
+            .expect("join mock BBB");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(BbbEvent::StateChanged(BbbState::Connected))) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
+            {
+                break;
+            }
+        }
+
+        client
+            .create_breakout_rooms(BbbCreateBreakoutRoomsRequest {
+                room_count: 3,
+                duration_minutes: 25,
+                free_join: false,
+                record: false,
+                room_names: vec![" Design ".into(), "   ".into(), "Backend".into()],
+                assignments: vec![],
+            })
+            .await
+            .expect("create breakout rooms with custom names & options");
+
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut rooms = Vec::new();
+        while tokio::time::Instant::now() < dl {
+            if let Ok(Ok(BbbEvent::BreakoutRoomsUpdated(rs))) =
+                tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv()).await
+                && rs.len() == 3
+            {
+                rooms = rs;
+                break;
+            }
+        }
+        assert_eq!(
+            rooms.len(),
+            3,
+            "expected 3 created breakout rooms ({mode:?})"
+        );
+        assert_eq!(rooms[0].name, "Design");
+        assert_eq!(rooms[1].name, "Room 2");
+        assert_eq!(rooms[2].name, "Backend");
+        assert_eq!(rooms[0].duration_secs, 25 * 60);
+        assert!(!rooms[0].is_free_join);
+
+        let _ = client.leave().await;
+    }
+}

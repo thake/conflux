@@ -87,6 +87,9 @@ pub(crate) struct AppContext {
     pub(crate) active_breakouts: Arc<Mutex<Option<Arc<dyn BreakoutController>>>>,
     pub(crate) active_breakout_rooms: Rc<RefCell<Vec<conflux_core::BreakoutRoom>>>,
     pub(crate) breakout_plan: Rc<RefCell<super::breakout_assign::BreakoutAssignmentPlan>>,
+    pub(crate) breakout_room_names: Rc<RefCell<Vec<String>>>,
+    pub(crate) breakout_template_ids: Rc<RefCell<Vec<String>>>,
+    pub(crate) programmatic_breakout_tpl: Rc<Cell<bool>>,
     pub(crate) active_polls: Arc<Mutex<Option<Arc<dyn PollController>>>>,
     pub(crate) current_poll_id: Rc<RefCell<Option<String>>>,
     pub(crate) chat_recipients: ChatRecipientList,
@@ -94,6 +97,8 @@ pub(crate) struct AppContext {
     pub(crate) can_assign_presenter: Rc<Cell<bool>>,
     pub(crate) can_whiteboard_draw: Rc<Cell<bool>>,
     pub(crate) can_breakout_control: Rc<Cell<bool>>,
+    pub(crate) can_breakout_duration: Rc<Cell<bool>>,
+    pub(crate) can_breakout_free_join: Rc<Cell<bool>>,
     pub(crate) can_screenshare: Rc<Cell<bool>>,
     pub(crate) main_session_scope: Rc<RefCell<Option<(String, String)>>>,
     pub(crate) active_slide_for_draw: Rc<RefCell<Option<conflux_core::PresentationSlide>>>,
@@ -286,9 +291,21 @@ impl AppContext {
             .breakouts_dock_btn
             .set_visible(caps.breakout_rooms);
         self.can_breakout_control.set(caps.breakout_control);
+        self.can_breakout_duration.set(caps.breakout_duration);
+        self.can_breakout_free_join.set(caps.breakout_free_join);
         self.meeting
             .breakout_controls_box
             .set_visible(caps.breakout_control);
+        self.meeting
+            .breakout_duration_row
+            .set_visible(caps.breakout_control && caps.breakout_duration);
+        self.meeting
+            .breakout_free_join_check
+            .set_visible(caps.breakout_control && caps.breakout_free_join);
+        let rooms_empty = self.active_breakout_rooms.borrow().is_empty();
+        self.meeting
+            .breakout_names_box
+            .set_visible(caps.breakout_control && rooms_empty);
         self.meeting.polls_dock_btn.set_visible(caps.polls);
         self.meeting
             .poll_controls_box
@@ -431,6 +448,14 @@ impl AppContext {
         self.can_assign_presenter.set(false);
         self.can_whiteboard_draw.set(false);
         self.can_breakout_control.set(false);
+        self.can_breakout_duration.set(false);
+        self.can_breakout_free_join.set(false);
+        self.meeting.breakout_duration_row.set_visible(false);
+        self.meeting.breakout_free_join_check.set_visible(false);
+        self.meeting.breakout_free_join_check.set_active(true);
+        self.meeting.breakout_names_box.set_visible(false);
+        self.meeting.breakout_template_name_entry.set_text("");
+        self.breakout_room_names.borrow_mut().clear();
         self.can_screenshare.set(true);
         *self.main_session_scope.borrow_mut() = None;
         sync_chat_recipient_dropdown(

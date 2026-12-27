@@ -248,5 +248,14 @@
   "breakouts.unassigned": "Nieprzypisany",
   "breakouts.main_room": "Pokój główny",
   "breakouts.no_attendees": "Brak innych uczestników",
-  "breakouts.room_n": "Pokój {n}"
+  "breakouts.room_n": "Pokój {n}",
+  "breakouts.template_custom": "Własne pokoje",
+  "breakouts.template_select_tooltip": "Wczytaj zapisany szablon pokoi",
+  "breakouts.template_delete_tooltip": "Usuń wybrany szablon",
+  "breakouts.template_name_placeholder": "Nazwa szablonu…",
+  "breakouts.template_save": "Zapisz",
+  "breakouts.template_saved": "Zapisano szablon „{name}”",
+  "breakouts.duration_label": "Czas trwania (min):",
+  "breakouts.free_join": "Pozwól uczestnikom wybrać pokój",
+  "breakouts.room_names_heading": "Nazwy pokoi"
 }

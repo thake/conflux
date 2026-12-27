@@ -248,5 +248,14 @@
   "breakouts.unassigned": "Non assegnato",
   "breakouts.main_room": "Stanza principale",
   "breakouts.no_attendees": "Nessun altro partecipante",
-  "breakouts.room_n": "Stanza {n}"
+  "breakouts.room_n": "Stanza {n}",
+  "breakouts.template_custom": "Stanze personalizzate",
+  "breakouts.template_select_tooltip": "Carica un modello di stanze salvato",
+  "breakouts.template_delete_tooltip": "Elimina il modello selezionato",
+  "breakouts.template_name_placeholder": "Nome modello…",
+  "breakouts.template_save": "Salva",
+  "breakouts.template_saved": "Modello «{name}» salvato",
+  "breakouts.duration_label": "Durata (min):",
+  "breakouts.free_join": "Consenti ai partecipanti di scegliere la stanza",
+  "breakouts.room_names_heading": "Nomi delle stanze"
 }

@@ -491,8 +491,10 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     }
     {
         let media_br = Rc::clone(&media);
+        let dur_sync = ctx.meeting.breakout_duration_spin.clone();
         settings_br_duration_spin.connect_value_changed(move |s| {
             let val = s.value_as_int().clamp(1, 180) as u32;
+            dur_sync.set_value(f64::from(val));
             let mut m = media_br.borrow_mut();
             m.settings.breakout_default_minutes = val;
             if m.persist_settings {

@@ -148,10 +148,16 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
             );
             return;
         }
+        let names_snap = ctx.breakout_room_names.borrow().clone();
         let mut labels = Vec::with_capacity(room_count as usize + 1);
         labels.push(tr("breakouts.unassigned"));
         for seq in 1..=room_count {
-            labels.push(tr_fmt("breakouts.room_n", &[("n", &seq.to_string())]));
+            let fallback = tr_fmt("breakouts.room_n", &[("n", &seq.to_string())]);
+            labels.push(super::breakout_templates::display_room_label(
+                seq,
+                &names_snap,
+                &fallback,
+            ));
         }
         let str_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         for (uid, dname) in roster {

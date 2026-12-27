@@ -41,6 +41,8 @@ pub fn jitsi_capabilities(is_moderator: bool) -> Capabilities {
         typing_indicator: false,
         breakout_rooms: true,
         breakout_control: is_moderator,
+        breakout_duration: false,
+        breakout_free_join: false,
         presentation_view: false,
         whiteboard_draw: false,
         raise_hand: true,
@@ -186,14 +188,16 @@ impl BreakoutController for JitsiBreakoutAdapter {
     }
 
     async fn create_rooms(&self, req: CreateBreakoutRoomsRequest) -> CoreResult<()> {
-        let count = req.room_count.clamp(1, 20);
+        let count = req.room_count.clamp(1, 24);
         let mut requested_names = Vec::with_capacity(count as usize);
         let mut rx = (!req.assignments.is_empty()).then(|| self.client.subscribe());
         for i in 0..count {
             let name = req
                 .room_names
                 .get(i as usize)
-                .cloned()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
                 .unwrap_or_else(|| format!("Breakout Room {}", i + 1));
             self.client
                 .create_breakout_room(&name)

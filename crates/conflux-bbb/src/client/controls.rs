@@ -506,10 +506,13 @@ impl BbbClient {
         };
         let rooms: Vec<Value> = (1..=req.room_count.max(1))
             .map(|seq| {
-                let short_name = req
+                let custom_name = req
                     .room_names
                     .get((seq - 1) as usize)
-                    .cloned()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty());
+                let short_name = custom_name
+                    .map(str::to_string)
                     .unwrap_or_else(|| format!("Room {seq}"));
                 let users: Vec<String> = req
                     .assignments
@@ -521,7 +524,7 @@ impl BbbClient {
                     "name": short_name,
                     "shortName": short_name,
                     "sequence": seq,
-                    "isDefaultName": req.room_names.is_empty(),
+                    "isDefaultName": custom_name.is_none(),
                     "freeJoin": req.free_join,
                     "users": users,
                     "captureNotesFilename": format!("Room_{seq}_Notes"),

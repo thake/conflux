@@ -330,11 +330,21 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     {
                         first_deadline = deadline;
                     }
-                    let rem = rem_secs
-                        .map(|s| format!("{} left", format_breakout_countdown(u64::from(s))))
-                        .unwrap_or_else(|| format!("{}m", room.duration_secs / 60));
+                    let meta_text = match rem_secs {
+                        Some(s) => format!(
+                            "{} participants · {} left",
+                            room.participants.len(),
+                            format_breakout_countdown(u64::from(s))
+                        ),
+                        None if room.duration_secs > 0 => format!(
+                            "{} participants · {}m",
+                            room.participants.len(),
+                            room.duration_secs / 60
+                        ),
+                        None => format!("{} participants", room.participants.len()),
+                    };
                     let meta = Label::builder()
-                        .label(format!("{} participants · {rem}", room.participants.len()))
+                        .label(meta_text)
                         .xalign(0.0)
                         .css_classes(["dim-label", "chat-time"])
                         .build();
@@ -437,6 +447,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     m.breakout_active_deadline = first_deadline;
                 }
             }
+            super::super::breakout_templates::rebuild_breakout_room_name_rows(ctx);
             super::super::breakout_assign::rebuild_breakout_assignment_panel(ctx);
         }
         ConferenceEvent::BreakoutRoomMoveRequested {
@@ -580,6 +591,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
         }
         ConferenceEvent::CapabilitiesChanged(caps) => {
             ctx.apply_capabilities(&caps, false);
+            super::super::breakout_templates::rebuild_breakout_room_name_rows(ctx);
             super::super::breakout_assign::rebuild_breakout_assignment_panel(ctx);
         }
         _ => {}

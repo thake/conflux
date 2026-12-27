@@ -248,5 +248,14 @@
   "breakouts.unassigned": "Nicht zugewiesen",
   "breakouts.main_room": "Hauptraum",
   "breakouts.no_attendees": "Noch keine weiteren Teilnehmer",
-  "breakouts.room_n": "Raum {n}"
+  "breakouts.room_n": "Raum {n}",
+  "breakouts.template_custom": "Benutzerdefinierte Räume",
+  "breakouts.template_select_tooltip": "Gespeicherte Breakout-Vorlage laden",
+  "breakouts.template_delete_tooltip": "Ausgewählte Vorlage löschen",
+  "breakouts.template_name_placeholder": "Vorlagenname…",
+  "breakouts.template_save": "Speichern",
+  "breakouts.template_saved": "Breakout-Vorlage „{name}“ gespeichert",
+  "breakouts.duration_label": "Dauer (Min.):",
+  "breakouts.free_join": "Teilnehmende dürfen Raum wählen",
+  "breakouts.room_names_heading": "Raumnamen"
 }

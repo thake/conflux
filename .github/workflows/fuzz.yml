@@ -45,13 +45,18 @@ jobs:
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev
 
-      - name: Install Rust nightly toolchain
+      - name: Install Rust stable & nightly toolchains
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Install nightly toolchain for libFuzzer
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # nightly
         with:
           toolchain: nightly
 
-      - name: Install pinned cargo-fuzz
-        run: cargo install cargo-fuzz --version 0.13.1 --locked
+      - name: Install pinned cargo-fuzz (built on stable)
+        run: cargo +stable install cargo-fuzz --version 0.13.1
 
       - name: Run libFuzzer target (${{ matrix.target }})
         run: |

@@ -48,6 +48,8 @@ pub fn cms_capabilities(is_moderator: bool) -> Capabilities {
         typing_indicator: false,
         breakout_rooms: false,
         breakout_control: false,
+        breakout_duration: false,
+        breakout_free_join: false,
         presentation_view: false,
         whiteboard_draw: false,
         raise_hand: true,

@@ -21,6 +21,7 @@ mod rounds_21_22;
 mod rounds_24_28;
 mod rounds_26_28;
 mod rounds_29;
+mod rounds_30;
 mod rounds_3_5;
 mod rounds_6_9;
 
@@ -38,6 +39,7 @@ pub(crate) fn spawn_ux_regression_test(h: TestHarnessHandles) {
         rounds_24_28::run_rounds_24_28(&h, &mut failures, &mut ran_cases).await;
         rounds_26_28::run_rounds_26_28(&h, &mut failures, &mut ran_cases).await;
         rounds_29::run_rounds_29(&h, &mut failures, &mut ran_cases).await;
+        rounds_30::run_rounds_30(&h, &mut failures, &mut ran_cases).await;
         if failures.is_empty() {
             info!(
                 ran_cases,

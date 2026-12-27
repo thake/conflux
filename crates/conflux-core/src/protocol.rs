@@ -52,6 +52,10 @@ pub struct Capabilities {
     pub typing_indicator: bool,
     pub breakout_rooms: bool,
     pub breakout_control: bool,
+    #[serde(default)]
+    pub breakout_duration: bool,
+    #[serde(default)]
+    pub breakout_free_join: bool,
     pub presentation_view: bool,
     pub whiteboard_draw: bool,
     pub raise_hand: bool,

@@ -248,5 +248,14 @@
   "breakouts.unassigned": "Non attribué",
   "breakouts.main_room": "Salle principale",
   "breakouts.no_attendees": "Aucun autre participant pour l'instant",
-  "breakouts.room_n": "Salle {n}"
+  "breakouts.room_n": "Salle {n}",
+  "breakouts.template_custom": "Salles personnalisées",
+  "breakouts.template_select_tooltip": "Charger un modèle de salles enregistré",
+  "breakouts.template_delete_tooltip": "Supprimer le modèle sélectionné",
+  "breakouts.template_name_placeholder": "Nom du modèle…",
+  "breakouts.template_save": "Enregistrer",
+  "breakouts.template_saved": "Modèle « {name} » enregistré",
+  "breakouts.duration_label": "Durée (min) :",
+  "breakouts.free_join": "Autoriser le choix de la salle",
+  "breakouts.room_names_heading": "Noms des salles"
 }

@@ -1,4 +1,5 @@
 mod breakout_assign;
+mod breakout_templates;
 mod breakouts;
 mod conference_events;
 mod context;
@@ -263,6 +264,9 @@ pub fn build_ui(
         breakout_plan: Rc::new(RefCell::new(
             breakout_assign::BreakoutAssignmentPlan::default(),
         )),
+        breakout_room_names: Rc::new(RefCell::new(Vec::new())),
+        breakout_template_ids: Rc::new(RefCell::new(Vec::new())),
+        programmatic_breakout_tpl: Rc::new(Cell::new(false)),
         active_polls: Arc::new(Mutex::new(None)),
         current_poll_id: Rc::new(RefCell::new(None)),
         chat_recipients: Rc::new(RefCell::new(vec![(None, tr("chat.everyone"))])),
@@ -270,6 +274,8 @@ pub fn build_ui(
         can_assign_presenter: Rc::new(Cell::new(false)),
         can_whiteboard_draw: Rc::new(Cell::new(false)),
         can_breakout_control: Rc::new(Cell::new(false)),
+        can_breakout_duration: Rc::new(Cell::new(false)),
+        can_breakout_free_join: Rc::new(Cell::new(false)),
         can_screenshare: Rc::new(Cell::new(true)),
         main_session_scope: Rc::new(RefCell::new(None)),
         active_slide_for_draw: Rc::new(RefCell::new(None)),
@@ -300,6 +306,7 @@ pub fn build_ui(
     polling::spawn_polling_timers(&ctx, snapshot_dir.is_some());
     prejoin_wiring::wire_prejoin(&ctx);
     layout_shortcuts::wire_layout_and_shortcuts(&ctx);
+    breakout_templates::wire_breakout_templates_and_options(&ctx);
     meeting_controls::wire_meeting_controls(&ctx);
     session_actions::wire_session_actions(&ctx);
 
@@ -349,6 +356,7 @@ pub fn build_ui(
                     }
                     UiMsg::CapabilitiesUpdated(caps) => {
                         ctx.apply_capabilities(&caps, true);
+                        breakout_templates::rebuild_breakout_room_name_rows(&ctx);
                         breakout_assign::rebuild_breakout_assignment_panel(&ctx);
                     }
                     UiMsg::ProtocolBadge(text) => {

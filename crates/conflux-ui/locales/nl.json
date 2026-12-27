@@ -248,5 +248,14 @@
   "breakouts.unassigned": "Niet toegewezen",
   "breakouts.main_room": "Hoofdruimte",
   "breakouts.no_attendees": "Nog geen andere deelnemers",
-  "breakouts.room_n": "Ruimte {n}"
+  "breakouts.room_n": "Ruimte {n}",
+  "breakouts.template_custom": "Aangepaste ruimtes",
+  "breakouts.template_select_tooltip": "Opgeslagen breakout-sjabloon laden",
+  "breakouts.template_delete_tooltip": "Geselecteerd sjabloon verwijderen",
+  "breakouts.template_name_placeholder": "Sjabloonnaam…",
+  "breakouts.template_save": "Opslaan",
+  "breakouts.template_saved": "Sjabloon \"{name}\" opgeslagen",
+  "breakouts.duration_label": "Duur (min):",
+  "breakouts.free_join": "Deelnemers zelf ruimte laten kiezen",
+  "breakouts.room_names_heading": "Ruimtenamen"
 }

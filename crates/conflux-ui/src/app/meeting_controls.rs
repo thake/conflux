@@ -225,6 +225,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         let ctx_spin = Rc::downgrade(ctx);
         breakout_room_count_spin.connect_value_changed(move |_| {
             if let Some(c) = ctx_spin.upgrade() {
+                super::breakout_templates::rebuild_breakout_room_name_rows(&c);
                 super::breakout_assign::rebuild_breakout_assignment_panel(&c);
             }
         });
@@ -257,34 +258,36 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
     {
         let br_slot = Arc::clone(&active_breakouts);
         let count_spin = breakout_room_count_spin.clone();
-        let media_br = Rc::clone(&media);
+        let dur_spin = ctx.meeting.breakout_duration_spin.clone();
+        let free_join_chk = ctx.meeting.breakout_free_join_check.clone();
+        let can_dur = Rc::clone(&ctx.can_breakout_duration);
+        let can_fj = Rc::clone(&ctx.can_breakout_free_join);
+        let names_br = Rc::clone(&ctx.breakout_room_names);
         let plan_br = Rc::clone(&ctx.breakout_plan);
         let rt_c = Arc::clone(&rt);
         let tx_err = ui_tx.clone();
         let sgen_bc = Arc::clone(&session_gen);
         breakout_create_btn.connect_clicked(move |_| {
             let room_count = count_spin.value_as_int().clamp(1, 24) as u32;
-            let duration_minutes = media_br
-                .borrow()
-                .settings
-                .breakout_default_minutes
-                .clamp(1, 180);
+            let duration_minutes = dur_spin.value_as_int().clamp(1, 180) as u32;
+            let free_join = free_join_chk.is_active();
+            let draft_names = names_br.borrow().clone();
             let assignments = plan_br.borrow().to_request_assignments(room_count);
+            let req = super::breakout_templates::build_create_breakout_request(
+                room_count,
+                &draft_names,
+                duration_minutes,
+                free_join,
+                can_dur.get(),
+                can_fj.get(),
+                assignments,
+            );
             let br_slot = Arc::clone(&br_slot);
             let tx_err = tx_err.clone();
             let sgen = sgen_bc.load(std::sync::atomic::Ordering::SeqCst);
             rt_c.spawn(async move {
                 if let Some(ctrl) = br_slot.lock().await.clone()
-                    && let Err(e) = ctrl
-                        .create_rooms(CreateBreakoutRoomsRequest {
-                            room_count,
-                            duration_minutes,
-                            free_join: true,
-                            record: false,
-                            room_names: Vec::new(),
-                            assignments,
-                        })
-                        .await
+                    && let Err(e) = ctrl.create_rooms(req).await
                 {
                     error!(error = %e, "Failed to create breakout rooms");
                     let _ = tx_err
