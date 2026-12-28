@@ -276,5 +276,20 @@
   "breakouts.err_leave": "Error al salir de la sala de grupo: {err}",
   "breakouts.err_join": "Error al unirse a la sala de grupo: {err}",
   "breakouts.err_extend": "Error al ampliar las salas de grupo: {err}",
-  "breakouts.err_move": "Error al mover asistente: {err}"
+  "breakouts.err_move": "Error al mover asistente: {err}",
+  "breakouts.clear_assign": "Limpiar",
+  "breakouts.template_duplicate_tooltip": "Duplicar la plantilla seleccionada",
+  "breakouts.template_copy_suffix": "Copia",
+  "polls.custom_options_heading": "Opciones personalizadas (opcional)",
+  "polls.option_n": "Opción {n}",
+  "polls.add_option": "+ Añadir opción",
+  "polls.start_custom": "Iniciar encuesta",
+  "polls.active_fallback": "Encuesta activa",
+  "polls.status_live": "En vivo",
+  "polls.status_published": "Resultados publicados",
+  "polls.status_ended": "Finalizada",
+  "polls.votes_count": "{n} voto(s)",
+  "polls.yes": "Sí",
+  "polls.no": "No",
+  "settings.mic_clipping_warning": "Saturación de micrófono — limitador activo (baja la ganancia)"
 }

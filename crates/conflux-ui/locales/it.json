@@ -276,5 +276,20 @@
   "breakouts.err_leave": "Impossibile uscire dalla stanza: {err}",
   "breakouts.err_join": "Impossibile accedere alla stanza: {err}",
   "breakouts.err_extend": "Impossibile prolungare le stanze: {err}",
-  "breakouts.err_move": "Spostamento non riuscito: {err}"
+  "breakouts.err_move": "Spostamento non riuscito: {err}",
+  "breakouts.clear_assign": "Cancella",
+  "breakouts.template_duplicate_tooltip": "Duplica il modello selezionato",
+  "breakouts.template_copy_suffix": "Copia",
+  "polls.custom_options_heading": "Opzioni personalizzate (opzionale)",
+  "polls.option_n": "Opzione {n}",
+  "polls.add_option": "+ Aggiungi opzione",
+  "polls.start_custom": "Avvia sondaggio",
+  "polls.active_fallback": "Sondaggio attivo",
+  "polls.status_live": "In corso",
+  "polls.status_published": "Risultati pubblicati",
+  "polls.status_ended": "Terminato",
+  "polls.votes_count": "{n} voto/i",
+  "polls.yes": "Sì",
+  "polls.no": "No",
+  "settings.mic_clipping_warning": "Microfono in distorsione — limitatore attivo (abbassa il guadagno)"
 }

@@ -84,6 +84,7 @@ pub(crate) struct SnapshotWidgets {
     pub(crate) breakout_template_dropdown: DropDown,
     pub(crate) breakout_template_name_entry: Entry,
     pub(crate) breakout_template_save_btn: Button,
+    pub(crate) breakout_template_duplicate_btn: Button,
     pub(crate) breakout_template_delete_btn: Button,
     pub(crate) breakout_room_count_spin: gtk4::SpinButton,
     pub(crate) breakout_duration_row: GtkBox,
@@ -95,6 +96,7 @@ pub(crate) struct SnapshotWidgets {
     pub(crate) breakout_assign_box: GtkBox,
     pub(crate) breakout_assign_title: Label,
     pub(crate) breakout_auto_assign_btn: Button,
+    pub(crate) breakout_clear_assign_btn: Button,
     pub(crate) breakout_assign_list: ListBox,
     pub(crate) breakout_active_banner: GtkBox,
     pub(crate) breakout_active_label: Label,
@@ -621,6 +623,7 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
                 "🎯 Weekly Retro (4)",
             ])));
         w.breakout_template_dropdown.set_selected(1);
+        w.breakout_template_duplicate_btn.set_sensitive(true);
         w.breakout_template_delete_btn.set_sensitive(true);
         w.breakout_template_name_entry
             .set_text("🚀 Sprint Workshop");
@@ -660,6 +663,8 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
         w.breakout_assign_title
             .set_text(&tr("breakouts.assign_heading"));
         w.breakout_auto_assign_btn.set_visible(true);
+        w.breakout_clear_assign_btn.set_visible(true);
+        w.breakout_clear_assign_btn.set_sensitive(true);
         while let Some(child) = w.breakout_assign_list.first_child() {
             w.breakout_assign_list.remove(&child);
         }

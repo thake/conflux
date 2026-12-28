@@ -356,3 +356,58 @@ async fn livekit_ws_upgrade_uses_browser_headers_and_js_sdk_params_and_audio_fea
     client.leave().await.unwrap();
     server.shutdown();
 }
+
+#[tokio::test]
+async fn livekit_add_track_with_simulcast_codec_declares_vp9_spatial_layers() {
+    let server = crate::start_livekit_mock_server(
+        "127.0.0.1:0".parse().unwrap(),
+        crate::LiveKitMockConfig::default(),
+    )
+    .await
+    .expect("start mock LiveKit server");
+    let (client, _info) = LiveKitClient::connect(&server.ws_url(), "tok-vp9")
+        .await
+        .expect("connect mock LiveKit");
+
+    let layers = vec![
+        LiveKitSimulcastLayer {
+            rid: "q".into(),
+            width: 320,
+            height: 180,
+            bitrate: 150_000,
+        },
+        LiveKitSimulcastLayer {
+            rid: "h".into(),
+            width: 640,
+            height: 360,
+            bitrate: 500_000,
+        },
+        LiveKitSimulcastLayer {
+            rid: "f".into(),
+            width: 1280,
+            height: 720,
+            bitrate: 1_700_000,
+        },
+    ];
+    client
+        .add_track_with_simulcast_codec(
+            "cam-vp9-cid",
+            "camera",
+            LiveKitTrackKind::Video,
+            LiveKitTrackSource::Camera,
+            1280,
+            720,
+            &layers,
+            "vp9",
+        )
+        .await
+        .expect("add_track vp9 simulcast");
+
+    let tracks = server.recorded_add_tracks().await;
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].layer_count, 3);
+    assert_eq!(tracks[0].simulcast_codecs, vec!["vp9".to_string()]);
+
+    client.leave().await.unwrap();
+    server.shutdown();
+}

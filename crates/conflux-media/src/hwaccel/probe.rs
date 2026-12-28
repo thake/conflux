@@ -23,7 +23,7 @@ pub(super) const H264_HW_DECODERS: &[&str] = &[
     "qsvh264dec",
 ];
 
-pub(super) const VP8_HW_ENCODERS: &[&str] = &["vavp8enc", "vaapivp8enc"];
+pub(super) const VP8_HW_ENCODERS: &[&str] = &["vavp8enc", "vaapivp8enc", "nvvp8enc"];
 pub(super) const VP8_HW_DECODERS: &[&str] = &[
     "vavp8dec",
     "nvvp8dec",
@@ -33,7 +33,7 @@ pub(super) const VP8_HW_DECODERS: &[&str] = &[
     "d3d11vp8dec",
 ];
 
-pub(super) const VP9_HW_ENCODERS: &[&str] = &["vavp9enc", "vaapivp9enc", "qsvvp9enc"];
+pub(super) const VP9_HW_ENCODERS: &[&str] = &["vavp9enc", "vaapivp9enc", "qsvvp9enc", "nvvp9enc"];
 pub(super) const VP9_HW_DECODERS: &[&str] = &[
     "vavp9dec",
     "nvvp9dec",
@@ -44,6 +44,8 @@ pub(super) const VP9_HW_DECODERS: &[&str] = &[
     "qsvvp9dec",
 ];
 
+pub(super) const AV1_HW_ENCODERS: &[&str] =
+    &["vaav1enc", "nvav1enc", "qsvav1enc", "vtenc_av1", "mfav1enc"];
 pub(super) const AV1_HW_DECODERS: &[&str] = &["vaav1dec", "nvav1dec", "d3d11av1dec", "qsvav1dec"];
 
 pub(super) fn run_live_hardware_probe() -> HwAccelCapabilities {
@@ -85,8 +87,14 @@ pub(super) fn run_live_hardware_probe() -> HwAccelCapabilities {
             break;
         }
     }
+    for &name in AV1_HW_ENCODERS {
+        if probe_encoder_element(name, VideoCodec::Av1) {
+            caps.av1_enc = Some(name.to_string());
+            break;
+        }
+    }
     for &name in AV1_HW_DECODERS {
-        if probe_decoder_element(name, VideoCodec::Av1, None) {
+        if probe_decoder_element(name, VideoCodec::Av1, caps.av1_enc.as_deref()) {
             caps.av1_dec = Some(name.to_string());
             break;
         }
@@ -198,7 +206,13 @@ pub(super) fn probe_decoder_element(
         VideoCodec::Vp9 => hw_enc_hint
             .filter(|n| gst::ElementFactory::find(n).is_some())
             .or_else(|| gst::ElementFactory::find("vp9enc").map(|_| "vp9enc")),
-        VideoCodec::Av1 => None,
+        VideoCodec::Av1 => hw_enc_hint
+            .filter(|n| gst::ElementFactory::find(n).is_some())
+            .or_else(|| {
+                ["av1enc", "svtav1enc"]
+                    .into_iter()
+                    .find(|n| gst::ElementFactory::find(n).is_some())
+            }),
     };
 
     let Some(enc_name) = feeder_name else {

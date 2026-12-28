@@ -483,3 +483,48 @@ async fn webrtc_av1_encoder_and_sdp_negotiation_work() {
     );
     drop(sender);
 }
+
+#[tokio::test]
+async fn webrtc_vp9_three_layer_simulcast_with_l1t3_temporal_svc_encodes_all_spatial_layers() {
+    let _ = crate::init();
+    let (tx, mut rx) = mpsc::channel(128);
+    let specs = crate::SimulcastLayerSpec::default_webcam_layers(1280, 720, 15);
+    assert_eq!(
+        specs.len(),
+        3,
+        "720p ladder must have 3 spatial layers (q/h/f)"
+    );
+
+    let sender = crate::WebRtcVideoSender::start_with_simulcast(
+        crate::VideoSource::TestPattern,
+        tx,
+        WebRtcMediaKind::Video,
+        VideoCodec::Vp9,
+        &specs,
+        None,
+        None,
+        1280,
+        720,
+        15,
+    )
+    .expect("start 3-layer VP9 simulcast + L1T3 sender");
+    assert_eq!(sender.codec(), VideoCodec::Vp9);
+    assert_eq!(sender.simulcast_layer_specs().len(), 3);
+
+    let mut seen_rids = std::collections::HashSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline && seen_rids.len() < 3 {
+        if let Ok(Some(sample)) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await
+            && sample.codec == Some(VideoCodec::Vp9)
+            && !sample.data.is_empty()
+            && let Some(rid) = sample.rid
+        {
+            seen_rids.insert(rid);
+        }
+    }
+    assert!(
+        seen_rids.contains("q") && seen_rids.contains("h") && seen_rids.contains("f"),
+        "VP9 3-layer simulcast + L1T3 must emit frames for all 3 spatial RIDs (q/h/f), saw {seen_rids:?}"
+    );
+    drop(sender);
+}

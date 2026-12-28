@@ -70,9 +70,19 @@ impl LiveKitSession {
         };
         let simulcast_rids: Vec<String> = lk_sim_layers.iter().map(|l| l.rid.clone()).collect();
 
+        let sim_policy =
+            conflux_media::env_video_codec_policy().unwrap_or(WebRtcVideoCodecPolicy::PreferVp8);
+        let sim_codec_name = match sim_policy {
+            WebRtcVideoCodecPolicy::PreferVp9 => "vp9",
+            WebRtcVideoCodecPolicy::PreferH264 => "h264",
+            WebRtcVideoCodecPolicy::PreferAv1 if conflux_media::has_av1_support() => "av1",
+            WebRtcVideoCodecPolicy::PreferAv1 => "vp9",
+            _ => "vp8",
+        };
+
         let video_track = self
             .client
-            .add_track_with_simulcast(
+            .add_track_with_simulcast_codec(
                 &video_cid,
                 video_stream_name,
                 LiveKitTrackKind::Video,
@@ -80,6 +90,7 @@ impl LiveKitSession {
                 width,
                 height,
                 &lk_sim_layers,
+                sim_codec_name,
             )
             .await
             .map_err(|e| CoreError::Media(e.to_string()))?;
@@ -108,10 +119,10 @@ impl LiveKitSession {
             video_stream_id: Some(av_stream_id),
             video_track_id: Some(video_cid.clone()),
             opus_vp8_only: false,
-            // Match `AddTrackRequest`'s `SimulcastCodec { codec: "vp8" }` declaration so
-            // `str0m` never advertises VP8 while transmitting H.264 RTP packets on the wire.
+            // Match `AddTrackRequest`'s `SimulcastCodec { codec }` declaration (`vp8`, `vp9`,
+            // `h264`, or `av1`) so SDP and LiveKit signaling agree on the active simulcast codec.
             video_codec_policy: if want_simulcast {
-                WebRtcVideoCodecPolicy::PreferVp8
+                sim_policy
             } else {
                 WebRtcVideoCodecPolicy::Auto
             },

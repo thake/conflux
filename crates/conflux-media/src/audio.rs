@@ -83,6 +83,7 @@ impl Drop for AudioPipeline {
 pub struct MicLevelMonitor {
     pipeline: gst::Pipeline,
     level_bits: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    dsp_stats: std::sync::Arc<crate::audio_dsp::AudioDspStats>,
 }
 
 impl MicLevelMonitor {
@@ -146,13 +147,14 @@ impl MicLevelMonitor {
         gst::Element::link_many([&src, &q_cap, &convert, &resample, &capsfilter, &sink])
             .map_err(|e| MediaError::Pipeline(e.to_string()))?;
 
+        let dsp_stats = std::sync::Arc::new(crate::audio_dsp::AudioDspStats::default());
+        let track_raw_clip = audio_dsp.is_none();
         if let Some(dsp_cfg) = audio_dsp {
-            let stats = std::sync::Arc::new(crate::audio_dsp::AudioDspStats::default());
             let skip_external = crate::audio_dsp::is_external_processed_audio_source(mic_target);
             crate::audio_dsp::attach_s16le_mono_48k_denoiser_probe(
                 &capsfilter,
                 dsp_cfg,
-                stats,
+                std::sync::Arc::clone(&dsp_stats),
                 None,
                 skip_external,
             );
@@ -160,6 +162,7 @@ impl MicLevelMonitor {
 
         let level_bits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let slot = std::sync::Arc::clone(&level_bits);
+        let stats_sink = std::sync::Arc::clone(&dsp_stats);
         if let Some(pad) = sink.static_pad("sink") {
             pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 if let Some(gst::PadProbeData::Buffer(buf)) = &info.data
@@ -169,9 +172,33 @@ impl MicLevelMonitor {
                     let samples = bytes.len() / 2;
                     if samples > 0 {
                         let mut sum_sq: u64 = 0;
+                        let mut peak: i32 = 0;
                         for chunk in bytes.as_chunks::<2>().0 {
-                            let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i64;
-                            sum_sq += (s * s) as u64;
+                            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+                            let si = i32::from(s);
+                            let mag = si.abs();
+                            if mag > peak {
+                                peak = mag;
+                            }
+                            sum_sq += (si as i64 * si as i64) as u64;
+                        }
+                        if track_raw_clip {
+                            let permille = ((peak as u64 * 1000) / 32_768).min(1000) as u32;
+                            stats_sink
+                                .input_peak_permille
+                                .store(permille, std::sync::atomic::Ordering::Relaxed);
+                            if peak >= crate::audio_dsp::MIC_CLIP_THRESHOLD_I16 {
+                                stats_sink
+                                    .clipped_frames
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                stats_sink
+                                    .last_clip_unix_ms
+                                    .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                         let rms = ((sum_sq as f64) / (samples as f64)).sqrt();
                         let norm = ((rms / 8000.0).clamp(0.0, 1.0)) as f32;
@@ -189,6 +216,7 @@ impl MicLevelMonitor {
         Ok(Self {
             pipeline,
             level_bits,
+            dsp_stats,
         })
     }
 
@@ -197,6 +225,16 @@ impl MicLevelMonitor {
         f64::from(f32::from_bits(
             self.level_bits.load(std::sync::atomic::Ordering::Relaxed),
         ))
+    }
+
+    /// Returns `true` if raw microphone input clipped within the last `window_ms` milliseconds.
+    pub fn is_clipping_recently(&self, window_ms: u64) -> bool {
+        self.dsp_stats.is_clipping_recently(window_ms)
+    }
+
+    /// Live DSP/peak/clipping telemetry for this microphone monitor.
+    pub fn dsp_stats(&self) -> std::sync::Arc<crate::audio_dsp::AudioDspStats> {
+        std::sync::Arc::clone(&self.dsp_stats)
     }
 }
 

@@ -61,6 +61,10 @@ impl BreakoutAssignmentPlan {
         self.assignments.clear();
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.assignments.is_empty()
+    }
+
     /// Builds deterministically sorted `(1_based_room_seq, user_id)` tuples for
     /// [`conflux_core::CreateBreakoutRoomsRequest::assignments`].
     pub(crate) fn to_request_assignments(&self, room_count: u32) -> Vec<(u32, String)> {
@@ -222,6 +226,12 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
         ctx.meeting
             .breakout_auto_assign_btn
             .set_visible(!roster.is_empty());
+        ctx.meeting
+            .breakout_clear_assign_btn
+            .set_visible(!roster.is_empty());
+        ctx.meeting
+            .breakout_clear_assign_btn
+            .set_sensitive(!ctx.breakout_plan.borrow().is_empty());
         if roster.is_empty() {
             list.append(
                 &Label::builder()
@@ -253,12 +263,17 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
             let cur_idx = ctx.breakout_plan.borrow().get(&uid).unwrap_or(0);
             dd.set_selected(cur_idx.min(room_count));
             let plan_w = Rc::downgrade(&ctx.breakout_plan);
+            let clear_btn_w = ctx.meeting.breakout_clear_assign_btn.downgrade();
             let uid_c = uid.clone();
             dd.connect_selected_notify(move |d| {
                 if let Some(plan_rc) = plan_w.upgrade() {
                     let sel = d.selected();
                     let target = (sel > 0).then_some(sel);
-                    plan_rc.borrow_mut().set(&uid_c, target);
+                    let mut p = plan_rc.borrow_mut();
+                    p.set(&uid_c, target);
+                    if let Some(btn) = clear_btn_w.upgrade() {
+                        btn.set_sensitive(!p.is_empty());
+                    }
                 }
             });
             row.append(&name_lbl);
@@ -270,6 +285,7 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
             .breakout_assign_title
             .set_text(&tr("breakouts.move_heading"));
         ctx.meeting.breakout_auto_assign_btn.set_visible(false);
+        ctx.meeting.breakout_clear_assign_btn.set_visible(false);
         if roster.is_empty() {
             list.append(
                 &Label::builder()

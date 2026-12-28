@@ -86,6 +86,7 @@ pub struct RecordedAddTrack {
     pub disable_dtx: bool,
     pub audio_features: Vec<i32>,
     pub layer_count: usize,
+    pub simulcast_codecs: Vec<String>,
     pub stream: String,
 }
 
@@ -426,6 +427,11 @@ async fn handle_livekit_socket(socket: WebSocket, shared: Arc<MockShared>, conn_
                         disable_dtx: add.disable_dtx,
                         audio_features: add.audio_features.clone(),
                         layer_count: add.layers.len(),
+                        simulcast_codecs: add
+                            .simulcast_codecs
+                            .iter()
+                            .map(|c| c.codec.clone())
+                            .collect(),
                         stream: add.stream.clone(),
                     });
                 track_seq += 1;

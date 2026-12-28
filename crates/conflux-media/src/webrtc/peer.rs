@@ -83,6 +83,19 @@ async fn gather_srflx_candidate(
     None
 }
 
+/// Parses optional `CONFLUX_VIDEO_CODEC` override (`vp9` / `vp9-svc` / `av1` / `h264` / `vp8`).
+pub fn env_video_codec_policy() -> Option<WebRtcVideoCodecPolicy> {
+    std::env::var("CONFLUX_VIDEO_CODEC").ok().and_then(|v| {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "vp9" | "vp9-svc" => Some(WebRtcVideoCodecPolicy::PreferVp9),
+            "av1" => Some(WebRtcVideoCodecPolicy::PreferAv1),
+            "h264" => Some(WebRtcVideoCodecPolicy::PreferH264),
+            "vp8" => Some(WebRtcVideoCodecPolicy::PreferVp8),
+            _ => None,
+        }
+    })
+}
+
 impl WebRtcPeer {
     /// Creates an offering WebRTC peer and generates its initial SDP offer.
     pub async fn new_offerer(cfg: WebRtcSessionConfig) -> Result<(Self, String)> {
@@ -110,15 +123,7 @@ impl WebRtcPeer {
                     .saturating_add(quality.config().audio_reserve_bps),
             ))));
         }
-        let env_codec_policy = std::env::var("CONFLUX_VIDEO_CODEC").ok().and_then(|v| {
-            match v.trim().to_ascii_lowercase().as_str() {
-                "vp9" | "vp9-svc" => Some(WebRtcVideoCodecPolicy::PreferVp9),
-                "av1" => Some(WebRtcVideoCodecPolicy::PreferAv1),
-                "h264" => Some(WebRtcVideoCodecPolicy::PreferH264),
-                "vp8" => Some(WebRtcVideoCodecPolicy::PreferVp8),
-                _ => None,
-            }
-        });
+        let env_codec_policy = env_video_codec_policy();
         let (prefer_h264, av1_ok) = tokio::task::spawn_blocking(|| {
             (
                 hwaccel::should_prefer_h264_encode(),

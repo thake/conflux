@@ -256,6 +256,17 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             });
     }
     {
+        let ctx_clr = Rc::downgrade(ctx);
+        ctx.meeting
+            .breakout_clear_assign_btn
+            .connect_clicked(move |_| {
+                if let Some(c) = ctx_clr.upgrade() {
+                    c.breakout_plan.borrow_mut().clear();
+                    super::breakout_assign::rebuild_breakout_assignment_panel(&c);
+                }
+            });
+    }
+    {
         let br_slot = Arc::clone(&active_breakouts);
         let count_spin = breakout_room_count_spin.clone();
         let dur_spin = ctx.meeting.breakout_duration_spin.clone();
@@ -507,6 +518,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
     {
         let polls_slot = Arc::clone(&active_polls);
         let entry = poll_question_entry.clone();
+        let ctx_pc = Rc::downgrade(ctx);
         let tx_pc = ui_tx.clone();
         let sgen_pc = Arc::clone(&session_gen);
         let rt_c = Arc::clone(&rt);
@@ -518,14 +530,26 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                 entry.set_text("");
                 q
             };
+            let options = if let Some(c) = ctx_pc.upgrade() {
+                let raw = super::polls_composer::collect_custom_poll_option_texts(
+                    &c.meeting.poll_custom_options_list,
+                );
+                let built = super::polls_composer::build_poll_options(
+                    &raw,
+                    &tr("polls.yes"),
+                    &tr("polls.no"),
+                );
+                super::polls_composer::reset_poll_composer_options(&c);
+                built
+            } else {
+                vec![tr("polls.yes"), tr("polls.no")]
+            };
             let polls_slot = Arc::clone(&polls_slot);
             let tx_pc = tx_pc.clone();
             let sgen = sgen_pc.load(std::sync::atomic::Ordering::SeqCst);
             rt_c.spawn(async move {
                 if let Some(ctrl) = polls_slot.lock().await.clone()
-                    && let Err(e) = ctrl
-                        .create_poll(&question, vec!["Yes".into(), "No".into()])
-                        .await
+                    && let Err(e) = ctrl.create_poll(&question, options).await
                 {
                     error!(error = %e, "Failed to start poll");
                     let _ = tx_pc

@@ -93,6 +93,7 @@ pub struct HwAccelCapabilities {
     pub vp8_dec: Option<String>,
     pub vp9_enc: Option<String>,
     pub vp9_dec: Option<String>,
+    pub av1_enc: Option<String>,
     pub av1_dec: Option<String>,
 }
 
@@ -104,6 +105,7 @@ impl HwAccelCapabilities {
             || self.vp8_dec.is_some()
             || self.vp9_enc.is_some()
             || self.vp9_dec.is_some()
+            || self.av1_enc.is_some()
             || self.av1_dec.is_some()
     }
 
@@ -116,6 +118,7 @@ impl HwAccelCapabilities {
             .or(self.vp8_dec.as_deref())
             .or(self.vp9_enc.as_deref())
             .or(self.vp9_dec.as_deref())
+            .or(self.av1_enc.as_deref())
             .or(self.av1_dec.as_deref());
         match first {
             Some(name) if name.starts_with("vaapi") => "VA-API",
@@ -154,8 +157,11 @@ impl HwAccelCapabilities {
             (false, true) => codecs.push("VP9 dec"),
             (false, false) => {}
         }
-        if self.av1_dec.is_some() {
-            codecs.push("AV1 dec");
+        match (self.av1_enc.is_some(), self.av1_dec.is_some()) {
+            (true, true) => codecs.push("AV1 enc/dec"),
+            (true, false) => codecs.push("AV1 enc"),
+            (false, true) => codecs.push("AV1 dec"),
+            (false, false) => {}
         }
         format!("{} ({})", self.backend_family(), codecs.join(", "))
     }
@@ -331,6 +337,7 @@ static EMPTY_HW_CAPS: HwAccelCapabilities = HwAccelCapabilities {
     vp8_dec: None,
     vp9_enc: None,
     vp9_dec: None,
+    av1_enc: None,
     av1_dec: None,
 };
 
@@ -377,8 +384,13 @@ pub fn should_prefer_h264_encode() -> bool {
 pub fn has_av1_support() -> bool {
     gst::ElementFactory::find("svtav1enc").is_some()
         || gst::ElementFactory::find("av1enc").is_some()
+        || gst::ElementFactory::find("vaav1enc").is_some()
+        || gst::ElementFactory::find("nvav1enc").is_some()
+        || gst::ElementFactory::find("qsvav1enc").is_some()
         || gst::ElementFactory::find("dav1ddec").is_some()
         || gst::ElementFactory::find("av1dec").is_some()
+        || gst::ElementFactory::find("vaav1dec").is_some()
+        || gst::ElementFactory::find("nvav1dec").is_some()
 }
 
 /// Returns a display summary of the active acceleration state without probing GPU drivers when
@@ -408,6 +420,7 @@ pub fn probe_capabilities() -> &'static HwAccelCapabilities {
             vp8_dec = ?caps.vp8_dec,
             vp9_enc = ?caps.vp9_enc,
             vp9_dec = ?caps.vp9_dec,
+            av1_enc = ?caps.av1_enc,
             av1_dec = ?caps.av1_dec,
             "Probed GPU hardware video acceleration capabilities"
         );

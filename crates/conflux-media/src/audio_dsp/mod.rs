@@ -2,14 +2,17 @@
 //! (SfB 2019 G.722, BBB 3.0 SFU Opus, BBB 4.0 LiveKit Opus, Standalone LiveKit Opus, and local
 //! microphone test):
 //!
-//! 1. **Acoustic Echo Cancellation (AEC3) + Auto Gain Control (AGC) + High-Pass Filter** via
-//!    GStreamer's `webrtcdsp` + `webrtcechoprobe` (with automatic skip when the user selects an
-//!    already-processed PipeWire virtual source like EasyEffects or `module-echo-cancel`).
-//! 2. **AI Noise Suppression** at 48 kHz mono `S16LE` (before protocol-specific encoding):
+//! 1. **Acoustic Echo Cancellation (AEC3), Auto Gain Control (AGC, 6 dB headroom + limiter),
+//!    and High-Pass Filter** via GStreamer's `webrtcdsp` + `webrtcechoprobe` (skipping
+//!    already-processed PipeWire virtual sources like EasyEffects or `module-echo-cancel`).
+//! 2. **Smooth Tanh Soft-Limiter + Peak/Clipping Telemetry** preventing full-scale mic peaks from
+//!    triggering DeepFilterNet3 overshoot/clipping distortion while surfacing clipping warnings
+//!    to the UI.
+//! 3. **AI Noise Suppression** at 48 kHz mono `S16LE` (before protocol-specific encoding):
 //!    - **`AiStudio` (Default):** Pure-Rust **DeepFilterNet3** (`deep-filter-rt`, `tract` CPU)
 //!    - **`AiFast`:** Pure-Rust **RNNoise** (`nnnoiseless`, <1% CPU)
 //!    - **`Standard`:** Built-in WebRTC noise suppression inside `webrtcdsp`
-//!    - **`Off`:** Bit-exact passthrough
+//!    - **`Off`:** Bit-exact passthrough (with passive input peak/clipping metering)
 
 use deep_filter_rt::tract::{DfParams, DfTract, RuntimeParams};
 use gstreamer as gst;
@@ -17,13 +20,22 @@ use gstreamer::prelude::*;
 use ndarray::Array2;
 use nnnoiseless::DenoiseState;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::{info, warn};
 
 /// Fixed 10 ms frame length at 48 kHz shared by both DeepFilterNet3 and RNNoise.
 pub const DSP_SAMPLE_RATE: i32 = 48_000;
 pub const DSP_FRAME_SAMPLES: usize = 480;
+
+/// Soft-limiter knee (`-1.94 dBFS`): linear below `0.80`, smooth `tanh` saturation above.
+const SOFT_LIMIT_KNEE: f32 = 0.80;
+/// Soft-limiter asymptotic ceiling (`-0.54 dBFS`): leaves headroom for DeepFilterNet3 post-filter.
+const SOFT_LIMIT_CEILING: f32 = 0.94;
+/// Raw `i16` peak threshold (`>= 99%` full-scale) counted as hardware/OS microphone input clipping.
+pub const MIC_CLIP_THRESHOLD_I16: i32 = 32_440;
+/// Raw `i16` threshold (`> 80%` full-scale) above which the soft-knee limiter actively compresses.
+const MIC_LIMITER_KNEE_I16: i32 = 26_214;
 
 /// Selectable microphone noise suppression engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -88,7 +100,15 @@ pub fn new_shared_audio_processing(initial: AudioProcessingConfig) -> SharedAudi
     Arc::new(RwLock::new(initial))
 }
 
-/// Live atomic telemetry counters for verifying active audio DSP engines at runtime and in E2E tests.
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Live atomic telemetry counters for verifying active audio DSP engines, soft-limiter activity,
+/// and raw microphone clipping at runtime and in E2E tests.
 #[derive(Debug, Default)]
 pub struct AudioDspStats {
     pub webrtcdsp_active: AtomicBool,
@@ -96,6 +116,14 @@ pub struct AudioDspStats {
     pub df3_frames: AtomicU64,
     pub rnnoise_frames: AtomicU64,
     pub passthrough_frames: AtomicU64,
+    /// Latest raw pre-limiter peak level in permille (`0..=1000`).
+    pub input_peak_permille: AtomicU32,
+    /// Total frames where raw microphone input hit `>= MIC_CLIP_THRESHOLD_I16`.
+    pub clipped_frames: AtomicU64,
+    /// Total frames where the tanh soft-limiter actively attenuated peaks above `-1.9 dBFS`.
+    pub limiter_engaged_frames: AtomicU64,
+    /// Unix epoch timestamp (ms) of the most recent raw input clip event (`0` = never clipped).
+    pub last_clip_unix_ms: AtomicU64,
 }
 
 impl AudioDspStats {
@@ -113,6 +141,49 @@ impl AudioDspStats {
 
     pub fn is_webrtcdsp_active(&self) -> bool {
         self.webrtcdsp_active.load(Ordering::Relaxed)
+    }
+
+    pub fn input_peak_level(&self) -> f32 {
+        (self.input_peak_permille.load(Ordering::Relaxed) as f32 / 1000.0).clamp(0.0, 1.0)
+    }
+
+    pub fn clipped_frame_count(&self) -> u64 {
+        self.clipped_frames.load(Ordering::Relaxed)
+    }
+
+    pub fn limiter_engaged_count(&self) -> u64 {
+        self.limiter_engaged_frames.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if raw microphone input clipped within the last `window_ms` milliseconds.
+    pub fn is_clipping_recently(&self, window_ms: u64) -> bool {
+        let last = self.last_clip_unix_ms.load(Ordering::Relaxed);
+        last > 0 && unix_now_ms().saturating_sub(last) <= window_ms
+    }
+
+    /// Scans a raw `S16LE` PCM buffer and updates peak, soft-limiter engagement, and clipping
+    /// telemetry atomically.
+    pub fn record_input_peak_and_clipping(&self, samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut peak: i32 = 0;
+        for &s in samples {
+            let mag = i32::from(s).abs();
+            if mag > peak {
+                peak = mag;
+            }
+        }
+        let permille = ((peak as u64 * 1000) / 32_768).min(1000) as u32;
+        self.input_peak_permille.store(permille, Ordering::Relaxed);
+        if peak >= MIC_LIMITER_KNEE_I16 {
+            self.limiter_engaged_frames.fetch_add(1, Ordering::Relaxed);
+        }
+        if peak >= MIC_CLIP_THRESHOLD_I16 {
+            self.clipped_frames.fetch_add(1, Ordering::Relaxed);
+            self.last_clip_unix_ms
+                .store(unix_now_ms(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -146,6 +217,8 @@ pub fn is_external_processed_audio_source(device_name: Option<&str>) -> bool {
 /// Notice that `noise-suppression` inside `webrtcdsp` is enabled **only** when
 /// `config.noise_suppression == NoiseSuppressionMode::Standard` so we never double-suppress audio
 /// when DeepFilterNet3 (`AiStudio`) or RNNoise (`AiFast`) runs right after `webrtcdsp`.
+/// AGC headroom is tuned to `6 dBFS` (`compression-gain-db = 6`, `limiter = true`) so hot USB
+/// microphones stay cleanly below digital full-scale before entering DeepFilterNet3.
 pub fn build_webrtc_dsp(
     config: &AudioProcessingConfig,
     echo_probe_name: Option<&str>,
@@ -167,6 +240,18 @@ pub fn build_webrtc_dsp(
     }
     match builder.build() {
         Ok(el) => {
+            if el.find_property("target-level-dbfs").is_some() {
+                el.set_property("target-level-dbfs", 6i32);
+            }
+            if el.find_property("compression-gain-db").is_some() {
+                el.set_property("compression-gain-db", 6i32);
+            }
+            if el.find_property("limiter").is_some() {
+                el.set_property("limiter", true);
+            }
+            if el.find_property("noise-suppression-level").is_some() {
+                el.set_property_from_str("noise-suppression-level", "moderate");
+            }
             info!(
                 aec = want_aec,
                 agc = config.auto_gain_control,
@@ -310,7 +395,7 @@ impl SpeechDenoiser {
                 if ok {
                     if let Some(row) = self.df_out.as_slice() {
                         for (d, &v) in dst.iter_mut().zip(row.iter()) {
-                            *d = (v * 32768.0).clamp(-32768.0, 32767.0) as i16;
+                            *d = (soft_limit_f32(v) * 32767.0).round() as i16;
                         }
                     }
                     if let Some(s) = stats {
@@ -322,14 +407,14 @@ impl SpeechDenoiser {
             }
             NoiseSuppressionMode::AiFast => {
                 for (d, &s) in self.rnn_in.iter_mut().zip(src.iter()) {
-                    *d = f32::from(s);
+                    *d = soft_limit_f32(f32::from(s) * (1.0 / 32768.0)) * 32768.0;
                 }
                 self.ensure_rnnoise();
                 if let Some(rnn) = self.rnnoise.as_mut() {
                     let _vad = rnn.process_frame(&mut self.rnn_out, &self.rnn_in);
                 }
                 for (d, &v) in dst.iter_mut().zip(self.rnn_out.iter()) {
-                    *d = v.clamp(-32768.0, 32767.0) as i16;
+                    *d = (soft_limit_f32(v * (1.0 / 32768.0)) * 32767.0).round() as i16;
                 }
                 if let Some(s) = stats {
                     s.rnnoise_frames.fetch_add(1, Ordering::Relaxed);
@@ -368,6 +453,9 @@ impl SpeechDenoiser {
     ) {
         if samples.is_empty() {
             return;
+        }
+        if let Some(s) = stats {
+            s.record_input_peak_and_clipping(samples);
         }
         if matches!(
             mode,
@@ -535,6 +623,15 @@ pub fn attach_s16le_mono_48k_denoiser_probe_with_dsp(
                 mode,
                 NoiseSuppressionMode::Off | NoiseSuppressionMode::Standard
             ) {
+                if let Some(gst::PadProbeData::Buffer(buf)) = &info.data
+                    && let Ok(map) = buf.map_readable()
+                {
+                    pcm.clear();
+                    for chunk in map.as_slice().as_chunks::<2>().0 {
+                        pcm.push(i16::from_le_bytes(*chunk));
+                    }
+                    stats.record_input_peak_and_clipping(pcm);
+                }
                 stats.passthrough_frames.fetch_add(1, Ordering::Relaxed);
                 return gst::PadProbeReturn::Ok;
             }
@@ -559,383 +656,30 @@ pub fn attach_s16le_mono_48k_denoiser_probe_with_dsp(
     });
 }
 
-/// Normalizes an `S16LE` sample for DeepFilterNet3 with ~0.17 dB headroom (`±0.98`) so
-/// full-scale AGC peaks (`-32768` / `32767`) never trigger `deep_filter_rt::tract` clipping logs.
+/// Smooth soft-knee `tanh` peak limiter: bit-exact linear for `|x| <= 0.80` (`-1.94 dBFS`),
+/// smoothly compressing loud peaks asymptotically toward `±0.94` (`-0.54 dBFS`) so neither
+/// DeepFilterNet3 STFT synthesis nor final `S16LE` conversion hard-clips.
+#[inline]
+pub fn soft_limit_f32(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let ax = x.abs();
+    if ax <= SOFT_LIMIT_KNEE {
+        return x;
+    }
+    let headroom = SOFT_LIMIT_CEILING - SOFT_LIMIT_KNEE;
+    let compressed = SOFT_LIMIT_KNEE + headroom * ((ax - SOFT_LIMIT_KNEE) / headroom).tanh();
+    compressed.copysign(x)
+}
+
+/// Normalizes an `S16LE` sample through the smooth tanh soft-limiter for DeepFilterNet3 so
+/// hot microphone / AGC peaks never trigger `deep_filter_rt::tract` clipping warnings or harsh
+/// flat-top harmonics.
 #[inline]
 pub(crate) fn normalize_s16_for_df3(sample: i16) -> f32 {
-    (f32::from(sample) * (1.0 / 32768.0)).clamp(-0.98, 0.98)
+    soft_limit_f32(f32::from(sample) * (1.0 / 32768.0))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rms(samples: &[i16]) -> f64 {
-        if samples.is_empty() {
-            return 0.0;
-        }
-        let sum_sq: f64 = samples
-            .iter()
-            .map(|&s| {
-                let f = f64::from(s) / 32768.0;
-                f * f
-            })
-            .sum();
-        (sum_sq / samples.len() as f64).sqrt()
-    }
-
-    /// Deterministic realistic room/fan background noise (1-pole low-pass filtered broadband noise) at 48 kHz.
-    fn make_broadband_noise(len: usize, amplitude: f64) -> Vec<i16> {
-        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut lp = 0.0f64;
-        let mut out = Vec::with_capacity(len);
-        for _ in 0..len {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let u = ((state >> 32) as f64) / f64::from(u32::MAX) * 2.0 - 1.0;
-            // Gentle pink/fan tilt (~3 kHz roll-off) + subtle 120 Hz fan hum
-            lp = 0.72 * lp + 0.28 * u;
-            out.push((lp * amplitude * 32767.0).clamp(-32768.0, 32767.0) as i16);
-        }
-        out
-    }
-
-    /// Deterministic synthetic speech-like voiced formant bursts (fundamental ~165 Hz + harmonics
-    /// with 4 Hz syllabic envelope) at 48 kHz.
-    fn make_synthetic_speech(len: usize, amplitude: f64) -> Vec<i16> {
-        let sr = DSP_SAMPLE_RATE as f64;
-        let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            let t = i as f64 / sr;
-            let env = (0.5 + 0.5 * (2.0 * std::f64::consts::PI * 3.5 * t).sin()).powf(0.6);
-            let f0 = 155.0 + 25.0 * (2.0 * std::f64::consts::PI * 1.3 * t).sin();
-            let s = 0.50 * (2.0 * std::f64::consts::PI * f0 * t).sin()
-                + 0.30 * (2.0 * std::f64::consts::PI * (f0 * 2.0) * t).sin()
-                + 0.18 * (2.0 * std::f64::consts::PI * (f0 * 3.0) * t).sin()
-                + 0.12 * (2.0 * std::f64::consts::PI * (f0 * 5.0) * t).sin();
-            out.push((s * env * amplitude * 32767.0).clamp(-32768.0, 32767.0) as i16);
-        }
-        out
-    }
-
-    #[test]
-    fn roundtrips_noise_suppression_keys_and_defaults_to_ai_studio() {
-        assert_eq!(
-            AudioProcessingConfig::default().noise_suppression,
-            NoiseSuppressionMode::AiStudio
-        );
-        for mode in [
-            NoiseSuppressionMode::Off,
-            NoiseSuppressionMode::Standard,
-            NoiseSuppressionMode::AiFast,
-            NoiseSuppressionMode::AiStudio,
-        ] {
-            assert_eq!(NoiseSuppressionMode::from_key(mode.as_key()), mode);
-        }
-        // Unknown values fall back safely to the default AI Studio engine
-        assert_eq!(
-            NoiseSuppressionMode::from_key("unknown_future_mode"),
-            NoiseSuppressionMode::AiStudio
-        );
-    }
-
-    #[test]
-    fn detects_external_pipewire_processed_sources() {
-        assert!(is_external_processed_audio_source(Some(
-            "EasyEffects Source"
-        )));
-        assert!(is_external_processed_audio_source(Some(
-            "effect_input.echo_cancel"
-        )));
-        assert!(is_external_processed_audio_source(Some(
-            "DeepFilterNet Mic"
-        )));
-        assert!(is_external_processed_audio_source(Some("RNNoise Source")));
-        assert!(!is_external_processed_audio_source(Some(
-            "alsa_input.usb-Logitech_BRIO-02.analog-stereo"
-        )));
-        assert!(!is_external_processed_audio_source(None));
-    }
-
-    #[test]
-    fn deepfilternet3_ai_studio_and_rnnoise_ai_fast_suppress_noise_and_preserve_speech() {
-        // 2.0 seconds of 48 kHz audio (200 frames of 10 ms) so ERB norm trackers fully converge
-        let n = DSP_SAMPLE_RATE as usize * 2;
-        let noise_only = make_broadband_noise(n, 0.25);
-        let speech_clean = make_synthetic_speech(n, 0.35);
-        let mut noisy_speech = Vec::with_capacity(n);
-        for i in 0..n {
-            let mixed = i32::from(speech_clean[i]) + i32::from(noise_only[i]) / 2;
-            noisy_speech.push(mixed.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
-        }
-
-        // Measure on the trailing 1.0s after model warmup
-        let tail = DSP_SAMPLE_RATE as usize;
-        let input_noise_rms = rms(&noise_only[tail..]);
-
-        // 1. Off mode: bit-exact passthrough
-        let mut off_denoiser = SpeechDenoiser::new();
-        let mut off_buf = noise_only.clone();
-        let off_stats = AudioDspStats::default();
-        off_denoiser.process_i16_in_place(
-            &mut off_buf,
-            NoiseSuppressionMode::Off,
-            Some(&off_stats),
-        );
-        assert_eq!(off_buf, noise_only);
-        assert!(off_stats.passthrough_frame_count() >= 1);
-
-        // 2. AI Studio (DeepFilterNet3): must strongly attenuate pure broadband noise (>= 10 dB)
-        //    while preserving real speech signal energy!
-        let mut df_denoiser = SpeechDenoiser::new();
-        let df_stats = AudioDspStats::default();
-        let mut df_noise_out = noise_only.clone();
-        for chunk in df_noise_out.chunks_mut(960) {
-            df_denoiser.process_i16_in_place(
-                chunk,
-                NoiseSuppressionMode::AiStudio,
-                Some(&df_stats),
-            );
-        }
-        let df_noise_rms = rms(&df_noise_out[tail..]);
-        let df_atten_db = 20.0 * (input_noise_rms / df_noise_rms.max(1e-9)).log10();
-        assert!(
-            df_stats.df3_frame_count() >= 180 && df_atten_db >= 10.0,
-            "DeepFilterNet3 (AI Studio) should attenuate broadband noise by >= 10 dB (got {df_atten_db:.1} dB, frames={})",
-            df_stats.df3_frame_count()
-        );
-
-        let mut df_speech_denoiser = SpeechDenoiser::new();
-        let mut df_speech_out = noisy_speech.clone();
-        for chunk in df_speech_out.chunks_mut(960) {
-            df_speech_denoiser.process_i16_in_place(chunk, NoiseSuppressionMode::AiStudio, None);
-        }
-        let df_speech_rms = rms(&df_speech_out[tail..]);
-        assert!(
-            df_speech_rms > df_noise_rms * 3.0 && df_speech_rms > 0.05,
-            "DeepFilterNet3 should preserve speech energy ({df_speech_rms:.4}) well above residual noise ({df_noise_rms:.4})"
-        );
-
-        // 3. AI Fast (RNNoise): must strongly attenuate room/fan noise (>= 8 dB) & preserve speech
-        let mut rnn_denoiser = SpeechDenoiser::new();
-        let rnn_stats = AudioDspStats::default();
-        let mut rnn_noise_out = noise_only.clone();
-        for chunk in rnn_noise_out.chunks_mut(960) {
-            rnn_denoiser.process_i16_in_place(
-                chunk,
-                NoiseSuppressionMode::AiFast,
-                Some(&rnn_stats),
-            );
-        }
-        let rnn_noise_rms = rms(&rnn_noise_out[tail..]);
-        let rnn_atten_db = 20.0 * (input_noise_rms / rnn_noise_rms.max(1e-9)).log10();
-        assert!(
-            rnn_stats.rnnoise_frame_count() >= 180 && rnn_atten_db >= 8.0,
-            "RNNoise (AI Fast) should attenuate room/fan noise by >= 8 dB (got {rnn_atten_db:.1} dB, frames={})",
-            rnn_stats.rnnoise_frame_count()
-        );
-
-        let mut rnn_speech_denoiser = SpeechDenoiser::new();
-        let mut rnn_speech_out = noisy_speech.clone();
-        for chunk in rnn_speech_out.chunks_mut(960) {
-            rnn_speech_denoiser.process_i16_in_place(chunk, NoiseSuppressionMode::AiFast, None);
-        }
-        let rnn_speech_rms = rms(&rnn_speech_out[tail..]);
-        assert!(
-            rnn_speech_rms > rnn_noise_rms * 3.0 && rnn_speech_rms > 0.04,
-            "RNNoise should preserve speech energy ({rnn_speech_rms:.4}) well above residual noise ({rnn_noise_rms:.4})"
-        );
-    }
-
-    #[test]
-    fn e2e_gstreamer_audio_dsp_pipeline_runs_deepfilternet3_default_and_hot_switches() {
-        crate::init().expect("GStreamer init");
-        // Real live GStreamer pipeline: pink-noise source -> 48kHz mono -> [webrtcdsp] ->
-        // [attach_s16le_mono_48k_denoiser_probe] -> opusenc -> opusdec -> appsink!
-        // Verifies decoded far-end Opus audio RMS drops significantly when hot-switching
-        // Off -> AI Studio (DeepFilterNet3) -> AI Fast (RNNoise), AND verifies PipeWire
-        // external source auto-bypass!
-        let pipeline = gst::Pipeline::with_name("e2e-audio-dsp-test");
-        let src = gst::ElementFactory::make("audiotestsrc")
-            .property("is-live", true)
-            .property_from_str("wave", "pink-noise")
-            .property("volume", 0.40f64)
-            .property("samplesperbuffer", 960i32)
-            .build()
-            .expect("audiotestsrc");
-        let conv1 = gst::ElementFactory::make("audioconvert").build().unwrap();
-        let resamp1 = gst::ElementFactory::make("audioresample").build().unwrap();
-        let mono_caps = gst::Caps::builder("audio/x-raw")
-            .field("format", "S16LE")
-            .field("rate", DSP_SAMPLE_RATE)
-            .field("channels", 1i32)
-            .build();
-        let caps_pre = gst::ElementFactory::make("capsfilter")
-            .property("caps", &mono_caps)
-            .build()
-            .unwrap();
-        let caps_post = gst::ElementFactory::make("capsfilter")
-            .property("caps", &mono_caps)
-            .build()
-            .unwrap();
-        let enc = gst::ElementFactory::make("opusenc")
-            .property("bitrate", 64_000i32)
-            .property_from_str("frame-size", "20")
-            .build()
-            .expect("opusenc");
-        let dec = gst::ElementFactory::make("opusdec")
-            .build()
-            .expect("opusdec");
-        let conv2 = gst::ElementFactory::make("audioconvert").build().unwrap();
-        let caps_rx = gst::ElementFactory::make("capsfilter")
-            .property("caps", &mono_caps)
-            .build()
-            .unwrap();
-        let sink = gst::ElementFactory::make("appsink")
-            .property("sync", false)
-            .property("max-buffers", 16u32)
-            .property("drop", true)
-            .build()
-            .unwrap()
-            .downcast::<gstreamer_app::AppSink>()
-            .unwrap();
-
-        let cfg = new_shared_audio_processing(AudioProcessingConfig {
-            echo_cancellation: false,
-            auto_gain_control: false,
-            high_pass_filter: true,
-            noise_suppression: NoiseSuppressionMode::Off,
-        });
-        let stats = Arc::new(AudioDspStats::default());
-
-        pipeline
-            .add_many([
-                &src,
-                &conv1,
-                &resamp1,
-                &caps_pre,
-                &caps_post,
-                &enc,
-                &dec,
-                &conv2,
-                &caps_rx,
-                sink.upcast_ref(),
-            ])
-            .unwrap();
-        gst::Element::link_many([
-            &src,
-            &conv1,
-            &resamp1,
-            &caps_pre,
-            &caps_post,
-            &enc,
-            &dec,
-            &conv2,
-            &caps_rx,
-            sink.upcast_ref(),
-        ])
-        .unwrap();
-
-        attach_s16le_mono_48k_denoiser_probe(
-            &caps_post,
-            Arc::clone(&cfg),
-            Arc::clone(&stats),
-            None,
-            false,
-        );
-
-        let rx_samples = Arc::new(Mutex::new(Vec::<i16>::new()));
-        let rx_cb = Arc::clone(&rx_samples);
-        sink.set_callbacks(
-            gstreamer_app::AppSinkCallbacks::builder()
-                .new_sample(move |appsink| {
-                    let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
-                    let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
-                    if let Ok(mut out) = rx_cb.lock() {
-                        for chunk in map.as_slice().as_chunks::<2>().0 {
-                            out.push(i16::from_le_bytes(*chunk));
-                        }
-                    }
-                    Ok(gst::FlowSuccess::Ok)
-                })
-                .build(),
-        );
-
-        pipeline.set_state(gst::State::Playing).unwrap();
-
-        // Phase 1: Off baseline on decoded far-end Opus audio
-        std::thread::sleep(std::time::Duration::from_millis(700));
-        let off_pcm = std::mem::take(&mut *rx_samples.lock().unwrap());
-        let off_rms = rms(&off_pcm);
-        assert!(
-            off_pcm.len() > 10_000 && off_rms > 0.04,
-            "Phase 1 (Off): expected decoded Opus pink noise RMS > 0.04, got {off_rms:.4} ({} samples)",
-            off_pcm.len()
-        );
-
-        // Phase 2: Live hot-switch to AI Studio (DeepFilterNet3)
-        cfg.write().unwrap().noise_suppression = NoiseSuppressionMode::AiStudio;
-        std::thread::sleep(std::time::Duration::from_millis(900));
-        rx_samples.lock().unwrap().clear();
-        std::thread::sleep(std::time::Duration::from_millis(900));
-        let df_pcm = std::mem::take(&mut *rx_samples.lock().unwrap());
-        let df_rms = rms(&df_pcm);
-        let df_atten_db = 20.0 * (off_rms / df_rms.max(1e-9)).log10();
-        assert!(
-            stats.df3_frame_count() >= 40 && df_atten_db >= 10.0,
-            "Phase 2 (AI Studio DeepFilterNet3 E2E): expected >= 10 dB far-end Opus noise attenuation (got {df_atten_db:.1} dB, df3_frames={})",
-            stats.df3_frame_count()
-        );
-
-        // Phase 3: Live hot-switch to AI Fast (RNNoise)
-        cfg.write().unwrap().noise_suppression = NoiseSuppressionMode::AiFast;
-        std::thread::sleep(std::time::Duration::from_millis(900));
-        rx_samples.lock().unwrap().clear();
-        std::thread::sleep(std::time::Duration::from_millis(900));
-        let rnn_pcm = std::mem::take(&mut *rx_samples.lock().unwrap());
-        let rnn_rms = rms(&rnn_pcm);
-        let rnn_atten_db = 20.0 * (off_rms / rnn_rms.max(1e-9)).log10();
-        assert!(
-            stats.rnnoise_frame_count() >= 40 && rnn_atten_db >= 5.0,
-            "Phase 3 (AI Fast RNNoise E2E): expected >= 5 dB far-end Opus noise attenuation (got {rnn_atten_db:.1} dB, rnnoise_frames={})",
-            stats.rnnoise_frame_count()
-        );
-
-        let _ = pipeline.set_state(gst::State::Null);
-
-        // Phase 4: Verify external PipeWire virtual source skips in-app double processing
-        let ext_stats = Arc::new(AudioDspStats::default());
-        let dummy_caps = gst::ElementFactory::make("capsfilter").build().unwrap();
-        attach_s16le_mono_48k_denoiser_probe(
-            &dummy_caps,
-            Arc::clone(&cfg),
-            Arc::clone(&ext_stats),
-            None,
-            is_external_processed_audio_source(Some("EasyEffects Source")),
-        );
-        assert!(
-            ext_stats
-                .bypassed_for_external_source
-                .load(Ordering::Relaxed)
-        );
-        assert!(
-            build_webrtc_dsp(
-                &AudioProcessingConfig::default(),
-                Some("probe"),
-                is_external_processed_audio_source(Some("EasyEffects Source")),
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn df3_normalizer_avoids_clipping_and_prewarm_loads_model() {
-        assert!((normalize_s16_for_df3(i16::MIN) - (-0.98)).abs() < 1e-6);
-        assert!((normalize_s16_for_df3(i16::MAX) - 0.98).abs() < 1e-6);
-        assert!(normalize_s16_for_df3(0).abs() < 1e-6);
-        let mut d = SpeechDenoiser::new();
-        assert!(!d.has_df3_loaded());
-        d.prewarm(NoiseSuppressionMode::AiStudio);
-        assert!(d.has_df3_loaded());
-    }
-}
+mod tests;

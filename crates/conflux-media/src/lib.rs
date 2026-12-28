@@ -61,8 +61,8 @@ pub use effects::{
 pub use error::{MediaError, Result};
 pub use hwaccel::{
     BuiltVideoDecoder, BuiltVideoEncoder, HwAccelCapabilities, VideoCodec, active_summary_label,
-    build_video_decoder, build_video_encoder, force_disable_hw_accel, is_hw_accel_enabled,
-    is_hw_accel_force_disabled, probe_capabilities, set_hw_accel_enabled,
+    build_video_decoder, build_video_encoder, force_disable_hw_accel, has_av1_support,
+    is_hw_accel_enabled, is_hw_accel_force_disabled, probe_capabilities, set_hw_accel_enabled,
     should_prefer_h264_encode,
 };
 pub use quality::{
@@ -81,6 +81,7 @@ pub use srtp_transport::{
 };
 pub use turn::{TurnAllocation, TurnServerConfig, TurnTransport};
 pub use video::{VideoPipeline, VideoSource};
+pub use webrtc::env_video_codec_policy;
 pub use webrtc_media::{
     SIMULCAST_MASK_ALL, SIMULCAST_MASK_F, SIMULCAST_MASK_H, SIMULCAST_MASK_Q, SimulcastLayerSpec,
     WebRtcAudioPlayer, WebRtcMicSender, WebRtcScreenAudioSender, WebRtcVideoDecoderTile,

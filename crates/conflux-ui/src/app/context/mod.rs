@@ -550,8 +550,27 @@ impl AppContext {
         self.programmatic_breakout_tpl.set(true);
         self.meeting.breakout_template_dropdown.set_selected(0);
         self.meeting
+            .breakout_template_duplicate_btn
+            .set_sensitive(false);
+        self.meeting
             .breakout_template_delete_btn
             .set_sensitive(false);
+        self.meeting.breakout_clear_assign_btn.set_visible(false);
+        self.meeting.breakout_clear_assign_btn.set_sensitive(false);
+        self.meeting.poll_options_expander.set_expanded(false);
+        let mut pchild = self.meeting.poll_custom_options_list.first_child();
+        while let Some(w) = pchild {
+            if let Some(lbr) = w.downcast_ref::<gtk4::ListBoxRow>()
+                && let Some(hbox) = lbr.child().and_downcast::<GtkBox>()
+                && let Some(e) = hbox.first_child().and_downcast::<gtk4::Entry>()
+            {
+                e.set_text("");
+            }
+            pchild = w.next_sibling();
+        }
+        self.meeting
+            .poll_start_yn_btn
+            .set_label(&tr("polls.start_yn"));
         self.meeting.breakout_template_name_entry.set_text("");
         self.meeting
             .breakout_template_save_btn

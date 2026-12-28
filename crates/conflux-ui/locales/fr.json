@@ -276,5 +276,20 @@
   "breakouts.err_leave": "Échec de la sortie de la salle : {err}",
   "breakouts.err_join": "Échec de l'accès à la salle : {err}",
   "breakouts.err_extend": "Échec de la prolongation des salles : {err}",
-  "breakouts.err_move": "Échec du déplacement : {err}"
+  "breakouts.err_move": "Échec du déplacement : {err}",
+  "breakouts.clear_assign": "Effacer",
+  "breakouts.template_duplicate_tooltip": "Dupliquer le modèle sélectionné",
+  "breakouts.template_copy_suffix": "Copie",
+  "polls.custom_options_heading": "Options personnalisées (facultatif)",
+  "polls.option_n": "Option {n}",
+  "polls.add_option": "+ Ajouter une option",
+  "polls.start_custom": "Lancer le sondage",
+  "polls.active_fallback": "Sondage actif",
+  "polls.status_live": "En cours",
+  "polls.status_published": "Résultats publiés",
+  "polls.status_ended": "Terminé",
+  "polls.votes_count": "{n} vote(s)",
+  "polls.yes": "Oui",
+  "polls.no": "Non",
+  "settings.mic_clipping_warning": "Saturation du micro — limiteur actif (baissez le gain)"
 }

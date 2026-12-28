@@ -276,5 +276,20 @@
   "breakouts.err_leave": "Breakout-Raum konnte nicht verlassen werden: {err}",
   "breakouts.err_join": "Beitritt zum Breakout-Raum fehlgeschlagen: {err}",
   "breakouts.err_extend": "Verlängern der Breakout-Räume fehlgeschlagen: {err}",
-  "breakouts.err_move": "Verschieben fehlgeschlagen: {err}"
+  "breakouts.err_move": "Verschieben fehlgeschlagen: {err}",
+  "breakouts.clear_assign": "Leeren",
+  "breakouts.template_duplicate_tooltip": "Ausgewählte Vorlage duplizieren",
+  "breakouts.template_copy_suffix": "Kopie",
+  "polls.custom_options_heading": "Eigene Antwortoptionen (optional)",
+  "polls.option_n": "Option {n}",
+  "polls.add_option": "+ Option hinzufügen",
+  "polls.start_custom": "Umfrage starten",
+  "polls.active_fallback": "Aktive Umfrage",
+  "polls.status_live": "Aktiv",
+  "polls.status_published": "Ergebnisse veröffentlicht",
+  "polls.status_ended": "Beendet",
+  "polls.votes_count": "{n} Stimme(n)",
+  "polls.yes": "Ja",
+  "polls.no": "Nein",
+  "settings.mic_clipping_warning": "Mikrofon übersteuert — Soft-Limiter aktiv (Pegel senken)"
 }

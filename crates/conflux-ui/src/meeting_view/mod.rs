@@ -58,6 +58,7 @@ pub(crate) struct MeetingView {
     pub(crate) breakout_template_dropdown: gtk4::DropDown,
     pub(crate) breakout_template_name_entry: Entry,
     pub(crate) breakout_template_save_btn: Button,
+    pub(crate) breakout_template_duplicate_btn: Button,
     pub(crate) breakout_template_delete_btn: Button,
     pub(crate) breakout_duration_row: GtkBox,
     pub(crate) breakout_duration_spin: gtk4::SpinButton,
@@ -71,9 +72,13 @@ pub(crate) struct MeetingView {
     pub(crate) breakout_assign_box: GtkBox,
     pub(crate) breakout_assign_title: Label,
     pub(crate) breakout_auto_assign_btn: Button,
+    pub(crate) breakout_clear_assign_btn: Button,
     pub(crate) breakout_assign_list: ListBox,
     pub(crate) poll_controls_box: GtkBox,
     pub(crate) poll_question_entry: Entry,
+    pub(crate) poll_options_expander: gtk4::Expander,
+    pub(crate) poll_custom_options_list: ListBox,
+    pub(crate) poll_add_option_btn: Button,
     pub(crate) poll_start_yn_btn: Button,
     pub(crate) poll_publish_btn: Button,
     pub(crate) poll_cancel_btn: Button,
@@ -407,6 +412,7 @@ impl MeetingView {
         let breakout_template_dropdown = drawer.breakout_template_dropdown;
         let breakout_template_name_entry = drawer.breakout_template_name_entry;
         let breakout_template_save_btn = drawer.breakout_template_save_btn;
+        let breakout_template_duplicate_btn = drawer.breakout_template_duplicate_btn;
         let breakout_template_delete_btn = drawer.breakout_template_delete_btn;
         let breakout_duration_row = drawer.breakout_duration_row;
         let breakout_duration_spin = drawer.breakout_duration_spin;
@@ -420,9 +426,13 @@ impl MeetingView {
         let breakout_assign_box = drawer.breakout_assign_box;
         let breakout_assign_title = drawer.breakout_assign_title;
         let breakout_auto_assign_btn = drawer.breakout_auto_assign_btn;
+        let breakout_clear_assign_btn = drawer.breakout_clear_assign_btn;
         let breakout_assign_list = drawer.breakout_assign_list;
         let poll_controls_box = drawer.poll_controls_box;
         let poll_question_entry = drawer.poll_question_entry;
+        let poll_options_expander = drawer.poll_options_expander;
+        let poll_custom_options_list = drawer.poll_custom_options_list;
+        let poll_add_option_btn = drawer.poll_add_option_btn;
         let poll_start_yn_btn = drawer.poll_start_yn_btn;
         let poll_publish_btn = drawer.poll_publish_btn;
         let poll_cancel_btn = drawer.poll_cancel_btn;
@@ -798,6 +808,7 @@ impl MeetingView {
             breakout_template_dropdown,
             breakout_template_name_entry,
             breakout_template_save_btn,
+            breakout_template_duplicate_btn,
             breakout_template_delete_btn,
             breakout_duration_row,
             breakout_duration_spin,
@@ -811,9 +822,13 @@ impl MeetingView {
             breakout_assign_box,
             breakout_assign_title,
             breakout_auto_assign_btn,
+            breakout_clear_assign_btn,
             breakout_assign_list,
             poll_controls_box,
             poll_question_entry,
+            poll_options_expander,
+            poll_custom_options_list,
+            poll_add_option_btn,
             poll_start_yn_btn,
             poll_publish_btn,
             poll_cancel_btn,

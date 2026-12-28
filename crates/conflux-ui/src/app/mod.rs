@@ -7,6 +7,7 @@ mod layout_shortcuts;
 mod media_bridge;
 mod meeting_controls;
 mod polling;
+mod polls_composer;
 mod prejoin_wiring;
 mod session_actions;
 mod settings_wiring;
@@ -308,6 +309,7 @@ pub fn build_ui(
     prejoin_wiring::wire_prejoin(&ctx);
     layout_shortcuts::wire_layout_and_shortcuts(&ctx);
     breakout_templates::wire_breakout_templates_and_options(&ctx);
+    polls_composer::wire_poll_composer(&ctx);
     meeting_controls::wire_meeting_controls(&ctx);
     session_actions::wire_session_actions(&ctx);
 

@@ -85,7 +85,8 @@ impl LiveKitClient {
             .await
     }
 
-    /// Registers a local track with optional RFC 8851/8853 simulcast spatial layers (`q`, `h`, `f`).
+    /// Registers a local track with optional RFC 8851/8853 simulcast spatial layers (`q`, `h`, `f`)
+    /// using the default `"vp8"` simulcast codec declaration.
     #[allow(deprecated, clippy::too_many_arguments)]
     pub async fn add_track_with_simulcast(
         &self,
@@ -96,6 +97,33 @@ impl LiveKitClient {
         width: u32,
         height: u32,
         simulcast_layers: &[LiveKitSimulcastLayer],
+    ) -> Result<LiveKitTrackInfo> {
+        self.add_track_with_simulcast_codec(
+            cid,
+            name,
+            kind,
+            source,
+            width,
+            height,
+            simulcast_layers,
+            "vp8",
+        )
+        .await
+    }
+
+    /// Registers a local track with optional RFC 8851/8853 simulcast spatial layers (`q`, `h`, `f`)
+    /// and explicit simulcast codec declaration (`"vp8"`, `"vp9"`, `"h264"`, or `"av1"`).
+    #[allow(deprecated, clippy::too_many_arguments)]
+    pub async fn add_track_with_simulcast_codec(
+        &self,
+        cid: &str,
+        name: &str,
+        kind: LiveKitTrackKind,
+        source: LiveKitTrackSource,
+        width: u32,
+        height: u32,
+        simulcast_layers: &[LiveKitSimulcastLayer],
+        simulcast_codec: &str,
     ) -> Result<LiveKitTrackInfo> {
         let (tx, rx) = oneshot::channel();
         self.pending_tracks.lock().await.insert(cid.to_string(), tx);
@@ -155,9 +183,15 @@ impl LiveKitClient {
             }
             _ => "camera".to_string(),
         };
+        let norm_codec = match simulcast_codec.trim().to_ascii_lowercase().as_str() {
+            "vp9" | "vp9-svc" => "vp9",
+            "h264" | "h.264" => "h264",
+            "av1" => "av1",
+            _ => "vp8",
+        };
         let simulcast_codecs = if kind == LiveKitTrackKind::Video && layers.len() >= 2 {
             vec![lk::SimulcastCodec {
-                codec: "vp8".into(),
+                codec: norm_codec.into(),
                 cid: cid.to_string(),
                 layers: layers.clone(),
                 video_layer_mode: lk::video_layer::Mode::OneSpatialLayerPerStream as i32,

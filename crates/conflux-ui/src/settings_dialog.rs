@@ -41,6 +41,7 @@ pub(crate) struct SettingsDialog {
     pub(crate) bg_custom_radio: CheckButton,
     pub(crate) bg_browse_btn: Button,
     pub(crate) mic_level_bar: ProgressBar,
+    pub(crate) mic_clip_hint: Label,
     pub(crate) test_mic_btn: Button,
     pub(crate) test_speaker_btn: Button,
     pub(crate) test_video_btn: Button,
@@ -429,6 +430,13 @@ impl SettingsDialog {
             .hexpand(true)
             .css_classes(["mic-level-bar"])
             .build();
+        let mic_clip_hint = Label::builder()
+            .label(tr("settings.mic_clipping_warning"))
+            .xalign(0.0)
+            .wrap(true)
+            .visible(false)
+            .css_classes(["mic-clip-warning"])
+            .build();
         let audio_test_row = GtkBox::new(Orientation::Horizontal, 8);
         let test_mic_btn = Button::builder()
             .label(tr("settings.test_mic"))
@@ -442,6 +450,7 @@ impl SettingsDialog {
         audio_test_row.append(&test_speaker_btn);
         audio_page.append(&mic_level_lbl);
         audio_page.append(&mic_level_bar);
+        audio_page.append(&mic_clip_hint);
         audio_page.append(&audio_test_row);
 
         // ============================================================
@@ -840,6 +849,7 @@ impl SettingsDialog {
             bg_custom_radio,
             bg_browse_btn,
             mic_level_bar,
+            mic_clip_hint,
             test_mic_btn,
             test_speaker_btn,
             test_video_btn,

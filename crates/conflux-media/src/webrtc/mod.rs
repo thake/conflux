@@ -808,6 +808,7 @@ mod synthetic;
 #[cfg(test)]
 mod tests;
 
+pub use peer::env_video_codec_policy;
 #[cfg(test)]
 pub(crate) use synthetic::packetize_vp8_extended;
 pub use synthetic::{SyntheticWebRtcProducer, decode_opus_packets_rms, decode_video_frames_to_png};

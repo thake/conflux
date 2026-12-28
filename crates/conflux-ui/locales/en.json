@@ -276,5 +276,20 @@
   "breakouts.err_leave": "Failed to leave breakout room: {err}",
   "breakouts.err_join": "Failed to join breakout room: {err}",
   "breakouts.err_extend": "Failed to extend breakout rooms: {err}",
-  "breakouts.err_move": "Move attendee failed: {err}"
+  "breakouts.err_move": "Move attendee failed: {err}",
+  "breakouts.clear_assign": "Clear",
+  "breakouts.template_duplicate_tooltip": "Duplicate selected template",
+  "breakouts.template_copy_suffix": "Copy",
+  "polls.custom_options_heading": "Custom Options (optional)",
+  "polls.option_n": "Option {n}",
+  "polls.add_option": "+ Add option",
+  "polls.start_custom": "Start Poll",
+  "polls.active_fallback": "Active Poll",
+  "polls.status_live": "Live",
+  "polls.status_published": "Results published",
+  "polls.status_ended": "Ended",
+  "polls.votes_count": "{n} vote(s)",
+  "polls.yes": "Yes",
+  "polls.no": "No",
+  "settings.mic_clipping_warning": "Mic input clipping — soft limiter active (lower mic gain)"
 }

@@ -276,5 +276,20 @@
   "breakouts.err_leave": "Nie udało się opuścić pokoju: {err}",
   "breakouts.err_join": "Nie udało się dołączyć do pokoju: {err}",
   "breakouts.err_extend": "Nie udało się przedłużyć pokoi: {err}",
-  "breakouts.err_move": "Nie udało się przenieść uczestnika: {err}"
+  "breakouts.err_move": "Nie udało się przenieść uczestnika: {err}",
+  "breakouts.clear_assign": "Wyczyść",
+  "breakouts.template_duplicate_tooltip": "Duplikuj wybrany szablon",
+  "breakouts.template_copy_suffix": "Kopia",
+  "polls.custom_options_heading": "Własne opcje (opcjonalnie)",
+  "polls.option_n": "Opcja {n}",
+  "polls.add_option": "+ Dodaj opcję",
+  "polls.start_custom": "Rozpocznij ankietę",
+  "polls.active_fallback": "Aktywna ankieta",
+  "polls.status_live": "Na żywo",
+  "polls.status_published": "Wyniki opublikowane",
+  "polls.status_ended": "Zakończona",
+  "polls.votes_count": "{n} głos(ów)",
+  "polls.yes": "Tak",
+  "polls.no": "Nie",
+  "settings.mic_clipping_warning": "Przesterowanie mikrofonu — aktywny limiter (zmniejsz czułość)"
 }

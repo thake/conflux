@@ -39,6 +39,28 @@ pub(crate) fn template_dropdown_labels(
     labels
 }
 
+/// Generates a unique copy name (`"{base} ({suffix})"`, `"{base} ({suffix} 2)"`, ...)
+/// that does not collide (case-insensitively) with any existing template name.
+pub(crate) fn next_copy_template_name(
+    base: &str,
+    suffix: &str,
+    existing: &[BreakoutRoomTemplate],
+) -> String {
+    let clean_base = base.trim();
+    let clean_suffix = suffix.trim();
+    let first = format!("{clean_base} ({clean_suffix})");
+    if !existing.iter().any(|t| t.name.eq_ignore_ascii_case(&first)) {
+        return first;
+    }
+    for n in 2u32..=99 {
+        let cand = format!("{clean_base} ({clean_suffix} {n})");
+        if !existing.iter().any(|t| t.name.eq_ignore_ascii_case(&cand)) {
+            return cand;
+        }
+    }
+    format!("{clean_base} ({clean_suffix} +)")
+}
+
 /// Pure-core decision for the template Save/Update button:
 /// returns `(is_sensitive, is_update)`.
 ///
@@ -67,32 +89,24 @@ pub(crate) fn template_save_action_state(
     (true, matches_existing)
 }
 
-/// Formats localized participant count + optional remaining countdown / duration for a breakout
-/// room row (shared by initial render in `collaboration.rs` and 1s ticker in `polling.rs`).
-///
-/// - `rem_secs = Some(0)` renders localized `"Closing…"`.
-/// - `rem_secs = Some(s)` renders `"{participants} · {time} left"`.
-/// - `rem_secs = None` with `duration_secs > 0` renders `"{participants} · {m}m"`.
-/// - `rem_secs = None` with `duration_secs == 0` (untimed Jitsi rooms) omits any duration suffix.
-pub(crate) fn format_breakout_room_meta(
+/// Pure-core formatter for a breakout room's participant count and optional timer suffix.
+pub(crate) fn format_breakout_room_meta_with(
     participant_count: usize,
     rem_secs: Option<u64>,
     duration_secs: u32,
+    one_label: &str,
+    many_template: &str,
+    time_left_template: &str,
+    closing_label: &str,
 ) -> String {
     let people = if participant_count == 1 {
-        tr("breakouts.participant_one")
+        one_label.to_string()
     } else {
-        tr_fmt(
-            "breakouts.participant_many",
-            &[("n", &participant_count.to_string())],
-        )
+        many_template.replace("{n}", &participant_count.to_string())
     };
     let time_part = match rem_secs {
-        Some(0) => tr("breakouts.closing"),
-        Some(s) => tr_fmt(
-            "breakouts.time_left",
-            &[("time", &format_breakout_countdown(s))],
-        ),
+        Some(0) => closing_label.to_string(),
+        Some(s) => time_left_template.replace("{time}", &format_breakout_countdown(s)),
         None if duration_secs > 0 => format!("{}m", duration_secs / 60),
         None => String::new(),
     };
@@ -101,6 +115,24 @@ pub(crate) fn format_breakout_room_meta(
     } else {
         format!("{people} · {time_part}")
     }
+}
+
+/// Formats localized participant count + optional remaining countdown / duration for a breakout
+/// room row (shared by initial render in `collaboration.rs` and 1s ticker in `polling.rs`).
+pub(crate) fn format_breakout_room_meta(
+    participant_count: usize,
+    rem_secs: Option<u64>,
+    duration_secs: u32,
+) -> String {
+    format_breakout_room_meta_with(
+        participant_count,
+        rem_secs,
+        duration_secs,
+        &tr("breakouts.participant_one"),
+        &tr("breakouts.participant_many"),
+        &tr("breakouts.time_left"),
+        &tr("breakouts.closing"),
+    )
 }
 
 /// Pure-core builder projecting UI breakout options into a protocol-compliant
@@ -208,6 +240,9 @@ pub(crate) fn rebuild_breakout_template_dropdown(ctx: &Rc<AppContext>, select_id
     ctx.meeting
         .breakout_template_dropdown
         .set_selected(target_idx);
+    ctx.meeting
+        .breakout_template_duplicate_btn
+        .set_sensitive(target_idx > 0);
     ctx.meeting
         .breakout_template_delete_btn
         .set_sensitive(target_idx > 0);
@@ -326,6 +361,9 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
                 }
                 let sel = dd.selected();
                 c.meeting
+                    .breakout_template_duplicate_btn
+                    .set_sensitive(sel > 0);
+                c.meeting
                     .breakout_template_delete_btn
                     .set_sensitive(sel > 0);
                 if sel == 0 {
@@ -423,6 +461,50 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
             .connect_activate(move |_| {
                 if save_btn_enter.is_sensitive() {
                     save_btn_enter.emit_clicked();
+                }
+            });
+    }
+
+    // Duplicate button: clones the currently selected saved template under a unique Copy name.
+    {
+        let ctx_w = Rc::downgrade(ctx);
+        ctx.meeting
+            .breakout_template_duplicate_btn
+            .connect_clicked(move |_| {
+                let Some(c) = ctx_w.upgrade() else {
+                    return;
+                };
+                let Some(src_name) = selected_template_name(&c) else {
+                    return;
+                };
+                let count = c
+                    .meeting
+                    .breakout_room_count_spin
+                    .value_as_int()
+                    .clamp(1, 24) as u32;
+                let names = c.breakout_room_names.borrow().clone();
+                let copy_suffix = tr("breakouts.template_copy_suffix");
+                let copied = {
+                    let mut m = c.media.borrow_mut();
+                    let new_name = next_copy_template_name(
+                        &src_name,
+                        &copy_suffix,
+                        &m.settings.breakout_templates,
+                    );
+                    let res = m.settings.save_breakout_template(&new_name, count, &names);
+                    if res.is_some() && m.persist_settings {
+                        m.settings.save();
+                    }
+                    res
+                };
+                if let Some(tpl) = copied {
+                    c.meeting.breakout_template_name_entry.set_text(&tpl.name);
+                    rebuild_breakout_template_dropdown(&c, Some(&tpl.id));
+                    c.meeting.breakout_template_name_entry.grab_focus();
+                    c.show_toast(
+                        &tr_fmt("breakouts.template_saved", &[("name", &tpl.name)]),
+                        3,
+                    );
                 }
             });
     }
@@ -554,22 +636,44 @@ mod tests {
 
     #[test]
     fn format_breakout_room_meta_handles_singular_plural_countdown_and_untimed() {
+        let fmt = |n, rem, dur| {
+            format_breakout_room_meta_with(
+                n,
+                rem,
+                dur,
+                "1 participant",
+                "{n} participants",
+                "{time} left",
+                "Closing…",
+            )
+        };
         // Untimed (Jitsi): no "0m" suffix
-        assert_eq!(format_breakout_room_meta(1, None, 0), "1 participant");
-        assert_eq!(format_breakout_room_meta(0, None, 0), "0 participants");
-        assert_eq!(format_breakout_room_meta(3, None, 0), "3 participants");
+        assert_eq!(fmt(1, None, 0), "1 participant");
+        assert_eq!(fmt(0, None, 0), "0 participants");
+        assert_eq!(fmt(3, None, 0), "3 participants");
         // Timed (BBB)
-        assert_eq!(
-            format_breakout_room_meta(1, Some(125), 300),
-            "1 participant · 02:05 left"
-        );
-        assert_eq!(
-            format_breakout_room_meta(2, Some(0), 300),
-            "2 participants · Closing…"
-        );
-        assert_eq!(
-            format_breakout_room_meta(4, None, 900),
-            "4 participants · 15m"
-        );
+        assert_eq!(fmt(1, Some(125), 300), "1 participant · 02:05 left");
+        assert_eq!(fmt(2, Some(0), 300), "2 participants · Closing…");
+        assert_eq!(fmt(4, None, 900), "4 participants · 15m");
+    }
+
+    #[test]
+    fn next_copy_template_name_avoids_case_insensitive_collisions() {
+        let mut existing = vec![BreakoutRoomTemplate {
+            id: "t1".into(),
+            name: "🚀 Sprint".into(),
+            room_count: 3,
+            room_names: vec![],
+        }];
+        let c1 = next_copy_template_name("🚀 Sprint", "Copy", &existing);
+        assert_eq!(c1, "🚀 Sprint (Copy)");
+        existing.push(BreakoutRoomTemplate {
+            id: "t2".into(),
+            name: "🚀 sprint (copy)".into(),
+            room_count: 3,
+            room_names: vec![],
+        });
+        let c2 = next_copy_template_name("🚀 Sprint", "Copy", &existing);
+        assert_eq!(c2, "🚀 Sprint (Copy 2)");
     }
 }

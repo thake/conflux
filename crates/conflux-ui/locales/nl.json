@@ -276,5 +276,20 @@
   "breakouts.err_leave": "Breakout-ruimte verlaten mislukt: {err}",
   "breakouts.err_join": "Deelnemen aan breakout-ruimte mislukt: {err}",
   "breakouts.err_extend": "Breakout-ruimtes verlengen mislukt: {err}",
-  "breakouts.err_move": "Deelnemer verplaatsen mislukt: {err}"
+  "breakouts.err_move": "Deelnemer verplaatsen mislukt: {err}",
+  "breakouts.clear_assign": "Wissen",
+  "breakouts.template_duplicate_tooltip": "Geselecteerd sjabloon dupliceren",
+  "breakouts.template_copy_suffix": "Kopie",
+  "polls.custom_options_heading": "Aangepaste opties (optioneel)",
+  "polls.option_n": "Optie {n}",
+  "polls.add_option": "+ Optie toevoegen",
+  "polls.start_custom": "Peiling starten",
+  "polls.active_fallback": "Actieve peiling",
+  "polls.status_live": "Live",
+  "polls.status_published": "Resultaten gepubliceerd",
+  "polls.status_ended": "Beëindigd",
+  "polls.votes_count": "{n} stem(men)",
+  "polls.yes": "Ja",
+  "polls.no": "Nee",
+  "settings.mic_clipping_warning": "Microfoon overstuurt — soft-limiter actief (verlaag ingangsniveau)"
 }

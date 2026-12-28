@@ -26,6 +26,7 @@ pub(super) struct SidebarDrawer {
     pub(super) breakout_template_dropdown: gtk4::DropDown,
     pub(super) breakout_template_name_entry: Entry,
     pub(super) breakout_template_save_btn: Button,
+    pub(super) breakout_template_duplicate_btn: Button,
     pub(super) breakout_template_delete_btn: Button,
     pub(super) breakout_duration_row: GtkBox,
     pub(super) breakout_duration_spin: gtk4::SpinButton,
@@ -39,9 +40,13 @@ pub(super) struct SidebarDrawer {
     pub(super) breakout_assign_box: GtkBox,
     pub(super) breakout_assign_title: Label,
     pub(super) breakout_auto_assign_btn: Button,
+    pub(super) breakout_clear_assign_btn: Button,
     pub(super) breakout_assign_list: ListBox,
     pub(super) poll_controls_box: GtkBox,
     pub(super) poll_question_entry: Entry,
+    pub(super) poll_options_expander: gtk4::Expander,
+    pub(super) poll_custom_options_list: ListBox,
+    pub(super) poll_add_option_btn: Button,
     pub(super) poll_start_yn_btn: Button,
     pub(super) poll_publish_btn: Button,
     pub(super) poll_cancel_btn: Button,
@@ -265,6 +270,15 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     breakout_template_dropdown.update_property(&[gtk4::accessible::Property::Label(&tr(
         "breakouts.template_select_tooltip",
     ))]);
+    let breakout_template_duplicate_btn = Button::builder()
+        .icon_name("edit-copy-symbolic")
+        .css_classes(["flat"])
+        .tooltip_text(tr("breakouts.template_duplicate_tooltip"))
+        .sensitive(false)
+        .build();
+    breakout_template_duplicate_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
+        "breakouts.template_duplicate_tooltip",
+    ))]);
     let breakout_template_delete_btn = Button::builder()
         .icon_name("user-trash-symbolic")
         .css_classes(["flat"])
@@ -275,6 +289,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         "breakouts.template_delete_tooltip",
     ))]);
     breakout_template_row.append(&breakout_template_dropdown);
+    breakout_template_row.append(&breakout_template_duplicate_btn);
     breakout_template_row.append(&breakout_template_delete_btn);
 
     let breakout_template_save_row = GtkBox::new(Orientation::Horizontal, 6);
@@ -436,8 +451,15 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .css_classes(["flat"])
         .visible(false)
         .build();
+    let breakout_clear_assign_btn = Button::builder()
+        .label(tr("breakouts.clear_assign"))
+        .css_classes(["flat"])
+        .visible(false)
+        .sensitive(false)
+        .build();
     breakout_assign_header.append(&breakout_assign_title);
     breakout_assign_header.append(&breakout_auto_assign_btn);
+    breakout_assign_header.append(&breakout_clear_assign_btn);
     let breakout_assign_list = ListBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
         .css_classes(["chat-list"])
@@ -477,7 +499,28 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .build();
     let poll_question_entry = Entry::builder()
         .placeholder_text(tr("polls.question_placeholder"))
+        .enable_emoji_completion(true)
         .hexpand(true)
+        .build();
+    let poll_custom_box = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(4)
+        .build();
+    let poll_custom_options_list = ListBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .css_classes(["chat-list"])
+        .build();
+    let poll_add_option_btn = Button::builder()
+        .label(tr("polls.add_option"))
+        .css_classes(["flat"])
+        .halign(gtk4::Align::Start)
+        .build();
+    poll_custom_box.append(&poll_custom_options_list);
+    poll_custom_box.append(&poll_add_option_btn);
+    let poll_options_expander = gtk4::Expander::builder()
+        .label(tr("polls.custom_options_heading"))
+        .expanded(false)
+        .child(&poll_custom_box)
         .build();
     let poll_btn_row = GtkBox::new(Orientation::Horizontal, 6);
     let poll_start_yn_btn = Button::builder()
@@ -498,6 +541,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     poll_btn_row.append(&poll_publish_btn);
     poll_btn_row.append(&poll_cancel_btn);
     poll_controls_box.append(&poll_question_entry);
+    poll_controls_box.append(&poll_options_expander);
     poll_controls_box.append(&poll_btn_row);
     poll_controls_box.append(&Separator::new(Orientation::Horizontal));
 
@@ -568,6 +612,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         breakout_template_dropdown,
         breakout_template_name_entry,
         breakout_template_save_btn,
+        breakout_template_duplicate_btn,
         breakout_template_delete_btn,
         breakout_duration_row,
         breakout_duration_spin,
@@ -581,9 +626,13 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         breakout_assign_box,
         breakout_assign_title,
         breakout_auto_assign_btn,
+        breakout_clear_assign_btn,
         breakout_assign_list,
         poll_controls_box,
         poll_question_entry,
+        poll_options_expander,
+        poll_custom_options_list,
+        poll_add_option_btn,
         poll_start_yn_btn,
         poll_publish_btn,
         poll_cancel_btn,

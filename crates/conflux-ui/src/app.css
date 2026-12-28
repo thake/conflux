@@ -261,6 +261,14 @@
             background-image: none;
             background-color: #22c55e;
         }
+        progressbar.mic-level-bar.mic-clipping > trough > progress {
+            background-color: #f59e0b;
+        }
+        .mic-clip-warning {
+            color: #f59e0b;
+            font-size: 12px;
+            font-weight: 600;
+        }
         .rooms-section-title {
             font-size: 12px;
             font-weight: 600;

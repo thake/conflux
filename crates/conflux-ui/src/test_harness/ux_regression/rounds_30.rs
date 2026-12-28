@@ -223,6 +223,19 @@ pub(super) async fn run_rounds_30(
             .and_then(|m| m.downcast::<gtk4::StringList>().ok())
             .is_some_and(|sl| sl.string(1).as_deref() == Some("🚀 Design"));
 
+        // Auto-Assign then Clear assignments -> resets attendee dropdowns back to Unassigned (0)
+        h.breakout_auto_assign_btn.emit_clicked();
+        tick().await;
+        let clear_enabled_after_auto = h.breakout_clear_assign_btn.is_sensitive();
+        h.breakout_clear_assign_btn.emit_clicked();
+        tick().await;
+        let clear_disabled_after_clear = !h.breakout_clear_assign_btn.is_sensitive();
+        let cleared_back_to_unassigned = h
+            .breakout_assign_list
+            .first_child()
+            .and_then(|r| find_dropdown_in_row(&r))
+            .is_some_and(|dd| dd.selected() == 0);
+
         // Save template with emoji name -> label flips to "Update" once saved
         h.breakout_template_name_entry
             .set_text("🚀 Sprint Workshop");
@@ -232,6 +245,17 @@ pub(super) async fn run_rounds_30(
         tick().await;
         let saved_count = h.media.borrow().settings.breakout_templates.len();
         let label_is_update = h.breakout_template_save_btn.label().as_deref() == Some("Update");
+
+        // Duplicate selected template -> creates "🚀 Sprint Workshop (Copy)" and selects it
+        h.breakout_template_duplicate_btn.emit_clicked();
+        tick().await;
+        let dup_count = h.media.borrow().settings.breakout_templates.len();
+        let dup_name = h.breakout_template_name_entry.text().to_string();
+        // Delete the duplicate copy so the rest of the test exercises the original template
+        h.breakout_template_delete_btn.emit_clicked();
+        tick().await;
+        h.breakout_template_dropdown.set_selected(1);
+        tick().await;
 
         // Tweaking Settings default rooms must NOT overwrite an actively loaded saved template
         let prev_def_rooms = h.settings_br_rooms_spin.value();
@@ -270,8 +294,13 @@ pub(super) async fn run_rounds_30(
 
         if !initially_collapsed
             || !save_initially_disabled
+            || !clear_enabled_after_auto
+            || !clear_disabled_after_clear
+            || !cleared_back_to_unassigned
             || !save_enabled_with_name
             || !label_is_update
+            || dup_count != 2
+            || dup_name != "🚀 Sprint Workshop (Copy)"
             || !template_count_protected
             || !custom_cleared_name
             || !auto_expanded_on_load
@@ -282,7 +311,7 @@ pub(super) async fn run_rounds_30(
             || after_del_count != 0
         {
             failures.push(format!(
-                "R30.1: Breakout template UX failed (collapsed={initially_collapsed}, save_dis={save_initially_disabled}, save_en={save_enabled_with_name}, upd={label_is_update}, prot={template_count_protected}, clr={custom_cleared_name}, auto_exp={auto_expanded_on_load}, assign={assign_has_design}, saved={saved_count}, restored_count={restored_count}, restored_names={restored_names:?}, after_del={after_del_count})"
+                "R30.1: Breakout template UX failed (collapsed={initially_collapsed}, save_dis={save_initially_disabled}, clr_en={clear_enabled_after_auto}, clr_dis={clear_disabled_after_clear}, clr_sel={cleared_back_to_unassigned}, save_en={save_enabled_with_name}, upd={label_is_update}, dup=({dup_count},{dup_name:?}), prot={template_count_protected}, clr={custom_cleared_name}, auto_exp={auto_expanded_on_load}, assign={assign_has_design}, saved={saved_count}, restored_count={restored_count}, restored_names={restored_names:?}, after_del={after_del_count})"
             ));
         }
 
@@ -453,6 +482,172 @@ pub(super) async fn run_rounds_30(
         if !bbb_ok || !jitsi_ok {
             failures.push(format!(
                 "R30.2: Per-protocol/phase breakout UX mismatch (bbb=({bbb_setup_vis},{bbb_active_hidden_idle},{bbb_dur_vis},{bbb_fj_vis},{bbb_setup_hidden_active},{bbb_active_vis},{bbb_extend_vis},{bbb_bc_vis},ext={bbb_extended:?}) req={bbb_req:?}; jitsi=({jitsi_active_vis},{jitsi_extend_hidden},{jitsi_bc_hidden},{jitsi_dur_vis},{jitsi_fj_vis}) req={jitsi_req:?})"
+            ));
+        }
+
+        h.leave_btn.emit_clicked();
+        tick().await;
+    }
+
+    // R30.3: Multi-Choice Custom-Option Polls Composer (works across BBB, Jitsi & Matrix):
+    // Adding custom options switches "Start Yes/No" -> "Start Poll" and sends custom options;
+    // blank custom options preserve 1-click Yes/No quick polls.
+    if crate::test_harness::ux_should_run("R30.3") {
+        *ran_cases += 1;
+        #[derive(Default)]
+        struct RecordingPollCtrl {
+            created: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+        }
+        impl conflux_core::PollController for RecordingPollCtrl {
+            fn create_poll<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                question: &'life1 str,
+                options: Vec<String>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = conflux_core::CoreResult<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.created
+                    .lock()
+                    .unwrap()
+                    .push((question.to_string(), options));
+                Box::pin(async { Ok(()) })
+            }
+            fn vote<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _poll_id: &'life1 str,
+                _option_ids: Vec<u32>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = conflux_core::CoreResult<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn publish_results<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _poll_id: &'life1 str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = conflux_core::CoreResult<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn cancel_poll<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = conflux_core::CoreResult<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        h.stack.set_visible_child_name("meeting");
+        let pctrl = Arc::new(RecordingPollCtrl::default());
+        {
+            let trait_obj: Arc<dyn conflux_core::PollController> = pctrl.clone();
+            let slot = Arc::clone(&h.active_polls);
+            h.rt.block_on(async move {
+                *slot.lock().await = Some(trait_obj);
+            });
+        }
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::StateChanged(
+                ConferenceState::Connected,
+            )))
+            .await;
+        let _ = ui_tx
+            .send(UiMsg::CapabilitiesUpdated(conflux_core::Capabilities {
+                polls: true,
+                poll_control: true,
+                poll_publish: true,
+                poll_cancel: true,
+                ..Default::default()
+            }))
+            .await;
+        tick().await;
+        h.polls_dock_btn.emit_clicked();
+        tick().await;
+
+        // Expand custom options, add a 3rd option, populate 3 emoji choices
+        h.poll_options_expander.set_expanded(true);
+        h.poll_add_option_btn.emit_clicked();
+        tick().await;
+        let choices = ["🚀 Ship today", "🧪 More testing", "📅 Next week"];
+        let mut r = h.poll_custom_options_list.first_child();
+        let mut i = 0usize;
+        while let Some(w) = r {
+            if let Some(e) = find_entry_in_row(&w)
+                && i < choices.len()
+            {
+                e.set_text(choices[i]);
+                i += 1;
+            }
+            r = w.next_sibling();
+        }
+        tick().await;
+        let label_switched_custom = h.poll_start_yn_btn.label().as_deref() == Some("Start Poll");
+        h.poll_question_entry.set_text("Release timing?");
+        h.poll_start_yn_btn.emit_clicked();
+        for _ in 0..15 {
+            tick().await;
+            if !pctrl.created.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        // After sending custom poll, composer resets to 2 blank rows + "Start Yes/No"
+        let reset_to_yn = h.poll_start_yn_btn.label().as_deref() == Some("Start Yes/No");
+        h.poll_question_entry.set_text("Quick check?");
+        h.poll_start_yn_btn.emit_clicked();
+        for _ in 0..15 {
+            tick().await;
+            if pctrl.created.lock().unwrap().len() >= 2 {
+                break;
+            }
+        }
+        let recorded = pctrl.created.lock().unwrap().clone();
+        let custom_ok = recorded.first().is_some_and(|(q, opts)| {
+            q == "Release timing?"
+                && opts == &vec!["🚀 Ship today", "🧪 More testing", "📅 Next week"]
+        });
+        let yn_ok = recorded
+            .get(1)
+            .is_some_and(|(q, opts)| q == "Quick check?" && opts == &vec!["Yes", "No"]);
+
+        if !label_switched_custom || !reset_to_yn || !custom_ok || !yn_ok {
+            failures.push(format!(
+                "R30.3: Multi-choice poll composer failed (custom_lbl={label_switched_custom}, reset_yn={reset_to_yn}, recorded={recorded:?})"
             ));
         }
 

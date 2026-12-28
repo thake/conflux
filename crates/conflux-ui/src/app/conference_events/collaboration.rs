@@ -483,20 +483,21 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 poll_publish_for_loop.set_sensitive(!poll.published);
                 poll_cancel_for_loop.set_sensitive(!poll.ended);
                 let q = if poll.question.trim().is_empty() {
-                    "Active Poll"
+                    tr("polls.active_fallback")
                 } else {
-                    poll.question.as_str()
+                    poll.question.clone()
                 };
-                poll_question_for_loop.set_text(q);
+                poll_question_for_loop.set_text(&q);
                 let total_votes: u32 = poll.options.iter().map(|o| o.vote_count).sum();
                 let state_lbl = if poll.published {
-                    "Results published"
+                    tr("polls.status_published")
                 } else if poll.ended {
-                    "Ended"
+                    tr("polls.status_ended")
                 } else {
-                    "Live"
+                    tr("polls.status_live")
                 };
-                poll_status_for_loop.set_text(&format!("{state_lbl} · {total_votes} vote(s)"));
+                let votes_lbl = tr_fmt("polls.votes_count", &[("n", &total_votes.to_string())]);
+                poll_status_for_loop.set_text(&format!("{state_lbl} · {votes_lbl}"));
                 for opt in poll.options {
                     let pct = (opt.vote_count * 100).checked_div(total_votes).unwrap_or(0);
                     let btn_lbl = if total_votes > 0 {
@@ -564,8 +565,8 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 media.borrow_mut().has_unread_poll = false;
                 poll_publish_for_loop.set_sensitive(false);
                 poll_cancel_for_loop.set_sensitive(false);
-                poll_question_for_loop.set_text("No active poll");
-                poll_status_for_loop.set_text("Start a poll or wait for the presenter.");
+                poll_question_for_loop.set_text(&tr("polls.no_active"));
+                poll_status_for_loop.set_text(&tr("polls.waiting_hint"));
                 let on_polls = show_sidebar_for_loop.is_active()
                     && sidebar_stack_for_loop.visible_child_name().as_deref() == Some("polls");
                 set_dock_btn_state(

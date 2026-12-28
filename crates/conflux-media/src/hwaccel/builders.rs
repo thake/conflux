@@ -14,7 +14,7 @@ pub fn build_video_encoder(
             VideoCodec::H264 => caps.h264_enc.as_deref(),
             VideoCodec::Vp8 => caps.vp8_enc.as_deref(),
             VideoCodec::Vp9 => caps.vp9_enc.as_deref(),
-            VideoCodec::Av1 => None,
+            VideoCodec::Av1 => caps.av1_enc.as_deref(),
         };
         if let Some(name) = hw_name
             && let Ok(built) =
@@ -301,7 +301,8 @@ pub(super) fn make_configured_encoder(
             }
             ("NV12", BitrateControl::KbpsU32("bitrate"))
         }
-        "vavp8enc" | "vaapivp8enc" | "vavp9enc" | "vaapivp9enc" | "qsvvp9enc" => {
+        "vavp8enc" | "vaapivp8enc" | "vavp9enc" | "vaapivp9enc" | "qsvvp9enc" | "vaav1enc"
+        | "qsvav1enc" => {
             if has_prop(&elem, "rate-control") {
                 elem.set_property_from_str("rate-control", "cbr");
             }
@@ -312,6 +313,48 @@ pub(super) fn make_configured_encoder(
                 elem.set_property("key-int-max", gop);
             } else if has_prop(&elem, "keyframe-period") {
                 elem.set_property("keyframe-period", gop);
+            }
+            if has_prop(&elem, "b-frames") {
+                elem.set_property("b-frames", 0u32);
+            }
+            if has_prop(&elem, "target-usage") {
+                elem.set_property("target-usage", 4u32);
+            }
+            ("NV12", BitrateControl::KbpsU32("bitrate"))
+        }
+        "nvvp8enc" | "nvvp9enc" | "nvav1enc" => {
+            if has_prop(&elem, "rc-mode") {
+                elem.set_property_from_str("rc-mode", "cbr");
+            }
+            if has_prop(&elem, "preset") {
+                elem.set_property_from_str("preset", "low-latency-hq");
+            }
+            if has_prop(&elem, "zerolatency") {
+                elem.set_property("zerolatency", true);
+            }
+            if has_prop(&elem, "bitrate") {
+                elem.set_property("bitrate", kbps);
+            }
+            if has_prop(&elem, "gop-size") {
+                elem.set_property("gop-size", gop as i32);
+            }
+            if has_prop(&elem, "bframes") {
+                elem.set_property("bframes", 0u32);
+            }
+            ("NV12", BitrateControl::KbpsU32("bitrate"))
+        }
+        "vtenc_av1" | "mfav1enc" => {
+            if has_prop(&elem, "realtime") {
+                elem.set_property("realtime", true);
+            }
+            if has_prop(&elem, "low-latency") {
+                elem.set_property("low-latency", true);
+            }
+            if has_prop(&elem, "bitrate") {
+                elem.set_property("bitrate", kbps);
+            }
+            if has_prop(&elem, "gop-size") {
+                elem.set_property("gop-size", gop as i32);
             }
             ("NV12", BitrateControl::KbpsU32("bitrate"))
         }
@@ -407,6 +450,34 @@ mod tests {
             build_video_encoder(VideoCodec::Vp8, 550_000, 15, false).expect("SW VP8 enc");
         assert!(!sw_vp8_enc.is_hardware);
         sw_vp8_enc.set_bitrate_bps(300_000);
+
+        let sw_vp9_enc =
+            build_video_encoder(VideoCodec::Vp9, 650_000, 15, false).expect("SW VP9 enc");
+        assert!(!sw_vp9_enc.is_hardware);
+        sw_vp9_enc.set_bitrate_bps(250_000);
+
+        if has_av1_support()
+            && let Ok(sw_av1_enc) = build_video_encoder(VideoCodec::Av1, 600_000, 15, false)
+        {
+            assert!(!sw_av1_enc.is_hardware);
+            sw_av1_enc.set_bitrate_bps(300_000);
+        }
+
+        // Verify summary_label covers all 4 codec families including HW AV1 enc/dec
+        let full_caps = HwAccelCapabilities {
+            h264_enc: Some("vah264enc".into()),
+            h264_dec: Some("vah264dec".into()),
+            vp8_enc: Some("vavp8enc".into()),
+            vp8_dec: Some("vavp8dec".into()),
+            vp9_enc: Some("vavp9enc".into()),
+            vp9_dec: Some("vavp9dec".into()),
+            av1_enc: Some("vaav1enc".into()),
+            av1_dec: Some("vaav1dec".into()),
+        };
+        assert_eq!(
+            full_caps.summary_label(),
+            "VA-API (H.264 enc/dec, VP8 enc/dec, VP9 enc/dec, AV1 enc/dec)"
+        );
 
         let sw_h264_dec = build_video_decoder(VideoCodec::H264, false).expect("SW H.264 dec");
         assert!(!sw_h264_dec.is_hardware);

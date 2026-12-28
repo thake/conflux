@@ -276,5 +276,20 @@
   "breakouts.err_leave": "Falha ao sair da sala simultânea: {err}",
   "breakouts.err_join": "Falha ao entrar na sala simultânea: {err}",
   "breakouts.err_extend": "Falha ao estender salas simultâneas: {err}",
-  "breakouts.err_move": "Falha ao mover participante: {err}"
+  "breakouts.err_move": "Falha ao mover participante: {err}",
+  "breakouts.clear_assign": "Limpar",
+  "breakouts.template_duplicate_tooltip": "Duplicar modelo selecionado",
+  "breakouts.template_copy_suffix": "Cópia",
+  "polls.custom_options_heading": "Opções personalizadas (opcional)",
+  "polls.option_n": "Opção {n}",
+  "polls.add_option": "+ Adicionar opção",
+  "polls.start_custom": "Iniciar enquete",
+  "polls.active_fallback": "Enquete ativa",
+  "polls.status_live": "Ativa",
+  "polls.status_published": "Resultados publicados",
+  "polls.status_ended": "Encerrada",
+  "polls.votes_count": "{n} voto(s)",
+  "polls.yes": "Sim",
+  "polls.no": "Não",
+  "settings.mic_clipping_warning": "Microfone saturando — limitador ativo (reduza o ganho)"
 }
