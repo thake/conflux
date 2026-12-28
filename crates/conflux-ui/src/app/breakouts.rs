@@ -73,16 +73,6 @@ pub(crate) fn handle_switch_to_breakout_room(
         ctx.show_toast(&reason, 5);
         return;
     }
-    ctx.media.borrow_mut().breakout_active_name = Some(room_name.clone());
-    {
-        let conf_url = crate::app::background_rules::current_conference_url(ctx);
-        let _ = crate::app::background_rules::apply_for_context(
-            ctx,
-            conf_url.as_deref(),
-            Some(room_name.as_str()),
-            true,
-        );
-    }
     let active_backend_for_loop = Arc::clone(&ctx.active_backend);
     let active_polls_for_loop = Arc::clone(&ctx.active_polls);
     let active_slide_for_loop = Rc::clone(&ctx.active_slide_for_draw);
@@ -139,6 +129,15 @@ pub(crate) fn handle_switch_to_breakout_room(
         if m.breakout_active_deadline.is_none() {
             m.breakout_active_deadline = m.breakout_timers.first().and_then(|t| t.deadline);
         }
+    }
+    {
+        let conf_url = crate::app::background_rules::current_conference_url(ctx);
+        let _ = crate::app::background_rules::apply_for_context(
+            ctx,
+            conf_url.as_deref(),
+            Some(room_name.as_str()),
+            true,
+        );
     }
     // Snapshot live mute, camera, call timer, and breakout countdown timers
     // BEFORE `teardown_media` so switching to a breakout room never silently
@@ -472,12 +471,6 @@ pub(crate) fn handle_switch_to_breakout_room(
 }
 
 pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
-    ctx.media.borrow_mut().breakout_active_name = None;
-    {
-        let conf_url = crate::app::background_rules::current_conference_url(ctx);
-        let _ =
-            crate::app::background_rules::apply_for_context(ctx, conf_url.as_deref(), None, true);
-    }
     let active_backend_for_loop = Arc::clone(&ctx.active_backend);
     let active_breakouts_for_loop = Arc::clone(&ctx.active_breakouts);
     let active_polls_for_loop = Arc::clone(&ctx.active_polls);
@@ -531,6 +524,11 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
     }
     if !in_breakout_for_loop.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return;
+    }
+    {
+        let conf_url = crate::app::background_rules::current_conference_url(ctx);
+        let _ =
+            crate::app::background_rules::apply_for_context(ctx, conf_url.as_deref(), None, true);
     }
     info!("Returning from breakout room to main room");
     let (preserve_muted, preserve_cam, preserve_since, preserve_timers) = {
