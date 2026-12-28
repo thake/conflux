@@ -102,6 +102,10 @@ pub(crate) struct SnapshotWidgets {
     pub(crate) breakout_active_label: Label,
     pub(crate) polls_dock_btn: Button,
     pub(crate) poll_controls_box: GtkBox,
+    pub(crate) poll_question_entry: Entry,
+    pub(crate) poll_options_expander: gtk4::Expander,
+    pub(crate) poll_add_option_btn: Button,
+    pub(crate) poll_custom_options_list: ListBox,
     pub(crate) poll_question_label: Label,
     pub(crate) poll_status_label: Label,
     pub(crate) poll_options_box: GtkBox,
@@ -188,7 +192,7 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
         }
         w.save_dlg_win.close();
 
-        // 9, 10, 16, 17, 18. GNOME-Settings-style Preferences Dialog pages
+        // 9, 21, 10, 16, 17, 18. GNOME-Settings-style Preferences Dialog pages
         w.settings_stack.set_visible_child_name("audio");
         w.settings_window.present();
         wait_frame().await;
@@ -196,6 +200,13 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
             capture_window_snapshot(&w.settings_window, &dir.join("09_settings_audio_video.png"))
         {
             error!(error = %e, "Snapshot 09 failed");
+        }
+        w.settings_stack.set_visible_child_name("video");
+        wait_frame().await;
+        if let Err(e) =
+            capture_window_snapshot(&w.settings_window, &dir.join("21_settings_video_codec.png"))
+        {
+            error!(error = %e, "Snapshot 21 failed");
         }
         w.settings_stack.set_visible_child_name("background");
         w.bg_office_radio.set_active(true);
@@ -487,10 +498,10 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
         w.reactions_btn.set_visible(true);
         w.raise_hand_btn.set_visible(true);
         w.chat_recipient_row.set_visible(true);
+        w.diagnostics_hud_check.set_active(true);
         w.diagnostics_hud_body.set_text(
             "Codec:     H.264 (vah264enc, GPU) (720p)\nQuality:   High · 1800 kbps · loss 0.0% · 0 adapts\nSimulcast: q/h/f (active: q,h,f)\nMedia:     3 remote video · audio tx 418 / rx 412\nSecurity:  AES-128-GCM · key #0 · tx 1240 / rx 1236 (0 err)",
         );
-        w.diagnostics_hud_check.set_active(true);
         sync_drawer_ui(
             &w.sidebar,
             &w.sidebar_stack,
@@ -706,10 +717,34 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
         w.breakout_assign_box.set_visible(false);
         w.breakouts_list.set_visible(true);
 
-        // 12. Live Polls Drawer
+        // 12. Live Polls Drawer (active poll tally + multi-choice custom options composer)
         w.breakout_active_banner.set_visible(false);
         w.whiteboard_draw_bar.set_visible(false);
         w.poll_controls_box.set_visible(true);
+        w.poll_question_entry.set_text("Next sprint focus?");
+        w.poll_options_expander.set_expanded(true);
+        w.poll_add_option_btn.emit_clicked();
+        {
+            let demo_choices = ["🚀 Ship v0.1.0", "🧪 More live interop", "🎨 UI polish"];
+            let mut row_opt = w.poll_custom_options_list.first_child();
+            let mut idx = 0usize;
+            while let Some(row) = row_opt {
+                if let Some(bx) = row.first_child() {
+                    let mut child = bx.first_child();
+                    while let Some(c) = child {
+                        if let Ok(entry) = c.clone().downcast::<Entry>() {
+                            if idx < demo_choices.len() {
+                                entry.set_text(demo_choices[idx]);
+                                idx += 1;
+                            }
+                            break;
+                        }
+                        child = c.next_sibling();
+                    }
+                }
+                row_opt = row.next_sibling();
+            }
+        }
         while let Some(child) = w.poll_options_box.first_child() {
             w.poll_options_box.remove(&child);
         }
@@ -767,7 +802,7 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
             }
         }
 
-        info!(dir = %dir.display(), "Captured all 20 UI snapshots");
+        info!(dir = %dir.display(), "Captured all 21 UI snapshots");
         w.app.quit();
     });
 }

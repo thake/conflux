@@ -21,10 +21,10 @@ Conflux automatically detects the right protocol from any meeting link you paste
 ## Key Features
 
 - **Distraction-Free Dark Interface:** Unified stepped dark theme across every screen (with **Light** and **System + Dark Calls** options in Settings) and automatic screen-sleep/suspend inhibition during active calls.
-- **Conference Rooms & Smart Join:** Pre-join camera & mic check, **Saved Rooms** with custom names and `#tags`, **Recent Rooms**, instant **Quick Search**, automatic **per-host display-name recall**, built-in **Meeting Links Help**, and auto-detected E2EE passphrase / meeting passcode prompts.
-- **Studio-Grade Audio & Video:** **DeepFilterNet3 AI Studio** noise suppression (default) + AEC3/AGC, halo-free guided-filter background blur & virtual backgrounds, GPU hardware acceleration (VA-API / NVENC / VideoToolbox / D3D11 with one-click disable), 360p–1080p presets, and adaptive simulcast.
-- **Flexible Layouts & Dual-Monitor Presenter Mode:** 5 meeting layouts (Gallery, Speaker, Gallery at Top, Side-by-Side, Focus), multi-pin spotlight, dual-monitor screen pop-out, simultaneous webcam + screen share with system audio, and a **Presenter Companion** supporting both **Minimal** floating strip and **2nd Monitor** gallery modes.
-- **Security & Ergonomics:** Optional **SFrame AES-128-GCM** end-to-end encryption (with HKDF ratcheting & replay protection), strict TLS + same-origin redirect / SSRF guards, automated `cargo-deny` supply-chain checks & untrusted wire-parser fuzzing, Live Diagnostics HUD (`Ctrl+Shift+I`), configurable keyboard shortcuts, rich harmonic notifications, GNOME-style sidebar Settings, and 8 languages (`en`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`).
+- **Conference Rooms & Smart Join:** Pre-join camera preview & always-on mic meter (with clipping alert), **Saved Rooms** with custom names and `#tags`, **Recent Rooms**, instant **Quick Search**, automatic **per-host display-name recall**, built-in **Meeting Links Help**, and auto-detected E2EE passphrase / meeting passcode prompts.
+- **Studio-Grade Audio & GPU-Accelerated Video:** **DeepFilterNet3 AI Studio** noise suppression (default) + AEC3/AGC (6 dB headroom + soft-limiter & in-call clipping indicator), halo-free guided-filter background blur & virtual backgrounds, hardware-aware codec negotiation (`Auto (GPU)` / `H.264` / `VP8` / `VP9 SVC` / `AV1` in Settings; VA-API / NVENC / QSV / VideoToolbox / D3D11 with one-click disable), 360p–1080p presets, and adaptive multi-layer simulcast.
+- **Flexible Layouts, Collaboration & Dual-Monitor Presenter Mode:** 5 meeting layouts (Gallery, Speaker, Gallery at Top, Side-by-Side, Focus) with gallery paging across all view modes, active-speaker highlighting, raised-hand video badges, **Breakout Room Templates** (emoji room names & per-protocol options), **Multi-Choice Custom Polls**, simultaneous webcam + screen share with system audio, and a **Presenter Companion** supporting both **Minimal** floating strip and **2nd Monitor** gallery modes.
+- **Security & Ergonomics:** Optional **SFrame AES-128-GCM** end-to-end encryption (with HKDF ratcheting, replay protection & verified Chrome WebCrypto H.264/Opus interop), strict TLS + same-origin redirect / SSRF guards, automated `cargo-deny` supply-chain checks & untrusted wire-parser fuzzing, Live Diagnostics HUD (`Ctrl+Shift+I`), configurable keyboard shortcuts, rich harmonic notifications, GNOME-style sidebar Settings, and 8 languages (`en`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`).
 
 ---
 
@@ -54,13 +54,13 @@ Conflux automatically detects the right protocol from any meeting link you paste
 | :---: | :---: |
 | ![Focus Mode](docs/screenshots/07_meeting_focus.png) | ![People List](docs/screenshots/08_meeting_people.png) |
 
-| Whiteboard & Breakout Rooms | Live Polls |
+| Whiteboard & Active Breakout Rooms | Breakout Templates & Attendee Assignment |
 | :---: | :---: |
-| ![BBB Whiteboard & Breakouts](docs/screenshots/11_bbb_whiteboard_breakouts.png) | ![BBB Live Polls](docs/screenshots/12_bbb_live_polls.png) |
+| ![BBB Whiteboard & Breakouts](docs/screenshots/11_bbb_whiteboard_breakouts.png) | ![Breakout Room Templates Setup](docs/screenshots/20_breakouts_templates_setup.png) |
 
-| Live Diagnostics HUD (`Ctrl+Shift+I`) & E2EE | |
+| Live & Multi-Choice Polls | Live Diagnostics HUD (`Ctrl+Shift+I`) & E2EE |
 | :---: | :---: |
-| ![Diagnostics HUD & E2EE](docs/screenshots/15_diagnostics_hud_e2ee.png) | |
+| ![BBB Live Polls](docs/screenshots/12_bbb_live_polls.png) | ![Diagnostics HUD & E2EE](docs/screenshots/15_diagnostics_hud_e2ee.png) |
 
 ### Presenter Mode (Minimal Strip & 2nd-Monitor Gallery)
 
@@ -70,13 +70,17 @@ Conflux automatically detects the right protocol from any meeting link you paste
 
 ### Settings (GNOME-Style Sidebar Navigation)
 
-| Audio Settings | Virtual Backgrounds & Blur |
+| Audio & AI Noise Suppression | Video, Preferred Codec & GPU Acceleration |
 | :---: | :---: |
-| ![Settings Audio](docs/screenshots/09_settings_audio_video.png) | ![Settings Background](docs/screenshots/10_settings_background.png) |
+| ![Settings Audio](docs/screenshots/09_settings_audio_video.png) | ![Settings Video & Codec](docs/screenshots/21_settings_video_codec.png) |
 
-| Keyboard Shortcuts | Notifications |
+| Virtual Backgrounds & Blur | Keyboard Shortcuts |
 | :---: | :---: |
-| ![Settings Shortcuts](docs/screenshots/16_settings_shortcuts.png) | ![Settings Notifications](docs/screenshots/17_settings_notifications.png) |
+| ![Settings Background](docs/screenshots/10_settings_background.png) | ![Settings Shortcuts](docs/screenshots/16_settings_shortcuts.png) |
+
+| Notifications | Meeting Links Help |
+| :---: | :---: |
+| ![Settings Notifications](docs/screenshots/17_settings_notifications.png) | ![Settings Help](docs/screenshots/18_settings_help.png) |
 
 ---
 
