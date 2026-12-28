@@ -20,6 +20,7 @@ pub(crate) struct BgRulesWidgets {
     pub(crate) pattern_entry: Entry,
     pub(crate) scope_dropdown: DropDown,
     pub(crate) effect_dropdown: DropDown,
+    pub(crate) browse_btn: Button,
     pub(crate) add_btn: Button,
     pub(crate) custom_path_lbl: Label,
     pub(crate) rules_list: GtkBox,
@@ -76,6 +77,11 @@ pub(crate) fn build_bg_rules_section() -> BgRulesWidgets {
     let effect_dropdown = DropDown::new(Some(StringList::new(&eff_refs)), gtk4::Expression::NONE);
     effect_dropdown.set_selected(3); // Modern Office default for new rules
 
+    let browse_btn = Button::builder()
+        .label(tr("settings.bg_choose"))
+        .visible(false)
+        .build();
+
     let add_btn = Button::builder()
         .label(tr("settings.bg_rules_add"))
         .css_classes(["suggested-action"])
@@ -89,6 +95,7 @@ pub(crate) fn build_bg_rules_section() -> BgRulesWidgets {
     let row2 = GtkBox::new(Orientation::Horizontal, 6);
     row2.append(&scope_dropdown);
     row2.append(&effect_dropdown);
+    row2.append(&browse_btn);
 
     let custom_path_lbl = Label::builder()
         .xalign(0.0)
@@ -113,6 +120,7 @@ pub(crate) fn build_bg_rules_section() -> BgRulesWidgets {
         pattern_entry,
         scope_dropdown,
         effect_dropdown,
+        browse_btn,
         add_btn,
         custom_path_lbl,
         rules_list,
@@ -296,19 +304,79 @@ pub(crate) fn wire_bg_rules_ui(ctx: &Rc<AppContext>) {
             });
     }
 
+    let open_rule_image_picker = {
+        let ctx_c = Rc::clone(ctx);
+        let sync = Rc::clone(&sync_add_sensitivity);
+        Rc::new(move || {
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some(&tr("settings.bg_image_filter")));
+            filter.add_mime_type("image/png");
+            filter.add_mime_type("image/jpeg");
+            filter.add_mime_type("image/webp");
+            let filters = gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&filter);
+            let dialog = gtk4::FileDialog::builder()
+                .title(tr("settings.bg_dialog_title"))
+                .filters(&filters)
+                .build();
+            let ctx_cb = Rc::clone(&ctx_c);
+            let sync_cb = Rc::clone(&sync);
+            let parent_win: gtk4::Window = if ctx_c.settings.window.is_visible() {
+                ctx_c.settings.window.clone()
+            } else {
+                ctx_c.window.clone().upcast()
+            };
+            dialog.open(Some(&parent_win), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                    && validate_background_image(&path).is_ok()
+                {
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image")
+                        .to_string();
+                    *ctx_cb.settings.bg_rules.pending_custom_image.borrow_mut() = Some(path);
+                    ctx_cb.settings.bg_rules.custom_path_lbl.set_text(&fname);
+                    ctx_cb.settings.bg_rules.custom_path_lbl.set_visible(true);
+                } else if ctx_cb
+                    .settings
+                    .bg_rules
+                    .pending_custom_image
+                    .borrow()
+                    .is_none()
+                {
+                    ctx_cb.settings.bg_rules.effect_dropdown.set_selected(3);
+                    ctx_cb.settings.bg_rules.browse_btn.set_visible(false);
+                    ctx_cb.settings.bg_rules.custom_path_lbl.set_visible(false);
+                }
+                sync_cb();
+            });
+        })
+    };
+
+    {
+        let open_picker = Rc::clone(&open_rule_image_picker);
+        ctx.settings.bg_rules.browse_btn.connect_clicked(move |_| {
+            open_picker();
+        });
+    }
+
     {
         let ctx_c = Rc::clone(ctx);
         let sync = Rc::clone(&sync_add_sensitivity);
+        let open_picker = Rc::clone(&open_rule_image_picker);
         ctx.settings
             .bg_rules
             .effect_dropdown
             .connect_selected_notify(move |dd| {
                 if dd.selected() != 6 {
+                    ctx_c.settings.bg_rules.browse_btn.set_visible(false);
                     ctx_c.settings.bg_rules.custom_path_lbl.set_visible(false);
                     sync();
                     return;
                 }
-                // Reuse existing validated custom image if already chosen, or open picker
+                ctx_c.settings.bg_rules.browse_btn.set_visible(true);
                 if let Some(ref p) = *ctx_c.settings.bg_rules.pending_custom_image.borrow() {
                     let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("image");
                     ctx_c.settings.bg_rules.custom_path_lbl.set_text(fname);
@@ -316,43 +384,7 @@ pub(crate) fn wire_bg_rules_ui(ctx: &Rc<AppContext>) {
                     sync();
                     return;
                 }
-                let filter = gtk4::FileFilter::new();
-                filter.set_name(Some(&tr("settings.bg_image_filter")));
-                filter.add_mime_type("image/png");
-                filter.add_mime_type("image/jpeg");
-                filter.add_mime_type("image/webp");
-                let filters = gio::ListStore::new::<gtk4::FileFilter>();
-                filters.append(&filter);
-                let dialog = gtk4::FileDialog::builder()
-                    .title(tr("settings.bg_dialog_title"))
-                    .filters(&filters)
-                    .build();
-                let ctx_cb = Rc::clone(&ctx_c);
-                let sync_cb = Rc::clone(&sync);
-                let parent_win: gtk4::Window = if ctx_c.settings.window.is_visible() {
-                    ctx_c.settings.window.clone()
-                } else {
-                    ctx_c.window.clone().upcast()
-                };
-                dialog.open(Some(&parent_win), gio::Cancellable::NONE, move |res| {
-                    if let Ok(file) = res
-                        && let Some(path) = file.path()
-                        && validate_background_image(&path).is_ok()
-                    {
-                        let fname = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("image")
-                            .to_string();
-                        *ctx_cb.settings.bg_rules.pending_custom_image.borrow_mut() = Some(path);
-                        ctx_cb.settings.bg_rules.custom_path_lbl.set_text(&fname);
-                        ctx_cb.settings.bg_rules.custom_path_lbl.set_visible(true);
-                    } else {
-                        ctx_cb.settings.bg_rules.effect_dropdown.set_selected(3);
-                        ctx_cb.settings.bg_rules.custom_path_lbl.set_visible(false);
-                    }
-                    sync_cb();
-                });
+                open_picker();
             });
     }
 
@@ -382,6 +414,13 @@ pub(crate) fn wire_bg_rules_ui(ctx: &Rc<AppContext>) {
             };
             if added {
                 w.pattern_entry.set_text("");
+                if w.effect_dropdown.selected() == 6 {
+                    // Clear the pending custom image so the next custom-image rule prompts
+                    // cleanly for a fresh image (or user can click Choose Image…).
+                    *w.pending_custom_image.borrow_mut() = None;
+                    w.custom_path_lbl.set_text("");
+                    w.custom_path_lbl.set_visible(false);
+                }
                 rebuild_bg_rules_list(&ctx_c);
                 reapply_for_current_ui_state(&ctx_c, false);
                 sync();

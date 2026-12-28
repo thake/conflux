@@ -14,6 +14,28 @@ use tokio::sync::Mutex;
 
 pub(crate) type ChatRecipientList = Rc<RefCell<Vec<(Option<String>, String)>>>;
 
+/// Pure-core focus guard: suppresses chimes/notifications when `only_when_unfocused` is true
+/// and either the main window or any auxiliary Conflux window (Settings, Presenter Companion,
+/// Save Room, Pop-Out) currently holds focus.
+pub(crate) fn should_suppress_for_focus(
+    only_when_unfocused: bool,
+    main_active: bool,
+    any_auxiliary_window_active: bool,
+) -> bool {
+    only_when_unfocused && (main_active || any_auxiliary_window_active)
+}
+
+/// Returns `true` when ANY visible Conflux window (main window, Settings dialog, Save Room
+/// dialog, Presenter Companion, pop-out screen, or child modal) currently holds focus.
+pub(crate) fn is_any_app_window_active(app: &Application, main_window: &ApplicationWindow) -> bool {
+    let any_aux = app.active_window().is_some_and(|w| w.is_active())
+        || gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|obj| obj.downcast::<gtk4::Window>().ok())
+            .any(|w| w.is_visible() && w.is_active());
+    should_suppress_for_focus(true, main_window.is_active(), any_aux)
+}
+
 /// Dispatches a configurable sound chime and/or Freedesktop desktop notification according
 /// to the user's [`crate::config::NotificationSettings`] and current window focus state.
 pub(crate) fn dispatch_notification(
@@ -45,7 +67,7 @@ pub(crate) fn dispatch_notification(
     if !event_enabled {
         return;
     }
-    if cfg.only_when_unfocused && window.is_active() {
+    if cfg.only_when_unfocused && is_any_app_window_active(app, window) {
         return;
     }
     // Always record into `notification_test_log` (capped at 64 entries) so headless GTK4 E2E
@@ -283,4 +305,17 @@ pub(crate) fn format_compact_protocol_badge(detail: &str) -> String {
         return "LiveKit Meet".to_string();
     }
     trimmed.chars().take(28).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_guard_suppresses_notifications_when_settings_or_any_app_window_is_active() {
+        assert!(should_suppress_for_focus(true, true, false));
+        assert!(should_suppress_for_focus(true, false, true));
+        assert!(!should_suppress_for_focus(true, false, false));
+        assert!(!should_suppress_for_focus(false, true, true));
+    }
 }

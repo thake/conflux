@@ -598,8 +598,35 @@ pub(super) async fn run_rounds_31(
         let default_still_intact =
             h.media.borrow().settings.background_effect == saved_default_before;
 
+        // 5. Verify two distinct custom-image rules clear pending_custom_image between adds
+        //    and expose Choose Image… button so each rule can have its own custom image
+        let img_a = std::path::PathBuf::from("/tmp/rule_a.png");
+        let img_b = std::path::PathBuf::from("/tmp/rule_b.png");
+        *h.bg_rule_pending_image.borrow_mut() = Some(img_a.clone());
+        h.bg_rule_effect_dropdown.set_selected(6); // Custom Image…
+        h.bg_rule_scope_dropdown.set_selected(2); // Breakout
+        h.bg_rule_pattern_entry.set_text("Room A");
+        tick().await;
+        let browse_visible_on_custom = h.bg_rule_browse_btn.get_visible();
+        h.bg_rule_add_btn.emit_clicked();
+        tick().await;
+        let pending_cleared_after_add = h.bg_rule_pending_image.borrow().is_none();
+
+        *h.bg_rule_pending_image.borrow_mut() = Some(img_b.clone());
+        h.bg_rule_pattern_entry.set_text("Room B");
+        tick().await;
+        h.bg_rule_add_btn.emit_clicked();
+        tick().await;
+        let custom_rules_distinct = {
+            let rules = &h.media.borrow().settings.background_rules;
+            rules.len() == 4
+                && rules[2].background_effect == BackgroundEffect::Image(img_a).as_key()
+                && rules[3].background_effect == BackgroundEffect::Image(img_b).as_key()
+        };
+
         // Clean up rules & reset background back to Off
         h.media.borrow_mut().settings.background_rules.clear();
+        h.bg_rule_effect_dropdown.set_selected(3);
         h.bg_off_radio.set_active(true);
         h.url_entry.set_text("");
         tick().await;
@@ -616,9 +643,12 @@ pub(super) async fn run_rounds_31(
                 != BackgroundEffect::Preset(conflux_media::BackgroundPreset::ModernOffice)
             || restored_default_eff != BackgroundEffect::SoftBlur
             || !default_still_intact
+            || !browse_visible_on_custom
+            || !pending_cleared_after_add
+            || !custom_rules_distinct
         {
             failures.push(format!(
-                "R31.4: auto-assign background rules mismatch (rules={rule_count}, rows={has_list_rows}, prejoin={prejoin_live_eff:?}, dd3={prejoin_dd_office}, def_ok={default_unchanged_prejoin}, br={breakout_live_eff:?}, main={restored_main_eff:?}, def_restored={restored_default_eff:?}, def_intact={default_still_intact})"
+                "R31.4: auto-assign background rules mismatch (rules={rule_count}, rows={has_list_rows}, prejoin={prejoin_live_eff:?}, dd3={prejoin_dd_office}, def_ok={default_unchanged_prejoin}, br={breakout_live_eff:?}, main={restored_main_eff:?}, def_restored={restored_default_eff:?}, def_intact={default_still_intact}, browse_vis={browse_visible_on_custom}, cleared={pending_cleared_after_add}, distinct={custom_rules_distinct})"
             ));
         }
     }
