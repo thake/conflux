@@ -668,18 +668,149 @@ pub fn notification_sound_notes(cue: NotificationSound) -> (&'static [ChimeNote]
     }
 }
 
-/// Plays a rich, bright harmonic arpeggio test chime on the selected speaker.
+/// Resolves a native open-source Linux desktop sound-theme audio file (e.g. `Yaru` or
+/// `sound-theme-freedesktop` `.oga`/`.ogg`/`.wav`) matching the requested cue names.
+fn resolve_sound_theme_file(candidates: &[&str]) -> Option<std::path::PathBuf> {
+    if crate::platform::fake_media_enabled() {
+        return None;
+    }
+    let mut base_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        base_dirs.push(std::path::PathBuf::from(xdg).join("sounds"));
+    } else if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        base_dirs.push(std::path::PathBuf::from(home).join(".local/share/sounds"));
+    }
+    if let Ok(xdg_dirs) = std::env::var("XDG_DATA_DIRS") {
+        for d in xdg_dirs.split(':').filter(|s| !s.trim().is_empty()) {
+            base_dirs.push(std::path::PathBuf::from(d).join("sounds"));
+        }
+    }
+    for fallback in ["/usr/local/share/sounds", "/usr/share/sounds"] {
+        let p = std::path::PathBuf::from(fallback);
+        if !base_dirs.contains(&p) {
+            base_dirs.push(p);
+        }
+    }
+    // Prefer modern open-source desktop themes (`Yaru`, `ocean`, `freedesktop`, `gnome`).
+    let themes = ["Yaru", "ocean", "freedesktop", "gnome"];
+    let exts = ["oga", "ogg", "wav"];
+    for theme in themes {
+        for dir in &base_dirs {
+            let stereo = dir.join(theme).join("stereo");
+            if !stereo.is_dir() {
+                continue;
+            }
+            for name in candidates {
+                for ext in exts {
+                    let path = stereo.join(format!("{name}.{ext}"));
+                    if path.is_file() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns the freedesktop sound-theme event names for a [`NotificationSound`].
+pub fn notification_sound_theme_names(cue: NotificationSound) -> &'static [&'static str] {
+    match cue {
+        NotificationSound::Chat => &["message-new-instant", "message", "dialog-information"],
+        NotificationSound::ParticipantJoined => &["device-added", "service-login", "complete"],
+        NotificationSound::ParticipantLeft => &["device-removed", "service-logout"],
+        NotificationSound::HandRaised => &["bell", "dialog-question", "dialog-information"],
+        NotificationSound::LobbyAdmitted => &["complete", "dialog-information"],
+        NotificationSound::ConnectionAlert => &["dialog-warning", "dialog-error", "bell"],
+    }
+}
+
+/// Plays an audio file (e.g. `.oga` / `.ogg` / `.wav` from `Yaru` or `sound-theme-freedesktop`)
+/// on the user's selected Conflux speaker device via GStreamer. Returns `true` if spawned cleanly.
+fn try_play_sound_file(speaker_target: Option<&str>, path: std::path::PathBuf) -> bool {
+    let target = speaker_target.map(ToOwned::to_owned);
+    std::thread::spawn(move || {
+        let pipeline = gst::Pipeline::new();
+        let guard = crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-sound-theme");
+        let Ok(src) = gst::ElementFactory::make("filesrc")
+            .property("location", path.to_string_lossy().as_ref())
+            .build()
+        else {
+            return;
+        };
+        let Ok(decode) = gst::ElementFactory::make("decodebin").build() else {
+            return;
+        };
+        let Ok(conv) = gst::ElementFactory::make("audioconvert").build() else {
+            return;
+        };
+        let Ok(resamp) = gst::ElementFactory::make("audioresample").build() else {
+            return;
+        };
+        let Ok(sink) = crate::platform::make_audio_sink(target.as_deref(), true) else {
+            return;
+        };
+        if pipeline
+            .add_many([&src, &decode, &conv, &resamp, &sink])
+            .is_err()
+            || src.link(&decode).is_err()
+            || gst::Element::link_many([&conv, &resamp, &sink]).is_err()
+        {
+            return;
+        }
+        let conv_weak = conv.downgrade();
+        decode.connect_pad_added(move |_, src_pad| {
+            let Some(conv_el) = conv_weak.upgrade() else {
+                return;
+            };
+            if let Some(sink_pad) = conv_el.static_pad("sink")
+                && !sink_pad.is_linked()
+            {
+                let _ = src_pad.link(&sink_pad);
+            }
+        });
+        if pipeline.set_state(gst::State::Playing).is_ok()
+            && let Some(bus) = pipeline.bus()
+        {
+            let _ = bus.timed_pop_filtered(
+                Some(gst::ClockTime::from_seconds(4)),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            );
+        }
+        drop(guard);
+    });
+    true
+}
+
+/// Plays a crisp open-source desktop speaker test sound (`complete.oga` / `audio-channel-front-center.oga`),
+/// falling back to the synthesized arpeggio only when no system sound theme is installed.
 pub fn play_test_chime(speaker_target: Option<&str>) {
+    if let Some(path) =
+        resolve_sound_theme_file(&["complete", "audio-channel-front-center", "bell"])
+    {
+        let _ = try_play_sound_file(speaker_target, path);
+        return;
+    }
     play_melody(speaker_target, TEST_CHIME_NOTES, 0.62);
 }
 
-/// Plays a crisp, bright notification chime (e.g. lobby admission or unfocused chat message).
+/// Plays a crisp notification sound from the active open-source desktop sound theme
+/// (`Yaru` / `sound-theme-freedesktop`), falling back to a synthesized chime if unavailable.
 pub fn play_notification_chime(speaker_target: Option<&str>) {
-    play_melody(speaker_target, CHAT_NOTES, 0.56);
+    play_sound_cue(speaker_target, NotificationSound::Chat);
 }
 
-/// Plays a distinct, rich harmonic audio cue for a specific meeting notification event.
+/// Plays a distinct open-source desktop notification sound for a specific meeting event on the
+/// selected Conflux speaker, falling back to a synthesized chime only if no theme is installed.
 pub fn play_sound_cue(speaker_target: Option<&str>, cue: NotificationSound) {
+    if let Some(path) = resolve_sound_theme_file(notification_sound_theme_names(cue)) {
+        let _ = try_play_sound_file(speaker_target, path);
+        return;
+    }
     let (notes, gain) = notification_sound_notes(cue);
     play_melody(speaker_target, notes, gain);
 }
@@ -732,5 +863,27 @@ mod tests {
         }
         let test_pcm = synthesize_chime_pcm(TEST_CHIME_NOTES, 0.62);
         assert!(test_pcm.len() > 25_000);
+    }
+
+    #[test]
+    fn notification_sound_theme_names_cover_all_cues() {
+        for cue in [
+            NotificationSound::Chat,
+            NotificationSound::ParticipantJoined,
+            NotificationSound::ParticipantLeft,
+            NotificationSound::HandRaised,
+            NotificationSound::LobbyAdmitted,
+            NotificationSound::ConnectionAlert,
+        ] {
+            let names = notification_sound_theme_names(cue);
+            assert!(!names.is_empty(), "empty sound theme names for {cue:?}");
+            if let Some(path) = resolve_sound_theme_file(names) {
+                assert!(
+                    path.is_file(),
+                    "resolved sound theme path must exist: {}",
+                    path.display()
+                );
+            }
+        }
     }
 }

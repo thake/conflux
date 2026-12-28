@@ -95,16 +95,18 @@ pub(crate) fn compute_remote_tile_viewports(
             let visible_strip_set: std::collections::HashSet<usize> =
                 plan.visible_strip_indices.iter().copied().collect();
             let has_strip = mode != LayoutMode::Focus && !plan.all_strip_indices.is_empty();
-            let spot_n = ((plan.spotlight_indices.len() + usize::from(rdp_inline)) as u32).max(1);
-            let (spot_w, spot_h) = match mode {
+            let spot_n = (plan.spotlight_indices.len() + usize::from(rdp_inline)).max(1);
+            let spot_cols = super::paging::gallery_grid_columns(spot_n) as u32;
+            let spot_rows = (spot_n as u32).div_ceil(spot_cols).max(1);
+            let (area_w, area_h) = match mode {
                 LayoutMode::Speaker | LayoutMode::TopStrip if has_strip => {
-                    ((sw / spot_n).max(240), sh.saturating_sub(132).max(180))
+                    (sw, sh.saturating_sub(132).max(180))
                 }
-                LayoutMode::SideBySide if has_strip => {
-                    (sw.saturating_sub(220).max(240) / spot_n, sh.max(180))
-                }
-                _ => ((sw / spot_n).max(240), sh.max(180)),
+                LayoutMode::SideBySide if has_strip => (sw.saturating_sub(220).max(240), sh),
+                _ => (sw, sh),
             };
+            let spot_w = (area_w / spot_cols).max(240);
+            let spot_h = (area_h / spot_rows).max(120);
             let strip_h = if mode == LayoutMode::SideBySide {
                 118
             } else {
@@ -343,6 +345,33 @@ mod tests {
         assert_eq!(dual_pin[0], ("mid_alice".into(), 196, 114, true, 2));
         assert_eq!(dual_pin[1], ("mid_bob".into(), 640, 588, true, 1));
         assert_eq!(dual_pin[2], ("mid_carol".into(), 640, 588, true, 1));
+
+        // 4 pinned streams use the same 2x2 Gallery grid geometry (640x294 each on 1280x720)
+        let five = vec![
+            (9000u32, Some("m0")),
+            (9001u32, Some("m1")),
+            (9002u32, Some("m2")),
+            (9003u32, Some("m3")),
+            (9004u32, Some("m4")),
+        ];
+        let quad_pin = compute_remote_tile_viewports(
+            LayoutMode::Speaker,
+            1280,
+            720,
+            1,
+            false,
+            &[9000, 9001, 9002, 9003],
+            None,
+            None,
+            false,
+            &[],
+            0,
+            9,
+            &five,
+        );
+        assert_eq!(quad_pin[0], ("m0".into(), 640, 294, true, 1));
+        assert_eq!(quad_pin[3], ("m3".into(), 640, 294, true, 1));
+        assert_eq!(quad_pin[4], ("m4".into(), 196, 114, true, 2));
 
         let focus_active = compute_remote_tile_viewports(
             LayoutMode::Focus,

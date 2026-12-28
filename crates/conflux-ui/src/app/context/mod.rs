@@ -412,6 +412,8 @@ impl AppContext {
         self.meeting.breakout_broadcast_entry.set_text("");
         *self.raised_state.borrow_mut() = false;
         self.meeting.local_preview_hand_badge.set_visible(false);
+        self.meeting.local_preview_reaction_badge.set_visible(false);
+        self.meeting.local_preview_reaction_badge.set_text("");
         set_dock_btn_state(
             &self.meeting.raise_hand_btn,
             "conflux-hand-symbolic",
@@ -521,6 +523,7 @@ impl AppContext {
             m.breakout_active_name = None;
             m.breakout_active_deadline = None;
             m.raised_hands.clear();
+            m.active_reactions.clear();
             m.participant_meta.clear();
             m.self_participant_id = None;
             m.has_unread_poll = false;
@@ -792,9 +795,25 @@ impl AppContext {
                 let sgen_r = Arc::clone(&self.session_gen);
                 let rt_r = Arc::clone(&self.rt);
                 let reactions_pop_btn = self.meeting.reactions_btn.clone();
+                let media_r = Rc::clone(&self.media);
+                let self_rx_badge = self.meeting.local_preview_reaction_badge.clone();
+                let name_r = self.prejoin.name_entry.clone();
                 let em = emoji.to_string();
                 btn.connect_clicked(move |_| {
                     reactions_pop_btn.popdown();
+                    let local_name = name_r.text().trim().to_string();
+                    {
+                        let mut m = media_r.borrow_mut();
+                        let sid = m.self_participant_id.clone().unwrap_or_default();
+                        let resolved_name = if local_name.is_empty() {
+                            m.local_display_name.clone()
+                        } else {
+                            local_name
+                        };
+                        m.set_active_reaction(&sid, &resolved_name, &em, false);
+                    }
+                    self_rx_badge.set_text(&em);
+                    self_rx_badge.set_visible(true);
                     let b = Arc::clone(&backend_r);
                     let tx_r = tx_r.clone();
                     let em = em.clone();

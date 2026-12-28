@@ -104,8 +104,21 @@ pub(crate) fn compute_stage_plan_for_size(
             } else {
                 clamp_page(stage_page, tiles.len(), page_size)
             };
+            // Always surface active remote Screen Share tiles first on Page 1 in Gallery mode
+            // so a presenter's screen share is never buried on Page 2+ in large rooms.
+            let mut gallery_order = Vec::with_capacity(tiles.len());
+            for (i, t) in tiles.iter().enumerate() {
+                if t.is_screenshare {
+                    gallery_order.push(i);
+                }
+            }
+            for (i, t) in tiles.iter().enumerate() {
+                if !t.is_screenshare {
+                    gallery_order.push(i);
+                }
+            }
             let visible_gallery_indices: Vec<usize> =
-                page_range(clamped_page, tiles.len(), page_size).collect();
+                gallery_order[page_range(clamped_page, gallery_order.len(), page_size)].to_vec();
             StagePlan {
                 clamped_page,
                 total_pages,
@@ -300,5 +313,16 @@ mod tests {
         );
         assert_eq!(g16.visible_gallery_indices.len(), 16);
         assert_eq!(g16.total_pages, 2);
+    }
+
+    #[test]
+    fn gallery_mode_prioritizes_remote_screenshare_onto_page_one() {
+        let mut tiles = make_tiles(20);
+        // Remote screen share arrives last (index 19, which would otherwise land on Page 3)
+        tiles[19].is_screenshare = true;
+        let p0 =
+            compute_stage_plan_for_size(LayoutMode::Gallery, true, &[], 0, &tiles, 0, 1280, 800, 9);
+        assert_eq!(p0.visible_gallery_indices.first().copied(), Some(19));
+        assert_eq!(p0.visible_gallery_indices.len(), 8); // 8 video tiles + 1 inline whiteboard = 9
     }
 }

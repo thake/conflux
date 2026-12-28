@@ -34,7 +34,7 @@ pub(super) fn handle_webrtc_media_ready(
         }
         return;
     }
-    let (join_muted, cam_wanted, mic_dev, spk_dev, audio_dsp_handle, echo_probe) = {
+    let (join_muted, cam_wanted, mic_dev, spk_dev, audio_dsp_handle, aec_clock) = {
         let mut m = media.borrow_mut();
         let cam = m.prejoin_cam_wanted;
         m.prejoin_cam_wanted = false;
@@ -46,18 +46,19 @@ pub(super) fn handle_webrtc_media_ready(
                 .map(|d| d.subsec_nanos())
                 .unwrap_or(1)
         );
-        m.webrtc_echo_probe = Some(probe_name.clone());
+        let aec_clock = conflux_media::WebRtcAecClock::new(probe_name);
+        m.webrtc_aec_clock = Some(aec_clock.clone());
         (
             m.prejoin_join_muted,
             cam,
             m.selected_mic.clone(),
             m.selected_speaker.clone(),
             Arc::clone(&m.audio_dsp),
-            probe_name,
+            aec_clock,
         )
     };
-    // Spawn background inbound pump FIRST so `webrtcechoprobe` registers before
-    // `webrtcdsp` looks it up on the WebRTC mic pipeline!
+    // Spawn background inbound playback FIRST on the shared `WebRtcAecClock` so `webrtcechoprobe`
+    // registers on the exact same monotonic clock & base_time before `webrtcdsp` attaches!
     let tx_gal = tx_for_media.clone();
     let speaker_muted_flag = Arc::clone(&media.borrow().webrtc_speaker_muted);
     let audio_rx_counter = Arc::clone(&media.borrow().webrtc_audio_rx_packets);
@@ -65,19 +66,19 @@ pub(super) fn handle_webrtc_media_ready(
     speaker_muted_flag.store(false, std::sync::atomic::Ordering::Relaxed);
     let (spk_dev_tx, mut spk_dev_rx) =
         tokio::sync::watch::channel::<Option<String>>(spk_dev.clone());
-    let echo_probe_rx = echo_probe.clone();
-    let initial_audio_player = WebRtcAudioPlayer::start_with_mute_and_probe(
+    let aec_clock_rx = aec_clock.clone();
+    let initial_audio_player = WebRtcAudioPlayer::start_with_mute_and_aec(
         spk_dev.as_deref(),
         Arc::clone(&speaker_muted_flag),
-        Some(&echo_probe_rx),
+        Some(&aec_clock_rx),
     )
     .ok();
-    let effective_mic_muted = match WebRtcMicSender::start_with_dsp(
+    let effective_mic_muted = match WebRtcMicSender::start_with_dsp_and_aec(
         bridge.outbound_tx.clone(),
         mic_dev.as_deref(),
         join_muted,
         audio_dsp_handle,
-        Some(&echo_probe),
+        Some(&aec_clock),
     ) {
         Ok(mic) => {
             {
@@ -142,6 +143,7 @@ pub(super) fn handle_webrtc_media_ready(
         const MAX_AUDIO_PLAYERS: usize = 16;
         const IDLE_AUDIO_TTL: std::time::Duration = std::time::Duration::from_secs(60);
         let mut primary_audio_player = initial_audio_player;
+        let mut aec_probe_mid: Option<String> = None;
         let mut audio_players: HashMap<String, (WebRtcAudioPlayer, std::time::Instant)> =
             HashMap::new();
         let mut video_tiles: HashMap<
@@ -159,6 +161,12 @@ pub(super) fn handle_webrtc_media_ready(
                     audio_players.retain(|_, (_, last_rx)| {
                         now.saturating_duration_since(*last_rx) < IDLE_AUDIO_TTL
                     });
+                    if aec_probe_mid
+                        .as_ref()
+                        .is_some_and(|mid| !audio_players.contains_key(mid))
+                    {
+                        aec_probe_mid = None;
+                    }
                     slot_book.prune_expired_failures(now);
                     // Reap idle off-page GStreamer decoders after IDLE_VIDEO_TTL without
                     // removing announced tile slots (only explicit `Ended` removes tiles).
@@ -183,11 +191,12 @@ pub(super) fn handle_webrtc_media_ready(
                 Ok(()) = spk_dev_rx.changed() => {
                     cur_spk_dev = spk_dev_rx.borrow().clone();
                     audio_players.clear();
+                    aec_probe_mid = None;
                     drop(primary_audio_player.take());
-                    primary_audio_player = WebRtcAudioPlayer::start_with_mute_and_probe(
+                    primary_audio_player = WebRtcAudioPlayer::start_with_mute_and_aec(
                         cur_spk_dev.as_deref(),
                         Arc::clone(&speaker_muted_flag),
-                        Some(&echo_probe_rx),
+                        Some(&aec_clock_rx),
                     )
                     .ok();
                 }
@@ -206,6 +215,9 @@ pub(super) fn handle_webrtc_media_ready(
                             WebRtcInboundPayload::Ended,
                         ) => {
                             audio_players.remove(&sample.mid);
+                            if aec_probe_mid.as_deref() == Some(sample.mid.as_str()) {
+                                aec_probe_mid = None;
+                            }
                         }
                         (
                             WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio,
@@ -228,9 +240,23 @@ pub(super) fn handle_webrtc_media_ready(
                                         .map(|(k, _)| k.clone())
                                 {
                                     audio_players.remove(&oldest_mid);
+                                    if aec_probe_mid.as_deref() == Some(oldest_mid.as_str()) {
+                                        aec_probe_mid = None;
+                                    }
                                 }
                                 if let Some(p) = primary_audio_player.take() {
                                     p.push_opus(data);
+                                    aec_probe_mid = Some(sample.mid.clone());
+                                    audio_players.insert(sample.mid, (p, now));
+                                } else if aec_probe_mid.is_none()
+                                    && let Ok(p) = WebRtcAudioPlayer::start_with_mute_and_aec(
+                                        cur_spk_dev.as_deref(),
+                                        Arc::clone(&speaker_muted_flag),
+                                        Some(&aec_clock_rx),
+                                    )
+                                {
+                                    p.push_opus(data);
+                                    aec_probe_mid = Some(sample.mid.clone());
                                     audio_players.insert(sample.mid, (p, now));
                                 } else if let Ok(p) = WebRtcAudioPlayer::start_with_mute(
                                     cur_spk_dev.as_deref(),

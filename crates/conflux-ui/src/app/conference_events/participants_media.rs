@@ -70,6 +70,9 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 if p.hand_raised {
                     m.raised_hands.insert(p.id.clone());
                 }
+                if let Some(ref em) = p.reaction_emoji {
+                    m.set_active_reaction(&p.id, &p.display_name, em, true);
+                }
                 if !already && !is_self && !p.in_lobby {
                     m.roster_participants
                         .push((p.id.clone(), p.display_name.clone()));
@@ -85,6 +88,14 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     &tr("dock.lower_hand"),
                     DockStyle::Active,
                 );
+            }
+            if is_self
+                && let Some(ref em) = p.reaction_emoji
+                && !em.trim().is_empty()
+                && !em.eq_ignore_ascii_case("none")
+            {
+                ctx.meeting.local_preview_reaction_badge.set_text(em.trim());
+                ctx.meeting.local_preview_reaction_badge.set_visible(true);
             }
             if added {
                 let settled = media
@@ -299,16 +310,32 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     unread,
                 );
             }
-            let (newly_raised_hand, hand_changed) = {
+            let (newly_raised_hand, hand_changed, reaction_changed) = {
                 let mut m = media.borrow_mut();
-                if p.hand_raised {
+                let (nr, hc) = if p.hand_raised {
                     let ins = m.raised_hands.insert(p.id.clone());
                     (ins, ins)
                 } else {
                     (false, m.raised_hands.remove(&p.id))
-                }
+                };
+                let rc = match p.reaction_emoji.as_deref().map(str::trim) {
+                    Some(em) if !em.is_empty() && !em.eq_ignore_ascii_case("none") => {
+                        let prev_same = m
+                            .active_reactions
+                            .get(&p.id)
+                            .is_some_and(|(_, cur, _, _)| cur == em);
+                        m.set_active_reaction(&p.id, &p.display_name, em, true);
+                        !prev_same
+                    }
+                    _ => m.clear_roster_reaction_if_present(&p.id),
+                };
+                (nr, hc, rc)
             };
-            if roster_changed || speaker_cleared || (hand_changed && !is_self) {
+            if roster_changed
+                || speaker_cleared
+                || (hand_changed && !is_self)
+                || (reaction_changed && !is_self)
+            {
                 rebuild_stage(
                     &stage_container,
                     &video_picture,
@@ -321,6 +348,15 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 ctx.meeting
                     .local_preview_hand_badge
                     .set_visible(p.hand_raised);
+                if reaction_changed {
+                    let cur = media.borrow().self_reaction_emoji(&local_name);
+                    if let Some(em) = cur {
+                        ctx.meeting.local_preview_reaction_badge.set_text(&em);
+                        ctx.meeting.local_preview_reaction_badge.set_visible(true);
+                    } else {
+                        ctx.meeting.local_preview_reaction_badge.set_visible(false);
+                    }
+                }
                 let prev = *raised_state_for_loop.borrow();
                 if prev != p.hand_raised {
                     *raised_state_for_loop.borrow_mut() = p.hand_raised;
@@ -364,6 +400,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 m.roster_participants.retain(|(pid, _)| pid != &id);
                 m.participant_meta.remove(&id);
                 m.raised_hands.remove(&id);
+                m.clear_active_reaction(&id, name.as_deref().unwrap_or(""));
                 if let Some(ref departing) = name
                     && m.active_speaker_name
                         .as_deref()

@@ -27,6 +27,12 @@ pub(super) async fn run_interop_peer(h: TestHarnessHandles, interop_dir: String)
     let share_btn_b = h.share_btn.clone();
     let local_pip_b = h.local_preview_picture.clone();
     let local_pip_frame_b = h.local_preview_frame.clone();
+    let local_hand_b = h.local_preview_hand_badge.clone();
+    let local_rx_b = h.local_preview_reaction_badge.clone();
+    let reactions_btn_b = h.reactions_btn.clone();
+    let presenter_dock_b = h.presenter_dock_btn.clone();
+    let stage_container_b = h.stage_container.clone();
+    let layout_btn_b = h.layout_btn.clone();
     let media_b = Rc::clone(&h.media);
     let app_handle = h.app.clone();
     let skip_probe = std::env::var("CONFLUX_SKIP_PROBE")
@@ -138,6 +144,15 @@ pub(super) async fn run_interop_peer(h: TestHarnessHandles, interop_dir: String)
             "localPipVisible": local_pip_frame_b.is_visible(),
             "localPipWidth": local_pip_b.paintable().map(|p| p.intrinsic_width()).unwrap_or(0),
             "localPipHeight": local_pip_b.paintable().map(|p| p.intrinsic_height()).unwrap_or(0),
+            "nameEntrySensitive": name_entry_b.is_sensitive(),
+            "nameEntryText": name_entry_b.text().to_string(),
+            "selfHandVisible": local_hand_b.get_visible(),
+            "selfReactionVisible": local_rx_b.get_visible(),
+            "selfReactionText": local_rx_b.text().to_string(),
+            "activeReactions": m.active_reaction_map(),
+            "minimalBtnVisible": presenter_dock_b.get_visible(),
+            "pinnedCount": m.pinned_ssrcs.len(),
+            "layoutMode": format!("{:?}", m.layout_mode),
             "chatCount": chat_count,
             "remoteTiles": tiles,
         });
@@ -230,12 +245,27 @@ pub(super) async fn run_interop_peer(h: TestHarnessHandles, interop_dir: String)
                 conflux_media::set_hw_accel_enabled(true);
             }
             "hand_toggle" => {
-                if raise_hand_b.is_visible() {
+                if raise_hand_b.get_visible() {
                     raise_hand_b.emit_clicked();
                 }
             }
             "sidebar" => {
                 sidebar_dock_b.emit_clicked();
+            }
+            "minimal" => {
+                if presenter_dock_b.get_visible() {
+                    presenter_dock_b.emit_clicked();
+                }
+            }
+            "unpin_all" => {
+                media_b.borrow_mut().pinned_ssrcs.clear();
+                crate::stage::rebuild_stage(
+                    &stage_container_b,
+                    &video_picture_b,
+                    &local_pip_frame_b,
+                    &media_b,
+                    &layout_btn_b,
+                );
             }
             "leave" => {
                 write_metrics(&metrics_file);
@@ -255,10 +285,53 @@ pub(super) async fn run_interop_peer(h: TestHarnessHandles, interop_dir: String)
                 if let Some(msg) = other.strip_prefix("chat:") {
                     chat_buf_b.set_text(msg);
                     chat_send_b.emit_clicked();
+                } else if let Some(emoji) = other.strip_prefix("react:") {
+                    if let Some(pop) = reactions_btn_b.popover()
+                        && let Some(grid) = pop.child()
+                    {
+                        let mut clicked = false;
+                        let mut row = grid.first_child();
+                        while let Some(r) = row {
+                            let mut cell = r.first_child();
+                            while let Some(w) = cell {
+                                if let Ok(btn) = w.clone().downcast::<gtk4::Button>()
+                                    && btn.label().as_deref() == Some(emoji)
+                                {
+                                    btn.emit_clicked();
+                                    clicked = true;
+                                    break;
+                                }
+                                cell = w.next_sibling();
+                            }
+                            if clicked {
+                                break;
+                            }
+                            row = r.next_sibling();
+                        }
+                    }
+                } else if let Some(n_str) = other.strip_prefix("pin_first:")
+                    && let Ok(n) = n_str.parse::<usize>()
+                {
+                    {
+                        let mut m = media_b.borrow_mut();
+                        let ssrcs: Vec<u32> =
+                            m.remote_tiles.iter().take(n).map(|t| t.ssrc).collect();
+                        m.pinned_ssrcs = ssrcs;
+                        m.layout_mode = crate::state::LayoutMode::Speaker;
+                    }
+                    crate::stage::rebuild_stage(
+                        &stage_container_b,
+                        &video_picture_b,
+                        &local_pip_frame_b,
+                        &media_b,
+                        &layout_btn_b,
+                    );
                 } else if let Some(fname) = other.strip_prefix("snap:") {
                     let p = dir.join(fname);
                     let mut last_err = None;
-                    for _ in 0..5 {
+                    for _ in 0..15 {
+                        window_b.queue_draw();
+                        tick().await;
                         match capture_window_snapshot(&window_b, &p) {
                             Ok(()) => {
                                 last_err = None;
@@ -266,7 +339,6 @@ pub(super) async fn run_interop_peer(h: TestHarnessHandles, interop_dir: String)
                             }
                             Err(e) => {
                                 last_err = Some(e);
-                                tick().await;
                             }
                         }
                     }

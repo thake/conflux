@@ -328,5 +328,6 @@
   "settings.bg_rule_delete": "Regel verwijderen",
   "settings.bg_rule_active_toast": "Auto-achtergrond: {effect} (match \"{pattern}\")",
   "settings.max_videos_per_page": "Max. videostreams per pagina",
-  "settings.max_videos_per_page_tooltip": "Maximaal aantal gelijktijdig weergegeven en geabonneerde videostreams per pagina (1–25, standaard 9)"
+  "settings.max_videos_per_page_tooltip": "Maximaal aantal gelijktijdig weergegeven en geabonneerde videostreams per pagina (1–25, standaard 9)",
+  "prejoin.name_locked_signed_link": "De weergavenaam is vergrendeld door deze ondertekende deelnamelink"
 }

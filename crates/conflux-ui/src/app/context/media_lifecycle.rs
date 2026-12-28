@@ -59,6 +59,7 @@ impl AppContext {
             m.stage_page = 0;
             m.last_viewport_reports.clear();
             m.raised_hands.clear();
+            m.active_reactions.clear();
             m.video = None;
             m.prejoin_video = None;
             m.screencast = None;
@@ -96,7 +97,7 @@ impl AppContext {
             let should_restore = m.take_restore_main_window();
             m.webrtc_simulcast_rids.clear();
             m.webrtc_video_codec = conflux_media::VideoCodec::Vp8;
-            m.webrtc_echo_probe = None;
+            m.webrtc_aec_clock = None;
             m.webrtc_screen_audio_mode = conflux_core::ScreenAudioMode::DedicatedTrack;
             m.stop_screen_audio();
             m.webrtc_speaker_dev_tx = None;
@@ -143,6 +144,8 @@ impl AppContext {
             .local_preview_picture
             .set_paintable(None::<&gdk::Paintable>);
         self.meeting.local_preview_hand_badge.set_visible(false);
+        self.meeting.local_preview_reaction_badge.set_visible(false);
+        self.meeting.local_preview_reaction_badge.set_text("");
         self.meeting.local_preview_frame.set_visible(false);
         self.meeting.typing_label.set_visible(false);
         self.meeting.typing_label.set_text("");

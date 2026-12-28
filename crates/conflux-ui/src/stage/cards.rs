@@ -113,26 +113,53 @@ pub(crate) fn sync_popout_window(
     );
 }
 
-pub(super) fn make_hand_badge(large: bool) -> Label {
+/// Builds the top-left overlay badge cluster showing raised hand (`✋`) and/or active reaction
+/// emoji side-by-side on a video or avatar tile.
+pub(crate) fn make_status_badges(
+    hand_raised: bool,
+    reaction_emoji: Option<&str>,
+    large: bool,
+) -> Option<GtkBox> {
+    let reaction = reaction_emoji.map(str::trim).filter(|s| !s.is_empty());
+    if !hand_raised && reaction.is_none() {
+        return None;
+    }
     let margin = if large { 10 } else { 6 };
-    let classes: &[&str] = if large {
-        &["hand-badge", "hand-badge-large"]
-    } else {
-        &["hand-badge"]
-    };
-    Label::builder()
-        .label("✋")
+    let row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(if large { 6 } else { 4 })
         .halign(gtk4::Align::Start)
         .valign(gtk4::Align::Start)
         .margin_start(margin)
         .margin_top(margin)
-        .css_classes(classes)
-        .build()
+        .build();
+    if hand_raised {
+        let classes: &[&str] = if large {
+            &["hand-badge", "hand-badge-large"]
+        } else {
+            &["hand-badge"]
+        };
+        row.append(&Label::builder().label("✋").css_classes(classes).build());
+    }
+    if let Some(emoji) = reaction {
+        let classes: &[&str] = if large {
+            &["reaction-badge", "reaction-badge-large"]
+        } else {
+            &["reaction-badge"]
+        };
+        row.append(&Label::builder().label(emoji).css_classes(classes).build());
+    }
+    Some(row)
 }
 
 /// Compact pill chip for audio-only (camera-off) participants so they stay visible
 /// without stealing space from active video feeds.
-pub(super) fn make_compact_audio_chip(name: &str, is_speaking: bool, hand_raised: bool) -> GtkBox {
+pub(super) fn make_compact_audio_chip(
+    name: &str,
+    is_speaking: bool,
+    hand_raised: bool,
+    reaction_emoji: Option<&str>,
+) -> GtkBox {
     let chip = GtkBox::builder()
         .orientation(Orientation::Horizontal)
         .spacing(8)
@@ -165,10 +192,23 @@ pub(super) fn make_compact_audio_chip(name: &str, is_speaking: bool, hand_raised
                 .build(),
         );
     }
+    if let Some(emoji) = reaction_emoji.map(str::trim).filter(|s| !s.is_empty()) {
+        chip.append(
+            &Label::builder()
+                .label(emoji)
+                .css_classes(["hand-chip-badge"])
+                .build(),
+        );
+    }
     chip
 }
 
-pub(super) fn make_avatar_tile(name: &str, is_speaking: bool, hand_raised: bool) -> Overlay {
+pub(super) fn make_avatar_tile(
+    name: &str,
+    is_speaking: bool,
+    hand_raised: bool,
+    reaction_emoji: Option<&str>,
+) -> Overlay {
     let center = GtkBox::builder()
         .orientation(Orientation::Vertical)
         .spacing(8)
@@ -209,10 +249,9 @@ pub(super) fn make_avatar_tile(name: &str, is_speaking: bool, hand_raised: bool)
     card.set_child(Some(&center));
     card.add_overlay(&pill);
     card.set_measure_overlay(&pill, false);
-    if hand_raised {
-        let hand = make_hand_badge(true);
-        card.add_overlay(&hand);
-        card.set_measure_overlay(&hand, false);
+    if let Some(badges) = make_status_badges(hand_raised, reaction_emoji, true) {
+        card.add_overlay(&badges);
+        card.set_measure_overlay(&badges, false);
     }
     card
 }

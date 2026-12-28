@@ -328,5 +328,6 @@
   "settings.bg_rule_delete": "Delete rule",
   "settings.bg_rule_active_toast": "Auto background: {effect} (matched \"{pattern}\")",
   "settings.max_videos_per_page": "Max video streams per page",
-  "settings.max_videos_per_page_tooltip": "Maximum remote video streams displayed and subscribed simultaneously per page (1–25, default 9)"
+  "settings.max_videos_per_page_tooltip": "Maximum remote video streams displayed and subscribed simultaneously per page (1–25, default 9)",
+  "prejoin.name_locked_signed_link": "Display name is locked by this signed join link"
 }

@@ -51,8 +51,8 @@ impl PresenterWindow {
     ) -> Rc<Self> {
         let window = Window::builder()
             .title(tr("presenter.window_title"))
-            .default_width(256)
-            .default_height(482)
+            .default_width(268)
+            .default_height(628)
             .resizable(true)
             .hide_on_close(true)
             .css_classes(["presenter-window"])
@@ -456,6 +456,16 @@ impl PresenterWindow {
         &self.chat_btn
     }
 
+    #[cfg(any(debug_assertions, feature = "test-harness"))]
+    pub(crate) fn next_page_btn(&self) -> &Button {
+        &self.next_page_btn
+    }
+
+    #[cfg(any(debug_assertions, feature = "test-harness"))]
+    pub(crate) fn page_label_text(&self) -> String {
+        self.page_lbl.text().to_string()
+    }
+
     pub(crate) fn set_chat_visible(&self, visible: bool) {
         self.chat_btn.set_visible(visible);
     }
@@ -486,7 +496,7 @@ impl PresenterWindow {
             "presenter.mode_strip"
         }));
         self.window
-            .set_default_size(256, if speaker_only { 218 } else { 482 });
+            .set_default_size(268, if speaker_only { 264 } else { 628 });
         self.refresh(m);
     }
 
@@ -629,8 +639,14 @@ impl PresenterWindow {
                 .is_some_and(|s| s.eq_ignore_ascii_case(name))
         };
         let raised_names = m.raised_hand_display_names();
+        let active_reactions = m.active_reaction_map();
         let is_hand_raised =
             |name: &str| -> bool { raised_names.iter().any(|n| n.eq_ignore_ascii_case(name)) };
+        let reaction_for = |name: &str| -> Option<&str> {
+            active_reactions
+                .get(&name.trim().to_ascii_lowercase())
+                .map(String::as_str)
+        };
 
         let mut count = 0usize;
         for tile_idx in &strip_plan.video_indices {
@@ -639,6 +655,7 @@ impl PresenterWindow {
                 tile,
                 is_speaking_name(&tile.label),
                 is_hand_raised(&tile.label),
+                reaction_for(&tile.label),
                 speaker_only,
             );
             self.tiles_box.append(&card);
@@ -650,6 +667,7 @@ impl PresenterWindow {
                 avatar_name,
                 is_speaking_name(avatar_name),
                 is_hand_raised(avatar_name),
+                reaction_for(avatar_name),
             ));
             count += 1;
         }
@@ -658,6 +676,7 @@ impl PresenterWindow {
                 name,
                 is_speaking_name(name),
                 is_hand_raised(name),
+                reaction_for(name),
             ));
             count += 1;
         }
@@ -677,21 +696,11 @@ impl PresenterWindow {
     }
 }
 
-fn make_presenter_hand_badge() -> Label {
-    Label::builder()
-        .label("✋")
-        .halign(gtk4::Align::Start)
-        .valign(gtk4::Align::Start)
-        .margin_start(6)
-        .margin_top(6)
-        .css_classes(["hand-badge"])
-        .build()
-}
-
 fn make_presenter_video_card(
     tile: &RemoteTileData,
     is_speaking: bool,
     hand_raised: bool,
+    reaction_emoji: Option<&str>,
     speaker_only: bool,
 ) -> Overlay {
     let pic = Picture::for_paintable(&tile.paintable);
@@ -725,15 +734,19 @@ fn make_presenter_video_card(
     card.set_child(Some(&pic));
     card.add_overlay(&pill);
     card.set_measure_overlay(&pill, false);
-    if hand_raised {
-        let hand = make_presenter_hand_badge();
-        card.add_overlay(&hand);
-        card.set_measure_overlay(&hand, false);
+    if let Some(badges) = crate::stage::make_status_badges(hand_raised, reaction_emoji, false) {
+        card.add_overlay(&badges);
+        card.set_measure_overlay(&badges, false);
     }
     card
 }
 
-fn make_presenter_avatar_card(name: &str, is_speaking: bool, hand_raised: bool) -> Overlay {
+fn make_presenter_avatar_card(
+    name: &str,
+    is_speaking: bool,
+    hand_raised: bool,
+    reaction_emoji: Option<&str>,
+) -> Overlay {
     let center = GtkBox::builder()
         .orientation(Orientation::Vertical)
         .halign(gtk4::Align::Fill)
@@ -775,15 +788,19 @@ fn make_presenter_avatar_card(name: &str, is_speaking: bool, hand_raised: bool) 
     card.set_child(Some(&center));
     card.add_overlay(&pill);
     card.set_measure_overlay(&pill, false);
-    if hand_raised {
-        let hand = make_presenter_hand_badge();
-        card.add_overlay(&hand);
-        card.set_measure_overlay(&hand, false);
+    if let Some(badges) = crate::stage::make_status_badges(hand_raised, reaction_emoji, false) {
+        card.add_overlay(&badges);
+        card.set_measure_overlay(&badges, false);
     }
     card
 }
 
-fn make_presenter_audio_chip(name: &str, is_speaking: bool, hand_raised: bool) -> GtkBox {
+fn make_presenter_audio_chip(
+    name: &str,
+    is_speaking: bool,
+    hand_raised: bool,
+    reaction_emoji: Option<&str>,
+) -> GtkBox {
     let chip = GtkBox::builder()
         .orientation(Orientation::Horizontal)
         .spacing(8)
@@ -811,6 +828,14 @@ fn make_presenter_audio_chip(name: &str, is_speaking: bool, hand_raised: bool) -
         chip.append(
             &Label::builder()
                 .label("✋")
+                .css_classes(["hand-chip-badge"])
+                .build(),
+        );
+    }
+    if let Some(emoji) = reaction_emoji.map(str::trim).filter(|s| !s.is_empty()) {
+        chip.append(
+            &Label::builder()
+                .label(emoji)
                 .css_classes(["hand-chip-badge"])
                 .build(),
         );

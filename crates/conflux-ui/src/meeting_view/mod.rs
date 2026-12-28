@@ -19,6 +19,7 @@ pub(crate) struct MeetingView {
     pub(crate) local_preview_picture: Picture,
     pub(crate) local_preview_frame: Overlay,
     pub(crate) local_preview_hand_badge: Label,
+    pub(crate) local_preview_reaction_badge: Label,
     pub(crate) fullscreen_overlay_btn: Button,
     pub(crate) diagnostics_hud: GtkBox,
     pub(crate) diagnostics_hud_body: Label,
@@ -176,15 +177,26 @@ impl MeetingView {
             .visible(false)
             .css_classes(["pip-close-btn"])
             .build();
-        let local_preview_hand_badge = Label::builder()
-            .label("✋")
+        let local_preview_badges = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(4)
             .halign(gtk4::Align::Start)
             .valign(gtk4::Align::Start)
             .margin_start(6)
             .margin_top(6)
+            .build();
+        let local_preview_hand_badge = Label::builder()
+            .label("✋")
             .visible(false)
             .css_classes(["hand-badge"])
             .build();
+        let local_preview_reaction_badge = Label::builder()
+            .label("")
+            .visible(false)
+            .css_classes(["reaction-badge"])
+            .build();
+        local_preview_badges.append(&local_preview_hand_badge);
+        local_preview_badges.append(&local_preview_reaction_badge);
         let local_preview_frame = Overlay::builder()
             .width_request(184)
             .height_request(104)
@@ -199,8 +211,8 @@ impl MeetingView {
         local_preview_frame.set_child(Some(&local_preview_clamp));
         local_preview_frame.add_overlay(&local_preview_pill);
         local_preview_frame.set_measure_overlay(&local_preview_pill, false);
-        local_preview_frame.add_overlay(&local_preview_hand_badge);
-        local_preview_frame.set_measure_overlay(&local_preview_hand_badge, false);
+        local_preview_frame.add_overlay(&local_preview_badges);
+        local_preview_frame.set_measure_overlay(&local_preview_badges, false);
         local_preview_frame.add_overlay(&local_preview_hide_btn);
         local_preview_frame.set_measure_overlay(&local_preview_hide_btn, false);
         {
@@ -572,13 +584,17 @@ impl MeetingView {
             DockStyle::Normal,
         );
         polls_dock_btn.set_visible(false);
-        let presenter_dock_btn = make_dock_button(
-            "view-restore-symbolic",
-            &tr("dock.presenter_view"),
-            &tr("dock.presenter_view_tooltip"),
-            DockStyle::Active,
-        );
-        presenter_dock_btn.set_visible(false);
+        let presenter_dock_btn = Button::builder()
+            .label(tr("dock.presenter_view"))
+            .tooltip_text(tr("dock.presenter_view_tooltip"))
+            .valign(gtk4::Align::Center)
+            .focus_on_click(false)
+            .visible(false)
+            .css_classes(["presenter-mode-btn"])
+            .build();
+        presenter_dock_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
+            "dock.presenter_view",
+        ))]);
         let sidebar_dock_btn = make_dock_button(
             "chat-message-new-symbolic",
             &tr("dock.chat"),
@@ -672,7 +688,6 @@ impl MeetingView {
         controls.append(&mic_btn);
         controls.append(&cam_btn);
         controls.append(&share_btn);
-        controls.append(&presenter_dock_btn);
         controls.append(&raise_hand_btn);
         controls.append(&reactions_btn);
         controls.append(&Separator::new(Orientation::Vertical));
@@ -798,6 +813,7 @@ impl MeetingView {
             local_preview_picture,
             local_preview_frame,
             local_preview_hand_badge,
+            local_preview_reaction_badge,
             fullscreen_overlay_btn,
             diagnostics_hud,
             diagnostics_hud_body,

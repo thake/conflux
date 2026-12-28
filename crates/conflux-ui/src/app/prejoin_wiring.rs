@@ -59,7 +59,7 @@ use tracing::{error, info};
 
 /// Extracts the URL-decoded `fullName` query parameter from a signed BigBlueButton `/api/join`
 /// URL (only when `checksum=` is also present, since unsigned links allow custom names).
-fn extract_signed_bbb_full_name(raw_url: &str) -> Option<String> {
+pub(crate) fn extract_signed_bbb_full_name(raw_url: &str) -> Option<String> {
     let query = raw_url.trim().split_once('?')?.1.split('#').next()?;
     let mut full_name: Option<String> = None;
     let mut has_checksum = false;
@@ -364,21 +364,33 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
         let user_edited_h = Rc::clone(&user_edited_name);
         let prog_set_h = Rc::clone(&programmatic_name_set);
         let last_host: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let was_signed_locked = Rc::new(std::cell::Cell::new(false));
         let apply_host_name = move |raw_url: &str| {
             // If the link is a signed BBB `/api/join` URL carrying an explicit `fullName` +
-            // `checksum`, the server ignores client-side names — mirror the signed `fullName`
-            // into Display Name so the UI and `is_self` matching stay 100% consistent.
+            // `checksum`, the server cryptographically enforces that name — mirror it into
+            // Display Name and lock the field so the user cannot enter an ignored name.
             if let Some(sn) = extract_signed_bbb_full_name(raw_url) {
+                was_signed_locked.set(true);
                 *last_host.borrow_mut() = extract_host_key(raw_url);
                 prog_set_h.set(true);
                 name_entry_h.set_text(&sn);
                 prog_set_h.set(false);
-                host_hint_h.set_visible(false);
+                name_entry_h.set_sensitive(false);
+                let locked_msg = tr("prejoin.name_locked_signed_link");
+                name_entry_h.set_tooltip_text(Some(&locked_msg));
+                host_hint_h.set_text(&locked_msg);
+                host_hint_h.set_visible(true);
                 return;
+            }
+            let unlocked_from_signed = was_signed_locked.replace(false);
+            if unlocked_from_signed {
+                name_entry_h.set_sensitive(true);
+                name_entry_h.set_tooltip_text(None);
+                *last_host.borrow_mut() = None;
             }
             let cur_host = extract_host_key(raw_url);
             let mut prev = last_host.borrow_mut();
-            if cur_host == *prev {
+            if cur_host == *prev && !unlocked_from_signed {
                 return;
             }
             *prev = cur_host.clone();
@@ -393,7 +405,7 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
                     // Preserve a custom name the user explicitly typed while URL was empty
                     // (before pasting a link), while recalling saved per-host names when
                     // switching between distinct installations.
-                    if !user_edited_h.get() {
+                    if !user_edited_h.get() || unlocked_from_signed {
                         prog_set_h.set(true);
                         name_entry_h.set_text(&dn);
                         prog_set_h.set(false);
@@ -403,9 +415,21 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
                     }
                     user_edited_h.set(false);
                 } else {
+                    if unlocked_from_signed {
+                        let fallback = media_host.borrow().settings.display_name.clone();
+                        prog_set_h.set(true);
+                        name_entry_h.set_text(&fallback);
+                        prog_set_h.set(false);
+                    }
                     host_hint_h.set_visible(false);
                 }
             } else {
+                if unlocked_from_signed {
+                    let fallback = media_host.borrow().settings.display_name.clone();
+                    prog_set_h.set(true);
+                    name_entry_h.set_text(&fallback);
+                    prog_set_h.set(false);
+                }
                 host_hint_h.set_visible(false);
             }
         };

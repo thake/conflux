@@ -93,6 +93,8 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
         let layout_btn_vp = ctx.header.layout_btn.clone();
         let stack_vp = stack.clone();
         let pip_frame_sp = local_preview_frame.clone();
+        let self_rx_badge_sp = ctx.meeting.local_preview_reaction_badge.clone();
+        let name_entry_sp = ctx.prejoin.name_entry.clone();
         let mic_btn_sp = mic_btn.clone();
         let mic_bar_sp = mic_level_bar.clone();
         let mic_clip_hint_sp = ctx.settings.mic_clip_hint.clone();
@@ -105,6 +107,38 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                 return glib::ControlFlow::Break;
             }
             vp_tick = vp_tick.wrapping_add(1);
+            if vp_tick.is_multiple_of(5) {
+                let expired_reactions = media_sp
+                    .borrow_mut()
+                    .prune_expired_reactions(std::time::Instant::now());
+                if expired_reactions {
+                    let local_name = name_entry_sp.text().trim().to_string();
+                    let self_rx = {
+                        let m = media_sp.borrow();
+                        let ln = if local_name.is_empty() {
+                            m.local_display_name.as_str()
+                        } else {
+                            local_name.as_str()
+                        };
+                        m.self_reaction_emoji(ln)
+                    };
+                    if let Some(em) = self_rx {
+                        self_rx_badge_sp.set_text(&em);
+                        self_rx_badge_sp.set_visible(true);
+                    } else {
+                        self_rx_badge_sp.set_visible(false);
+                    }
+                    if stack_vp.visible_child_name().as_deref() == Some("meeting") {
+                        rebuild_stage(
+                            &stage_vp,
+                            &screen_pic_vp,
+                            &pip_frame_sp,
+                            &media_sp,
+                            &layout_btn_vp,
+                        );
+                    }
+                }
+            }
             if vp_tick.is_multiple_of(5) && !media_sp.borrow().remote_tiles.is_empty() {
                 let needs_strip_resize =
                     if stack_vp.visible_child_name().as_deref() == Some("meeting") {

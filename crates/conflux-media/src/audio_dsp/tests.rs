@@ -281,9 +281,17 @@ fn e2e_gstreamer_audio_dsp_pipeline_runs_deepfilternet3_default_and_hot_switches
     );
 
     cfg.write().unwrap().noise_suppression = NoiseSuppressionMode::AiStudio;
-    std::thread::sleep(std::time::Duration::from_millis(900));
+    let df_deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while stats.df3_frame_count() < 20 && std::time::Instant::now() < df_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     rx_samples.lock().unwrap().clear();
-    std::thread::sleep(std::time::Duration::from_millis(900));
+    let df_sample_deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while (stats.df3_frame_count() < 40 || rx_samples.lock().unwrap().len() < 12_000)
+        && std::time::Instant::now() < df_sample_deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     let df_pcm = std::mem::take(&mut *rx_samples.lock().unwrap());
     let df_rms = rms(&df_pcm);
     let df_atten_db = 20.0 * (off_rms / df_rms.max(1e-9)).log10();
@@ -370,4 +378,199 @@ fn soft_limiter_preserves_linear_region_caps_hot_peaks_and_tracks_clipping_telem
     assert!(!d.has_df3_loaded());
     d.prewarm(NoiseSuppressionMode::AiStudio);
     assert!(d.has_df3_loaded());
+}
+
+#[test]
+fn webrtcdsp_aec_erle_requires_synchronized_clock_and_base_time() {
+    gst::init().unwrap();
+    if gst::ElementFactory::find("webrtcdsp").is_none()
+        || gst::ElementFactory::find("webrtcechoprobe").is_none()
+    {
+        return;
+    }
+
+    fn measure_erle(shared_clock: bool, rx_sink_sync: bool, echo_delay_chunks: usize) -> f64 {
+        let probe_name = format!(
+            "conflux-test-aec-{}-{}-{}",
+            shared_clock,
+            rx_sink_sync,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        );
+        let caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "S16LE")
+            .field("layout", "interleaved")
+            .field("rate", DSP_SAMPLE_RATE)
+            .field("channels", 1i32)
+            .build();
+
+        let rx_pipe = gst::Pipeline::new();
+        let rx_src = gst::ElementFactory::make("appsrc")
+            .property("is-live", true)
+            .property("do-timestamp", false)
+            .property_from_str("format", "time")
+            .property("caps", &caps)
+            .build()
+            .unwrap()
+            .downcast::<gstreamer_app::AppSrc>()
+            .unwrap();
+        let probe = build_webrtc_echo_probe(&probe_name).unwrap();
+        let rx_sink = gst::ElementFactory::make("fakesink")
+            .property("sync", rx_sink_sync)
+            .build()
+            .unwrap();
+        rx_pipe
+            .add_many([rx_src.upcast_ref(), &probe, &rx_sink])
+            .unwrap();
+        gst::Element::link_many([rx_src.upcast_ref(), &probe, &rx_sink]).unwrap();
+
+        let mic_pipe = gst::Pipeline::new();
+        let mic_src = gst::ElementFactory::make("appsrc")
+            .property("is-live", true)
+            .property("do-timestamp", false)
+            .property_from_str("format", "time")
+            .property("caps", &caps)
+            .build()
+            .unwrap()
+            .downcast::<gstreamer_app::AppSrc>()
+            .unwrap();
+        let dsp = gst::ElementFactory::make("webrtcdsp")
+            .property("echo-cancel", true)
+            .property("gain-control", false)
+            .property("noise-suppression", false)
+            .property("high-pass-filter", false)
+            .property("probe", &probe_name)
+            .build()
+            .unwrap();
+        let mic_sink = gst::ElementFactory::make("appsink")
+            .property("sync", false)
+            .build()
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        mic_pipe
+            .add_many([mic_src.upcast_ref(), &dsp, mic_sink.upcast_ref()])
+            .unwrap();
+        gst::Element::link_many([mic_src.upcast_ref(), &dsp, mic_sink.upcast_ref()]).unwrap();
+
+        if shared_clock {
+            let clk = gst::SystemClock::obtain();
+            let base = clk.time().unwrap_or(gst::ClockTime::ZERO);
+            for p in [&rx_pipe, &mic_pipe] {
+                p.use_clock(Some(&clk));
+                p.set_start_time(gst::ClockTime::NONE);
+                p.set_base_time(base);
+            }
+            rx_pipe.set_state(gst::State::Playing).unwrap();
+            mic_pipe.set_state(gst::State::Playing).unwrap();
+        } else {
+            // Simulate current Conflux: rx pipeline starts first, mic starts 150ms later with
+            // independent pipeline base_time.
+            rx_pipe.set_state(gst::State::Playing).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            mic_pipe.set_state(gst::State::Playing).unwrap();
+        }
+
+        const CHUNK: usize = 960; // 20ms @ 48kHz
+        let mut ring: Vec<Vec<i16>> = (0..echo_delay_chunks).map(|_| vec![0i16; CHUNK]).collect();
+        let mut in_sq = 0.0f64;
+        let mut out_sq = 0.0f64;
+        let mut count_samples = 0usize;
+
+        for idx in 0..90usize {
+            // Speech-like broadband pseudo-random + multi-formant far-end signal
+            let mut far = Vec::with_capacity(CHUNK);
+            for i in 0..CHUNK {
+                let n = (idx * CHUNK + i) as u64;
+                let t = n as f64 / 48_000.0;
+                // Deterministic LCG broadband texture + voiced speech formants
+                let hash = ((n
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407)
+                    >> 33) as f64)
+                    / (u32::MAX as f64 / 2.0)
+                    - 1.0;
+                let env = 0.55 + 0.45 * (2.0 * std::f64::consts::PI * 3.5 * t).sin();
+                let voiced = 0.35 * (2.0 * std::f64::consts::PI * 185.0 * t).sin()
+                    + 0.25 * (2.0 * std::f64::consts::PI * 410.0 * t).sin()
+                    + 0.20 * (2.0 * std::f64::consts::PI * 730.0 * t).sin()
+                    + 0.25 * hash;
+                far.push((voiced * env * 18_000.0).clamp(-32_000.0, 32_000.0) as i16);
+            }
+            ring.push(far.clone());
+            let delayed = ring.remove(0);
+            let mic_samples: Vec<i16> = delayed
+                .iter()
+                .map(|&s| ((s as f32) * 0.65) as i16)
+                .collect();
+
+            let mut far_bytes = Vec::with_capacity(CHUNK * 2);
+            for s in &far {
+                far_bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            let mut mic_bytes = Vec::with_capacity(CHUNK * 2);
+            for s in &mic_samples {
+                mic_bytes.extend_from_slice(&s.to_le_bytes());
+            }
+
+            let pts = gst::ClockTime::from_mseconds((idx as u64) * 20);
+            let mut b1 = gst::Buffer::from_slice(far_bytes);
+            {
+                let bm = b1.get_mut().unwrap();
+                bm.set_pts(pts);
+                bm.set_duration(gst::ClockTime::from_mseconds(20));
+            }
+            let _ = rx_src.push_buffer(b1);
+
+            let mut b2 = gst::Buffer::from_slice(mic_bytes);
+            {
+                let bm = b2.get_mut().unwrap();
+                bm.set_pts(pts);
+                bm.set_duration(gst::ClockTime::from_mseconds(20));
+            }
+            let _ = mic_src.push_buffer(b2);
+
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            while let Some(sample) = mic_sink.try_pull_sample(gst::ClockTime::ZERO) {
+                if idx >= 45
+                    && let Some(buf) = sample.buffer()
+                    && let Ok(map) = buf.map_readable()
+                {
+                    for &[lo, hi] in map.as_slice().as_chunks::<2>().0 {
+                        let v = i16::from_le_bytes([lo, hi]) as f64;
+                        out_sq += v * v;
+                        count_samples += 1;
+                    }
+                    for &s in &mic_samples {
+                        let v = s as f64;
+                        in_sq += v * v;
+                    }
+                }
+            }
+        }
+
+        let _ = rx_pipe.set_state(gst::State::Null);
+        let _ = mic_pipe.set_state(gst::State::Null);
+        let in_rms = (in_sq / count_samples.max(1) as f64).sqrt();
+        let out_rms = (out_sq / count_samples.max(1) as f64).sqrt();
+        let erle = 20.0 * (in_rms.max(1.0) / out_rms.max(1.0)).log10();
+        eprintln!(
+            "AEC ERLE test: shared_clock={shared_clock} rx_sink_sync={rx_sink_sync} delay_ms={} in_rms={in_rms:.1} out_rms={out_rms:.1} ERLE={erle:.1} dB",
+            echo_delay_chunks * 20
+        );
+        erle
+    }
+
+    let erle_shared_sync = measure_erle(true, true, 2);
+    let erle_shared_sync_80ms = measure_erle(true, true, 4);
+    assert!(
+        erle_shared_sync >= 15.0,
+        "Expected >=15 dB AEC ERLE with shared clock + sync=true at 40ms, got {erle_shared_sync:.1} dB"
+    );
+    assert!(
+        erle_shared_sync_80ms >= 10.0,
+        "Expected >=10 dB AEC ERLE with shared clock + sync=true at 80ms, got {erle_shared_sync_80ms:.1} dB"
+    );
 }

@@ -156,6 +156,8 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                 popout_check_for_loop.set_active(false);
                 *raised_state_for_loop.borrow_mut() = false;
                 ctx.meeting.local_preview_hand_badge.set_visible(false);
+                ctx.meeting.local_preview_reaction_badge.set_visible(false);
+                ctx.meeting.local_preview_reaction_badge.set_text("");
                 set_dock_btn_state(
                     &raise_hand_for_loop,
                     "conflux-hand-symbolic",

@@ -134,10 +134,46 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             }
         }
         ConferenceEvent::ReactionReceived {
+            participant_id,
             participant_name,
             emoji,
-            ..
         } => {
+            let local_name = {
+                let raw = name_entry_for_media.text().trim().to_string();
+                if !raw.is_empty() {
+                    raw
+                } else {
+                    let m = media.borrow();
+                    let n = m.local_display_name.trim();
+                    if n.is_empty() {
+                        UserSettings::default().display_name
+                    } else {
+                        n.to_string()
+                    }
+                }
+            };
+            let is_self = {
+                let mut m = media.borrow_mut();
+                m.set_active_reaction(&participant_id, &participant_name, &emoji, false);
+                participant_name.trim().eq_ignore_ascii_case(&local_name)
+                    || (!participant_id.is_empty()
+                        && m.self_participant_id.as_deref() == Some(participant_id.as_str()))
+            };
+            if is_self {
+                let trimmed = emoji.trim();
+                let show = !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none");
+                ctx.meeting.local_preview_reaction_badge.set_text(trimmed);
+                ctx.meeting.local_preview_reaction_badge.set_visible(show);
+            } else {
+                rebuild_stage(
+                    &stage_container,
+                    &video_picture,
+                    &local_preview_for_loop,
+                    &media,
+                    &layout_btn_for_loop,
+                );
+            }
+
             let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
             reaction_gen_for_loop.set(toast_gen);
             reaction_toast_for_loop.set_text(&format!("{participant_name}  {emoji}"));

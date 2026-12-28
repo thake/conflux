@@ -1,5 +1,38 @@
 use super::*;
 
+/// Shared GStreamer clock & `base_time` domain synchronizing `WebRtcMicSender` (`webrtcdsp`)
+/// with `WebRtcAudioPlayer` (`webrtcechoprobe`) so Acoustic Echo Cancellation (AEC3) correlates
+/// playback and capture timestamps identically across separate pipelines and mid-call device swaps.
+#[derive(Clone, Debug)]
+pub struct WebRtcAecClock {
+    probe_name: String,
+    clock: gst::Clock,
+    base_time: gst::ClockTime,
+}
+
+impl WebRtcAecClock {
+    pub fn new(probe_name: impl Into<String>) -> Self {
+        let clock = gst::SystemClock::obtain();
+        let base_time = clock.time().unwrap_or(gst::ClockTime::ZERO);
+        Self {
+            probe_name: probe_name.into(),
+            clock,
+            base_time,
+        }
+    }
+
+    pub fn probe_name(&self) -> &str {
+        &self.probe_name
+    }
+
+    /// Locks `pipeline` onto this shared monotonic clock and fixed `base_time`.
+    pub fn apply_to_pipeline(&self, pipeline: &gst::Pipeline) {
+        pipeline.use_clock(Some(&self.clock));
+        pipeline.set_start_time(gst::ClockTime::NONE);
+        pipeline.set_base_time(self.base_time);
+    }
+}
+
 /// Live microphone capture -> unified Audio DSP (`webrtcdsp` AEC/AGC/HPF + DeepFilterNet3/RNNoise)
 /// -> Opus 48 kHz encoder -> `str0m` WebRTC outbound channel.
 pub struct WebRtcMicSender {
@@ -33,7 +66,28 @@ impl WebRtcMicSender {
         audio_dsp: SharedAudioProcessing,
         echo_probe_name: Option<&str>,
     ) -> Result<Self> {
+        let fallback_clock = echo_probe_name.map(WebRtcAecClock::new);
+        Self::start_with_dsp_and_aec(
+            outbound_tx,
+            mic_device,
+            initially_muted,
+            audio_dsp,
+            fallback_clock.as_ref(),
+        )
+    }
+
+    pub fn start_with_dsp_and_aec(
+        outbound_tx: mpsc::Sender<WebRtcOutboundSample>,
+        mic_device: Option<&str>,
+        initially_muted: bool,
+        audio_dsp: SharedAudioProcessing,
+        aec_clock: Option<&WebRtcAecClock>,
+    ) -> Result<Self> {
+        let echo_probe_name = aec_clock.map(WebRtcAecClock::probe_name);
         let pipeline = gst::Pipeline::with_name("conflux-webrtc-mic-tx");
+        if let Some(aec) = aec_clock {
+            aec.apply_to_pipeline(&pipeline);
+        }
         let src = platform::make_audio_source(mic_device)?;
         // Decouple live PulseAudio/PipeWire capture from downstream AEC + DeepFilterNet3 + Opus
         // threads so transient CPU spikes never cause `pulsesrc` sample drops.
@@ -425,7 +479,20 @@ impl WebRtcAudioPlayer {
         muted: Arc<AtomicBool>,
         echo_probe_name: Option<&str>,
     ) -> Result<Self> {
+        let fallback_clock = echo_probe_name.map(WebRtcAecClock::new);
+        Self::start_with_mute_and_aec(speaker_device, muted, fallback_clock.as_ref())
+    }
+
+    pub fn start_with_mute_and_aec(
+        speaker_device: Option<&str>,
+        muted: Arc<AtomicBool>,
+        aec_clock: Option<&WebRtcAecClock>,
+    ) -> Result<Self> {
+        let echo_probe_name = aec_clock.map(WebRtcAecClock::probe_name);
         let pipeline = gst::Pipeline::with_name("conflux-webrtc-audio-rx");
+        if let Some(aec) = aec_clock {
+            aec.apply_to_pipeline(&pipeline);
+        }
         let start_guard =
             crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-webrtc-audio-rx");
         let caps = gst::Caps::builder("audio/x-opus")
@@ -441,6 +508,12 @@ impl WebRtcAudioPlayer {
             .downcast::<gst_app::AppSrc>()
             .map_err(|_| MediaError::Pipeline("audio rx src is not AppSrc".into()))?;
         crate::pipeline::configure_live_appsrc(&src, 32, 64 * 1024);
+        if aec_clock.is_some() {
+            // Advertise a 40ms live playback latency budget so `sync=true` on PipeWire does not
+            // classify decoded Opus frames as late while still giving `webrtcechoprobe` exact
+            // clock-aligned render timestamps.
+            src.set_latency(gst::ClockTime::from_mseconds(40), gst::ClockTime::NONE);
+        }
         let parse = gst::ElementFactory::make("opusparse")
             .build()
             .map_err(|_| MediaError::MissingElement("opusparse".into()))?;
@@ -453,11 +526,14 @@ impl WebRtcAudioPlayer {
         let resample = gst::ElementFactory::make("audioresample")
             .build()
             .map_err(|_| MediaError::MissingElement("audioresample".into()))?;
-        let sink = platform::make_audio_sink(speaker_device, false)?;
+        // Use `sync=true` when AEC is active so PipeWire paces playback on the shared clock
+        // and reports accurate render latency to `webrtcechoprobe` (+16 dB ERLE in GStreamer 1.28).
+        let sink = platform::make_audio_sink(speaker_device, aec_clock.is_some())?;
 
         if let Some(probe) = echo_probe_name.and_then(build_webrtc_echo_probe) {
             let probe_caps = gst::Caps::builder("audio/x-raw")
                 .field("format", "S16LE")
+                .field("layout", "interleaved")
                 .field("rate", DSP_SAMPLE_RATE)
                 .field("channels", 1i32)
                 .build();

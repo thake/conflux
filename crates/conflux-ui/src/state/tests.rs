@@ -85,3 +85,33 @@ fn record_recent_speakers_is_noop_when_prefix_unchanged_and_caps_at_16() {
     }
     assert_eq!(m.recent_speakers.len(), 16);
 }
+
+#[test]
+fn active_reactions_track_roster_vs_transient_and_prune_on_expiry() {
+    let mut m = super::MediaState::new_headless();
+    m.set_active_reaction("u1", "Alice", "👍", false);
+    assert_eq!(
+        m.active_reaction_map().get("alice").map(String::as_str),
+        Some("👍")
+    );
+    // Transient (non-roster) reaction must NOT be wiped by a roster update carrying `None`.
+    assert!(!m.clear_roster_reaction_if_present("u1"));
+    assert_eq!(
+        m.active_reaction_map().get("alice").map(String::as_str),
+        Some("👍")
+    );
+
+    // Roster-synced reaction IS cleared when server reports `None`.
+    m.set_active_reaction("u2", "Bob", "👏", true);
+    assert_eq!(
+        m.active_reaction_map().get("bob").map(String::as_str),
+        Some("👏")
+    );
+    assert!(m.clear_roster_reaction_if_present("u2"));
+    assert!(!m.active_reaction_map().contains_key("bob"));
+
+    // Expiry prunes remaining transient reactions cleanly.
+    let future = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    assert!(m.prune_expired_reactions(future));
+    assert!(m.active_reaction_map().is_empty());
+}

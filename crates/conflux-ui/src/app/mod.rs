@@ -155,6 +155,7 @@ pub fn build_ui(
     let meeting = MeetingView::new(&header.hide_self_check, &header.fullscreen_check, &stack);
     stack.add_named(&meeting.root, Some("meeting"));
     stack.set_visible_child_name("join");
+    header_bar.pack_start(&meeting.presenter_dock_btn);
     header_bar.pack_end(&meeting.breakout_active_label);
 
     let initial_layout = LayoutMode::from_key(&loaded_settings.default_layout);

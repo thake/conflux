@@ -328,5 +328,6 @@
   "settings.bg_rule_delete": "Usuń regułę",
   "settings.bg_rule_active_toast": "Auto-tło: {effect} (dopasowano „{pattern}”)",
   "settings.max_videos_per_page": "Maks. strumieni wideo na stronę",
-  "settings.max_videos_per_page_tooltip": "Maksymalna liczba zdalnych strumieni wideo wyświetlanych jednocześnie na stronie (1–25, domyślnie 9)"
+  "settings.max_videos_per_page_tooltip": "Maksymalna liczba zdalnych strumieni wideo wyświetlanych jednocześnie na stronie (1–25, domyślnie 9)",
+  "prejoin.name_locked_signed_link": "Nazwa wyświetlana jest zablokowana przez ten podpisany link dołączenia"
 }

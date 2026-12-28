@@ -328,5 +328,6 @@
   "settings.bg_rule_delete": "Eliminar regla",
   "settings.bg_rule_active_toast": "Fondo automático: {effect} (coincide con «{pattern}»)",
   "settings.max_videos_per_page": "Máx. transmisiones de vídeo por página",
-  "settings.max_videos_per_page_tooltip": "Número máximo de vídeos remotos mostrados y suscritos a la vez por página (1–25, predeterminado 9)"
+  "settings.max_videos_per_page_tooltip": "Número máximo de vídeos remotos mostrados y suscritos a la vez por página (1–25, predeterminado 9)",
+  "prejoin.name_locked_signed_link": "El nombre para mostrar está bloqueado por este enlace de acceso firmado"
 }

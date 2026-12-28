@@ -20,14 +20,15 @@ pub(crate) fn hot_switch_audio_devices_selective(
     switch_speaker: bool,
 ) -> bool {
     let mut ok = true;
-    // 1. WebRTC / LiveKit speaker hot-switch (never interrupts outbound mic)
+    // 1. WebRTC / LiveKit speaker hot-switch
     if switch_speaker && let Some(ref tx) = m.webrtc_speaker_dev_tx {
         let _ = tx.send(m.selected_speaker.clone());
         info!(speaker = ?m.selected_speaker, "Hot-switched WebRTC speaker device mid-call");
     }
-    // 2. WebRTC / LiveKit mic hot-switch (never interrupts remote speaker playback, and still
-    //    recovers even if a prior switch failed and left `webrtc_mic == None`!)
-    if switch_mic && m.webrtc_outbound_tx.is_some() {
+    // 2. WebRTC / LiveKit mic hot-switch (also re-binds `webrtcdsp` to the fresh
+    //    `webrtcechoprobe` when the speaker pipeline is rebuilt on `switch_speaker`, preserving
+    //    synchronized AEC3 clock & base_time across device switches!)
+    if (switch_mic || switch_speaker) && m.webrtc_outbound_tx.is_some() {
         let was_muted = if let Some(old_mic) = m.webrtc_mic.take() {
             let mu = old_mic.is_muted();
             drop(old_mic);
@@ -37,12 +38,12 @@ pub(crate) fn hot_switch_audio_devices_selective(
             m.webrtc_mic_wanted_muted
         };
         if let Some(outbound_tx) = m.webrtc_outbound_tx.clone() {
-            match WebRtcMicSender::start_with_dsp(
+            match WebRtcMicSender::start_with_dsp_and_aec(
                 outbound_tx,
                 m.selected_mic.as_deref(),
                 was_muted,
                 std::sync::Arc::clone(&m.audio_dsp),
-                m.webrtc_echo_probe.as_deref(),
+                m.webrtc_aec_clock.as_ref(),
             ) {
                 Ok(new_mic) => {
                     info!(mic = ?m.selected_mic, "Hot-switched WebRTC mic device mid-call");

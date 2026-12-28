@@ -328,5 +328,6 @@
   "settings.bg_rule_delete": "Regel löschen",
   "settings.bg_rule_active_toast": "Auto-Hintergrund: {effect} (Treffer „{pattern}“)",
   "settings.max_videos_per_page": "Max. Videostreams pro Seite",
-  "settings.max_videos_per_page_tooltip": "Maximale Anzahl gleichzeitig angezeigter und abonnierter Videostreams pro Seite (1–25, Standard 9)"
+  "settings.max_videos_per_page_tooltip": "Maximale Anzahl gleichzeitig angezeigter und abonnierter Videostreams pro Seite (1–25, Standard 9)",
+  "prejoin.name_locked_signed_link": "Der Anzeigename ist durch diesen signierten Beitrittslink festgelegt"
 }

@@ -70,6 +70,7 @@ pub(crate) struct SnapshotWidgets {
     pub(crate) cam_btn: Button,
     pub(crate) raise_hand_btn: Button,
     pub(crate) reactions_btn: MenuButton,
+    pub(crate) presenter_dock_btn: Button,
     pub(crate) whiteboard_draw_bar: GtkBox,
     pub(crate) protocol_badge: Label,
     pub(crate) e2ee_badge: Label,
@@ -193,13 +194,19 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
         w.save_dlg_win.close();
 
         // 9, 21, 10, 16, 17, 18. GNOME-Settings-style Preferences Dialog pages
+        // Disable crossfade duration in snapshot mode so each settings tab renders immediately
+        // without mid-transition ghosting, and wait until Xvfb maps the settings window.
+        w.settings_stack.set_transition_duration(0);
         w.settings_stack.set_visible_child_name("audio");
         w.settings_window.present();
-        wait_frame().await;
-        if let Err(e) =
-            capture_window_snapshot(&w.settings_window, &dir.join("09_settings_audio_video.png"))
-        {
-            error!(error = %e, "Snapshot 09 failed");
+        for _ in 0..10 {
+            wait_frame().await;
+            if capture_window_snapshot(&w.settings_window, &dir.join("09_settings_audio_video.png"))
+                .is_ok()
+            {
+                break;
+            }
+            glib::timeout_future(std::time::Duration::from_millis(80)).await;
         }
         w.settings_stack.set_visible_child_name("video");
         wait_frame().await;
@@ -782,7 +789,17 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
                     m.unread_chat_count = 2;
                     m.active_speaker_name = Some("Anna Weber".into());
                     m.record_recent_speakers(&["Anna Weber"]);
+                    m.raised_hands.insert("p-anna".into());
+                    m.set_active_reaction("p-anna", "Anna Weber", "👏", false);
                 }
+                w.presenter_dock_btn.set_visible(true);
+                crate::stage::rebuild_stage(
+                    &w.stage_container,
+                    &w.video_picture,
+                    &w.local_preview_frame,
+                    &w.media,
+                    &w.layout_btn,
+                );
                 pw.show(&w.media);
                 wait_frame().await;
                 glib::timeout_future(std::time::Duration::from_millis(120)).await;
@@ -799,6 +816,7 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
                 {
                     error!(error = %e, "Snapshot 19 failed");
                 }
+                w.presenter_dock_btn.set_visible(false);
             }
         }
 

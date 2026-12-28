@@ -89,8 +89,8 @@ pub use webrtc::{
 };
 pub use webrtc_media::{
     SIMULCAST_MASK_ALL, SIMULCAST_MASK_F, SIMULCAST_MASK_H, SIMULCAST_MASK_Q, SimulcastLayerSpec,
-    WebRtcAudioPlayer, WebRtcMicSender, WebRtcScreenAudioSender, WebRtcVideoDecoderTile,
-    WebRtcVideoSender, is_simulcast_env_disabled, sfu_mask_allows_layer,
+    WebRtcAecClock, WebRtcAudioPlayer, WebRtcMicSender, WebRtcScreenAudioSender,
+    WebRtcVideoDecoderTile, WebRtcVideoSender, is_simulcast_env_disabled, sfu_mask_allows_layer,
 };
 
 /// Summary of required and optional GStreamer runtime plugins for Skype for Business media.
