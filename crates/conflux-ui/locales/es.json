@@ -326,5 +326,7 @@
   "settings.bg_rule_move_up": "Subir regla",
   "settings.bg_rule_move_down": "Bajar regla",
   "settings.bg_rule_delete": "Eliminar regla",
-  "settings.bg_rule_active_toast": "Fondo automático: {effect} (coincide con «{pattern}»)"
+  "settings.bg_rule_active_toast": "Fondo automático: {effect} (coincide con «{pattern}»)",
+  "settings.max_videos_per_page": "Máx. transmisiones de vídeo por página",
+  "settings.max_videos_per_page_tooltip": "Número máximo de vídeos remotos mostrados y suscritos a la vez por página (1–25, predeterminado 9)"
 }

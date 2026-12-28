@@ -860,13 +860,18 @@
             color: #991b1b;
         }
         .hand-badge {
-            padding: 2px 7px;
+            padding: 3px 8px;
             border-radius: 999px;
             background-color: rgba(245, 158, 11, 0.94);
             color: #18181b;
-            font-size: 12px;
+            font-size: 14px;
             font-weight: 700;
             box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+        }
+        .hand-badge-large {
+            padding: 5px 12px;
+            font-size: 22px;
+            box-shadow: 0 3px 12px rgba(0, 0, 0, 0.55);
         }
         .hand-chip-badge {
             font-size: 12px;

@@ -41,6 +41,7 @@ pub fn matrix_capabilities() -> Capabilities {
         whiteboard_draw: false,
         raise_hand: true,
         reactions: true,
+        reaction_palette: crate::protocol::ReactionPalette::ElementCall,
         polls: true,
         poll_control: true,
         poll_publish: true,

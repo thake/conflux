@@ -733,7 +733,16 @@ impl JitsiClient {
                                                 v.get("reactions").and_then(serde_json::Value::as_array)
                                             {
                                                 for r in arr {
-                                                    if let Some(emoji) = r.as_str().filter(|e| !e.is_empty()) {
+                                                    if let Some(raw) = r.as_str().filter(|e| !e.is_empty()) {
+                                                        let emoji = match raw {
+                                                            "like" | "thumbs_up" => "👍",
+                                                            "clap" => "👏",
+                                                            "laugh" | "laughter" => "😀",
+                                                            "surprised" => "😮",
+                                                            "boo" | "booing" => "🙁",
+                                                            "silence" => "😶",
+                                                            other => other,
+                                                        };
                                                         let _ = events_tx.send(JitsiEvent::ReactionReceived {
                                                             sender_nick: sender_nick.clone(),
                                                             sender_name: sender_name.clone(),

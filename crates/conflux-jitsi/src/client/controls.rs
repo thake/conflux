@@ -91,9 +91,20 @@ impl JitsiClient {
 
     pub async fn send_reaction(&self, emoji: &str) -> Result<()> {
         let room_jid = self.shared.read().await.room_jid.clone();
+        // Official Jitsi Meet (`features/reactions/constants.ts`) exchanges symbolic reaction IDs
+        // over `<json-message>` (`like`, `clap`, `laugh`, `surprised`, `boo`, `silence`).
+        let wire_reaction = match emoji.trim() {
+            "👍" => "like",
+            "👏" => "clap",
+            "😀" | "😂" => "laugh",
+            "😮" => "surprised",
+            "🙁" | "👎" => "boo",
+            "😶" | "🤫" => "silence",
+            other => other,
+        };
         let payload = serde_json::json!({
             "type": "reactions",
-            "reactions": [emoji],
+            "reactions": [wire_reaction],
         })
         .to_string();
         let xml = format!(

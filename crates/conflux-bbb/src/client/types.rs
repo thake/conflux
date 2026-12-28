@@ -399,7 +399,10 @@ impl BbbCameraQualityPolicy {
             .map(|p| p.height)
             .filter(|&h| h > 0)
             .unwrap_or_else(|| {
-                if profile.contains("12") || profile.contains("16") {
+                let tier_users: Option<u32> = profile
+                    .rsplit_once('u')
+                    .and_then(|(_, n)| n.parse::<u32>().ok());
+                if tier_users.is_some_and(|n| n >= 12) {
                     180
                 } else if profile.contains("low") {
                     240

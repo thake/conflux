@@ -4,7 +4,9 @@
 //! Single source of truth for spotlight selection, Focus ordering, multi-pin precedence,
 //! and pagination across all 5 [`LayoutMode`]s — zero GTK widgets or mutable UI state.
 
-use super::paging::{GALLERY_AVATAR_PAGE_SIZE, clamp_page, page_range, page_size_for_mode};
+use super::paging::{
+    GALLERY_AVATAR_PAGE_SIZE, clamp_page, page_range, page_size_for_mode_and_size,
+};
 use crate::state::LayoutMode;
 
 /// Lightweight descriptor of a remote video tile passed into [`compute_stage_plan`].
@@ -54,8 +56,9 @@ pub(crate) fn compute_focus_order(tiles: &[StageTileInput]) -> Vec<usize> {
     order
 }
 
-/// Computes the deterministic [`StagePlan`] for `mode`, `rdp_inline`, `pinned`, `stage_page`,
-/// `tiles`, and `audio_only_count`.
+/// Computes the deterministic [`StagePlan`] using default strip capacities (for unit tests or
+/// before first layout measurement).
+#[cfg(test)]
 pub(crate) fn compute_stage_plan(
     mode: LayoutMode,
     rdp_inline: bool,
@@ -64,7 +67,36 @@ pub(crate) fn compute_stage_plan(
     tiles: &[StageTileInput],
     audio_only_count: usize,
 ) -> StagePlan {
-    let page_size = page_size_for_mode(mode, rdp_inline);
+    compute_stage_plan_for_size(
+        mode,
+        rdp_inline,
+        pinned,
+        stage_page,
+        tiles,
+        audio_only_count,
+        0,
+        0,
+        super::paging::GALLERY_PAGE_SIZE,
+    )
+}
+
+/// Computes the deterministic [`StagePlan`] for `mode`, `rdp_inline`, `pinned`, `stage_page`,
+/// `tiles`, `audio_only_count`, live `(stage_w, stage_h)` pixel dimensions, and the user's
+/// configured `max_videos_per_page`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_stage_plan_for_size(
+    mode: LayoutMode,
+    rdp_inline: bool,
+    pinned: &[u32],
+    stage_page: usize,
+    tiles: &[StageTileInput],
+    audio_only_count: usize,
+    stage_w: u32,
+    stage_h: u32,
+    max_videos_per_page: usize,
+) -> StagePlan {
+    let page_size =
+        page_size_for_mode_and_size(mode, rdp_inline, stage_w, stage_h, max_videos_per_page);
     match mode {
         LayoutMode::Gallery => {
             let (clamped_page, total_pages) = if tiles.is_empty() && !rdp_inline {
@@ -205,5 +237,68 @@ mod tests {
         assert_eq!((sp.clamped_page, sp.total_pages), (1, 2));
         // 9 strip tiles -> page 0 has 6, page 1 has 3 (indices 7, 8, 9)
         assert_eq!(sp.visible_strip_indices, vec![7, 8, 9]);
+    }
+
+    #[test]
+    fn strip_page_size_adapts_dynamically_to_wide_and_tall_windows() {
+        let tiles = make_tiles(20);
+        // 1920px wide window in Speaker/TopStrip mode fits 8 strip tiles (+ 1 spotlight = 9 default)
+        let fhd = compute_stage_plan_for_size(
+            LayoutMode::TopStrip,
+            false,
+            &[],
+            0,
+            &tiles,
+            0,
+            1920,
+            1080,
+            9,
+        );
+        assert_eq!(fhd.visible_strip_indices.len(), 8);
+        assert_eq!(fhd.total_pages, 3); // 19 strip tiles / 8 = 3 pages
+
+        // 2560px QHD wide window with max=16 fits 11 strip tiles (+ 1 spotlight = 12)
+        let qhd = compute_stage_plan_for_size(
+            LayoutMode::Speaker,
+            false,
+            &[],
+            0,
+            &tiles,
+            0,
+            2560,
+            1440,
+            16,
+        );
+        assert_eq!(qhd.visible_strip_indices.len(), 11);
+        assert_eq!(qhd.total_pages, 2); // 19 strip tiles / 11 = 2 pages
+
+        // 1080px tall window in SideBySide mode fits 7 vertical strip tiles
+        let side = compute_stage_plan_for_size(
+            LayoutMode::SideBySide,
+            false,
+            &[],
+            0,
+            &tiles,
+            0,
+            1920,
+            1080,
+            9,
+        );
+        assert_eq!(side.visible_strip_indices.len(), 7);
+
+        // Configurable Gallery cap (e.g., 16 streams/page) pages 20 tiles into 2 pages (16 + 4)
+        let g16 = compute_stage_plan_for_size(
+            LayoutMode::Gallery,
+            false,
+            &[],
+            0,
+            &tiles,
+            0,
+            1920,
+            1080,
+            16,
+        );
+        assert_eq!(g16.visible_gallery_indices.len(), 16);
+        assert_eq!(g16.total_pages, 2);
     }
 }

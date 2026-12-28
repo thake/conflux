@@ -29,6 +29,7 @@ pub(crate) mod meeting_view;
 pub mod memory_safety_tests;
 pub(crate) mod prejoin_view;
 pub(crate) mod presentation;
+pub(crate) mod presenter_strip;
 pub(crate) mod presenter_window;
 pub mod session_machine;
 pub(crate) mod settings_dialog;

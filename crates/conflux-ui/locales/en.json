@@ -326,5 +326,7 @@
   "settings.bg_rule_move_up": "Move rule up",
   "settings.bg_rule_move_down": "Move rule down",
   "settings.bg_rule_delete": "Delete rule",
-  "settings.bg_rule_active_toast": "Auto background: {effect} (matched \"{pattern}\")"
+  "settings.bg_rule_active_toast": "Auto background: {effect} (matched \"{pattern}\")",
+  "settings.max_videos_per_page": "Max video streams per page",
+  "settings.max_videos_per_page_tooltip": "Maximum remote video streams displayed and subscribed simultaneously per page (1–25, default 9)"
 }

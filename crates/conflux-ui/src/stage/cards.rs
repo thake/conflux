@@ -113,14 +113,20 @@ pub(crate) fn sync_popout_window(
     );
 }
 
-pub(super) fn make_hand_badge() -> Label {
+pub(super) fn make_hand_badge(large: bool) -> Label {
+    let margin = if large { 10 } else { 6 };
+    let classes: &[&str] = if large {
+        &["hand-badge", "hand-badge-large"]
+    } else {
+        &["hand-badge"]
+    };
     Label::builder()
         .label("✋")
         .halign(gtk4::Align::Start)
         .valign(gtk4::Align::Start)
-        .margin_start(6)
-        .margin_top(6)
-        .css_classes(["hand-badge"])
+        .margin_start(margin)
+        .margin_top(margin)
+        .css_classes(classes)
         .build()
 }
 
@@ -204,7 +210,7 @@ pub(super) fn make_avatar_tile(name: &str, is_speaking: bool, hand_raised: bool)
     card.add_overlay(&pill);
     card.set_measure_overlay(&pill, false);
     if hand_raised {
-        let hand = make_hand_badge();
+        let hand = make_hand_badge(true);
         card.add_overlay(&hand);
         card.set_measure_overlay(&hand, false);
     }

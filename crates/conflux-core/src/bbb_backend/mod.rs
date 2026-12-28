@@ -51,6 +51,7 @@ pub fn bbb_capabilities_for_roles(is_moderator: bool, is_presenter: bool) -> Cap
         whiteboard_draw: is_presenter,
         raise_hand: true,
         reactions: true,
+        reaction_palette: crate::protocol::ReactionPalette::Bbb,
         polls: true,
         poll_control: is_moderator || is_presenter,
         poll_publish: is_moderator || is_presenter,

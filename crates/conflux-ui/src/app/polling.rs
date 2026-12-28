@@ -89,6 +89,9 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
         let win_weak = window.downgrade();
         let media_sp = Rc::clone(&media);
         let stage_vp = stage_container.clone();
+        let screen_pic_vp = ctx.meeting.video_picture.clone();
+        let layout_btn_vp = ctx.header.layout_btn.clone();
+        let stack_vp = stack.clone();
         let pip_frame_sp = local_preview_frame.clone();
         let mic_btn_sp = mic_btn.clone();
         let mic_bar_sp = mic_level_bar.clone();
@@ -103,7 +106,44 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
             }
             vp_tick = vp_tick.wrapping_add(1);
             if vp_tick.is_multiple_of(5) && !media_sp.borrow().remote_tiles.is_empty() {
-                crate::stage::sync_remote_video_viewports(&stage_vp, &media_sp);
+                let needs_strip_resize =
+                    if stack_vp.visible_child_name().as_deref() == Some("meeting") {
+                        let m = media_sp.borrow();
+                        let is_strip_mode = matches!(
+                            m.layout_mode,
+                            LayoutMode::Speaker | LayoutMode::TopStrip | LayoutMode::SideBySide
+                        );
+                        if is_strip_mode {
+                            let sw = stage_vp.width().max(0) as u32;
+                            let sh = stage_vp.height().max(0) as u32;
+                            let rdp_inline = m.rdp_active
+                                && m.popout_window.is_none()
+                                && !(m.stage_is_whiteboard && m.hide_whiteboard);
+                            let new_cap = crate::stage::page_size_for_mode_and_size(
+                                m.layout_mode,
+                                rdp_inline,
+                                sw,
+                                sh,
+                                m.settings.max_videos_per_page as usize,
+                            );
+                            sw > 0 && sh > 0 && new_cap != m.last_stage_page_capacity
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                if needs_strip_resize {
+                    rebuild_stage(
+                        &stage_vp,
+                        &screen_pic_vp,
+                        &pip_frame_sp,
+                        &media_sp,
+                        &layout_btn_vp,
+                    );
+                } else {
+                    crate::stage::sync_remote_video_viewports(&stage_vp, &media_sp);
+                }
             }
             let (speaking, is_muted, ptt_active, level, is_clipping) = {
                 let m = media_sp.borrow();

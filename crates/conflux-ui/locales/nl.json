@@ -326,5 +326,7 @@
   "settings.bg_rule_move_up": "Regel omhoog",
   "settings.bg_rule_move_down": "Regel omlaag",
   "settings.bg_rule_delete": "Regel verwijderen",
-  "settings.bg_rule_active_toast": "Auto-achtergrond: {effect} (match \"{pattern}\")"
+  "settings.bg_rule_active_toast": "Auto-achtergrond: {effect} (match \"{pattern}\")",
+  "settings.max_videos_per_page": "Max. videostreams per pagina",
+  "settings.max_videos_per_page_tooltip": "Maximaal aantal gelijktijdig weergegeven en geabonneerde videostreams per pagina (1–25, standaard 9)"
 }

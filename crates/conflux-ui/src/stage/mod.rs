@@ -16,7 +16,8 @@ pub(crate) use cards::{detach_picture, sync_popout_window};
 use cards::{
     make_avatar_tile, make_compact_audio_chip, make_hand_badge, make_screen_card, position_self_pip,
 };
-use layout::{StageTileInput, compute_stage_plan};
+use layout::{StageTileInput, compute_stage_plan_for_size};
+pub(crate) use paging::page_size_for_mode_and_size;
 use paging::{GALLERY_AVATAR_PAGE_SIZE, build_pager_bar, page_range};
 pub(crate) use viewport::sync_remote_video_viewports;
 
@@ -38,6 +39,7 @@ pub(crate) fn rebuild_stage(
         raised_names,
         stage_page,
         popout_open,
+        max_videos_per_page,
     ) = {
         let m = media.borrow();
         let rdp_inline = m.rdp_active
@@ -68,6 +70,7 @@ pub(crate) fn rebuild_stage(
             raised_names,
             m.stage_page,
             m.popout_window.is_some(),
+            m.settings.max_videos_per_page as usize,
         )
     };
     let is_speaking_name = |name: &str| -> bool {
@@ -87,16 +90,32 @@ pub(crate) fn rebuild_stage(
             is_speaking: is_speaking_name(&t.label),
         })
         .collect();
-    let plan = compute_stage_plan(
+    let stage_w = stage_container.width().max(0) as u32;
+    let stage_h = stage_container.height().max(0) as u32;
+    let strip_cap = paging::page_size_for_mode_and_size(
+        mode,
+        rdp_inline,
+        stage_w,
+        stage_h,
+        max_videos_per_page,
+    );
+    let plan = compute_stage_plan_for_size(
         mode,
         rdp_inline,
         &pinned,
         stage_page,
         &tile_inputs,
         audio_only_names.len(),
+        stage_w,
+        stage_h,
+        max_videos_per_page,
     );
-    if stage_page != plan.clamped_page {
-        media.borrow_mut().stage_page = plan.clamped_page;
+    {
+        let mut m = media.borrow_mut();
+        m.last_stage_page_capacity = strip_cap;
+        if stage_page != plan.clamped_page {
+            m.stage_page = plan.clamped_page;
+        }
     }
 
     if rdp_inline || !popout_open {
@@ -191,7 +210,7 @@ pub(crate) fn rebuild_stage(
         card.add_overlay(&pin_badge);
         card.set_measure_overlay(&pin_badge, false);
         if !crate::state::is_screen_share_tile(t.ssrc, &t.label) && is_hand_raised_name(&t.label) {
-            let hand = make_hand_badge();
+            let hand = make_hand_badge(strip_size.is_none());
             card.add_overlay(&hand);
             card.set_measure_overlay(&hand, false);
         }
@@ -453,11 +472,7 @@ pub(crate) fn rebuild_stage(
                         vbox.append(&pager);
                     }
                 } else {
-                    let cols: i32 = match video_items.len() {
-                        0 | 1 => 1,
-                        2..=4 => 2,
-                        _ => 3,
-                    };
+                    let cols = paging::gallery_grid_columns(video_items.len()) as i32;
                     vbox.append(&build_uniform_grid(video_items, cols));
                     let has_pager = plan.total_pages > 1;
                     if let Some(pager) = make_pager(false) {

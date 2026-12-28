@@ -132,6 +132,7 @@ pub struct UserSettings {
     pub auto_gain_control: bool,
     pub hardware_acceleration: bool,
     pub simulcast_enabled: bool,
+    pub max_videos_per_page: u32,
     pub camera_resolution: String,
     pub video_codec_preference: String,
     pub background_effect: String,
@@ -170,6 +171,7 @@ impl Default for UserSettings {
             auto_gain_control: true,
             hardware_acceleration: true,
             simulcast_enabled: true,
+            max_videos_per_page: 9,
             camera_resolution: "720p".to_string(),
             video_codec_preference: "auto".to_string(),
             background_effect: "off".to_string(),
@@ -213,8 +215,11 @@ impl UserSettings {
                 return Self::default();
             }
         };
-        match serde_json::from_str(&raw) {
-            Ok(settings) => settings,
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(mut settings) => {
+                settings.max_videos_per_page = settings.max_videos_per_page.clamp(1, 25);
+                settings
+            }
             Err(e) => {
                 tracing::warn!(error = %e, path = %path.display(), "Corrupted settings.json; falling back to defaults");
                 Self::default()

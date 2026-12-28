@@ -1,0 +1,147 @@
+//! Pure speaker-prioritized ranking and pagination logic for the Minimal Presenter Companion
+//! window (`PresenterWindow`), shared with receive-side SFU viewport reporting (`stage/viewport.rs`).
+
+use std::collections::VecDeque;
+
+/// Pure speaker-prioritized strip selection result for [`crate::presenter_window::PresenterWindow`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PresenterStripPlan {
+    pub(crate) video_indices: Vec<usize>,
+    pub(crate) primary_avatar: Option<String>,
+    pub(crate) audio_chips: Vec<String>,
+    pub(crate) extra_cameras: usize,
+    pub(crate) clamped_page: usize,
+    pub(crate) total_pages: usize,
+}
+
+/// Pure ranking & pagination logic selecting which remote camera tiles and audio-only participants
+/// appear on `page` of the Minimal Presenter window (`active speaker > recent speakers > others`).
+pub(crate) fn select_presenter_strip_page(
+    cam_labels: &[(usize, &str)],
+    roster_names: &[&str],
+    active_speaker: Option<&str>,
+    recent_speakers: &VecDeque<String>,
+    speaker_only: bool,
+    page: usize,
+    max_videos_per_page: usize,
+) -> PresenterStripPlan {
+    let speaker_rank = |name: &str| -> (u8, usize) {
+        if active_speaker.is_some_and(|s| s.eq_ignore_ascii_case(name)) {
+            (0, 0)
+        } else if let Some(idx) = recent_speakers
+            .iter()
+            .position(|r| r.eq_ignore_ascii_case(name))
+        {
+            (1, idx)
+        } else {
+            (2, usize::MAX)
+        }
+    };
+
+    let mut ranked_cams: Vec<(usize, &str)> = cam_labels.to_vec();
+    ranked_cams.sort_by_key(|&(_, lbl)| speaker_rank(lbl));
+    let page_size = if speaker_only {
+        1
+    } else {
+        4.min(max_videos_per_page.max(1))
+    };
+    let total_pages = ranked_cams.len().div_ceil(page_size).max(1);
+    let clamped_page = page.min(total_pages - 1);
+    let start = (clamped_page * page_size).min(ranked_cams.len());
+    let end = (start + page_size).min(ranked_cams.len());
+    let video_indices: Vec<usize> = ranked_cams[start..end]
+        .iter()
+        .map(|&(idx, _)| idx)
+        .collect();
+    let extra_cameras = ranked_cams.len().saturating_sub(video_indices.len());
+
+    let mut audio_only: Vec<&str> = roster_names
+        .iter()
+        .copied()
+        .filter(|name| {
+            !ranked_cams
+                .iter()
+                .any(|(_, lbl)| lbl.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    audio_only.sort_by_key(|name| speaker_rank(name));
+
+    let (primary_avatar, audio_chips) = if video_indices.is_empty() && !audio_only.is_empty() {
+        let primary = Some(audio_only[0].to_string());
+        let chips = if speaker_only {
+            Vec::new()
+        } else {
+            audio_only
+                .iter()
+                .skip(1)
+                .take(3)
+                .map(|s| (*s).to_string())
+                .collect()
+        };
+        (primary, chips)
+    } else if !speaker_only && !audio_only.is_empty() {
+        (
+            None,
+            audio_only
+                .iter()
+                .take(3)
+                .map(|s| (*s).to_string())
+                .collect(),
+        )
+    } else {
+        (None, Vec::new())
+    };
+
+    PresenterStripPlan {
+        video_indices,
+        primary_avatar,
+        audio_chips,
+        extra_cameras,
+        clamped_page,
+        total_pages,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presenter_strip_prioritizes_active_then_recent_speakers_and_paginates_all_cameras() {
+        let cams = vec![
+            (0, "Alice"),
+            (1, "Bob"),
+            (2, "Cara"),
+            (3, "Dan"),
+            (4, "Eve"),
+        ];
+        let roster = vec!["Alice", "Bob", "Cara", "Dan", "Eve", "AudioOnly"];
+        let recent = VecDeque::from(vec!["Dan".to_string(), "Bob".to_string()]);
+
+        let p0 = select_presenter_strip_page(&cams, &roster, Some("Eve"), &recent, false, 0, 9);
+        assert_eq!(p0.video_indices, vec![4, 3, 1, 0]);
+        assert_eq!((p0.clamped_page, p0.total_pages), (0, 2));
+        assert_eq!(p0.extra_cameras, 1);
+        assert_eq!(p0.primary_avatar, None);
+        assert_eq!(p0.audio_chips, vec!["AudioOnly".to_string()]);
+
+        // Page 2 shows the remaining 5th camera (Cara) and clamps out-of-range page requests
+        let p1 = select_presenter_strip_page(&cams, &roster, Some("Eve"), &recent, false, 99, 9);
+        assert_eq!(p1.video_indices, vec![2]);
+        assert_eq!((p1.clamped_page, p1.total_pages), (1, 2));
+
+        // Speaker-only mode paginates 1 tile per page across all 5 cameras
+        let sp0 = select_presenter_strip_page(&cams, &roster, Some("Eve"), &recent, true, 0, 9);
+        assert_eq!(sp0.video_indices, vec![4]);
+        assert_eq!((sp0.clamped_page, sp0.total_pages), (0, 5));
+        assert!(sp0.audio_chips.is_empty());
+
+        let sp1 = select_presenter_strip_page(&cams, &roster, Some("Eve"), &recent, true, 1, 9);
+        assert_eq!(sp1.video_indices, vec![3]);
+
+        // Lower configured max_videos_per_page=2 caps compact strip to 2 per page (3 pages)
+        let cap2 = select_presenter_strip_page(&cams, &roster, Some("Eve"), &recent, false, 0, 2);
+        assert_eq!(cap2.video_indices, vec![4, 3]);
+        assert_eq!((cap2.clamped_page, cap2.total_pages), (0, 3));
+    }
+}

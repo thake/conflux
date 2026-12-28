@@ -515,6 +515,31 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
         });
     }
     {
+        let media_mv = Rc::clone(&media);
+        let stage_mv = ctx.meeting.stage_container.clone();
+        let screen_mv = ctx.meeting.video_picture.clone();
+        let pip_mv = ctx.meeting.local_preview_frame.clone();
+        let layout_mv = ctx.header.layout_btn.clone();
+        ctx.settings
+            .max_videos_per_page_spin
+            .connect_value_changed(move |s| {
+                let val = s.value_as_int().clamp(1, 25) as u32;
+                {
+                    let mut m = media_mv.borrow_mut();
+                    if m.settings.max_videos_per_page == val {
+                        return;
+                    }
+                    m.settings.max_videos_per_page = val;
+                    m.stage_page = 0;
+                    if m.persist_settings {
+                        m.settings.save();
+                    }
+                }
+                rebuild_stage(&stage_mv, &screen_mv, &pip_mv, &media_mv, &layout_mv);
+                crate::presenter_window::refresh_presenter_window(&media_mv);
+            });
+    }
+    {
         let media_br = Rc::clone(&media);
         let dur_sync = ctx.meeting.breakout_duration_spin.clone();
         settings_br_duration_spin.connect_value_changed(move |s| {

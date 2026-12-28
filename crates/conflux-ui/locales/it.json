@@ -326,5 +326,7 @@
   "settings.bg_rule_move_up": "Sposta regola in alto",
   "settings.bg_rule_move_down": "Sposta regola in basso",
   "settings.bg_rule_delete": "Elimina regola",
-  "settings.bg_rule_active_toast": "Sfondo automatico: {effect} (corrispondenza \"{pattern}\")"
+  "settings.bg_rule_active_toast": "Sfondo automatico: {effect} (corrispondenza \"{pattern}\")",
+  "settings.max_videos_per_page": "Max flussi video per pagina",
+  "settings.max_videos_per_page_tooltip": "Numero massimo di flussi video remoti mostrati e sottoscritti contemporaneamente per pagina (1–25, predefinito 9)"
 }

@@ -55,6 +55,7 @@ pub fn cms_capabilities(is_moderator: bool) -> Capabilities {
         whiteboard_draw: false,
         raise_hand: true,
         reactions: false,
+        reaction_palette: crate::protocol::ReactionPalette::None,
         polls: false,
         poll_control: false,
         poll_publish: false,

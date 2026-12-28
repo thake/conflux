@@ -48,6 +48,7 @@ pub fn jitsi_capabilities(is_moderator: bool) -> Capabilities {
         whiteboard_draw: false,
         raise_hand: true,
         reactions: true,
+        reaction_palette: crate::protocol::ReactionPalette::Jitsi,
         polls: true,
         poll_control: true,
         poll_publish: false,

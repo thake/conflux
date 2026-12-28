@@ -318,10 +318,15 @@ impl AppContext {
             let _ = self.stop_local_screen_share();
         }
         self.meeting.share_btn.set_visible(caps.screenshare);
-        if !caps.reactions {
+        let reaction_emojis = caps.reaction_emojis();
+        if reaction_emojis.is_empty() {
             self.meeting.reactions_btn.popdown();
+            self.meeting.reactions_btn.set_visible(false);
+            self.rebuild_reaction_buttons(&[]);
+        } else {
+            self.rebuild_reaction_buttons(reaction_emojis);
+            self.meeting.reactions_btn.set_visible(true);
         }
-        self.meeting.reactions_btn.set_visible(caps.reactions);
         self.header
             .hide_whiteboard_check
             .set_visible(caps.presentation_view);
@@ -762,6 +767,57 @@ impl AppContext {
         });
         if let Ok(mut g) = self.pending_leave_task.lock() {
             *g = Some(leave_handle);
+        }
+    }
+
+    /// Rebuilds the quick-reaction popover buttons to match the active protocol's official
+    /// client emoji palette (`Capabilities::reaction_emojis`), arranging up to 6 emojis per row.
+    pub(crate) fn rebuild_reaction_buttons(&self, emojis: &[&str]) {
+        while let Some(child) = self.meeting.reactions_grid.first_child() {
+            self.meeting.reactions_grid.remove(&child);
+        }
+        for chunk in emojis.chunks(6) {
+            let row = gtk4::Box::builder()
+                .orientation(gtk4::Orientation::Horizontal)
+                .spacing(4)
+                .build();
+            for &emoji in chunk {
+                let btn = gtk4::Button::builder()
+                    .label(emoji)
+                    .focus_on_click(false)
+                    .css_classes(["flat"])
+                    .build();
+                let backend_r = Arc::clone(&self.active_backend);
+                let tx_r = self.ui_tx.clone();
+                let sgen_r = Arc::clone(&self.session_gen);
+                let rt_r = Arc::clone(&self.rt);
+                let reactions_pop_btn = self.meeting.reactions_btn.clone();
+                let em = emoji.to_string();
+                btn.connect_clicked(move |_| {
+                    reactions_pop_btn.popdown();
+                    let b = Arc::clone(&backend_r);
+                    let tx_r = tx_r.clone();
+                    let em = em.clone();
+                    let sgen = sgen_r.load(Ordering::SeqCst);
+                    rt_r.spawn(async move {
+                        if let Some(backend) = b.lock().await.as_ref()
+                            && let Err(e) = backend.send_reaction(&em).await
+                        {
+                            tracing::error!(error = %e, "Failed to send reaction");
+                            let _ = tx_r
+                                .send(UiMsg::SessionScoped {
+                                    session_gen: sgen,
+                                    msg: Box::new(UiMsg::ActionErrorToast(format!(
+                                        "Failed to send reaction: {e}"
+                                    ))),
+                                })
+                                .await;
+                        }
+                    });
+                });
+                row.append(&btn);
+            }
+            self.meeting.reactions_grid.append(&row);
         }
     }
 }

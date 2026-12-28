@@ -47,9 +47,9 @@ pub use protocol::{
     ConferenceParticipant, ConferencePoll, ConferenceRole, ConferenceState, CoreError, CoreResult,
     CreateBreakoutRoomsRequest, MeetingBackend, MeetingProvider, ModeratorController,
     PollController, PollOption, PresentationController, PresentationSlide, PresentationViewer,
-    ProtocolRegistry, ScreenAudioMode, SlideImageBytes, WEBRTC_CMD_CHANNEL_CAPACITY,
-    WebRtcBridgeStatus, WebRtcMediaCommand, WebRtcMediaMode, WhiteboardColor, WhiteboardController,
-    WhiteboardShape, WhiteboardShapeKind,
+    ProtocolRegistry, ReactionPalette, ScreenAudioMode, SlideImageBytes,
+    WEBRTC_CMD_CHANNEL_CAPACITY, WebRtcBridgeStatus, WebRtcMediaCommand, WebRtcMediaMode,
+    WhiteboardColor, WhiteboardController, WhiteboardShape, WhiteboardShapeKind,
 };
 
 /// Creates a [`ProtocolRegistry`] populated with all compiled-in conferencing protocol providers.

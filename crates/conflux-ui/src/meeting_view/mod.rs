@@ -40,7 +40,7 @@ pub(crate) struct MeetingView {
     pub(crate) participants_list: ListBox,
     pub(crate) reaction_toast_label: Label,
     pub(crate) reactions_btn: MenuButton,
-    pub(crate) reaction_buttons: Vec<(String, Button)>,
+    pub(crate) reactions_grid: GtkBox,
     pub(crate) whiteboard_draw_bar: GtkBox,
     pub(crate) pres_prev_btn: Button,
     pub(crate) pres_page_label: Label,
@@ -573,10 +573,10 @@ impl MeetingView {
         );
         polls_dock_btn.set_visible(false);
         let presenter_dock_btn = make_dock_button(
-            "window-new-symbolic",
+            "view-restore-symbolic",
             &tr("dock.presenter_view"),
             &tr("dock.presenter_view_tooltip"),
-            DockStyle::Normal,
+            DockStyle::Active,
         );
         presenter_dock_btn.set_visible(false);
         let sidebar_dock_btn = make_dock_button(
@@ -622,7 +622,6 @@ impl MeetingView {
             .build();
         for btn in [
             &speaker_btn,
-            &presenter_dock_btn,
             &people_dock_btn,
             &breakouts_dock_btn,
             &polls_dock_btn,
@@ -648,27 +647,15 @@ impl MeetingView {
             .autohide(true)
             .css_classes(["dark-popover"])
             .build();
-        let reactions_row = GtkBox::builder()
-            .orientation(Orientation::Horizontal)
+        let reactions_grid = GtkBox::builder()
+            .orientation(Orientation::Vertical)
             .spacing(4)
             .margin_top(6)
             .margin_bottom(6)
             .margin_start(6)
             .margin_end(6)
             .build();
-        let mut reaction_buttons: Vec<(String, Button)> = Vec::new();
-        for emoji in ["👍", "👏", "❤️", "🎉", "😂", "☕"] {
-            let b = Button::builder()
-                .label(emoji)
-                .focus_on_click(false)
-                .css_classes(["flat"])
-                .build();
-            let pop = reactions_popover.clone();
-            b.connect_clicked(move |_| pop.popdown());
-            reactions_row.append(&b);
-            reaction_buttons.push((emoji.to_string(), b));
-        }
-        reactions_popover.set_child(Some(&reactions_row));
+        reactions_popover.set_child(Some(&reactions_grid));
         let reactions_btn = MenuButton::builder()
             .icon_name("face-smile-symbolic")
             .popover(&reactions_popover)
@@ -685,6 +672,7 @@ impl MeetingView {
         controls.append(&mic_btn);
         controls.append(&cam_btn);
         controls.append(&share_btn);
+        controls.append(&presenter_dock_btn);
         controls.append(&raise_hand_btn);
         controls.append(&reactions_btn);
         controls.append(&Separator::new(Orientation::Vertical));
@@ -831,7 +819,7 @@ impl MeetingView {
             participants_list,
             reaction_toast_label,
             reactions_btn,
-            reaction_buttons,
+            reactions_grid,
             whiteboard_draw_bar,
             pres_prev_btn,
             pres_page_label,

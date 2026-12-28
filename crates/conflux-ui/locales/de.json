@@ -326,5 +326,7 @@
   "settings.bg_rule_move_up": "Regel nach oben",
   "settings.bg_rule_move_down": "Regel nach unten",
   "settings.bg_rule_delete": "Regel löschen",
-  "settings.bg_rule_active_toast": "Auto-Hintergrund: {effect} (Treffer „{pattern}“)"
+  "settings.bg_rule_active_toast": "Auto-Hintergrund: {effect} (Treffer „{pattern}“)",
+  "settings.max_videos_per_page": "Max. Videostreams pro Seite",
+  "settings.max_videos_per_page_tooltip": "Maximale Anzahl gleichzeitig angezeigter und abonnierter Videostreams pro Seite (1–25, Standard 9)"
 }

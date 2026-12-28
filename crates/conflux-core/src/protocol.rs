@@ -38,6 +38,51 @@ pub enum CoreError {
     Media(String),
 }
 
+/// Protocol-native clickable reaction emoji palette matching each protocol's official client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReactionPalette {
+    /// Protocol's official client has no clickable reaction picker (SfB, CMS, Standalone LiveKit Meet).
+    #[default]
+    None,
+    /// BigBlueButton 3.0 / 4.0 official HTML5 `userReaction.reactions` (`😃 😐 🙁 👎 👍 👏`).
+    Bbb,
+    /// Jitsi Meet official `REACTIONS` toolbar (`👍 👏 😀 😮 🙁 😶`).
+    Jitsi,
+    /// MatrixRTC / Element Call official `FX` reaction picker.
+    ElementCall,
+}
+
+impl ReactionPalette {
+    /// Returns the exact clickable emojis supported by this protocol's official client.
+    pub const fn emojis(self) -> &'static [&'static str] {
+        match self {
+            Self::None => &[],
+            Self::Bbb => &["😃", "😐", "🙁", "👎", "👍", "👏"],
+            Self::Jitsi => &["👍", "👏", "😀", "😮", "🙁", "😶"],
+            Self::ElementCall => &[
+                "👍",
+                "🎉",
+                "👏",
+                "🐶",
+                "🐱",
+                "💡",
+                "🦗",
+                "👎",
+                "😵‍💫",
+                "👌",
+                "🥰",
+                "😄",
+                "🦌",
+                "🤘",
+                "👋",
+                "🥁",
+                "🛎️",
+            ],
+        }
+    }
+}
+
 /// Runtime capability flags advertised by a [`MeetingBackend`].
 ///
 /// The UI uses these flags to show/hide tabs, buttons, and controls cleanly for each protocol.
@@ -62,12 +107,30 @@ pub struct Capabilities {
     pub whiteboard_draw: bool,
     pub raise_hand: bool,
     pub reactions: bool,
+    #[serde(default)]
+    pub reaction_palette: ReactionPalette,
     pub polls: bool,
     pub poll_control: bool,
     pub poll_publish: bool,
     pub poll_cancel: bool,
     pub moderator_controls: bool,
     pub assign_presenter: bool,
+}
+
+impl Capabilities {
+    /// Returns the clickable reaction emojis supported by this backend's official client.
+    ///
+    /// Returns an empty slice whenever `reactions` is `false`. If `reactions` is `true` on a
+    /// mock/synthetic capability struct that did not specify a palette, falls back to the BBB set.
+    pub const fn reaction_emojis(&self) -> &'static [&'static str] {
+        if !self.reactions {
+            return &[];
+        }
+        match self.reaction_palette {
+            ReactionPalette::None => ReactionPalette::Bbb.emojis(),
+            palette => palette.emojis(),
+        }
+    }
 }
 
 /// How a WebRTC backend transports desktop / system audio during screen sharing.
@@ -816,4 +879,30 @@ pub fn redact_sdp(sdp: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod reaction_palette_tests {
+    use super::*;
+
+    #[test]
+    fn protocol_reaction_palettes_match_official_clients() {
+        assert_eq!(
+            ReactionPalette::Bbb.emojis(),
+            &["😃", "😐", "🙁", "👎", "👍", "👏"]
+        );
+        assert_eq!(
+            ReactionPalette::Jitsi.emojis(),
+            &["👍", "👏", "😀", "😮", "🙁", "😶"]
+        );
+        assert_eq!(ReactionPalette::ElementCall.emojis().len(), 17);
+        assert!(ReactionPalette::None.emojis().is_empty());
+
+        let disabled = Capabilities {
+            reactions: false,
+            reaction_palette: ReactionPalette::Bbb,
+            ..Default::default()
+        };
+        assert!(disabled.reaction_emojis().is_empty());
+    }
 }

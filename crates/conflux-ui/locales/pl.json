@@ -326,5 +326,7 @@
   "settings.bg_rule_move_up": "Przesuń regułę w górę",
   "settings.bg_rule_move_down": "Przesuń regułę w dół",
   "settings.bg_rule_delete": "Usuń regułę",
-  "settings.bg_rule_active_toast": "Auto-tło: {effect} (dopasowano „{pattern}”)"
+  "settings.bg_rule_active_toast": "Auto-tło: {effect} (dopasowano „{pattern}”)",
+  "settings.max_videos_per_page": "Maks. strumieni wideo na stronę",
+  "settings.max_videos_per_page_tooltip": "Maksymalna liczba zdalnych strumieni wideo wyświetlanych jednocześnie na stronie (1–25, domyślnie 9)"
 }

@@ -21,6 +21,7 @@ pub(crate) fn compute_remote_tile_viewports(
     main_window_hidden: bool,
     presenter_strip_indices: &[usize],
     stage_page: usize,
+    max_videos_per_page: usize,
     tiles: &[(u32, Option<&str>)],
 ) -> Vec<(String, u32, u32, bool, u32)> {
     let scale = scale_factor.max(1);
@@ -55,8 +56,17 @@ pub(crate) fn compute_remote_tile_viewports(
             is_speaking: active_speaker_ssrc == Some(ssrc),
         })
         .collect();
-    let plan =
-        super::layout::compute_stage_plan(mode, rdp_inline, pinned, stage_page, &tile_inputs, 0);
+    let plan = super::layout::compute_stage_plan_for_size(
+        mode,
+        rdp_inline,
+        pinned,
+        stage_page,
+        &tile_inputs,
+        0,
+        stage_w,
+        stage_h,
+        max_videos_per_page,
+    );
 
     let mut out = Vec::new();
     match mode {
@@ -64,11 +74,7 @@ pub(crate) fn compute_remote_tile_viewports(
             let visible_set: std::collections::HashSet<usize> =
                 plan.visible_gallery_indices.iter().copied().collect();
             let visible_count = plan.visible_gallery_indices.len() + usize::from(rdp_inline);
-            let cols: u32 = match visible_count {
-                0 | 1 => 1,
-                2..=4 => 2,
-                _ => 3,
-            };
+            let cols = super::paging::gallery_grid_columns(visible_count) as u32;
             let rows: u32 = (visible_count as u32).div_ceil(cols).max(1);
             let cell_w = phys((sw / cols).max(160));
             let cell_h = phys((sh / rows).max(120));
@@ -160,12 +166,14 @@ pub(crate) fn sync_remote_video_viewports(
                 .iter()
                 .map(|(_, n)| n.as_str())
                 .collect();
-            crate::presenter_window::select_presenter_strip(
+            crate::presenter_strip::select_presenter_strip_page(
                 &cam_labels,
                 &roster_names,
                 m.active_speaker_name.as_deref(),
                 &m.recent_speakers,
                 pw.is_speaker_only(),
+                pw.current_page(),
+                m.settings.max_videos_per_page as usize,
             )
             .video_indices
         } else {
@@ -199,6 +207,7 @@ pub(crate) fn sync_remote_video_viewports(
         m.main_window_hidden_for_share,
         &presenter_strip_indices,
         m.stage_page,
+        m.settings.max_videos_per_page as usize,
         &tile_refs,
     );
 
@@ -271,6 +280,7 @@ mod tests {
             false,
             &[],
             0,
+            9,
             &tiles,
         );
         assert_eq!(speaker[0], ("mid_alice".into(), 1280, 588, true, 1));
@@ -290,6 +300,7 @@ mod tests {
             false,
             &[],
             0,
+            9,
             &tiles,
         );
         assert_eq!(speaker_active[0], ("mid_alice".into(), 196, 114, true, 2));
@@ -309,6 +320,7 @@ mod tests {
             false,
             &[],
             0,
+            9,
             &tiles,
         );
         assert_eq!(ss_spot[1], ("mid_bob".into(), 196, 114, true, 2));
@@ -325,6 +337,7 @@ mod tests {
             false,
             &[],
             0,
+            9,
             &tiles,
         );
         assert_eq!(dual_pin[0], ("mid_alice".into(), 196, 114, true, 2));
@@ -343,6 +356,7 @@ mod tests {
             false,
             &[],
             0,
+            9,
             &tiles,
         );
         assert_eq!(focus_active[0], ("mid_alice".into(), 0, 0, false, 0));
@@ -361,6 +375,7 @@ mod tests {
             false,
             &[],
             1,
+            9,
             &tiles,
         );
         assert_eq!(focus_page1[0], ("mid_alice".into(), 1280, 720, true, 1));
@@ -380,6 +395,7 @@ mod tests {
             false,
             &[],
             0,
+            9,
             &tiles,
         );
         assert_eq!(focus[0], ("mid_alice".into(), 0, 0, false, 0));
@@ -400,6 +416,7 @@ mod tests {
             false,
             &[0],
             0,
+            9,
             &tiles,
         );
         assert_eq!(focus_presenter[0], ("mid_alice".into(), 196, 114, true, 2));
@@ -420,6 +437,7 @@ mod tests {
             false,
             &[],
             0,
+            9,
             &nine,
         );
         assert_eq!(gallery9.len(), 9);
@@ -445,10 +463,30 @@ mod tests {
             false,
             &[],
             0,
+            9,
             &nineteen,
         );
         assert_eq!(g_p0.iter().filter(|r| r.3).count(), 9);
         assert!(g_p0[0].3 && g_p0[8].3 && !g_p0[9].3 && !g_p0[18].3);
+
+        // Configurable max_videos_per_page = 16 subscribes 16 tiles in a 4x4 Gallery grid
+        let g_p0_16 = compute_remote_tile_viewports(
+            LayoutMode::Gallery,
+            1280,
+            720,
+            1,
+            false,
+            &[],
+            None,
+            None,
+            false,
+            &[],
+            0,
+            16,
+            &nineteen,
+        );
+        assert_eq!(g_p0_16.iter().filter(|r| r.3).count(), 16);
+        assert!(g_p0_16[0].3 && g_p0_16[15].3 && !g_p0_16[16].3);
 
         // Minimal Presenter Mode (`main_window_hidden = true`) with 19 cameras: ONLY the 4
         // presenter-strip tiles stay subscribed; the other 15 cameras are paused!
@@ -464,6 +502,7 @@ mod tests {
             true,
             &[2, 5, 11, 17],
             0,
+            9,
             &nineteen,
         );
         assert_eq!(presenter_only.iter().filter(|r| r.3).count(), 4);
@@ -487,12 +526,14 @@ mod tests {
             false,
             &[],
             1,
+            9,
             &nineteen,
         );
         assert_eq!(g_p1.iter().filter(|r| r.3).count(), 9);
         assert!(!g_p1[0].3 && g_p1[9].3 && g_p1[17].3 && !g_p1[18].3);
 
-        // Speaker / TopStrip filmstrip paging (6 per page + 1 spotlight = 7 visible, 12 paused)
+        // Speaker / TopStrip filmstrip paging adapts to width:
+        // 1280px fits 5 strip tiles + 1 spotlight = 6 visible; 1920px fits 8 strip + 1 spotlight = 9.
         let sp_p1 = compute_remote_tile_viewports(
             LayoutMode::Speaker,
             1280,
@@ -505,13 +546,31 @@ mod tests {
             false,
             &[],
             1,
+            9,
             &nineteen,
         );
-        assert_eq!(sp_p1.iter().filter(|r| r.3).count(), 7);
+        assert_eq!(sp_p1.iter().filter(|r| r.3).count(), 6);
         assert!(sp_p1[0].3 && sp_p1[0].4 == 1); // spotlight always visible
-        assert!(!sp_p1[1].3 && sp_p1[7].3 && sp_p1[12].3 && !sp_p1[13].3);
+        assert!(!sp_p1[1].3 && sp_p1[6].3 && sp_p1[10].3 && !sp_p1[11].3);
 
-        // Side-by-Side vertical filmstrip paging (5 per page + 1 spotlight = 6 visible)
+        let sp_fhd = compute_remote_tile_viewports(
+            LayoutMode::Speaker,
+            1920,
+            1080,
+            1,
+            false,
+            &[],
+            None,
+            None,
+            false,
+            &[],
+            0,
+            9,
+            &nineteen,
+        );
+        assert_eq!(sp_fhd.iter().filter(|r| r.3).count(), 9);
+
+        // Side-by-Side vertical filmstrip paging at 720px tall fits 4 strip tiles + 1 spotlight = 5
         let sbs_p0 = compute_remote_tile_viewports(
             LayoutMode::SideBySide,
             1280,
@@ -524,10 +583,11 @@ mod tests {
             false,
             &[],
             0,
+            9,
             &nineteen,
         );
-        assert_eq!(sbs_p0.iter().filter(|r| r.3).count(), 6);
-        assert!(sbs_p0[0].3 && sbs_p0[5].3 && !sbs_p0[6].3);
+        assert_eq!(sbs_p0.iter().filter(|r| r.3).count(), 5);
+        assert!(sbs_p0[0].3 && sbs_p0[4].3 && !sbs_p0[5].3);
     }
 
     #[test]

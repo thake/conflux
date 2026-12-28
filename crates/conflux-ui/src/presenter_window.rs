@@ -1,4 +1,5 @@
-use crate::i18n::{tr, tr_fmt};
+use crate::i18n::tr;
+use crate::presenter_strip::select_presenter_strip_page;
 use crate::state::{MediaState, RemoteTileData};
 use crate::theme::{avatar_color_class, initials_for};
 use gtk4::glib;
@@ -23,6 +24,12 @@ pub(crate) struct PresenterWindow {
     mode_btn: Button,
     full_window_btn: Button,
     speaker_only: Cell<bool>,
+    current_page: Cell<usize>,
+    total_pages: Cell<usize>,
+    pager_box: GtkBox,
+    prev_page_btn: Button,
+    page_lbl: Label,
+    next_page_btn: Button,
     tiles_box: GtkBox,
     mic_btn: Button,
     cam_btn: Button,
@@ -204,6 +211,41 @@ impl PresenterWindow {
             .css_classes(["presenter-stop-btn"])
             .build();
 
+        let pager_box = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(4)
+            .halign(gtk4::Align::Center)
+            .margin_top(2)
+            .margin_bottom(4)
+            .visible(false)
+            .css_classes(["stage-pager", "stage-pager-compact"])
+            .build();
+        let prev_tip = tr("stage.prev_page");
+        let prev_page_btn = Button::builder()
+            .icon_name("go-previous-symbolic")
+            .tooltip_text(&prev_tip)
+            .sensitive(false)
+            .focus_on_click(false)
+            .css_classes(["stage-pager-btn"])
+            .build();
+        prev_page_btn.update_property(&[gtk4::accessible::Property::Label(&prev_tip)]);
+        let page_lbl = Label::builder()
+            .label("1 / 1")
+            .css_classes(["stage-pager-label"])
+            .build();
+        let next_tip = tr("stage.next_page");
+        let next_page_btn = Button::builder()
+            .icon_name("go-next-symbolic")
+            .tooltip_text(&next_tip)
+            .sensitive(false)
+            .focus_on_click(false)
+            .css_classes(["stage-pager-btn"])
+            .build();
+        next_page_btn.update_property(&[gtk4::accessible::Property::Label(&next_tip)]);
+        pager_box.append(&prev_page_btn);
+        pager_box.append(&page_lbl);
+        pager_box.append(&next_page_btn);
+
         controls.append(&mic_btn);
         controls.append(&cam_btn);
         controls.append(&screen_audio_btn);
@@ -212,6 +254,7 @@ impl PresenterWindow {
         footer.append(&controls);
 
         root.append(&scroll);
+        root.append(&pager_box);
         root.append(&footer_sep);
         root.append(&footer);
         window.set_child(Some(&root));
@@ -222,6 +265,12 @@ impl PresenterWindow {
             mode_btn,
             full_window_btn,
             speaker_only: Cell::new(false),
+            current_page: Cell::new(0),
+            total_pages: Cell::new(1),
+            pager_box,
+            prev_page_btn,
+            page_lbl,
+            next_page_btn,
             tiles_box,
             mic_btn,
             cam_btn,
@@ -306,7 +355,37 @@ impl PresenterWindow {
                 if let (Some(p), Some(media_rc)) = (pw_c.upgrade(), media_c.upgrade()) {
                     {
                         let m = media_rc.borrow();
+                        p.current_page.set(0);
                         p.set_speaker_only(!p.speaker_only.get(), &m);
+                    }
+                    p.sync_viewports(&media_rc);
+                }
+            });
+        }
+        {
+            let pw_c = Rc::downgrade(&pw);
+            let media_c = Rc::downgrade(&media);
+            pw.prev_page_btn.connect_clicked(move |_| {
+                if let (Some(p), Some(media_rc)) = (pw_c.upgrade(), media_c.upgrade()) {
+                    p.current_page.set(p.current_page.get().saturating_sub(1));
+                    {
+                        let m = media_rc.borrow();
+                        p.refresh(&m);
+                    }
+                    p.sync_viewports(&media_rc);
+                }
+            });
+        }
+        {
+            let pw_c = Rc::downgrade(&pw);
+            let media_c = Rc::downgrade(&media);
+            pw.next_page_btn.connect_clicked(move |_| {
+                if let (Some(p), Some(media_rc)) = (pw_c.upgrade(), media_c.upgrade()) {
+                    let max_idx = p.total_pages.get().saturating_sub(1);
+                    p.current_page.set((p.current_page.get() + 1).min(max_idx));
+                    {
+                        let m = media_rc.borrow();
+                        p.refresh(&m);
                     }
                     p.sync_viewports(&media_rc);
                 }
@@ -361,6 +440,10 @@ impl PresenterWindow {
 
     pub(crate) fn window(&self) -> &Window {
         &self.window
+    }
+
+    pub(crate) fn current_page(&self) -> usize {
+        self.current_page.get()
     }
 
     #[cfg(any(debug_assertions, feature = "test-harness"))]
@@ -518,13 +601,27 @@ impl PresenterWindow {
             .map(|(_, name)| name.as_str())
             .collect();
         let speaker_only = self.speaker_only.get();
-        let strip_plan = select_presenter_strip(
+        let strip_plan = select_presenter_strip_page(
             &cam_labels,
             &roster_names,
             m.active_speaker_name.as_deref(),
             &m.recent_speakers,
             speaker_only,
+            self.current_page.get(),
+            m.settings.max_videos_per_page as usize,
         );
+        self.current_page.set(strip_plan.clamped_page);
+        self.total_pages.set(strip_plan.total_pages);
+        self.page_lbl.set_text(&format!(
+            "{} / {}",
+            strip_plan.clamped_page + 1,
+            strip_plan.total_pages
+        ));
+        self.prev_page_btn
+            .set_sensitive(strip_plan.clamped_page > 0);
+        self.next_page_btn
+            .set_sensitive(strip_plan.clamped_page + 1 < strip_plan.total_pages);
+        self.pager_box.set_visible(strip_plan.total_pages > 1);
 
         let is_speaking_name = |name: &str| -> bool {
             m.active_speaker_name
@@ -563,18 +660,6 @@ impl PresenterWindow {
                 is_hand_raised(name),
             ));
             count += 1;
-        }
-
-        if strip_plan.extra_cameras > 0 {
-            let more_lbl = Label::builder()
-                .label(tr_fmt(
-                    "presenter.more_on_camera",
-                    &[("count", &strip_plan.extra_cameras.to_string())],
-                ))
-                .halign(gtk4::Align::Center)
-                .css_classes(["dim-label", "chat-time"])
-                .build();
-            self.tiles_box.append(&more_lbl);
         }
 
         if count == 0 {
@@ -808,92 +893,6 @@ pub(crate) fn enter_minimal_presenter_mode(
     }
 }
 
-/// Pure speaker-prioritized strip selection result for [`PresenterWindow::refresh`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PresenterStripPlan {
-    pub(crate) video_indices: Vec<usize>,
-    pub(crate) primary_avatar: Option<String>,
-    pub(crate) audio_chips: Vec<String>,
-    pub(crate) extra_cameras: usize,
-}
-
-/// Pure ranking & capping logic selecting which remote camera tiles and audio-only participants
-/// appear in the Minimal Presenter window (`active speaker > recent speakers > others`).
-pub(crate) fn select_presenter_strip(
-    cam_labels: &[(usize, &str)],
-    roster_names: &[&str],
-    active_speaker: Option<&str>,
-    recent_speakers: &std::collections::VecDeque<String>,
-    speaker_only: bool,
-) -> PresenterStripPlan {
-    let speaker_rank = |name: &str| -> (u8, usize) {
-        if active_speaker.is_some_and(|s| s.eq_ignore_ascii_case(name)) {
-            (0, 0)
-        } else if let Some(idx) = recent_speakers
-            .iter()
-            .position(|r| r.eq_ignore_ascii_case(name))
-        {
-            (1, idx)
-        } else {
-            (2, usize::MAX)
-        }
-    };
-
-    let mut ranked_cams: Vec<(usize, &str)> = cam_labels.to_vec();
-    ranked_cams.sort_by_key(|&(_, lbl)| speaker_rank(lbl));
-    let max_video_tiles = if speaker_only { 1 } else { 4 };
-    let video_indices: Vec<usize> = ranked_cams
-        .iter()
-        .take(max_video_tiles)
-        .map(|&(idx, _)| idx)
-        .collect();
-    let extra_cameras = ranked_cams.len().saturating_sub(max_video_tiles);
-
-    let mut audio_only: Vec<&str> = roster_names
-        .iter()
-        .copied()
-        .filter(|name| {
-            !ranked_cams
-                .iter()
-                .any(|(_, lbl)| lbl.eq_ignore_ascii_case(name))
-        })
-        .collect();
-    audio_only.sort_by_key(|name| speaker_rank(name));
-
-    let (primary_avatar, audio_chips) = if video_indices.is_empty() && !audio_only.is_empty() {
-        let primary = Some(audio_only[0].to_string());
-        let chips = if speaker_only {
-            Vec::new()
-        } else {
-            audio_only
-                .iter()
-                .skip(1)
-                .take(3)
-                .map(|s| (*s).to_string())
-                .collect()
-        };
-        (primary, chips)
-    } else if !speaker_only && !audio_only.is_empty() {
-        (
-            None,
-            audio_only
-                .iter()
-                .take(3)
-                .map(|s| (*s).to_string())
-                .collect(),
-        )
-    } else {
-        (None, Vec::new())
-    };
-
-    PresenterStripPlan {
-        video_indices,
-        primary_avatar,
-        audio_chips,
-        extra_cameras,
-    }
-}
-
 /// Ensures the Presenter Companion window opens cleanly (when enabled in settings) after
 /// the current borrow of `MediaState` is released.
 pub(crate) fn show_presenter_window_deferred(media: &Rc<RefCell<MediaState>>, force: bool) {
@@ -915,34 +914,4 @@ pub(crate) fn show_presenter_window_deferred(media: &Rc<RefCell<MediaState>>, fo
             pw.show(&media_c);
         }
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::VecDeque;
-
-    #[test]
-    fn presenter_strip_prioritizes_active_then_recent_speakers_and_caps_count() {
-        let cams = vec![
-            (0, "Alice"),
-            (1, "Bob"),
-            (2, "Cara"),
-            (3, "Dan"),
-            (4, "Eve"),
-        ];
-        let roster = vec!["Alice", "Bob", "Cara", "Dan", "Eve", "AudioOnly"];
-        let recent = VecDeque::from(vec!["Dan".to_string(), "Bob".to_string()]);
-
-        let strip = select_presenter_strip(&cams, &roster, Some("Eve"), &recent, false);
-        assert_eq!(strip.video_indices, vec![4, 3, 1, 0]);
-        assert_eq!(strip.extra_cameras, 1);
-        assert_eq!(strip.primary_avatar, None);
-        assert_eq!(strip.audio_chips, vec!["AudioOnly".to_string()]);
-
-        let speaker_only = select_presenter_strip(&cams, &roster, Some("Eve"), &recent, true);
-        assert_eq!(speaker_only.video_indices, vec![4]);
-        assert_eq!(speaker_only.extra_cameras, 4);
-        assert!(speaker_only.audio_chips.is_empty());
-    }
 }

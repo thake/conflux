@@ -753,9 +753,19 @@ pub(crate) fn sanitize_offer_dtls_fingerprints(
                 .into(),
         ));
     }
-    tracing::warn!(
-        "Remote BBB 3.0 SFU SDP advertises only non-sha-256 DTLS fingerprint; bypassing str0m 0.26 fingerprint check"
-    );
+    static WARNED_ONCE: std::sync::Once = std::sync::Once::new();
+    let mut logged_warn = false;
+    WARNED_ONCE.call_once(|| {
+        tracing::warn!(
+            "Remote BBB 3.0 SFU SDP advertises only non-sha-256 DTLS fingerprint; bypassing str0m 0.26 fingerprint check (suppressing further repetitions)"
+        );
+        logged_warn = true;
+    });
+    if !logged_warn {
+        tracing::debug!(
+            "Remote BBB 3.0 SFU SDP advertises only non-sha-256 DTLS fingerprint; bypassing str0m 0.26 fingerprint check"
+        );
+    }
     Ok((offer_sdp.to_string(), false))
 }
 

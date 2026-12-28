@@ -3,8 +3,12 @@ use crate::state::LayoutMode;
 use gtk4::prelude::*;
 use gtk4::{Box as GtkBox, Button, Label, Orientation};
 
-/// Maximum remote video tiles rendered simultaneously per Gallery page (crisp 3×3 grid).
+/// Default maximum remote video tiles rendered simultaneously per page (crisp 3×3 grid).
+#[cfg(test)]
 pub(crate) const GALLERY_PAGE_SIZE: usize = 9;
+/// Minimum/maximum configurable remote video streams rendered per page.
+pub(crate) const MIN_VIDEOS_PER_PAGE: usize = 1;
+pub(crate) const MAX_VIDEOS_PER_PAGE: usize = 25;
 /// Maximum audio-only avatar tiles rendered per Gallery page when nobody has video on (4×4 grid).
 pub(crate) const GALLERY_AVATAR_PAGE_SIZE: usize = 16;
 /// Maximum remote filmstrip video tiles rendered per page in Speaker / TopStrip horizontal strips.
@@ -14,18 +18,73 @@ pub(crate) const SIDE_STRIP_PAGE_SIZE: usize = 5;
 /// Single spotlight tile per page when browsing participants in Focus mode.
 pub(crate) const FOCUS_PAGE_SIZE: usize = 1;
 
-/// Returns the page capacity for remote video tiles under `mode`.
+/// Computes the balanced column count for `count` video tiles in Gallery mode (1×1 up to 5×5).
+pub(crate) fn gallery_grid_columns(count: usize) -> usize {
+    match count {
+        0 | 1 => 1,
+        2..=4 => 2,
+        5..=9 => 3,
+        10..=16 => 4,
+        _ => 5,
+    }
+}
+
+/// Returns the default page capacity for remote video tiles under `mode` when stage pixel
+/// dimensions are not yet measured (`stage_w == 0 || stage_h == 0`).
+#[cfg(test)]
 pub(crate) fn page_size_for_mode(mode: LayoutMode, rdp_inline: bool) -> usize {
+    page_size_for_mode_and_size(mode, rdp_inline, 0, 0, GALLERY_PAGE_SIZE)
+}
+
+/// Computes the dynamic page capacity for remote video tiles under `mode`, adapted to the actual
+/// available `(stage_w, stage_h)` pixel dimensions and bounded by the user's configured
+/// `max_videos_per_page` (default 9, clamped `1..=25`).
+pub(crate) fn page_size_for_mode_and_size(
+    mode: LayoutMode,
+    rdp_inline: bool,
+    stage_w: u32,
+    stage_h: u32,
+    max_videos_per_page: usize,
+) -> usize {
+    let max_v = max_videos_per_page.clamp(MIN_VIDEOS_PER_PAGE, MAX_VIDEOS_PER_PAGE);
     match mode {
         LayoutMode::Gallery => {
             if rdp_inline {
-                GALLERY_PAGE_SIZE.saturating_sub(1).max(1)
+                max_v.saturating_sub(1).max(1)
             } else {
-                GALLERY_PAGE_SIZE
+                max_v
             }
         }
-        LayoutMode::Speaker | LayoutMode::TopStrip => STRIP_PAGE_SIZE,
-        LayoutMode::SideBySide => SIDE_STRIP_PAGE_SIZE,
+        LayoutMode::Speaker | LayoutMode::TopStrip => {
+            // Reserve 1 slot for the spotlight video when computing the strip cap so total
+            // visible video streams on screen stay within `max_videos_per_page`.
+            let strip_max = max_v.saturating_sub(1).max(1);
+            if stage_w == 0 {
+                return STRIP_PAGE_SIZE.min(strip_max);
+            }
+            // Horizontal strip tiles are 196px wide with 10px spacing; reserve ~128px for outer
+            // margins + compact pager (`◀ 1 / 3 ▶`).
+            const TILE_W: u32 = 196;
+            const GAP: u32 = 10;
+            const OVERHEAD: u32 = 128;
+            let avail = stage_w.saturating_sub(OVERHEAD);
+            let fit = ((avail + GAP) / (TILE_W + GAP)) as usize;
+            fit.clamp(2.min(strip_max), strip_max)
+        }
+        LayoutMode::SideBySide => {
+            let strip_max = max_v.saturating_sub(1).max(1);
+            if stage_h == 0 {
+                return SIDE_STRIP_PAGE_SIZE.min(strip_max);
+            }
+            // Vertical strip tiles are 118px tall with 6px spacing; reserve ~116px for bottom
+            // dock clearance + compact pager + margins.
+            const TILE_H: u32 = 118;
+            const GAP: u32 = 6;
+            const OVERHEAD: u32 = 116;
+            let avail = stage_h.saturating_sub(OVERHEAD);
+            let fit = ((avail + GAP) / (TILE_H + GAP)) as usize;
+            fit.clamp(2.min(strip_max), strip_max)
+        }
         LayoutMode::Focus => FOCUS_PAGE_SIZE,
     }
 }
@@ -147,5 +206,23 @@ mod tests {
         assert_eq!(page_range(1, 19, 9), 9..18);
         assert_eq!(page_range(2, 19, 9), 18..19);
         assert_eq!(page_range(5, 0, 9), 0..0);
+
+        assert_eq!(gallery_grid_columns(1), 1);
+        assert_eq!(gallery_grid_columns(4), 2);
+        assert_eq!(gallery_grid_columns(9), 3);
+        assert_eq!(gallery_grid_columns(16), 4);
+        assert_eq!(gallery_grid_columns(25), 5);
+        assert_eq!(
+            page_size_for_mode_and_size(LayoutMode::Gallery, false, 1920, 1080, 16),
+            16
+        );
+        assert_eq!(
+            page_size_for_mode_and_size(LayoutMode::Speaker, false, 2560, 1440, 9),
+            8
+        );
+        assert_eq!(
+            page_size_for_mode_and_size(LayoutMode::Speaker, false, 2560, 1440, 16),
+            11
+        );
     }
 }

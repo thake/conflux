@@ -326,5 +326,7 @@
   "settings.bg_rule_move_up": "Monter la règle",
   "settings.bg_rule_move_down": "Descendre la règle",
   "settings.bg_rule_delete": "Supprimer la règle",
-  "settings.bg_rule_active_toast": "Arrière-plan auto : {effect} (motif « {pattern} »)"
+  "settings.bg_rule_active_toast": "Arrière-plan auto : {effect} (motif « {pattern} »)",
+  "settings.max_videos_per_page": "Flux vidéo max par page",
+  "settings.max_videos_per_page_tooltip": "Nombre maximal de flux vidéo distants affichés et abonnés simultanément par page (1–25, 9 par défaut)"
 }

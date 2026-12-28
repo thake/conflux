@@ -88,8 +88,6 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
     let polls_dock_btn = ctx.meeting.polls_dock_btn.clone();
     let raise_hand_btn = ctx.meeting.raise_hand_btn.clone();
     let raised_state = Rc::clone(&ctx.raised_state);
-    let reaction_buttons = ctx.meeting.reaction_buttons.clone();
-    let reactions_btn = ctx.meeting.reactions_btn.clone();
     let rt = Arc::clone(&ctx.rt);
     let session_gen = Arc::clone(&ctx.session_gen);
     let show_sidebar_check = ctx.header.show_sidebar_check.clone();
@@ -693,36 +691,8 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         let send_click = send_action.clone();
         chat_send_btn.connect_clicked(move |_| send_click());
 
-        // Wire quick emoji reaction popover buttons (auto-dismiss popover after selection)
-        for (emoji, btn) in reaction_buttons {
-            let backend_r = Arc::clone(&active_backend);
-            let tx_r = ui_tx.clone();
-            let sgen_r = Arc::clone(&session_gen);
-            let rt_r = Arc::clone(&rt);
-            let reactions_pop_btn = reactions_btn.clone();
-            btn.connect_clicked(move |_| {
-                reactions_pop_btn.popdown();
-                let b = Arc::clone(&backend_r);
-                let tx_r = tx_r.clone();
-                let em = emoji.clone();
-                let sgen = sgen_r.load(std::sync::atomic::Ordering::SeqCst);
-                rt_r.spawn(async move {
-                    if let Some(backend) = b.lock().await.as_ref()
-                        && let Err(e) = backend.send_reaction(&em).await
-                    {
-                        error!(error = %e, "Failed to send reaction");
-                        let _ = tx_r
-                            .send(UiMsg::SessionScoped {
-                                session_gen: sgen,
-                                msg: Box::new(UiMsg::ActionErrorToast(format!(
-                                    "Failed to send reaction: {e}"
-                                ))),
-                            })
-                            .await;
-                    }
-                });
-            });
-        }
+        // Seed default quick emoji reaction buttons (rebuilt dynamically per protocol capabilities)
+        ctx.rebuild_reaction_buttons(conflux_core::ReactionPalette::Bbb.emojis());
 
         // Wire Moderator "Mute All" button
         {

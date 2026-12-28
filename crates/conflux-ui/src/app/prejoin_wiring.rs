@@ -57,6 +57,52 @@ use std::rc::Rc;
 use std::sync::Arc;
 use tracing::{error, info};
 
+/// Extracts the URL-decoded `fullName` query parameter from a signed BigBlueButton `/api/join`
+/// URL (only when `checksum=` is also present, since unsigned links allow custom names).
+fn extract_signed_bbb_full_name(raw_url: &str) -> Option<String> {
+    let query = raw_url.trim().split_once('?')?.1.split('#').next()?;
+    let mut full_name: Option<String> = None;
+    let mut has_checksum = false;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("fullName") && !v.is_empty() {
+            full_name = Some(percent_decode_query_value(v));
+        } else if k.eq_ignore_ascii_case("checksum") && !v.is_empty() {
+            has_checksum = true;
+        }
+    }
+    if has_checksum {
+        full_name.filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    }
+}
+
+fn percent_decode_query_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(b) = u8::from_str_radix(hex, 16)
+        {
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
 pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
     let active_appearance = Rc::clone(&ctx.active_appearance);
     let active_passphrase_mode = Rc::clone(&ctx.active_passphrase_mode);
@@ -319,6 +365,17 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
         let prog_set_h = Rc::clone(&programmatic_name_set);
         let last_host: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let apply_host_name = move |raw_url: &str| {
+            // If the link is a signed BBB `/api/join` URL carrying an explicit `fullName` +
+            // `checksum`, the server ignores client-side names — mirror the signed `fullName`
+            // into Display Name so the UI and `is_self` matching stay 100% consistent.
+            if let Some(sn) = extract_signed_bbb_full_name(raw_url) {
+                *last_host.borrow_mut() = extract_host_key(raw_url);
+                prog_set_h.set(true);
+                name_entry_h.set_text(&sn);
+                prog_set_h.set(false);
+                host_hint_h.set_visible(false);
+                return;
+            }
             let cur_host = extract_host_key(raw_url);
             let mut prev = last_host.borrow_mut();
             if cur_host == *prev {

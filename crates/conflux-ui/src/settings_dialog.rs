@@ -57,6 +57,7 @@ pub(crate) struct SettingsDialog {
     pub(crate) presenter_companion_check: CheckButton,
     pub(crate) share_screen_audio_check: CheckButton,
     pub(crate) simulcast_check: CheckButton,
+    pub(crate) max_videos_per_page_spin: SpinButton,
     pub(crate) cam_res_dropdown: DropDown,
     pub(crate) video_codec_dropdown: DropDown,
     pub(crate) ns_dropdown: DropDown,
@@ -542,6 +543,20 @@ impl SettingsDialog {
         simulcast_check.set_active(loaded_settings.simulcast_enabled);
         simulcast_check.set_tooltip_text(Some(&tr("settings.simulcast_enabled_tooltip")));
 
+        let max_videos_row = GtkBox::new(Orientation::Horizontal, 10);
+        let max_videos_lbl = Label::builder()
+            .label(tr("settings.max_videos_per_page"))
+            .xalign(0.0)
+            .hexpand(true)
+            .build();
+        let max_videos_per_page_spin = SpinButton::with_range(1.0, 25.0, 1.0);
+        max_videos_per_page_spin
+            .set_value(f64::from(loaded_settings.max_videos_per_page.clamp(1, 25)));
+        max_videos_per_page_spin
+            .set_tooltip_text(Some(&tr("settings.max_videos_per_page_tooltip")));
+        max_videos_row.append(&max_videos_lbl);
+        max_videos_row.append(&max_videos_per_page_spin);
+
         let test_video_btn = Button::with_label(&tr("settings.test_video"));
         let test_video_preview = gtk4::Picture::builder()
             .height_request(180)
@@ -558,6 +573,7 @@ impl SettingsDialog {
         video_page.append(&hw_accel_check);
         video_page.append(&hw_accel_hint);
         video_page.append(&simulcast_check);
+        video_page.append(&max_videos_row);
         video_page.append(&test_video_btn);
         video_page.append(&test_video_preview);
 
@@ -864,6 +880,7 @@ impl SettingsDialog {
             presenter_companion_check,
             share_screen_audio_check,
             simulcast_check,
+            max_videos_per_page_spin,
             cam_res_dropdown,
             video_codec_dropdown,
             ns_dropdown,
