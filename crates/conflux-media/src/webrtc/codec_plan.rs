@@ -385,4 +385,24 @@ mod tests {
             (WebRtcVideoCodecPolicy::PreferVp8, "vp8")
         );
     }
+
+    #[test]
+    fn video_codec_setting_keys_roundtrip_all_dropdown_policies() {
+        for policy in WebRtcVideoCodecPolicy::ALL_SETTING_POLICIES {
+            let key = policy.as_setting_key();
+            assert_eq!(WebRtcVideoCodecPolicy::from_setting_key(key), policy);
+        }
+        assert_eq!(
+            WebRtcVideoCodecPolicy::from_setting_key("H.264"),
+            WebRtcVideoCodecPolicy::PreferH264
+        );
+        assert_eq!(
+            WebRtcVideoCodecPolicy::from_setting_key("vp9-svc"),
+            WebRtcVideoCodecPolicy::PreferVp9
+        );
+        assert_eq!(
+            WebRtcVideoCodecPolicy::from_setting_key("unknown"),
+            WebRtcVideoCodecPolicy::Auto
+        );
+    }
 }

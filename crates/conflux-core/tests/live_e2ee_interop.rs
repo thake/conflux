@@ -571,3 +571,178 @@ mod matrix_e2ee {
         );
     }
 }
+
+#[cfg(feature = "protocol-bbb")]
+mod bbb4_e2ee {
+    use super::*;
+    use conflux_core::bbb_backend::BbbBackend;
+
+    fn create_bbb4_join_url(meeting_id: &str, name: &str, role: &str) -> String {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("docker/bbb-ctl.sh");
+        let out = std::process::Command::new(&script)
+            .args(["create-join", "v4", meeting_id, name, role])
+            .output()
+            .expect("invoke docker/bbb-ctl.sh create-join v4");
+        assert!(
+            out.status.success(),
+            "docker/bbb-ctl.sh create-join v4 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Docker BBB 4.0 stack (`./docker/bbb-ctl.sh up v4`)"]
+    async fn live_bbb4_e2ee_sframe_interop_e2e() {
+        let out_dir = init_env("bbb4");
+        let meeting_id = format!(
+            "conflux-bbb4-e2ee-{}",
+            jiff::Timestamp::now().as_millisecond()
+        );
+        let url_a = std::env::var("CONFLUX_BBB4_ALICE_URL")
+            .unwrap_or_else(|_| create_bbb4_join_url(&meeting_id, "Alice E2EE", "MODERATOR"));
+        let url_b = std::env::var("CONFLUX_BBB4_BOB_URL")
+            .unwrap_or_else(|_| create_bbb4_join_url(&meeting_id, "Bob E2EE", "VIEWER"));
+        let url_e = std::env::var("CONFLUX_BBB4_EVE_URL")
+            .unwrap_or_else(|_| create_bbb4_join_url(&meeting_id, "Eve WrongKey", "VIEWER"));
+
+        let mut alice = BbbBackend::new().expect("Alice BBB4");
+        let mut bob = BbbBackend::new().expect("Bob BBB4");
+        let mut eve = BbbBackend::new().expect("Eve BBB4");
+        alice
+            .join(&url_a, "Alice E2EE")
+            .await
+            .expect("Alice BBB4 join");
+        bob.join(&url_b, "Bob E2EE").await.expect("Bob BBB4 join");
+        eve.join(&url_e, "Eve WrongKey")
+            .await
+            .expect("Eve BBB4 join");
+
+        assert!(
+            wait_for(15, || async {
+                alice.participants().await.len() >= 2 && bob.participants().await.len() >= 2
+            })
+            .await,
+            "[BBB4-E2EE] Roster sync timed out"
+        );
+
+        // BbbBackend connects its LiveKitSession inside `start_webrtc_media()`, which reads
+        // the process-wide E2EE passphrase (`LIVEKIT_E2EE_SALT`).
+        conflux_media::set_global_e2ee_passphrase(Some("conflux-bbb4-e2ee-2026".into()));
+        let bridge_a = alice.start_webrtc_media().await.unwrap().unwrap();
+        let bridge_b = bob.start_webrtc_media().await.unwrap().unwrap();
+        conflux_media::set_global_e2ee_passphrase(Some("wrong-bbb4-key".into()));
+        let bridge_e = eve.start_webrtc_media().await.unwrap().unwrap();
+        conflux_media::set_global_e2ee_passphrase(None);
+
+        let e2ee_a = bridge_a.e2ee.clone().expect("Alice BBB4 E2EE");
+        let e2ee_b = bridge_b.e2ee.clone().expect("Bob BBB4 E2EE");
+        let e2ee_e = bridge_e.e2ee.clone().expect("Eve BBB4 E2EE");
+
+        let (_col_a, ta) = E2eeCollector::spawn(bridge_a.inbound_rx);
+        let (col_b, tb) = E2eeCollector::spawn(bridge_b.inbound_rx);
+        let (col_e, te) = E2eeCollector::spawn(bridge_e.inbound_rx);
+
+        let mut prod_a =
+            SyntheticWebRtcProducer::start(bridge_a.outbound_tx.clone(), true, false, 640, 480, 15)
+                .expect("Alice audio");
+        let mut ss_a = SyntheticWebRtcProducer::start_screenshare_with_pattern(
+            bridge_a.outbound_tx.clone(),
+            1280,
+            720,
+            15,
+            "smpte",
+        )
+        .expect("Alice screen");
+        let _ = bridge_a
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetMicMuted(false))
+            .await;
+        let _ = bridge_a
+            .cmd_tx
+            .send(WebRtcMediaCommand::SetScreenShareActive {
+                active: true,
+                width: 1280,
+                height: 720,
+                has_audio: false,
+            })
+            .await;
+
+        let ok = wait_for(18, || async {
+            let (a_cnt, rms) = col_b.decoded_audio_rms().await;
+            let v_cnt = col_b.decoded_video_count(&out_dir, "bbb4_bob").await;
+            let st_b = e2ee_b.stats();
+            let st_e = e2ee_e.stats();
+            a_cnt >= 15
+                && rms > 0.01
+                && v_cnt >= 5
+                && st_b.decrypted_frames >= 20
+                && st_e.decrypt_failures >= 10
+        })
+        .await;
+        let (b_aud, b_rms) = col_b.decoded_audio_rms().await;
+        let b_vid = col_b.decoded_video_count(&out_dir, "bbb4_bob").await;
+        let (e_aud, _) = col_e.decoded_audio_rms().await;
+        let e_vid = col_e.decoded_video_count(&out_dir, "bbb4_eve").await;
+        println!(
+            "[BBB4-E2EE] Phase 1 (key #0):\n  alice={:?}\n  bob={:?} (aud={b_aud} rms={b_rms:.3} vid={b_vid})\n  eve={:?} (aud={e_aud} vid={e_vid})",
+            e2ee_a.stats(),
+            e2ee_b.stats(),
+            e2ee_e.stats()
+        );
+        assert!(
+            ok,
+            "[BBB4-E2EE] Live BBB 4.0 SFrame E2EE verification failed"
+        );
+        assert_eq!(e2ee_b.stats().decrypt_failures, 0);
+        assert_eq!(e2ee_e.stats().decrypted_frames, 0);
+        assert_eq!(e_aud, 0);
+        assert_eq!(e_vid, 0);
+
+        // Phase 2: Mid-call HKDF key ratchet (key_index 0 -> 1); Bob auto-ratchets RX without
+        // mutating Bob's separated local TX key_index (`SEC-02`).
+        let new_idx = e2ee_a.ratchet_active_key();
+        assert_eq!(new_idx, 1);
+        col_b.clear().await;
+        let dec_before = e2ee_b.stats().decrypted_frames;
+        let ratchet_ok = wait_for(12, || async {
+            let (a_cnt, rms) = col_b.decoded_audio_rms().await;
+            let v_cnt = col_b
+                .decoded_video_count(&out_dir, "bbb4_bob_ratchet")
+                .await;
+            e2ee_b.stats().decrypted_frames >= dec_before + 15
+                && a_cnt >= 10
+                && rms > 0.01
+                && v_cnt >= 3
+        })
+        .await;
+        println!(
+            "[BBB4-E2EE] Phase 2 (ratchet key #{new_idx}): bob={:?}",
+            e2ee_b.stats()
+        );
+        assert!(
+            ratchet_ok && e2ee_b.stats().decrypt_failures == 0,
+            "[BBB4-E2EE] Live HKDF key ratchet failed on Bob"
+        );
+
+        ss_a.stop();
+        prod_a.stop();
+        let _ = bridge_a.cmd_tx.send(WebRtcMediaCommand::Close).await;
+        let _ = bridge_b.cmd_tx.send(WebRtcMediaCommand::Close).await;
+        let _ = bridge_e.cmd_tx.send(WebRtcMediaCommand::Close).await;
+        ta.abort();
+        tb.abort();
+        te.abort();
+        let _ = alice.leave().await;
+        let _ = bob.leave().await;
+        let _ = eve.leave().await;
+        println!(
+            "[BBB4-E2EE] === PASS: Live BBB 4.0 LiveKit SFrame E2EE + Ratchet + Wrong-Key Rejection verified! ==="
+        );
+    }
+}

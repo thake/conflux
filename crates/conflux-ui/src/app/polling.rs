@@ -365,7 +365,13 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                             )
                         })
                     })
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| {
+                        if m.webrtc_outbound_tx.is_some() {
+                            format!(" · Codec: {} (cam off)", m.webrtc_video_codec.as_str())
+                        } else {
+                            String::new()
+                        }
+                    });
                 let tx_quality_str = m
                     .webrtc_quality
                     .as_ref()

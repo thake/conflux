@@ -68,6 +68,11 @@ pub fn build_ui(
     conflux_media::set_camera_resolution_preset(conflux_media::CameraResolutionPreset::from_key(
         &loaded_settings.camera_resolution,
     ));
+    conflux_media::set_user_video_codec_policy(
+        conflux_media::WebRtcVideoCodecPolicy::from_setting_key(
+            &loaded_settings.video_codec_preference,
+        ),
+    );
 
     let window = ApplicationWindow::builder()
         .application(app)

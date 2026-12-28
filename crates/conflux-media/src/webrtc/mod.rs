@@ -68,6 +68,15 @@ pub enum WebRtcVideoCodecPolicy {
 }
 
 impl WebRtcVideoCodecPolicy {
+    /// Ordered codec policies exposed in the Settings UI dropdown (`Auto` + explicit overrides).
+    pub const ALL_SETTING_POLICIES: [Self; 5] = [
+        Self::Auto,
+        Self::PreferH264,
+        Self::PreferVp8,
+        Self::PreferVp9,
+        Self::PreferAv1,
+    ];
+
     /// Converts a preferred [`VideoCodec`] into its corresponding codec preference policy while
     /// retaining fallback codecs in the SDP.
     pub fn from_preferred_codec(codec: VideoCodec) -> Self {
@@ -76,6 +85,50 @@ impl WebRtcVideoCodecPolicy {
             VideoCodec::Vp9 => Self::PreferVp9,
             VideoCodec::Av1 => Self::PreferAv1,
             VideoCodec::Vp8 => Self::PreferVp8,
+        }
+    }
+
+    /// Parses a persisted UI settings key (`"auto"`, `"h264"`, `"vp8"`, `"vp9"`, `"av1"`).
+    pub fn from_setting_key(key: &str) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "h264" | "h.264" => Self::PreferH264,
+            "vp8" => Self::PreferVp8,
+            "vp9" | "vp9-svc" => Self::PreferVp9,
+            "av1" => Self::PreferAv1,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Returns the canonical persisted UI settings key for this codec policy.
+    pub fn as_setting_key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PreferH264 => "h264",
+            Self::PreferVp8 | Self::Vp8Only => "vp8",
+            Self::PreferVp9 => "vp9",
+            Self::PreferAv1 => "av1",
+        }
+    }
+
+    pub(crate) fn as_u8(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::PreferH264 => 1,
+            Self::PreferVp8 => 2,
+            Self::PreferVp9 => 3,
+            Self::PreferAv1 => 4,
+            Self::Vp8Only => 5,
+        }
+    }
+
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PreferH264,
+            2 => Self::PreferVp8,
+            3 => Self::PreferVp9,
+            4 => Self::PreferAv1,
+            5 => Self::Vp8Only,
+            _ => Self::Auto,
         }
     }
 }
@@ -826,7 +879,10 @@ pub use codec_plan::{
     livekit_simulcast_codec_plan, offer_requests_local_video_send, resolve_answer_codec_policy,
     resolve_offer_codec_policy,
 };
-pub use peer::env_video_codec_policy;
+pub use peer::{
+    effective_video_codec_policy_override, env_video_codec_policy, set_user_video_codec_policy,
+    user_video_codec_policy,
+};
 #[cfg(test)]
 pub(crate) use synthetic::packetize_vp8_extended;
 pub use synthetic::{SyntheticWebRtcProducer, decode_opus_packets_rms, decode_video_frames_to_png};

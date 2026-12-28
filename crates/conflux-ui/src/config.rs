@@ -112,6 +112,7 @@ pub struct UserSettings {
     pub hardware_acceleration: bool,
     pub simulcast_enabled: bool,
     pub camera_resolution: String,
+    pub video_codec_preference: String,
     pub background_effect: String,
     pub shortcuts: ShortcutSettings,
     pub notifications: NotificationSettings,
@@ -147,6 +148,7 @@ impl Default for UserSettings {
             hardware_acceleration: true,
             simulcast_enabled: true,
             camera_resolution: "720p".to_string(),
+            video_codec_preference: "auto".to_string(),
             background_effect: "off".to_string(),
             shortcuts: ShortcutSettings::default(),
             notifications: NotificationSettings::default(),
@@ -666,6 +668,7 @@ mod tests {
             default_layout: "top_strip".into(),
             breakout_default_rooms: 8,
             breakout_default_minutes: 25,
+            video_codec_preference: "vp9".into(),
             ..Default::default()
         };
         s.record_recent_meeting("https://meet.example.com/bob/1234");

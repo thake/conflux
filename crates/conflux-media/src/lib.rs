@@ -81,7 +81,10 @@ pub use srtp_transport::{
 };
 pub use turn::{TurnAllocation, TurnServerConfig, TurnTransport};
 pub use video::{VideoPipeline, VideoSource};
-pub use webrtc::{env_video_codec_policy, livekit_simulcast_codec_plan};
+pub use webrtc::{
+    WebRtcVideoCodecPolicy, effective_video_codec_policy_override, env_video_codec_policy,
+    livekit_simulcast_codec_plan, set_user_video_codec_policy, user_video_codec_policy,
+};
 pub use webrtc_media::{
     SIMULCAST_MASK_ALL, SIMULCAST_MASK_F, SIMULCAST_MASK_H, SIMULCAST_MASK_Q, SimulcastLayerSpec,
     WebRtcAudioPlayer, WebRtcMicSender, WebRtcScreenAudioSender, WebRtcVideoDecoderTile,

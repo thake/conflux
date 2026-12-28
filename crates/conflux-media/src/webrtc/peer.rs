@@ -83,6 +83,19 @@ async fn gather_srflx_candidate(
     None
 }
 
+static USER_VIDEO_CODEC_POLICY: AtomicU8 = AtomicU8::new(0);
+
+/// Sets the process-wide user video codec preference configured via Settings UI
+/// (`Auto` delegates to the hardware-aware codec planner).
+pub fn set_user_video_codec_policy(policy: WebRtcVideoCodecPolicy) {
+    USER_VIDEO_CODEC_POLICY.store(policy.as_u8(), Ordering::Relaxed);
+}
+
+/// Returns the user-selected video codec preference (`Auto` by default).
+pub fn user_video_codec_policy() -> WebRtcVideoCodecPolicy {
+    WebRtcVideoCodecPolicy::from_u8(USER_VIDEO_CODEC_POLICY.load(Ordering::Relaxed))
+}
+
 /// Parses optional `CONFLUX_VIDEO_CODEC` override (`vp9` / `vp9-svc` / `av1` / `h264` / `vp8`).
 pub fn env_video_codec_policy() -> Option<WebRtcVideoCodecPolicy> {
     std::env::var("CONFLUX_VIDEO_CODEC").ok().and_then(|v| {
@@ -94,6 +107,19 @@ pub fn env_video_codec_policy() -> Option<WebRtcVideoCodecPolicy> {
             _ => None,
         }
     })
+}
+
+/// Returns the active explicit codec override, giving `CONFLUX_VIDEO_CODEC` highest precedence,
+/// followed by a non-`Auto` Settings UI preference, or `None` when automatic HW-aware selection
+/// should decide.
+pub fn effective_video_codec_policy_override() -> Option<WebRtcVideoCodecPolicy> {
+    if let Some(env_p) = env_video_codec_policy() {
+        return Some(env_p);
+    }
+    match user_video_codec_policy() {
+        WebRtcVideoCodecPolicy::Auto => None,
+        other => Some(other),
+    }
 }
 
 impl WebRtcPeer {
@@ -123,7 +149,7 @@ impl WebRtcPeer {
                     .saturating_add(quality.config().audio_reserve_bps),
             ))));
         }
-        let env_codec_policy = env_video_codec_policy();
+        let policy_override = effective_video_codec_policy_override();
         let (hw_auto_codec, av1_ok) = tokio::task::spawn_blocking(|| {
             (
                 hwaccel::preferred_auto_video_codec(),
@@ -135,7 +161,7 @@ impl WebRtcPeer {
         let effective_policy = codec_plan::resolve_offer_codec_policy(
             cfg.video_codec_policy,
             cfg.opus_vp8_only,
-            env_codec_policy,
+            policy_override,
             hw_auto_codec,
         );
         let initial_codec = codec_plan::initial_codec_for_policy(effective_policy, av1_ok);
@@ -410,10 +436,10 @@ impl WebRtcPeer {
         // local video transmission (e.g. Jitsi `sendrecv`/`recvonly`), preserving remote sender
         // preference on receive-only subscriber offers (LiveKit/BBB 3.0 viewers).
         if codec_plan::offer_requests_local_video_send(&effective_offer) {
-            let env_override = if requested_codec_policy != WebRtcVideoCodecPolicy::Auto {
+            let policy_override = if requested_codec_policy != WebRtcVideoCodecPolicy::Auto {
                 Some(requested_codec_policy)
             } else {
-                env_video_codec_policy()
+                effective_video_codec_policy_override()
             };
             let (hw_auto_codec, av1_ok) = tokio::task::spawn_blocking(|| {
                 (
@@ -425,7 +451,7 @@ impl WebRtcPeer {
             .unwrap_or((VideoCodec::Vp8, false));
             if let Some(answer_policy) = codec_plan::resolve_answer_codec_policy(
                 &effective_offer,
-                env_override,
+                policy_override,
                 hw_auto_codec,
             ) {
                 builder = codec_plan::configure_rtc_codecs(builder, answer_policy, av1_ok, true);

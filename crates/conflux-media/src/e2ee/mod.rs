@@ -16,6 +16,8 @@
 
 use crate::hwaccel::VideoCodec;
 use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+
+mod h264_sps;
 use ring::hkdf::{HKDF_SHA256, KeyType, Salt};
 use ring::pbkdf2::{self, PBKDF2_HMAC_SHA256};
 use std::collections::HashMap;
@@ -671,7 +673,7 @@ fn canonicalize_h264_e2ee_prefix(prefix: &[u8]) -> Vec<u8> {
     }
 
     let mut out = Vec::with_capacity(prefix.len() + 4);
-    let mut sps: Option<&[u8]> = None;
+    let mut sps: Option<Vec<u8>> = None;
     let mut pps: Option<&[u8]> = None;
     for nalu in nalus {
         if nalu.is_empty() {
@@ -679,10 +681,15 @@ fn canonicalize_h264_e2ee_prefix(prefix: &[u8]) -> Vec<u8> {
         }
         match nalu[0] & 0x1F {
             9 => continue, // Drop AUD (NAL type 9)
-            7 => sps = Some(nalu),
+            7 => {
+                sps = Some(
+                    h264_sps::normalize_h264_sps_vui_for_webrtc(nalu)
+                        .unwrap_or_else(|| nalu.to_vec()),
+                );
+            }
             8 => pps = Some(nalu),
             _ => {
-                if let (Some(s), Some(p)) = (sps, pps) {
+                if let (Some(s), Some(p)) = (sps.as_deref(), pps) {
                     out.extend_from_slice(&START_CODE);
                     out.extend_from_slice(s);
                     out.extend_from_slice(&START_CODE);
@@ -695,7 +702,7 @@ fn canonicalize_h264_e2ee_prefix(prefix: &[u8]) -> Vec<u8> {
             }
         }
     }
-    if let Some(s) = sps {
+    if let Some(s) = sps.as_deref() {
         out.extend_from_slice(&START_CODE);
         out.extend_from_slice(s);
     }

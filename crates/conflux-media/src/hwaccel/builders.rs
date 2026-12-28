@@ -239,6 +239,12 @@ pub(super) fn make_configured_encoder(
             } else if has_prop(&elem, "max-bframes") {
                 elem.set_property("max-bframes", 0u32);
             }
+            if has_prop(&elem, "ref-frames") {
+                // Single reference frame (`max_dec_frame_buffering=1`) eliminates decoder DPB
+                // latency and prevents Chromium's `SpsVuiRewriter` from mutating SPS VUI bits
+                // before WebRTC Insertable Streams SFrame E2EE decryption.
+                elem.set_property("ref-frames", 1u32);
+            }
             if has_prop(&elem, "aud") {
                 elem.set_property("aud", false);
             }

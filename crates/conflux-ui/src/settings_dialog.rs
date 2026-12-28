@@ -50,6 +50,7 @@ pub(crate) struct SettingsDialog {
     pub(crate) share_screen_audio_check: CheckButton,
     pub(crate) simulcast_check: CheckButton,
     pub(crate) cam_res_dropdown: DropDown,
+    pub(crate) video_codec_dropdown: DropDown,
     pub(crate) ns_dropdown: DropDown,
     pub(crate) ns_modes: [NoiseSuppressionMode; 4],
     pub(crate) initial_audio_dsp: conflux_media::AudioProcessingConfig,
@@ -486,6 +487,38 @@ impl SettingsDialog {
         cam_res_dropdown.set_selected(initial_cam_res_idx);
         cam_res_dropdown.set_tooltip_text(Some(&tr("settings.camera_resolution_tooltip")));
 
+        let video_codec_lbl = Label::builder()
+            .label(tr("settings.video_codec"))
+            .xalign(0.0)
+            .build();
+        let codec_auto_lbl = tr("settings.video_codec_auto");
+        let codec_labels: [&str; 5] = [
+            codec_auto_lbl.as_str(),
+            "H.264 (GPU / Wide Compat)",
+            "VP8 (Universal WebRTC)",
+            "VP9 (3-Layer Simulcast × L1T3 SVC)",
+            "AV1 (Next-Gen)",
+        ];
+        let video_codec_dropdown = DropDown::from_strings(&codec_labels);
+        let env_codec_override = conflux_media::env_video_codec_policy();
+        let active_codec_policy = env_codec_override.unwrap_or_else(|| {
+            conflux_media::WebRtcVideoCodecPolicy::from_setting_key(
+                &loaded_settings.video_codec_preference,
+            )
+        });
+        let initial_codec_idx = conflux_media::WebRtcVideoCodecPolicy::ALL_SETTING_POLICIES
+            .iter()
+            .position(|p| *p == active_codec_policy)
+            .unwrap_or(0) as u32;
+        video_codec_dropdown.set_selected(initial_codec_idx);
+        video_codec_dropdown.set_sensitive(env_codec_override.is_none());
+        let codec_tooltip = if env_codec_override.is_some() {
+            tr("settings.video_codec_env_override")
+        } else {
+            tr("settings.video_codec_tooltip")
+        };
+        video_codec_dropdown.set_tooltip_text(Some(&codec_tooltip));
+
         let hw_force_off = conflux_media::is_hw_accel_force_disabled();
         let hw_accel_check = CheckButton::with_label(&tr("settings.hardware_acceleration"));
         hw_accel_check.set_active(!hw_force_off && loaded_settings.hardware_acceleration);
@@ -512,6 +545,8 @@ impl SettingsDialog {
 
         video_page.append(&cam_res_lbl);
         video_page.append(&cam_res_dropdown);
+        video_page.append(&video_codec_lbl);
+        video_page.append(&video_codec_dropdown);
         video_page.append(&hw_accel_check);
         video_page.append(&hw_accel_hint);
         video_page.append(&simulcast_check);
@@ -858,6 +893,7 @@ impl SettingsDialog {
             share_screen_audio_check,
             simulcast_check,
             cam_res_dropdown,
+            video_codec_dropdown,
             ns_dropdown,
             ns_modes,
             initial_audio_dsp,

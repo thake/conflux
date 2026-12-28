@@ -74,6 +74,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     let breakouts_dock_btn = ctx.meeting.breakouts_dock_btn.clone();
     let cam_btn = ctx.meeting.cam_btn.clone();
     let cam_res_dropdown = ctx.settings.cam_res_dropdown.clone();
+    let video_codec_dropdown = ctx.settings.video_codec_dropdown.clone();
     let camera_dropdown = ctx.settings.camera_dropdown.clone();
     let camera_targets = ctx.settings.camera_targets.clone();
     let hw_accel_check = ctx.settings.hw_accel_check.clone();
@@ -305,6 +306,34 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 if let Some(ref pw) = m.presenter_window {
                     pw.sync_control_states(&m);
                 }
+            }
+        });
+    }
+    {
+        let media_codec = Rc::clone(&media);
+        let stack_codec = ctx.stack.clone();
+        let ui_tx_codec = ctx.ui_tx.clone();
+        video_codec_dropdown.connect_selected_notify(move |dd| {
+            let idx = dd.selected() as usize;
+            let Some(&policy) =
+                conflux_media::WebRtcVideoCodecPolicy::ALL_SETTING_POLICIES.get(idx)
+            else {
+                return;
+            };
+            conflux_media::set_user_video_codec_policy(policy);
+            let mut m = media_codec.borrow_mut();
+            let key = policy.as_setting_key();
+            if m.settings.video_codec_preference == key {
+                return;
+            }
+            m.settings.video_codec_preference = key.to_string();
+            if m.persist_settings {
+                m.settings.save();
+            }
+            if stack_codec.visible_child_name().as_deref() == Some("meeting") {
+                let _ = ui_tx_codec.try_send(UiMsg::ActionErrorToast(tr(
+                    "settings.video_codec_next_call_hint",
+                )));
             }
         });
     }

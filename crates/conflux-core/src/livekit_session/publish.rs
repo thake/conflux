@@ -79,7 +79,7 @@ impl LiveKitSession {
         .await
         .unwrap_or((conflux_media::VideoCodec::Vp8, false));
         let (sim_policy, sim_codec_name) = conflux_media::livekit_simulcast_codec_plan(
-            conflux_media::env_video_codec_policy(),
+            conflux_media::effective_video_codec_policy_override(),
             hw_auto_codec,
             av1_ok,
         );

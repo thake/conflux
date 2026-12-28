@@ -654,4 +654,67 @@ pub(super) async fn run_rounds_30(
         h.leave_btn.emit_clicked();
         tick().await;
     }
+
+    // R30.4: Settings -> Video Codec Preference dropdown updates runtime policy, persists
+    // `video_codec_preference`, and connection popover displays negotiated codec even with cam off.
+    if crate::test_harness::ux_should_run("R30.4") {
+        let initial_sel = h.video_codec_dropdown.selected();
+        let env_set = conflux_media::env_video_codec_policy().is_some();
+        if !env_set {
+            // Select H.264 (index 1) -> VP9 (index 3) -> Auto (index 0)
+            h.video_codec_dropdown.set_selected(1);
+            tick().await;
+            let h264_ok = h.media.borrow().settings.video_codec_preference == "h264"
+                && conflux_media::user_video_codec_policy()
+                    == conflux_media::WebRtcVideoCodecPolicy::PreferH264;
+
+            h.video_codec_dropdown.set_selected(3);
+            tick().await;
+            let vp9_ok = h.media.borrow().settings.video_codec_preference == "vp9"
+                && conflux_media::user_video_codec_policy()
+                    == conflux_media::WebRtcVideoCodecPolicy::PreferVp9;
+
+            h.video_codec_dropdown.set_selected(0);
+            tick().await;
+            let auto_ok = h.media.borrow().settings.video_codec_preference == "auto"
+                && conflux_media::user_video_codec_policy()
+                    == conflux_media::WebRtcVideoCodecPolicy::Auto;
+
+            if initial_sel != 0 || !h264_ok || !vp9_ok || !auto_ok {
+                failures.push(format!(
+                    "R30.4: Video codec dropdown failed (init={initial_sel}, h264={h264_ok}, vp9={vp9_ok}, auto={auto_ok})"
+                ));
+            }
+        }
+        // Connection popover must display negotiated codec even when camera is off.
+        let (dummy_tx, _dummy_rx) = tokio::sync::mpsc::channel(2);
+        {
+            let mut m = h.media.borrow_mut();
+            m.webrtc_outbound_tx = Some(dummy_tx);
+            m.webrtc_video_tx = None;
+            m.webrtc_video_codec = conflux_media::VideoCodec::H264;
+        }
+        h.stats_popover.set_visible(true);
+        let mut saw_codec_label = false;
+        for _ in 0..20 {
+            gtk4::glib::timeout_future(std::time::Duration::from_millis(75)).await;
+            tick().await;
+            if h.stats_video_lbl.text().contains("Codec: H.264 (cam off)") {
+                saw_codec_label = true;
+                break;
+            }
+        }
+        h.stats_popover.set_visible(false);
+        {
+            let mut m = h.media.borrow_mut();
+            m.webrtc_outbound_tx = None;
+            m.webrtc_video_codec = conflux_media::VideoCodec::Vp8;
+        }
+        if !saw_codec_label {
+            failures.push(format!(
+                "R30.4b: Connection popover did not display negotiated codec with cam off (got {:?})",
+                h.stats_video_lbl.text()
+            ));
+        }
+    }
 }
