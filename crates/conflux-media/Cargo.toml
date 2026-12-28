@@ -18,6 +18,9 @@ bytes = "1"
 ironrdp = { version = "0.18", features = ["connector", "session", "graphics", "pdu", "svc"] }
 ironrdp-server = { version = "0.14", default-features = false, features = ["rayon", "nscodec"] }
 tract-onnx = "0.23"
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"] }
+bytemuck = { version = "1", features = ["derive"] }
+reqwest.workspace = true
 deep-filter-rt = "0.2"
 nnnoiseless = { version = "0.5", default-features = false }
 ndarray = "0.17"

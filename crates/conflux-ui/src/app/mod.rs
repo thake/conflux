@@ -68,6 +68,9 @@ pub fn build_ui(
     };
     crate::i18n::init_from_setting(&loaded_settings.language);
     conflux_media::set_hw_accel_enabled(loaded_settings.hardware_acceleration);
+    conflux_media::set_global_segmentation_quality(conflux_media::SegmentationQuality::from_key(
+        &loaded_settings.segmentation_quality,
+    ));
     conflux_media::set_camera_resolution_preset(conflux_media::CameraResolutionPreset::from_key(
         &loaded_settings.camera_resolution,
     ));

@@ -136,6 +136,7 @@ pub struct UserSettings {
     pub camera_resolution: String,
     pub video_codec_preference: String,
     pub background_effect: String,
+    pub segmentation_quality: String,
     /// Ordered room/breakout name pattern rules that auto-assign a virtual background (first match wins).
     pub background_rules: Vec<BackgroundRule>,
     pub shortcuts: ShortcutSettings,
@@ -175,6 +176,7 @@ impl Default for UserSettings {
             camera_resolution: "720p".to_string(),
             video_codec_preference: "auto".to_string(),
             background_effect: "off".to_string(),
+            segmentation_quality: "balanced".to_string(),
             background_rules: Vec::new(),
             shortcuts: ShortcutSettings::default(),
             notifications: NotificationSettings::default(),

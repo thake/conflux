@@ -13,13 +13,24 @@ fn roundtrips_background_effect_keys() {
     );
     let img = BackgroundEffect::Image(PathBuf::from("/tmp/office.png"));
     assert_eq!(BackgroundEffect::from_key(&img.as_key()), img);
+    let vid = BackgroundEffect::Video(PathBuf::from("/tmp/loop.mp4"));
+    assert_eq!(BackgroundEffect::from_key(&vid.as_key()), vid);
     for preset in [
         BackgroundPreset::ModernOffice,
         BackgroundPreset::WarmStudio,
         BackgroundPreset::MinimalGradient,
+        BackgroundPreset::AnimatedAurora,
+        BackgroundPreset::AnimatedStudio,
     ] {
         let eff = BackgroundEffect::Preset(preset);
         assert_eq!(BackgroundEffect::from_key(&eff.as_key()), eff);
+    }
+    for q in [
+        SegmentationQuality::Fast,
+        SegmentationQuality::Balanced,
+        SegmentationQuality::UltraRvm,
+    ] {
+        assert_eq!(SegmentationQuality::from_key(q.as_key()), q);
     }
 }
 
@@ -34,21 +45,36 @@ fn segments_real_portrait_and_applies_blur_and_virtual_background() {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let original = img.into_raw();
 
-    // 1. Direct ONNX inference check: center person > 0.7, top-left background corner < 0.3
-    let model = LoadedSegModel::load().expect("MediaPipe ONNX model should load");
-    let mut input_buf = Vec::new();
-    let mut mask = vec![0.0f32; MODEL_W * MODEL_H];
-    assert!(model.infer_mask(&original, w, h, &mut input_buf, &mut mask));
-    let center_score = mask[(MODEL_H / 2) * MODEL_W + (MODEL_W / 2)];
-    let corner_score = mask[2 * MODEL_W + 2];
-    assert!(
-        center_score > 0.7,
-        "expected foreground center score > 0.7, got {center_score}"
-    );
-    assert!(
-        corner_score < 0.3,
-        "expected background corner score < 0.3, got {corner_score}"
-    );
+    // 1. Direct ONNX inference check (both Fast 256x144 and Balanced 256x256):
+    //    center person > 0.7, top-left background corner < 0.3
+    for (label, model, mw, mh) in [
+        (
+            "Fast 256x144",
+            LoadedBinarySegModel::shared_fast().expect("Fast ONNX model should load"),
+            FAST_W,
+            FAST_H,
+        ),
+        (
+            "Balanced 256x256",
+            LoadedBinarySegModel::shared_balanced().expect("Balanced ONNX model should load"),
+            BALANCED_W,
+            BALANCED_H,
+        ),
+    ] {
+        let mut input_buf = Vec::new();
+        let mut mask = Vec::new();
+        assert!(model.infer_mask(&original, w, h, &mut input_buf, &mut mask));
+        let center_score = mask[(mh / 2) * mw + (mw / 2)];
+        let corner_score = mask[2 * mw + 2];
+        assert!(
+            center_score > 0.7,
+            "{label}: expected foreground center score > 0.7, got {center_score}"
+        );
+        assert!(
+            corner_score < 0.3,
+            "{label}: expected background corner score < 0.3, got {corner_score}"
+        );
+    }
 
     // 2. Off mode must be a byte-identical passthrough
     let mut proc = BackgroundProcessor::new();
@@ -61,11 +87,13 @@ fn segments_real_portrait_and_applies_blur_and_virtual_background() {
     proc.process_rgba_in_place(&mut blurred, w, h, &BackgroundEffect::StrongBlur);
     assert_ne!(blurred, original);
 
-    // 4. Built-in presets (ModernOffice, WarmStudio, MinimalGradient) decode & composite cleanly
+    // 4. Built-in static & animated presets decode/render & composite cleanly
     for preset in [
         BackgroundPreset::ModernOffice,
         BackgroundPreset::WarmStudio,
         BackgroundPreset::MinimalGradient,
+        BackgroundPreset::AnimatedAurora,
+        BackgroundPreset::AnimatedStudio,
     ] {
         let mut frame = original.clone();
         proc.process_rgba_in_place(&mut frame, w, h, &BackgroundEffect::Preset(preset));
@@ -386,5 +414,76 @@ fn validates_custom_background_image_and_generates_thumbnail() {
     std::fs::write(&empty_path, b"").unwrap();
     assert!(validate_background_image(&empty_path).is_err());
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wgpu_vulkan_gpu_and_cpu_fallback_both_produce_clean_blur_and_vbg() {
+    let portrait_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../conflux-ui/assets/demo/anna.jpg");
+    let img = image::open(&portrait_path)
+        .expect("demo portrait anna.jpg should exist")
+        .resize_exact(320, 180, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let original = img.into_raw();
+
+    // 1. With HW accel enabled (uses Vulkan GPU when available on host)
+    crate::hwaccel::set_hw_accel_enabled(true);
+    let mut proc_gpu = BackgroundProcessor::new();
+    proc_gpu.set_segmentation_quality(SegmentationQuality::Balanced);
+    let mut blur_gpu = original.clone();
+    proc_gpu.process_rgba_in_place(&mut blur_gpu, w, h, &BackgroundEffect::StrongBlur);
+    assert_ne!(blur_gpu, original);
+    let mut vbg_gpu = original.clone();
+    proc_gpu.process_rgba_in_place(
+        &mut vbg_gpu,
+        w,
+        h,
+        &BackgroundEffect::Preset(BackgroundPreset::AnimatedAurora),
+    );
+    assert_ne!(vbg_gpu, original);
+    eprintln!(
+        "[gpu-test] adapter={:?} is_using_gpu={}",
+        active_effects_gpu_adapter_name(),
+        proc_gpu.is_using_gpu()
+    );
+
+    // 2. With --no-hw-accel disabled -> MUST drop GPU and run CPU fallback cleanly
+    crate::hwaccel::set_hw_accel_enabled(false);
+    let mut blur_cpu = original.clone();
+    proc_gpu.process_rgba_in_place(&mut blur_cpu, w, h, &BackgroundEffect::StrongBlur);
+    assert!(
+        !proc_gpu.is_using_gpu(),
+        "GPU must disable when hw_accel is off"
+    );
+    assert_ne!(blur_cpu, original);
+    crate::hwaccel::set_hw_accel_enabled(true);
+}
+
+#[test]
+fn animated_presets_vary_over_time_and_custom_video_validates_cleanly() {
+    let (w, h) = (160usize, 90usize);
+    let mut a0 = Vec::new();
+    let mut a1 = Vec::new();
+    render_animated_aurora_rgba(&mut a0, w, h, 0.0);
+    render_animated_aurora_rgba(&mut a1, w, h, 2.5);
+    assert_eq!(a0.len(), w * h * 4);
+    assert_ne!(a0, a1, "AnimatedAurora should evolve smoothly over time");
+
+    let base = load_cover_rgba_bytes(PRESET_STUDIO_JPG, w, h).expect("warm studio");
+    let mut s0 = Vec::new();
+    let mut s1 = Vec::new();
+    render_animated_studio_rgba(&base, &mut s0, w, h, 0.0);
+    render_animated_studio_rgba(&base, &mut s1, w, h, 3.0);
+    assert_eq!(s0.len(), w * h * 4);
+    assert_ne!(s0, s1, "AnimatedStudio should evolve smoothly over time");
+
+    // Non-existent / corrupt video files must be rejected cleanly
+    let dir = std::env::temp_dir().join(format!("conflux-bgvid-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let bad = dir.join("corrupt.mp4");
+    std::fs::write(&bad, b"not a valid video").unwrap();
+    assert!(validate_background_video(&bad).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }

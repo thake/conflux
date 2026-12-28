@@ -171,11 +171,20 @@ pub(crate) fn background_effect_display_label(key: &str) -> String {
         BackgroundEffect::Preset(BackgroundPreset::ModernOffice) => tr("settings.bg_office"),
         BackgroundEffect::Preset(BackgroundPreset::WarmStudio) => tr("settings.bg_studio"),
         BackgroundEffect::Preset(BackgroundPreset::MinimalGradient) => tr("settings.bg_gradient"),
+        BackgroundEffect::Preset(BackgroundPreset::AnimatedAurora) => tr("settings.bg_aurora"),
+        BackgroundEffect::Preset(BackgroundPreset::AnimatedStudio) => {
+            tr("settings.bg_studio_motion")
+        }
         BackgroundEffect::Image(path) => path
             .file_name()
             .and_then(|n| n.to_str())
             .map(str::to_string)
             .unwrap_or_else(|| tr("settings.bg_custom")),
+        BackgroundEffect::Video(path) => path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| tr("settings.bg_custom_video")),
     }
 }
 
@@ -230,6 +239,9 @@ fn effect_to_dropdown_idx(eff: &BackgroundEffect) -> u32 {
         BackgroundEffect::Preset(BackgroundPreset::WarmStudio) => 4,
         BackgroundEffect::Preset(BackgroundPreset::MinimalGradient) => 5,
         BackgroundEffect::Image(_) => 6,
+        BackgroundEffect::Preset(BackgroundPreset::AnimatedAurora) => 7,
+        BackgroundEffect::Preset(BackgroundPreset::AnimatedStudio) => 8,
+        BackgroundEffect::Video(_) => 9,
     }
 }
 

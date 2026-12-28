@@ -57,8 +57,13 @@ pub use e2ee::{
 };
 pub use effects::{
     BackgroundEffect, BackgroundPreset, BackgroundProcessor, MAX_BACKGROUND_IMAGE_BYTES,
-    SharedBackgroundEffect, load_background_thumbnail_rgba, new_shared_background_effect,
-    validate_background_image,
+    MAX_BACKGROUND_VIDEO_BYTES, RVM_MODEL_EXPECTED_BYTES, RVM_MODEL_LICENSE_URL, RVM_MODEL_SHA256,
+    RVM_MODEL_URL, SegmentationQuality, SharedBackgroundEffect, SharedSegmentationQuality,
+    active_effects_gpu_adapter_name, delete_rvm_model, download_rvm_model,
+    global_segmentation_quality, is_rvm_model_installed, load_background_thumbnail_rgba,
+    load_background_video_thumbnail_rgba, model_cache_dir, new_shared_background_effect,
+    new_shared_segmentation_quality, rvm_model_path, set_global_segmentation_quality,
+    sha256_file_hex, validate_background_image, validate_background_video,
 };
 pub use error::{MediaError, Result};
 pub use hwaccel::{

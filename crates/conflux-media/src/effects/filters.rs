@@ -91,19 +91,22 @@ pub fn load_background_thumbnail_rgba(
     Ok((resized.to_rgba8().into_raw(), w, h))
 }
 
-/// Bilinearly upscales the `MODEL_W × MODEL_H` probability mask to `width × height` while
+/// Bilinearly upscales the `mask_w × mask_h` probability mask to `width × height` while
 /// extracting a normalized BT.601 luminance guide `I` from the full-resolution camera frame.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn upscale_mask_and_luma(
     rgba: &[u8],
     mask: &[f32],
+    mask_w: usize,
+    mask_h: usize,
     full_mask: &mut [f32],
     guide_luma: &mut [f32],
     x_lut: &mut Vec<(usize, usize, f32)>,
     width: usize,
     height: usize,
 ) {
-    let sx_scale = (MODEL_W as f32) / (width as f32);
-    let sy_scale = (MODEL_H as f32) / (height as f32);
+    let sx_scale = (mask_w as f32) / (width as f32);
+    let sy_scale = (mask_h as f32) / (height as f32);
     // Fold `1.0 / 255.0` directly into the BT.601 luma coefficients.
     const WR: f32 = 0.299 / 255.0;
     const WG: f32 = 0.587 / 255.0;
@@ -114,19 +117,19 @@ pub(super) fn upscale_mask_and_luma(
     x_lut.reserve(width);
     for x in 0..width {
         let fx = (x as f32 + 0.5) * sx_scale - 0.5;
-        let x0 = (fx.floor().max(0.0) as usize).min(MODEL_W - 1);
-        let x1 = (x0 + 1).min(MODEL_W - 1);
+        let x0 = (fx.floor().max(0.0) as usize).min(mask_w - 1);
+        let x1 = (x0 + 1).min(mask_w - 1);
         let wx = (fx - x0 as f32).clamp(0.0, 1.0);
         x_lut.push((x0, x1, wx));
     }
 
     for y in 0..height {
         let fy = (y as f32 + 0.5) * sy_scale - 0.5;
-        let y0 = (fy.floor().max(0.0) as usize).min(MODEL_H - 1);
-        let y1 = (y0 + 1).min(MODEL_H - 1);
+        let y0 = (fy.floor().max(0.0) as usize).min(mask_h - 1);
+        let y1 = (y0 + 1).min(mask_h - 1);
         let wy = (fy - y0 as f32).clamp(0.0, 1.0);
-        let row0 = &mask[y0 * MODEL_W..(y0 + 1) * MODEL_W];
-        let row1 = &mask[y1 * MODEL_W..(y1 + 1) * MODEL_W];
+        let row0 = &mask[y0 * mask_w..(y0 + 1) * mask_w];
+        let row1 = &mask[y1 * mask_w..(y1 + 1) * mask_w];
         let out_row = y * width;
         let mask_row = &mut full_mask[out_row..out_row + width];
         let luma_row = &mut guide_luma[out_row..out_row + width];
@@ -410,10 +413,64 @@ pub(super) fn masked_box_blur_rgba(
     }
 }
 
-/// Blends foreground `rgba` over `bg_rgba` in place using the full-resolution guided alpha matte.
-pub(super) fn blend_with_full_mask(rgba: &mut [u8], bg_rgba: &[u8], full_mask: &[f32]) {
+/// Blends foreground `rgba` over `bg_rgba` in place using the full-resolution alpha matte,
+/// optionally mixing RVM's decontaminated foreground RGB near semi-transparent hair/edge pixels.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn blend_with_full_mask_and_decontam(
+    rgba: &mut [u8],
+    bg_rgba: &[u8],
+    full_mask: &[f32],
+    decontam: Option<(&[u8], usize, usize)>,
+    width: usize,
+    height: usize,
+) {
     let (dst_px, _) = rgba.as_chunks_mut::<4>();
     let (bg_px, _) = bg_rgba.as_chunks::<4>();
+    if let Some((dfg, mw, mh)) = decontam
+        && dfg.len() >= mw * mh * 4
+        && width > 0
+        && height > 0
+    {
+        let sx = mw as f32 / width as f32;
+        let sy = mh as f32 / height as f32;
+        for y in 0..height {
+            let my = (((y as f32 + 0.5) * sy - 0.5).round().max(0.0) as usize).min(mh - 1);
+            let row = y * width;
+            let mrow = my * mw;
+            for x in 0..width {
+                let idx = row + x;
+                let alpha = full_mask[idx];
+                if alpha >= 0.999 {
+                    continue;
+                }
+                let dst = &mut dst_px[idx];
+                let bg = &bg_px[idx];
+                if alpha <= 0.001 {
+                    dst[0] = bg[0];
+                    dst[1] = bg[1];
+                    dst[2] = bg[2];
+                    continue;
+                }
+                let mut fr = f32::from(dst[0]);
+                let mut fg = f32::from(dst[1]);
+                let mut fb = f32::from(dst[2]);
+                if alpha < 0.96 {
+                    let mx = (((x as f32 + 0.5) * sx - 0.5).round().max(0.0) as usize).min(mw - 1);
+                    let mi = (mrow + mx) * 4;
+                    let t = ((0.96 - alpha) / (0.96 - 0.45)).clamp(0.0, 1.0);
+                    let ew = t * t * (3.0 - 2.0 * t);
+                    fr += (f32::from(dfg[mi]) - fr) * ew;
+                    fg += (f32::from(dfg[mi + 1]) - fg) * ew;
+                    fb += (f32::from(dfg[mi + 2]) - fb) * ew;
+                }
+                let inv = 1.0 - alpha;
+                dst[0] = (fr * alpha + f32::from(bg[0]) * inv) as u8;
+                dst[1] = (fg * alpha + f32::from(bg[1]) * inv) as u8;
+                dst[2] = (fb * alpha + f32::from(bg[2]) * inv) as u8;
+            }
+        }
+        return;
+    }
     for ((dst, bg), &alpha) in dst_px.iter_mut().zip(bg_px.iter()).zip(full_mask.iter()) {
         if alpha >= 1.0 {
             continue;

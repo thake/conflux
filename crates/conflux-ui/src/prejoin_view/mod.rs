@@ -201,6 +201,9 @@ impl PreJoinView {
             tr("settings.bg_studio"),
             tr("settings.bg_gradient"),
             tr("settings.bg_custom"),
+            tr("settings.bg_aurora"),
+            tr("settings.bg_studio_motion"),
+            tr("settings.bg_custom_video"),
         ];
         let bg_refs: Vec<&str> = bg_labels.iter().map(String::as_str).collect();
         let prejoin_bg_dropdown =
@@ -221,12 +224,19 @@ impl PreJoinView {
                     conflux_media::BackgroundPreset::MinimalGradient,
                 ) => 5,
                 conflux_media::BackgroundEffect::Image(_) => 6,
+                conflux_media::BackgroundEffect::Preset(
+                    conflux_media::BackgroundPreset::AnimatedAurora,
+                ) => 7,
+                conflux_media::BackgroundEffect::Preset(
+                    conflux_media::BackgroundPreset::AnimatedStudio,
+                ) => 8,
+                conflux_media::BackgroundEffect::Video(_) => 9,
             };
         prejoin_bg_dropdown.set_selected(initial_bg_idx);
         let prejoin_bg_browse_btn = Button::builder()
             .icon_name("folder-open-symbolic")
             .tooltip_text(tr("settings.bg_choose"))
-            .visible(initial_bg_idx == 6)
+            .visible(initial_bg_idx == 6 || initial_bg_idx == 9)
             .build();
         prejoin_bg_browse_btn
             .update_property(&[gtk4::accessible::Property::Label(&tr("settings.bg_choose"))]);

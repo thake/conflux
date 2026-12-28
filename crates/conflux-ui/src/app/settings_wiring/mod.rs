@@ -59,6 +59,7 @@ use tracing::{error, info};
 
 pub(crate) mod background;
 pub(crate) mod background_rules_ui;
+pub(crate) mod segmentation_ui;
 mod shortcuts;
 
 pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
@@ -766,5 +767,6 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
         });
     }
     background::wire_background_settings(ctx);
+    segmentation_ui::wire_segmentation_settings(ctx);
     background_rules_ui::wire_bg_rules_ui(ctx);
 }

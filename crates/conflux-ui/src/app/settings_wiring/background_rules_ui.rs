@@ -7,7 +7,9 @@ use crate::app::background_rules::{
 use crate::app::context::AppContext;
 use crate::config::BackgroundRuleScope;
 use crate::i18n::tr;
-use conflux_media::{BackgroundEffect, BackgroundPreset, validate_background_image};
+use conflux_media::{
+    BackgroundEffect, BackgroundPreset, validate_background_image, validate_background_video,
+};
 use gtk4::gio;
 use gtk4::prelude::*;
 use gtk4::{Box as GtkBox, Button, DropDown, Entry, Label, Orientation, Separator, StringList};
@@ -72,6 +74,9 @@ pub(crate) fn build_bg_rules_section() -> BgRulesWidgets {
         tr("settings.bg_studio"),
         tr("settings.bg_gradient"),
         tr("settings.bg_custom"),
+        tr("settings.bg_aurora"),
+        tr("settings.bg_studio_motion"),
+        tr("settings.bg_custom_video"),
     ];
     let eff_refs: Vec<&str> = eff_labels.iter().map(String::as_str).collect();
     let effect_dropdown = DropDown::new(Some(StringList::new(&eff_refs)), gtk4::Expression::NONE);
@@ -153,6 +158,9 @@ fn effect_key_from_composer(idx: u32, custom: Option<&PathBuf>) -> Option<String
         4 => BackgroundEffect::Preset(BackgroundPreset::WarmStudio),
         5 => BackgroundEffect::Preset(BackgroundPreset::MinimalGradient),
         6 => BackgroundEffect::Image(custom?.clone()),
+        7 => BackgroundEffect::Preset(BackgroundPreset::AnimatedAurora),
+        8 => BackgroundEffect::Preset(BackgroundPreset::AnimatedStudio),
+        9 => BackgroundEffect::Video(custom?.clone()),
         _ => return None,
     };
     Some(eff.as_key())
@@ -288,9 +296,11 @@ pub(crate) fn wire_bg_rules_ui(ctx: &Rc<AppContext>) {
         Rc::new(move || {
             let w = &ctx_c.settings.bg_rules;
             let has_pat = !w.pattern_entry.text().trim().is_empty();
-            let needs_img = w.effect_dropdown.selected() == 6;
-            let has_img = w.pending_custom_image.borrow().is_some();
-            w.add_btn.set_sensitive(has_pat && (!needs_img || has_img));
+            let sel = w.effect_dropdown.selected();
+            let needs_file = sel == 6 || sel == 9;
+            let has_file = w.pending_custom_image.borrow().is_some();
+            w.add_btn
+                .set_sensitive(has_pat && (!needs_file || has_file));
         })
     };
 
@@ -304,19 +314,31 @@ pub(crate) fn wire_bg_rules_ui(ctx: &Rc<AppContext>) {
             });
     }
 
-    let open_rule_image_picker = {
+    let open_rule_file_picker = {
         let ctx_c = Rc::clone(ctx);
         let sync = Rc::clone(&sync_add_sensitivity);
-        Rc::new(move || {
+        Rc::new(move |is_video: bool| {
             let filter = gtk4::FileFilter::new();
-            filter.set_name(Some(&tr("settings.bg_image_filter")));
-            filter.add_mime_type("image/png");
-            filter.add_mime_type("image/jpeg");
-            filter.add_mime_type("image/webp");
+            if is_video {
+                filter.set_name(Some(&tr("settings.bg_video_filter")));
+                filter.add_mime_type("video/mp4");
+                filter.add_mime_type("video/webm");
+                filter.add_mime_type("video/quicktime");
+                filter.add_mime_type("video/x-matroska");
+            } else {
+                filter.set_name(Some(&tr("settings.bg_image_filter")));
+                filter.add_mime_type("image/png");
+                filter.add_mime_type("image/jpeg");
+                filter.add_mime_type("image/webp");
+            }
             let filters = gio::ListStore::new::<gtk4::FileFilter>();
             filters.append(&filter);
             let dialog = gtk4::FileDialog::builder()
-                .title(tr("settings.bg_dialog_title"))
+                .title(if is_video {
+                    tr("settings.bg_video_dialog_title")
+                } else {
+                    tr("settings.bg_dialog_title")
+                })
                 .filters(&filters)
                 .build();
             let ctx_cb = Rc::clone(&ctx_c);
@@ -327,24 +349,37 @@ pub(crate) fn wire_bg_rules_ui(ctx: &Rc<AppContext>) {
                 ctx_c.window.clone().upcast()
             };
             dialog.open(Some(&parent_win), gio::Cancellable::NONE, move |res| {
-                if let Ok(file) = res
+                let valid = if let Ok(file) = res
                     && let Some(path) = file.path()
-                    && validate_background_image(&path).is_ok()
                 {
-                    let fname = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("image")
-                        .to_string();
-                    *ctx_cb.settings.bg_rules.pending_custom_image.borrow_mut() = Some(path);
-                    ctx_cb.settings.bg_rules.custom_path_lbl.set_text(&fname);
-                    ctx_cb.settings.bg_rules.custom_path_lbl.set_visible(true);
-                } else if ctx_cb
-                    .settings
-                    .bg_rules
-                    .pending_custom_image
-                    .borrow()
-                    .is_none()
+                    let ok = if is_video {
+                        validate_background_video(&path).is_ok()
+                    } else {
+                        validate_background_image(&path).is_ok()
+                    };
+                    if ok {
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(if is_video { "video" } else { "image" })
+                            .to_string();
+                        *ctx_cb.settings.bg_rules.pending_custom_image.borrow_mut() = Some(path);
+                        ctx_cb.settings.bg_rules.custom_path_lbl.set_text(&fname);
+                        ctx_cb.settings.bg_rules.custom_path_lbl.set_visible(true);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !valid
+                    && ctx_cb
+                        .settings
+                        .bg_rules
+                        .pending_custom_image
+                        .borrow()
+                        .is_none()
                 {
                     ctx_cb.settings.bg_rules.effect_dropdown.set_selected(3);
                     ctx_cb.settings.bg_rules.browse_btn.set_visible(false);
@@ -356,35 +391,51 @@ pub(crate) fn wire_bg_rules_ui(ctx: &Rc<AppContext>) {
     };
 
     {
-        let open_picker = Rc::clone(&open_rule_image_picker);
+        let open_picker = Rc::clone(&open_rule_file_picker);
+        let dd = ctx.settings.bg_rules.effect_dropdown.clone();
         ctx.settings.bg_rules.browse_btn.connect_clicked(move |_| {
-            open_picker();
+            open_picker(dd.selected() == 9);
         });
     }
 
     {
         let ctx_c = Rc::clone(ctx);
         let sync = Rc::clone(&sync_add_sensitivity);
-        let open_picker = Rc::clone(&open_rule_image_picker);
+        let open_picker = Rc::clone(&open_rule_file_picker);
+        let last_file_sel = std::cell::Cell::new(0u32);
         ctx.settings
             .bg_rules
             .effect_dropdown
             .connect_selected_notify(move |dd| {
-                if dd.selected() != 6 {
+                let sel = dd.selected();
+                if sel != 6 && sel != 9 {
                     ctx_c.settings.bg_rules.browse_btn.set_visible(false);
                     ctx_c.settings.bg_rules.custom_path_lbl.set_visible(false);
                     sync();
                     return;
                 }
+                let is_video = sel == 9;
+                if last_file_sel.get() != 0 && last_file_sel.get() != sel {
+                    *ctx_c.settings.bg_rules.pending_custom_image.borrow_mut() = None;
+                }
+                last_file_sel.set(sel);
+                ctx_c.settings.bg_rules.browse_btn.set_label(&if is_video {
+                    tr("settings.bg_choose_video")
+                } else {
+                    tr("settings.bg_choose")
+                });
                 ctx_c.settings.bg_rules.browse_btn.set_visible(true);
                 if let Some(ref p) = *ctx_c.settings.bg_rules.pending_custom_image.borrow() {
-                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+                    let fname = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(if is_video { "video" } else { "image" });
                     ctx_c.settings.bg_rules.custom_path_lbl.set_text(fname);
                     ctx_c.settings.bg_rules.custom_path_lbl.set_visible(true);
                     sync();
                     return;
                 }
-                open_picker();
+                open_picker(is_video);
             });
     }
 
@@ -414,9 +465,9 @@ pub(crate) fn wire_bg_rules_ui(ctx: &Rc<AppContext>) {
             };
             if added {
                 w.pattern_entry.set_text("");
-                if w.effect_dropdown.selected() == 6 {
-                    // Clear the pending custom image so the next custom-image rule prompts
-                    // cleanly for a fresh image (or user can click Choose Image…).
+                let sel = w.effect_dropdown.selected();
+                if sel == 6 || sel == 9 {
+                    // Clear the pending custom image/video so the next rule prompts cleanly.
                     *w.pending_custom_image.borrow_mut() = None;
                     w.custom_path_lbl.set_text("");
                     w.custom_path_lbl.set_visible(false);

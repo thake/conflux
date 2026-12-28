@@ -48,6 +48,7 @@ pub(crate) struct SettingsDialog {
     pub(crate) bg_custom_name_lbl: Label,
     pub(crate) bg_custom_clear_btn: Button,
     pub(crate) bg_rules: crate::app::settings_wiring::background_rules_ui::BgRulesWidgets,
+    pub(crate) bg_adv: crate::app::settings_wiring::segmentation_ui::BgAdvancedWidgets,
     pub(crate) mic_level_bar: ProgressBar,
     pub(crate) mic_clip_hint: Label,
     pub(crate) test_mic_btn: Button,
@@ -681,7 +682,16 @@ impl SettingsDialog {
                 bg_grad_radio.set_active(true);
             }
             BackgroundEffect::Image(_) => bg_custom_radio.set_active(true),
+            BackgroundEffect::Preset(
+                BackgroundPreset::AnimatedAurora | BackgroundPreset::AnimatedStudio,
+            )
+            | BackgroundEffect::Video(_) => {}
         }
+        let bg_adv = crate::app::settings_wiring::segmentation_ui::build_bg_advanced_widgets(
+            &bg_off_radio,
+            &initial_bg_effect,
+            &loaded_settings.segmentation_quality,
+        );
         bg_page.append(&bg_desc);
         bg_page.append(&bg_off_radio);
         bg_page.append(&bg_soft_radio);
@@ -690,9 +700,11 @@ impl SettingsDialog {
         bg_page.append(&bg_office_radio);
         bg_page.append(&bg_studio_radio);
         bg_page.append(&bg_grad_radio);
+        bg_page.append(&bg_adv.animated_box);
         let bg_rules = crate::app::settings_wiring::background_rules_ui::build_bg_rules_section();
         bg_page.append(&bg_custom_row);
         bg_page.append(&bg_custom_card);
+        bg_page.append(&bg_adv.seg_box);
         bg_page.append(&bg_rules.root);
 
         // ============================================================
@@ -871,6 +883,7 @@ impl SettingsDialog {
             bg_custom_name_lbl,
             bg_custom_clear_btn,
             bg_rules,
+            bg_adv,
             mic_level_bar,
             mic_clip_hint,
             test_mic_btn,

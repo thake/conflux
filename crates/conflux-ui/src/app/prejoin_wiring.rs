@@ -226,6 +226,9 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
             bg_studio_radio.clone(),
             bg_grad_radio.clone(),
             bg_custom_radio.clone(),
+            ctx.settings.bg_adv.bg_aurora_radio.clone(),
+            ctx.settings.bg_adv.bg_studio_motion_radio.clone(),
+            ctx.settings.bg_adv.bg_video_radio.clone(),
         ];
         let prejoin_browse_sync = ctx.prejoin.prejoin_bg_browse_btn.clone();
         let prog_bg_sync = Rc::clone(&ctx.programmatic_bg_sync);
@@ -234,21 +237,23 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
                 return;
             }
             let idx = dd.selected() as usize;
-            if idx == 6 {
+            if idx == 6 || idx == 9 {
                 let existing =
                     BackgroundEffect::from_key(&media_bg.borrow().settings.background_effect);
-                if matches!(existing, BackgroundEffect::Image(_)) {
+                let matches_kind = (idx == 6 && matches!(existing, BackgroundEffect::Image(_)))
+                    || (idx == 9 && matches!(existing, BackgroundEffect::Video(_)));
+                if matches_kind {
                     let m = media_bg.borrow();
                     if let Ok(mut guard) = m.background_effect.write() {
                         *guard = existing;
                     }
                     drop(m);
                     prejoin_browse_sync.set_visible(true);
-                    if !bg_radios[6].is_active() {
-                        bg_radios[6].set_active(true);
+                    if !bg_radios[idx].is_active() {
+                        bg_radios[idx].set_active(true);
                     }
-                } else if !bg_radios[6].is_active() {
-                    bg_radios[6].set_active(true);
+                } else if !bg_radios[idx].is_active() {
+                    bg_radios[idx].set_active(true);
                 }
                 return;
             }
@@ -259,6 +264,8 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
                 3 => BackgroundEffect::Preset(BackgroundPreset::ModernOffice),
                 4 => BackgroundEffect::Preset(BackgroundPreset::WarmStudio),
                 5 => BackgroundEffect::Preset(BackgroundPreset::MinimalGradient),
+                7 => BackgroundEffect::Preset(BackgroundPreset::AnimatedAurora),
+                8 => BackgroundEffect::Preset(BackgroundPreset::AnimatedStudio),
                 _ => BackgroundEffect::Off,
             };
             {
