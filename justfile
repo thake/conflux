@@ -46,7 +46,7 @@ test-parity:
     cargo test -p conflux-sfb --lib sfb_client_aligns_launcher_and_ucwa_headers_caches_probe_and_avoids_brand_leaks
     cargo test -p conflux-sfb --lib sfb_client_falls_back_to_soap_webticket_ucwa_v1_when_oauth_is_blocked_with_403
     cargo test -p conflux-sfb --lib client::security_tests
-    cargo test -p conflux-core --lib livekit_simulcast_publish_offers_vp8_first_matching_add_track_codec
+    cargo test -p conflux-core --lib livekit_simulcast_publish_aligns_sdp_and_add_track_codec_with_hw_plan
     cargo test -p conflux-core --lib prepares_cms_sdp_offer_single_ssrc_and_reoffer_version
 
 # Core backend + resilience fault tests

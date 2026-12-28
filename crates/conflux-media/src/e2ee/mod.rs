@@ -373,8 +373,15 @@ impl FrameCryptor {
         let (key_index, slot) = tx_guard.as_ref()?;
 
         let unenc_len = unencrypted_prefix_len(codec, plaintext).min(plaintext.len());
-        let header = &plaintext[..unenc_len];
+        let raw_header = &plaintext[..unenc_len];
         let body = &plaintext[unenc_len..];
+        let canon_buf;
+        let header: &[u8] = if codec == E2eeMediaCodec::H264 {
+            canon_buf = canonicalize_h264_e2ee_prefix(raw_header);
+            &canon_buf
+        } else {
+            raw_header
+        };
 
         let salt = self.stream_salt.load(Ordering::Relaxed);
         let mut iv = [0u8; IV_LEN];
@@ -392,10 +399,11 @@ impl FrameCryptor {
         sealed.push(IV_LEN as u8);
         sealed.push(*key_index);
 
-        let mut out = Vec::with_capacity(unenc_len + sealed.len() + 16);
+        let mut out = Vec::with_capacity(header.len() + sealed.len() + 16);
         out.extend_from_slice(header);
         if codec == E2eeMediaCodec::H264 {
-            write_annexb_escaped(&sealed, &mut out);
+            let init_zeros = trailing_zero_count(header);
+            write_annexb_escaped(&sealed, init_zeros, &mut out);
         } else {
             out.extend_from_slice(&sealed);
         }
@@ -434,12 +442,20 @@ impl FrameCryptor {
             return Some(frame.to_vec());
         }
         let unenc_len = unencrypted_prefix_len(codec, frame).min(frame.len());
-        let header = &frame[..unenc_len];
+        let raw_header = &frame[..unenc_len];
         let tail_raw = &frame[unenc_len..];
+        let canon_buf;
+        let header: &[u8] = if codec == E2eeMediaCodec::H264 {
+            canon_buf = canonicalize_h264_e2ee_prefix(raw_header);
+            &canon_buf
+        } else {
+            raw_header
+        };
 
         let unescaped_buf;
         let tail: &[u8] = if codec == E2eeMediaCodec::H264 {
-            unescaped_buf = unescape_annexb(tail_raw);
+            let init_zeros = trailing_zero_count(header);
+            unescaped_buf = unescape_annexb(tail_raw, init_zeros);
             &unescaped_buf
         } else {
             tail_raw
@@ -611,10 +627,102 @@ fn h264_unencrypted_prefix_len(frame: &[u8]) -> usize {
     0
 }
 
+/// Canonicalizes an H.264 Annex-B cleartext E2EE prefix so it is invariant across RFC 6184
+/// RTP packetization & depacketization (`str0m::packet::H264Packetizer` / `H264Depacketizer`):
+/// - Strips Access Unit Delimiters (`AUD`, NAL type 9), which RTP H.264 packetizers drop.
+/// - Rewrites every remaining start code (`00 00 01` or `00 00 00 01`) to canonical 4-byte
+///   `00 00 00 01`.
+/// - Emits buffered `SPS` (7) + `PPS` (8) immediately ahead of the first non-parameter NALU
+///   (matching RFC 6184 STAP-A aggregation).
+///
+/// For Chrome-style canonical Annex-B (`00 00 00 01 SPS 00 00 00 01 PPS 00 00 00 01 IDR+1B`),
+/// this function is a byte-for-byte identity.
+fn canonicalize_h264_e2ee_prefix(prefix: &[u8]) -> Vec<u8> {
+    const START_CODE: [u8; 4] = [0, 0, 0, 1];
+    let mut nalus: Vec<&[u8]> = Vec::new();
+    let mut i = 0usize;
+    let mut cur_start: Option<usize> = None;
+    let mut zeros = 0usize;
+
+    while i < prefix.len() {
+        let b = prefix[i];
+        if b == 0 {
+            zeros += 1;
+            i += 1;
+            continue;
+        }
+        if b == 1 && zeros >= 2 {
+            let sc_pos = i - zeros;
+            if let Some(start) = cur_start {
+                nalus.push(&prefix[start..sc_pos]);
+            }
+            cur_start = Some(i + 1);
+            zeros = 0;
+            i += 1;
+            continue;
+        }
+        zeros = 0;
+        i += 1;
+    }
+    if let Some(start) = cur_start {
+        nalus.push(&prefix[start..]);
+    } else if !prefix.is_empty() {
+        return prefix.to_vec();
+    }
+
+    let mut out = Vec::with_capacity(prefix.len() + 4);
+    let mut sps: Option<&[u8]> = None;
+    let mut pps: Option<&[u8]> = None;
+    for nalu in nalus {
+        if nalu.is_empty() {
+            continue;
+        }
+        match nalu[0] & 0x1F {
+            9 => continue, // Drop AUD (NAL type 9)
+            7 => sps = Some(nalu),
+            8 => pps = Some(nalu),
+            _ => {
+                if let (Some(s), Some(p)) = (sps, pps) {
+                    out.extend_from_slice(&START_CODE);
+                    out.extend_from_slice(s);
+                    out.extend_from_slice(&START_CODE);
+                    out.extend_from_slice(p);
+                    sps = None;
+                    pps = None;
+                }
+                out.extend_from_slice(&START_CODE);
+                out.extend_from_slice(nalu);
+            }
+        }
+    }
+    if let Some(s) = sps {
+        out.extend_from_slice(&START_CODE);
+        out.extend_from_slice(s);
+    }
+    if let Some(p) = pps {
+        out.extend_from_slice(&START_CODE);
+        out.extend_from_slice(p);
+    }
+    out
+}
+
+fn trailing_zero_count(bytes: &[u8]) -> u8 {
+    let mut count = 0u8;
+    for &b in bytes.iter().rev() {
+        if b == 0 && count < 2 {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
 /// Inserts H.264 Annex-B emulation-prevention bytes (`00 00 03`) so ciphertext never contains
-/// accidental `00 00 00`, `00 00 01`, `00 00 02`, or `00 00 03` NAL start-code sequences.
-fn write_annexb_escaped(input: &[u8], out: &mut Vec<u8>) {
-    let mut zeros = 0u8;
+/// accidental `00 00 00`, `00 00 01`, `00 00 02`, or `00 00 03` NAL start-code sequences
+/// (including across the cleartext-header / ciphertext boundary when `initial_zeros > 0`).
+fn write_annexb_escaped(input: &[u8], initial_zeros: u8, out: &mut Vec<u8>) {
+    let mut zeros = initial_zeros.min(2);
     for &b in input {
         if zeros == 2 && b <= 0x03 {
             out.push(0x03);
@@ -630,9 +738,9 @@ fn write_annexb_escaped(input: &[u8], out: &mut Vec<u8>) {
 }
 
 /// Reverses [`write_annexb_escaped`] (`00 00 03 xx` -> `00 00 xx`).
-fn unescape_annexb(input: &[u8]) -> Vec<u8> {
+fn unescape_annexb(input: &[u8], initial_zeros: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
-    let mut zeros = 0u8;
+    let mut zeros = initial_zeros.min(2);
     for &b in input {
         if zeros == 2 && b == 0x03 {
             zeros = 0;
@@ -688,260 +796,4 @@ pub fn global_frame_cryptor(salt: &[u8]) -> Option<SharedFrameCryptor> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roundtrips_vp8_h264_vp9_av1_and_opus_frames_with_sframe_headers() {
-        let alice = FrameCryptor::from_passphrase("super-secret-room-key", LIVEKIT_E2EE_SALT);
-        let bob = FrameCryptor::from_passphrase("super-secret-room-key", LIVEKIT_E2EE_SALT);
-        let eve = FrameCryptor::from_passphrase("wrong-passphrase", LIVEKIT_E2EE_SALT);
-
-        // 1. VP8 keyframe (P=0) preserves 10-byte cleartext header for SFU keyframe detection
-        let mut vp8_kf = vec![0x10u8; 256];
-        vp8_kf[0] = 0x30; // keyframe
-        vp8_kf[3..6].copy_from_slice(&[0x9D, 0x01, 0x2A]); // VP8 sync code
-        let enc_kf = alice
-            .encrypt_frame(E2eeMediaCodec::Vp8, 9000, &vp8_kf)
-            .unwrap();
-        assert_eq!(
-            &enc_kf[..10],
-            &vp8_kf[..10],
-            "VP8 10B keyframe header must stay clear"
-        );
-        assert_ne!(
-            &enc_kf[10..40],
-            &vp8_kf[10..40],
-            "VP8 payload must be encrypted"
-        );
-        assert_eq!(
-            bob.decrypt_frame(E2eeMediaCodec::Vp8, &enc_kf).unwrap(),
-            vp8_kf
-        );
-        assert!(eve.decrypt_frame(E2eeMediaCodec::Vp8, &enc_kf).is_none());
-
-        // Tampering with the cleartext VP8 header must fail AAD authentication!
-        let mut tampered = enc_kf.clone();
-        tampered[2] ^= 0xFF;
-        assert!(bob.decrypt_frame(E2eeMediaCodec::Vp8, &tampered).is_none());
-
-        // 2. H.264 Annex-B with SPS + PPS + IDR slice keeps SPS/PPS/IDR header intact and escapes start codes
-        let mut h264 = Vec::new();
-        h264.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F]); // SPS
-        h264.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]); // PPS
-        h264.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x00, 0x00, 0x01, 0xAA, 0xBB, 0xCC]); // IDR
-        let enc_h264 = alice
-            .encrypt_frame(E2eeMediaCodec::H264, 18000, &h264)
-            .unwrap();
-        assert!(enc_h264.starts_with(&[0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F]));
-        // Ensure encrypted tail contains zero accidental 00 00 01 start codes!
-        let enc_tail = &enc_h264[22..];
-        assert!(
-            !enc_tail
-                .windows(3)
-                .any(|w| w == [0, 0, 1] || w == [0, 0, 0]),
-            "H.264 E2EE body must not contain raw Annex-B start codes"
-        );
-        assert_eq!(
-            bob.decrypt_frame(E2eeMediaCodec::H264, &enc_h264).unwrap(),
-            h264
-        );
-
-        // 3. Opus, VP9 & AV1 roundtrips
-        let opus = vec![0xFC, 0xFF, 0xFE, 0x11, 0x22, 0x33, 0x44];
-        let enc_opus = alice
-            .encrypt_frame(E2eeMediaCodec::Opus, 480, &opus)
-            .unwrap();
-        assert_eq!(
-            bob.decrypt_frame(E2eeMediaCodec::Opus, &enc_opus).unwrap(),
-            opus
-        );
-
-        let vp9 = vec![0x82, 0x49, 0x83, 0x42, 0x55, 0x66, 0x77];
-        let enc_vp9 = alice
-            .encrypt_frame(E2eeMediaCodec::Vp9, 27000, &vp9)
-            .unwrap();
-        assert_eq!(enc_vp9[0], vp9[0]);
-        assert_eq!(
-            bob.decrypt_frame(E2eeMediaCodec::Vp9, &enc_vp9).unwrap(),
-            vp9
-        );
-
-        let av1 = vec![0x12, 0x00, 0x0A, 0x0B, 0x0C, 0x0D];
-        let enc_av1 = alice
-            .encrypt_frame(E2eeMediaCodec::Av1, 36000, &av1)
-            .unwrap();
-        assert_eq!(
-            bob.decrypt_frame(E2eeMediaCodec::Av1, &enc_av1).unwrap(),
-            av1
-        );
-    }
-
-    #[test]
-    fn key_ratchet_forward_secrecy_syncs_automatically_on_receiver() {
-        let alice = FrameCryptor::from_passphrase("ratchet-pass", JITSI_E2EE_SALT);
-        let bob = FrameCryptor::from_passphrase("ratchet-pass", JITSI_E2EE_SALT);
-
-        let new_idx = alice.ratchet_active_key();
-        assert_eq!(new_idx, 1);
-        let new_idx2 = alice.ratchet_active_key();
-        assert_eq!(new_idx2, 2);
-
-        let frame = vec![0x11u8; 64];
-        let encrypted = alice
-            .encrypt_frame(E2eeMediaCodec::Vp8, 9999, &frame)
-            .unwrap();
-        // Bob is still at key_index=0 -> receiver automatically ratchets forward 2 steps and decrypts!
-        let decrypted = bob
-            .decrypt_frame(E2eeMediaCodec::Vp8, &encrypted)
-            .expect("receiver ratchet lookahead must decrypt rotated key");
-        assert_eq!(decrypted, frame);
-
-        let st = bob.stats();
-        assert!(st.enabled);
-        assert_eq!(st.cipher, "AES-128-GCM");
-        assert_eq!(st.decrypted_frames, 1);
-        assert_eq!(st.decrypt_failures, 0);
-    }
-
-    fn hex_to_bytes(hex: &str) -> Vec<u8> {
-        (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn livekit_and_jitsi_webcrypto_sframe_golden_vector_interop() {
-        // Golden vectors generated directly by V8 WebCrypto (`crypto.subtle`) implementing
-        // official `livekit-client` (`PBKDF2-HMAC-SHA256` 100k iterations, salt="LKFrameEncryptionKey",
-        // 128-bit AES-GCM, 1B unencrypted Opus TOC + 10B unencrypted VP8 keyframe header).
-        let cryptor = FrameCryptor::from_passphrase("conflux-interop-secret", LIVEKIT_E2EE_SALT);
-
-        let opus_wire = hex_to_bytes(
-            "f8ade997a8870182cfd34d76a0c99584be80ae8831010102030405060708090a0b0c0c00",
-        );
-        let opus_plain = cryptor
-            .decrypt_frame(E2eeMediaCodec::Opus, &opus_wire)
-            .expect("must decrypt official livekit-client/Jitsi WebCrypto Opus E2EE frame");
-        assert_eq!(opus_plain, hex_to_bytes("f81122334455"));
-
-        // Outbound Conflux Opus frame must preserve the 1-byte Opus TOC header in cleartext
-        let enc_opus = cryptor
-            .encrypt_frame(E2eeMediaCodec::Opus, 480, &opus_plain)
-            .unwrap();
-        assert_eq!(enc_opus[0], 0xf8, "Opus TOC byte must remain unencrypted");
-
-        let vp8_wire = hex_to_bytes(
-            "1000009d012a8002e001167068313ce56fee3e9741de09979facd7d9e20ec4d80102030405060708090a0b0c0c00",
-        );
-        let vp8_plain = cryptor
-            .decrypt_frame(E2eeMediaCodec::Vp8, &vp8_wire)
-            .expect("must decrypt official livekit-client WebCrypto VP8 keyframe E2EE frame");
-        assert_eq!(vp8_plain, hex_to_bytes("1000009d012a8002e001aabbccddeeff"));
-    }
-
-    #[test]
-    fn ratchet_active_key_bounds_keyring_and_survives_256_wraparound() {
-        let alice = FrameCryptor::from_passphrase("wrap-secret", LIVEKIT_E2EE_SALT);
-        for step in 1..=260 {
-            let idx = alice.ratchet_active_key();
-            assert_eq!(idx, (step % 256) as u8);
-            assert!(
-                alice.keys.read().unwrap().len() <= 8,
-                "key ring exceeded 8 keys at ratchet step {step}"
-            );
-            let enc = alice.encrypt_frame(E2eeMediaCodec::Opus, step as u32, &[0xF8, 1, 2, 3]);
-            assert!(
-                enc.is_some(),
-                "encrypt_frame failed after ratchet step {step} (idx={idx})"
-            );
-        }
-    }
-
-    #[test]
-    fn receiver_ratchet_lookahead_continues_past_10_rotations_and_stays_bounded() {
-        let alice = FrameCryptor::from_passphrase("long-call-secret", LIVEKIT_E2EE_SALT);
-        let bob = FrameCryptor::from_passphrase("long-call-secret", LIVEKIT_E2EE_SALT);
-        let payload = vec![0xF8, 0x11, 0x22, 0x33, 0x44];
-        for step in 1..=15u32 {
-            alice.ratchet_active_key();
-            let enc = alice
-                .encrypt_frame(E2eeMediaCodec::Opus, step * 960, &payload)
-                .unwrap();
-            let dec = bob.decrypt_frame(E2eeMediaCodec::Opus, &enc);
-            assert_eq!(
-                dec.as_deref(),
-                Some(payload.as_slice()),
-                "failed to decrypt at ratchet step {step}"
-            );
-            assert!(
-                bob.keys.read().unwrap().len() <= 8,
-                "receiver key ring exceeded 8 keys at ratchet step {step}"
-            );
-        }
-    }
-
-    #[test]
-    fn disabled_then_set_key_uses_random_stream_salt_to_prevent_nonce_reuse() {
-        let key = E2eeKeyMaterial::from_passphrase("shared-room", LIVEKIT_E2EE_SALT);
-        let a = FrameCryptor::disabled();
-        let b = FrameCryptor::disabled();
-        a.set_key(0, key.clone());
-        b.set_key(0, key);
-        let plain = [0xF8, 1, 2, 3, 4, 5];
-        let enc_a = a.encrypt_frame(E2eeMediaCodec::Opus, 960, &plain).unwrap();
-        let enc_b = b.encrypt_frame(E2eeMediaCodec::Opus, 960, &plain).unwrap();
-        let iv_a = &enc_a[enc_a.len() - 14..enc_a.len() - 2];
-        let iv_b = &enc_b[enc_b.len() - 14..enc_b.len() - 2];
-        assert_ne!(
-            iv_a, iv_b,
-            "two peers activated via disabled()+set_key() must not reuse AES-GCM IV"
-        );
-    }
-
-    #[test]
-    fn forged_key_index_trailer_cannot_evict_sender_tx_key_and_replays_are_rejected() {
-        let alice = FrameCryptor::from_passphrase("sec-02-pass", LIVEKIT_E2EE_SALT);
-        let bob = FrameCryptor::from_passphrase("sec-02-pass", LIVEKIT_E2EE_SALT);
-        alice.ratchet_active_key();
-        let valid = alice
-            .encrypt_frame(E2eeMediaCodec::Opus, 960, &[0xF8, 1, 2, 3, 4])
-            .unwrap();
-
-        // Tamper unauthenticated key_index trailer from 1 -> 200: must be rejected and NEVER evict bob's TX key
-        let mut forged = valid.clone();
-        *forged.last_mut().unwrap() = 200;
-        assert!(bob.decrypt_frame(E2eeMediaCodec::Opus, &forged).is_none());
-        assert!(
-            bob.encrypt_frame(E2eeMediaCodec::Opus, 960, &[0xF8, 9, 8, 7])
-                .is_some(),
-            "inbound forged key_index must never evict local sender TX key"
-        );
-
-        // Even if Alice ratchets 10 times (evicting idx 0 from bob's RX ring), Bob's TX key still works
-        for step in 2..=12u32 {
-            alice.ratchet_active_key();
-            let enc = alice
-                .encrypt_frame(E2eeMediaCodec::Opus, step * 960, &[0xF8, 1, 2, 3])
-                .unwrap();
-            assert!(bob.decrypt_frame(E2eeMediaCodec::Opus, &enc).is_some());
-            // Replaying the exact same frame must be rejected (SFrame replay protection)
-            assert!(bob.decrypt_frame(E2eeMediaCodec::Opus, &enc).is_none());
-        }
-        assert!(
-            bob.encrypt_frame(E2eeMediaCodec::Opus, 1234, &[0xF8, 5, 6, 7])
-                .is_some(),
-            "remote key rotations must never evict local sender TX key"
-        );
-
-        // Counter exhaustion auto-ratchets instead of wrapping nonce under the same key
-        let prev_idx = bob.stats().key_index;
-        bob.tx_counter.store(u32::MAX - 1, Ordering::Relaxed);
-        assert!(
-            bob.encrypt_frame(E2eeMediaCodec::Opus, 2000, &[0xF8, 7, 8, 9])
-                .is_some()
-        );
-        assert_eq!(bob.stats().key_index, prev_idx.wrapping_add(1));
-    }
-}
+mod tests;

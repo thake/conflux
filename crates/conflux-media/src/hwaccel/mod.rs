@@ -373,6 +373,42 @@ pub fn is_hw_accel_enabled() -> bool {
     !is_hw_accel_force_disabled() && HW_ACCEL_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Selects the preferred outbound video codec from verified hardware encoder capabilities.
+///
+/// Priority when hardware acceleration is enabled:
+/// 1. `H264` — broadest WebRTC/SFU/MCU interoperability and GPU silicon support (`vah264enc`,
+///    `nvh264enc`, `qsvh264enc`, `vtenc_h264`, `mfh264enc`, `v4l2h264enc`).
+/// 2. `Vp9` — hardware VP9 (`vavp9enc`, `nvvp9enc`, `qsvvp9enc`) for spatial/SVC efficiency.
+/// 3. `Vp8` — hardware VP8 (`vavp8enc`, `nvvp8enc`, `qsvvp8enc`).
+/// 4. `Av1` — hardware AV1 (`vaav1enc`, `nvav1enc`, `qsvav1enc`, `vtenc_av1`, `mfav1enc`).
+/// 5. `Vp8` — software CPU fallback when hardware acceleration is disabled (`--no-hw-accel`)
+///    or no verified hardware video encoder is available.
+pub fn preferred_hw_encode_codec(caps: &HwAccelCapabilities, hw_enabled: bool) -> VideoCodec {
+    if !hw_enabled {
+        return VideoCodec::Vp8;
+    }
+    if caps.h264_enc.is_some() {
+        VideoCodec::H264
+    } else if caps.vp9_enc.is_some() {
+        VideoCodec::Vp9
+    } else if caps.vp8_enc.is_some() {
+        VideoCodec::Vp8
+    } else if caps.av1_enc.is_some() {
+        VideoCodec::Av1
+    } else {
+        VideoCodec::Vp8
+    }
+}
+
+/// Resolves the auto-selected outbound video codec for this machine using the active
+/// `--no-hw-accel` / Settings toggle and cached GPU probe results.
+pub fn preferred_auto_video_codec() -> VideoCodec {
+    if !is_hw_accel_enabled() {
+        return VideoCodec::Vp8;
+    }
+    preferred_hw_encode_codec(probe_capabilities(), true)
+}
+
 /// Returns `true` when hardware H.264 encoding is both enabled and verified working on this GPU.
 /// Used by WebRTC backends to prefer H.264 (with VP8 fallback) over software VP8.
 pub fn should_prefer_h264_encode() -> bool {

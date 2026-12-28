@@ -221,14 +221,27 @@ pub(crate) async fn run_adaptive_stream_and_simulcast_pause_checks(
         let mut last = (0u32, 0u32, 0usize);
         while tokio::time::Instant::now() < deadline {
             col_bob_c.clear_video_frames(&mid).await;
+            let is_video_keyframe = |codec: &str, f: &[u8]| -> bool {
+                if f.is_empty() {
+                    return false;
+                }
+                if codec.eq_ignore_ascii_case("H264") || codec.eq_ignore_ascii_case("H.264") {
+                    f.windows(5)
+                        .any(|w| w[0..4] == [0, 0, 0, 1] && matches!(w[4] & 0x1f, 5 | 7))
+                        || f.windows(4)
+                            .any(|w| w[0..3] == [0, 0, 1] && matches!(w[3] & 0x1f, 5 | 7))
+                } else {
+                    (f[0] & 0x01) == 0
+                }
+            };
             let got_frames = wait_for(4, || {
                 let b = Arc::clone(&col_bob_c);
                 let m = mid.clone();
                 async move {
                     b.video_by_mid.lock().await.get(&m).is_some_and(|t| {
-                        // Wait until we captured at least one VP8 keyframe (bit 0 == 0) plus
-                        // subsequent frames so 30fps GOPs always decode cleanly.
-                        let kf_pos = t.2.iter().position(|f| !f.is_empty() && (f[0] & 0x01) == 0);
+                        // Wait until we captured at least one keyframe plus subsequent frames
+                        // so 30fps GOPs always decode cleanly for VP8 or H.264.
+                        let kf_pos = t.2.iter().position(|f| is_video_keyframe(&t.0, f));
                         kf_pos.is_some_and(|pos| t.2.len() >= pos + 6)
                     })
                 }
@@ -240,7 +253,7 @@ pub(crate) async fn run_adaptive_stream_and_simulcast_pause_checks(
             {
                 let start = frames
                     .iter()
-                    .position(|f| !f.is_empty() && (f[0] & 0x01) == 0)
+                    .position(|f| is_video_keyframe(&codec, f))
                     .unwrap_or(0);
                 if let Ok((w, h, cnt, _)) =
                     decode_video_frames_to_png(&codec, &frames[start..], &out_base.join(tag))

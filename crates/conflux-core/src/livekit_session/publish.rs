@@ -70,15 +70,19 @@ impl LiveKitSession {
         };
         let simulcast_rids: Vec<String> = lk_sim_layers.iter().map(|l| l.rid.clone()).collect();
 
-        let sim_policy =
-            conflux_media::env_video_codec_policy().unwrap_or(WebRtcVideoCodecPolicy::PreferVp8);
-        let sim_codec_name = match sim_policy {
-            WebRtcVideoCodecPolicy::PreferVp9 => "vp9",
-            WebRtcVideoCodecPolicy::PreferH264 => "h264",
-            WebRtcVideoCodecPolicy::PreferAv1 if conflux_media::has_av1_support() => "av1",
-            WebRtcVideoCodecPolicy::PreferAv1 => "vp9",
-            _ => "vp8",
-        };
+        let (hw_auto_codec, av1_ok) = tokio::task::spawn_blocking(|| {
+            (
+                conflux_media::preferred_auto_video_codec(),
+                conflux_media::has_av1_support(),
+            )
+        })
+        .await
+        .unwrap_or((conflux_media::VideoCodec::Vp8, false));
+        let (sim_policy, sim_codec_name) = conflux_media::livekit_simulcast_codec_plan(
+            conflux_media::env_video_codec_policy(),
+            hw_auto_codec,
+            av1_ok,
+        );
 
         let video_track = self
             .client

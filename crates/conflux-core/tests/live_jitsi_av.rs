@@ -14,7 +14,7 @@
 use conflux_core::jitsi_backend::JitsiBackend;
 use conflux_core::{ConferenceEvent, ConferenceState, MeetingBackend, default_registry};
 use conflux_media::webrtc::{SyntheticWebRtcProducer, WebRtcMediaKind};
-use conflux_media::{SimulcastLayerSpec, VideoCodec, VideoSource, WebRtcVideoSender};
+use conflux_media::{SimulcastLayerSpec, VideoSource, WebRtcVideoSender};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -283,15 +283,27 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
     let ta_media =
         tokio::spawn(async move { while let Ok(_s) = bridge_a.inbound_rx.recv().await {} });
 
+    // Wait for Jicofo's `session-initiate` Jingle offer to negotiate simulcast RIDs + codec
+    // (event-driven: `negotiated_simulcast_rids` transitions from [] -> ["q", "h", "f"] right
+    // after `negotiated_video_codec` is updated).
+    assert!(
+        wait_for(10, || async {
+            !bridge_a.negotiated_simulcast_rids.borrow().is_empty()
+        })
+        .await,
+        "[J4] Timed out waiting for Jicofo session-initiate SDP negotiation"
+    );
+
     let mut prod_a =
         SyntheticWebRtcProducer::start(bridge_a.outbound_tx.clone(), true, false, 640, 480, 15)
             .expect("[J4] Alice audio SyntheticWebRtcProducer");
+    let negotiated_codec = *bridge_a.negotiated_video_codec.borrow();
     let sim_specs = SimulcastLayerSpec::default_webcam_layers(1280, 720, 20);
     let alice_cam = WebRtcVideoSender::start_with_simulcast(
         VideoSource::TestPattern,
         bridge_a.outbound_tx.clone(),
         WebRtcMediaKind::Video,
-        VideoCodec::Vp8,
+        negotiated_codec,
         &sim_specs,
         None,
         None,
@@ -331,7 +343,8 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
     let bwe_adaptations = bridge_a.quality.adaptation_count();
     let layer_counts = alice_cam.layer_sent_frames();
     println!(
-        "[JITSI-LIVE][J4] Bob inbound via live JVB: audio_pkts={}, video_frames={}, simulcast_rids={:?}, layers={:?}, twcc_bwe_adaptations={}",
+        "[JITSI-LIVE][J4] Bob inbound via live JVB (codec={negotiated_codec:?}, enc={}): audio_pkts={}, video_frames={}, simulcast_rids={:?}, layers={:?}, twcc_bwe_adaptations={}",
+        alice_cam.encoder_name(),
         bob_rx_audio.load(Ordering::Relaxed),
         bob_rx_video.load(Ordering::Relaxed),
         negotiated_rids,
@@ -340,7 +353,7 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
     );
     assert!(
         jvb_media_ok,
-        "[J4] Expected live Opus + 3-layer Simulcast VP8 via Docker JVB (audio={}, video={}, layers={:?})",
+        "[J4] Expected live Opus + 3-layer Simulcast {negotiated_codec:?} via Docker JVB (audio={}, video={}, layers={:?})",
         bob_rx_audio.load(Ordering::Relaxed),
         bob_rx_video.load(Ordering::Relaxed),
         layer_counts,
@@ -382,7 +395,7 @@ async fn live_jitsi_meet_signaling_collaboration_and_jvb_media_suite() {
         VideoSource::TestPattern,
         bridge_a.outbound_tx.clone(),
         WebRtcMediaKind::ScreenVideo,
-        VideoCodec::Vp8,
+        negotiated_codec,
         None,
         None,
         1280,

@@ -27,8 +27,8 @@ use conflux_core::{
 };
 use conflux_media::webrtc::{WebRtcMediaKind, decode_opus_packets_rms, decode_video_frames_to_png};
 use conflux_media::{
-    RtcpVideoFeedback, SimulcastLayerSpec, VideoCodec, VideoSource, WebRtcMicSender,
-    WebRtcScreenAudioSender, WebRtcVideoSender,
+    RtcpVideoFeedback, SimulcastLayerSpec, VideoSource, WebRtcMicSender, WebRtcScreenAudioSender,
+    WebRtcVideoSender,
 };
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -250,12 +250,13 @@ async fn live_standalone_livekit_multiparty_simulcast_and_screenshare_suite() {
         .await
         .unwrap();
 
+    let negotiated_codec = *bridge_alice.negotiated_video_codec.borrow();
     let sim_specs = SimulcastLayerSpec::default_webcam_layers(1280, 720, 30);
     let alice_cam = WebRtcVideoSender::start_with_simulcast(
         VideoSource::TestPattern,
         bridge_alice.outbound_tx.clone(),
         WebRtcMediaKind::Video,
-        VideoCodec::Vp8,
+        negotiated_codec,
         &sim_specs,
         None,
         None,
@@ -264,6 +265,10 @@ async fn live_standalone_livekit_multiparty_simulcast_and_screenshare_suite() {
         30,
     )
     .expect("start Alice 720p HD 3-layer simulcast WebRtcVideoSender");
+    println!(
+        "[LK-LIVE][L4] Negotiated LiveKit outbound codec={negotiated_codec:?} encoder={}",
+        alice_cam.encoder_name()
+    );
     alice_cam.set_keyframe_flag(Arc::clone(&bridge_alice.keyframe_requested));
     alice_cam.set_quality_controller(Arc::clone(&bridge_alice.quality));
     alice_cam.set_sfu_subscribed_mask(Arc::clone(&bridge_alice.sfu_subscribed_simulcast_mask));

@@ -528,3 +528,120 @@ async fn webrtc_vp9_three_layer_simulcast_with_l1t3_temporal_svc_encodes_all_spa
     );
     drop(sender);
 }
+
+#[tokio::test]
+async fn webrtc_answerer_prefers_hw_codec_on_sendrecv_and_falls_back_cleanly() {
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    // 1. Remote offerer (like Jitsi Jicofo) offers VP8 first, then H.264 + VP9 on `sendrecv`.
+    let (_offerer_vp8_first, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+        audio: true,
+        video: true,
+        direction: WebRtcDirection::SendRecv,
+        bind_addr: loopback,
+        video_codec_policy: WebRtcVideoCodecPolicy::PreferVp8,
+        ..Default::default()
+    })
+    .await
+    .expect("create VP8-first sendrecv offerer");
+
+    // Answerer preferring H.264 must negotiate H.264 first while keeping VP8/VP9 fallbacks.
+    let (ans_h264, answer_h264_sdp) = WebRtcPeer::accept_offer_with_policy_inner(
+        &offer_sdp,
+        loopback,
+        false,
+        None,
+        None,
+        &[],
+        &[],
+        None,
+        false,
+        WebRtcVideoCodecPolicy::PreferH264,
+    )
+    .await
+    .expect("accept sendrecv offer with PreferH264");
+    assert_eq!(ans_h264.negotiated_video_codec(), VideoCodec::H264);
+    assert!(
+        answer_h264_sdp.contains("H264/90000") && answer_h264_sdp.contains("VP8/90000"),
+        "H.264-preferred answer must retain VP8 fallback in SDP"
+    );
+
+    // Same VP8-first offer answered with PreferVp9 must negotiate VP9.
+    let (ans_vp9, _) = WebRtcPeer::accept_offer_with_policy_inner(
+        &offer_sdp,
+        loopback,
+        false,
+        None,
+        None,
+        &[],
+        &[],
+        None,
+        false,
+        WebRtcVideoCodecPolicy::PreferVp9,
+    )
+    .await
+    .expect("accept sendrecv offer with PreferVp9");
+    assert_eq!(ans_vp9.negotiated_video_codec(), VideoCodec::Vp9);
+
+    // 2. Remote VP8-only offer answered with PreferH264 must fall back seamlessly to VP8.
+    let (_offerer_vp8_only, vp8_only_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
+        audio: true,
+        video: true,
+        direction: WebRtcDirection::SendRecv,
+        bind_addr: loopback,
+        video_codec_policy: WebRtcVideoCodecPolicy::Vp8Only,
+        ..Default::default()
+    })
+    .await
+    .expect("create Vp8Only sendrecv offerer");
+    let (ans_fallback, _) = WebRtcPeer::accept_offer_with_policy_inner(
+        &vp8_only_sdp,
+        loopback,
+        false,
+        None,
+        None,
+        &[],
+        &[],
+        None,
+        false,
+        WebRtcVideoCodecPolicy::PreferH264,
+    )
+    .await
+    .expect("accept Vp8Only offer with PreferH264 fallback");
+    assert_eq!(ans_fallback.negotiated_video_codec(), VideoCodec::Vp8);
+
+    // 3. Remote SendOnly offer (e.g. LiveKit subscriber / BBB3 viewer) must NOT override remote
+    // sender codec priority when local peer is receive-only.
+    let (mut offerer_vp9_sendonly, vp9_sendonly_sdp) =
+        WebRtcPeer::new_offerer(WebRtcSessionConfig {
+            audio: false,
+            video: true,
+            direction: WebRtcDirection::SendOnly,
+            bind_addr: loopback,
+            video_codec_policy: WebRtcVideoCodecPolicy::PreferVp9,
+            ..Default::default()
+        })
+        .await
+        .expect("create VP9 SendOnly offerer");
+    let (_ans_recvonly, recvonly_ans_sdp) = WebRtcPeer::accept_offer_with_policy_inner(
+        &vp9_sendonly_sdp,
+        loopback,
+        false,
+        None,
+        None,
+        &[],
+        &[],
+        None,
+        false,
+        WebRtcVideoCodecPolicy::PreferH264,
+    )
+    .await
+    .expect("accept SendOnly offer");
+    offerer_vp9_sendonly
+        .apply_answer(&recvonly_ans_sdp)
+        .expect("apply recvonly answer");
+    assert_eq!(
+        offerer_vp9_sendonly.negotiated_video_codec(),
+        VideoCodec::Vp9
+    );
+}

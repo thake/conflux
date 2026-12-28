@@ -124,94 +124,22 @@ impl WebRtcPeer {
             ))));
         }
         let env_codec_policy = env_video_codec_policy();
-        let (prefer_h264, av1_ok) = tokio::task::spawn_blocking(|| {
+        let (hw_auto_codec, av1_ok) = tokio::task::spawn_blocking(|| {
             (
-                hwaccel::should_prefer_h264_encode(),
+                hwaccel::preferred_auto_video_codec(),
                 hwaccel::has_av1_support(),
             )
         })
         .await
-        .unwrap_or((false, false));
-        let effective_policy = if cfg.video_codec_policy != WebRtcVideoCodecPolicy::Auto {
-            cfg.video_codec_policy
-        } else if cfg.opus_vp8_only {
-            WebRtcVideoCodecPolicy::Vp8Only
-        } else if let Some(p) = env_codec_policy {
-            p
-        } else if prefer_h264 {
-            WebRtcVideoCodecPolicy::PreferH264
-        } else {
-            WebRtcVideoCodecPolicy::PreferVp8
-        };
-        let initial_codec = match effective_policy {
-            WebRtcVideoCodecPolicy::PreferH264 => VideoCodec::H264,
-            WebRtcVideoCodecPolicy::PreferVp9 => VideoCodec::Vp9,
-            WebRtcVideoCodecPolicy::PreferAv1 if av1_ok => VideoCodec::Av1,
-            WebRtcVideoCodecPolicy::PreferAv1 => VideoCodec::Vp9,
-            _ => VideoCodec::Vp8,
-        };
-        match effective_policy {
-            WebRtcVideoCodecPolicy::Vp8Only => {
-                builder = builder
-                    .clear_codecs()
-                    .enable_opus(true, false)
-                    .enable_vp8(true);
-            }
-            WebRtcVideoCodecPolicy::PreferH264 => {
-                builder = builder.clear_codecs().enable_opus(true, false);
-                // Constrained Baseline H.264 (packetization-mode=1) first for GPU encode + CMS/LiveKit interop
-                builder
-                    .codec_config()
-                    .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
-                builder
-                    .codec_config()
-                    .add_h264(127.into(), Some(121.into()), true, 0x42001f);
-                builder = builder.enable_vp8(true).enable_vp9(true);
-                if av1_ok {
-                    builder = builder.enable_av1(true);
-                }
-            }
-            WebRtcVideoCodecPolicy::PreferVp9 => {
-                builder = builder
-                    .clear_codecs()
-                    .enable_opus(true, false)
-                    .enable_vp9(true);
-                builder
-                    .codec_config()
-                    .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
-                builder = builder.enable_vp8(true);
-                if av1_ok {
-                    builder = builder.enable_av1(true);
-                }
-            }
-            WebRtcVideoCodecPolicy::PreferAv1 => {
-                builder = builder.clear_codecs().enable_opus(true, false);
-                if av1_ok {
-                    builder = builder.enable_av1(true);
-                }
-                builder = builder.enable_vp9(true);
-                builder
-                    .codec_config()
-                    .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
-                builder = builder.enable_vp8(true);
-            }
-            WebRtcVideoCodecPolicy::PreferVp8 | WebRtcVideoCodecPolicy::Auto => {
-                builder = builder
-                    .clear_codecs()
-                    .enable_opus(true, false)
-                    .enable_vp8(true);
-                builder
-                    .codec_config()
-                    .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
-                builder
-                    .codec_config()
-                    .add_h264(127.into(), Some(121.into()), true, 0x42001f);
-                builder = builder.enable_vp9(true);
-                if av1_ok {
-                    builder = builder.enable_av1(true);
-                }
-            }
-        }
+        .unwrap_or((VideoCodec::Vp8, false));
+        let effective_policy = codec_plan::resolve_offer_codec_policy(
+            cfg.video_codec_policy,
+            cfg.opus_vp8_only,
+            env_codec_policy,
+            hw_auto_codec,
+        );
+        let initial_codec = codec_plan::initial_codec_for_policy(effective_policy, av1_ok);
+        builder = codec_plan::configure_rtc_codecs(builder, effective_policy, av1_ok, false);
         let mut rtc = builder.build(Instant::now());
         let cand = Candidate::host(local_addr, "udp")
             .map_err(|e| MediaError::Pipeline(format!("WebRTC host candidate failed: {e}")))?;
@@ -424,6 +352,34 @@ impl WebRtcPeer {
         e2ee: Option<crate::e2ee::SharedFrameCryptor>,
         allow_non_sha256_dtls_fallback: bool,
     ) -> Result<(Self, String)> {
+        Self::accept_offer_with_policy_inner(
+            offer_sdp,
+            bind_addr,
+            bwe_enabled,
+            quality,
+            sfu_subscribed_mask,
+            stun_servers,
+            turn_servers,
+            e2ee,
+            allow_non_sha256_dtls_fallback,
+            WebRtcVideoCodecPolicy::Auto,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn accept_offer_with_policy_inner(
+        offer_sdp: &str,
+        bind_addr: SocketAddr,
+        bwe_enabled: bool,
+        quality: Option<Arc<AdaptiveVideoQuality>>,
+        sfu_subscribed_mask: Option<Arc<AtomicU8>>,
+        stun_servers: &[SocketAddr],
+        turn_servers: &[TurnServerConfig],
+        e2ee: Option<crate::e2ee::SharedFrameCryptor>,
+        allow_non_sha256_dtls_fallback: bool,
+        requested_codec_policy: WebRtcVideoCodecPolicy,
+    ) -> Result<(Self, String)> {
         let socket = UdpSocket::bind(bind_addr)
             .await
             .map_err(|e| MediaError::Pipeline(format!("WebRTC UDP bind failed: {e}")))?;
@@ -449,6 +405,31 @@ impl WebRtcPeer {
                     .start_bps
                     .saturating_add(quality.config().audio_reserve_bps),
             ))));
+        }
+        // Only apply local hardware-encode codec priority when the remote offer actually requests
+        // local video transmission (e.g. Jitsi `sendrecv`/`recvonly`), preserving remote sender
+        // preference on receive-only subscriber offers (LiveKit/BBB 3.0 viewers).
+        if codec_plan::offer_requests_local_video_send(&effective_offer) {
+            let env_override = if requested_codec_policy != WebRtcVideoCodecPolicy::Auto {
+                Some(requested_codec_policy)
+            } else {
+                env_video_codec_policy()
+            };
+            let (hw_auto_codec, av1_ok) = tokio::task::spawn_blocking(|| {
+                (
+                    hwaccel::preferred_auto_video_codec(),
+                    hwaccel::has_av1_support(),
+                )
+            })
+            .await
+            .unwrap_or((VideoCodec::Vp8, false));
+            if let Some(answer_policy) = codec_plan::resolve_answer_codec_policy(
+                &effective_offer,
+                env_override,
+                hw_auto_codec,
+            ) {
+                builder = codec_plan::configure_rtc_codecs(builder, answer_policy, av1_ok, true);
+            }
         }
         let mut rtc = builder.build(Instant::now());
         let cand = Candidate::host(local_addr, "udp")

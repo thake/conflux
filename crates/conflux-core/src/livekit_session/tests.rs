@@ -272,7 +272,7 @@ async fn livekit_publish_uses_uuidv4_track_cids_without_conflux_prefix() {
 }
 
 #[tokio::test]
-async fn livekit_simulcast_publish_offers_vp8_first_matching_add_track_codec() {
+async fn livekit_simulcast_publish_aligns_sdp_and_add_track_codec_with_hw_plan() {
     use conflux_livekit::{LiveKitMockConfig, start_livekit_mock_server};
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -297,6 +297,22 @@ async fn livekit_simulcast_publish_offers_vp8_first_matching_add_track_codec() {
         .await
         .expect("publish audio and video");
 
+    let (_, expected_codec) = conflux_media::livekit_simulcast_codec_plan(
+        conflux_media::env_video_codec_policy(),
+        conflux_media::preferred_auto_video_codec(),
+        conflux_media::has_av1_support(),
+    );
+    let tracks = server.recorded_add_tracks().await;
+    let video_track = tracks
+        .iter()
+        .find(|t| t.kind == 1)
+        .expect("recorded video AddTrackRequest");
+    assert_eq!(
+        video_track.simulcast_codecs,
+        vec![expected_codec.to_string()],
+        "LiveKit AddTrackRequest simulcast_codecs must match resolved HW-aware codec plan"
+    );
+
     let offers = server.received_offers().await;
     let offer = offers.first().expect("captured publisher offer");
     let video_mline = offer
@@ -312,9 +328,16 @@ async fn livekit_simulcast_publish_offers_vp8_first_matching_add_track_codec() {
         .lines()
         .find(|l| l.starts_with(&rtpmap_prefix))
         .expect("rtpmap for first video PT");
+    let expected_sdp_token = format!("{}/", expected_codec.to_ascii_uppercase());
     assert!(
-        first_codec_line.to_ascii_uppercase().contains("VP8/"),
-        "LiveKit simulcast AddTrack declares codec='vp8', so Publisher SDP offer must negotiate VP8 first (not H264); got m-line='{video_mline}' first='{first_codec_line}'"
+        first_codec_line
+            .to_ascii_uppercase()
+            .contains(&expected_sdp_token),
+        "LiveKit Publisher SDP offer first video codec must match AddTrackRequest simulcast_codecs='{expected_codec}'; got m-line='{video_mline}' first='{first_codec_line}'"
+    );
+    assert!(
+        offer.to_ascii_uppercase().contains("VP8/90000"),
+        "LiveKit Publisher SDP offer must retain VP8/90000 fallback for VP8-only SFUs"
     );
 
     session.close().await;

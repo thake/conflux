@@ -319,7 +319,7 @@ mod livekit_e2ee {
 mod jitsi_e2ee {
     use super::*;
     use conflux_core::jitsi_backend::JitsiBackend;
-    use conflux_media::{SimulcastLayerSpec, VideoCodec, VideoSource, WebRtcVideoSender};
+    use conflux_media::{SimulcastLayerSpec, VideoSource, WebRtcVideoSender};
 
     #[tokio::test]
     #[ignore = "requires live Docker Jitsi stack (`./docker/jitsi-ctl.sh up`)"]
@@ -361,16 +361,23 @@ mod jitsi_e2ee {
         let (col_b, tb) = E2eeCollector::spawn(bridge_b.inbound_rx);
         let (col_e, te) = E2eeCollector::spawn(bridge_e.inbound_rx);
 
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            wait_for(10, || async {
+                !bridge_a.negotiated_simulcast_rids.borrow().is_empty()
+            })
+            .await,
+            "[JITSI-E2EE] Timed out waiting for Jicofo session-initiate SDP negotiation"
+        );
         let mut aud_a =
             SyntheticWebRtcProducer::start(bridge_a.outbound_tx.clone(), true, false, 640, 480, 15)
                 .expect("Alice audio");
+        let negotiated_codec = *bridge_a.negotiated_video_codec.borrow();
         let sim_specs = SimulcastLayerSpec::default_webcam_layers(1280, 720, 20);
         let cam_a = WebRtcVideoSender::start_with_simulcast(
             VideoSource::TestPattern,
             bridge_a.outbound_tx.clone(),
             WebRtcMediaKind::Video,
-            VideoCodec::Vp8,
+            negotiated_codec,
             &sim_specs,
             None,
             None,
@@ -379,6 +386,10 @@ mod jitsi_e2ee {
             20,
         )
         .expect("Alice cam");
+        println!(
+            "[JITSI-E2EE] Alice negotiated JVB codec={negotiated_codec:?} encoder={}",
+            cam_a.encoder_name()
+        );
         cam_a.set_keyframe_flag(Arc::clone(&bridge_a.keyframe_requested));
         cam_a.set_quality_controller(Arc::clone(&bridge_a.quality));
         cam_a.set_sfu_subscribed_mask(Arc::clone(&bridge_a.sfu_subscribed_simulcast_mask));

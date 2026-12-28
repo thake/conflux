@@ -47,24 +47,37 @@ impl WebRtcDirection {
     }
 }
 
-/// Video codec preference policy for WebRTC SDP offers.
+/// Video codec preference policy for WebRTC SDP offers and send-capable answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WebRtcVideoCodecPolicy {
-    /// Automatically prefer H.264 Constrained Baseline (with VP8 + VP9 fallback) when GPU H.264
-    /// hardware encoding is available and enabled; otherwise prefer VP8 first (while still
-    /// advertising H.264 + VP9 for hardware-accelerated remote decode).
+    /// Automatically prefer the best verified hardware-encodable video codec (`H264` > `Vp9` >
+    /// `Vp8` > `Av1`) when hardware acceleration is enabled, with full fallback codecs; falls back
+    /// to `Vp8` first when hardware acceleration is disabled or unavailable.
     #[default]
     Auto,
-    /// Offer H.264 Constrained Baseline (`packetization-mode=1`) first, then VP8 and VP9.
+    /// Offer/answer H.264 Constrained Baseline (`packetization-mode=1`) first, then VP8 and VP9.
     PreferH264,
-    /// Offer VP8 first, then H.264 Constrained Baseline and VP9.
+    /// Offer/answer VP8 first, then H.264 Constrained Baseline and VP9.
     PreferVp8,
-    /// Offer VP9 (with 3-layer Temporal SVC `L1T3`) first, then H.264, VP8, and AV1.
+    /// Offer/answer VP9 (with 3-layer Temporal SVC `L1T3`) first, then H.264, VP8, and AV1.
     PreferVp9,
-    /// Offer AV1 first, then VP9, H.264, and VP8.
+    /// Offer/answer AV1 first, then VP9, H.264, and VP8.
     PreferAv1,
     /// Offer strictly Opus + VP8 only (legacy compatibility mode).
     Vp8Only,
+}
+
+impl WebRtcVideoCodecPolicy {
+    /// Converts a preferred [`VideoCodec`] into its corresponding codec preference policy while
+    /// retaining fallback codecs in the SDP.
+    pub fn from_preferred_codec(codec: VideoCodec) -> Self {
+        match codec {
+            VideoCodec::H264 => Self::PreferH264,
+            VideoCodec::Vp9 => Self::PreferVp9,
+            VideoCodec::Av1 => Self::PreferAv1,
+            VideoCodec::Vp8 => Self::PreferVp8,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -802,12 +815,17 @@ impl Drop for WebRtcHandle {
     }
 }
 
+mod codec_plan;
 mod peer;
 mod peer_loop;
 mod synthetic;
 #[cfg(test)]
 mod tests;
 
+pub use codec_plan::{
+    livekit_simulcast_codec_plan, offer_requests_local_video_send, resolve_answer_codec_policy,
+    resolve_offer_codec_policy,
+};
 pub use peer::env_video_codec_policy;
 #[cfg(test)]
 pub(crate) use synthetic::packetize_vp8_extended;
