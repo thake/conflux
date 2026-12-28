@@ -21,6 +21,9 @@ pub enum BbbError {
 
     #[error("breakout room error: {0}")]
     Breakout(String),
+
+    #[error("presentation error: {0}")]
+    Presentation(String),
 }
 
 impl From<reqwest::Error> for BbbError {

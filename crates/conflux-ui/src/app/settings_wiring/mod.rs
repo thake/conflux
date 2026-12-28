@@ -57,19 +57,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use tracing::{error, info};
 
+pub(crate) mod background;
+pub(crate) mod background_rules_ui;
 mod shortcuts;
 
 pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     let aec_check = ctx.settings.aec_check.clone();
     let agc_check = ctx.settings.agc_check.clone();
-    let bg_browse_btn = ctx.settings.bg_browse_btn.clone();
-    let bg_custom_radio = ctx.settings.bg_custom_radio.clone();
-    let bg_grad_radio = ctx.settings.bg_grad_radio.clone();
-    let bg_off_radio = ctx.settings.bg_off_radio.clone();
-    let bg_office_radio = ctx.settings.bg_office_radio.clone();
-    let bg_soft_radio = ctx.settings.bg_soft_radio.clone();
-    let bg_strong_radio = ctx.settings.bg_strong_radio.clone();
-    let bg_studio_radio = ctx.settings.bg_studio_radio.clone();
     let breakout_room_count_spin = ctx.meeting.breakout_room_count_spin.clone();
     let breakouts_dock_btn = ctx.meeting.breakouts_dock_btn.clone();
     let cam_btn = ctx.meeting.cam_btn.clone();
@@ -102,7 +96,6 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     let ns_modes = ctx.settings.ns_modes;
     let people_dock_btn = ctx.meeting.people_dock_btn.clone();
     let polls_dock_btn = ctx.meeting.polls_dock_btn.clone();
-    let prejoin_bg_dropdown = ctx.prejoin.prejoin_bg_dropdown.clone();
     let prejoin_cam_btn = ctx.prejoin.prejoin_cam_btn.clone();
     let prejoin_mic_bar = ctx.prejoin.prejoin_mic_bar.clone();
     let prejoin_mic_test_btn = ctx.prejoin.prejoin_mic_test_btn.clone();
@@ -112,7 +105,6 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     let presenter_dock_btn = ctx.meeting.presenter_dock_btn.clone();
     let settings_br_duration_spin = ctx.settings.settings_br_duration_spin.clone();
     let settings_br_rooms_spin = ctx.settings.settings_br_rooms_spin.clone();
-    let settings_window = ctx.settings.window.clone();
     let share_btn = ctx.meeting.share_btn.clone();
     let share_screen_audio_check = ctx.settings.share_screen_audio_check.clone();
     let show_sidebar_check = ctx.header.show_sidebar_check.clone();
@@ -619,16 +611,21 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     }
 
     // Wire device dropdown selections into MediaState + live mid-call hot-switching
+    let suppress_device_sync = Rc::clone(&ctx.settings.suppress_device_sync);
     {
         let media = Rc::clone(&media);
+        let suppress = Rc::clone(&suppress_device_sync);
         let test_mic_dd = test_mic_btn.clone();
         let prejoin_mic_test_dd = prejoin_mic_test_btn.clone();
         let mic_bar_dd = mic_level_bar.clone();
         let prejoin_bar_dd = prejoin_mic_bar.clone();
         mic_dropdown.connect_selected_notify(move |dd| {
+            if suppress.get() {
+                return;
+            }
             let idx = dd.selected() as usize;
             let mut m = media.borrow_mut();
-            m.selected_mic = mic_targets.get(idx).cloned().flatten();
+            m.selected_mic = mic_targets.borrow().get(idx).cloned().flatten();
             m.settings.selected_mic = m.selected_mic.clone();
             if m.persist_settings {
                 m.settings.save();
@@ -656,10 +653,14 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     }
     {
         let media = Rc::clone(&media);
+        let suppress = Rc::clone(&suppress_device_sync);
         speaker_dropdown.connect_selected_notify(move |dd| {
+            if suppress.get() {
+                return;
+            }
             let idx = dd.selected() as usize;
             let mut m = media.borrow_mut();
-            m.selected_speaker = speaker_targets.get(idx).cloned().flatten();
+            m.selected_speaker = speaker_targets.borrow().get(idx).cloned().flatten();
             m.settings.selected_speaker = m.selected_speaker.clone();
             if m.persist_settings {
                 m.settings.save();
@@ -669,6 +670,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     }
     {
         let media = Rc::clone(&media);
+        let suppress = Rc::clone(&suppress_device_sync);
         let local_preview_pic_c = local_preview_picture.clone();
         let local_preview_frm_c = local_preview_frame.clone();
         let prejoin_pic_c = prejoin_picture.clone();
@@ -676,9 +678,12 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
         let prejoin_cam_dd = prejoin_cam_btn.clone();
         let cam_btn_dd = cam_btn.clone();
         camera_dropdown.connect_selected_notify(move |dd| {
+            if suppress.get() {
+                return;
+            }
             let idx = dd.selected() as usize;
             let mut m = media.borrow_mut();
-            m.selected_camera = camera_targets.get(idx).cloned().flatten();
+            m.selected_camera = camera_targets.borrow().get(idx).cloned().flatten();
             m.settings.selected_camera = m.selected_camera.clone();
             if m.persist_settings {
                 m.settings.save();
@@ -735,143 +740,6 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
             }
         });
     }
-    {
-        let prejoin_bg_sync = prejoin_bg_dropdown.clone();
-        let wire_bg = |btn: &CheckButton, eff: BackgroundEffect, dd_idx: u32| {
-            let media = Rc::clone(&media);
-            let dd = prejoin_bg_sync.clone();
-            btn.connect_toggled(move |b| {
-                if !b.is_active() {
-                    return;
-                }
-                let mut m = media.borrow_mut();
-                if let Ok(mut guard) = m.background_effect.write() {
-                    *guard = eff.clone();
-                }
-                m.settings.background_effect = eff.as_key();
-                if m.persist_settings {
-                    m.settings.save();
-                }
-                drop(m);
-                if dd.selected() != dd_idx {
-                    dd.set_selected(dd_idx);
-                }
-            });
-        };
-        wire_bg(&bg_off_radio, BackgroundEffect::Off, 0);
-        wire_bg(&bg_soft_radio, BackgroundEffect::SoftBlur, 1);
-        wire_bg(&bg_strong_radio, BackgroundEffect::StrongBlur, 2);
-        wire_bg(
-            &bg_office_radio,
-            BackgroundEffect::Preset(BackgroundPreset::ModernOffice),
-            3,
-        );
-        wire_bg(
-            &bg_studio_radio,
-            BackgroundEffect::Preset(BackgroundPreset::WarmStudio),
-            4,
-        );
-        wire_bg(
-            &bg_grad_radio,
-            BackgroundEffect::Preset(BackgroundPreset::MinimalGradient),
-            5,
-        );
-    }
-    {
-        let media = Rc::clone(&media);
-        let bg_browse_c = bg_browse_btn.clone();
-        bg_custom_radio.connect_toggled(move |b| {
-            if !b.is_active() {
-                return;
-            }
-            let existing = BackgroundEffect::from_key(&media.borrow().settings.background_effect);
-            if matches!(existing, BackgroundEffect::Image(_)) {
-                let m = media.borrow();
-                if let Ok(mut guard) = m.background_effect.write() {
-                    *guard = existing;
-                }
-            } else {
-                bg_browse_c.emit_clicked();
-            }
-        });
-    }
-    {
-        let media = Rc::clone(&media);
-        let win_c = settings_window.clone();
-        let main_win_c = window.clone();
-        let bg_custom_c = bg_custom_radio.clone();
-        let prejoin_bg_dd_c = prejoin_bg_dropdown.clone();
-        let bg_radios_revert = [
-            bg_off_radio.clone(),
-            bg_soft_radio.clone(),
-            bg_strong_radio.clone(),
-            bg_office_radio.clone(),
-            bg_studio_radio.clone(),
-            bg_grad_radio.clone(),
-            bg_custom_radio.clone(),
-        ];
-        bg_browse_btn.connect_clicked(move |_| {
-            let filter = gtk4::FileFilter::new();
-            filter.set_name(Some("Images (PNG, JPEG, WebP)"));
-            filter.add_mime_type("image/png");
-            filter.add_mime_type("image/jpeg");
-            filter.add_mime_type("image/webp");
-            let filters = gio::ListStore::new::<gtk4::FileFilter>();
-            filters.append(&filter);
-            let dialog = gtk4::FileDialog::builder()
-                .title("Choose Virtual Background Image")
-                .filters(&filters)
-                .build();
-            let media_c = Rc::clone(&media);
-            let custom_c = bg_custom_c.clone();
-            let dd_c = prejoin_bg_dd_c.clone();
-            let radios_c = bg_radios_revert.clone();
-            let parent_win: gtk4::Window = if win_c.is_visible() {
-                win_c.clone()
-            } else {
-                main_win_c.clone().upcast()
-            };
-            dialog.open(Some(&parent_win), gio::Cancellable::NONE, move |res| {
-                if let Ok(file) = res
-                    && let Some(path) = file.path()
-                {
-                    let eff = BackgroundEffect::Image(path);
-                    let mut m = media_c.borrow_mut();
-                    if let Ok(mut guard) = m.background_effect.write() {
-                        *guard = eff.clone();
-                    }
-                    m.settings.background_effect = eff.as_key();
-                    if m.persist_settings {
-                        m.settings.save();
-                    }
-                    drop(m);
-                    custom_c.set_active(true);
-                    if dd_c.selected() != 6 {
-                        dd_c.set_selected(6);
-                    }
-                } else {
-                    // Cancelled: revert radio + dropdown back to the active BackgroundEffect
-                    let cur_idx = match BackgroundEffect::from_key(
-                        &media_c.borrow().settings.background_effect,
-                    ) {
-                        BackgroundEffect::Off => 0,
-                        BackgroundEffect::SoftBlur => 1,
-                        BackgroundEffect::StrongBlur => 2,
-                        BackgroundEffect::Preset(BackgroundPreset::ModernOffice) => 3,
-                        BackgroundEffect::Preset(BackgroundPreset::WarmStudio) => 4,
-                        BackgroundEffect::Preset(BackgroundPreset::MinimalGradient) => 5,
-                        BackgroundEffect::Image(_) => 6,
-                    };
-                    if let Some(r) = radios_c.get(cur_idx)
-                        && !r.is_active()
-                    {
-                        r.set_active(true);
-                    }
-                    if dd_c.selected() != cur_idx as u32 {
-                        dd_c.set_selected(cur_idx as u32);
-                    }
-                }
-            });
-        });
-    }
+    background::wire_background_settings(ctx);
+    background_rules_ui::wire_bg_rules_ui(ctx);
 }

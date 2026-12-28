@@ -1,16 +1,19 @@
+mod background_rules;
 mod breakout_assign;
 mod breakout_templates;
 mod breakouts;
 mod conference_events;
 mod context;
+mod device_hotplug;
 mod layout_shortcuts;
 mod media_bridge;
 mod meeting_controls;
 mod polling;
 mod polls_composer;
 mod prejoin_wiring;
+mod presentation_controls;
 mod session_actions;
-mod settings_wiring;
+pub(crate) mod settings_wiring;
 mod vbss;
 
 use crate::chat::{MAX_CHAT_ROWS, append_chat_row_capped, make_system_divider};
@@ -306,7 +309,20 @@ pub fn build_ui(
         latest_presentation: Rc::new(RefCell::new(None)),
         presentation_render_pending: Rc::new(Cell::new(false)),
         auto_prejoin_mic: snapshot_dir.is_none(),
+        device_hotplug_watcher: RefCell::new(None),
+        programmatic_bg_sync: Rc::new(Cell::new(false)),
+        active_conference_url: Rc::new(RefCell::new(None)),
     });
+
+    // Live PipeWire / PulseAudio / V4L2 device hot-plug monitor (skipped during deterministic
+    // headless test/snapshot runs so host USB changes never interfere with automated tests).
+    if persist_settings {
+        let tx_dev = ctx.ui_tx.clone();
+        *ctx.device_hotplug_watcher.borrow_mut() =
+            Some(conflux_media::DeviceHotplugWatcher::start(move |snap| {
+                let _ = tx_dev.send_blocking(UiMsg::DevicesChanged(snap));
+            }));
+    }
 
     // Wire all UI sub-modules
     settings_wiring::wire_settings(&ctx);
@@ -315,6 +331,7 @@ pub fn build_ui(
     layout_shortcuts::wire_layout_and_shortcuts(&ctx);
     breakout_templates::wire_breakout_templates_and_options(&ctx);
     polls_composer::wire_poll_composer(&ctx);
+    presentation_controls::wire_presentation_controls(&ctx);
     meeting_controls::wire_meeting_controls(&ctx);
     session_actions::wire_session_actions(&ctx);
 
@@ -349,6 +366,7 @@ pub fn build_ui(
                 match msg {
                     UiMsg::SessionScoped { .. } => {}
                     UiMsg::Quit => {
+                        ctx.device_hotplug_watcher.borrow_mut().take();
                         ctx.teardown_media();
                         let pw = ctx.media.borrow_mut().presenter_window.take();
                         if let Some(pw) = pw {
@@ -458,6 +476,9 @@ pub fn build_ui(
                         ctx.media.borrow_mut().last_media_detail = text.clone();
                         ctx.header.status_pill.set_tooltip_text(Some(&text));
                     }
+                    UiMsg::DevicesChanged(snapshot) => {
+                        device_hotplug::handle_devices_changed(&ctx, snapshot);
+                    }
                     UiMsg::SwitchToBreakoutRoom {
                         room_name,
                         join_url,
@@ -545,7 +566,7 @@ pub fn build_ui(
                         }
                         ctx.show_toast(&format!("Raise hand failed: {error}"), 4);
                     }
-                    UiMsg::ActionErrorToast(msg) => {
+                    UiMsg::ActionErrorToast(msg) | UiMsg::ActionStatusToast(msg) => {
                         if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
                             continue;
                         }

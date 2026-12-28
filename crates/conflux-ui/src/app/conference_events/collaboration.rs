@@ -186,6 +186,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 return;
             }
             *active_slide_for_loop.borrow_mut() = Some(slide.clone());
+            crate::app::presentation_controls::sync_presentation_toolbar(ctx, &slide);
             let (wb_hidden, popped) = {
                 let m = media.borrow();
                 (m.hide_whiteboard, m.screen_popped_out)
@@ -251,6 +252,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
         }
         ConferenceEvent::PresentationCleared => {
             *active_slide_for_loop.borrow_mut() = None;
+            crate::app::presentation_controls::reset_presentation_toolbar(ctx);
             wb_draw_toggle_for_loop.set_active(false);
             wb_draw_bar_for_loop.set_visible(false);
             *latest_presentation.borrow_mut() = None;
@@ -467,10 +469,24 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             }
             breakout_label_for_loop.set_text(&room_name);
             breakout_banner_for_loop.set_visible(true);
+            let conf_url = crate::app::background_rules::current_conference_url(ctx);
+            let _ = crate::app::background_rules::apply_for_context(
+                ctx,
+                conf_url.as_deref(),
+                Some(room_name.as_str()),
+                true,
+            );
         }
         ConferenceEvent::BreakoutRoomLeft => {
             media.borrow_mut().breakout_active_name = None;
             breakout_banner_for_loop.set_visible(false);
+            let conf_url = crate::app::background_rules::current_conference_url(ctx);
+            let _ = crate::app::background_rules::apply_for_context(
+                ctx,
+                conf_url.as_deref(),
+                None,
+                true,
+            );
         }
         ConferenceEvent::PollUpdated(poll_opt) => {
             while let Some(child) = poll_options_for_loop.first_child() {

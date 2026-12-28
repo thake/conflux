@@ -1,13 +1,25 @@
 use super::*;
 
 impl AppContext {
-    pub(crate) fn to_test_harness_handles(&self) -> TestHarnessHandles {
+    pub(crate) fn to_test_harness_handles(self: &Rc<Self>) -> TestHarnessHandles {
         let rebuild_rooms = self
             .rebuild_rooms_fn
             .borrow()
             .as_ref()
             .cloned()
             .unwrap_or_else(|| Rc::new(|| {}));
+        let apply_custom_bg: Rc<dyn Fn(std::path::PathBuf) -> Result<(), String>> = {
+            let ctx_c = Rc::clone(self);
+            Rc::new(move |path| {
+                crate::app::settings_wiring::background::apply_custom_background_image(&ctx_c, path)
+            })
+        };
+        let upload_presentation: Rc<dyn Fn(std::path::PathBuf)> = {
+            let ctx_c = Rc::clone(self);
+            Rc::new(move |path| {
+                crate::app::presentation_controls::upload_presentation_from_path(&ctx_c, path);
+            })
+        };
         TestHarnessHandles {
             active_backend: Arc::clone(&self.active_backend),
             active_breakouts: Arc::clone(&self.active_breakouts),
@@ -17,7 +29,17 @@ impl AppContext {
             agc_check: self.settings.agc_check.clone(),
             app: self.app.clone(),
             appearance_dropdown: self.settings.appearance_dropdown.clone(),
+            apply_custom_bg,
+            bg_custom_card: self.settings.bg_custom_card.clone(),
+            bg_custom_clear_btn: self.settings.bg_custom_clear_btn.clone(),
+            bg_custom_name_lbl: self.settings.bg_custom_name_lbl.clone(),
+            bg_custom_thumb: self.settings.bg_custom_thumb.clone(),
             bg_off_radio: self.settings.bg_off_radio.clone(),
+            bg_rule_add_btn: self.settings.bg_rules.add_btn.clone(),
+            bg_rule_effect_dropdown: self.settings.bg_rules.effect_dropdown.clone(),
+            bg_rule_pattern_entry: self.settings.bg_rules.pattern_entry.clone(),
+            bg_rule_scope_dropdown: self.settings.bg_rules.scope_dropdown.clone(),
+            bg_rules_list: self.settings.bg_rules.rules_list.clone(),
             bg_office_radio: self.settings.bg_office_radio.clone(),
             bg_soft_radio: self.settings.bg_soft_radio.clone(),
             bg_strong_radio: self.settings.bg_strong_radio.clone(),
@@ -51,6 +73,7 @@ impl AppContext {
             breakouts_dock_btn: self.meeting.breakouts_dock_btn.clone(),
             breakouts_list: self.meeting.breakouts_list.clone(),
             cam_btn: self.meeting.cam_btn.clone(),
+            camera_dropdown: self.settings.camera_dropdown.clone(),
             capturing_shortcut: Rc::clone(&self.capturing_shortcut),
             chat_buffer: self.meeting.chat_buffer.clone(),
             chat_list: self.meeting.chat_list.clone(),
@@ -94,6 +117,7 @@ impl AppContext {
             local_preview_picture: self.meeting.local_preview_picture.clone(),
             media: Rc::clone(&self.media),
             mic_btn: self.meeting.mic_btn.clone(),
+            mic_dropdown: self.settings.mic_dropdown.clone(),
             mic_level_bar: self.settings.mic_level_bar.clone(),
             name_entry: self.prejoin.name_entry.clone(),
             notif_chat_check: self.settings.notif_chat_check.clone(),
@@ -117,6 +141,7 @@ impl AppContext {
             poll_status_label: self.meeting.poll_status_label.clone(),
             polls_dock_btn: self.meeting.polls_dock_btn.clone(),
             popout_screen_check: self.header.popout_screen_check.clone(),
+            prejoin_bg_browse_btn: self.prejoin.prejoin_bg_browse_btn.clone(),
             prejoin_bg_dropdown: self.prejoin.prejoin_bg_dropdown.clone(),
             prejoin_cam_btn: self.prejoin.prejoin_cam_btn.clone(),
             prejoin_mic_bar: self.prejoin.prejoin_mic_bar.clone(),
@@ -124,6 +149,10 @@ impl AppContext {
             prejoin_mic_test_btn: self.prejoin.prejoin_mic_test_btn.clone(),
             prejoin_picture: self.prejoin.prejoin_picture.clone(),
             prejoin_placeholder: self.prejoin.prejoin_placeholder.clone(),
+            pres_next_btn: self.meeting.pres_next_btn.clone(),
+            pres_page_label: self.meeting.pres_page_label.clone(),
+            pres_prev_btn: self.meeting.pres_prev_btn.clone(),
+            pres_upload_btn: self.meeting.pres_upload_btn.clone(),
             presenter_dock_btn: self.meeting.presenter_dock_btn.clone(),
             probe_btn: self.prejoin.probe_btn.clone(),
             protocol_badge: self.header.protocol_badge.clone(),
@@ -158,6 +187,7 @@ impl AppContext {
             sidebar_stack: self.meeting.sidebar_stack.clone(),
             simulcast_check: self.settings.simulcast_check.clone(),
             speaker_btn: self.meeting.speaker_btn.clone(),
+            speaker_dropdown: self.settings.speaker_dropdown.clone(),
             speaker_mode_btn: self.header.speaker_mode_btn.clone(),
             stack: self.stack.clone(),
             stage_container: self.meeting.stage_container.clone(),
@@ -173,6 +203,7 @@ impl AppContext {
             top_strip_btn: self.header.top_strip_btn.clone(),
             typing_label: self.meeting.typing_label.clone(),
             ui_tx: self.ui_tx.clone(),
+            upload_presentation,
             url_entry: self.prejoin.url_entry.clone(),
             video_codec_dropdown: self.settings.video_codec_dropdown.clone(),
             video_picture: self.meeting.video_picture.clone(),

@@ -9,7 +9,9 @@
 //!   `breakoutRoomSetTime`, `breakoutRoomSendMessageToAll`, `breakoutRoomEndAll`).
 
 mod breakouts;
+mod presentation;
 mod sfu_graphql;
+use presentation::MockPresentationState;
 use sfu_graphql::*;
 
 use axum::Json;
@@ -113,6 +115,7 @@ struct MockRoomState {
     chat_last_seen_calls: Vec<String>,
     stuns_requests: usize,
     livekit_head_probes: usize,
+    presentation: MockPresentationState,
 }
 
 pub struct RunningBbbMockServer {
@@ -155,6 +158,15 @@ impl RunningBbbMockServer {
         self.state.read().await.livekit_head_probes
     }
 
+    pub async fn uploaded_presentations(&self) -> Vec<(String, usize)> {
+        self.state
+            .read()
+            .await
+            .presentation
+            .uploaded_presentations
+            .clone()
+    }
+
     /// Simulates a sudden server/network interrupt by dropping active GraphQL WebSocket connections.
     pub async fn simulate_graphql_interrupt(&self) {
         let _ = self.state.read().await.drop_ws_tx.send(());
@@ -190,11 +202,16 @@ pub async fn start_bbb_mock_server(
         chat_last_seen_calls: Vec::new(),
         stuns_requests: 0,
         livekit_head_probes: 0,
+        presentation: MockPresentationState::default(),
     }));
 
     let app = Router::new()
         .route("/bigbluebutton/api", get(serve_bbb_api_xml))
         .route("/bigbluebutton/api/stuns", get(serve_bbb_stuns_json))
+        .route(
+            "/bigbluebutton/presentation/{token}/upload",
+            post(presentation::handle_presentation_upload),
+        )
         .route("/livekit", axum::routing::head(serve_livekit_head))
         .route("/livekit/", axum::routing::head(serve_livekit_head))
         .route("/b/{slug}", get(greenlight_redirect))
@@ -204,7 +221,7 @@ pub async fn start_bbb_mock_server(
             "/html5client/",
             get(|| async { "BigBlueButton 3.0+ HTML5" }),
         )
-        .route("/slides/1.svg", get(serve_demo_slide_svg))
+        .route("/slides/{num}", get(presentation::serve_numbered_slide_svg))
         .route("/graphql", get(graphql_ws_handler))
         .route("/bbb-webrtc-sfu", get(sfu_ws_handler))
         .route("/livekit/rtc", get(livekit_ws_handler))

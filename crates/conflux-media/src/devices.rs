@@ -1,13 +1,102 @@
 use gstreamer::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaDeviceInfo {
     pub display_name: String,
     pub device_class: String,
     /// PipeWire `object.serial` / `node.name` or V4L2 `/dev/videoX` path for targeting
     /// this device in `pipewiresrc` / `pipewiresink` / `v4l2src`.
     pub target_object: Option<String>,
+}
+
+/// Categorized snapshot of all audio input, audio output, and camera devices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceSnapshot {
+    pub mics: Vec<MediaDeviceInfo>,
+    pub speakers: Vec<MediaDeviceInfo>,
+    pub cameras: Vec<MediaDeviceInfo>,
+}
+
+impl DeviceSnapshot {
+    /// Splits a raw `list_devices()` vector into categorized microphones, speakers, and cameras.
+    pub fn from_devices(all: Vec<MediaDeviceInfo>) -> Self {
+        let mut snap = Self::default();
+        for d in all {
+            if d.device_class.contains("Audio/Source") {
+                snap.mics.push(d);
+            } else if d.device_class.contains("Audio/Sink") {
+                snap.speakers.push(d);
+            } else if d.device_class.contains("Video/Source") {
+                snap.cameras.push(d);
+            }
+        }
+        snap
+    }
+
+    /// Captures a fresh snapshot of all currently connected audio/video devices.
+    pub fn capture_now() -> Self {
+        Self::from_devices(list_devices())
+    }
+}
+
+/// Result of reconciling a refreshed device list against the user's current selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceReconcileResult {
+    /// Target object list for the dropdown (`targets[0] == None` represents "System Default").
+    pub targets: Vec<Option<String>>,
+    /// Index to select in the dropdown (`0` = System Default, `1..` = matching device).
+    pub selected_index: usize,
+    /// Active target after reconciliation (`None` = System Default).
+    pub resolved_target: Option<String>,
+    /// `true` when the previously selected non-default device disappeared (unplugged).
+    pub fell_back_to_default: bool,
+}
+
+/// Pure-core reconciler: builds the updated dropdown target vector (`[None, dev0, dev1, ...]`)
+/// and preserves `current_target` when still present, or falls back to `System Default` (`0`)
+/// with `fell_back_to_default = true` when the active device was unplugged.
+pub fn reconcile_device_selection(
+    devices: &[MediaDeviceInfo],
+    current_target: Option<&str>,
+) -> DeviceReconcileResult {
+    let mut targets = Vec::with_capacity(devices.len() + 1);
+    targets.push(None);
+    for d in devices {
+        targets.push(d.target_object.clone());
+    }
+    match current_target {
+        None => DeviceReconcileResult {
+            targets,
+            selected_index: 0,
+            resolved_target: None,
+            fell_back_to_default: false,
+        },
+        Some(wanted) => {
+            if let Some(pos) = devices
+                .iter()
+                .position(|d| d.target_object.as_deref() == Some(wanted))
+            {
+                DeviceReconcileResult {
+                    targets,
+                    selected_index: pos + 1,
+                    resolved_target: Some(wanted.to_string()),
+                    fell_back_to_default: false,
+                }
+            } else {
+                DeviceReconcileResult {
+                    targets,
+                    selected_index: 0,
+                    resolved_target: None,
+                    fell_back_to_default: true,
+                }
+            }
+        }
+    }
 }
 
 fn extract_target(d: &gstreamer::Device) -> Option<String> {
@@ -39,12 +128,8 @@ fn extract_target(d: &gstreamer::Device) -> Option<String> {
     None
 }
 
-/// Enumerates audio/video devices visible to GStreamer / PipeWire on Linux.
-pub fn list_devices() -> Vec<MediaDeviceInfo> {
-    let _ = gstreamer::init();
-    let monitor = gstreamer::DeviceMonitor::new();
-    let _ = monitor.start();
-    let devices = monitor
+fn map_gst_devices(monitor: &gstreamer::DeviceMonitor) -> Vec<MediaDeviceInfo> {
+    monitor
         .devices()
         .into_iter()
         .map(|d| MediaDeviceInfo {
@@ -52,7 +137,15 @@ pub fn list_devices() -> Vec<MediaDeviceInfo> {
             device_class: d.device_class().to_string(),
             target_object: extract_target(&d),
         })
-        .collect();
+        .collect()
+}
+
+/// Enumerates audio/video devices visible to GStreamer / PipeWire on Linux.
+pub fn list_devices() -> Vec<MediaDeviceInfo> {
+    let _ = gstreamer::init();
+    let monitor = gstreamer::DeviceMonitor::new();
+    let _ = monitor.start();
+    let devices = map_gst_devices(&monitor);
     monitor.stop();
     devices
 }
@@ -79,4 +172,162 @@ pub fn list_cameras() -> Vec<MediaDeviceInfo> {
         .into_iter()
         .filter(|d| d.device_class.contains("Video/Source"))
         .collect()
+}
+
+/// Background GStreamer `DeviceMonitor` watcher that invokes `on_change` with a debounced
+/// [`DeviceSnapshot`] whenever an audio input, audio output, or camera is plugged in or removed.
+pub struct DeviceHotplugWatcher {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DeviceHotplugWatcher {
+    /// Starts watching PipeWire / PulseAudio / V4L2 device hot-plug events on a dedicated thread.
+    /// Dropping the returned handle stops the monitor and joins the thread cleanly.
+    pub fn start<F>(on_change: F) -> Self
+    where
+        F: Fn(DeviceSnapshot) + Send + 'static,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("conflux-device-hotplug".into())
+            .spawn(move || {
+                let _ = gstreamer::init();
+                let monitor = gstreamer::DeviceMonitor::new();
+                monitor.add_filter(Some("Audio/Source"), None);
+                monitor.add_filter(Some("Audio/Sink"), None);
+                monitor.add_filter(Some("Video/Source"), None);
+                if monitor.start().is_err() {
+                    tracing::warn!("Failed to start GStreamer DeviceMonitor for hot-plug watch");
+                    return;
+                }
+                let bus = monitor.bus();
+                let mut last_snapshot = DeviceSnapshot::from_devices(map_gst_devices(&monitor));
+                let mut pending_emit_at: Option<Instant> = None;
+
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let poll_timeout = if pending_emit_at.is_some() {
+                        gstreamer::ClockTime::from_mseconds(50)
+                    } else {
+                        gstreamer::ClockTime::from_mseconds(200)
+                    };
+                    if let Some(msg) = bus.timed_pop_filtered(
+                        poll_timeout,
+                        &[
+                            gstreamer::MessageType::DeviceAdded,
+                            gstreamer::MessageType::DeviceRemoved,
+                        ],
+                    ) {
+                        match msg.view() {
+                            gstreamer::MessageView::DeviceAdded(_)
+                            | gstreamer::MessageView::DeviceRemoved(_) => {
+                                // Coalesce bursts of PipeWire/V4L2 node updates (~180ms debounce).
+                                pending_emit_at = Some(Instant::now() + Duration::from_millis(180));
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if let Some(due) = pending_emit_at
+                        && Instant::now() >= due
+                    {
+                        pending_emit_at = None;
+                        let snap = DeviceSnapshot::from_devices(map_gst_devices(&monitor));
+                        if snap != last_snapshot {
+                            last_snapshot = snap.clone();
+                            on_change(snap);
+                        }
+                    }
+                }
+                monitor.stop();
+            })
+            .ok();
+
+        Self { stop, thread }
+    }
+}
+
+impl Drop for DeviceHotplugWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(name: &str, class: &str, target: &str) -> MediaDeviceInfo {
+        MediaDeviceInfo {
+            display_name: name.to_string(),
+            device_class: class.to_string(),
+            target_object: Some(target.to_string()),
+        }
+    }
+
+    #[test]
+    fn device_snapshot_categorizes_mics_speakers_and_cameras() {
+        let snap = DeviceSnapshot::from_devices(vec![
+            dev("Built-in Mic", "Audio/Source", "mic-1"),
+            dev("USB Headset Mic", "Audio/Source/Virtual", "mic-2"),
+            dev("Speakers", "Audio/Sink", "spk-1"),
+            dev("Webcam HD", "Video/Source", "/dev/video0"),
+            dev("Ignored MIDI", "Audio/Midi", "midi-1"),
+        ]);
+        assert_eq!(snap.mics.len(), 2);
+        assert_eq!(snap.speakers.len(), 1);
+        assert_eq!(snap.cameras.len(), 1);
+        assert_eq!(snap.cameras[0].display_name, "Webcam HD");
+    }
+
+    #[test]
+    fn reconcile_preserves_selection_across_hotplug_add_and_unrelated_remove() {
+        let initial = vec![
+            dev("Built-in Mic", "Audio/Source", "42"),
+            dev("USB Headset", "Audio/Source", "99"),
+        ];
+        let r1 = reconcile_device_selection(&initial, Some("99"));
+        assert_eq!(r1.selected_index, 2);
+        assert_eq!(r1.resolved_target.as_deref(), Some("99"));
+        assert!(!r1.fell_back_to_default);
+
+        // New Bluetooth headset plugged in at index 0; active USB headset shifts to index 3
+        let after_add = vec![
+            dev("BT Buds", "Audio/Source", "105"),
+            dev("Built-in Mic", "Audio/Source", "42"),
+            dev("USB Headset", "Audio/Source", "99"),
+        ];
+        let r2 = reconcile_device_selection(&after_add, Some("99"));
+        assert_eq!(r2.selected_index, 3);
+        assert_eq!(r2.resolved_target.as_deref(), Some("99"));
+        assert!(!r2.fell_back_to_default);
+
+        // Unrelated Built-in Mic disappears; USB Headset shifts back to index 2
+        let after_unrelated_remove = vec![
+            dev("BT Buds", "Audio/Source", "105"),
+            dev("USB Headset", "Audio/Source", "99"),
+        ];
+        let r3 = reconcile_device_selection(&after_unrelated_remove, Some("99"));
+        assert_eq!(r3.selected_index, 2);
+        assert!(!r3.fell_back_to_default);
+    }
+
+    #[test]
+    fn reconcile_falls_back_to_default_when_active_device_unplugged() {
+        let remaining = vec![dev("Built-in Mic", "Audio/Source", "42")];
+        let res = reconcile_device_selection(&remaining, Some("99"));
+        assert_eq!(res.selected_index, 0);
+        assert_eq!(res.resolved_target, None);
+        assert!(res.fell_back_to_default);
+        assert_eq!(res.targets, vec![None, Some("42".to_string())]);
+
+        // System Default stays at 0 without marking fallback
+        let def = reconcile_device_selection(&remaining, None);
+        assert_eq!(def.selected_index, 0);
+        assert!(!def.fell_back_to_default);
+    }
 }

@@ -293,10 +293,12 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
         let settings_win_close = settings_window.clone();
         let save_room_win_close = save_room_dialog.window.clone();
         let ui_tx_close = ui_tx.clone();
+        let ctx_close = Rc::clone(ctx);
         let app_close = app.clone();
         let rt = Arc::clone(&rt);
         let media = Rc::clone(&media);
         window.connect_close_request(move |_| {
+            ctx_close.device_hotplug_watcher.borrow_mut().take();
             // Closing `ui_tx` immediately terminates the `glib::spawn_future_local` event loop
             // so `window`, `stack`, `media`, and all GLib timers drop cleanly on window close.
             ui_tx_close.close();

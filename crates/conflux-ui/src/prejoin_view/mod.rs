@@ -23,6 +23,7 @@ pub(crate) struct PreJoinView {
     pub(crate) prejoin_mic_bar: ProgressBar,
     pub(crate) prejoin_mic_test_btn: Button,
     pub(crate) prejoin_bg_dropdown: DropDown,
+    pub(crate) prejoin_bg_browse_btn: Button,
     pub(crate) prejoin_devices_btn: Button,
     pub(crate) url_entry: Entry,
     pub(crate) save_room_btn: Button,
@@ -222,6 +223,13 @@ impl PreJoinView {
                 conflux_media::BackgroundEffect::Image(_) => 6,
             };
         prejoin_bg_dropdown.set_selected(initial_bg_idx);
+        let prejoin_bg_browse_btn = Button::builder()
+            .icon_name("folder-open-symbolic")
+            .tooltip_text(tr("settings.bg_choose"))
+            .visible(initial_bg_idx == 6)
+            .build();
+        prejoin_bg_browse_btn
+            .update_property(&[gtk4::accessible::Property::Label(&tr("settings.bg_choose"))]);
         let prejoin_devices_btn = Button::builder()
             .icon_name("preferences-system-symbolic")
             .tooltip_text(tr("prejoin.device_settings"))
@@ -231,6 +239,7 @@ impl PreJoinView {
         ))]);
         prejoin_bg_row.append(&prejoin_bg_lbl);
         prejoin_bg_row.append(&prejoin_bg_dropdown);
+        prejoin_bg_row.append(&prejoin_bg_browse_btn);
         prejoin_bg_row.append(&prejoin_devices_btn);
 
         preview_col.append(&prejoin_overlay);
@@ -456,6 +465,7 @@ impl PreJoinView {
             prejoin_mic_bar,
             prejoin_mic_test_btn,
             prejoin_bg_dropdown,
+            prejoin_bg_browse_btn,
             prejoin_devices_btn,
             url_entry,
             save_room_btn,

@@ -13,16 +13,19 @@ use gtk4::{
     Orientation, ProgressBar, ScrolledWindow, SelectionMode, Separator, SpinButton, Stack,
     StackTransitionType, StringList, Window,
 };
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 pub(crate) struct SettingsDialog {
     pub(crate) window: Window,
     pub(crate) stack: Stack,
     pub(crate) mic_dropdown: DropDown,
-    pub(crate) mic_targets: Vec<Option<String>>,
+    pub(crate) mic_targets: Rc<RefCell<Vec<Option<String>>>>,
     pub(crate) speaker_dropdown: DropDown,
-    pub(crate) speaker_targets: Vec<Option<String>>,
+    pub(crate) speaker_targets: Rc<RefCell<Vec<Option<String>>>>,
     pub(crate) camera_dropdown: DropDown,
-    pub(crate) camera_targets: Vec<Option<String>>,
+    pub(crate) camera_targets: Rc<RefCell<Vec<Option<String>>>>,
+    pub(crate) suppress_device_sync: Rc<Cell<bool>>,
     pub(crate) initial_selected_mic: Option<String>,
     pub(crate) initial_selected_speaker: Option<String>,
     pub(crate) initial_selected_camera: Option<String>,
@@ -40,6 +43,11 @@ pub(crate) struct SettingsDialog {
     pub(crate) bg_grad_radio: CheckButton,
     pub(crate) bg_custom_radio: CheckButton,
     pub(crate) bg_browse_btn: Button,
+    pub(crate) bg_custom_card: GtkBox,
+    pub(crate) bg_custom_thumb: gtk4::Picture,
+    pub(crate) bg_custom_name_lbl: Label,
+    pub(crate) bg_custom_clear_btn: Button,
+    pub(crate) bg_rules: crate::app::settings_wiring::background_rules_ui::BgRulesWidgets,
     pub(crate) mic_level_bar: ProgressBar,
     pub(crate) mic_clip_hint: Label,
     pub(crate) test_mic_btn: Button,
@@ -614,6 +622,35 @@ impl SettingsDialog {
             .build();
         bg_custom_row.append(&bg_custom_radio);
         bg_custom_row.append(&bg_browse_btn);
+        let bg_custom_card = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(10)
+            .valign(gtk4::Align::Center)
+            .visible(false)
+            .css_classes(["help-protocol-card"])
+            .build();
+        let bg_custom_thumb = gtk4::Picture::builder()
+            .width_request(96)
+            .height_request(54)
+            .content_fit(gtk4::ContentFit::Cover)
+            .css_classes(["video-tile"])
+            .build();
+        let bg_custom_name_lbl = Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk4::pango::EllipsizeMode::Middle)
+            .css_classes(["dim-label", "chat-time"])
+            .build();
+        let bg_custom_clear_btn = Button::builder()
+            .icon_name("edit-clear-symbolic")
+            .tooltip_text(tr("settings.bg_clear"))
+            .valign(gtk4::Align::Center)
+            .build();
+        bg_custom_clear_btn
+            .update_property(&[gtk4::accessible::Property::Label(&tr("settings.bg_clear"))]);
+        bg_custom_card.append(&bg_custom_thumb);
+        bg_custom_card.append(&bg_custom_name_lbl);
+        bg_custom_card.append(&bg_custom_clear_btn);
         match initial_bg_effect {
             BackgroundEffect::Off => bg_off_radio.set_active(true),
             BackgroundEffect::SoftBlur => bg_soft_radio.set_active(true),
@@ -637,7 +674,10 @@ impl SettingsDialog {
         bg_page.append(&bg_office_radio);
         bg_page.append(&bg_studio_radio);
         bg_page.append(&bg_grad_radio);
+        let bg_rules = crate::app::settings_wiring::background_rules_ui::build_bg_rules_section();
         bg_page.append(&bg_custom_row);
+        bg_page.append(&bg_custom_card);
+        bg_page.append(&bg_rules.root);
 
         // ============================================================
         // 5. Shortcuts Page
@@ -721,81 +761,7 @@ impl SettingsDialog {
         // ============================================================
         // 7. Meeting Links & Help Page (Per-Product Guide)
         // ============================================================
-        let help_page = make_page_container();
-        help_page.append(&make_section_heading(&tr("help.heading")));
-        help_page.append(
-            &Label::builder()
-                .label(tr("help.subtitle"))
-                .wrap(true)
-                .xalign(0.0)
-                .css_classes(["dim-label"])
-                .margin_bottom(4)
-                .build(),
-        );
-        let protocol_guides: [(&str, &str, &str); 6] = [
-            (
-                "BigBlueButton (3.0 & 4.0)",
-                "https://bbb.example.com/b/abc-123-xyz",
-                "Copy the room invite link from Greenlight (or the /rooms/.../join link in your calendar). Access codes and waiting rooms are handled automatically.",
-            ),
-            (
-                "Jitsi Meet",
-                "https://meet.jit.si/my-team-room",
-                "Paste any Jitsi room URL from your browser or calendar invite (or jitsi://host/room). Append #e2ee if the room requires an end-to-end encryption key.",
-            ),
-            (
-                "MatrixRTC / Element Call",
-                "https://call.element.io/#?roomId=!room:example.org",
-                "Click Share Link inside Element Call or copy the matrix://homeserver/room link. E2EE links are detected automatically.",
-            ),
-            (
-                "Cisco Meeting Server (Web Bridge 3)",
-                "https://cms.example.com/en-US/meeting/123456",
-                "Copy either the /invited.sf?id=...&secret=... link or the /meeting/<id> link from your invite. If a passcode is required and not in the URL, Conflux prompts you automatically.",
-            ),
-            (
-                "Skype for Business Server 2019",
-                "https://meet.company.com/organizer/MEETINGID",
-                "Right-click \"Join Skype Meeting\" in your email or calendar invite and choose Copy Link (sfb:// and lync15: links work too).",
-            ),
-            (
-                "LiveKit Meet",
-                "wss://livekit.example.com/rtc?access_token=<jwt>",
-                "Paste a LiveKit wss://.../rtc?access_token=... or livekit://host/room?token=... join link with an access token.",
-            ),
-        ];
-        for (product, example_url, how_to) in protocol_guides {
-            let card = GtkBox::builder()
-                .orientation(Orientation::Vertical)
-                .spacing(4)
-                .css_classes(["help-protocol-card"])
-                .build();
-            card.append(
-                &Label::builder()
-                    .label(product)
-                    .xalign(0.0)
-                    .css_classes(["heading"])
-                    .build(),
-            );
-            card.append(
-                &Label::builder()
-                    .label(example_url)
-                    .xalign(0.0)
-                    .selectable(true)
-                    .wrap(true)
-                    .css_classes(["help-example-url"])
-                    .build(),
-            );
-            card.append(
-                &Label::builder()
-                    .label(how_to)
-                    .xalign(0.0)
-                    .wrap(true)
-                    .css_classes(["dim-label", "chat-time"])
-                    .build(),
-            );
-            help_page.append(&card);
-        }
+        let help_page = crate::help_page::build_help_page();
 
         stack.add_named(&general_page, Some("general"));
         stack.add_named(&audio_page, Some("audio"));
@@ -861,11 +827,12 @@ impl SettingsDialog {
             window,
             stack,
             mic_dropdown,
-            mic_targets,
+            mic_targets: Rc::new(RefCell::new(mic_targets)),
             speaker_dropdown,
-            speaker_targets,
+            speaker_targets: Rc::new(RefCell::new(speaker_targets)),
             camera_dropdown,
-            camera_targets,
+            camera_targets: Rc::new(RefCell::new(camera_targets)),
+            suppress_device_sync: Rc::new(Cell::new(false)),
             initial_selected_mic,
             initial_selected_speaker,
             initial_selected_camera,
@@ -883,6 +850,11 @@ impl SettingsDialog {
             bg_grad_radio,
             bg_custom_radio,
             bg_browse_btn,
+            bg_custom_card,
+            bg_custom_thumb,
+            bg_custom_name_lbl,
+            bg_custom_clear_btn,
+            bg_rules,
             mic_level_bar,
             mic_clip_hint,
             test_mic_btn,

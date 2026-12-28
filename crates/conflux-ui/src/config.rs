@@ -4,6 +4,27 @@ use std::path::PathBuf;
 
 const MAX_RECENT_MEETINGS: usize = 8;
 const MAX_BREAKOUT_TEMPLATES: usize = 50;
+pub const MAX_BACKGROUND_RULES: usize = 50;
+
+/// Target room scope for an automatic virtual background rule.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundRuleScope {
+    #[default]
+    Any,
+    Conference,
+    Breakout,
+}
+
+/// Ordered pattern rule mapping a conference or breakout room name/URL to a virtual background.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BackgroundRule {
+    pub id: String,
+    pub pattern: String,
+    pub scope: BackgroundRuleScope,
+    pub background_effect: String,
+}
 
 /// A user-saved breakout room template (number of rooms + optional custom room names).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -114,6 +135,8 @@ pub struct UserSettings {
     pub camera_resolution: String,
     pub video_codec_preference: String,
     pub background_effect: String,
+    /// Ordered room/breakout name pattern rules that auto-assign a virtual background (first match wins).
+    pub background_rules: Vec<BackgroundRule>,
     pub shortcuts: ShortcutSettings,
     pub notifications: NotificationSettings,
     pub recent_meetings: Vec<String>,
@@ -150,6 +173,7 @@ impl Default for UserSettings {
             camera_resolution: "720p".to_string(),
             video_codec_preference: "auto".to_string(),
             background_effect: "off".to_string(),
+            background_rules: Vec::new(),
             shortcuts: ShortcutSettings::default(),
             notifications: NotificationSettings::default(),
             recent_meetings: Vec::new(),

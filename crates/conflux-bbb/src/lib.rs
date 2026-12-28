@@ -35,7 +35,7 @@ pub use client::{
     BbbBreakoutParticipant, BbbBreakoutRoom, BbbCameraProfile, BbbCameraQualityPolicy,
     BbbCameraQualityThreshold, BbbChatMessage, BbbClient, BbbCreateBreakoutRoomsRequest, BbbEvent,
     BbbParticipant, BbbPoll, BbbPollOption, BbbPresentationSlide, BbbProbeInfo, BbbRole, BbbState,
-    MAX_SEEN_CHAT_IDS, MAX_WHITEBOARD_SHAPES, SlideImageBytes,
+    MAX_PRESENTATION_UPLOAD_BYTES, MAX_SEEN_CHAT_IDS, MAX_WHITEBOARD_SHAPES, SlideImageBytes,
 };
 pub use error::{BbbError, Result};
 pub use livekit::{

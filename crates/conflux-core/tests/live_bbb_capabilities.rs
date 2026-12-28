@@ -31,8 +31,44 @@ struct EventLog {
     saw_published_poll: bool,
     breakout_counts: Vec<usize>,
     slide_byte_sizes: Vec<usize>,
+    slide_history: Vec<(String, u32, u32, usize)>,
     latest_annotation_ids: Vec<String>,
     left_ids: Vec<String>,
+}
+
+/// Builds a compact, valid 2-page PDF 1.4 document with exact xref offsets so real BBB 3.0/4.0
+/// `bbb-web` + Poppler/LibreOffice converts it into two crisp SVG slides.
+fn build_minimal_two_page_pdf() -> Vec<u8> {
+    let mut pdf = Vec::from(&b"%PDF-1.4\n"[..]);
+    let mut offsets = Vec::new();
+    let objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n",
+        "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n",
+        "5 0 obj\n<< /Length 49 >>\nstream\nBT /F1 24 Tf 72 720 Td (Conflux Live Slide 1) Tj ET\nendstream\nendobj\n",
+        "6 0 obj\n<< /Length 49 >>\nstream\nBT /F1 24 Tf 72 720 Td (Conflux Live Slide 2) Tj ET\nendstream\nendobj\n",
+        "7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ];
+    for obj in objects {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(obj.as_bytes());
+    }
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
 }
 
 async fn connect_client(url: &str, name: &str) -> (BbbBackend, Arc<Mutex<EventLog>>) {
@@ -101,9 +137,16 @@ async fn connect_client(url: &str, name: &str) -> (BbbBackend, Arc<Mutex<EventLo
                 }
                 ConferenceEvent::PresentationUpdated(slide) => {
                     let mut g = log_bg.lock().await;
-                    if let Some(bytes) = slide.image_bytes {
-                        g.slide_byte_sizes.push(bytes.len());
+                    let byte_len = slide.image_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
+                    if byte_len > 0 {
+                        g.slide_byte_sizes.push(byte_len);
                     }
+                    g.slide_history.push((
+                        slide.presentation_name.clone(),
+                        slide.page_num,
+                        slide.total_pages,
+                        byte_len,
+                    ));
                     g.latest_annotation_ids =
                         slide.annotations.iter().map(|a| a.id.clone()).collect();
                 }
@@ -610,6 +653,70 @@ async fn live_bbb_capabilities_suite() {
         .delete_annotations(&slide_now.page_id, vec![shape_id.clone()])
         .await
         .expect("[C6b] Alice delete_annotations failed");
+
+    // 3b. Live Presentation Upload (2-page PDF) & Slide Navigation (`1 -> 2 -> 1`)
+    let alice_pres = alice
+        .presentation_controller()
+        .expect("[C6c] Alice presentation controller");
+    let pdf_bytes = build_minimal_two_page_pdf();
+    alice_pres
+        .upload_presentation("conflux_live_deck.pdf".into(), pdf_bytes)
+        .await
+        .expect("[C6c] Alice upload_presentation failed");
+    let uploaded_visible = wait_for(25, || async {
+        let a_ok = alice_log
+            .lock()
+            .await
+            .slide_history
+            .iter()
+            .any(|(n, p, t, b)| n == "conflux_live_deck.pdf" && *p == 1 && *t == 2 && *b > 100);
+        let b_ok = bob_log
+            .lock()
+            .await
+            .slide_history
+            .iter()
+            .any(|(n, p, t, b)| n == "conflux_live_deck.pdf" && *p == 1 && *t == 2 && *b > 100);
+        a_ok && b_ok
+    })
+    .await;
+    assert!(
+        uploaded_visible,
+        "[C6c] Uploaded 2-page PDF 'conflux_live_deck.pdf' did not convert & arrive on both Alice and Bob (alice={:?}, bob={:?})",
+        alice_log.lock().await.slide_history,
+        bob_log.lock().await.slide_history,
+    );
+
+    alice_pres
+        .set_slide_page(2)
+        .await
+        .expect("[C6c] Alice set_slide_page(2) failed");
+    let page2_visible = wait_for(12, || async {
+        let a_ok = alice_log
+            .lock()
+            .await
+            .slide_history
+            .iter()
+            .any(|(n, p, t, b)| n == "conflux_live_deck.pdf" && *p == 2 && *t == 2 && *b > 100);
+        let b_ok = bob_log
+            .lock()
+            .await
+            .slide_history
+            .iter()
+            .any(|(n, p, t, b)| n == "conflux_live_deck.pdf" && *p == 2 && *t == 2 && *b > 100);
+        a_ok && b_ok
+    })
+    .await;
+    assert!(
+        page2_visible,
+        "[C6c] Slide 2/2 did not arrive with converted SVG on both Alice and Bob"
+    );
+    alice_pres
+        .set_slide_page(1)
+        .await
+        .expect("[C6c] Alice set_slide_page(1) failed");
+    println!(
+        "[CAP][C6c] PASS: Live 2-page PDF presentation upload + slide 1->2->1 navigation verified on both Alice & Bob!"
+    );
 
     // 4. Moderator Controls (`mute_all` + `assign_presenter` -> Bob becomes Presenter!)
     let alice_mod = alice

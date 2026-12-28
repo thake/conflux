@@ -123,6 +123,9 @@ pub(crate) struct AppContext {
     pub(crate) latest_presentation: Rc<RefCell<Option<conflux_core::PresentationSlide>>>,
     pub(crate) presentation_render_pending: Rc<Cell<bool>>,
     pub(crate) auto_prejoin_mic: bool,
+    pub(crate) device_hotplug_watcher: RefCell<Option<conflux_media::DeviceHotplugWatcher>>,
+    pub(crate) programmatic_bg_sync: Rc<Cell<bool>>,
+    pub(crate) active_conference_url: Rc<RefCell<Option<String>>>,
 }
 
 impl AppContext {
@@ -467,6 +470,14 @@ impl AppContext {
         self.header.show_sidebar_check.set_active(false);
         self.meeting.wb_draw_toggle_btn.set_active(false);
         self.meeting.whiteboard_draw_bar.set_visible(false);
+        *self.active_conference_url.borrow_mut() = None;
+        let prejoin_url = self.prejoin.url_entry.text().to_string();
+        let _ = crate::app::background_rules::apply_for_context(
+            self,
+            Some(prejoin_url.as_str()),
+            None,
+            false,
+        );
         *self.active_slide_for_draw.borrow_mut() = None;
         self.can_moderate.set(false);
         self.can_assign_presenter.set(false);

@@ -326,6 +326,13 @@ pub trait PresentationViewer: Send + Sync {
     async fn current_slide(&self) -> CoreResult<Option<PresentationSlide>>;
 }
 
+/// Optional sub-trait for presenter slide navigation and presentation deck uploads (BBB 3.0/4.0).
+#[async_trait]
+pub trait PresentationController: Send + Sync {
+    async fn set_slide_page(&self, page_num: u32) -> CoreResult<()>;
+    async fn upload_presentation(&self, filename: String, data: Vec<u8>) -> CoreResult<()>;
+}
+
 /// Optional sub-trait for presenter interactive whiteboard drawing & annotation removal.
 #[async_trait]
 pub trait WhiteboardController: Send + Sync {
@@ -581,6 +588,10 @@ pub trait MeetingBackend: Send + Sync {
     }
 
     fn presentation(&self) -> Option<Arc<dyn PresentationViewer>> {
+        None
+    }
+
+    fn presentation_controller(&self) -> Option<Arc<dyn PresentationController>> {
         None
     }
 

@@ -1,25 +1,5 @@
 use super::*;
 
-pub(super) async fn serve_demo_slide_svg() -> impl IntoResponse {
-    const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
-  <rect width="1280" height="720" fill="#f8fafc"/>
-  <rect x="0" y="0" width="1280" height="92" fill="#1e293b"/>
-  <text x="48" y="58" font-family="Sans" font-size="34" font-weight="bold" fill="#f8fafc">Conflux — Multi-Protocol Architecture</text>
-  <rect x="64" y="140" width="520" height="480" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="2"/>
-  <text x="96" y="196" font-family="Sans" font-size="26" font-weight="bold" fill="#0f172a">Supported Backends</text>
-  <text x="96" y="254" font-family="Sans" font-size="22" fill="#334155">• Skype for Business 2019 (UCWA + ICE + SRTP)</text>
-  <text x="96" y="302" font-family="Sans" font-size="22" fill="#334155">• BigBlueButton 3.0+ (GraphQL WS + WebRTC)</text>
-  <text x="96" y="350" font-family="Sans" font-size="22" fill="#334155">• Capability-driven Breakouts &amp; Whiteboard</text>
-  <rect x="640" y="140" width="576" height="480" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="2"/>
-  <text x="676" y="196" font-family="Sans" font-size="26" font-weight="bold" fill="#0f172a">Media Pipeline</text>
-  <rect x="688" y="420" width="90" height="150" rx="6" fill="#3b82f6"/>
-  <rect x="818" y="340" width="90" height="230" rx="6" fill="#10b981"/>
-  <rect x="948" y="260" width="90" height="310" rx="6" fill="#8b5cf6"/>
-  <rect x="1078" y="300" width="90" height="270" rx="6" fill="#f59e0b"/>
-</svg>"##;
-    ([(header::CONTENT_TYPE, "image/svg+xml")], SVG)
-}
-
 pub(super) async fn sfu_ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<RwLock<MockRoomState>>>,
@@ -364,20 +344,13 @@ pub(super) async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState
 
                     // Push initial read-only presentation slide + tldraw v2 annotations
                     if cfg.include_initial_slide {
+                        let initial_slide = state.read().await.presentation.current_page_json();
                         let _ = sink.send(Message::Text(json!({
                             "id": "sub-pres",
                             "type": "next",
                             "payload": {
                                 "data": {
-                                    "pres_page_curr": [{
-                                        "presentationId": "pres-q4",
-                                        "presentationName": "Architecture Slides.pdf",
-                                        "num": 1,
-                                        "totalPages": 5,
-                                        "svgUrl": "/slides/1.svg",
-                                        "width": 1280.0,
-                                        "height": 720.0
-                                    }]
+                                    "pres_page_curr": [initial_slide]
                                 }
                             }
                         }).to_string().into())).await;
@@ -425,9 +398,16 @@ pub(super) async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState
                 }).to_string().into())).await;
             }
             Ok(()) = change_rx.recv() => {
-                let (msgs, rooms, poll) = {
+                let (msgs, rooms, poll, pres_slide) = {
                     let s = state.read().await;
-                    (s.messages.clone(), s.breakout_rooms.clone(), s.active_poll.clone())
+                    (
+                        s.messages.clone(),
+                        s.breakout_rooms.clone(),
+                        s.active_poll.clone(),
+                        s.config
+                            .include_initial_slide
+                            .then(|| s.presentation.current_page_json()),
+                    )
                 };
                 let _ = sink.send(Message::Text(json!({
                     "id": "sub-chat",
@@ -445,6 +425,13 @@ pub(super) async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState
                     "type": "next",
                     "payload": { "data": { "poll": poll_arr } }
                 }).to_string().into())).await;
+                if let Some(slide_json) = pres_slide {
+                    let _ = sink.send(Message::Text(json!({
+                        "id": "sub-pres",
+                        "type": "next",
+                        "payload": { "data": { "pres_page_curr": [slide_json] } }
+                    }).to_string().into())).await;
+                }
             }
             incoming = stream.next() => {
                 match incoming {
@@ -616,6 +603,15 @@ pub(super) async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState
                                 "type": "next",
                                 "payload": { "data": { "userSetRaiseHand": raised } }
                             }).to_string().into())).await;
+                        } else if let Some(pres_resp) = presentation::try_handle_presentation_op(
+                            &id,
+                            query,
+                            &vars,
+                            &state,
+                        )
+                        .await
+                        {
+                            let _ = sink.send(Message::Text(pres_resp.to_string().into())).await;
                         } else if let Some(br_resp) = breakouts::try_handle_breakout_mutation(
                             &id,
                             query,

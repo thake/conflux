@@ -31,6 +31,7 @@ pub(crate) enum UiMsg {
     CapabilitiesUpdated(conflux_core::Capabilities),
     ProtocolBadge(String),
     MediaStatus(String),
+    DevicesChanged(conflux_media::DeviceSnapshot),
     SrtpAudioReady {
         local_rx_port: u16,
         remote_tx_port: u16,
@@ -99,6 +100,7 @@ pub(crate) enum UiMsg {
         error: String,
     },
     ActionErrorToast(String),
+    ActionStatusToast(String),
     BreakoutBroadcastFailed {
         text: String,
         error: String,

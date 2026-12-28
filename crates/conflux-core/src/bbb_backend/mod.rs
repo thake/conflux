@@ -7,9 +7,9 @@ use crate::protocol::{
     Capabilities, ConferenceChatMessage, ConferenceEvent, ConferenceMediaBridge,
     ConferenceParticipant, ConferencePoll, ConferenceRole, ConferenceState, CoreError, CoreResult,
     CreateBreakoutRoomsRequest, MeetingBackend, MeetingProvider, ModeratorController,
-    PollController, PollOption, PresentationSlide, PresentationViewer, ScreenAudioMode,
-    WebRtcBridgeStatus, WebRtcMediaCommand, WebRtcMediaMode, WhiteboardColor, WhiteboardController,
-    WhiteboardShape, WhiteboardShapeKind,
+    PollController, PollOption, PresentationController, PresentationSlide, PresentationViewer,
+    ScreenAudioMode, WebRtcBridgeStatus, WebRtcMediaCommand, WebRtcMediaMode, WhiteboardColor,
+    WhiteboardController, WhiteboardShape, WhiteboardShapeKind,
 };
 use async_trait::async_trait;
 use conflux_bbb::{
@@ -609,6 +609,27 @@ impl PollController for BbbPollAdapter {
     }
 }
 
+struct BbbPresentationControllerAdapter {
+    client: BbbClient,
+}
+
+#[async_trait]
+impl PresentationController for BbbPresentationControllerAdapter {
+    async fn set_slide_page(&self, page_num: u32) -> CoreResult<()> {
+        self.client
+            .set_presentation_page(page_num)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn upload_presentation(&self, filename: String, data: Vec<u8>) -> CoreResult<()> {
+        self.client
+            .upload_presentation(&filename, &data)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+}
+
 struct BbbWhiteboardAdapter {
     client: BbbClient,
 }
@@ -806,6 +827,12 @@ impl MeetingBackend for BbbBackend {
 
     fn presentation(&self) -> Option<Arc<dyn PresentationViewer>> {
         Some(Arc::new(BbbPresentationAdapter {
+            client: self.client.clone(),
+        }))
+    }
+
+    fn presentation_controller(&self) -> Option<Arc<dyn PresentationController>> {
+        Some(Arc::new(BbbPresentationControllerAdapter {
             client: self.client.clone(),
         }))
     }

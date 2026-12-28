@@ -47,7 +47,8 @@ pub use audio_dsp::{
     SpeechDenoiser, is_external_processed_audio_source, new_shared_audio_processing,
 };
 pub use devices::{
-    MediaDeviceInfo, list_audio_inputs, list_audio_outputs, list_cameras, list_devices,
+    DeviceHotplugWatcher, DeviceReconcileResult, DeviceSnapshot, MediaDeviceInfo,
+    list_audio_inputs, list_audio_outputs, list_cameras, list_devices, reconcile_device_selection,
 };
 pub use e2ee::{
     E2eeKeyMaterial, E2eeMediaCodec, E2eeStatsSnapshot, FrameCryptor, JITSI_E2EE_SALT,
@@ -55,8 +56,9 @@ pub use e2ee::{
     set_global_e2ee_passphrase,
 };
 pub use effects::{
-    BackgroundEffect, BackgroundPreset, BackgroundProcessor, SharedBackgroundEffect,
-    new_shared_background_effect,
+    BackgroundEffect, BackgroundPreset, BackgroundProcessor, MAX_BACKGROUND_IMAGE_BYTES,
+    SharedBackgroundEffect, load_background_thumbnail_rgba, new_shared_background_effect,
+    validate_background_image,
 };
 pub use error::{MediaError, Result};
 pub use hwaccel::{

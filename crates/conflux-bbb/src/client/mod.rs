@@ -33,12 +33,14 @@ mod controls;
 mod graphql_chat;
 mod graphql_room;
 mod graphql_users;
+mod presentation;
 #[cfg(test)]
 mod tests;
 mod transport;
 mod types;
 
 use graphql_users::handle_graphql_frame;
+pub use presentation::MAX_PRESENTATION_UPLOAD_BYTES;
 use transport::*;
 use types::PendingMutations;
 pub use types::*;

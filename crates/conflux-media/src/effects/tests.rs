@@ -355,3 +355,36 @@ fn e2e_gstreamer_video_effects_pipeline_hot_switches_blur_and_virtual_bg() {
 
     let _ = pipeline.set_state(gst::State::Null);
 }
+
+#[test]
+fn validates_custom_background_image_and_generates_thumbnail() {
+    let dir = std::env::temp_dir().join(format!("conflux-bg-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    // Valid 64x48 PNG
+    let valid_path = dir.join("office.png");
+    let img = image::RgbaImage::from_fn(64, 48, |x, y| {
+        image::Rgba([(x * 4) as u8, (y * 5) as u8, 180, 255])
+    });
+    img.save(&valid_path).expect("write test PNG");
+
+    let (w, h) = validate_background_image(&valid_path).expect("valid PNG must pass");
+    assert_eq!((w, h), (64, 48));
+
+    let (thumb, tw, th) =
+        load_background_thumbnail_rgba(&valid_path, 96, 54).expect("thumbnail decode must pass");
+    assert_eq!((tw, th), (64, 48));
+    assert_eq!(thumb.len(), 96 * 54 * 4);
+
+    // Corrupt file fails cleanly
+    let bad_path = dir.join("corrupt.png");
+    std::fs::write(&bad_path, b"not-a-real-png").unwrap();
+    assert!(validate_background_image(&bad_path).is_err());
+
+    // Empty file fails cleanly
+    let empty_path = dir.join("empty.png");
+    std::fs::write(&empty_path, b"").unwrap();
+    assert!(validate_background_image(&empty_path).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -35,22 +35,60 @@ pub(super) fn render_minimal_gradient_rgba(width: usize, height: usize) -> Vec<u
     out
 }
 
-/// Loads an image (PNG/JPEG/WebP) with strict decompression limits (<= 4096×4096, <= 64 MiB)
-/// and center-crops/scales it to cover `width × height` RGBA.
-pub(super) fn load_cover_rgba(path: &Path, width: usize, height: usize) -> Result<Vec<u8>, String> {
+/// Maximum on-disk file size accepted for custom virtual background images (20 MiB).
+pub const MAX_BACKGROUND_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+fn decode_validated_background_image(path: &Path) -> Result<image::DynamicImage, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read image: {e}"))?;
+    if meta.len() == 0 {
+        return Err("Selected image file is empty".into());
+    }
+    if meta.len() > MAX_BACKGROUND_IMAGE_BYTES {
+        return Err("Image exceeds the 20 MiB limit".into());
+    }
     let mut reader = image::ImageReader::open(path).map_err(|e| e.to_string())?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(4096);
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
-    let img = reader.decode().map_err(|e| e.to_string())?;
+    reader.decode().map_err(|e| format!("Invalid image: {e}"))
+}
+
+/// Validates a custom virtual background image (PNG/JPEG/WebP) with strict size & dimension
+/// limits (<= 20 MiB on disk, <= 4096×4096, <= 64 MiB decoded) and returns `(width, height)`.
+pub fn validate_background_image(path: &Path) -> Result<(u32, u32), String> {
+    let img = decode_validated_background_image(path)?;
+    Ok((img.width(), img.height()))
+}
+
+/// Loads an image (PNG/JPEG/WebP) with strict decompression limits (<= 4096×4096, <= 64 MiB)
+/// and center-crops/scales it to cover `width × height` RGBA.
+pub(super) fn load_cover_rgba(path: &Path, width: usize, height: usize) -> Result<Vec<u8>, String> {
+    let img = decode_validated_background_image(path)?;
     let resized = img.resize_to_fill(
         width as u32,
         height as u32,
         image::imageops::FilterType::Triangle,
     );
     Ok(resized.to_rgba8().into_raw())
+}
+
+/// Loads a cover-cropped RGBA thumbnail for a custom virtual background image using the same
+/// decompression limits as the live video pipeline, returning `(rgba, orig_width, orig_height)`.
+pub fn load_background_thumbnail_rgba(
+    path: &Path,
+    thumb_w: usize,
+    thumb_h: usize,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let img = decode_validated_background_image(path)?;
+    let (w, h) = (img.width(), img.height());
+    let resized = img.resize_to_fill(
+        thumb_w.max(1) as u32,
+        thumb_h.max(1) as u32,
+        image::imageops::FilterType::Triangle,
+    );
+    Ok((resized.to_rgba8().into_raw(), w, h))
 }
 
 /// Bilinearly upscales the `MODEL_W × MODEL_H` probability mask to `width × height` while

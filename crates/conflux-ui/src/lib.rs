@@ -22,6 +22,7 @@
 pub mod app;
 pub(crate) mod chat;
 pub(crate) mod config;
+pub(crate) mod help_page;
 pub(crate) mod i18n;
 pub(crate) mod meeting_view;
 #[cfg(any(debug_assertions, feature = "test-harness"))]

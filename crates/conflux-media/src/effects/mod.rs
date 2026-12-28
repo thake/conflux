@@ -21,6 +21,9 @@ mod filters;
 #[cfg(test)]
 mod tests;
 use filters::*;
+pub use filters::{
+    MAX_BACKGROUND_IMAGE_BYTES, load_background_thumbnail_rgba, validate_background_image,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackgroundPreset {

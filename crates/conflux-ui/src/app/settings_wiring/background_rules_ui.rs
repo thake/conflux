@@ -1,0 +1,404 @@
+//! Settings -> Background UI section for ordered Auto-Assign Virtual Background Rules.
+
+use crate::app::background_rules::{
+    add_background_rule, background_effect_display_label, delete_background_rule,
+    move_background_rule, reapply_for_current_ui_state,
+};
+use crate::app::context::AppContext;
+use crate::config::BackgroundRuleScope;
+use crate::i18n::tr;
+use conflux_media::{BackgroundEffect, BackgroundPreset, validate_background_image};
+use gtk4::gio;
+use gtk4::prelude::*;
+use gtk4::{Box as GtkBox, Button, DropDown, Entry, Label, Orientation, Separator, StringList};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+pub(crate) struct BgRulesWidgets {
+    pub(crate) root: GtkBox,
+    pub(crate) pattern_entry: Entry,
+    pub(crate) scope_dropdown: DropDown,
+    pub(crate) effect_dropdown: DropDown,
+    pub(crate) add_btn: Button,
+    pub(crate) custom_path_lbl: Label,
+    pub(crate) rules_list: GtkBox,
+    pub(crate) pending_custom_image: Rc<RefCell<Option<PathBuf>>>,
+}
+
+pub(crate) fn build_bg_rules_section() -> BgRulesWidgets {
+    let root = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(8)
+        .build();
+    root.append(&Separator::new(Orientation::Horizontal));
+    root.append(
+        &Label::builder()
+            .label(tr("settings.bg_rules_heading"))
+            .css_classes(["heading"])
+            .xalign(0.0)
+            .margin_top(4)
+            .build(),
+    );
+    root.append(
+        &Label::builder()
+            .label(tr("settings.bg_rules_hint"))
+            .css_classes(["dim-label", "chat-time"])
+            .wrap(true)
+            .xalign(0.0)
+            .build(),
+    );
+
+    let pattern_entry = Entry::builder()
+        .placeholder_text(tr("settings.bg_rules_pattern_placeholder"))
+        .hexpand(true)
+        .build();
+
+    let scope_labels = [
+        tr("settings.bg_rule_scope_any"),
+        tr("settings.bg_rule_scope_conference"),
+        tr("settings.bg_rule_scope_breakout"),
+    ];
+    let scope_refs: Vec<&str> = scope_labels.iter().map(String::as_str).collect();
+    let scope_dropdown = DropDown::new(Some(StringList::new(&scope_refs)), gtk4::Expression::NONE);
+    scope_dropdown.set_selected(0);
+
+    let eff_labels = [
+        tr("settings.bg_off"),
+        tr("settings.bg_soft"),
+        tr("settings.bg_strong"),
+        tr("settings.bg_office"),
+        tr("settings.bg_studio"),
+        tr("settings.bg_gradient"),
+        tr("settings.bg_custom"),
+    ];
+    let eff_refs: Vec<&str> = eff_labels.iter().map(String::as_str).collect();
+    let effect_dropdown = DropDown::new(Some(StringList::new(&eff_refs)), gtk4::Expression::NONE);
+    effect_dropdown.set_selected(3); // Modern Office default for new rules
+
+    let add_btn = Button::builder()
+        .label(tr("settings.bg_rules_add"))
+        .css_classes(["suggested-action"])
+        .sensitive(false)
+        .build();
+
+    let row1 = GtkBox::new(Orientation::Horizontal, 6);
+    row1.append(&pattern_entry);
+    row1.append(&add_btn);
+
+    let row2 = GtkBox::new(Orientation::Horizontal, 6);
+    row2.append(&scope_dropdown);
+    row2.append(&effect_dropdown);
+
+    let custom_path_lbl = Label::builder()
+        .xalign(0.0)
+        .visible(false)
+        .ellipsize(gtk4::pango::EllipsizeMode::Middle)
+        .css_classes(["dim-label", "chat-time"])
+        .build();
+
+    let rules_list = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .margin_top(4)
+        .build();
+
+    root.append(&row1);
+    root.append(&row2);
+    root.append(&custom_path_lbl);
+    root.append(&rules_list);
+
+    BgRulesWidgets {
+        root,
+        pattern_entry,
+        scope_dropdown,
+        effect_dropdown,
+        add_btn,
+        custom_path_lbl,
+        rules_list,
+        pending_custom_image: Rc::new(RefCell::new(None)),
+    }
+}
+
+fn scope_from_idx(idx: u32) -> BackgroundRuleScope {
+    match idx {
+        1 => BackgroundRuleScope::Conference,
+        2 => BackgroundRuleScope::Breakout,
+        _ => BackgroundRuleScope::Any,
+    }
+}
+
+fn scope_label(scope: BackgroundRuleScope) -> String {
+    match scope {
+        BackgroundRuleScope::Any => tr("settings.bg_rule_scope_any"),
+        BackgroundRuleScope::Conference => tr("settings.bg_rule_scope_conference"),
+        BackgroundRuleScope::Breakout => tr("settings.bg_rule_scope_breakout"),
+    }
+}
+
+fn effect_key_from_composer(idx: u32, custom: Option<&PathBuf>) -> Option<String> {
+    let eff = match idx {
+        0 => BackgroundEffect::Off,
+        1 => BackgroundEffect::SoftBlur,
+        2 => BackgroundEffect::StrongBlur,
+        3 => BackgroundEffect::Preset(BackgroundPreset::ModernOffice),
+        4 => BackgroundEffect::Preset(BackgroundPreset::WarmStudio),
+        5 => BackgroundEffect::Preset(BackgroundPreset::MinimalGradient),
+        6 => BackgroundEffect::Image(custom?.clone()),
+        _ => return None,
+    };
+    Some(eff.as_key())
+}
+
+pub(crate) fn rebuild_bg_rules_list(ctx: &Rc<AppContext>) {
+    let list = &ctx.settings.bg_rules.rules_list;
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+
+    let rules = ctx.media.borrow().settings.background_rules.clone();
+    if rules.is_empty() {
+        list.append(
+            &Label::builder()
+                .label(tr("settings.bg_rules_empty"))
+                .xalign(0.0)
+                .css_classes(["dim-label", "chat-time"])
+                .build(),
+        );
+        return;
+    }
+
+    let total = rules.len();
+    for (idx, rule) in rules.into_iter().enumerate() {
+        let row = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(6)
+            .css_classes(["help-protocol-card"])
+            .build();
+        let text_col = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(2)
+            .hexpand(true)
+            .build();
+        text_col.append(
+            &Label::builder()
+                .label(format!(
+                    "{}  →  {}",
+                    rule.pattern,
+                    background_effect_display_label(&rule.background_effect)
+                ))
+                .xalign(0.0)
+                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                .build(),
+        );
+        text_col.append(
+            &Label::builder()
+                .label(scope_label(rule.scope))
+                .xalign(0.0)
+                .css_classes(["dim-label", "chat-time"])
+                .build(),
+        );
+
+        let up_btn = Button::builder()
+            .icon_name("go-up-symbolic")
+            .tooltip_text(tr("settings.bg_rule_move_up"))
+            .sensitive(idx > 0)
+            .valign(gtk4::Align::Center)
+            .build();
+        let down_btn = Button::builder()
+            .icon_name("go-down-symbolic")
+            .tooltip_text(tr("settings.bg_rule_move_down"))
+            .sensitive(idx + 1 < total)
+            .valign(gtk4::Align::Center)
+            .build();
+        let del_btn = Button::builder()
+            .icon_name("user-trash-symbolic")
+            .tooltip_text(tr("settings.bg_rule_delete"))
+            .valign(gtk4::Align::Center)
+            .build();
+
+        {
+            let ctx_c = Rc::clone(ctx);
+            up_btn.connect_clicked(move |_| {
+                {
+                    let mut m = ctx_c.media.borrow_mut();
+                    if move_background_rule(&mut m.settings.background_rules, idx, -1)
+                        && m.persist_settings
+                    {
+                        m.settings.save();
+                    }
+                }
+                rebuild_bg_rules_list(&ctx_c);
+                reapply_for_current_ui_state(&ctx_c, false);
+            });
+        }
+        {
+            let ctx_c = Rc::clone(ctx);
+            down_btn.connect_clicked(move |_| {
+                {
+                    let mut m = ctx_c.media.borrow_mut();
+                    if move_background_rule(&mut m.settings.background_rules, idx, 1)
+                        && m.persist_settings
+                    {
+                        m.settings.save();
+                    }
+                }
+                rebuild_bg_rules_list(&ctx_c);
+                reapply_for_current_ui_state(&ctx_c, false);
+            });
+        }
+        {
+            let ctx_c = Rc::clone(ctx);
+            let rule_id = rule.id.clone();
+            del_btn.connect_clicked(move |_| {
+                {
+                    let mut m = ctx_c.media.borrow_mut();
+                    if delete_background_rule(&mut m.settings.background_rules, &rule_id)
+                        && m.persist_settings
+                    {
+                        m.settings.save();
+                    }
+                }
+                rebuild_bg_rules_list(&ctx_c);
+                reapply_for_current_ui_state(&ctx_c, false);
+            });
+        }
+
+        row.append(&text_col);
+        row.append(&up_btn);
+        row.append(&down_btn);
+        row.append(&del_btn);
+        list.append(&row);
+    }
+}
+
+pub(crate) fn wire_bg_rules_ui(ctx: &Rc<AppContext>) {
+    rebuild_bg_rules_list(ctx);
+
+    let sync_add_sensitivity = {
+        let ctx_c = Rc::clone(ctx);
+        Rc::new(move || {
+            let w = &ctx_c.settings.bg_rules;
+            let has_pat = !w.pattern_entry.text().trim().is_empty();
+            let needs_img = w.effect_dropdown.selected() == 6;
+            let has_img = w.pending_custom_image.borrow().is_some();
+            w.add_btn.set_sensitive(has_pat && (!needs_img || has_img));
+        })
+    };
+
+    {
+        let sync = Rc::clone(&sync_add_sensitivity);
+        ctx.settings
+            .bg_rules
+            .pattern_entry
+            .connect_changed(move |_| {
+                sync();
+            });
+    }
+
+    {
+        let ctx_c = Rc::clone(ctx);
+        let sync = Rc::clone(&sync_add_sensitivity);
+        ctx.settings
+            .bg_rules
+            .effect_dropdown
+            .connect_selected_notify(move |dd| {
+                if dd.selected() != 6 {
+                    ctx_c.settings.bg_rules.custom_path_lbl.set_visible(false);
+                    sync();
+                    return;
+                }
+                // Reuse existing validated custom image if already chosen, or open picker
+                if let Some(ref p) = *ctx_c.settings.bg_rules.pending_custom_image.borrow() {
+                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+                    ctx_c.settings.bg_rules.custom_path_lbl.set_text(fname);
+                    ctx_c.settings.bg_rules.custom_path_lbl.set_visible(true);
+                    sync();
+                    return;
+                }
+                let filter = gtk4::FileFilter::new();
+                filter.set_name(Some(&tr("settings.bg_image_filter")));
+                filter.add_mime_type("image/png");
+                filter.add_mime_type("image/jpeg");
+                filter.add_mime_type("image/webp");
+                let filters = gio::ListStore::new::<gtk4::FileFilter>();
+                filters.append(&filter);
+                let dialog = gtk4::FileDialog::builder()
+                    .title(tr("settings.bg_dialog_title"))
+                    .filters(&filters)
+                    .build();
+                let ctx_cb = Rc::clone(&ctx_c);
+                let sync_cb = Rc::clone(&sync);
+                let parent_win: gtk4::Window = if ctx_c.settings.window.is_visible() {
+                    ctx_c.settings.window.clone()
+                } else {
+                    ctx_c.window.clone().upcast()
+                };
+                dialog.open(Some(&parent_win), gio::Cancellable::NONE, move |res| {
+                    if let Ok(file) = res
+                        && let Some(path) = file.path()
+                        && validate_background_image(&path).is_ok()
+                    {
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image")
+                            .to_string();
+                        *ctx_cb.settings.bg_rules.pending_custom_image.borrow_mut() = Some(path);
+                        ctx_cb.settings.bg_rules.custom_path_lbl.set_text(&fname);
+                        ctx_cb.settings.bg_rules.custom_path_lbl.set_visible(true);
+                    } else {
+                        ctx_cb.settings.bg_rules.effect_dropdown.set_selected(3);
+                        ctx_cb.settings.bg_rules.custom_path_lbl.set_visible(false);
+                    }
+                    sync_cb();
+                });
+            });
+    }
+
+    {
+        let ctx_c = Rc::clone(ctx);
+        let sync = Rc::clone(&sync_add_sensitivity);
+        ctx.settings.bg_rules.add_btn.connect_clicked(move |_| {
+            let w = &ctx_c.settings.bg_rules;
+            let pat = w.pattern_entry.text().to_string();
+            let scope = scope_from_idx(w.scope_dropdown.selected());
+            let eff_key = effect_key_from_composer(
+                w.effect_dropdown.selected(),
+                w.pending_custom_image.borrow().as_ref(),
+            );
+            let Some(eff_key) = eff_key else {
+                return;
+            };
+            let added = {
+                let mut m = ctx_c.media.borrow_mut();
+                let ok =
+                    add_background_rule(&mut m.settings.background_rules, &pat, scope, &eff_key)
+                        .is_some();
+                if ok && m.persist_settings {
+                    m.settings.save();
+                }
+                ok
+            };
+            if added {
+                w.pattern_entry.set_text("");
+                rebuild_bg_rules_list(&ctx_c);
+                reapply_for_current_ui_state(&ctx_c, false);
+                sync();
+            }
+        });
+    }
+
+    // Pressing Enter inside the pattern entry adds the rule if valid
+    {
+        let add_btn = ctx.settings.bg_rules.add_btn.clone();
+        ctx.settings
+            .bg_rules
+            .pattern_entry
+            .connect_activate(move |_| {
+                if add_btn.is_sensitive() {
+                    add_btn.emit_clicked();
+                }
+            });
+    }
+}

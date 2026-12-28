@@ -16,6 +16,7 @@ impl BbbClient {
         let op_name = query
             .trim_start()
             .strip_prefix("mutation ")
+            .or_else(|| query.trim_start().strip_prefix("query "))
             .and_then(|rest| rest.split(['(', '{', ' ']).next())
             .filter(|s| !s.is_empty());
         let mut inner = json!({
@@ -719,7 +720,7 @@ impl BbbClient {
         Ok(())
     }
 
-    async fn ensure_presenter_if_moderator(&self) {
+    pub(super) async fn ensure_presenter_if_moderator(&self) {
         let maybe_uid = {
             let s = self.shared.read().await;
             if s.is_moderator && !s.is_presenter {

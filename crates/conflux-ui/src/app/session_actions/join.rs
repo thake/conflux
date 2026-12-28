@@ -176,6 +176,13 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
             } else {
                 (raw_url.clone(), None)
             };
+            *ctx_rb.active_conference_url.borrow_mut() = Some(raw_url.clone());
+            let _ = crate::app::background_rules::apply_for_context(
+                &ctx_rb,
+                Some(raw_url.as_str()),
+                None,
+                false,
+            );
             // Synchronous protocol validation BEFORE locking join_btn, destroying Green Room
             // preview, or polluting Recent Rooms / host_display_names with unsupported URLs!
             if default_registry().detect(&url).is_none() {

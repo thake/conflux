@@ -42,6 +42,10 @@ pub(crate) struct MeetingView {
     pub(crate) reactions_btn: MenuButton,
     pub(crate) reaction_buttons: Vec<(String, Button)>,
     pub(crate) whiteboard_draw_bar: GtkBox,
+    pub(crate) pres_prev_btn: Button,
+    pub(crate) pres_page_label: Label,
+    pub(crate) pres_next_btn: Button,
+    pub(crate) pres_upload_btn: Button,
     pub(crate) wb_draw_toggle_btn: gtk4::ToggleButton,
     pub(crate) wb_color_btn: Button,
     pub(crate) wb_clear_btn: Button,
@@ -303,6 +307,38 @@ impl MeetingView {
             .visible(false)
             .css_classes(["wb-toolbar"])
             .build();
+        let pres_prev_btn = Button::builder()
+            .icon_name("go-previous-symbolic")
+            .tooltip_text(tr("presentation.prev_slide"))
+            .sensitive(false)
+            .focus_on_click(false)
+            .build();
+        pres_prev_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
+            "presentation.prev_slide",
+        ))]);
+        let pres_page_label = Label::builder()
+            .label("1 / 1")
+            .margin_start(4)
+            .margin_end(4)
+            .css_classes(["caption-heading"])
+            .build();
+        let pres_next_btn = Button::builder()
+            .icon_name("go-next-symbolic")
+            .tooltip_text(tr("presentation.next_slide"))
+            .sensitive(false)
+            .focus_on_click(false)
+            .build();
+        pres_next_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
+            "presentation.next_slide",
+        ))]);
+        let pres_upload_btn = Button::builder()
+            .icon_name("document-send-symbolic")
+            .tooltip_text(tr("presentation.upload_slides"))
+            .focus_on_click(false)
+            .build();
+        pres_upload_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
+            "presentation.upload_slides",
+        ))]);
         let wb_draw_toggle_btn = gtk4::ToggleButton::builder()
             .icon_name("document-edit-symbolic")
             .tooltip_text("Draw on Whiteboard")
@@ -323,6 +359,11 @@ impl MeetingView {
         wb_clear_btn.update_property(&[gtk4::accessible::Property::Label(
             "Clear whiteboard annotations",
         )]);
+        whiteboard_draw_bar.append(&pres_prev_btn);
+        whiteboard_draw_bar.append(&pres_page_label);
+        whiteboard_draw_bar.append(&pres_next_btn);
+        whiteboard_draw_bar.append(&pres_upload_btn);
+        whiteboard_draw_bar.append(&Separator::new(Orientation::Vertical));
         whiteboard_draw_bar.append(&wb_draw_toggle_btn);
         whiteboard_draw_bar.append(&wb_color_btn);
         whiteboard_draw_bar.append(&wb_clear_btn);
@@ -792,6 +833,10 @@ impl MeetingView {
             reactions_btn,
             reaction_buttons,
             whiteboard_draw_bar,
+            pres_prev_btn,
+            pres_page_label,
+            pres_next_btn,
+            pres_upload_btn,
             wb_draw_toggle_btn,
             wb_color_btn,
             wb_clear_btn,

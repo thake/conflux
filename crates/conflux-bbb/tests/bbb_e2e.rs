@@ -631,6 +631,91 @@ async fn bbb_graphql_interrupt_reconnects_and_v4_breakouts_use_seconds_schema() 
 }
 
 #[tokio::test]
+async fn bbb_presentation_slide_navigation_and_upload_roundtrip() {
+    let server = start_bbb_mock_server(
+        "127.0.0.1:0".parse().unwrap(),
+        BbbMockConfig {
+            lobby_delay: Duration::from_millis(20),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("start BBB mock server");
+
+    let client = BbbClient::new().unwrap();
+    let mut events = client.subscribe();
+    client
+        .join(&server.greenlight_url(), "Presenter Alice")
+        .await
+        .expect("join BBB mock");
+
+    // 1. Wait for initial slide 1/5
+    let mut got_initial = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && !got_initial {
+        if let Ok(Ok(BbbEvent::PresentationUpdated(sl))) =
+            tokio::time::timeout(Duration::from_millis(250), events.recv()).await
+            && sl.presentation_name == "Architecture Slides.pdf"
+            && sl.page_num == 1
+            && sl.total_pages == 5
+        {
+            got_initial = true;
+        }
+    }
+    assert!(got_initial, "Expected initial BBB slide 1/5");
+
+    // 2. Navigate to slide 2/5 via `pres_page` + `presentationSetPage`
+    client
+        .set_presentation_page(2)
+        .await
+        .expect("set_presentation_page(2)");
+    let mut got_page2 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && !got_page2 {
+        if let Ok(Ok(BbbEvent::PresentationUpdated(sl))) =
+            tokio::time::timeout(Duration::from_millis(250), events.recv()).await
+            && sl.page_num == 2
+            && sl.total_pages == 5
+            && sl.image_bytes.as_ref().is_some_and(|b| !b.is_empty())
+        {
+            got_page2 = true;
+        }
+    }
+    assert!(got_page2, "Expected slide 2/5 with fetched SVG bytes");
+
+    // 3. Upload a new presentation PDF via token request + multipart POST
+    let sample_pdf = b"%PDF-1.4\n1 0 obj <<>> endobj\ntrailer <<>>\n%%EOF\n";
+    client
+        .upload_presentation("Q4 Roadmap.pdf", sample_pdf)
+        .await
+        .expect("upload_presentation");
+
+    let mut got_uploaded_slide = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && !got_uploaded_slide {
+        if let Ok(Ok(BbbEvent::PresentationUpdated(sl))) =
+            tokio::time::timeout(Duration::from_millis(250), events.recv()).await
+            && sl.presentation_name == "Q4 Roadmap.pdf"
+            && sl.page_num == 1
+            && sl.total_pages == 3
+        {
+            got_uploaded_slide = true;
+        }
+    }
+    assert!(
+        got_uploaded_slide,
+        "Expected newly uploaded presentation 'Q4 Roadmap.pdf' (1/3) via pres_page_curr"
+    );
+    let uploaded = server.uploaded_presentations().await;
+    assert_eq!(uploaded.len(), 1);
+    assert_eq!(uploaded[0].0, "Q4 Roadmap.pdf");
+    assert!(uploaded[0].1 > sample_pdf.len());
+
+    let _ = client.leave().await;
+    server.shutdown();
+}
+
+#[tokio::test]
 #[ignore]
 async fn live_bbb_smoke() {
     let _ = tracing_subscriber::fmt()

@@ -181,7 +181,12 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
             bg_grad_radio.clone(),
             bg_custom_radio.clone(),
         ];
+        let prejoin_browse_sync = ctx.prejoin.prejoin_bg_browse_btn.clone();
+        let prog_bg_sync = Rc::clone(&ctx.programmatic_bg_sync);
         prejoin_bg_dropdown.connect_selected_notify(move |dd| {
+            if prog_bg_sync.get() {
+                return;
+            }
             let idx = dd.selected() as usize;
             if idx == 6 {
                 let existing =
@@ -192,6 +197,7 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
                         *guard = existing;
                     }
                     drop(m);
+                    prejoin_browse_sync.set_visible(true);
                     if !bg_radios[6].is_active() {
                         bg_radios[6].set_active(true);
                     }
@@ -200,6 +206,7 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
                 }
                 return;
             }
+            prejoin_browse_sync.set_visible(false);
             let eff = match idx {
                 1 => BackgroundEffect::SoftBlur,
                 2 => BackgroundEffect::StrongBlur,
@@ -417,6 +424,16 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
         // Check initial URL on startup too
         apply_host_name(&url_entry.text());
         apply_url_passphrase_detection(&url_entry.text());
+        {
+            let init_url = url_entry.text().to_string();
+            let _ = crate::app::background_rules::apply_for_context(
+                ctx,
+                Some(init_url.as_str()),
+                None,
+                false,
+            );
+        }
+        let ctx_bg_url = Rc::clone(ctx);
         url_entry.connect_changed(move |e| {
             probe_gen_u.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let txt = e.text();
@@ -425,6 +442,14 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
             }
             apply_host_name(&txt);
             apply_url_passphrase_detection(&txt);
+            if ctx_bg_url.stack.visible_child_name().as_deref() != Some("meeting") {
+                let _ = crate::app::background_rules::apply_for_context(
+                    &ctx_bg_url,
+                    Some(txt.as_str()),
+                    None,
+                    false,
+                );
+            }
         });
     }
     // UX Fix #6: Track manual display-name edits & hide the recalled-host badge when edited away
