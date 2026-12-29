@@ -8,7 +8,7 @@ use super::*;
 /// - `HIGH` (`f`) for spotlight / large gallery tiles (`priority = 1`),
 /// - `LOW` / `MEDIUM` (`q` / `h`) for visible filmstrip thumbnails and paged gallery grids (`priority = 2`),
 /// - paused (`visible = false`, `disabled = true`) for tiles on other pages or hidden off-stage in `Focus` mode.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn compute_remote_tile_viewports(
     mode: LayoutMode,
     stage_w: u32,
@@ -22,6 +22,43 @@ pub(crate) fn compute_remote_tile_viewports(
     presenter_strip_indices: &[usize],
     stage_page: usize,
     max_videos_per_page: usize,
+    tiles: &[(u32, Option<&str>)],
+) -> Vec<(String, u32, u32, bool, u32)> {
+    compute_remote_tile_viewports_with_strip(
+        mode,
+        stage_w,
+        stage_h,
+        scale_factor,
+        rdp_inline,
+        pinned,
+        screen_share_ssrc,
+        active_speaker_ssrc,
+        main_window_hidden,
+        presenter_strip_indices,
+        stage_page,
+        max_videos_per_page,
+        super::paging::DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+        super::paging::DEFAULT_RIGHT_STRIP_WIDTH,
+        tiles,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_remote_tile_viewports_with_strip(
+    mode: LayoutMode,
+    stage_w: u32,
+    stage_h: u32,
+    scale_factor: u32,
+    rdp_inline: bool,
+    pinned: &[u32],
+    screen_share_ssrc: Option<u32>,
+    active_speaker_ssrc: Option<u32>,
+    main_window_hidden: bool,
+    presenter_strip_indices: &[usize],
+    stage_page: usize,
+    max_videos_per_page: usize,
+    horizontal_strip_h: i32,
+    right_strip_w: i32,
     tiles: &[(u32, Option<&str>)],
 ) -> Vec<(String, u32, u32, bool, u32)> {
     let scale = scale_factor.max(1);
@@ -56,7 +93,7 @@ pub(crate) fn compute_remote_tile_viewports(
             is_speaking: active_speaker_ssrc == Some(ssrc),
         })
         .collect();
-    let plan = super::layout::compute_stage_plan_for_size(
+    let plan = super::layout::compute_stage_plan_for_strip(
         mode,
         rdp_inline,
         pinned,
@@ -66,6 +103,8 @@ pub(crate) fn compute_remote_tile_viewports(
         stage_w,
         stage_h,
         max_videos_per_page,
+        horizontal_strip_h,
+        right_strip_w,
     );
 
     let mut out = Vec::new();
@@ -98,19 +137,28 @@ pub(crate) fn compute_remote_tile_viewports(
             let spot_n = (plan.spotlight_indices.len() + usize::from(rdp_inline)).max(1);
             let spot_cols = super::paging::gallery_grid_columns(spot_n) as u32;
             let spot_rows = (spot_n as u32).div_ceil(spot_cols).max(1);
+            let (h_tile_w, h_tile_h) =
+                super::paging::horizontal_strip_tile_size(horizontal_strip_h);
+            let (r_tile_w, r_tile_h) = super::paging::vertical_strip_tile_size(right_strip_w);
             let (area_w, area_h) = match mode {
-                LayoutMode::Speaker | LayoutMode::TopStrip if has_strip => {
-                    (sw, sh.saturating_sub(132).max(180))
-                }
-                LayoutMode::SideBySide if has_strip => (sw.saturating_sub(220).max(240), sh),
+                LayoutMode::Speaker | LayoutMode::TopStrip if has_strip => (
+                    sw,
+                    sh.saturating_sub(horizontal_strip_h.max(96) as u32 + 8)
+                        .max(180),
+                ),
+                LayoutMode::SideBySide if has_strip => (
+                    sw.saturating_sub(right_strip_w.max(160) as u32 + 8)
+                        .max(240),
+                    sh,
+                ),
                 _ => (sw, sh),
             };
             let spot_w = (area_w / spot_cols).max(240);
             let spot_h = (area_h / spot_rows).max(120);
-            let strip_h = if mode == LayoutMode::SideBySide {
-                118
+            let (strip_tile_w, strip_tile_h) = if mode == LayoutMode::SideBySide {
+                (r_tile_w as u32, r_tile_h as u32)
             } else {
-                114
+                (h_tile_w as u32, h_tile_h as u32)
             };
             for (idx, &(_, mid_opt)) in tiles.iter().enumerate() {
                 let Some(mid) = mid_opt else {
@@ -125,7 +173,13 @@ pub(crate) fn compute_remote_tile_viewports(
                         out.push((mid.to_string(), 0, 0, false, 0));
                     }
                 } else if visible_strip_set.contains(&idx) || presenter_set.contains(&idx) {
-                    out.push((mid.to_string(), phys(196), phys(strip_h), true, 2));
+                    out.push((
+                        mid.to_string(),
+                        phys(strip_tile_w),
+                        phys(strip_tile_h),
+                        true,
+                        2,
+                    ));
                 } else {
                     out.push((mid.to_string(), 0, 0, false, 0));
                 }
@@ -197,7 +251,7 @@ pub(crate) fn sync_remote_video_viewports(
         .iter()
         .map(|t| (t.ssrc, t.mid.as_deref()))
         .collect();
-    let reports = compute_remote_tile_viewports(
+    let reports = compute_remote_tile_viewports_with_strip(
         m.layout_mode,
         stage_w,
         stage_h,
@@ -210,6 +264,8 @@ pub(crate) fn sync_remote_video_viewports(
         &presenter_strip_indices,
         m.stage_page,
         m.settings.max_videos_per_page as usize,
+        m.horizontal_strip_height,
+        m.right_strip_width,
         &tile_refs,
     );
 
@@ -561,8 +617,8 @@ mod tests {
         assert_eq!(g_p1.iter().filter(|r| r.3).count(), 9);
         assert!(!g_p1[0].3 && g_p1[9].3 && g_p1[17].3 && !g_p1[18].3);
 
-        // Speaker / TopStrip filmstrip paging adapts to width:
-        // 1280px fits 5 strip tiles + 1 spotlight = 6 visible; 1920px fits 8 strip + 1 spotlight = 9.
+        // Speaker / TopStrip filmstrip paging adapts to width (pager now lives in the bottom
+        // action row): 1280px fits 6 strip tiles + 1 spotlight = 7 visible; 1920px fits 8 + 1 = 9.
         let sp_p1 = compute_remote_tile_viewports(
             LayoutMode::Speaker,
             1280,
@@ -578,9 +634,30 @@ mod tests {
             9,
             &nineteen,
         );
-        assert_eq!(sp_p1.iter().filter(|r| r.3).count(), 6);
+        assert_eq!(sp_p1.iter().filter(|r| r.3).count(), 7);
         assert!(sp_p1[0].3 && sp_p1[0].4 == 1); // spotlight always visible
-        assert!(!sp_p1[1].3 && sp_p1[6].3 && sp_p1[10].3 && !sp_p1[11].3);
+        assert!(!sp_p1[1].3 && sp_p1[7].3 && sp_p1[12].3 && !sp_p1[13].3);
+
+        // Dragging the Speaker strip taller (260px) scales tiles up and reduces visible streams
+        let sp_large = compute_remote_tile_viewports_with_strip(
+            LayoutMode::Speaker,
+            1280,
+            720,
+            1,
+            false,
+            &[],
+            None,
+            None,
+            false,
+            &[],
+            0,
+            9,
+            260,
+            super::paging::DEFAULT_RIGHT_STRIP_WIDTH,
+            &nineteen,
+        );
+        assert!(sp_large.iter().filter(|r| r.3).count() < 7);
+        assert!(sp_large[1].1 > 300 && sp_large[1].2 > 200);
 
         let sp_fhd = compute_remote_tile_viewports(
             LayoutMode::Speaker,
@@ -599,7 +676,7 @@ mod tests {
         );
         assert_eq!(sp_fhd.iter().filter(|r| r.3).count(), 9);
 
-        // Side-by-Side vertical filmstrip paging at 720px tall fits 4 strip tiles + 1 spotlight = 5
+        // Strip Right (SideBySide) vertical filmstrip paging at 720px tall fits 5 strip + 1 spot = 6
         let sbs_p0 = compute_remote_tile_viewports(
             LayoutMode::SideBySide,
             1280,
@@ -615,8 +692,29 @@ mod tests {
             9,
             &nineteen,
         );
-        assert_eq!(sbs_p0.iter().filter(|r| r.3).count(), 5);
-        assert!(sbs_p0[0].3 && sbs_p0[4].3 && !sbs_p0[5].3);
+        assert_eq!(sbs_p0.iter().filter(|r| r.3).count(), 6);
+        assert!(sbs_p0[0].3 && sbs_p0[5].3 && !sbs_p0[6].3);
+
+        // Dragging Strip Right wider (380px) enlarges strip tiles and reduces visible count
+        let sbs_large = compute_remote_tile_viewports_with_strip(
+            LayoutMode::SideBySide,
+            1280,
+            720,
+            1,
+            false,
+            &[],
+            None,
+            None,
+            false,
+            &[],
+            0,
+            9,
+            super::paging::DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+            380,
+            &nineteen,
+        );
+        assert!(sbs_large.iter().filter(|r| r.3).count() < 6);
+        assert!(sbs_large[1].1 > 300 && sbs_large[1].2 > 180);
     }
 
     #[test]

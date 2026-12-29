@@ -102,7 +102,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     let prejoin_mic_test_btn = ctx.prejoin.prejoin_mic_test_btn.clone();
     let prejoin_picture = ctx.prejoin.prejoin_picture.clone();
     let prejoin_placeholder = ctx.prejoin.prejoin_placeholder.clone();
-    let presenter_companion_check = ctx.settings.presenter_companion_check.clone();
+    let share_start_mode_dropdown = ctx.settings.share_start_mode_dropdown.clone();
     let presenter_dock_btn = ctx.meeting.presenter_dock_btn.clone();
     let settings_br_duration_spin = ctx.settings.settings_br_duration_spin.clone();
     let settings_br_rooms_spin = ctx.settings.settings_br_rooms_spin.clone();
@@ -193,9 +193,15 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     }
     {
         let media_pc = Rc::clone(&media);
-        presenter_companion_check.connect_toggled(move |b| {
+        share_start_mode_dropdown.connect_selected_notify(move |dd| {
+            let key = match dd.selected() {
+                1 => "full_window",
+                2 => "minimal",
+                _ => "auto",
+            };
             let mut m = media_pc.borrow_mut();
-            m.settings.presenter_window_on_share = b.is_active();
+            m.settings.share_start_mode = key.to_string();
+            m.settings.presenter_window_on_share = key != "full_window";
             if m.persist_settings {
                 m.settings.save();
             }

@@ -130,6 +130,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                         }
                         m.layout_mode = mode;
                         if !is_programmatic {
+                            m.layout_before_auto_screenshare = None;
                             m.settings.default_layout = mode.as_key().to_string();
                             if m.persist_settings {
                                 m.settings.save();

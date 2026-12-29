@@ -153,12 +153,14 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                             let rdp_inline = m.rdp_active
                                 && m.popout_window.is_none()
                                 && !(m.stage_is_whiteboard && m.hide_whiteboard);
-                            let new_cap = crate::stage::page_size_for_mode_and_size(
+                            let new_cap = crate::stage::page_size_for_mode_and_strip(
                                 m.layout_mode,
                                 rdp_inline,
                                 sw,
                                 sh,
                                 m.settings.max_videos_per_page as usize,
+                                m.horizontal_strip_height,
+                                m.right_strip_width,
                             );
                             sw > 0 && sh > 0 && new_cap != m.last_stage_page_capacity
                         } else {

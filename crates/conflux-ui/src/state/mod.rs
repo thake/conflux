@@ -176,6 +176,9 @@ pub(crate) struct MediaState {
     pub(crate) has_unread_poll: bool,
     pub(crate) webrtc_mic_wanted_muted: bool,
     pub(crate) layout_mode: LayoutMode,
+    /// Layout active before a remote screen share automatically switched Gallery -> Speaker,
+    /// restored cleanly once all remote screen shares end (unless the user manually switched).
+    pub(crate) layout_before_auto_screenshare: Option<LayoutMode>,
     pub(crate) stage_page: usize,
     pub(crate) pinned_ssrcs: Vec<u32>,
     pub(crate) hide_self_view: bool,
@@ -263,6 +266,10 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_simulcast_rids: Vec<String>,
     pub(crate) last_viewport_reports: HashMap<String, (u32, u32, bool, u32)>,
     pub(crate) last_stage_page_capacity: usize,
+    /// User-resized horizontal filmstrip height in Speaker (bottom) and Top Strip modes.
+    pub(crate) horizontal_strip_height: i32,
+    /// User-resized vertical filmstrip width in Strip Right (Side-by-Side) mode.
+    pub(crate) right_strip_width: i32,
     /// Persistent slot in the bottom action-button row where stage pagination renders.
     pub(crate) stage_pager_slot: Option<gtk4::Box>,
     pub(crate) webrtc_audio_rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -359,6 +366,7 @@ impl MediaState {
             has_unread_poll: false,
             webrtc_mic_wanted_muted: true,
             layout_mode: LayoutMode::Gallery,
+            layout_before_auto_screenshare: None,
             stage_page: 0,
             pinned_ssrcs: Vec::new(),
             hide_self_view: false,
@@ -440,6 +448,8 @@ impl MediaState {
             webrtc_simulcast_rids: Vec::new(),
             last_viewport_reports: HashMap::new(),
             last_stage_page_capacity: 0,
+            horizontal_strip_height: crate::stage::DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+            right_strip_width: crate::stage::DEFAULT_RIGHT_STRIP_WIDTH,
             stage_pager_slot: None,
             webrtc_audio_rx_packets: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             webrtc_speaker_muted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -838,6 +848,56 @@ impl MediaState {
             }
         }
         None
+    }
+
+    /// Automatically pins a newly arrived remote screen-share tile and promotes `Gallery` ->
+    /// `Speaker` so any remote screen share opens large in spotlight without manual clicking.
+    ///
+    /// Returns `true` when `layout_mode` switched from `Gallery` to `Speaker` so callers can
+    /// programmatically sync the View menu radio button without overwriting `default_layout`.
+    pub(crate) fn auto_pin_screenshare_tile(&mut self, ssrc: u32) -> bool {
+        // Yield non-screenshare camera pins to the incoming screen share while preserving
+        // any concurrent remote screen-share pins in multi-sharer rooms.
+        let active_screen_ssrcs: std::collections::HashSet<u32> = self
+            .remote_tiles
+            .iter()
+            .filter(|t| is_screen_share_tile(t.ssrc, &t.label))
+            .map(|t| t.ssrc)
+            .collect();
+        self.pinned_ssrcs
+            .retain(|s| active_screen_ssrcs.contains(s));
+        if !self.pinned_ssrcs.contains(&ssrc) {
+            if self.pinned_ssrcs.len() >= 4 {
+                self.pinned_ssrcs.remove(0);
+            }
+            self.pinned_ssrcs.push(ssrc);
+        }
+        self.stage_page = 0;
+        if self.layout_mode == LayoutMode::Gallery {
+            self.layout_before_auto_screenshare
+                .get_or_insert(LayoutMode::Gallery);
+            self.layout_mode = LayoutMode::Speaker;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Restores the pre-screenshare layout (e.g. `Gallery`) once no remote screen shares remain
+    /// and the user has no remaining manual pins.
+    pub(crate) fn maybe_restore_layout_after_screenshare(&mut self) -> Option<LayoutMode> {
+        let has_remote_share = (self.rdp_active && !self.stage_is_whiteboard)
+            || self
+                .remote_tiles
+                .iter()
+                .any(|t| is_screen_share_tile(t.ssrc, &t.label));
+        if has_remote_share || !self.pinned_ssrcs.is_empty() {
+            return None;
+        }
+        let prev = self.layout_before_auto_screenshare.take()?;
+        self.layout_mode = prev;
+        self.stage_page = 0;
+        Some(prev)
     }
 
     /// Pure state transition clearing Minimal Presenter Mode flags and returning whether the main

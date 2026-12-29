@@ -91,10 +91,10 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             if stack.visible_child_name().as_deref() != Some("meeting") {
                 return;
             }
-            let added = {
+            let (added, switched_to_speaker) = {
                 let mut m = media.borrow_mut();
                 if m.remote_tiles.iter().any(|t| t.ssrc == stream.ssrc) {
-                    false
+                    (false, false)
                 } else {
                     let tile_idx = m.remote_tiles.len() + 1;
                     let label = slot_labels_for_media
@@ -109,6 +109,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                         })
                         .unwrap_or_else(|| format!("Participant {tile_idx}"));
                     let paintable = stream.sink.property::<gdk::Paintable>("paintable");
+                    let is_share = crate::state::is_screen_share_tile(stream.ssrc, &label);
                     m.remote_tiles.push(RemoteTileData {
                         ssrc: stream.ssrc,
                         mid: None,
@@ -116,9 +117,17 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                         paintable,
                     });
                     info!(ssrc = stream.ssrc, %label, tiles = m.remote_tiles.len(), "Added remote video tile to Gallery View");
-                    true
+                    let switched = if is_share {
+                        m.auto_pin_screenshare_tile(stream.ssrc)
+                    } else {
+                        false
+                    };
+                    (true, switched)
                 }
             };
+            if switched_to_speaker {
+                ctx.sync_layout_radio(LayoutMode::Speaker);
+            }
             if added {
                 rebuild_stage(
                     &stage_container,
@@ -133,21 +142,32 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             if stack.visible_child_name().as_deref() != Some("meeting") {
                 return;
             }
-            let added = {
+            let (added, switched_to_speaker) = {
                 let mut m = media.borrow_mut();
                 if let Some(existing) = m
                     .remote_tiles
                     .iter_mut()
                     .find(|t| t.ssrc == ssrc || t.mid.as_deref() == Some(mid.as_str()))
                 {
-                    if existing.label != label {
+                    let was_share =
+                        crate::state::is_screen_share_tile(existing.ssrc, &existing.label);
+                    let target_ssrc = existing.ssrc;
+                    let is_now_share = crate::state::is_screen_share_tile(target_ssrc, &label);
+                    let changed = if existing.label != label {
                         existing.label = label;
                         true
                     } else {
                         false
-                    }
+                    };
+                    let switched = if !was_share && is_now_share {
+                        m.auto_pin_screenshare_tile(target_ssrc)
+                    } else {
+                        false
+                    };
+                    (changed, switched)
                 } else {
                     let placeholder = shared_standby_placeholder_paintable();
+                    let is_share = crate::state::is_screen_share_tile(ssrc, &label);
                     m.remote_tiles.push(RemoteTileData {
                         ssrc,
                         mid: Some(mid),
@@ -155,9 +175,17 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                         paintable: placeholder,
                     });
                     info!(ssrc, %label, tiles = m.remote_tiles.len(), "Registered standby remote WebRTC video tile");
-                    true
+                    let switched = if is_share {
+                        m.auto_pin_screenshare_tile(ssrc)
+                    } else {
+                        false
+                    };
+                    (true, switched)
                 }
             };
+            if switched_to_speaker {
+                ctx.sync_layout_radio(LayoutMode::Speaker);
+            }
             if added {
                 rebuild_stage(
                     &stage_container,
@@ -172,19 +200,29 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             if stack.visible_child_name().as_deref() != Some("meeting") {
                 return;
             }
-            let changed = {
+            let (changed, switched_to_speaker) = {
                 let mut m = media.borrow_mut();
                 let paintable = stream.sink.property::<gdk::Paintable>("paintable");
                 if let Some(existing) = m.remote_tiles.iter_mut().find(|t| {
                     t.ssrc == stream.ssrc || (mid.is_some() && t.mid.as_deref() == mid.as_deref())
                 }) {
+                    let was_share =
+                        crate::state::is_screen_share_tile(existing.ssrc, &existing.label);
+                    let target_ssrc = existing.ssrc;
+                    let is_now_share = crate::state::is_screen_share_tile(target_ssrc, &label);
                     existing.paintable = paintable;
                     existing.label = label;
                     if existing.mid.is_none() {
                         existing.mid = mid;
                     }
-                    true
+                    let switched = if !was_share && is_now_share {
+                        m.auto_pin_screenshare_tile(target_ssrc)
+                    } else {
+                        false
+                    };
+                    (true, switched)
                 } else {
+                    let is_share = crate::state::is_screen_share_tile(stream.ssrc, &label);
                     m.remote_tiles.push(RemoteTileData {
                         ssrc: stream.ssrc,
                         mid,
@@ -192,9 +230,17 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                         paintable,
                     });
                     info!(ssrc = stream.ssrc, %label, tiles = m.remote_tiles.len(), "Added labeled remote WebRTC video tile");
-                    true
+                    let switched = if is_share {
+                        m.auto_pin_screenshare_tile(stream.ssrc)
+                    } else {
+                        false
+                    };
+                    (true, switched)
                 }
             };
+            if switched_to_speaker {
+                ctx.sync_layout_radio(LayoutMode::Speaker);
+            }
             if changed {
                 rebuild_stage(
                     &stage_container,
@@ -206,13 +252,22 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             }
         }
         UiMsg::GalleryStreamRemoved(ssrc) => {
-            let removed = {
+            let (removed, restored_layout) = {
                 let mut m = media.borrow_mut();
                 let before = m.remote_tiles.len();
                 m.remote_tiles.retain(|t| t.ssrc != ssrc);
                 m.pinned_ssrcs.retain(|&s| s != ssrc);
-                m.remote_tiles.len() != before
+                let removed = m.remote_tiles.len() != before;
+                let restored = if removed {
+                    m.maybe_restore_layout_after_screenshare()
+                } else {
+                    None
+                };
+                (removed, restored)
             };
+            if let Some(prev) = restored_layout {
+                ctx.sync_layout_radio(prev);
+            }
             if removed {
                 info!(ssrc, "Removed ended remote WebRTC video tile");
                 rebuild_stage(
@@ -459,6 +514,10 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     m.rdp_active = true;
                     m.stage_is_whiteboard = false;
                     if !m.screen_popped_out {
+                        let prev_layout = m.layout_mode;
+                        if prev_layout != LayoutMode::SideBySide {
+                            m.layout_before_auto_screenshare.get_or_insert(prev_layout);
+                        }
                         m.layout_mode = LayoutMode::SideBySide;
                     }
                     (true, m.screen_popped_out)

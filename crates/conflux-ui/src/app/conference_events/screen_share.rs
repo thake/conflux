@@ -19,7 +19,7 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
         );
         let _ = tx_for_media.try_send(UiMsg::RdpScreenStopped);
     }
-    let stopped_local = {
+    let (stopped_local, restored_layout) = {
         let mut m = media.borrow_mut();
         let is_local_presenter = presenter_id.is_empty()
             || m.self_participant_id.as_deref() == Some(presenter_id.as_str());
@@ -39,7 +39,7 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
         // Only clear remote screen-share tiles when a remote presenter stopped (or when
         // `presenter_id` is empty and we were NOT stopping a local share — otherwise
         // stopping our own share in a multi-sharer room would wipe concurrent remote shares!).
-        if !is_local_presenter || (presenter_id.is_empty() && !stopped_local) {
+        let restored = if !is_local_presenter || (presenter_id.is_empty() && !stopped_local) {
             let target_name = if !presenter_id.is_empty() {
                 m.roster_participants
                     .iter()
@@ -74,9 +74,15 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
             let active_ssrcs: std::collections::HashSet<u32> =
                 m.remote_tiles.iter().map(|t| t.ssrc).collect();
             m.pinned_ssrcs.retain(|s| active_ssrcs.contains(s));
-        }
-        stopped_local
+            m.maybe_restore_layout_after_screenshare()
+        } else {
+            None
+        };
+        (stopped_local, restored)
     };
+    if let Some(prev) = restored_layout {
+        ctx.sync_layout_radio(prev);
+    }
     if stopped_local {
         // Restore main window BEFORE hiding `PresenterWindow` so `connect_hide` ->
         // `sync_remote_video_viewports` sees `main_window_hidden_for_share == false` and

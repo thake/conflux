@@ -510,14 +510,19 @@ pub(super) fn make_screen_card(
     card
 }
 
-pub(super) fn position_self_pip(pip: &Overlay, mode: LayoutMode, has_strip: bool) {
+pub(super) fn position_self_pip(
+    pip: &Overlay,
+    mode: LayoutMode,
+    has_strip: bool,
+    bottom_strip_height: i32,
+) {
     match mode {
         LayoutMode::Speaker if has_strip => {
             pip.set_halign(gtk4::Align::End);
             pip.set_valign(gtk4::Align::End);
             pip.set_margin_start(0);
             pip.set_margin_end(16);
-            pip.set_margin_bottom(148);
+            pip.set_margin_bottom(bottom_strip_height.max(56) + 24);
         }
         LayoutMode::SideBySide if has_strip => {
             // Place PiP at bottom-left so it never obscures the right filmstrip

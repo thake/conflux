@@ -56,6 +56,7 @@ impl AppContext {
             m.participant_meta.clear();
             m.self_participant_id = None;
             m.pinned_ssrcs.clear();
+            m.layout_before_auto_screenshare = None;
             m.stage_page = 0;
             m.last_viewport_reports.clear();
             m.raised_hands.clear();
@@ -314,60 +315,229 @@ impl AppContext {
         true
     }
 
-    /// Applies multi-monitor & auto-hide behavior when starting a local screen share:
-    /// - Full-monitor share on the same monitor as Conflux (or single-monitor): hides `main_window`
-    ///   (holding the GTK Application alive) so Conflux is not captured, and opens Minimal Mode.
-    /// - Full-monitor share while Conflux is already on a different monitor: keeps the full main
-    ///   window visible as the 2nd-monitor view (with the Minimal Mode dock toggle ready).
-    /// - Window share: when `presenter_window_on_share` is enabled, hides `main_window` and opens
-    ///   Minimal Mode so the full app window is never duplicated beside the presenter window.
+    /// Applies configurable multi-monitor & window-mode behavior when starting a local screen share:
+    /// - `"auto"` (Default): on a 2+ monitor setup, keeps **Full Window** on the non-shared monitor
+    ///   (moving Conflux to another monitor if it is sitting on the shared monitor); on a single
+    ///   monitor, hides `main_window` and enters **Minimal Mode** so Conflux is not captured.
+    /// - `"full_window"`: keeps Full Window visible (moving to another monitor if sitting on the
+    ///   shared monitor on a 2+ monitor setup).
+    /// - `"minimal"`: always hides `main_window` and enters Minimal Mode.
     pub(crate) fn apply_share_started_window_mode(
         &self,
         is_monitor: bool,
         shared_pos: Option<(i32, i32)>,
         shared_size: Option<(i32, i32)>,
     ) {
-        let on_shared_monitor = is_window_on_shared_monitor(&self.window, shared_pos, shared_size);
-        let want_minimal_for_window =
-            !is_monitor && self.media.borrow().settings.presenter_window_on_share;
-        if (is_monitor && on_shared_monitor) || want_minimal_for_window {
-            crate::presenter_window::enter_minimal_presenter_mode(
-                &self.media,
-                &self.app,
-                &self.window,
-                true,
-            );
+        let mode = ShareStartMode::from_key(&self.media.borrow().settings.share_start_mode);
+        let probe = probe_monitor_placement(&self.window, is_monitor, shared_pos, shared_size);
+        match decide_share_start_action(
+            mode,
+            probe.monitor_count,
+            probe.window_on_shared_monitor,
+            probe.non_shared_monitor.is_some(),
+        ) {
+            ShareStartAction::EnterMinimalMode => {
+                crate::presenter_window::enter_minimal_presenter_mode(
+                    &self.media,
+                    &self.app,
+                    &self.window,
+                    true,
+                );
+            }
+            ShareStartAction::MoveFullWindowToOtherMonitor => {
+                if let Some(target_mon) = probe.non_shared_monitor {
+                    tracing::info!(
+                        monitor = ?target_mon.connector(),
+                        "Moving Conflux full window to non-shared monitor on screen share start"
+                    );
+                    self.window.fullscreen_on_monitor(&target_mon);
+                }
+                self.window.present();
+            }
+            ShareStartAction::KeepFullWindow => {
+                self.window.present();
+            }
         }
     }
 }
 
-fn is_window_on_shared_monitor(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShareStartMode {
+    Auto,
+    FullWindow,
+    Minimal,
+}
+
+impl ShareStartMode {
+    pub(crate) fn from_key(key: &str) -> Self {
+        match key {
+            "full_window" => Self::FullWindow,
+            "minimal" => Self::Minimal,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShareStartAction {
+    KeepFullWindow,
+    MoveFullWindowToOtherMonitor,
+    EnterMinimalMode,
+}
+
+/// Pure policy deciding how the main window should behave when starting a local screen share.
+pub(crate) fn decide_share_start_action(
+    mode: ShareStartMode,
+    monitor_count: u32,
+    window_on_shared_monitor: bool,
+    has_other_monitor: bool,
+) -> ShareStartAction {
+    match mode {
+        ShareStartMode::Minimal => ShareStartAction::EnterMinimalMode,
+        ShareStartMode::FullWindow => {
+            if monitor_count >= 2 && window_on_shared_monitor && has_other_monitor {
+                ShareStartAction::MoveFullWindowToOtherMonitor
+            } else {
+                ShareStartAction::KeepFullWindow
+            }
+        }
+        ShareStartMode::Auto => {
+            if monitor_count >= 2 {
+                if window_on_shared_monitor && has_other_monitor {
+                    ShareStartAction::MoveFullWindowToOtherMonitor
+                } else {
+                    ShareStartAction::KeepFullWindow
+                }
+            } else {
+                ShareStartAction::EnterMinimalMode
+            }
+        }
+    }
+}
+
+struct MonitorPlacementProbe {
+    monitor_count: u32,
+    window_on_shared_monitor: bool,
+    non_shared_monitor: Option<gdk::Monitor>,
+}
+
+fn probe_monitor_placement(
     window: &gtk4::ApplicationWindow,
+    is_monitor: bool,
     shared_pos: Option<(i32, i32)>,
     shared_size: Option<(i32, i32)>,
-) -> bool {
+) -> MonitorPlacementProbe {
     let Some(display) = gdk::Display::default() else {
-        return true;
+        return MonitorPlacementProbe {
+            monitor_count: 1,
+            window_on_shared_monitor: true,
+            non_shared_monitor: None,
+        };
     };
-    let monitors = display.monitors();
-    if monitors.n_items() < 2 {
-        return true;
+    let monitors_model = display.monitors();
+    let monitor_count = monitors_model.n_items();
+    if monitor_count < 2 {
+        return MonitorPlacementProbe {
+            monitor_count,
+            window_on_shared_monitor: true,
+            non_shared_monitor: None,
+        };
     }
-    let Some(surface) = window.surface() else {
-        return true;
+    let monitors: Vec<gdk::Monitor> = (0..monitor_count)
+        .filter_map(|i| {
+            monitors_model
+                .item(i)
+                .and_then(|o| o.downcast::<gdk::Monitor>().ok())
+        })
+        .collect();
+    let win_mon = window
+        .surface()
+        .and_then(|s| display.monitor_at_surface(&s));
+    let same_monitor = |a: &gdk::Monitor, b: &gdk::Monitor| -> bool {
+        a.geometry() == b.geometry() && a.connector() == b.connector()
     };
-    let Some(win_mon) = display.monitor_at_surface(&surface) else {
-        return true;
-    };
-    let wg = win_mon.geometry();
-    if let Some((px, py)) = shared_pos {
+
+    // Identify which monitor is being shared: prefer explicit portal origin+size center point,
+    // then fall back to matching a unique monitor's dimensions when sharing a full monitor.
+    let shared_mon = if let Some((px, py)) = shared_pos {
         let (sw, sh) = shared_size.unwrap_or((1, 1));
         let cx = px + sw / 2;
         let cy = py + sh / 2;
-        return cx >= wg.x()
-            && cx < wg.x() + wg.width()
-            && cy >= wg.y()
-            && cy < wg.y() + wg.height();
+        monitors.iter().find(|m| {
+            let g = m.geometry();
+            cx >= g.x() && cx < g.x() + g.width() && cy >= g.y() && cy < g.y() + g.height()
+        })
+    } else if is_monitor && let Some((sw, sh)) = shared_size {
+        let matches: Vec<&gdk::Monitor> = monitors
+            .iter()
+            .filter(|m| {
+                let g = m.geometry();
+                let sf = m.scale_factor().max(1);
+                (g.width() == sw && g.height() == sh)
+                    || (g.width() * sf == sw && g.height() * sf == sh)
+            })
+            .collect();
+        if matches.len() == 1 {
+            Some(matches[0])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let window_on_shared_monitor = match (win_mon.as_ref(), shared_mon) {
+        (Some(wm), Some(sm)) => same_monitor(wm, sm),
+        _ => false,
+    };
+    let non_shared_monitor = match shared_mon {
+        Some(sm) => monitors.iter().find(|m| !same_monitor(m, sm)).cloned(),
+        None => win_mon
+            .as_ref()
+            .and_then(|wm| monitors.iter().find(|m| !same_monitor(m, wm)).cloned()),
+    };
+
+    MonitorPlacementProbe {
+        monitor_count,
+        window_on_shared_monitor,
+        non_shared_monitor,
     }
-    true
+}
+
+#[cfg(test)]
+mod share_start_tests {
+    use super::*;
+
+    #[test]
+    fn share_start_policy_handles_auto_full_and_minimal_modes() {
+        // Default Auto: 2+ monitors keeps Full Window on the non-shared monitor
+        assert_eq!(
+            decide_share_start_action(ShareStartMode::Auto, 2, false, true),
+            ShareStartAction::KeepFullWindow
+        );
+        // Default Auto: 2+ monitors when sitting on shared monitor moves Full Window to other monitor
+        assert_eq!(
+            decide_share_start_action(ShareStartMode::Auto, 2, true, true),
+            ShareStartAction::MoveFullWindowToOtherMonitor
+        );
+        // Default Auto: 1 monitor enters Minimal Mode so Conflux does not capture itself
+        assert_eq!(
+            decide_share_start_action(ShareStartMode::Auto, 1, true, false),
+            ShareStartAction::EnterMinimalMode
+        );
+        // Always Full Window: never auto-enters Minimal Mode even on 1 monitor
+        assert_eq!(
+            decide_share_start_action(ShareStartMode::FullWindow, 1, true, false),
+            ShareStartAction::KeepFullWindow
+        );
+        assert_eq!(
+            decide_share_start_action(ShareStartMode::FullWindow, 2, true, true),
+            ShareStartAction::MoveFullWindowToOtherMonitor
+        );
+        // Always Minimal Mode: enters Minimal Mode even on 2+ monitors
+        assert_eq!(
+            decide_share_start_action(ShareStartMode::Minimal, 2, false, true),
+            ShareStartAction::EnterMinimalMode
+        );
+    }
 }

@@ -5,7 +5,8 @@
 //! and pagination across all 5 [`LayoutMode`]s — zero GTK widgets or mutable UI state.
 
 use super::paging::{
-    GALLERY_AVATAR_PAGE_SIZE, clamp_page, page_range, page_size_for_mode_and_size,
+    DEFAULT_HORIZONTAL_STRIP_HEIGHT, DEFAULT_RIGHT_STRIP_WIDTH, GALLERY_AVATAR_PAGE_SIZE,
+    clamp_page, page_range, page_size_for_mode_and_strip,
 };
 use crate::state::LayoutMode;
 
@@ -80,10 +81,8 @@ pub(crate) fn compute_stage_plan(
     )
 }
 
-/// Computes the deterministic [`StagePlan`] for `mode`, `rdp_inline`, `pinned`, `stage_page`,
-/// `tiles`, `audio_only_count`, live `(stage_w, stage_h)` pixel dimensions, and the user's
-/// configured `max_videos_per_page`.
-#[allow(clippy::too_many_arguments)]
+/// Computes the deterministic [`StagePlan`] using default strip dimensions.
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn compute_stage_plan_for_size(
     mode: LayoutMode,
     rdp_inline: bool,
@@ -95,8 +94,47 @@ pub(crate) fn compute_stage_plan_for_size(
     stage_h: u32,
     max_videos_per_page: usize,
 ) -> StagePlan {
-    let page_size =
-        page_size_for_mode_and_size(mode, rdp_inline, stage_w, stage_h, max_videos_per_page);
+    compute_stage_plan_for_strip(
+        mode,
+        rdp_inline,
+        pinned,
+        stage_page,
+        tiles,
+        audio_only_count,
+        stage_w,
+        stage_h,
+        max_videos_per_page,
+        DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+        DEFAULT_RIGHT_STRIP_WIDTH,
+    )
+}
+
+/// Computes the deterministic [`StagePlan`] for `mode`, `rdp_inline`, `pinned`, `stage_page`,
+/// `tiles`, `audio_only_count`, live `(stage_w, stage_h)` pixel dimensions, user-dragged strip
+/// sizes, and the configured `max_videos_per_page`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_stage_plan_for_strip(
+    mode: LayoutMode,
+    rdp_inline: bool,
+    pinned: &[u32],
+    stage_page: usize,
+    tiles: &[StageTileInput],
+    audio_only_count: usize,
+    stage_w: u32,
+    stage_h: u32,
+    max_videos_per_page: usize,
+    horizontal_strip_h: i32,
+    right_strip_w: i32,
+) -> StagePlan {
+    let page_size = page_size_for_mode_and_strip(
+        mode,
+        rdp_inline,
+        stage_w,
+        stage_h,
+        max_videos_per_page,
+        horizontal_strip_h,
+        right_strip_w,
+    );
     match mode {
         LayoutMode::Gallery => {
             let (clamped_page, total_pages) = if tiles.is_empty() && !rdp_inline {
@@ -282,10 +320,10 @@ mod tests {
             1440,
             16,
         );
-        assert_eq!(qhd.visible_strip_indices.len(), 11);
-        assert_eq!(qhd.total_pages, 2); // 19 strip tiles / 11 = 2 pages
+        assert_eq!(qhd.visible_strip_indices.len(), 12);
+        assert_eq!(qhd.total_pages, 2); // 19 strip tiles / 12 = 2 pages
 
-        // 1080px tall window in SideBySide mode fits 7 vertical strip tiles
+        // 1080px tall window in Strip Right (SideBySide) fits 8 vertical strip tiles (up to cap)
         let side = compute_stage_plan_for_size(
             LayoutMode::SideBySide,
             false,
@@ -297,7 +335,7 @@ mod tests {
             1080,
             9,
         );
-        assert_eq!(side.visible_strip_indices.len(), 7);
+        assert_eq!(side.visible_strip_indices.len(), 8);
 
         // Configurable Gallery cap (e.g., 16 streams/page) pages 20 tiles into 2 pages (16 + 4)
         let g16 = compute_stage_plan_for_size(

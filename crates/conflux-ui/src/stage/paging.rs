@@ -13,10 +13,36 @@ pub(crate) const MAX_VIDEOS_PER_PAGE: usize = 25;
 pub(crate) const GALLERY_AVATAR_PAGE_SIZE: usize = 16;
 /// Maximum remote filmstrip video tiles rendered per page in Speaker / TopStrip horizontal strips.
 pub(crate) const STRIP_PAGE_SIZE: usize = 6;
-/// Maximum remote filmstrip video tiles rendered per page in Side-by-Side vertical strip.
+/// Maximum remote filmstrip video tiles rendered per page in Strip Right vertical strip.
 pub(crate) const SIDE_STRIP_PAGE_SIZE: usize = 5;
 /// Single spotlight tile per page when browsing participants in Focus mode.
 pub(crate) const FOCUS_PAGE_SIZE: usize = 1;
+/// Default and bounds for draggable horizontal filmstrip height (Speaker & Top Strip).
+pub(crate) const DEFAULT_HORIZONTAL_STRIP_HEIGHT: i32 = 124;
+pub(crate) const MIN_HORIZONTAL_STRIP_HEIGHT: i32 = 96;
+pub(crate) const MAX_HORIZONTAL_STRIP_HEIGHT: i32 = 360;
+/// Default and bounds for draggable vertical filmstrip width (Strip Right).
+pub(crate) const DEFAULT_RIGHT_STRIP_WIDTH: i32 = 214;
+pub(crate) const MIN_RIGHT_STRIP_WIDTH: i32 = 160;
+pub(crate) const MAX_RIGHT_STRIP_WIDTH: i32 = 480;
+
+/// Computes the 16:9 tile `(width, height)` for a horizontal strip of `strip_h` pixels
+/// (anchored at `196×114` for the default `124 px` strip).
+pub(crate) fn horizontal_strip_tile_size(strip_h: i32) -> (i32, i32) {
+    let clamped = strip_h.clamp(MIN_HORIZONTAL_STRIP_HEIGHT, MAX_HORIZONTAL_STRIP_HEIGHT);
+    let tile_h = (clamped - 10).max(84);
+    let tile_w = ((tile_h * 196 + 57) / 114).max(148);
+    (tile_w, tile_h)
+}
+
+/// Computes the 16:9 tile `(width, height)` for a vertical right strip of `strip_w` pixels
+/// (anchored at `196×118` for the default `214 px` strip).
+pub(crate) fn vertical_strip_tile_size(strip_w: i32) -> (i32, i32) {
+    let clamped = strip_w.clamp(MIN_RIGHT_STRIP_WIDTH, MAX_RIGHT_STRIP_WIDTH);
+    let tile_w = (clamped - 18).max(142);
+    let tile_h = ((tile_w * 118 + 98) / 196).max(84);
+    (tile_w, tile_h)
+}
 
 /// Computes the balanced column count for `count` video tiles in Gallery mode (1×1 up to 5×5).
 pub(crate) fn gallery_grid_columns(count: usize) -> usize {
@@ -36,15 +62,38 @@ pub(crate) fn page_size_for_mode(mode: LayoutMode, rdp_inline: bool) -> usize {
     page_size_for_mode_and_size(mode, rdp_inline, 0, 0, GALLERY_PAGE_SIZE)
 }
 
-/// Computes the dynamic page capacity for remote video tiles under `mode`, adapted to the actual
-/// available `(stage_w, stage_h)` pixel dimensions and bounded by the user's configured
-/// `max_videos_per_page` (default 9, clamped `1..=25`).
+/// Computes the dynamic page capacity for remote video tiles under `mode` using default strip
+/// dimensions.
+#[allow(dead_code)]
 pub(crate) fn page_size_for_mode_and_size(
     mode: LayoutMode,
     rdp_inline: bool,
     stage_w: u32,
     stage_h: u32,
     max_videos_per_page: usize,
+) -> usize {
+    page_size_for_mode_and_strip(
+        mode,
+        rdp_inline,
+        stage_w,
+        stage_h,
+        max_videos_per_page,
+        DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+        DEFAULT_RIGHT_STRIP_WIDTH,
+    )
+}
+
+/// Computes the dynamic page capacity for remote video tiles under `mode`, adapted to the actual
+/// `(stage_w, stage_h)` pixel dimensions, user-dragged strip size (`horizontal_strip_h` /
+/// `right_strip_w`), and configured `max_videos_per_page` (default 9, clamped `1..=25`).
+pub(crate) fn page_size_for_mode_and_strip(
+    mode: LayoutMode,
+    rdp_inline: bool,
+    stage_w: u32,
+    stage_h: u32,
+    max_videos_per_page: usize,
+    horizontal_strip_h: i32,
+    right_strip_w: i32,
 ) -> usize {
     let max_v = max_videos_per_page.clamp(MIN_VIDEOS_PER_PAGE, MAX_VIDEOS_PER_PAGE);
     match mode {
@@ -59,31 +108,36 @@ pub(crate) fn page_size_for_mode_and_size(
             // Reserve 1 slot for the spotlight video when computing the strip cap so total
             // visible video streams on screen stay within `max_videos_per_page`.
             let strip_max = max_v.saturating_sub(1).max(1);
+            let (tile_w, _) = horizontal_strip_tile_size(horizontal_strip_h);
             if stage_w == 0 {
-                return STRIP_PAGE_SIZE.min(strip_max);
+                let default_w = horizontal_strip_tile_size(DEFAULT_HORIZONTAL_STRIP_HEIGHT).0;
+                let scaled = (STRIP_PAGE_SIZE * default_w as usize) / (tile_w as usize).max(1);
+                return scaled.clamp(1, strip_max);
             }
-            // Horizontal strip tiles are 196px wide with 10px spacing; reserve ~128px for outer
-            // margins + compact pager (`◀ 1 / 3 ▶`).
-            const TILE_W: u32 = 196;
+            // Horizontal strip tiles scale in 16:9 with 10px spacing; pager lives in the bottom
+            // action bar so only outer stage margins (~28px) are overhead.
+            let tile_w = tile_w as u32;
             const GAP: u32 = 10;
-            const OVERHEAD: u32 = 128;
+            const OVERHEAD: u32 = 28;
             let avail = stage_w.saturating_sub(OVERHEAD);
-            let fit = ((avail + GAP) / (TILE_W + GAP)) as usize;
-            fit.clamp(2.min(strip_max), strip_max)
+            let fit = ((avail + GAP) / (tile_w + GAP)) as usize;
+            fit.clamp(1, strip_max)
         }
         LayoutMode::SideBySide => {
             let strip_max = max_v.saturating_sub(1).max(1);
+            let (_, tile_h) = vertical_strip_tile_size(right_strip_w);
             if stage_h == 0 {
-                return SIDE_STRIP_PAGE_SIZE.min(strip_max);
+                let default_h = vertical_strip_tile_size(DEFAULT_RIGHT_STRIP_WIDTH).1;
+                let scaled = (SIDE_STRIP_PAGE_SIZE * default_h as usize) / (tile_h as usize).max(1);
+                return scaled.clamp(1, strip_max);
             }
-            // Vertical strip tiles are 118px tall with 6px spacing; reserve ~116px for bottom
-            // dock clearance + compact pager + margins.
-            const TILE_H: u32 = 118;
+            // Vertical right strip tiles scale in 16:9 with 6px spacing; only outer margins (~24px).
+            let tile_h = tile_h as u32;
             const GAP: u32 = 6;
-            const OVERHEAD: u32 = 116;
+            const OVERHEAD: u32 = 24;
             let avail = stage_h.saturating_sub(OVERHEAD);
-            let fit = ((avail + GAP) / (TILE_H + GAP)) as usize;
-            fit.clamp(2.min(strip_max), strip_max)
+            let fit = ((avail + GAP) / (tile_h + GAP)) as usize;
+            fit.clamp(1, strip_max)
         }
         LayoutMode::Focus => FOCUS_PAGE_SIZE,
     }
@@ -222,7 +276,51 @@ mod tests {
         );
         assert_eq!(
             page_size_for_mode_and_size(LayoutMode::Speaker, false, 2560, 1440, 16),
-            11
+            12
         );
+        // Enlarging the horizontal strip (Speaker / Top Strip) scales 16:9 tiles up and reduces
+        // the number of visible streams per page.
+        let default_h_cap = page_size_for_mode_and_strip(
+            LayoutMode::Speaker,
+            false,
+            1280,
+            720,
+            9,
+            DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+            DEFAULT_RIGHT_STRIP_WIDTH,
+        );
+        let large_h_cap = page_size_for_mode_and_strip(
+            LayoutMode::Speaker,
+            false,
+            1280,
+            720,
+            9,
+            260,
+            DEFAULT_RIGHT_STRIP_WIDTH,
+        );
+        assert!(large_h_cap < default_h_cap);
+        assert!(large_h_cap >= 1);
+
+        // Enlarging Strip Right (SideBySide) scales 16:9 vertical tiles up and reduces visible count.
+        let default_r_cap = page_size_for_mode_and_strip(
+            LayoutMode::SideBySide,
+            false,
+            1280,
+            720,
+            9,
+            DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+            DEFAULT_RIGHT_STRIP_WIDTH,
+        );
+        let large_r_cap = page_size_for_mode_and_strip(
+            LayoutMode::SideBySide,
+            false,
+            1280,
+            720,
+            9,
+            DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+            400,
+        );
+        assert!(large_r_cap < default_r_cap);
+        assert!(large_r_cap >= 1);
     }
 }

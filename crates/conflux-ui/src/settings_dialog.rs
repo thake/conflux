@@ -55,7 +55,7 @@ pub(crate) struct SettingsDialog {
     pub(crate) test_speaker_btn: Button,
     pub(crate) test_video_btn: Button,
     pub(crate) test_video_preview: gtk4::Picture,
-    pub(crate) presenter_companion_check: CheckButton,
+    pub(crate) share_start_mode_dropdown: DropDown,
     pub(crate) share_screen_audio_check: CheckButton,
     pub(crate) simulcast_check: CheckButton,
     pub(crate) max_videos_per_page_spin: SpinButton,
@@ -581,16 +581,31 @@ impl SettingsDialog {
         video_page.append(&Separator::new(Orientation::Horizontal));
         video_page.append(&make_group_heading(&tr("settings.section_sharing")));
 
-        let presenter_companion_check = CheckButton::with_label(&tr("settings.presenter_on_share"));
-        presenter_companion_check.set_active(loaded_settings.presenter_window_on_share);
-        presenter_companion_check
-            .set_tooltip_text(Some(&tr("settings.presenter_on_share_tooltip")));
+        let share_start_lbl = Label::builder()
+            .label(tr("settings.share_start_mode"))
+            .xalign(0.0)
+            .build();
+        let share_start_options = [
+            tr("settings.share_start_auto"),
+            tr("settings.share_start_full"),
+            tr("settings.share_start_minimal"),
+        ];
+        let share_start_refs: Vec<&str> = share_start_options.iter().map(String::as_str).collect();
+        let share_start_mode_dropdown = DropDown::from_strings(&share_start_refs);
+        let share_start_idx = match loaded_settings.share_start_mode.as_str() {
+            "full_window" => 1,
+            "minimal" => 2,
+            _ => 0,
+        };
+        share_start_mode_dropdown.set_selected(share_start_idx);
+        share_start_mode_dropdown.set_tooltip_text(Some(&tr("settings.share_start_mode_tooltip")));
 
         let share_screen_audio_check = CheckButton::with_label(&tr("settings.share_screen_audio"));
         share_screen_audio_check.set_active(loaded_settings.share_screen_audio);
         share_screen_audio_check.set_tooltip_text(Some(&tr("settings.share_screen_audio_tooltip")));
 
-        video_page.append(&presenter_companion_check);
+        video_page.append(&share_start_lbl);
+        video_page.append(&share_start_mode_dropdown);
         video_page.append(&share_screen_audio_check);
 
         // ============================================================
@@ -890,7 +905,7 @@ impl SettingsDialog {
             test_speaker_btn,
             test_video_btn,
             test_video_preview,
-            presenter_companion_check,
+            share_start_mode_dropdown,
             share_screen_audio_check,
             simulcast_check,
             max_videos_per_page_spin,

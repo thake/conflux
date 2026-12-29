@@ -128,7 +128,7 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
     if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
         return;
     }
-    let (popout_to_close, pw_to_hide, should_restore_main) = {
+    let (popout_to_close, pw_to_hide, should_restore_main, restored_layout) = {
         let mut m = ctx.media.borrow_mut();
         m.rdp_active = false;
         m.rdp_resolution = None;
@@ -143,15 +143,27 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
         }
         clear_vbss_state(&mut m, &ctx.rt);
         let should_restore = m.take_restore_main_window();
-        if m.layout_mode == LayoutMode::SideBySide {
+        let restored = if let Some(prev) = m.layout_before_auto_screenshare.take() {
+            m.layout_mode = prev;
+            m.stage_page = 0;
+            Some(prev)
+        } else if m.layout_mode == LayoutMode::SideBySide {
             m.layout_mode = LayoutMode::Gallery;
-        }
+            m.stage_page = 0;
+            Some(LayoutMode::Gallery)
+        } else {
+            None
+        };
         (
             m.popout_window.take(),
             m.presenter_window.clone(),
             should_restore,
+            restored,
         )
     };
+    if let Some(prev) = restored_layout {
+        ctx.sync_layout_radio(prev);
+    }
     if should_restore_main {
         ctx.window.set_visible(true);
         ctx.window.present();
@@ -534,6 +546,10 @@ pub(crate) fn handle_vbss_media_ready(
                         m.rdp_active = true;
                         m.stage_is_whiteboard = false;
                         if !m.screen_popped_out {
+                            let prev_layout = m.layout_mode;
+                            if prev_layout != LayoutMode::SideBySide {
+                                m.layout_before_auto_screenshare.get_or_insert(prev_layout);
+                            }
                             m.layout_mode = LayoutMode::SideBySide;
                         }
                         m.screen_popped_out

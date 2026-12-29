@@ -124,6 +124,9 @@ pub struct UserSettings {
     pub breakout_default_rooms: u32,
     pub breakout_default_minutes: u32,
     pub presenter_window_on_share: bool,
+    /// Configurable window behavior when starting screen share: `"auto"` (Full Window on
+    /// 2nd monitor, Minimal Mode on single monitor), `"full_window"`, or `"minimal"`.
+    pub share_start_mode: String,
     pub share_screen_audio: bool,
     pub language: String,
     pub appearance: String,
@@ -164,6 +167,7 @@ impl Default for UserSettings {
             breakout_default_rooms: 15,
             breakout_default_minutes: 15,
             presenter_window_on_share: true,
+            share_start_mode: "auto".to_string(),
             share_screen_audio: true,
             language: "auto".to_string(),
             appearance: "dark".to_string(),
@@ -220,6 +224,12 @@ impl UserSettings {
         match serde_json::from_str::<Self>(&raw) {
             Ok(mut settings) => {
                 settings.max_videos_per_page = settings.max_videos_per_page.clamp(1, 25);
+                if !matches!(
+                    settings.share_start_mode.as_str(),
+                    "auto" | "full_window" | "minimal"
+                ) {
+                    settings.share_start_mode = "auto".to_string();
+                }
                 settings
             }
             Err(e) => {

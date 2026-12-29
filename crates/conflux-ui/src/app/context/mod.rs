@@ -839,4 +839,18 @@ impl AppContext {
             self.meeting.reactions_grid.append(&row);
         }
     }
+
+    /// Programmatically syncs the View menu layout radio button without persisting
+    /// `settings.default_layout` or closing unrelated popovers.
+    pub(crate) fn sync_layout_radio(&self, mode: LayoutMode) {
+        self.programmatic_layout.set(true);
+        match mode {
+            LayoutMode::Gallery => self.header.gallery_mode_btn.set_active(true),
+            LayoutMode::Speaker => self.header.speaker_mode_btn.set_active(true),
+            LayoutMode::TopStrip => self.header.top_strip_btn.set_active(true),
+            LayoutMode::SideBySide => self.header.side_by_side_btn.set_active(true),
+            LayoutMode::Focus => self.header.focus_mode_btn.set_active(true),
+        }
+        self.programmatic_layout.set(false);
+    }
 }
