@@ -801,7 +801,9 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
                 Some(Arc::clone(&m.background_effect)),
             ) {
                 Ok(v) => {
-                    let paintable = v.sink_element().property::<gdk::Paintable>("paintable");
+                    let paintable = crate::video_paintable::coalesce_video_paintable(
+                        v.sink_element().property::<gdk::Paintable>("paintable"),
+                    );
                     prejoin_pic.set_paintable(Some(&paintable));
                     match v.start() {
                         Ok(()) => {

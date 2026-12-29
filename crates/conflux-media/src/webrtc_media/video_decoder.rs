@@ -64,6 +64,7 @@ impl WebRtcVideoDecoderTile {
             .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
         let sink = gst::ElementFactory::make("gtk4paintablesink")
             .property("sync", false)
+            .property("enable-last-sample", false)
             .build()
             .map_err(|_| MediaError::MissingElement("gtk4paintablesink".into()))?;
 

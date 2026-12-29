@@ -44,6 +44,7 @@ pub(crate) mod state;
 pub(crate) mod test_harness;
 pub(crate) mod theme;
 pub(crate) mod ui_helpers;
+pub(crate) mod video_paintable;
 
 /// Sets the `--ux-filter` substring without mutating process environment variables.
 #[cfg(any(debug_assertions, feature = "test-harness"))]

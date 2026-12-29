@@ -125,7 +125,9 @@ pub(crate) fn handle_devices_changed(ctx: &AppContext, snapshot: DeviceSnapshot)
                     Some(Arc::clone(&m.background_effect)),
                 ) {
                     Ok(v) => {
-                        let paintable = v.sink_element().property::<gdk::Paintable>("paintable");
+                        let paintable = crate::video_paintable::coalesce_video_paintable(
+                            v.sink_element().property::<gdk::Paintable>("paintable"),
+                        );
                         ctx.prejoin.prejoin_picture.set_paintable(Some(&paintable));
                         if v.start().is_ok() {
                             ctx.prejoin.prejoin_placeholder.set_visible(false);

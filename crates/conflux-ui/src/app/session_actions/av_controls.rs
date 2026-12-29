@@ -231,7 +231,9 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                             vtx.set_sfu_subscribed_mask(Arc::clone(mask));
                         }
                         if let Some(sink) = vtx.preview_sink_element() {
-                            let paintable = sink.property::<gdk::Paintable>("paintable");
+                            let paintable = crate::video_paintable::coalesce_video_paintable(
+                                sink.property::<gdk::Paintable>("paintable"),
+                            );
                             local_preview_picture.set_paintable(Some(&paintable));
                             local_preview_frame.set_visible(m.should_show_floating_self_pip());
                         }
@@ -357,7 +359,9 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                 ) {
                     Ok(tx) => {
                         if let Some(sink) = tx.preview_sink_element() {
-                            let paintable = sink.property::<gdk::Paintable>("paintable");
+                            let paintable = crate::video_paintable::coalesce_video_paintable(
+                                sink.property::<gdk::Paintable>("paintable"),
+                            );
                             local_preview_picture.set_paintable(Some(&paintable));
                             local_preview_frame.set_visible(m.should_show_floating_self_pip());
                         }
@@ -429,7 +433,9 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                 Some(Arc::clone(&m.background_effect)),
             ) {
                 Ok(vp) => {
-                    let paintable = vp.sink_element().property::<gdk::Paintable>("paintable");
+                    let paintable = crate::video_paintable::coalesce_video_paintable(
+                        vp.sink_element().property::<gdk::Paintable>("paintable"),
+                    );
                     local_preview_picture.set_paintable(Some(&paintable));
                     if let Err(e) = vp.start() {
                         error!(error = %e, "Failed to start webcam");
@@ -524,7 +530,9 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
             }
             match VideoPipeline::new(VideoSource::TestPattern) {
                 Ok(vp) => {
-                    let paintable = vp.sink_element().property::<gdk::Paintable>("paintable");
+                    let paintable = crate::video_paintable::coalesce_video_paintable(
+                        vp.sink_element().property::<gdk::Paintable>("paintable"),
+                    );
                     test_vid_prev.set_paintable(Some(&paintable));
                     if let Err(e) = vp.start() {
                         error!(error = %e, "Failed to start Settings test video preview");

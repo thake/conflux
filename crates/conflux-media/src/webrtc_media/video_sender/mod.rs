@@ -354,6 +354,7 @@ impl WebRtcVideoSender {
             && let Some(ref tee) = tee_opt
             && let Ok(gtk_sink) = gst::ElementFactory::make("gtk4paintablesink")
                 .property("sync", false)
+                .property("enable-last-sample", false)
                 .build()
             && let Ok(q_prev) = gst::ElementFactory::make("queue")
                 .property_from_str("leaky", "downstream")

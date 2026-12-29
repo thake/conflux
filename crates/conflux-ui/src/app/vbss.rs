@@ -536,7 +536,9 @@ pub(crate) fn handle_vbss_media_ready(
         AppSharingRole::Viewer => {
             match SrtpVideoReceiver::new(&cfg, i32::from(payload_type), false) {
                 Ok(rx) => {
-                    let paintable = rx.sink_element().property::<gdk::Paintable>("paintable");
+                    let paintable = crate::video_paintable::coalesce_video_paintable(
+                        rx.sink_element().property::<gdk::Paintable>("paintable"),
+                    );
                     if let Err(e) = rx.start() {
                         error!(error = %e, "Failed to start VbSS screen-share receiver");
                         if let Some(h) = vsr_task {

@@ -170,7 +170,9 @@ pub(crate) fn hot_switch_camera_device(
                     vtx.set_sfu_subscribed_mask(std::sync::Arc::clone(mask));
                 }
                 if let Some(sink) = vtx.preview_sink_element() {
-                    let paintable = sink.property::<gdk::Paintable>("paintable");
+                    let paintable = crate::video_paintable::coalesce_video_paintable(
+                        sink.property::<gdk::Paintable>("paintable"),
+                    );
                     local_preview_picture.set_paintable(Some(&paintable));
                     crate::meeting_view::sync_docked_self_paintable(m, Some(&paintable));
                     local_preview_frame.set_visible(m.should_show_floating_self_pip());
@@ -222,7 +224,9 @@ pub(crate) fn hot_switch_camera_device(
     ) {
         Ok(tx) => {
             if let Some(sink) = tx.preview_sink_element() {
-                let paintable = sink.property::<gdk::Paintable>("paintable");
+                let paintable = crate::video_paintable::coalesce_video_paintable(
+                    sink.property::<gdk::Paintable>("paintable"),
+                );
                 local_preview_picture.set_paintable(Some(&paintable));
                 crate::meeting_view::sync_docked_self_paintable(m, Some(&paintable));
                 local_preview_frame.set_visible(m.should_show_floating_self_pip());

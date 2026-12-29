@@ -106,7 +106,9 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                                 .and_then(|g| g.get(&stream.ssrc).cloned())
                         })
                         .unwrap_or_else(|| format!("Participant {tile_idx}"));
-                    let paintable = stream.sink.property::<gdk::Paintable>("paintable");
+                    let paintable = crate::video_paintable::coalesce_video_paintable(
+                        stream.sink.property::<gdk::Paintable>("paintable"),
+                    );
                     let is_share = crate::state::is_screen_share_tile(stream.ssrc, &label);
                     m.remote_tiles.push(RemoteTileData {
                         ssrc: stream.ssrc,
@@ -200,7 +202,9 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             }
             let (changed, switched_to_speaker) = {
                 let mut m = media.borrow_mut();
-                let paintable = stream.sink.property::<gdk::Paintable>("paintable");
+                let paintable = crate::video_paintable::coalesce_video_paintable(
+                    stream.sink.property::<gdk::Paintable>("paintable"),
+                );
                 if let Some(existing) = m.remote_tiles.iter_mut().find(|t| {
                     t.ssrc == stream.ssrc || (mid.is_some() && t.mid.as_deref() == mid.as_deref())
                 }) {
