@@ -4,11 +4,17 @@
 //! - [`SegmentationQuality::UltraRvm`]: optional user-downloaded Robust Video Matting MobileNetV3 (`512×288`,
 //!   14.3 MB, GPL-3.0, NEVER bundled in repo/binary; stored in `$XDG_CACHE_HOME/conflux/models/` with strict
 //!   SHA-256 verification and 4 recurrent ConvGRU temporal hidden states + foreground color decontamination).
+//!
+//! All three tiers run neural-network inference on the **Vulkan GPU via `tract-wgpu`** (using FP16 when the GPU
+//! supports `shader-f16`, falling back to FP32) whenever hardware acceleration is enabled and a hardware Vulkan
+//! adapter is present, with automatic CPU `tract-onnx` fallback when `--no-hw-accel` is active.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use tracing::{info, warn};
 use tract_onnx::prelude::*;
+use tract_onnx::tract_core::runtime::runtime_for_name;
+use tract_onnx::tract_core::transform::get_transform;
 use tract_onnx::tract_hir::infer::Factoid;
 
 const FAST_MODEL_BYTES: &[u8] = include_bytes!("../../assets/selfie_segmentation_landscape.onnx");
@@ -36,12 +42,12 @@ pub const RVM_MODEL_EXPECTED_BYTES: u64 = 14_972_000;
 /// User-selectable AI segmentation quality tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SegmentationQuality {
-    /// Bundled Apache-2.0 MediaPipe Landscape `256×144` (~5 ms CPU).
+    /// Bundled Apache-2.0 MediaPipe Landscape `256×144` (~3.5 ms GPU / ~15 ms CPU).
     Fast,
-    /// Bundled Apache-2.0 MediaPipe General `256×256` (~10 ms CPU, default).
+    /// Bundled Apache-2.0 MediaPipe General `256×256` (~3.5 ms GPU / ~26 ms CPU, default).
     #[default]
     Balanced,
-    /// Optional user-downloaded RVM MobileNetV3 `512×288` (GPL-3.0, recurrent temporal alpha matting).
+    /// Optional user-downloaded RVM MobileNetV3 `512×288` (GPL-3.0, ~18 ms FP16 GPU / ~165 ms CPU).
     UltraRvm,
 }
 
@@ -181,7 +187,6 @@ where
         let _ = std::fs::remove_file(&tmp);
         format!("failed to finalize model file: {e}")
     })?;
-    // Reset cached RVM loader so next frame picks up the newly installed model cleanly.
     invalidate_cached_rvm_model();
     info!(path = %dest.display(), bytes = received, "Installed verified RVM MobileNetV3 model");
     Ok(dest)
@@ -197,13 +202,95 @@ pub fn delete_rvm_model() -> Result<(), String> {
     Ok(())
 }
 
-type RunnableModel = Arc<TypedRunnableModel>;
+/// Compiled `tract-wgpu` GPU plan along with precision metadata.
+struct GpuPlan {
+    plan: Arc<dyn Runnable>,
+    is_f16: bool,
+    /// For RVM: whether input 5 (`downsample_ratio`) expects `f16` (vs `f32`).
+    dr_is_f16: bool,
+}
+
+/// Checks whether hardware Vulkan GPU inference should be used on the current frame.
+fn gpu_inference_allowed() -> bool {
+    crate::hwaccel::is_hw_accel_enabled()
+        && !crate::platform::fake_media_enabled()
+        && super::gpu::GpuEffectEngine::active_adapter_name().is_some()
+}
+
+/// Compiles a `TypedModel` into a `tract-wgpu` Vulkan GPU runnable plan, preferring FP16
+/// (`into_decluttered()` + `f32-to-f16`) whenever the adapter supports `shader-f16` (~5–10× faster).
+fn try_prepare_wgpu_plan(typed: &TypedModel, label: &str) -> Option<GpuPlan> {
+    if !gpu_inference_allowed() {
+        return None;
+    }
+    // Calling try_wgpu_context also ensures the `tract-wgpu` crate is linked and its
+    // `inventory`-registered `"wgpu"` runtime is available.
+    let ctx = match tract_wgpu::try_wgpu_context() {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(label, error = %e, "tract-wgpu context unavailable; using CPU inference");
+            return None;
+        }
+    };
+    let rt = runtime_for_name("wgpu").ok().flatten()?;
+
+    if ctx.shader_f16()
+        && let Ok(mut decluttered) = typed.clone().into_decluttered()
+        && let Ok(Some(tx)) = get_transform("f32-to-f16")
+        && tx.transform(&mut decluttered).is_ok()
+    {
+        let dr_is_f16 = decluttered.inputs.len() > 5
+            && decluttered
+                .input_fact(5)
+                .ok()
+                .is_some_and(|f| f.datum_type == f16::datum_type());
+        match rt.prepare(decluttered) {
+            Ok(plan) => {
+                info!(
+                    label,
+                    precision = "f16",
+                    "Compiled segmentation model for Vulkan GPU (tract-wgpu)"
+                );
+                return Some(GpuPlan {
+                    plan: Arc::from(plan),
+                    is_f16: true,
+                    dr_is_f16,
+                });
+            }
+            Err(e) => {
+                warn!(label, error = %e, "tract-wgpu FP16 prepare failed; retrying FP32");
+            }
+        }
+    }
+
+    match rt.prepare(typed.clone()) {
+        Ok(plan) => {
+            info!(
+                label,
+                precision = "f32",
+                "Compiled segmentation model for Vulkan GPU (tract-wgpu)"
+            );
+            Some(GpuPlan {
+                plan: Arc::from(plan),
+                is_f16: false,
+                dr_is_f16: false,
+            })
+        }
+        Err(e) => {
+            warn!(label, error = %e, "tract-wgpu FP32 prepare failed; using CPU inference");
+            None
+        }
+    }
+}
 
 pub(super) struct LoadedBinarySegModel {
-    plan: RunnableModel,
+    bytes: &'static [u8],
+    label: &'static str,
     is_nchw: bool,
     pub(super) model_w: usize,
     pub(super) model_h: usize,
+    gpu_plan: OnceLock<Option<GpuPlan>>,
+    cpu_plan: OnceLock<Option<Arc<TypedRunnableModel>>>,
 }
 
 static SHARED_FAST_MODEL: OnceLock<Option<Arc<LoadedBinarySegModel>>> = OnceLock::new();
@@ -212,22 +299,22 @@ static SHARED_BALANCED_MODEL: OnceLock<Option<Arc<LoadedBinarySegModel>>> = Once
 impl LoadedBinarySegModel {
     pub(super) fn shared_fast() -> Option<Arc<Self>> {
         SHARED_FAST_MODEL
-            .get_or_init(|| {
-                match Self::load_bytes(FAST_MODEL_BYTES, FAST_W, FAST_H, "Fast 256x144") {
+            .get_or_init(
+                || match Self::new(FAST_MODEL_BYTES, FAST_W, FAST_H, "Fast 256x144") {
                     Ok(m) => Some(Arc::new(m)),
                     Err(e) => {
                         warn!(error = %e, "Failed to load Fast 256x144 segmentation model");
                         None
                     }
-                }
-            })
+                },
+            )
             .clone()
     }
 
     pub(super) fn shared_balanced() -> Option<Arc<Self>> {
         SHARED_BALANCED_MODEL
             .get_or_init(|| {
-                match Self::load_bytes(
+                match Self::new(
                     BALANCED_MODEL_BYTES,
                     BALANCED_W,
                     BALANCED_H,
@@ -243,12 +330,45 @@ impl LoadedBinarySegModel {
             .clone()
     }
 
-    pub(super) fn load_bytes(
+    fn new(
+        bytes: &'static [u8],
+        model_w: usize,
+        model_h: usize,
+        label: &'static str,
+    ) -> Result<Self, String> {
+        let (typed, is_nchw) = Self::parse_typed(bytes, model_w, model_h)?;
+        let gpu_lock = OnceLock::new();
+        let cpu_lock = OnceLock::new();
+        if let Some(gpu) = try_prepare_wgpu_plan(&typed, label) {
+            let _ = gpu_lock.set(Some(gpu));
+        } else {
+            let cpu = typed
+                .into_optimized()
+                .map_err(|e| format!("onnx optimize failed: {e}"))?
+                .into_runnable()
+                .map_err(|e| format!("onnx runnable failed: {e}"))?;
+            info!(
+                label,
+                is_nchw, model_w, model_h, "Loaded MediaPipe Selfie Segmentation ONNX model (CPU)"
+            );
+            let _ = cpu_lock.set(Some(cpu));
+        }
+        Ok(Self {
+            bytes,
+            label,
+            is_nchw,
+            model_w,
+            model_h,
+            gpu_plan: gpu_lock,
+            cpu_plan: cpu_lock,
+        })
+    }
+
+    fn parse_typed(
         bytes: &[u8],
         model_w: usize,
         model_h: usize,
-        label: &str,
-    ) -> Result<Self, String> {
+    ) -> Result<(TypedModel, bool), String> {
         let mut reader = std::io::Cursor::new(bytes);
         let raw = tract_onnx::onnx()
             .with_ignore_value_info(true)
@@ -273,28 +393,43 @@ impl LoadedBinarySegModel {
             &[1, model_h, model_w, 3]
         };
 
-        let plan = raw
+        let typed = raw
             .with_input_fact(0, InferenceFact::dt_shape(f32::datum_type(), input_shape))
             .map_err(|e| format!("input fact failed: {e}"))?
-            .into_optimized()
-            .map_err(|e| format!("onnx optimize failed: {e}"))?
-            .into_runnable()
-            .map_err(|e| format!("onnx runnable failed: {e}"))?;
+            .into_typed()
+            .map_err(|e| format!("onnx typed failed: {e}"))?;
+        Ok((typed, is_nchw))
+    }
 
-        info!(
-            label,
-            is_nchw, model_w, model_h, "Loaded MediaPipe Selfie Segmentation ONNX model"
-        );
-        Ok(Self {
-            plan,
-            is_nchw,
-            model_w,
-            model_h,
-        })
+    fn ensure_gpu_plan(&self) -> Option<&GpuPlan> {
+        if !gpu_inference_allowed() {
+            return None;
+        }
+        self.gpu_plan
+            .get_or_init(|| {
+                Self::parse_typed(self.bytes, self.model_w, self.model_h)
+                    .ok()
+                    .and_then(|(typed, _)| try_prepare_wgpu_plan(&typed, self.label))
+            })
+            .as_ref()
+    }
+
+    fn ensure_cpu_plan(&self) -> Option<&Arc<TypedRunnableModel>> {
+        self.cpu_plan
+            .get_or_init(|| {
+                let (typed, _) = Self::parse_typed(self.bytes, self.model_w, self.model_h).ok()?;
+                let plan = typed.into_optimized().ok()?.into_runnable().ok()?;
+                info!(
+                    label = self.label,
+                    "Initialized CPU fallback plan for MediaPipe segmentation"
+                );
+                Some(plan)
+            })
+            .as_ref()
     }
 
     /// Runs segmentation on an RGBA frame (`width × height`) and writes the `model_w × model_h`
-    /// foreground probability mask (`0.0..=1.0`) into `mask_out`.
+    /// foreground probability mask (`0.0..=1.0`) into `mask_out`. Returns `(ok, used_gpu)`.
     pub(super) fn infer_mask(
         &self,
         rgba: &[u8],
@@ -302,12 +437,12 @@ impl LoadedBinarySegModel {
         height: usize,
         input: &mut Vec<f32>,
         mask_out: &mut Vec<f32>,
-    ) -> bool {
+    ) -> (bool, bool) {
         let mw = self.model_w;
         let mh = self.model_h;
         let plane = mw * mh;
         if width == 0 || height == 0 || rgba.len() < width * height * 4 {
-            return false;
+            return (false, false);
         }
         downsample_rgba_to_rgb_f32(rgba, width, height, mw, mh, self.is_nchw, input);
         mask_out.resize(plane, 0.0);
@@ -317,52 +452,96 @@ impl LoadedBinarySegModel {
         } else {
             &[1, mh, mw, 3]
         };
-        let Ok(tensor) = Tensor::from_shape(shape, &input[..3 * plane]) else {
-            return false;
+
+        let (outputs, used_gpu) = if let Some(gpu) = self.ensure_gpu_plan() {
+            let tensor_res = if gpu.is_f16 {
+                let f16_in: Vec<f16> = input[..3 * plane]
+                    .iter()
+                    .map(|&v| f16::from_f32(v))
+                    .collect();
+                Tensor::from_shape(shape, &f16_in)
+            } else {
+                Tensor::from_shape(shape, &input[..3 * plane])
+            };
+            match tensor_res.and_then(|t| gpu.plan.run(tvec!(t.into()))) {
+                Ok(out) => (out, true),
+                Err(_) => return (false, false),
+            }
+        } else if let Some(cpu) = self.ensure_cpu_plan() {
+            let Ok(tensor) = Tensor::from_shape(shape, &input[..3 * plane]) else {
+                return (false, false);
+            };
+            let Ok(out) = cpu.run(tvec!(tensor.into())) else {
+                return (false, false);
+            };
+            (out, false)
+        } else {
+            return (false, false);
         };
-        let Ok(outputs) = self.plan.run(tvec!(tensor.into())) else {
-            return false;
-        };
+
         let Some(out_tensor) = outputs.first() else {
-            return false;
+            return (false, used_gpu);
         };
-        let Ok(view) = out_tensor.to_plain_array_view::<f32>() else {
+        let ok = extract_binary_mask_tensor(out_tensor, plane, mask_out);
+        (ok, used_gpu)
+    }
+}
+
+fn extract_binary_mask_tensor(out_tensor: &TValue, plane: usize, mask_out: &mut [f32]) -> bool {
+    if out_tensor.datum_type() == f16::datum_type() {
+        let Ok(view) = out_tensor.to_plain_array_view::<f16>() else {
             return false;
         };
         let Some(slice) = view.as_slice() else {
             return false;
         };
+        return write_mask_from_iter(slice.len(), plane, mask_out, |i| slice[i].to_f32());
+    }
+    let Ok(view) = out_tensor.to_plain_array_view::<f32>() else {
+        return false;
+    };
+    let Some(slice) = view.as_slice() else {
+        return false;
+    };
+    write_mask_from_iter(slice.len(), plane, mask_out, |i| slice[i])
+}
 
-        if slice.len() == plane {
-            for (dst, &v) in mask_out.iter_mut().zip(slice.iter()) {
-                *dst = v.clamp(0.0, 1.0);
-            }
-            true
-        } else if slice.len() == plane * 2 {
-            for (i, dst) in mask_out.iter_mut().enumerate().take(plane) {
-                let bg = slice[i * 2];
-                let fg = slice[i * 2 + 1];
-                let prob = if (0.0..=1.0).contains(&fg) && (bg + fg - 1.0).abs() < 0.05 {
-                    fg
-                } else {
-                    let max_v = bg.max(fg);
-                    let ef = (fg - max_v).exp();
-                    let eb = (bg - max_v).exp();
-                    ef / (ef + eb)
-                };
-                *dst = prob.clamp(0.0, 1.0);
-            }
-            true
-        } else {
-            false
+fn write_mask_from_iter(
+    len: usize,
+    plane: usize,
+    mask_out: &mut [f32],
+    get: impl Fn(usize) -> f32,
+) -> bool {
+    if len == plane {
+        for (i, dst) in mask_out.iter_mut().enumerate().take(plane) {
+            *dst = get(i).clamp(0.0, 1.0);
         }
+        true
+    } else if len == plane * 2 {
+        for (i, dst) in mask_out.iter_mut().enumerate().take(plane) {
+            let bg = get(i * 2);
+            let fg = get(i * 2 + 1);
+            let prob = if (0.0..=1.0).contains(&fg) && (bg + fg - 1.0).abs() < 0.05 {
+                fg
+            } else {
+                let max_v = bg.max(fg);
+                let ef = (fg - max_v).exp();
+                let eb = (bg - max_v).exp();
+                ef / (ef + eb)
+            };
+            *dst = prob.clamp(0.0, 1.0);
+        }
+        true
+    } else {
+        false
     }
 }
 
 /// Shared runtime plan for the optional user-downloaded RVM MobileNetV3 model.
 struct LoadedRvmModel {
-    plan: RunnableModel,
     path: PathBuf,
+    gpu_plan: OnceLock<Option<GpuPlan>>,
+    cpu_plan: OnceLock<Option<Arc<TypedRunnableModel>>>,
 }
 
 static SHARED_RVM_MODEL: OnceLock<RwLock<Option<Arc<LoadedRvmModel>>>> = OnceLock::new();
@@ -378,51 +557,88 @@ fn invalidate_cached_rvm_model() {
 }
 
 impl LoadedRvmModel {
-    fn load_from_path(path: &Path) -> Result<Self, String> {
+    fn parse_typed(path: &Path) -> Result<TypedModel, String> {
         let raw = tract_onnx::onnx()
             .with_ignore_value_info(true)
             .model_for_path(path)
             .map_err(|e| format!("RVM onnx read failed: {e}"))?;
         let dr = Tensor::from_shape(&[1], &[RVM_DOWNSAMPLE_RATIO]).map_err(|e| e.to_string())?;
         // With downsample_ratio = 0.5 on 512x288 -> backbone 256x144 -> r1=128x72, r2=64x36, r3=32x18, r4=16x9
-        let plan = raw
-            .with_input_fact(
-                0,
-                InferenceFact::dt_shape(f32::datum_type(), [1, 3, RVM_H, RVM_W]),
-            )
-            .map_err(|e| format!("RVM in0: {e}"))?
-            .with_input_fact(
-                1,
-                InferenceFact::dt_shape(f32::datum_type(), [1, 16, RVM_H / 4, RVM_W / 4]),
-            )
-            .map_err(|e| format!("RVM in1: {e}"))?
-            .with_input_fact(
-                2,
-                InferenceFact::dt_shape(f32::datum_type(), [1, 20, RVM_H / 8, RVM_W / 8]),
-            )
-            .map_err(|e| format!("RVM in2: {e}"))?
-            .with_input_fact(
-                3,
-                InferenceFact::dt_shape(f32::datum_type(), [1, 40, RVM_H / 16, RVM_W / 16]),
-            )
-            .map_err(|e| format!("RVM in3: {e}"))?
-            .with_input_fact(
-                4,
-                InferenceFact::dt_shape(f32::datum_type(), [1, 64, RVM_H / 32, RVM_W / 32]),
-            )
-            .map_err(|e| format!("RVM in4: {e}"))?
-            .with_input_fact(5, InferenceFact::from(dr))
-            .map_err(|e| format!("RVM in5: {e}"))?
-            .into_optimized()
-            .map_err(|e| format!("RVM optimize failed: {e}"))?
-            .into_runnable()
-            .map_err(|e| format!("RVM runnable failed: {e}"))?;
+        raw.with_input_fact(
+            0,
+            InferenceFact::dt_shape(f32::datum_type(), [1, 3, RVM_H, RVM_W]),
+        )
+        .map_err(|e| format!("RVM in0: {e}"))?
+        .with_input_fact(
+            1,
+            InferenceFact::dt_shape(f32::datum_type(), [1, 16, RVM_H / 4, RVM_W / 4]),
+        )
+        .map_err(|e| format!("RVM in1: {e}"))?
+        .with_input_fact(
+            2,
+            InferenceFact::dt_shape(f32::datum_type(), [1, 20, RVM_H / 8, RVM_W / 8]),
+        )
+        .map_err(|e| format!("RVM in2: {e}"))?
+        .with_input_fact(
+            3,
+            InferenceFact::dt_shape(f32::datum_type(), [1, 40, RVM_H / 16, RVM_W / 16]),
+        )
+        .map_err(|e| format!("RVM in3: {e}"))?
+        .with_input_fact(
+            4,
+            InferenceFact::dt_shape(f32::datum_type(), [1, 64, RVM_H / 32, RVM_W / 32]),
+        )
+        .map_err(|e| format!("RVM in4: {e}"))?
+        .with_input_fact(5, InferenceFact::from(dr))
+        .map_err(|e| format!("RVM in5: {e}"))?
+        .into_typed()
+        .map_err(|e| format!("RVM typed failed: {e}"))
+    }
 
-        info!(path = %path.display(), RVM_W, RVM_H, "Loaded user-installed RVM MobileNetV3 ONNX model");
+    fn load_from_path(path: &Path) -> Result<Self, String> {
+        let typed = Self::parse_typed(path)?;
+        let gpu_lock = OnceLock::new();
+        let cpu_lock = OnceLock::new();
+        if let Some(gpu) = try_prepare_wgpu_plan(&typed, "Ultra RVM 512x288") {
+            let _ = gpu_lock.set(Some(gpu));
+        } else {
+            let cpu = typed
+                .into_optimized()
+                .map_err(|e| format!("RVM optimize failed: {e}"))?
+                .into_runnable()
+                .map_err(|e| format!("RVM runnable failed: {e}"))?;
+            info!(path = %path.display(), RVM_W, RVM_H, "Loaded user-installed RVM MobileNetV3 ONNX model (CPU)");
+            let _ = cpu_lock.set(Some(cpu));
+        }
         Ok(Self {
-            plan,
             path: path.to_path_buf(),
+            gpu_plan: gpu_lock,
+            cpu_plan: cpu_lock,
         })
+    }
+
+    fn ensure_gpu_plan(&self) -> Option<&GpuPlan> {
+        if !gpu_inference_allowed() {
+            return None;
+        }
+        self.gpu_plan
+            .get_or_init(|| {
+                Self::parse_typed(&self.path)
+                    .ok()
+                    .and_then(|typed| try_prepare_wgpu_plan(&typed, "Ultra RVM 512x288"))
+            })
+            .as_ref()
+    }
+
+    fn ensure_cpu_plan(&self) -> Option<&Arc<TypedRunnableModel>> {
+        self.cpu_plan
+            .get_or_init(|| {
+                let typed = Self::parse_typed(&self.path).ok()?;
+                let plan = typed.into_optimized().ok()?.into_runnable().ok()?;
+                info!(path = %self.path.display(), "Initialized CPU fallback plan for RVM MobileNetV3");
+                Some(plan)
+            })
+            .as_ref()
     }
 
     fn shared() -> Option<Arc<Self>> {
@@ -455,11 +671,13 @@ impl LoadedRvmModel {
 /// Per-pipeline recurrent state for Robust Video Matting (`r1..r4` ConvGRU hidden tensors).
 pub(super) struct RvmSession {
     model: Option<Arc<LoadedRvmModel>>,
+    state_is_f16: bool,
     r1: Tensor,
     r2: Tensor,
     r3: Tensor,
     r4: Tensor,
-    dr: Tensor,
+    dr_f32: Tensor,
+    dr_f16: Tensor,
     decontam_fg_rgba: Vec<u8>,
 }
 
@@ -467,25 +685,37 @@ impl RvmSession {
     pub(super) fn new() -> Self {
         Self {
             model: None,
-            r1: Self::zero_tensor(&[1, 16, RVM_H / 4, RVM_W / 4]),
-            r2: Self::zero_tensor(&[1, 20, RVM_H / 8, RVM_W / 8]),
-            r3: Self::zero_tensor(&[1, 40, RVM_H / 16, RVM_W / 16]),
-            r4: Self::zero_tensor(&[1, 64, RVM_H / 32, RVM_W / 32]),
-            dr: Tensor::from_shape(&[1], &[RVM_DOWNSAMPLE_RATIO]).expect("1-element f32 tensor"),
+            state_is_f16: false,
+            r1: Self::zero_tensor(&[1, 16, RVM_H / 4, RVM_W / 4], false),
+            r2: Self::zero_tensor(&[1, 20, RVM_H / 8, RVM_W / 8], false),
+            r3: Self::zero_tensor(&[1, 40, RVM_H / 16, RVM_W / 16], false),
+            r4: Self::zero_tensor(&[1, 64, RVM_H / 32, RVM_W / 32], false),
+            dr_f32: Tensor::from_shape(&[1], &[RVM_DOWNSAMPLE_RATIO]).expect("1-element f32"),
+            dr_f16: Tensor::from_shape(&[1], &[f16::from_f32(RVM_DOWNSAMPLE_RATIO)])
+                .expect("1-element f16"),
             decontam_fg_rgba: Vec::new(),
         }
     }
 
-    fn zero_tensor(shape: &[usize]) -> Tensor {
+    fn zero_tensor(shape: &[usize], is_f16: bool) -> Tensor {
         let len: usize = shape.iter().product();
-        Tensor::from_shape(shape, &vec![0.0f32; len]).expect("zero f32 tensor")
+        if is_f16 {
+            Tensor::from_shape(shape, &vec![f16::from_f32(0.0); len]).expect("zero f16 tensor")
+        } else {
+            Tensor::from_shape(shape, &vec![0.0f32; len]).expect("zero f32 tensor")
+        }
     }
 
     pub(super) fn reset_states(&mut self) {
-        self.r1 = Self::zero_tensor(&[1, 16, RVM_H / 4, RVM_W / 4]);
-        self.r2 = Self::zero_tensor(&[1, 20, RVM_H / 8, RVM_W / 8]);
-        self.r3 = Self::zero_tensor(&[1, 40, RVM_H / 16, RVM_W / 16]);
-        self.r4 = Self::zero_tensor(&[1, 64, RVM_H / 32, RVM_W / 32]);
+        self.reset_states_for_dtype(self.state_is_f16);
+    }
+
+    fn reset_states_for_dtype(&mut self, is_f16: bool) {
+        self.state_is_f16 = is_f16;
+        self.r1 = Self::zero_tensor(&[1, 16, RVM_H / 4, RVM_W / 4], is_f16);
+        self.r2 = Self::zero_tensor(&[1, 20, RVM_H / 8, RVM_W / 8], is_f16);
+        self.r3 = Self::zero_tensor(&[1, 40, RVM_H / 16, RVM_W / 16], is_f16);
+        self.r4 = Self::zero_tensor(&[1, 64, RVM_H / 32, RVM_W / 32], is_f16);
         self.decontam_fg_rgba = Vec::new();
     }
 
@@ -498,40 +728,83 @@ impl RvmSession {
     }
 
     /// Runs one recurrent RVM frame at `512×288`, updating `r1..r4` in place and writing
-    /// the continuous alpha matte `pha` into `mask_out` + foreground RGB into `decontam_fg_rgba`.
+    /// the continuous alpha matte `pha` into `mask_out` + optional foreground RGB into
+    /// `decontam_fg_rgba`. Returns `(ok, used_gpu)`.
     pub(super) fn infer_frame(
         &mut self,
         rgba: &[u8],
         width: usize,
         height: usize,
+        need_decontam_fg: bool,
         input: &mut Vec<f32>,
         mask_out: &mut Vec<f32>,
-    ) -> bool {
+    ) -> (bool, bool) {
         if self.model.is_none() {
             self.model = LoadedRvmModel::shared();
         }
-        let Some(ref model) = self.model else {
-            return false;
+        let Some(model) = self.model.clone() else {
+            return (false, false);
         };
         let plane = RVM_W * RVM_H;
         downsample_rgba_to_rgb_f32(rgba, width, height, RVM_W, RVM_H, true, input);
-        let Ok(src) = Tensor::from_shape(&[1, 3, RVM_H, RVM_W], &input[..3 * plane]) else {
-            return false;
+
+        let (mut outputs, used_gpu) = if let Some(gpu) = model.ensure_gpu_plan() {
+            if self.state_is_f16 != gpu.is_f16 {
+                self.reset_states_for_dtype(gpu.is_f16);
+            }
+            let src_res = if gpu.is_f16 {
+                let f16_in: Vec<f16> = input[..3 * plane]
+                    .iter()
+                    .map(|&v| f16::from_f32(v))
+                    .collect();
+                Tensor::from_shape(&[1, 3, RVM_H, RVM_W], &f16_in)
+            } else {
+                Tensor::from_shape(&[1, 3, RVM_H, RVM_W], &input[..3 * plane])
+            };
+            let Ok(src) = src_res else {
+                return (false, false);
+            };
+            let dr = if gpu.dr_is_f16 {
+                self.dr_f16.clone()
+            } else {
+                self.dr_f32.clone()
+            };
+            let Ok(out) = gpu.plan.run(tvec!(
+                src.into(),
+                self.r1.clone().into(),
+                self.r2.clone().into(),
+                self.r3.clone().into(),
+                self.r4.clone().into(),
+                dr.into(),
+            )) else {
+                return (false, false);
+            };
+            (out, true)
+        } else if let Some(cpu) = model.ensure_cpu_plan() {
+            if self.state_is_f16 {
+                self.reset_states_for_dtype(false);
+            }
+            let Ok(src) = Tensor::from_shape(&[1, 3, RVM_H, RVM_W], &input[..3 * plane]) else {
+                return (false, false);
+            };
+            let Ok(out) = cpu.run(tvec!(
+                src.into(),
+                self.r1.clone().into(),
+                self.r2.clone().into(),
+                self.r3.clone().into(),
+                self.r4.clone().into(),
+                self.dr_f32.clone().into(),
+            )) else {
+                return (false, false);
+            };
+            (out, false)
+        } else {
+            return (false, false);
         };
-        let Ok(mut outputs) = model.plan.run(tvec!(
-            src.into(),
-            self.r1.clone().into(),
-            self.r2.clone().into(),
-            self.r3.clone().into(),
-            self.r4.clone().into(),
-            self.dr.clone().into(),
-        )) else {
-            return false;
-        };
+
         if outputs.len() < 6 {
-            return false;
+            return (false, used_gpu);
         }
-        // Extract recurrent hidden states for the next frame
         self.r4 = outputs.pop().unwrap().into_tensor();
         self.r3 = outputs.pop().unwrap().into_tensor();
         self.r2 = outputs.pop().unwrap().into_tensor();
@@ -539,36 +812,71 @@ impl RvmSession {
         let pha_tv = outputs.pop().unwrap();
         let fgr_tv = outputs.pop().unwrap();
 
-        let Ok(pha_view) = pha_tv.to_plain_array_view::<f32>() else {
-            return false;
-        };
-        let Some(pha) = pha_view.as_slice() else {
-            return false;
-        };
-        if pha.len() < plane {
-            return false;
-        }
         mask_out.resize(plane, 0.0);
-        for (dst, &v) in mask_out.iter_mut().zip(pha.iter()) {
-            *dst = v.clamp(0.0, 1.0);
-        }
-
-        // Pack decontaminated foreground RGB [1, 3, H, W] -> RGBA u8 for hair/edge color purity
-        if let Ok(fgr_view) = fgr_tv.to_plain_array_view::<f32>()
-            && let Some(fgr) = fgr_view.as_slice()
-            && fgr.len() >= 3 * plane
-        {
-            self.decontam_fg_rgba.resize(plane * 4, 255);
-            for i in 0..plane {
-                let c = i * 4;
-                self.decontam_fg_rgba[c] = (fgr[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                self.decontam_fg_rgba[c + 1] = (fgr[plane + i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                self.decontam_fg_rgba[c + 2] =
-                    (fgr[2 * plane + i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                self.decontam_fg_rgba[c + 3] = 255;
+        if pha_tv.datum_type() == f16::datum_type() {
+            let Ok(pha_view) = pha_tv.to_plain_array_view::<f16>() else {
+                return (false, used_gpu);
+            };
+            let Some(pha) = pha_view.as_slice() else {
+                return (false, used_gpu);
+            };
+            if pha.len() < plane {
+                return (false, used_gpu);
+            }
+            for (dst, &v) in mask_out.iter_mut().zip(pha.iter()) {
+                *dst = v.to_f32().clamp(0.0, 1.0);
+            }
+        } else {
+            let Ok(pha_view) = pha_tv.to_plain_array_view::<f32>() else {
+                return (false, used_gpu);
+            };
+            let Some(pha) = pha_view.as_slice() else {
+                return (false, used_gpu);
+            };
+            if pha.len() < plane {
+                return (false, used_gpu);
+            }
+            for (dst, &v) in mask_out.iter_mut().zip(pha.iter()) {
+                *dst = v.clamp(0.0, 1.0);
             }
         }
-        true
+
+        if need_decontam_fg {
+            pack_decontam_fg(&fgr_tv, plane, &mut self.decontam_fg_rgba);
+        } else {
+            self.decontam_fg_rgba.clear();
+        }
+        (true, used_gpu)
+    }
+}
+
+fn pack_decontam_fg(fgr_tv: &TValue, plane: usize, dst: &mut Vec<u8>) {
+    if fgr_tv.datum_type() == f16::datum_type() {
+        if let Ok(view) = fgr_tv.to_plain_array_view::<f16>()
+            && let Some(fgr) = view.as_slice()
+            && fgr.len() >= 3 * plane
+        {
+            dst.resize(plane * 4, 255);
+            for i in 0..plane {
+                let c = i * 4;
+                dst[c] = (fgr[i].to_f32().clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                dst[c + 1] = (fgr[plane + i].to_f32().clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                dst[c + 2] = (fgr[2 * plane + i].to_f32().clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                dst[c + 3] = 255;
+            }
+        }
+    } else if let Ok(view) = fgr_tv.to_plain_array_view::<f32>()
+        && let Some(fgr) = view.as_slice()
+        && fgr.len() >= 3 * plane
+    {
+        dst.resize(plane * 4, 255);
+        for i in 0..plane {
+            let c = i * 4;
+            dst[c] = (fgr[i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            dst[c + 1] = (fgr[plane + i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            dst[c + 2] = (fgr[2 * plane + i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            dst[c + 3] = 255;
+        }
     }
 }
 

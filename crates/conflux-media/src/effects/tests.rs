@@ -63,7 +63,11 @@ fn segments_real_portrait_and_applies_blur_and_virtual_background() {
     ] {
         let mut input_buf = Vec::new();
         let mut mask = Vec::new();
-        assert!(model.infer_mask(&original, w, h, &mut input_buf, &mut mask));
+        assert!(
+            model
+                .infer_mask(&original, w, h, &mut input_buf, &mut mask)
+                .0
+        );
         let center_score = mask[(mh / 2) * mw + (mw / 2)];
         let corner_score = mask[2 * mw + 2];
         assert!(
@@ -444,18 +448,27 @@ fn wgpu_vulkan_gpu_and_cpu_fallback_both_produce_clean_blur_and_vbg() {
     );
     assert_ne!(vbg_gpu, original);
     eprintln!(
-        "[gpu-test] adapter={:?} is_using_gpu={}",
+        "[gpu-test] adapter={:?} is_using_gpu={} is_inference_using_gpu={}",
         active_effects_gpu_adapter_name(),
-        proc_gpu.is_using_gpu()
+        proc_gpu.is_using_gpu(),
+        proc_gpu.is_inference_using_gpu(),
     );
+    if active_effects_gpu_adapter_name().is_some() {
+        assert!(proc_gpu.is_using_gpu());
+        assert!(proc_gpu.is_inference_using_gpu());
+    }
 
-    // 2. With --no-hw-accel disabled -> MUST drop GPU and run CPU fallback cleanly
+    // 2. With --no-hw-accel disabled -> MUST drop GPU (both shaders & inference) and run CPU fallback cleanly
     crate::hwaccel::set_hw_accel_enabled(false);
     let mut blur_cpu = original.clone();
     proc_gpu.process_rgba_in_place(&mut blur_cpu, w, h, &BackgroundEffect::StrongBlur);
     assert!(
         !proc_gpu.is_using_gpu(),
-        "GPU must disable when hw_accel is off"
+        "GPU shaders must disable when hw_accel is off"
+    );
+    assert!(
+        !proc_gpu.is_inference_using_gpu(),
+        "GPU inference must disable when hw_accel is off"
     );
     assert_ne!(blur_cpu, original);
     crate::hwaccel::set_hw_accel_enabled(true);

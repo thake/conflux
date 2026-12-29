@@ -180,6 +180,7 @@ struct GpuBuffers {
     height: usize,
     mask_w: usize,
     mask_h: usize,
+    last_bg_version: Option<u64>,
     params_buf: wgpu::Buffer,
     src_buf: wgpu::Buffer,
     coarse_mask_buf: wgpu::Buffer,
@@ -213,6 +214,7 @@ pub(super) struct GpuFrameRequest<'a> {
     pub(super) sigma_color: f32,
     pub(super) blur_radius: Option<u32>,
     pub(super) replacement_bg_rgba: Option<&'a [u8]>,
+    pub(super) bg_version: u64,
 }
 
 impl GpuEffectEngine {
@@ -343,6 +345,7 @@ impl GpuEffectEngine {
             height,
             mask_w,
             mask_h,
+            last_bg_version: None,
             params_buf,
             src_buf,
             coarse_mask_buf,
@@ -370,7 +373,7 @@ impl GpuEffectEngine {
             return false;
         }
         self.ensure_buffers(req.width, req.height, req.mask_w, req.mask_h);
-        let Some(bufs) = self.bufs.as_ref() else {
+        let Some(bufs) = self.bufs.as_mut() else {
             return false;
         };
 
@@ -402,8 +405,13 @@ impl GpuEffectEngine {
         );
         if let Some(bg) = req.replacement_bg_rgba
             && bg.len() >= frame_bytes
+            && bufs.last_bg_version != Some(req.bg_version)
         {
             q.write_buffer(&bufs.bg_buf, 0, &bg[..frame_bytes]);
+            bufs.last_bg_version = Some(req.bg_version);
+        } else if req.blur_radius.is_some() {
+            // Blur pass overwrites bg_buf on GPU, so invalidate static BG cache.
+            bufs.last_bg_version = None;
         }
         if has_decontam && let Some(dfg) = req.decontam_fg_rgba {
             q.write_buffer(&bufs.decontam_buf, 0, &dfg[..req.mask_w * req.mask_h * 4]);

@@ -213,8 +213,10 @@ pub struct BackgroundProcessor {
     rvm_session: RvmSession,
     quality_override: Option<SegmentationQuality>,
     last_active_quality: Option<SegmentationQuality>,
+    last_inference_used_gpu: bool,
     gpu_engine: Option<GpuEffectEngine>,
     gpu_probed: bool,
+    bg_version: u64,
     start_instant: std::time::Instant,
     input_buf: Vec<f32>,
     prev_mask: Vec<f32>,
@@ -261,8 +263,10 @@ impl BackgroundProcessor {
             rvm_session: RvmSession::new(),
             quality_override: None,
             last_active_quality: None,
+            last_inference_used_gpu: false,
             gpu_engine: None,
             gpu_probed: false,
+            bg_version: 0,
             start_instant: std::time::Instant::now(),
             input_buf: Vec::new(),
             prev_mask: Vec::new(),
@@ -293,6 +297,11 @@ impl BackgroundProcessor {
     /// Returns `true` if the `wgpu`/Vulkan GPU compute backend is active on this processor.
     pub fn is_using_gpu(&self) -> bool {
         self.gpu_engine.is_some() && crate::hwaccel::is_hw_accel_enabled()
+    }
+
+    /// Returns `true` if the last AI segmentation inference executed on the Vulkan GPU (`tract-wgpu`).
+    pub fn is_inference_using_gpu(&self) -> bool {
+        self.last_inference_used_gpu && crate::hwaccel::is_hw_accel_enabled()
     }
 
     /// Returns `true` if any per-frame scratch buffers or cached backgrounds are currently allocated.
@@ -378,6 +387,7 @@ impl BackgroundProcessor {
         width: usize,
         height: usize,
         requested: SegmentationQuality,
+        need_decontam_fg: bool,
     ) -> Option<(usize, usize, bool)> {
         let mut curr = std::mem::take(&mut self.curr_mask);
         let res = match requested {
@@ -385,22 +395,29 @@ impl BackgroundProcessor {
                 if self.last_active_quality != Some(SegmentationQuality::UltraRvm) {
                     self.rvm_session.reset_states();
                 }
-                if self
-                    .rvm_session
-                    .infer_frame(rgba, width, height, &mut self.input_buf, &mut curr)
-                {
+                let (rvm_ok, rvm_gpu) = self.rvm_session.infer_frame(
+                    rgba,
+                    width,
+                    height,
+                    need_decontam_fg,
+                    &mut self.input_buf,
+                    &mut curr,
+                );
+                if rvm_ok {
                     self.last_active_quality = Some(SegmentationQuality::UltraRvm);
+                    self.last_inference_used_gpu = rvm_gpu;
                     Some((RVM_W, RVM_H, true))
                 } else {
                     // Graceful fallback to bundled Balanced 256x256 if RVM isn't installed yet
                     if self.balanced_model.is_none() {
                         self.balanced_model = LoadedBinarySegModel::shared_balanced();
                     }
-                    let ok = self.balanced_model.as_ref().is_some_and(|m| {
+                    let (ok, gpu) = self.balanced_model.as_ref().map_or((false, false), |m| {
                         m.infer_mask(rgba, width, height, &mut self.input_buf, &mut curr)
                     });
                     if ok {
                         self.last_active_quality = Some(SegmentationQuality::Balanced);
+                        self.last_inference_used_gpu = gpu;
                         Some((BALANCED_W, BALANCED_H, false))
                     } else {
                         None
@@ -411,11 +428,12 @@ impl BackgroundProcessor {
                 if self.balanced_model.is_none() {
                     self.balanced_model = LoadedBinarySegModel::shared_balanced();
                 }
-                let ok = self.balanced_model.as_ref().is_some_and(|m| {
+                let (ok, gpu) = self.balanced_model.as_ref().map_or((false, false), |m| {
                     m.infer_mask(rgba, width, height, &mut self.input_buf, &mut curr)
                 });
                 if ok {
                     self.last_active_quality = Some(SegmentationQuality::Balanced);
+                    self.last_inference_used_gpu = gpu;
                     Some((BALANCED_W, BALANCED_H, false))
                 } else {
                     None
@@ -425,11 +443,12 @@ impl BackgroundProcessor {
                 if self.fast_model.is_none() {
                     self.fast_model = LoadedBinarySegModel::shared_fast();
                 }
-                let ok = self.fast_model.as_ref().is_some_and(|m| {
+                let (ok, gpu) = self.fast_model.as_ref().map_or((false, false), |m| {
                     m.infer_mask(rgba, width, height, &mut self.input_buf, &mut curr)
                 });
                 if ok {
                     self.last_active_quality = Some(SegmentationQuality::Fast);
+                    self.last_inference_used_gpu = gpu;
                     Some((FAST_W, FAST_H, false))
                 } else {
                     None
@@ -463,11 +482,15 @@ impl BackgroundProcessor {
             self.video_player = None;
         }
 
+        let is_blur = matches!(
+            effect,
+            BackgroundEffect::SoftBlur | BackgroundEffect::StrongBlur
+        );
         let requested_quality = self
             .quality_override
             .unwrap_or_else(global_segmentation_quality);
         let Some((mask_w, mask_h, is_rvm)) =
-            self.run_segmentation(rgba, width, height, requested_quality)
+            self.run_segmentation(rgba, width, height, requested_quality, !is_blur)
         else {
             return;
         };
@@ -494,10 +517,6 @@ impl BackgroundProcessor {
             }
         }
 
-        let is_blur = matches!(
-            effect,
-            BackgroundEffect::SoftBlur | BackgroundEffect::StrongBlur
-        );
         let blur_radius_opt = match effect {
             BackgroundEffect::StrongBlur => Some(((18 * width) / 640).clamp(8, 30)),
             BackgroundEffect::SoftBlur => Some(((9 * width) / 640).clamp(4, 16)),
@@ -509,6 +528,7 @@ impl BackgroundProcessor {
             BackgroundEffect::Preset(BackgroundPreset::AnimatedAurora) => {
                 let t = self.start_instant.elapsed().as_secs_f32();
                 render_animated_aurora_rgba(&mut self.anim_bg_buf, width, height, t);
+                self.bg_version = self.bg_version.wrapping_add(1);
                 true
             }
             BackgroundEffect::Preset(BackgroundPreset::AnimatedStudio) => {
@@ -523,13 +543,22 @@ impl BackgroundProcessor {
                     false
                 };
                 self.anim_bg_buf = anim;
+                if ok {
+                    self.bg_version = self.bg_version.wrapping_add(1);
+                }
                 ok
             }
             BackgroundEffect::Preset(preset) => {
                 self.ensure_preset_bg(*preset, width, height).is_some()
             }
             BackgroundEffect::Image(path) => self.ensure_bg_image(path, width, height).is_some(),
-            BackgroundEffect::Video(path) => self.ensure_video_frame(path, width, height),
+            BackgroundEffect::Video(path) => {
+                let ok = self.ensure_video_frame(path, width, height);
+                if ok {
+                    self.bg_version = self.bg_version.wrapping_add(1);
+                }
+                ok
+            }
             BackgroundEffect::SoftBlur | BackgroundEffect::StrongBlur | BackgroundEffect::Off => {
                 false
             }
@@ -586,6 +615,7 @@ impl BackgroundProcessor {
                 sigma_color: if is_blur { 0.14 } else { 0.10 },
                 blur_radius: blur_radius_opt.map(|r| r as u32),
                 replacement_bg_rgba: replacement_slice,
+                bg_version: self.bg_version,
             };
             let mask_capture = if cfg!(test) {
                 Some(&mut self.full_mask)
@@ -729,6 +759,7 @@ impl BackgroundProcessor {
                 height,
                 rgba,
             });
+            self.bg_version = self.bg_version.wrapping_add(1);
         }
         self.cached_bg.as_ref().map(|c| c.rgba.as_slice())
     }
@@ -756,6 +787,7 @@ impl BackgroundProcessor {
                         height,
                         rgba,
                     });
+                    self.bg_version = self.bg_version.wrapping_add(1);
                 }
                 Err(e) => {
                     warn!(path = %path.display(), error = %e, "Failed to load custom virtual background image");
