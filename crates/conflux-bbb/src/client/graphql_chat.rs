@@ -78,6 +78,26 @@ fn reduce_user_reactions(data: &Value, s: &mut SharedBbbState, events: &mut Vec<
     }
 }
 
+fn chronological_indices(msgs: &[Value]) -> Vec<usize> {
+    let mut idxs: Vec<usize> = (0..msgs.len()).collect();
+    if msgs.len() > 1 {
+        let first_ts = msgs
+            .first()
+            .and_then(|m| m.get("createdAt"))
+            .and_then(Value::as_str);
+        let last_ts = msgs
+            .last()
+            .and_then(|m| m.get("createdAt"))
+            .and_then(Value::as_str);
+        if let (Some(f), Some(l)) = (first_ts, last_ts)
+            && f > l
+        {
+            idxs.reverse();
+        }
+    }
+    idxs
+}
+
 fn reduce_public_chat(
     data: &Value,
     s: &mut SharedBbbState,
@@ -89,7 +109,8 @@ fn reduce_public_chat(
     };
     let self_uid = s.self_user_id.clone();
     let mut latest_seen_ts: Option<String> = None;
-    for m in msgs {
+    for idx in chronological_indices(msgs) {
+        let m = &msgs[idx];
         let Some(mid) = m.get("messageId").and_then(Value::as_str) else {
             continue;
         };
@@ -210,7 +231,8 @@ fn reduce_private_chat_messages(
     let self_uid = s.self_user_id.clone();
     let self_name = s.self_display_name.clone();
     let mut latest_seen: Option<(String, String)> = None;
-    for m in msgs {
+    for idx in chronological_indices(msgs) {
+        let m = &msgs[idx];
         let Some(mid) = m.get("messageId").and_then(Value::as_str) else {
             continue;
         };

@@ -154,6 +154,21 @@ pub(crate) fn rebuild_stage(
         })
     };
 
+    // Mount compact stage pagination (`◀ 1 / 3 ▶`) permanently in the bottom-right corner
+    // of the action-button row (never auto-hidden).
+    let pager_slot = media.borrow().stage_pager_slot.clone();
+    if let Some(slot) = pager_slot {
+        while let Some(child) = slot.first_child() {
+            slot.remove(&child);
+        }
+        if let Some(pager) = make_pager(true) {
+            slot.append(&pager);
+            slot.set_visible(true);
+        } else {
+            slot.set_visible(false);
+        }
+    }
+
     let make_tile =
         |t: &RemoteTileData, is_pinned: bool, strip_size: Option<(i32, i32)>| -> Overlay {
             let is_speaking = is_speaking_name(&t.label);
@@ -414,9 +429,6 @@ pub(crate) fn rebuild_stage(
                 .valign(gtk4::Align::Center)
                 .build();
             row.append(&scroller);
-            if has_video_tiles && let Some(pager) = make_pager(true) {
-                row.append(&pager);
-            }
             Some(row)
         };
 
@@ -479,27 +491,15 @@ pub(crate) fn rebuild_stage(
                         _ => 4,
                     };
                     vbox.append(&build_uniform_grid(items, cols));
-                    if let Some(pager) = make_pager(false) {
-                        pager.set_margin_bottom(66);
-                        vbox.append(&pager);
-                    }
                 } else {
                     let cols = paging::gallery_grid_columns(video_items.len()) as i32;
                     vbox.append(&build_uniform_grid(video_items, cols));
-                    let has_pager = plan.total_pages > 1;
-                    if let Some(pager) = make_pager(false) {
-                        if audio_only_names.is_empty() {
-                            pager.set_margin_bottom(66);
-                        }
-                        vbox.append(&pager);
-                    }
                     if !audio_only_names.is_empty() {
                         const MAX_VISIBLE_CHIPS: usize = 5;
                         let chip_row = GtkBox::builder()
                             .orientation(Orientation::Horizontal)
                             .spacing(8)
                             .halign(gtk4::Align::Start)
-                            .margin_bottom(if has_pager { 66 } else { 52 })
                             .build();
                         for name in audio_only_names.iter().take(MAX_VISIBLE_CHIPS) {
                             chip_row.append(&make_compact_audio_chip(
@@ -594,9 +594,6 @@ pub(crate) fn rebuild_stage(
                     }
                     if let Some(strip) = strip_opt {
                         vbox.append(&strip);
-                    }
-                    if has_strip {
-                        vbox.set_margin_bottom(72);
                     }
                     position_self_pip(local_preview_frame, mode, has_strip);
                 }
@@ -701,9 +698,6 @@ pub(crate) fn rebuild_stage(
                         .width_request(214)
                         .build();
                     side_col.append(&scroll);
-                    if let Some(pager) = make_pager(true) {
-                        side_col.append(&pager);
-                    }
                     let split = Paned::builder()
                         .orientation(Orientation::Horizontal)
                         .hexpand(true)
@@ -738,10 +732,6 @@ pub(crate) fn rebuild_stage(
                     .vexpand(true)
                     .build();
                 vbox.append(&main_widget);
-                if let Some(pager) = make_pager(false) {
-                    pager.set_margin_bottom(66);
-                    vbox.append(&pager);
-                }
                 stage_container.append(&vbox);
             } else if !audio_only_names.is_empty() {
                 let spot_idx = audio_only_names
@@ -772,10 +762,6 @@ pub(crate) fn rebuild_stage(
                     is_hand_raised_name(spot_name),
                     reaction_for_name(spot_name),
                 ));
-                if let Some(pager) = make_pager(false) {
-                    pager.set_margin_bottom(66);
-                    vbox.append(&pager);
-                }
                 stage_container.append(&vbox);
             } else {
                 stage_container.append(&empty_placeholder());

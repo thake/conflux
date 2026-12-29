@@ -517,23 +517,22 @@ pub(super) fn position_self_pip(pip: &Overlay, mode: LayoutMode, has_strip: bool
             pip.set_valign(gtk4::Align::End);
             pip.set_margin_start(0);
             pip.set_margin_end(16);
-            pip.set_margin_bottom(216);
+            pip.set_margin_bottom(148);
         }
         LayoutMode::SideBySide if has_strip => {
-            // Place PiP at bottom-left above the floating dock so it never obscures the dock or right strip
+            // Place PiP at bottom-left so it never obscures the right filmstrip
             pip.set_halign(gtk4::Align::Start);
             pip.set_valign(gtk4::Align::End);
             pip.set_margin_start(16);
             pip.set_margin_end(0);
-            pip.set_margin_bottom(72);
+            pip.set_margin_bottom(14);
         }
         _ => {
-            // Sit cleanly above the bottom-center floating dock
             pip.set_halign(gtk4::Align::End);
             pip.set_valign(gtk4::Align::End);
             pip.set_margin_start(0);
             pip.set_margin_end(16);
-            pip.set_margin_bottom(72);
+            pip.set_margin_bottom(14);
         }
     }
 }

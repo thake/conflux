@@ -325,8 +325,8 @@ pub(super) async fn handle_graphql_frame(
                     ),
                     (
                         "chatMessages",
-                        "subscription chatMessages($limit: Int!, $offset: Int!) { chat_message_public(limit: $limit, offset: $offset, order_by: [{createdAt: asc}]) { messageId message messageType messageMetadata senderId senderName createdAt user { userId name } } }",
-                        json!({ "limit": 50, "offset": 0 }),
+                        "subscription chatMessages($limit: Int!, $offset: Int!) { chat_message_public(limit: $limit, offset: $offset, order_by: [{createdAt: desc}]) { messageId message messageType messageMetadata senderId senderName createdAt user { userId name } } }",
+                        json!({ "limit": 200, "offset": 0 }),
                     ),
                     (
                         "PrivateChatsSubscription",
@@ -335,7 +335,7 @@ pub(super) async fn handle_graphql_frame(
                     ),
                     (
                         "PrivateChatMessagesSubscription",
-                        "subscription PrivateChatMessagesSubscription { chat_message_private(limit: 100, order_by: [{createdAt: asc}]) { messageId chatId message senderId senderName createdAt user { userId name } } }",
+                        "subscription PrivateChatMessagesSubscription { chat_message_private(limit: 200, order_by: [{createdAt: desc}]) { messageId chatId message senderId senderName createdAt user { userId name } } }",
                         json!({}),
                     ),
                     (

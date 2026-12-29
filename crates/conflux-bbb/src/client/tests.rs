@@ -397,6 +397,86 @@ async fn reaction_snapshot_suppresses_history_preserves_first_live_and_private_c
             .map(|(cid, _)| cid.as_str()),
         Some("PRIVATE-CHAT-42")
     );
+
+    // 5. Descending-ordered chat windows (as returned by `order_by: [{createdAt: desc}]`) must
+    //    emit messages in ascending chronological order and still deliver newly prepended messages
+    //    even in long-running rooms with >50 total messages.
+    let desc_window = wrap(json!({
+        "chat_message_public": [
+            {
+                "messageId": "pub-2",
+                "senderId": "w_live",
+                "senderName": "Live Peer",
+                "message": "newer message",
+                "createdAt": "2026-12-27T10:02:00.000Z"
+            },
+            {
+                "messageId": "pub-1",
+                "senderId": "w_live",
+                "senderName": "Live Peer",
+                "message": "older message",
+                "createdAt": "2026-12-27T10:01:30.000Z"
+            }
+        ]
+    }));
+    handle_graphql_frame(
+        &desc_window,
+        &events_tx,
+        &shared,
+        &pending,
+        &http,
+        origin,
+        &mut out,
+    )
+    .await;
+    let desc_update = wrap(json!({
+        "chat_message_public": [
+            {
+                "messageId": "pub-3",
+                "senderId": "w_live",
+                "senderName": "Live Peer",
+                "message": "screen share",
+                "createdAt": "2026-12-27T10:03:00.000Z"
+            },
+            {
+                "messageId": "pub-2",
+                "senderId": "w_live",
+                "senderName": "Live Peer",
+                "message": "newer message",
+                "createdAt": "2026-12-27T10:02:00.000Z"
+            }
+        ]
+    }));
+    handle_graphql_frame(
+        &desc_update,
+        &events_tx,
+        &shared,
+        &pending,
+        &http,
+        origin,
+        &mut out,
+    )
+    .await;
+
+    let mut pub_texts = Vec::new();
+    while let Ok(ev) = events_rx.try_recv() {
+        if let BbbEvent::ChatReceived(msg) = ev
+            && msg.recipient_id.is_none()
+        {
+            pub_texts.push(msg.text);
+        }
+    }
+    assert_eq!(
+        pub_texts,
+        vec!["older message", "newer message", "screen share"]
+    );
+    assert_eq!(
+        shared.read().await.pending_chat_last_seen.as_ref(),
+        Some(&(
+            "MAIN-PUBLIC-GROUP-CHAT".to_string(),
+            "2026-12-27T10:03:00.000Z".to_string()
+        ))
+    );
 }
 
 #[tokio::test]

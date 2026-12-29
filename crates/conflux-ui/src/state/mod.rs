@@ -263,6 +263,8 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_simulcast_rids: Vec<String>,
     pub(crate) last_viewport_reports: HashMap<String, (u32, u32, bool, u32)>,
     pub(crate) last_stage_page_capacity: usize,
+    /// Persistent slot in the bottom action-button row where stage pagination renders.
+    pub(crate) stage_pager_slot: Option<gtk4::Box>,
     pub(crate) webrtc_audio_rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) webrtc_speaker_muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) webrtc_speaker_dev_tx: Option<tokio::sync::watch::Sender<Option<String>>>,
@@ -438,6 +440,7 @@ impl MediaState {
             webrtc_simulcast_rids: Vec::new(),
             last_viewport_reports: HashMap::new(),
             last_stage_page_capacity: 0,
+            stage_pager_slot: None,
             webrtc_audio_rx_packets: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             webrtc_speaker_muted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             webrtc_speaker_dev_tx: None,

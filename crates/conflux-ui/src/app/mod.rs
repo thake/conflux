@@ -155,7 +155,7 @@ pub fn build_ui(
     stack.add_named(&lobby.root, Some("lobby"));
 
     // --- 3. Active Meeting Screen ---
-    let meeting = MeetingView::new(&header.hide_self_check, &header.fullscreen_check, &stack);
+    let meeting = MeetingView::new(&header.hide_self_check);
     stack.add_named(&meeting.root, Some("meeting"));
     stack.set_visible_child_name("join");
     header_bar.pack_start(&meeting.presenter_dock_btn);
@@ -195,6 +195,7 @@ pub fn build_ui(
         initial_bg_effect,
         initial_audio_dsp,
     )));
+    media.borrow_mut().stage_pager_slot = Some(meeting.stage_pager_slot.clone());
 
     {
         let main_w: gtk4::Window = window.clone().upcast();

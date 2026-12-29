@@ -1,14 +1,11 @@
 use crate::i18n::tr;
 use crate::theme::{DockStyle, make_dock_button};
-use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Box as GtkBox, Button, CheckButton, ContentFit, EmojiChooser, Entry, EventControllerMotion,
-    Label, ListBox, MenuButton, Orientation, Overflow, Overlay, Paned, Picture, ScrolledWindow,
-    Separator, Stack, StackTransitionType, TextBuffer, TextView, WrapMode,
+    Box as GtkBox, Button, CenterBox, CheckButton, ContentFit, EmojiChooser, Entry,
+    EventControllerMotion, Label, ListBox, MenuButton, Orientation, Overflow, Overlay, Paned,
+    Picture, ScrolledWindow, Separator, Stack, StackTransitionType, TextBuffer, TextView, WrapMode,
 };
-use std::cell::RefCell;
-use std::rc::Rc;
 
 mod drawer;
 
@@ -91,6 +88,7 @@ pub(crate) struct MeetingView {
     pub(crate) poll_status_label: Label,
     pub(crate) poll_options_box: GtkBox,
     pub(crate) controls_wrap: GtkBox,
+    pub(crate) stage_pager_slot: GtkBox,
     pub(crate) mic_btn: Button,
     pub(crate) speaker_btn: Button,
     pub(crate) cam_btn: Button,
@@ -105,11 +103,7 @@ pub(crate) struct MeetingView {
 }
 
 impl MeetingView {
-    pub(crate) fn new(
-        hide_self_check: &CheckButton,
-        fullscreen_check: &CheckButton,
-        stack: &Stack,
-    ) -> Self {
+    pub(crate) fn new(hide_self_check: &CheckButton) -> Self {
         let meeting_root = GtkBox::builder()
             .orientation(Orientation::Vertical)
             .spacing(0)
@@ -436,7 +430,15 @@ impl MeetingView {
         stage_overlay.add_overlay(&reaction_toast_label);
         stage_overlay.add_overlay(&whiteboard_draw_bar);
         stage_overlay.add_overlay(&diagnostics_hud);
-        paned.set_start_child(Some(&stage_overlay));
+
+        let stage_col = GtkBox::builder()
+            .orientation(Orientation::Vertical)
+            .spacing(0)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        stage_col.append(&stage_overlay);
+        paned.set_start_child(Some(&stage_col));
 
         let drawer = drawer::build_sidebar_drawer();
         paned.set_end_child(Some(&drawer.sidebar));
@@ -493,12 +495,27 @@ impl MeetingView {
         let poll_status_label = drawer.poll_status_label;
         let poll_options_box = drawer.poll_options_box;
 
-        // Floating Icon-First Control Dock (overlaid at bottom-center of the dark stage)
+        // Always-visible bottom control row (centered action buttons + bottom-right pagination)
         let controls_wrap = GtkBox::builder()
             .orientation(Orientation::Horizontal)
-            .halign(gtk4::Align::Center)
-            .valign(gtk4::Align::End)
-            .margin_bottom(14)
+            .hexpand(true)
+            .halign(gtk4::Align::Fill)
+            .valign(gtk4::Align::Center)
+            .vexpand(false)
+            .margin_top(2)
+            .margin_bottom(6)
+            .margin_start(10)
+            .margin_end(10)
+            .build();
+        let controls_row = CenterBox::builder()
+            .hexpand(true)
+            .valign(gtk4::Align::Center)
+            .build();
+        let stage_pager_slot = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .halign(gtk4::Align::End)
+            .valign(gtk4::Align::Center)
+            .visible(false)
             .build();
         let controls = GtkBox::builder()
             .orientation(Orientation::Horizontal)
@@ -695,114 +712,10 @@ impl MeetingView {
         controls.append(&more_btn);
         controls.append(&Separator::new(Orientation::Vertical));
         controls.append(&leave_btn);
-        controls_wrap.append(&controls);
-        stage_overlay.add_overlay(&controls_wrap);
-
-        // Auto-hide the floating dock after 4s of pointer inactivity on the stage (reappears on move)
-        {
-            let dock_hovered = Rc::new(RefCell::new(false));
-            let more_open = Rc::new(RefCell::new(false));
-            let reactions_open = Rc::new(RefCell::new(false));
-            let last_motion = Rc::new(RefCell::new(std::time::Instant::now()));
-
-            {
-                let mo_show = Rc::clone(&more_open);
-                more_popover.connect_show(move |_| *mo_show.borrow_mut() = true);
-                let mo_close = Rc::clone(&more_open);
-                let lm_close = Rc::clone(&last_motion);
-                more_popover.connect_closed(move |_| {
-                    *mo_close.borrow_mut() = false;
-                    *lm_close.borrow_mut() = std::time::Instant::now();
-                });
-            }
-            {
-                let ro_show = Rc::clone(&reactions_open);
-                reactions_popover.connect_show(move |_| *ro_show.borrow_mut() = true);
-                let ro_close = Rc::clone(&reactions_open);
-                let lm_close = Rc::clone(&last_motion);
-                reactions_popover.connect_closed(move |_| {
-                    *ro_close.borrow_mut() = false;
-                    *lm_close.borrow_mut() = std::time::Instant::now();
-                });
-            }
-
-            let dock_motion = EventControllerMotion::new();
-            let h_enter = Rc::clone(&dock_hovered);
-            dock_motion.connect_enter(move |_, _, _| *h_enter.borrow_mut() = true);
-            let h_leave = Rc::clone(&dock_hovered);
-            let lm_leave = Rc::clone(&last_motion);
-            dock_motion.connect_leave(move |_| {
-                *h_leave.borrow_mut() = false;
-                *lm_leave.borrow_mut() = std::time::Instant::now();
-            });
-            controls_wrap.add_controller(dock_motion);
-
-            let stage_motion = EventControllerMotion::new();
-            let lm_move = Rc::clone(&last_motion);
-            let dock_show = controls_wrap.clone();
-            let fs_check_ref = fullscreen_check.clone();
-            let stage_ov_weak = stage_overlay.downgrade();
-            stage_motion.connect_motion(move |_, _, y| {
-                *lm_move.borrow_mut() = std::time::Instant::now();
-                if !fs_check_ref.is_active() {
-                    dock_show.set_visible(true);
-                } else if let Some(ov) = stage_ov_weak.upgrade() {
-                    // In Fullscreen mode, reveal the dock whenever the pointer approaches the bottom strip.
-                    let h = ov.height() as f64;
-                    if h <= 0.0 || y >= (h - 140.0).max(0.0) {
-                        dock_show.set_visible(true);
-                    }
-                }
-            });
-            stage_overlay.add_controller(stage_motion);
-
-            {
-                let lm_vis = Rc::clone(&last_motion);
-                controls_wrap.connect_visible_notify(move |w| {
-                    if w.property::<bool>("visible") {
-                        *lm_vis.borrow_mut() = std::time::Instant::now();
-                    }
-                });
-            }
-
-            {
-                let lm_stack = Rc::clone(&last_motion);
-                let h_stack = Rc::clone(&dock_hovered);
-                let dock_stack = controls_wrap.downgrade();
-                stack.connect_visible_child_name_notify(move |s| {
-                    if s.visible_child_name().as_deref() == Some("meeting") {
-                        *lm_stack.borrow_mut() = std::time::Instant::now();
-                        *h_stack.borrow_mut() = false;
-                        if let Some(dock) = dock_stack.upgrade() {
-                            dock.set_visible(true);
-                        }
-                    }
-                });
-            }
-
-            let dock_timer = controls_wrap.downgrade();
-            let h_timer = Rc::clone(&dock_hovered);
-            let mo_timer = Rc::clone(&more_open);
-            let ro_timer = Rc::clone(&reactions_open);
-            let lm_timer = Rc::clone(&last_motion);
-            let stack_timer = stack.downgrade();
-            glib::timeout_add_seconds_local(1, move || {
-                let (Some(dock_timer), Some(stack_timer)) =
-                    (dock_timer.upgrade(), stack_timer.upgrade())
-                else {
-                    return glib::ControlFlow::Break;
-                };
-                if stack_timer.visible_child_name().as_deref() == Some("meeting")
-                    && !*h_timer.borrow()
-                    && !*mo_timer.borrow()
-                    && !*ro_timer.borrow()
-                    && lm_timer.borrow().elapsed().as_secs() >= 4
-                {
-                    dock_timer.set_visible(false);
-                }
-                glib::ControlFlow::Continue
-            });
-        }
+        controls_row.set_center_widget(Some(&controls));
+        controls_row.set_end_widget(Some(&stage_pager_slot));
+        controls_wrap.append(&controls_row);
+        stage_col.append(&controls_wrap);
 
         meeting_root.append(&paned);
 
@@ -885,6 +798,7 @@ impl MeetingView {
             poll_status_label,
             poll_options_box,
             controls_wrap,
+            stage_pager_slot,
             mic_btn,
             speaker_btn,
             cam_btn,

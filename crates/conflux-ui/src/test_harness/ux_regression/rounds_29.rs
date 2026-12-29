@@ -522,32 +522,12 @@ pub(super) async fn run_rounds_29(
         }
 
         let mut mode_errors = Vec::new();
-        for (mode, expected_p0_label, expected_p1_label) in [
-            (
-                crate::state::LayoutMode::Gallery,
-                "Participant 01",
-                "Participant 10",
-            ),
-            (
-                crate::state::LayoutMode::Speaker,
-                "Participant 02",
-                "Participant 08",
-            ),
-            (
-                crate::state::LayoutMode::TopStrip,
-                "Participant 02",
-                "Participant 08",
-            ),
-            (
-                crate::state::LayoutMode::SideBySide,
-                "Participant 02",
-                "Participant 07",
-            ),
-            (
-                crate::state::LayoutMode::Focus,
-                "Participant 01",
-                "Participant 02",
-            ),
+        for mode in [
+            crate::state::LayoutMode::Gallery,
+            crate::state::LayoutMode::Speaker,
+            crate::state::LayoutMode::TopStrip,
+            crate::state::LayoutMode::SideBySide,
+            crate::state::LayoutMode::Focus,
         ] {
             {
                 let mut m = media_u.borrow_mut();
@@ -564,18 +544,35 @@ pub(super) async fn run_rounds_29(
                 &h.layout_btn,
             );
             tick().await;
+            let page_cap = media_u.borrow().last_stage_page_capacity.max(1);
+            let (expected_p0_label, expected_p1_label) = match mode {
+                crate::state::LayoutMode::Gallery => (
+                    "Participant 01".to_string(),
+                    format!("Participant {:02}", 1 + page_cap),
+                ),
+                crate::state::LayoutMode::Speaker
+                | crate::state::LayoutMode::TopStrip
+                | crate::state::LayoutMode::SideBySide => (
+                    "Participant 02".to_string(),
+                    format!("Participant {:02}", 2 + page_cap),
+                ),
+                crate::state::LayoutMode::Focus => {
+                    ("Participant 01".to_string(), "Participant 02".to_string())
+                }
+            };
             let mut p0_labels = Vec::new();
             collect_all_labels(h.stage_container.upcast_ref(), &mut p0_labels);
-            let p0_ok = p0_labels.iter().any(|l| l == expected_p0_label)
-                && !p0_labels.iter().any(|l| l == expected_p1_label);
-            let next_btn = find_pager_next_btn(h.stage_container.upcast_ref());
+            let p0_ok = p0_labels.iter().any(|l| l == &expected_p0_label)
+                && !p0_labels.iter().any(|l| l == &expected_p1_label);
+            let next_btn = find_pager_next_btn(h.controls_wrap.upcast_ref());
+            let dock_visible = h.controls_wrap.is_visible();
             if let Some(btn) = next_btn {
                 while cmd_rx.try_recv().is_ok() {}
                 btn.emit_clicked();
                 tick().await;
                 let mut p1_labels = Vec::new();
                 collect_all_labels(h.stage_container.upcast_ref(), &mut p1_labels);
-                let p1_ok = p1_labels.iter().any(|l| l == expected_p1_label);
+                let p1_ok = p1_labels.iter().any(|l| l == &expected_p1_label);
                 let mut paused_any = false;
                 let mut activated_any = false;
                 while let Ok(cmd) = cmd_rx.try_recv() {
@@ -591,17 +588,17 @@ pub(super) async fn run_rounds_29(
                         }
                     }
                 }
-                if !p0_ok || !p1_ok || !paused_any || !activated_any {
+                if !p0_ok || !p1_ok || !paused_any || !activated_any || !dock_visible {
                     mode_errors.push(format!(
-                        "{mode:?}(p0_ok={p0_ok}, p1_ok={p1_ok}, paused={paused_any}, activated={activated_any})"
+                        "{mode:?}(p0_ok={p0_ok}, p1_ok={p1_ok}, paused={paused_any}, activated={activated_any}, dock_visible={dock_visible})"
                     ));
                 }
             } else {
-                mode_errors.push(format!("{mode:?}(missing_pager_next_btn)"));
+                mode_errors.push(format!("{mode:?}(missing_pager_next_btn_in_controls_wrap)"));
             }
         }
 
-        // Verify page clamps cleanly when tiles shrink back to 1
+        // Verify page clamps cleanly and pager hides when tiles shrink back to 1
         {
             let mut m = media_u.borrow_mut();
             m.layout_mode = crate::state::LayoutMode::Gallery;
@@ -617,10 +614,11 @@ pub(super) async fn run_rounds_29(
         );
         tick().await;
         let clamped_zero = media_u.borrow().stage_page == 0;
+        let pager_hidden_single = find_pager_next_btn(h.controls_wrap.upcast_ref()).is_none();
 
-        if !mode_errors.is_empty() || !clamped_zero {
+        if !mode_errors.is_empty() || !clamped_zero || !pager_hidden_single {
             failures.push(format!(
-                "R29.8: Stage paging failed (mode_errors={mode_errors:?}, clamped_zero={clamped_zero})"
+                "R29.8: Stage paging failed (mode_errors={mode_errors:?}, clamped_zero={clamped_zero}, pager_hidden_single={pager_hidden_single})"
             ));
         }
         h.leave_btn.emit_clicked();

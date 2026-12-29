@@ -527,7 +527,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 if let Some(w) = window_fs.upgrade() {
                     w.fullscreen();
                 }
-                controls_fs.set_visible(false);
+                controls_fs.set_visible(true);
                 if show_sidebar_fs.is_active() {
                     show_sidebar_fs.set_active(false);
                 }
