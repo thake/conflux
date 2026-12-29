@@ -19,7 +19,7 @@ use tract_onnx::tract_core::transform::{ModelTransform, get_transform};
 use tract_onnx::tract_hir::infer::Factoid;
 use tract_wgpu::{WgpuTransform, WgpuTurnHandler};
 
-use super::gpu::GpuEffectEngine;
+use super::filters::downsample_rgba_to_rgb_f32;
 use super::rvm_download::rvm_model_path;
 
 const FAST_MODEL_BYTES: &[u8] = include_bytes!("../../assets/selfie_segmentation_landscape.onnx");
@@ -135,6 +135,9 @@ fn build_sync_free_wgpu_plan(mut model: TypedModel) -> TractResult<Arc<TypedRunn
     let mut runnable = TypedSimplePlan::build(model, &options)?;
     let handler = WgpuTurnHandler::for_plan(&runnable, None)?;
     runnable = runnable.with_turn_handler(handler);
+    // Flush any constant-folding GPU dispatches queued during WgpuTransform / into_optimized()
+    // so folded weight tensors are committed in VRAM before inference runs.
+    let _ = tract_wgpu::with_wgpu_queue(|q| q.flush());
     Ok(Arc::new(runnable))
 }
 
@@ -261,31 +264,18 @@ impl LoadedBinarySegModel {
         model_h: usize,
         label: &'static str,
     ) -> Result<Self, String> {
-        let (typed, is_nchw) = Self::parse_typed(bytes, model_w, model_h)?;
-        let gpu_lock = OnceLock::new();
-        let cpu_lock = OnceLock::new();
-        if let Some(gpu) = try_prepare_wgpu_plan(&typed, label) {
-            let _ = gpu_lock.set(Some(gpu));
-        } else {
-            let cpu = typed
-                .into_optimized()
-                .map_err(|e| format!("onnx optimize failed: {e}"))?
-                .into_runnable()
-                .map_err(|e| format!("onnx runnable failed: {e}"))?;
-            info!(
-                label,
-                is_nchw, model_w, model_h, "Loaded MediaPipe Selfie Segmentation ONNX model (CPU)"
-            );
-            let _ = cpu_lock.set(Some(cpu));
-        }
+        let (_typed, is_nchw) = Self::parse_typed(bytes, model_w, model_h)?;
+        // Plans are compiled lazily: GPU plans strictly on the dedicated `conflux-wgpu-seg`
+        // thread (so tract-wgpu's thread-local WGPU_QUEUE & shared bind-group cache never mix
+        // uniform buffers across threads), and CPU plans only when CPU fallback actually runs.
         Ok(Self {
             bytes,
             label,
             is_nchw,
             model_w,
             model_h,
-            gpu_plan: gpu_lock,
-            cpu_plan: cpu_lock,
+            gpu_plan: OnceLock::new(),
+            cpu_plan: OnceLock::new(),
         })
     }
 
@@ -353,28 +343,70 @@ impl LoadedBinarySegModel {
             .as_ref()
     }
 
-    /// Zero-readback GPU inference path: uploads `frame` (`RGBA8` or `I420`) via `gpu_engine`,
-    /// runs `tract-wgpu`, and returns the VRAM output buffer directly without reading back to CPU.
-    pub(super) fn infer_gpu(
-        &self,
-        gpu_engine: &mut GpuEffectEngine,
-        frame: &[u8],
-        width: usize,
-        height: usize,
-        is_i420: bool,
-    ) -> Option<GpuInferenceOutput> {
+    /// Resolves `(effective_quality, mask_w, mask_h, is_nchw, is_f16)` for GPU ingest before
+    /// submitting a `DeviceTensor` to the async segmentation worker. Falls back from `UltraRvm`
+    /// to `Balanced` if RVM is not installed.
+    pub(super) fn gpu_input_spec(
+        requested: SegmentationQuality,
+    ) -> Option<(SegmentationQuality, usize, usize, bool, bool)> {
+        match requested {
+            SegmentationQuality::UltraRvm => {
+                if let Some(m) = LoadedRvmModel::shared()
+                    && let Some(gpu) = m.ensure_gpu_plan()
+                {
+                    return Some((
+                        SegmentationQuality::UltraRvm,
+                        RVM_W,
+                        RVM_H,
+                        true,
+                        gpu.is_f16,
+                    ));
+                }
+                let bal = Self::shared_balanced()?;
+                let gpu = bal.ensure_gpu_plan()?;
+                Some((
+                    SegmentationQuality::Balanced,
+                    bal.model_w,
+                    bal.model_h,
+                    bal.is_nchw,
+                    gpu.is_f16,
+                ))
+            }
+            SegmentationQuality::Balanced => {
+                let bal = Self::shared_balanced()?;
+                let gpu = bal.ensure_gpu_plan()?;
+                Some((
+                    SegmentationQuality::Balanced,
+                    bal.model_w,
+                    bal.model_h,
+                    bal.is_nchw,
+                    gpu.is_f16,
+                ))
+            }
+            SegmentationQuality::Fast => {
+                let fast = Self::shared_fast()?;
+                let gpu = fast.ensure_gpu_plan()?;
+                Some((
+                    SegmentationQuality::Fast,
+                    fast.model_w,
+                    fast.model_h,
+                    fast.is_nchw,
+                    gpu.is_f16,
+                ))
+            }
+        }
+    }
+
+    /// Zero-readback GPU inference on an already GPU-ingested `src_tensor`.
+    pub(super) fn infer_gpu_tensor(&self, src_tensor: Tensor) -> Option<GpuInferenceOutput> {
         let gpu = self.ensure_gpu_plan()?;
-        let src_tensor = gpu_engine.upload_and_ingest_tensor(
-            frame,
-            width,
-            height,
-            self.model_w,
-            self.model_h,
-            self.is_nchw,
-            gpu.is_f16,
-            is_i420,
-        )?;
-        let mut outputs = gpu.plan.run(tvec!(src_tensor.into())).ok()?;
+        let mut outputs = match gpu.plan.run(tvec!(src_tensor.into())) {
+            Ok(o) => o,
+            Err(e) => {
+                warn!(label = self.label, error = %e, "tract-wgpu binary inference failed");
+                return None;
+            }
+        };
         let _ = tract_wgpu::with_wgpu_queue(|q| {
             q.submit_before_copy();
             Ok(())
@@ -550,24 +582,12 @@ impl LoadedRvmModel {
     }
 
     fn load_from_path(path: &Path) -> Result<Self, String> {
-        let typed = Self::parse_typed(path)?;
-        let gpu_lock = OnceLock::new();
-        let cpu_lock = OnceLock::new();
-        if let Some(gpu) = try_prepare_wgpu_plan(&typed, "Ultra RVM 512x288") {
-            let _ = gpu_lock.set(Some(gpu));
-        } else {
-            let cpu = typed
-                .into_optimized()
-                .map_err(|e| format!("RVM optimize failed: {e}"))?
-                .into_runnable()
-                .map_err(|e| format!("RVM runnable failed: {e}"))?;
-            info!(path = %path.display(), RVM_W, RVM_H, "Loaded user-installed RVM MobileNetV3 ONNX model (CPU)");
-            let _ = cpu_lock.set(Some(cpu));
-        }
+        // Validate ONNX structure upfront; compile GPU/CPU plans lazily on their owning thread.
+        let _typed = Self::parse_typed(path)?;
         Ok(Self {
             path: path.to_path_buf(),
-            gpu_plan: gpu_lock,
-            cpu_plan: cpu_lock,
+            gpu_plan: OnceLock::new(),
+            cpu_plan: OnceLock::new(),
         })
     }
 
@@ -681,17 +701,12 @@ impl RvmSession {
         }
     }
 
-    /// Zero-readback GPU RVM inference: ingests `frame` (`RGBA8` or `I420`) directly on GPU,
-    /// runs `tract-wgpu` (keeping `r1..r4` resident in VRAM), and returns VRAM buffers for
-    /// `pha` and optional `fgr` without any GPU->CPU readback.
-    pub(super) fn infer_gpu(
+    /// Zero-readback GPU RVM inference on an already GPU-ingested `src_tensor`, keeping `r1..r4`
+    /// resident in VRAM and returning VRAM buffers for `pha` and optional `fgr`.
+    pub(super) fn infer_gpu_tensor(
         &mut self,
-        gpu_engine: &mut GpuEffectEngine,
-        frame: &[u8],
-        width: usize,
-        height: usize,
+        src_tensor: Tensor,
         need_decontam_fg: bool,
-        is_i420: bool,
     ) -> Option<GpuInferenceOutput> {
         if self.model.is_none() {
             self.model = LoadedRvmModel::shared();
@@ -701,25 +716,25 @@ impl RvmSession {
         if self.state_is_f16 != gpu.is_f16 {
             self.reset_states_for_dtype(gpu.is_f16);
         }
-        let src_tensor = gpu_engine.upload_and_ingest_tensor(
-            frame, width, height, RVM_W, RVM_H, true, gpu.is_f16, is_i420,
-        )?;
         let dr = if gpu.dr_is_f16 {
             self.dr_f16.clone()
         } else {
             self.dr_f32.clone()
         };
-        let mut outputs = gpu
-            .plan
-            .run(tvec!(
-                src_tensor.into(),
-                self.r1.clone().into(),
-                self.r2.clone().into(),
-                self.r3.clone().into(),
-                self.r4.clone().into(),
-                dr.into(),
-            ))
-            .ok()?;
+        let mut outputs = match gpu.plan.run(tvec!(
+            src_tensor.into(),
+            self.r1.clone().into(),
+            self.r2.clone().into(),
+            self.r3.clone().into(),
+            self.r4.clone().into(),
+            dr.into(),
+        )) {
+            Ok(o) => o,
+            Err(e) => {
+                warn!(error = %e, "tract-wgpu RVM inference failed");
+                return None;
+            }
+        };
         let _ = tract_wgpu::with_wgpu_queue(|q| {
             q.submit_before_copy();
             Ok(())
@@ -853,73 +868,6 @@ fn pack_decontam_fg(fgr_tv: &TValue, plane: usize, dst: &mut Vec<u8>) {
             dst[c + 1] = (fgr[plane + i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             dst[c + 2] = (fgr[2 * plane + i].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             dst[c + 3] = 255;
-        }
-    }
-}
-
-/// Area-averaged box downsampling from RGBA `[0..255]` -> normalized RGB `[0.0..1.0]`
-/// in either NCHW `[1, 3, mh, mw]` or NHWC `[1, mh, mw, 3]` layout.
-pub(super) fn downsample_rgba_to_rgb_f32(
-    rgba: &[u8],
-    width: usize,
-    height: usize,
-    mw: usize,
-    mh: usize,
-    is_nchw: bool,
-    input: &mut Vec<f32>,
-) {
-    let plane = mw * mh;
-    input.resize(3 * plane, 0.0f32);
-    let scale_x = width as f32 / mw as f32;
-    let scale_y = height as f32 / mh as f32;
-    let mut x_ranges = Vec::with_capacity(mw);
-    for mx in 0..mw {
-        let x_start = ((mx as f32) * scale_x).floor() as usize;
-        let x_end = ((((mx + 1) as f32) * scale_x)
-            .ceil()
-            .min(width as f32)
-            .max((x_start + 1) as f32) as usize)
-            .min(width);
-        x_ranges.push((x_start, x_end));
-    }
-    for my in 0..mh {
-        let y_start = ((my as f32) * scale_y).floor() as usize;
-        let y_end = ((((my + 1) as f32) * scale_y)
-            .ceil()
-            .min(height as f32)
-            .max((y_start + 1) as f32) as usize)
-            .min(height);
-        let y_cnt = (y_end.saturating_sub(y_start)).max(1);
-        let out_row = my * mw;
-        for (mx, &(x_start, x_end)) in x_ranges.iter().enumerate() {
-            let mut sr = 0u32;
-            let mut sg = 0u32;
-            let mut sb = 0u32;
-            for sy in y_start..y_end {
-                let row_off = sy * width * 4;
-                for sx in x_start..x_end {
-                    let px = row_off + sx * 4;
-                    sr += u32::from(rgba[px]);
-                    sg += u32::from(rgba[px + 1]);
-                    sb += u32::from(rgba[px + 2]);
-                }
-            }
-            let cnt = (y_cnt * (x_end.saturating_sub(x_start)).max(1)) as f32;
-            let inv = 1.0 / (255.0 * cnt);
-            let r = sr as f32 * inv;
-            let g = sg as f32 * inv;
-            let b = sb as f32 * inv;
-            if is_nchw {
-                let idx = out_row + mx;
-                input[idx] = r;
-                input[plane + idx] = g;
-                input[2 * plane + idx] = b;
-            } else {
-                let idx = (out_row + mx) * 3;
-                input[idx] = r;
-                input[idx + 1] = g;
-                input[idx + 2] = b;
-            }
         }
     }
 }

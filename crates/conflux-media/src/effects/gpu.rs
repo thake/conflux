@@ -314,14 +314,13 @@ struct GpuBuffers {
     post_bg0: wgpu::BindGroup,
     i420_in_bg: wgpu::BindGroup,
     i420_out_bg: wgpu::BindGroup,
-    ingest_cache: Option<(bool, bool, DeviceTensor, wgpu::BindGroup)>,
+    ingest_slots: [Option<(bool, bool, DeviceTensor, wgpu::BindGroup)>; 2],
 }
 
 /// Per-pipeline Vulkan compute processor holding cached frame-sized GPU buffers.
 pub(super) struct GpuEffectEngine {
     ctx: Arc<SharedGpuContext>,
     bufs: Option<GpuBuffers>,
-    frames_processed: u64,
 }
 
 /// Parameters for one zero-readback GPU post-processing frame pass.
@@ -349,11 +348,7 @@ impl GpuEffectEngine {
     /// Tries to bind the shared unified Vulkan GPU compute backend. Returns `None` when
     /// `--no-hw-accel` is set or no hardware Vulkan adapter is available.
     pub(super) fn try_new() -> Option<Self> {
-        SharedGpuContext::get().map(|ctx| Self {
-            ctx,
-            bufs: None,
-            frames_processed: 0,
-        })
+        SharedGpuContext::get().map(|ctx| Self { ctx, bufs: None })
     }
 
     /// Human-readable active Vulkan adapter name (for Settings / Diagnostics HUD).
@@ -562,16 +557,18 @@ impl GpuEffectEngine {
             post_bg0,
             i420_in_bg,
             i420_out_bg,
-            ingest_cache: None,
+            ingest_slots: [None, None],
         });
     }
 
     /// Uploads the incoming frame (`RGBA8` or compact `I420` — 2.67× smaller!) **once** and runs
     /// lightweight WGSL compute passes (optional `i420_to_rgba` + `ingest_rgba`) directly into a
-    /// cached GPU-resident `tract-wgpu` `DeviceTensor` (zero CPU downsample or `Vec<f16>` alloc!).
+    /// cached ping-pong `slot` (`0` or `1`) GPU-resident `tract-wgpu` `DeviceTensor` (zero CPU
+    /// downsample, zero `Vec<f16>` alloc, and zero data race with the async segmentation worker!).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn upload_and_ingest_tensor(
         &mut self,
+        slot: usize,
         frame_bytes_in: &[u8],
         width: usize,
         height: usize,
@@ -580,6 +577,7 @@ impl GpuEffectEngine {
         is_nchw: bool,
         is_f16: bool,
         is_i420: bool,
+        alloc_tensor: impl FnOnce(DatumType, [usize; 4]) -> Option<DeviceTensor>,
     ) -> Option<Tensor> {
         let required_bytes = if is_i420 {
             if !width.is_multiple_of(8) || !height.is_multiple_of(2) {
@@ -598,9 +596,9 @@ impl GpuEffectEngine {
         }
         self.ensure_buffers(width, height, mask_w, mask_h);
         let bufs = self.bufs.as_mut()?;
+        let slot_idx = slot & 1;
 
-        let cache_hit = bufs
-            .ingest_cache
+        let cache_hit = bufs.ingest_slots[slot_idx]
             .as_ref()
             .is_some_and(|(nchw, f16, _, _)| *nchw == is_nchw && *f16 == is_f16);
         if !cache_hit {
@@ -614,7 +612,7 @@ impl GpuEffectEngine {
             } else {
                 [1, mask_h, mask_w, 3]
             };
-            let dev_tensor = DeviceTensor::uninitialized_dt(dt, &shape).ok()?;
+            let dev_tensor = alloc_tensor(dt, shape)?;
             let wgpu_buf = dev_tensor
                 .device_buffer()
                 .downcast_ref::<tract_wgpu::WgpuBuffer>()?;
@@ -639,10 +637,10 @@ impl GpuEffectEngine {
                         },
                     ],
                 });
-            bufs.ingest_cache = Some((is_nchw, is_f16, dev_tensor, ingest_bg));
+            bufs.ingest_slots[slot_idx] = Some((is_nchw, is_f16, dev_tensor, ingest_bg));
         }
 
-        let (_, _, dev_tensor, ingest_bg) = bufs.ingest_cache.as_ref()?;
+        let (_, _, dev_tensor, ingest_bg) = bufs.ingest_slots[slot_idx].as_ref()?;
         let flags = u32::from(is_f16) | (u32::from(is_nchw) << 4);
         let ip = IngestParams {
             width: width as u32,
@@ -890,12 +888,6 @@ impl GpuEffectEngine {
             mrx
         });
         let _ = self.ctx.device.poll(wgpu::PollType::wait_indefinitely());
-        // Periodically trim tract-wgpu's bind-group cache while the GPU queue is already idle
-        // (zero wait cost, prevents unbounded bind-group growth when DeviceSync::ToHost is bypassed).
-        self.frames_processed = self.frames_processed.wrapping_add(1);
-        if self.frames_processed.is_multiple_of(64) {
-            let _ = tract_wgpu::with_wgpu_queue(|q| q.flush());
-        }
         let ok = rx.recv().ok().and_then(Result::ok).is_some();
         let mut copied_ok = false;
         if ok && let Ok(mapped) = slice.get_mapped_range() {

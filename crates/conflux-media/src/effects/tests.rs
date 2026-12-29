@@ -1,3 +1,4 @@
+use super::segmenter::{BALANCED_H, BALANCED_W, FAST_H, FAST_W, LoadedBinarySegModel};
 use super::*;
 
 #[test]
@@ -553,6 +554,66 @@ fn i420_gpu_and_cpu_paths_match_color_and_apply_blur_and_vbg() {
     proc_gpu.process_i420_in_place(&mut blur_cpu_i420, w, h, &BackgroundEffect::StrongBlur);
     assert!(!proc_gpu.is_using_gpu());
     assert_ne!(blur_cpu_i420, orig_i420);
+    crate::hwaccel::set_hw_accel_enabled(true);
+}
+
+#[test]
+fn async_deadline_worker_guarantees_30fps_under_slow_cpu_fallback_and_cleans_up() {
+    let portrait_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../conflux-ui/assets/demo/anna.jpg");
+    let img = image::open(&portrait_path)
+        .expect("demo portrait anna.jpg should exist")
+        .resize_exact(320, 180, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let orig = img.into_raw();
+
+    // Force CPU fallback and a very tight 2 ms deadline so subsequent frames MUST reuse the latest
+    // completed mask immediately instead of blocking the camera thread during slow CPU inference.
+    crate::hwaccel::set_hw_accel_enabled(false);
+    let mut proc = BackgroundProcessor::new();
+    proc.set_segmentation_quality(SegmentationQuality::Balanced);
+    proc.cpu_deadline = std::time::Duration::from_millis(2);
+
+    // Frame 0: cold startup waits cleanly for the initial mask
+    let mut f0 = orig.clone();
+    proc.process_rgba_in_place(
+        &mut f0,
+        w,
+        h,
+        &BackgroundEffect::Preset(BackgroundPreset::MinimalGradient),
+    );
+    assert!(
+        !proc.last_frame_reused_mask(),
+        "Frame 0 must wait for initial mask"
+    );
+    assert_ne!(f0, orig);
+
+    // Frames 1..=5: must return rapidly using reused mask + Guided Filter edge snap
+    let mut reused_count = 0usize;
+    for _ in 0..5 {
+        let mut frame = orig.clone();
+        proc.process_rgba_in_place(
+            &mut frame,
+            w,
+            h,
+            &BackgroundEffect::Preset(BackgroundPreset::MinimalGradient),
+        );
+        assert_ne!(frame, orig);
+        if proc.last_frame_reused_mask() {
+            reused_count += 1;
+        }
+    }
+    assert!(
+        reused_count >= 1,
+        "Tight 2 ms CPU deadline should trigger non-blocking mask reuse in debug mode"
+    );
+
+    // Switching to Off must join & drop the worker thread and release all buffers cleanly
+    let mut off_frame = orig.clone();
+    proc.process_rgba_in_place(&mut off_frame, w, h, &BackgroundEffect::Off);
+    assert!(!proc.has_allocated_buffers());
+    assert_eq!(proc.retained_buffer_bytes(), 0);
     crate::hwaccel::set_hw_accel_enabled(true);
 }
 

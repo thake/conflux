@@ -15,6 +15,7 @@ use tracing::warn;
 const PRESET_OFFICE_JPG: &[u8] = include_bytes!("../../assets/backgrounds/modern_office.jpg");
 const PRESET_STUDIO_JPG: &[u8] = include_bytes!("../../assets/backgrounds/warm_studio.jpg");
 
+mod async_seg;
 mod filters;
 mod gpu;
 mod rvm_download;
@@ -24,12 +25,10 @@ mod tests;
 mod types;
 mod video_bg;
 
+use async_seg::{AsyncSegmenter, DEFAULT_CPU_DEADLINE, DEFAULT_GPU_DEADLINE};
 use filters::*;
 use gpu::{GpuEffectEngine, GpuZeroCopyRequest};
-use segmenter::{
-    BALANCED_H, BALANCED_W, FAST_H, FAST_W, GpuInferenceOutput, LoadedBinarySegModel, RVM_H, RVM_W,
-    RvmSession,
-};
+use segmenter::{RVM_H, RVM_W};
 use video_bg::{VideoBackgroundPlayer, render_animated_aurora_rgba, render_animated_studio_rgba};
 
 pub use filters::{
@@ -136,17 +135,17 @@ struct CachedBackground {
 /// background replacement in-place on `RGBA` frames. Uses `wgpu`/Vulkan compute shaders when
 /// hardware acceleration is enabled, with an automatic CPU fallback when `--no-hw-accel` is set.
 pub struct BackgroundProcessor {
-    fast_model: Option<Arc<LoadedBinarySegModel>>,
-    balanced_model: Option<Arc<LoadedBinarySegModel>>,
-    rvm_session: RvmSession,
+    async_seg: Option<AsyncSegmenter>,
     quality_override: Option<SegmentationQuality>,
     last_active_quality: Option<SegmentationQuality>,
     last_inference_used_gpu: bool,
+    last_frame_reused_mask: bool,
+    gpu_deadline: std::time::Duration,
+    cpu_deadline: std::time::Duration,
     gpu_engine: Option<GpuEffectEngine>,
     gpu_probed: bool,
     bg_version: u64,
     start_instant: std::time::Instant,
-    input_buf: Vec<f32>,
     prev_mask: Vec<f32>,
     curr_mask: Vec<f32>,
     full_mask: Vec<f32>,
@@ -168,6 +167,8 @@ pub struct BackgroundProcessor {
 
 #[derive(Default)]
 struct GuidedScratch {
+    sub_i: Vec<f32>,
+    sub_p: Vec<f32>,
     mean_i: Vec<f32>,
     mean_p: Vec<f32>,
     corr_i: Vec<f32>,
@@ -187,17 +188,17 @@ impl Default for BackgroundProcessor {
 impl BackgroundProcessor {
     pub fn new() -> Self {
         Self {
-            fast_model: None,
-            balanced_model: None,
-            rvm_session: RvmSession::new(),
+            async_seg: None,
             quality_override: None,
             last_active_quality: None,
             last_inference_used_gpu: false,
+            last_frame_reused_mask: false,
+            gpu_deadline: DEFAULT_GPU_DEADLINE,
+            cpu_deadline: DEFAULT_CPU_DEADLINE,
             gpu_engine: None,
             gpu_probed: false,
             bg_version: 0,
             start_instant: std::time::Instant::now(),
-            input_buf: Vec::new(),
             prev_mask: Vec::new(),
             curr_mask: Vec::new(),
             full_mask: Vec::new(),
@@ -234,20 +235,30 @@ impl BackgroundProcessor {
         self.last_inference_used_gpu && crate::hwaccel::is_hw_accel_enabled()
     }
 
-    /// Returns `true` if any per-frame scratch buffers or cached backgrounds are currently allocated.
+    /// Returns `true` if the last frame reused a cached mask because inference exceeded the
+    /// 30 fps frame deadline (allowing smooth 30 fps output even under heavy CPU/GPU load).
+    pub fn last_frame_reused_mask(&self) -> bool {
+        self.last_frame_reused_mask
+    }
+
+    /// Returns `true` if any per-frame scratch buffers, background worker, or cached backgrounds
+    /// are currently allocated.
     pub fn has_allocated_buffers(&self) -> bool {
-        self.retained_buffer_bytes() > 0 || self.video_player.is_some()
+        self.retained_buffer_bytes() > 0 || self.video_player.is_some() || self.async_seg.is_some()
     }
 
     #[cfg(test)]
     pub(crate) fn shares_model_with(&self, other: &Self) -> bool {
-        match (&self.balanced_model, &other.balanced_model) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => match (&self.fast_model, &other.fast_model) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            },
+        if self.last_active_quality.is_none() || other.last_active_quality.is_none() {
+            return false;
         }
+        matches!(
+            (
+                segmenter::LoadedBinarySegModel::shared_balanced(),
+                segmenter::LoadedBinarySegModel::shared_balanced(),
+            ),
+            (Some(a), Some(b)) if Arc::ptr_eq(&a, &b)
+        )
     }
 
     #[cfg(test)]
@@ -261,12 +272,13 @@ impl BackgroundProcessor {
 
     /// Approximate heap bytes currently retained by scratch buffers and cached virtual background.
     pub fn retained_buffer_bytes(&self) -> usize {
-        self.input_buf.capacity() * std::mem::size_of::<f32>()
-            + self.prev_mask.capacity() * std::mem::size_of::<f32>()
+        self.prev_mask.capacity() * std::mem::size_of::<f32>()
             + self.curr_mask.capacity() * std::mem::size_of::<f32>()
             + self.full_mask.capacity() * std::mem::size_of::<f32>()
             + self.guide_luma.capacity() * std::mem::size_of::<f32>()
-            + (self.guided_scratch.mean_i.capacity()
+            + (self.guided_scratch.sub_i.capacity()
+                + self.guided_scratch.sub_p.capacity()
+                + self.guided_scratch.mean_i.capacity()
                 + self.guided_scratch.mean_p.capacity()
                 + self.guided_scratch.corr_i.capacity()
                 + self.guided_scratch.corr_ip.capacity()
@@ -277,6 +289,7 @@ impl BackgroundProcessor {
                 * std::mem::size_of::<f32>()
             + self.work_buf.capacity()
             + self.tmp_buf.capacity()
+            + self.i420_cpu_rgba.capacity()
             + self.anim_bg_buf.capacity()
             + (self.blur_accum.capacity() + self.blur_tmp.capacity()) * std::mem::size_of::<f32>()
             + self.x_lut.capacity() * std::mem::size_of::<(usize, usize, f32)>()
@@ -284,10 +297,10 @@ impl BackgroundProcessor {
             + self.cached_bg.as_ref().map_or(0, |b| b.rgba.capacity())
     }
 
-    /// Releases all frame-sized CPU & GPU buffers, cached background images, and stops any
-    /// active looping background video decoder when switched to `Off`.
+    /// Releases all frame-sized CPU & GPU buffers, cached background images, shuts down the
+    /// background segmentation worker, and stops any active looping background video decoder.
     pub fn release_buffers(&mut self) {
-        self.input_buf = Vec::new();
+        self.async_seg = None;
         self.prev_mask = Vec::new();
         self.curr_mask = Vec::new();
         self.full_mask = Vec::new();
@@ -305,162 +318,11 @@ impl BackgroundProcessor {
         self.failed_bg_file = None;
         self.video_player = None;
         self.failed_video_file = None;
-        self.rvm_session.reset_states();
         self.last_active_quality = None;
+        self.last_frame_reused_mask = false;
         if let Some(ref mut gpu) = self.gpu_engine {
             gpu.release_buffers();
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_gpu_segmentation(
-        &mut self,
-        frame: &[u8],
-        width: usize,
-        height: usize,
-        requested: SegmentationQuality,
-        need_decontam_fg: bool,
-        is_i420: bool,
-    ) -> Option<GpuInferenceOutput> {
-        let gpu_engine = self.gpu_engine.as_mut()?;
-        match requested {
-            SegmentationQuality::UltraRvm => {
-                if self.last_active_quality != Some(SegmentationQuality::UltraRvm) {
-                    self.rvm_session.reset_states();
-                    gpu_engine.reset_ema();
-                }
-                if let Some(out) = self.rvm_session.infer_gpu(
-                    gpu_engine,
-                    frame,
-                    width,
-                    height,
-                    need_decontam_fg,
-                    is_i420,
-                ) {
-                    self.last_active_quality = Some(SegmentationQuality::UltraRvm);
-                    self.last_inference_used_gpu = true;
-                    return Some(out);
-                }
-                if self.balanced_model.is_none() {
-                    self.balanced_model = LoadedBinarySegModel::shared_balanced();
-                }
-                let out = self
-                    .balanced_model
-                    .as_ref()?
-                    .infer_gpu(gpu_engine, frame, width, height, is_i420)?;
-                self.last_active_quality = Some(SegmentationQuality::Balanced);
-                self.last_inference_used_gpu = true;
-                Some(out)
-            }
-            SegmentationQuality::Balanced => {
-                if self.last_active_quality != Some(SegmentationQuality::Balanced) {
-                    gpu_engine.reset_ema();
-                }
-                if self.balanced_model.is_none() {
-                    self.balanced_model = LoadedBinarySegModel::shared_balanced();
-                }
-                let out = self
-                    .balanced_model
-                    .as_ref()?
-                    .infer_gpu(gpu_engine, frame, width, height, is_i420)?;
-                self.last_active_quality = Some(SegmentationQuality::Balanced);
-                self.last_inference_used_gpu = true;
-                Some(out)
-            }
-            SegmentationQuality::Fast => {
-                if self.last_active_quality != Some(SegmentationQuality::Fast) {
-                    gpu_engine.reset_ema();
-                }
-                if self.fast_model.is_none() {
-                    self.fast_model = LoadedBinarySegModel::shared_fast();
-                }
-                let out = self
-                    .fast_model
-                    .as_ref()?
-                    .infer_gpu(gpu_engine, frame, width, height, is_i420)?;
-                self.last_active_quality = Some(SegmentationQuality::Fast);
-                self.last_inference_used_gpu = true;
-                Some(out)
-            }
-        }
-    }
-
-    fn run_segmentation(
-        &mut self,
-        rgba: &[u8],
-        width: usize,
-        height: usize,
-        requested: SegmentationQuality,
-        need_decontam_fg: bool,
-    ) -> Option<(usize, usize, bool)> {
-        let mut curr = std::mem::take(&mut self.curr_mask);
-        let res = match requested {
-            SegmentationQuality::UltraRvm => {
-                if self.last_active_quality != Some(SegmentationQuality::UltraRvm) {
-                    self.rvm_session.reset_states();
-                }
-                let (rvm_ok, rvm_gpu) = self.rvm_session.infer_frame(
-                    rgba,
-                    width,
-                    height,
-                    need_decontam_fg,
-                    &mut self.input_buf,
-                    &mut curr,
-                );
-                if rvm_ok {
-                    self.last_active_quality = Some(SegmentationQuality::UltraRvm);
-                    self.last_inference_used_gpu = rvm_gpu;
-                    Some((RVM_W, RVM_H, true))
-                } else {
-                    // Graceful fallback to bundled Balanced 256x256 if RVM isn't installed yet
-                    if self.balanced_model.is_none() {
-                        self.balanced_model = LoadedBinarySegModel::shared_balanced();
-                    }
-                    let (ok, gpu) = self.balanced_model.as_ref().map_or((false, false), |m| {
-                        m.infer_mask(rgba, width, height, &mut self.input_buf, &mut curr)
-                    });
-                    if ok {
-                        self.last_active_quality = Some(SegmentationQuality::Balanced);
-                        self.last_inference_used_gpu = gpu;
-                        Some((BALANCED_W, BALANCED_H, false))
-                    } else {
-                        None
-                    }
-                }
-            }
-            SegmentationQuality::Balanced => {
-                if self.balanced_model.is_none() {
-                    self.balanced_model = LoadedBinarySegModel::shared_balanced();
-                }
-                let (ok, gpu) = self.balanced_model.as_ref().map_or((false, false), |m| {
-                    m.infer_mask(rgba, width, height, &mut self.input_buf, &mut curr)
-                });
-                if ok {
-                    self.last_active_quality = Some(SegmentationQuality::Balanced);
-                    self.last_inference_used_gpu = gpu;
-                    Some((BALANCED_W, BALANCED_H, false))
-                } else {
-                    None
-                }
-            }
-            SegmentationQuality::Fast => {
-                if self.fast_model.is_none() {
-                    self.fast_model = LoadedBinarySegModel::shared_fast();
-                }
-                let (ok, gpu) = self.fast_model.as_ref().map_or((false, false), |m| {
-                    m.infer_mask(rgba, width, height, &mut self.input_buf, &mut curr)
-                });
-                if ok {
-                    self.last_active_quality = Some(SegmentationQuality::Fast);
-                    self.last_inference_used_gpu = gpu;
-                    Some((FAST_W, FAST_H, false))
-                } else {
-                    None
-                }
-            }
-        };
-        self.curr_mask = curr;
-        res
     }
 
     /// Processes a mutable tight-packed `I420` frame (`width × height × 3 / 2`) in place.
@@ -536,11 +398,48 @@ impl BackgroundProcessor {
         let requested_quality = self
             .quality_override
             .unwrap_or_else(global_segmentation_quality);
-        let Some(gpu_out) =
-            self.run_gpu_segmentation(frame, width, height, requested_quality, !is_blur, is_i420)
+        let worker = self.async_seg.get_or_insert_with(AsyncSegmenter::spawn);
+        let Some((eff_quality, mask_w, mask_h, is_nchw, is_f16)) =
+            worker.query_gpu_spec(requested_quality)
         else {
             return false;
         };
+        if self.last_active_quality != Some(eff_quality) {
+            if let Some(ref mut gpu) = self.gpu_engine {
+                gpu.reset_ema();
+            }
+            worker.invalidate_cached_results();
+            self.last_active_quality = Some(eff_quality);
+        }
+        let slot = worker.free_gpu_slot();
+        let src_tensor = {
+            let Some(ref mut gpu) = self.gpu_engine else {
+                return false;
+            };
+            let Some(t) = gpu.upload_and_ingest_tensor(
+                slot,
+                frame,
+                width,
+                height,
+                mask_w,
+                mask_h,
+                is_nchw,
+                is_f16,
+                is_i420,
+                |dt, shape| worker.alloc_ingest_tensor(dt, shape),
+            ) else {
+                return false;
+            };
+            t
+        };
+        let Some((gpu_out, is_stale)) =
+            worker.submit_gpu_and_wait(slot, src_tensor, eff_quality, !is_blur, self.gpu_deadline)
+        else {
+            return false;
+        };
+        self.last_inference_used_gpu = true;
+        self.last_frame_reused_mask = is_stale;
+
         let replacement_slice: Option<&[u8]> = if is_blur {
             None
         } else if matches!(
@@ -555,7 +454,11 @@ impl BackgroundProcessor {
         };
         let (lo, hi) = if is_blur { (0.14, 0.86) } else { (0.20, 0.84) };
         let refine_radius = if gpu_out.is_rvm {
-            0u32
+            if is_stale {
+                ((3 * width) / 640).clamp(2, 4) as u32
+            } else {
+                0u32
+            }
         } else {
             let base_r = if is_blur { 6usize } else { 4usize };
             ((base_r * width) / 640).clamp(2, 8) as u32
@@ -566,10 +469,14 @@ impl BackgroundProcessor {
             mask_w: gpu_out.mask_w,
             mask_h: gpu_out.mask_h,
             raw_mask_buf: &gpu_out.mask_buf,
-            raw_fgr_buf: gpu_out.fgr_buf.as_ref(),
+            raw_fgr_buf: if is_stale {
+                None
+            } else {
+                gpu_out.fgr_buf.as_ref()
+            },
             raw_is_f16: gpu_out.is_f16,
             raw_is_two_ch: gpu_out.is_two_ch,
-            apply_ema: !gpu_out.is_rvm,
+            apply_ema: !gpu_out.is_rvm && !is_stale,
             refine_radius,
             lo,
             hi,
@@ -677,15 +584,29 @@ impl BackgroundProcessor {
         let requested_quality = self
             .quality_override
             .unwrap_or_else(global_segmentation_quality);
-        let Some((mask_w, mask_h, is_rvm)) =
-            self.run_segmentation(rgba, width, height, requested_quality, !is_blur)
-        else {
+        let worker = self.async_seg.get_or_insert_with(AsyncSegmenter::spawn);
+        if self.last_active_quality != Some(requested_quality) {
+            worker.invalidate_cached_results();
+            self.last_active_quality = Some(requested_quality);
+        }
+        let Some((cpu_out, is_stale)) = worker.submit_cpu_and_wait(
+            rgba,
+            width,
+            height,
+            requested_quality,
+            !is_blur,
+            self.cpu_deadline,
+        ) else {
             return;
         };
+        self.last_inference_used_gpu = false;
+        self.last_frame_reused_mask = is_stale;
+        let (mask_w, mask_h, is_rvm) = (cpu_out.mask_w, cpu_out.mask_h, cpu_out.is_rvm);
+        self.curr_mask.resize(cpu_out.mask.len(), 0.0);
+        self.curr_mask.copy_from_slice(&cpu_out.mask);
 
-        // Motion-adaptive temporal EMA for binary MediaPipe models (RVM already carries
-        // 4 internal ConvGRU recurrent states across frames, so skip extra pixel EMA for RVM).
-        if !is_rvm {
+        // Motion-adaptive temporal EMA for binary MediaPipe models (skip on RVM or reused frames).
+        if !is_rvm && !is_stale {
             if self.prev_mask.len() == self.curr_mask.len() {
                 for (c, p) in self.curr_mask.iter_mut().zip(self.prev_mask.iter_mut()) {
                     let delta = (*c - *p).abs();
@@ -719,8 +640,14 @@ impl BackgroundProcessor {
             height,
         );
 
-        if !is_rvm {
-            let base_r = if is_blur { 6usize } else { 4usize };
+        if !is_rvm || is_stale {
+            let base_r = if is_rvm {
+                3usize
+            } else if is_blur {
+                6usize
+            } else {
+                4usize
+            };
             let radius = ((base_r * width) / 640).clamp(2, 10);
             let eps = if is_blur { 0.008 } else { 0.003 };
             guided_filter_mask(
@@ -732,17 +659,20 @@ impl BackgroundProcessor {
                 radius,
                 eps,
             );
-            let (lo, hi) = if is_blur { (0.14, 0.86) } else { (0.20, 0.84) };
-            let inv_span = 1.0 / (hi - lo);
-            for m in &mut self.full_mask {
-                let t = ((*m - lo) * inv_span).clamp(0.0, 1.0);
-                *m = t * t * (3.0 - 2.0 * t);
+            if !is_rvm {
+                let (lo, hi) = if is_blur { (0.14, 0.86) } else { (0.20, 0.84) };
+                let inv_span = 1.0 / (hi - lo);
+                for m in &mut self.full_mask {
+                    let t = ((*m - lo) * inv_span).clamp(0.0, 1.0);
+                    *m = t * t * (3.0 - 2.0 * t);
+                }
             }
         }
 
-        let decontam = if is_rvm {
-            self.rvm_session
-                .decontam_fg_rgba()
+        let decontam = if is_rvm && !is_stale {
+            cpu_out
+                .decontam_fg_rgba
+                .as_deref()
                 .map(|d| (d, RVM_W, RVM_H))
         } else {
             None
