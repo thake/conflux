@@ -84,6 +84,29 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
     let typing_label = ctx.meeting.typing_label.clone();
     let window = ctx.window.clone();
 
+    // Track live mouse/touch press state on the long-lived stage container so neither the
+    // 160ms strip settle timer nor the 1s polling tick ever destroys a GtkPaned mid-drag.
+    {
+        let ctrl = gtk4::EventControllerLegacy::new();
+        ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let media_ptr = Rc::clone(&media);
+        ctrl.connect_event(move |_, ev| {
+            match ev.event_type() {
+                gtk4::gdk::EventType::ButtonPress | gtk4::gdk::EventType::TouchBegin => {
+                    media_ptr.borrow_mut().stage_pointer_pressed = true;
+                }
+                gtk4::gdk::EventType::ButtonRelease
+                | gtk4::gdk::EventType::TouchEnd
+                | gtk4::gdk::EventType::TouchCancel => {
+                    media_ptr.borrow_mut().stage_pointer_pressed = false;
+                }
+                _ => {}
+            }
+            glib::Propagation::Proceed
+        });
+        stage_container.add_controller(ctrl);
+    }
+
     // Poll outbound microphone voice activity & level meter (200ms) + sync stage viewport on resize (1s)
     {
         let win_weak = window.downgrade();
@@ -143,11 +166,14 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                 let needs_strip_resize =
                     if stack_vp.visible_child_name().as_deref() == Some("meeting") {
                         let m = media_sp.borrow();
+                        let drag_active = m.stage_pointer_pressed
+                            || m.strip_drag_pending
+                            || crate::stage::is_pointer_button_held(&stage_vp);
                         let is_strip_mode = matches!(
                             m.layout_mode,
                             LayoutMode::Speaker | LayoutMode::TopStrip | LayoutMode::SideBySide
                         );
-                        if is_strip_mode {
+                        if is_strip_mode && !drag_active {
                             let sw = stage_vp.width().max(0) as u32;
                             let sh = stage_vp.height().max(0) as u32;
                             let rdp_inline = m.rdp_active

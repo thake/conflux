@@ -14,13 +14,42 @@ use super::paging::{
 };
 use super::{rebuild_stage, sync_remote_video_viewports};
 use crate::state::{LayoutMode, MediaState};
-use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{Box as GtkBox, MenuButton, Orientation, Overlay, Paned, Picture};
+use gtk4::{Box as GtkBox, MenuButton, Orientation, Overlay, Paned, Picture, gdk, glib};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 const DRAG_SETTLE_MS: u64 = 160;
+const DRAG_HOLD_POLL_MS: u64 = 40;
+
+#[derive(Clone)]
+struct StripSettleCtx {
+    pending_timer: Rc<RefCell<Option<glib::SourceId>>>,
+    paned_w: glib::WeakRef<Paned>,
+    media_w: std::rc::Weak<RefCell<MediaState>>,
+    stage_w: glib::WeakRef<GtkBox>,
+    screen_w: glib::WeakRef<Picture>,
+    pip_w: glib::WeakRef<Overlay>,
+    layout_w: glib::WeakRef<MenuButton>,
+}
+
+/// Returns true while any mouse button is currently pressed on the display's pointer device.
+/// Combined with `MediaState::stage_pointer_pressed`, defers `rebuild_stage` across mid-drag
+/// pauses so the active `GtkPaned` widget and its pointer grab are never destroyed while the
+/// user is still holding the mouse button down.
+pub(crate) fn is_pointer_button_held(widget: &impl IsA<gtk4::Widget>) -> bool {
+    widget
+        .display()
+        .default_seat()
+        .and_then(|seat| seat.pointer())
+        .is_some_and(|dev| {
+            dev.modifier_state().intersects(
+                gdk::ModifierType::BUTTON1_MASK
+                    | gdk::ModifierType::BUTTON2_MASK
+                    | gdk::ModifierType::BUTTON3_MASK,
+            )
+        })
+}
 
 /// Builds a vertical `Paned` splitting `main_widget` and `strip_widget` for `Speaker` (bottom
 /// strip) or `TopStrip` (top strip), wiring live 16:9 tile scaling + debounced re-pagination.
@@ -99,12 +128,15 @@ pub(super) fn build_resizable_horizontal_strip_paned(
         });
     }
 
-    let pending_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-    let media_w = Rc::downgrade(media);
-    let stage_w = stage_container.downgrade();
-    let screen_w = screen_picture.downgrade();
-    let pip_w = local_preview_frame.downgrade();
-    let layout_w = layout_btn.downgrade();
+    let settle_ctx = StripSettleCtx {
+        pending_timer: Rc::new(RefCell::new(None)),
+        paned_w: paned.downgrade(),
+        media_w: Rc::downgrade(media),
+        stage_w: stage_container.downgrade(),
+        screen_w: screen_picture.downgrade(),
+        pip_w: local_preview_frame.downgrade(),
+        layout_w: layout_btn.downgrade(),
+    };
     let tiles_rc = Rc::new(strip_tiles);
     paned.connect_position_notify(move |p| {
         if !initialized.get() {
@@ -119,7 +151,7 @@ pub(super) fn build_resizable_horizontal_strip_paned(
         let max_h =
             MAX_HORIZONTAL_STRIP_HEIGHT.min((total_h * 55 / 100).max(MIN_HORIZONTAL_STRIP_HEIGHT));
         let new_h = raw_h.clamp(MIN_HORIZONTAL_STRIP_HEIGHT, max_h);
-        let Some(media_c) = media_w.upgrade() else {
+        let Some(media_c) = settle_ctx.media_w.upgrade() else {
             return;
         };
         {
@@ -128,23 +160,17 @@ pub(super) fn build_resizable_horizontal_strip_paned(
                 return;
             }
             m.horizontal_strip_height = new_h;
+            m.strip_drag_pending = true;
         }
         let (tile_w, tile_h) = horizontal_strip_tile_size(new_h);
         for tile in tiles_rc.iter() {
             tile.set_width_request(tile_w);
             tile.set_height_request(tile_h);
         }
-        if !strip_at_top && let Some(pip) = pip_w.upgrade() {
+        if !strip_at_top && let Some(pip) = settle_ctx.pip_w.upgrade() {
             position_self_pip(&pip, LayoutMode::Speaker, true, new_h);
         }
-        schedule_strip_settle(
-            &pending_timer,
-            &media_w,
-            &stage_w,
-            &screen_w,
-            &pip_w,
-            &layout_w,
-        );
+        schedule_strip_settle(&settle_ctx, DRAG_SETTLE_MS);
     });
     paned
 }
@@ -208,12 +234,15 @@ pub(super) fn build_resizable_right_strip_paned(
         });
     }
 
-    let pending_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-    let media_w = Rc::downgrade(media);
-    let stage_w = stage_container.downgrade();
-    let screen_w = screen_picture.downgrade();
-    let pip_w = local_preview_frame.downgrade();
-    let layout_w = layout_btn.downgrade();
+    let settle_ctx = StripSettleCtx {
+        pending_timer: Rc::new(RefCell::new(None)),
+        paned_w: paned.downgrade(),
+        media_w: Rc::downgrade(media),
+        stage_w: stage_container.downgrade(),
+        screen_w: screen_picture.downgrade(),
+        pip_w: local_preview_frame.downgrade(),
+        layout_w: layout_btn.downgrade(),
+    };
     let tiles_rc = Rc::new(strip_tiles);
     paned.connect_position_notify(move |p| {
         if !initialized.get() {
@@ -226,7 +255,7 @@ pub(super) fn build_resizable_right_strip_paned(
         let raw_w = total_w - p.position();
         let max_w = MAX_RIGHT_STRIP_WIDTH.min((total_w * 55 / 100).max(MIN_RIGHT_STRIP_WIDTH));
         let new_w = raw_w.clamp(MIN_RIGHT_STRIP_WIDTH, max_w);
-        let Some(media_c) = media_w.upgrade() else {
+        let Some(media_c) = settle_ctx.media_w.upgrade() else {
             return;
         };
         {
@@ -235,78 +264,70 @@ pub(super) fn build_resizable_right_strip_paned(
                 return;
             }
             m.right_strip_width = new_w;
+            m.strip_drag_pending = true;
         }
         let (tile_w, tile_h) = vertical_strip_tile_size(new_w);
         for tile in tiles_rc.iter() {
             tile.set_width_request(tile_w);
             tile.set_height_request(tile_h);
         }
-        schedule_strip_settle(
-            &pending_timer,
-            &media_w,
-            &stage_w,
-            &screen_w,
-            &pip_w,
-            &layout_w,
-        );
+        schedule_strip_settle(&settle_ctx, DRAG_SETTLE_MS);
     });
     paned
 }
 
-fn schedule_strip_settle(
-    pending_timer: &Rc<RefCell<Option<glib::SourceId>>>,
-    media_w: &std::rc::Weak<RefCell<MediaState>>,
-    stage_w: &glib::WeakRef<GtkBox>,
-    screen_w: &glib::WeakRef<Picture>,
-    pip_w: &glib::WeakRef<Overlay>,
-    layout_w: &glib::WeakRef<MenuButton>,
-) {
-    if let Some(id) = pending_timer.borrow_mut().take() {
+fn schedule_strip_settle(ctx: &StripSettleCtx, delay_ms: u64) {
+    if let Some(id) = ctx.pending_timer.borrow_mut().take() {
         id.remove();
     }
-    let timer_slot = Rc::clone(pending_timer);
-    let media_w = media_w.clone();
-    let stage_w = stage_w.clone();
-    let screen_w = screen_w.clone();
-    let pip_w = pip_w.clone();
-    let layout_w = layout_w.clone();
-    let id = glib::timeout_add_local_once(
-        std::time::Duration::from_millis(DRAG_SETTLE_MS),
-        move || {
-            *timer_slot.borrow_mut() = None;
-            let (Some(media_c), Some(stage_c), Some(screen_p), Some(pip_c), Some(layout_b)) = (
-                media_w.upgrade(),
-                stage_w.upgrade(),
-                screen_w.upgrade(),
-                pip_w.upgrade(),
-                layout_w.upgrade(),
-            ) else {
-                return;
-            };
-            let needs_rebuild = {
-                let m = media_c.borrow();
-                let sw = stage_c.width().max(0) as u32;
-                let sh = stage_c.height().max(0) as u32;
-                let rdp_inline = m.rdp_active
-                    && m.popout_window.is_none()
-                    && !(m.stage_is_whiteboard && m.hide_whiteboard);
-                let new_cap = page_size_for_mode_and_strip(
-                    m.layout_mode,
-                    rdp_inline,
-                    sw,
-                    sh,
-                    m.settings.max_videos_per_page as usize,
-                    m.horizontal_strip_height,
-                    m.right_strip_width,
-                );
-                new_cap != m.last_stage_page_capacity
-            };
-            if needs_rebuild {
-                rebuild_stage(&stage_c, &screen_p, &pip_c, &media_c, &layout_b);
-            } else {
-                sync_remote_video_viewports(&stage_c, &media_c);
-            }
-        },
-    );
-    *pending_timer.borrow_mut() = Some(id);
+    let ctx_cb = ctx.clone();
+    let id = glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), move || {
+        *ctx_cb.pending_timer.borrow_mut() = None;
+        let ptr_held = ctx_cb
+            .media_w
+            .upgrade()
+            .is_some_and(|m| m.borrow().stage_pointer_pressed)
+            || ctx_cb
+                .paned_w
+                .upgrade()
+                .is_some_and(|p| is_pointer_button_held(&p));
+        if ptr_held {
+            schedule_strip_settle(&ctx_cb, DRAG_HOLD_POLL_MS);
+            return;
+        }
+        let (Some(media_c), Some(stage_c), Some(screen_p), Some(pip_c), Some(layout_b)) = (
+            ctx_cb.media_w.upgrade(),
+            ctx_cb.stage_w.upgrade(),
+            ctx_cb.screen_w.upgrade(),
+            ctx_cb.pip_w.upgrade(),
+            ctx_cb.layout_w.upgrade(),
+        ) else {
+            return;
+        };
+        media_c.borrow_mut().strip_drag_pending = false;
+        let needs_rebuild = {
+            let m = media_c.borrow();
+            let sw = stage_c.width().max(0) as u32;
+            let sh = stage_c.height().max(0) as u32;
+            let rdp_inline = m.rdp_active
+                && m.popout_window.is_none()
+                && !(m.stage_is_whiteboard && m.hide_whiteboard);
+            let new_cap = page_size_for_mode_and_strip(
+                m.layout_mode,
+                rdp_inline,
+                sw,
+                sh,
+                m.settings.max_videos_per_page as usize,
+                m.horizontal_strip_height,
+                m.right_strip_width,
+            );
+            new_cap != m.last_stage_page_capacity
+        };
+        if needs_rebuild {
+            rebuild_stage(&stage_c, &screen_p, &pip_c, &media_c, &layout_b);
+        } else {
+            sync_remote_video_viewports(&stage_c, &media_c);
+        }
+    });
+    *ctx.pending_timer.borrow_mut() = Some(id);
 }

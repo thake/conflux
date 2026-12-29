@@ -11,7 +11,11 @@ pub enum HeadlessBackend {
     /// Uses `xvfb-run -a` (headless X11, used in CI and systems with xvfb installed).
     Xvfb,
     /// Uses `gnome-shell --headless --virtual-monitor` (isolated headless Wayland compositor).
-    GnomeHeadless { socket_name: String, child: Child },
+    GnomeHeadless {
+        socket_name: String,
+        compositor_bus_addr: Option<String>,
+        child: Child,
+    },
 }
 
 pub struct HeadlessDisplay {
@@ -40,17 +44,19 @@ impl HeadlessDisplay {
             let socket_name = format!("wayland-conflux-test-{pid}-{seq}");
             let socket_path = Path::new(&runtime_dir).join(&socket_name);
             let _ = std::fs::remove_file(&socket_path);
+            let bus_file = temp_config_dir.join("compositor.bus");
+            let _ = std::fs::remove_file(&bus_file);
 
             let dbus_bin = find_dbus_run_session();
             let mut gs_cmd = if let Some(dbus) = dbus_bin {
                 let mut c = Command::new(dbus);
                 c.args([
                     "--",
-                    "gnome-shell",
-                    "--headless",
-                    "--virtual-monitor",
-                    "1280x800",
-                    "--wayland-display",
+                    "sh",
+                    "-c",
+                    "printf '%s' \"$DBUS_SESSION_BUS_ADDRESS\" > \"$1\"; exec gnome-shell --headless --virtual-monitor 1280x800 --wayland-display \"$2\"",
+                    "conflux-headless-gs",
+                    &bus_file.to_string_lossy(),
                     &socket_name,
                 ]);
                 c
@@ -79,8 +85,16 @@ impl HeadlessDisplay {
             let deadline = Instant::now() + Duration::from_secs(8);
             while Instant::now() < deadline {
                 if socket_path.exists() {
+                    let compositor_bus_addr = std::fs::read_to_string(&bus_file)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
                     return Some(Self {
-                        backend: HeadlessBackend::GnomeHeadless { socket_name, child },
+                        backend: HeadlessBackend::GnomeHeadless {
+                            socket_name,
+                            compositor_bus_addr,
+                            child,
+                        },
                         temp_config_dir,
                     });
                 }
@@ -108,7 +122,11 @@ impl HeadlessDisplay {
                 c.env("GDK_BACKEND", "x11");
                 c
             }
-            HeadlessBackend::GnomeHeadless { socket_name, .. } => {
+            HeadlessBackend::GnomeHeadless {
+                socket_name,
+                compositor_bus_addr,
+                ..
+            } => {
                 let mut c = if !already_dbus && let Some(dbus) = find_dbus_run_session() {
                     let mut d = Command::new(dbus);
                     d.arg("--").arg(program).args(args);
@@ -121,6 +139,9 @@ impl HeadlessDisplay {
                 c.env_remove("DISPLAY");
                 c.env("WAYLAND_DISPLAY", socket_name);
                 c.env("GDK_BACKEND", "wayland");
+                if let Some(bus_addr) = compositor_bus_addr {
+                    c.env("CONFLUX_HEADLESS_COMPOSITOR_BUS", bus_addr);
+                }
                 c
             }
         };
@@ -134,7 +155,10 @@ impl HeadlessDisplay {
 
 impl Drop for HeadlessDisplay {
     fn drop(&mut self) {
-        if let HeadlessBackend::GnomeHeadless { child, socket_name } = &mut self.backend {
+        if let HeadlessBackend::GnomeHeadless {
+            child, socket_name, ..
+        } = &mut self.backend
+        {
             // Kill the entire process group (`-<pid>`) so `dbus-run-session`'s children
             // (`dbus-daemon`, `gnome-shell --headless`, `xdg-desktop-portal*`) never leak
             // across headless UI test runs and exhaust UID D-Bus connection limits.

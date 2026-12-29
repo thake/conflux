@@ -465,15 +465,24 @@ pub(super) async fn run_rounds_31_live(
             n
         }
 
+        use super::pointer_drag::{
+            find_paned_separator, interactive_mouse_drag_paned,
+            interactive_mouse_drag_paned_segments,
+        };
+
         let wait_settle = || async {
             glib::timeout_future(std::time::Duration::from_millis(280)).await;
             tick().await;
         };
 
+        h.window.present();
+        glib::timeout_future(std::time::Duration::from_millis(80)).await;
+        tick().await;
+
         let mut drag_errors = Vec::new();
 
-        // 1. Speaker (bottom strip): drag divider up -> enlarges strip & reduces visible streams,
-        //    then drag back down -> restores higher visible count.
+        // 1. Speaker (bottom strip): real mouse drag divider UP -> enlarges strip & reduces
+        //    visible streams, then real mouse drag BACK DOWN -> restores higher visible count.
         {
             let mut m = h.media.borrow_mut();
             m.layout_mode = LayoutMode::Speaker;
@@ -492,50 +501,100 @@ pub(super) async fn run_rounds_31_live(
         let sp_init_tiles = count_video_tiles(h.stage_container.upcast_ref());
         if let Some(paned) = find_strip_paned(h.stage_container.upcast_ref()) {
             let total_h = paned.height();
-            while cmd_rx.try_recv().is_ok() {}
-            // Drag divider upward so bottom strip grows to ~290px
-            paned.set_position((total_h - 290).max(120));
-            tick().await;
-            let live_h = h.media.borrow().horizontal_strip_height;
-            wait_settle().await;
-            let sp_large_cap = h.media.borrow().last_stage_page_capacity;
-            let sp_large_tiles = count_video_tiles(h.stage_container.upcast_ref());
-            let mut paused_any = false;
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                if let conflux_core::WebRtcMediaCommand::SetRemoteVideoViewport {
-                    visible: false,
-                    ..
-                } = cmd
-                {
-                    paused_any = true;
-                }
-            }
-            // Drag back down toward default 124px on the rebuilt Paned
-            let sp_shrunk_ok =
-                if let Some(paned2) = find_strip_paned(h.stage_container.upcast_ref()) {
-                    let h2 = paned2.height();
-                    paned2.set_position((h2 - 124).max(120));
-                    wait_settle().await;
-                    let cap_after = h.media.borrow().last_stage_page_capacity;
-                    cap_after > sp_large_cap
-                } else {
-                    false
-                };
-            if live_h < 220
-                || sp_large_cap >= sp_init_cap
-                || sp_large_tiles >= sp_init_tiles
-                || !paused_any
-                || !sp_shrunk_ok
-            {
+            let init_pos = paned.position();
+            let sep_h = find_paned_separator(&paned)
+                .map(|s| s.height())
+                .unwrap_or(0);
+            if sep_h < 6 {
                 drag_errors.push(format!(
-                    "Speaker(total_h={total_h}, live_h={live_h}, cap={sp_init_cap}->{sp_large_cap}, tiles={sp_init_tiles}->{sp_large_tiles}, paused={paused_any}, shrunk_ok={sp_shrunk_ok})"
+                    "Speaker(separator_too_thin: height={sep_h}px, expected >=6px)"
                 ));
+            }
+            while cmd_rx.try_recv().is_ok() {}
+            // Real human drag with a 280ms mid-drag pause while STILL holding the left mouse
+            // button down: dragging -85px, pausing > DRAG_SETTLE_MS (160ms), then continuing
+            // another -85px MUST keep the pointer grab alive and reach full ~294px strip height!
+            match interactive_mouse_drag_paned_segments(
+                &h.window,
+                &paned,
+                &[(0.0, -85.0, 280), (0.0, -85.0, 0)],
+            )
+            .await
+            {
+                Ok(drag_up_info) => {
+                    tick().await;
+                    let dragged_pos = paned.position();
+                    let live_h = h.media.borrow().horizontal_strip_height;
+                    wait_settle().await;
+                    let sp_large_cap = h.media.borrow().last_stage_page_capacity;
+                    let sp_large_tiles = count_video_tiles(h.stage_container.upcast_ref());
+                    let mut paused_any = false;
+                    while let Ok(cmd) = cmd_rx.try_recv() {
+                        if let conflux_core::WebRtcMediaCommand::SetRemoteVideoViewport {
+                            visible: false,
+                            ..
+                        } = cmd
+                        {
+                            paused_any = true;
+                        }
+                    }
+                    // Now mouse-drag the rebuilt separator BACK DOWN to shrink strip again!
+                    let (shrunk_h, shrunk_cap, shrunk_tiles, shrink_diag) = if let Some(paned2) =
+                        find_strip_paned(h.stage_container.upcast_ref())
+                    {
+                        let p2_before = paned2.position();
+                        match interactive_mouse_drag_paned(&h.window, &paned2, 0.0, 165.0).await {
+                            Ok(info) => {
+                                let p2_after = paned2.position();
+                                let (p2_min, p2_max) = (
+                                    paned2.property::<i32>("min-position"),
+                                    paned2.property::<i32>("max-position"),
+                                );
+                                wait_settle().await;
+                                (
+                                    h.media.borrow().horizontal_strip_height,
+                                    h.media.borrow().last_stage_page_capacity,
+                                    count_video_tiles(h.stage_container.upcast_ref()),
+                                    format!(
+                                        "p2={p2_before}->{p2_after}(min={p2_min},max={p2_max}) {info}"
+                                    ),
+                                )
+                            }
+                            Err(e) => (live_h, sp_large_cap, sp_large_tiles, format!("err:{e}")),
+                        }
+                    } else {
+                        (
+                            live_h,
+                            sp_large_cap,
+                            sp_large_tiles,
+                            "missing_paned2".into(),
+                        )
+                    };
+                    let sp_shrunk_ok = shrunk_h < live_h - 60
+                        && shrunk_cap > sp_large_cap
+                        && shrunk_tiles > sp_large_tiles;
+                    tracing::info!(
+                        "R31.7 Speaker interactive drag: sep_h={sep_h} pos={init_pos}->{dragged_pos} h={live_h}->{shrunk_h} cap={sp_init_cap}->{sp_large_cap}->{shrunk_cap} tiles={sp_init_tiles}->{sp_large_tiles}->{shrunk_tiles} paused={paused_any} up=[{drag_up_info}] down=[{shrink_diag}]"
+                    );
+                    if live_h < 250
+                        || sp_large_cap >= sp_init_cap
+                        || sp_large_tiles >= sp_init_tiles
+                        || !paused_any
+                        || !sp_shrunk_ok
+                    {
+                        drag_errors.push(format!(
+                            "Speaker(total_h={total_h}, pos={init_pos}->{dragged_pos}, live_h={live_h}->{shrunk_h}, cap={sp_init_cap}->{sp_large_cap}->{shrunk_cap}, tiles={sp_init_tiles}->{sp_large_tiles}->{shrunk_tiles}, paused={paused_any}, up=[{drag_up_info}], down=[{shrink_diag}])"
+                        ));
+                    }
+                }
+                Err(e) => drag_errors.push(format!("Speaker(drag_up_err={e})")),
             }
         } else {
             drag_errors.push("Speaker(missing_stage_strip_paned)".into());
         }
 
-        // 2. Top Strip: drag divider down -> enlarges top strip & reduces visible streams.
+        // 2. Top Strip: real mouse drag divider DOWN -> enlarges top strip & reduces visible
+        //    streams, then real mouse drag BACK UP -> restores higher visible count.
         {
             let mut m = h.media.borrow_mut();
             m.layout_mode = LayoutMode::TopStrip;
@@ -553,23 +612,84 @@ pub(super) async fn run_rounds_31_live(
         let top_init_cap = h.media.borrow().last_stage_page_capacity;
         let top_init_tiles = count_video_tiles(h.stage_container.upcast_ref());
         if let Some(paned) = find_strip_paned(h.stage_container.upcast_ref()) {
-            paned.set_position(290);
-            tick().await;
-            let live_h = h.media.borrow().horizontal_strip_height;
-            wait_settle().await;
-            let top_large_cap = h.media.borrow().last_stage_page_capacity;
-            let top_large_tiles = count_video_tiles(h.stage_container.upcast_ref());
-            if live_h < 220 || top_large_cap >= top_init_cap || top_large_tiles >= top_init_tiles {
+            let init_pos = paned.position();
+            let sep_h = find_paned_separator(&paned)
+                .map(|s| s.height())
+                .unwrap_or(0);
+            if sep_h < 6 {
                 drag_errors.push(format!(
-                    "TopStrip(live_h={live_h}, cap={top_init_cap}->{top_large_cap}, tiles={top_init_tiles}->{top_large_tiles})"
+                    "TopStrip(separator_too_thin: height={sep_h}px, expected >=6px)"
                 ));
+            }
+            match interactive_mouse_drag_paned_segments(
+                &h.window,
+                &paned,
+                &[(0.0, 85.0, 280), (0.0, 85.0, 0)],
+            )
+            .await
+            {
+                Ok(drag_down_info) => {
+                    tick().await;
+                    let dragged_pos = paned.position();
+                    let live_h = h.media.borrow().horizontal_strip_height;
+                    wait_settle().await;
+                    let top_large_cap = h.media.borrow().last_stage_page_capacity;
+                    let top_large_tiles = count_video_tiles(h.stage_container.upcast_ref());
+                    let (shrunk_h, shrunk_cap, shrunk_tiles, shrink_diag) = if let Some(paned2) =
+                        find_strip_paned(h.stage_container.upcast_ref())
+                    {
+                        let p2_before = paned2.position();
+                        match interactive_mouse_drag_paned(&h.window, &paned2, 0.0, -165.0).await {
+                            Ok(info) => {
+                                let p2_after = paned2.position();
+                                let (p2_min, p2_max) = (
+                                    paned2.property::<i32>("min-position"),
+                                    paned2.property::<i32>("max-position"),
+                                );
+                                wait_settle().await;
+                                (
+                                    h.media.borrow().horizontal_strip_height,
+                                    h.media.borrow().last_stage_page_capacity,
+                                    count_video_tiles(h.stage_container.upcast_ref()),
+                                    format!(
+                                        "p2={p2_before}->{p2_after}(min={p2_min},max={p2_max}) {info}"
+                                    ),
+                                )
+                            }
+                            Err(e) => (live_h, top_large_cap, top_large_tiles, format!("err:{e}")),
+                        }
+                    } else {
+                        (
+                            live_h,
+                            top_large_cap,
+                            top_large_tiles,
+                            "missing_paned2".into(),
+                        )
+                    };
+                    let top_shrunk_ok = shrunk_h < live_h - 60
+                        && shrunk_cap > top_large_cap
+                        && shrunk_tiles > top_large_tiles;
+                    tracing::info!(
+                        "R31.7 TopStrip interactive drag: sep_h={sep_h} pos={init_pos}->{dragged_pos} h={live_h}->{shrunk_h} cap={top_init_cap}->{top_large_cap}->{shrunk_cap} tiles={top_init_tiles}->{top_large_tiles}->{shrunk_tiles} down=[{drag_down_info}] up=[{shrink_diag}]"
+                    );
+                    if live_h < 250
+                        || top_large_cap >= top_init_cap
+                        || top_large_tiles >= top_init_tiles
+                        || !top_shrunk_ok
+                    {
+                        drag_errors.push(format!(
+                            "TopStrip(pos={init_pos}->{dragged_pos}, live_h={live_h}->{shrunk_h}, cap={top_init_cap}->{top_large_cap}->{shrunk_cap}, tiles={top_init_tiles}->{top_large_tiles}->{shrunk_tiles}, down=[{drag_down_info}], up=[{shrink_diag}])"
+                        ));
+                    }
+                }
+                Err(e) => drag_errors.push(format!("TopStrip(drag_down_err={e})")),
             }
         } else {
             drag_errors.push("TopStrip(missing_stage_strip_paned)".into());
         }
 
-        // 3. Strip Right (SideBySide): drag divider left -> enlarges right strip & reduces visible
-        //    streams, then drag back right -> restores higher visible count.
+        // 3. Strip Right (SideBySide): real mouse drag divider LEFT -> enlarges right strip &
+        //    reduces visible streams, then real mouse drag BACK RIGHT -> restores higher count.
         {
             let mut m = h.media.borrow_mut();
             m.layout_mode = LayoutMode::SideBySide;
@@ -588,30 +708,74 @@ pub(super) async fn run_rounds_31_live(
         let right_init_tiles = count_video_tiles(h.stage_container.upcast_ref());
         if let Some(paned) = find_strip_paned(h.stage_container.upcast_ref()) {
             let total_w = paned.width();
-            paned.set_position((total_w - 420).max(160));
-            tick().await;
-            let live_w = h.media.borrow().right_strip_width;
-            wait_settle().await;
-            let right_large_cap = h.media.borrow().last_stage_page_capacity;
-            let right_large_tiles = count_video_tiles(h.stage_container.upcast_ref());
-            let right_shrunk_ok =
-                if let Some(paned2) = find_strip_paned(h.stage_container.upcast_ref()) {
-                    let w2 = paned2.width();
-                    paned2.set_position((w2 - 214).max(160));
-                    wait_settle().await;
-                    let cap_after = h.media.borrow().last_stage_page_capacity;
-                    cap_after > right_large_cap
-                } else {
-                    false
-                };
-            if live_w < 340
-                || right_large_cap >= right_init_cap
-                || right_large_tiles >= right_init_tiles
-                || !right_shrunk_ok
-            {
+            let init_pos = paned.position();
+            let sep_w = find_paned_separator(&paned).map(|s| s.width()).unwrap_or(0);
+            if sep_w < 6 {
                 drag_errors.push(format!(
-                    "StripRight(total_w={total_w}, live_w={live_w}, cap={right_init_cap}->{right_large_cap}, tiles={right_init_tiles}->{right_large_tiles}, shrunk_ok={right_shrunk_ok})"
+                    "StripRight(separator_too_thin: width={sep_w}px, expected >=6px)"
                 ));
+            }
+            match interactive_mouse_drag_paned_segments(
+                &h.window,
+                &paned,
+                &[(-105.0, 0.0, 280), (-105.0, 0.0, 0)],
+            )
+            .await
+            {
+                Ok(drag_left_info) => {
+                    tick().await;
+                    let dragged_pos = paned.position();
+                    let live_w = h.media.borrow().right_strip_width;
+                    wait_settle().await;
+                    let right_large_cap = h.media.borrow().last_stage_page_capacity;
+                    let right_large_tiles = count_video_tiles(h.stage_container.upcast_ref());
+                    let (shrunk_w, shrunk_cap, shrunk_tiles, shrink_diag) = if let Some(paned2) =
+                        find_strip_paned(h.stage_container.upcast_ref())
+                    {
+                        let p2_before = paned2.position();
+                        match interactive_mouse_drag_paned(&h.window, &paned2, 205.0, 0.0).await {
+                            Ok(info) => {
+                                let p2_after = paned2.position();
+                                wait_settle().await;
+                                (
+                                    h.media.borrow().right_strip_width,
+                                    h.media.borrow().last_stage_page_capacity,
+                                    count_video_tiles(h.stage_container.upcast_ref()),
+                                    format!("p2={p2_before}->{p2_after} {info}"),
+                                )
+                            }
+                            Err(e) => (
+                                live_w,
+                                right_large_cap,
+                                right_large_tiles,
+                                format!("err:{e}"),
+                            ),
+                        }
+                    } else {
+                        (
+                            live_w,
+                            right_large_cap,
+                            right_large_tiles,
+                            "missing_paned2".into(),
+                        )
+                    };
+                    let right_shrunk_ok = shrunk_w < live_w - 80
+                        && shrunk_cap > right_large_cap
+                        && shrunk_tiles > right_large_tiles;
+                    tracing::info!(
+                        "R31.7 StripRight interactive drag: sep_w={sep_w} pos={init_pos}->{dragged_pos} w={live_w}->{shrunk_w} cap={right_init_cap}->{right_large_cap}->{shrunk_cap} tiles={right_init_tiles}->{right_large_tiles}->{shrunk_tiles} left=[{drag_left_info}] right=[{shrink_diag}]"
+                    );
+                    if live_w < 370
+                        || right_large_cap >= right_init_cap
+                        || right_large_tiles >= right_init_tiles
+                        || !right_shrunk_ok
+                    {
+                        drag_errors.push(format!(
+                            "StripRight(total_w={total_w}, pos={init_pos}->{dragged_pos}, live_w={live_w}->{shrunk_w}, cap={right_init_cap}->{right_large_cap}->{shrunk_cap}, tiles={right_init_tiles}->{right_large_tiles}->{shrunk_tiles}, left=[{drag_left_info}], right=[{shrink_diag}])"
+                        ));
+                    }
+                }
+                Err(e) => drag_errors.push(format!("StripRight(drag_left_err={e})")),
             }
         } else {
             drag_errors.push("StripRight(missing_stage_strip_paned)".into());

@@ -23,6 +23,7 @@ use paging::{
     GALLERY_AVATAR_PAGE_SIZE, MIN_HORIZONTAL_STRIP_HEIGHT, MIN_RIGHT_STRIP_WIDTH, build_pager_bar,
     horizontal_strip_tile_size, page_range, vertical_strip_tile_size,
 };
+pub(crate) use strip_resize::is_pointer_button_held;
 pub(crate) use viewport::sync_remote_video_viewports;
 
 pub(crate) fn rebuild_stage(
@@ -32,6 +33,7 @@ pub(crate) fn rebuild_stage(
     media: &Rc<RefCell<MediaState>>,
     layout_btn: &MenuButton,
 ) {
+    media.borrow_mut().strip_drag_pending = false;
     let (
         mode,
         pinned,
@@ -435,7 +437,11 @@ pub(crate) fn rebuild_stage(
                 .vexpand(has_video_tiles)
                 .propagate_natural_height(!has_video_tiles)
                 .hscrollbar_policy(gtk4::PolicyType::Automatic)
-                .vscrollbar_policy(gtk4::PolicyType::Never)
+                .vscrollbar_policy(if has_video_tiles {
+                    gtk4::PolicyType::External
+                } else {
+                    gtk4::PolicyType::Never
+                })
                 .height_request(if has_video_tiles {
                     MIN_HORIZONTAL_STRIP_HEIGHT
                 } else {

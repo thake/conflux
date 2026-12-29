@@ -270,6 +270,10 @@ pub(crate) struct MediaState {
     pub(crate) horizontal_strip_height: i32,
     /// User-resized vertical filmstrip width in Strip Right (Side-by-Side) mode.
     pub(crate) right_strip_width: i32,
+    /// True while a mouse button or touch is currently held down on the stage container.
+    pub(crate) stage_pointer_pressed: bool,
+    /// True while a filmstrip Paned drag/settle is active (suppresses 1s polling rebuild races).
+    pub(crate) strip_drag_pending: bool,
     /// Persistent slot in the bottom action-button row where stage pagination renders.
     pub(crate) stage_pager_slot: Option<gtk4::Box>,
     pub(crate) webrtc_audio_rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -450,6 +454,8 @@ impl MediaState {
             last_stage_page_capacity: 0,
             horizontal_strip_height: crate::stage::DEFAULT_HORIZONTAL_STRIP_HEIGHT,
             right_strip_width: crate::stage::DEFAULT_RIGHT_STRIP_WIDTH,
+            stage_pointer_pressed: false,
+            strip_drag_pending: false,
             stage_pager_slot: None,
             webrtc_audio_rx_packets: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             webrtc_speaker_muted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
