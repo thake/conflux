@@ -138,6 +138,12 @@ pub(super) fn build_resizable_horizontal_strip_paned(
         layout_w: layout_btn.downgrade(),
     };
     let tiles_rc = Rc::new(strip_tiles);
+    let destroy_timer_h = Rc::clone(&settle_ctx.pending_timer);
+    paned.connect_destroy(move |_| {
+        if let Some(id) = destroy_timer_h.borrow_mut().take() {
+            id.remove();
+        }
+    });
     paned.connect_position_notify(move |p| {
         if !initialized.get() {
             return;
@@ -160,6 +166,7 @@ pub(super) fn build_resizable_horizontal_strip_paned(
                 return;
             }
             m.horizontal_strip_height = new_h;
+            m.last_rendered_pip_strip = (true, new_h, m.last_rendered_pip_strip.2);
             m.strip_drag_pending = true;
         }
         let (tile_w, tile_h) = horizontal_strip_tile_size(new_h);
@@ -167,18 +174,30 @@ pub(super) fn build_resizable_horizontal_strip_paned(
             tile.set_width_request(tile_w);
             tile.set_height_request(tile_h);
         }
-        if !strip_at_top && let Some(pip) = settle_ctx.pip_w.upgrade() {
-            position_self_pip(&pip, LayoutMode::Speaker, true, new_h);
+        if let Some(pip) = settle_ctx.pip_w.upgrade() {
+            let (corner, right_w, is_wb, drag_active) = {
+                let m = media_c.borrow();
+                (
+                    m.settings.self_pip_corner_override(),
+                    m.right_strip_width,
+                    m.stage_is_whiteboard,
+                    m.pip_drag_active,
+                )
+            };
+            if !drag_active {
+                position_self_pip(&pip, mode, true, new_h, right_w, corner, is_wb);
+            }
         }
         schedule_strip_settle(&settle_ctx, DRAG_SETTLE_MS);
     });
     paned
 }
 
-/// Builds a horizontal `Paned` splitting `main_widget` and `side_col` for `SideBySide`
-/// ("Strip Right"), wiring live 16:9 tile scaling + debounced re-pagination.
+/// Builds a horizontal `Paned` splitting `main_widget` and `side_col` for `StripLeft` ("Strip
+/// Left") or `SideBySide` ("Strip Right"), wiring live 16:9 tile scaling + debounced re-pagination.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_resizable_right_strip_paned(
+pub(super) fn build_resizable_vertical_strip_paned(
+    mode: LayoutMode,
     main_widget: &gtk4::Widget,
     side_col: &GtkBox,
     strip_tiles: Vec<Overlay>,
@@ -189,23 +208,29 @@ pub(super) fn build_resizable_right_strip_paned(
     media: &Rc<RefCell<MediaState>>,
     layout_btn: &MenuButton,
 ) -> Paned {
+    let strip_on_left = mode == LayoutMode::StripLeft;
     let paned = Paned::builder()
         .orientation(Orientation::Horizontal)
         .hexpand(true)
         .vexpand(true)
         .wide_handle(true)
-        .resize_start_child(true)
-        .resize_end_child(false)
+        .resize_start_child(!strip_on_left)
+        .resize_end_child(strip_on_left)
         .shrink_start_child(true)
         .shrink_end_child(true)
         .margin_top(6)
         .margin_bottom(6)
         .margin_start(6)
         .margin_end(6)
-        .start_child(main_widget)
-        .end_child(side_col)
         .css_classes(["stage-strip-paned"])
         .build();
+    if strip_on_left {
+        paned.set_start_child(Some(side_col));
+        paned.set_end_child(Some(main_widget));
+    } else {
+        paned.set_start_child(Some(main_widget));
+        paned.set_end_child(Some(side_col));
+    }
 
     let initialized = Rc::new(Cell::new(false));
     let stage_w_px = stage_container.width();
@@ -214,7 +239,12 @@ pub(super) fn build_resizable_right_strip_paned(
             MIN_RIGHT_STRIP_WIDTH,
             MAX_RIGHT_STRIP_WIDTH.min((stage_w_px * 55 / 100).max(MIN_RIGHT_STRIP_WIDTH)),
         );
-        paned.set_position((stage_w_px - 12 - clamped_w).max(160));
+        let init_pos = if strip_on_left {
+            clamped_w
+        } else {
+            (stage_w_px - 12 - clamped_w).max(160)
+        };
+        paned.set_position(init_pos);
         initialized.set(true);
     } else {
         let paned_w = paned.downgrade();
@@ -227,7 +257,12 @@ pub(super) fn build_resizable_right_strip_paned(
                         MIN_RIGHT_STRIP_WIDTH,
                         MAX_RIGHT_STRIP_WIDTH.min((w * 55 / 100).max(MIN_RIGHT_STRIP_WIDTH)),
                     );
-                    p.set_position((w - target).max(160));
+                    let pos = if strip_on_left {
+                        target
+                    } else {
+                        (w - target).max(160)
+                    };
+                    p.set_position(pos);
                 }
             }
             init_c.set(true);
@@ -244,6 +279,12 @@ pub(super) fn build_resizable_right_strip_paned(
         layout_w: layout_btn.downgrade(),
     };
     let tiles_rc = Rc::new(strip_tiles);
+    let destroy_timer_v = Rc::clone(&settle_ctx.pending_timer);
+    paned.connect_destroy(move |_| {
+        if let Some(id) = destroy_timer_v.borrow_mut().take() {
+            id.remove();
+        }
+    });
     paned.connect_position_notify(move |p| {
         if !initialized.get() {
             return;
@@ -252,7 +293,11 @@ pub(super) fn build_resizable_right_strip_paned(
         if total_w < 260 {
             return;
         }
-        let raw_w = total_w - p.position();
+        let raw_w = if strip_on_left {
+            p.position()
+        } else {
+            total_w - p.position()
+        };
         let max_w = MAX_RIGHT_STRIP_WIDTH.min((total_w * 55 / 100).max(MIN_RIGHT_STRIP_WIDTH));
         let new_w = raw_w.clamp(MIN_RIGHT_STRIP_WIDTH, max_w);
         let Some(media_c) = settle_ctx.media_w.upgrade() else {
@@ -264,12 +309,27 @@ pub(super) fn build_resizable_right_strip_paned(
                 return;
             }
             m.right_strip_width = new_w;
+            m.last_rendered_pip_strip = (true, m.last_rendered_pip_strip.1, new_w);
             m.strip_drag_pending = true;
         }
         let (tile_w, tile_h) = vertical_strip_tile_size(new_w);
         for tile in tiles_rc.iter() {
             tile.set_width_request(tile_w);
             tile.set_height_request(tile_h);
+        }
+        if let Some(pip) = settle_ctx.pip_w.upgrade() {
+            let (corner, horiz_h, is_wb, drag_active) = {
+                let m = media_c.borrow();
+                (
+                    m.settings.self_pip_corner_override(),
+                    m.horizontal_strip_height,
+                    m.stage_is_whiteboard,
+                    m.pip_drag_active,
+                )
+            };
+            if !drag_active {
+                position_self_pip(&pip, mode, true, horiz_h, new_w, corner, is_wb);
+            }
         }
         schedule_strip_settle(&settle_ctx, DRAG_SETTLE_MS);
     });
@@ -283,14 +343,14 @@ fn schedule_strip_settle(ctx: &StripSettleCtx, delay_ms: u64) {
     let ctx_cb = ctx.clone();
     let id = glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), move || {
         *ctx_cb.pending_timer.borrow_mut() = None;
+        let Some(paned_alive) = ctx_cb.paned_w.upgrade() else {
+            return;
+        };
         let ptr_held = ctx_cb
             .media_w
             .upgrade()
             .is_some_and(|m| m.borrow().stage_pointer_pressed)
-            || ctx_cb
-                .paned_w
-                .upgrade()
-                .is_some_and(|p| is_pointer_button_held(&p));
+            || is_pointer_button_held(&paned_alive);
         if ptr_held {
             schedule_strip_settle(&ctx_cb, DRAG_HOLD_POLL_MS);
             return;
@@ -305,6 +365,9 @@ fn schedule_strip_settle(ctx: &StripSettleCtx, delay_ms: u64) {
             return;
         };
         media_c.borrow_mut().strip_drag_pending = false;
+        if !stage_c.is_mapped() || !paned_alive.is_mapped() {
+            return;
+        }
         let needs_rebuild = {
             let m = media_c.borrow();
             let sw = stage_c.width().max(0) as u32;
@@ -323,8 +386,25 @@ fn schedule_strip_settle(ctx: &StripSettleCtx, delay_ms: u64) {
             );
             // Also rebuild when multi-tile spotlight aspect ratio crosses the optimal column
             // threshold (e.g., 2 pinned 16:9 streams flipping between 2x1 and 1x2).
-            let multi_spotlight = m.pinned_ssrcs.len() + usize::from(rdp_inline) >= 2;
-            new_cap != m.last_stage_page_capacity || multi_spotlight
+            let grid_cols_changed = if m.last_stage_grid_cols > 0
+                && m.last_stage_grid_item_count >= 2
+                && sw > 0
+                && sh > 0
+            {
+                let (aw, ah) = super::paging::spotlight_available_size(
+                    m.layout_mode,
+                    sw as i32,
+                    sh as i32,
+                    m.last_stage_has_strip,
+                    m.horizontal_strip_height,
+                    m.right_strip_width,
+                );
+                super::paging::optimal_grid_columns(m.last_stage_grid_item_count, aw, ah)
+                    != m.last_stage_grid_cols
+            } else {
+                false
+            };
+            new_cap != m.last_stage_page_capacity || grid_cols_changed
         };
         if needs_rebuild {
             rebuild_stage(&stage_c, &screen_p, &pip_c, &media_c, &layout_b);

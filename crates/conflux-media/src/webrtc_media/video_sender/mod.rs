@@ -225,7 +225,7 @@ impl WebRtcVideoSender {
                     .property("fd", fd)
                     .property("path", node_id.to_string())
                     .property("do-timestamp", true)
-                    .property("keepalive-time", 500i32)
+                    .property("keepalive-time", 200i32)
                     .build()
                     .map_err(|_| MediaError::MissingElement("pipewiresrc".into()))?
             }
@@ -246,6 +246,7 @@ impl WebRtcVideoSender {
         // duplicate frames to a steady constant framerate so the encoder continuously produces frames & keyframes.
         let rate = if is_pipewire_screen {
             gst::ElementFactory::make("videorate")
+                .property("skip-to-first", true)
                 .build()
                 .map_err(|_| MediaError::MissingElement("videorate".into()))?
         } else {
@@ -282,15 +283,41 @@ impl WebRtcVideoSender {
             .build()
             .map_err(|_| MediaError::MissingElement("tee".into()))?;
 
-        pipeline
-            .add_many([&src, &conv_in, &scale, &rate, &rgba_filter, &tee])
-            .map_err(|e| MediaError::Pipeline(e.to_string()))?;
         // Webcam (`drop-only=true`): drop excess frames BEFORE scaling/CSC, and scale BEFORE CSC.
-        // PipeWire screenshare (variable 0/1 fps): scale BEFORE CSC, keep `videorate` after so
-        // duplicated static desktop frames are not re-scaled/re-converted 15x/sec.
+        // PipeWire screenshare (variable 0/1..144 Hz Wayland desktops): place a `drop-only`
+        // `videorate` BEFORE `videoscale`/`videoconvert` so 60–144 Hz monitor refreshes are
+        // dropped before CPU scaling/CSC, and keep the duplicating `videorate` AFTER so static
+        // 0/1 fps desktop frames are duplicated without re-scaling/re-converting every frame.
         if is_pipewire_screen {
-            gst::Element::link_many([&src, &scale, &conv_in, &rate, &rgba_filter, &tee])
+            let rate_drop = gst::ElementFactory::make("videorate")
+                .property("drop-only", true)
+                .property("max-rate", fps.max(5))
+                .build()
+                .map_err(|_| MediaError::MissingElement("videorate".into()))?;
+            pipeline
+                .add_many([
+                    &src,
+                    &rate_drop,
+                    &scale,
+                    &conv_in,
+                    &rate,
+                    &rgba_filter,
+                    &tee,
+                ])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+            gst::Element::link_many([
+                &src,
+                &rate_drop,
+                &scale,
+                &conv_in,
+                &rate,
+                &rgba_filter,
+                &tee,
+            ])
         } else {
+            pipeline
+                .add_many([&src, &conv_in, &scale, &rate, &rgba_filter, &tee])
+                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             gst::Element::link_many([&src, &rate, &scale, &conv_in, &rgba_filter, &tee])
         }
         .map_err(|e| MediaError::Pipeline(format!("WebRTC video input link failed: {e}")))?;
@@ -302,7 +329,7 @@ impl WebRtcVideoSender {
             Arc::new(std::sync::Mutex::new(None));
         let sfu_subscribed_mask: Arc<std::sync::Mutex<Option<Arc<AtomicU8>>>> =
             Arc::new(std::sync::Mutex::new(None));
-        let initial_bitrate_bps: u32 = if is_screenshare { 1_200_000 } else { 550_000 };
+        let initial_bitrate_bps: u32 = if is_screenshare { 1_500_000 } else { 550_000 };
         let applied_bitrate_bps = Arc::new(AtomicU32::new(initial_bitrate_bps));
         let applied_height = Arc::new(AtomicU32::new(height.max(90) as u32));
 
@@ -378,6 +405,7 @@ impl WebRtcVideoSender {
                 .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
             let built_enc =
                 hwaccel::build_video_encoder(codec, initial_bitrate_bps, fps.max(15), allow_hw)?;
+            hwaccel::tune_vpx_encoder(&built_enc, is_screenshare, height);
             let enc_fmt_caps = gst::Caps::builder("video/x-raw")
                 .field("format", built_enc.input_format)
                 .build();

@@ -81,7 +81,9 @@ impl AppContext {
             chat_list: self.meeting.chat_list.clone(),
             chat_recipient_dropdown: self.meeting.chat_recipient_dropdown.clone(),
             chat_recipients: Rc::clone(&self.chat_recipients),
+            chat_scroll: self.meeting.chat_scroll.clone(),
             chat_send_btn: self.meeting.chat_send_btn.clone(),
+            chat_view: self.meeting.chat_view.clone(),
             controls_wrap: self.meeting.controls_wrap.clone(),
             devices_btn: self.header.devices_btn.clone(),
             diagnostics_hud: self.meeting.diagnostics_hud.clone(),
@@ -91,6 +93,7 @@ impl AppContext {
             e2ee_badge: self.header.e2ee_badge.clone(),
             e2ee_entry: self.prejoin.e2ee_entry.clone(),
             editing_room_id: Rc::clone(&self.editing_room_id),
+            enlarge_self_check: self.header.enlarge_self_check.clone(),
             first_shortcut_btn: self
                 .settings
                 .shortcut_buttons
@@ -201,6 +204,7 @@ impl AppContext {
             stats_video_lbl: self.header.stats_video_lbl.clone(),
             status_badge: self.header.status_badge.clone(),
             status_pill: self.header.status_pill.clone(),
+            strip_left_btn: self.header.strip_left_btn.clone(),
             test_mic_btn: self.settings.test_mic_btn.clone(),
             test_video_btn: self.settings.test_video_btn.clone(),
             test_video_preview: self.settings.test_video_preview.clone(),

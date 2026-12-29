@@ -503,9 +503,14 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             };
             if remote_takeover {
                 info!(%presenter_name, "Another participant took over screen sharing — stopping local share and switching to viewer");
-                let (pw_to_hide, webrtc_cmd_tx) = {
+                let (pw_to_hide, webrtc_cmd_tx, unfs) = {
                     let mut m = media.borrow_mut();
                     if let Some(h) = m.rdp_task.take() {
+                        h.abort();
+                    }
+                    if let Ok(mut g) = ctx.as_init_task.lock()
+                        && let Some(h) = g.take()
+                    {
                         h.abort();
                     }
                     super::super::vbss::clear_vbss_state(&mut m, &rt_for_media);
@@ -514,8 +519,10 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     m.screen_capture = None;
                     m.screencast = None;
                     m.webrtc_screen_tx = None;
+                    m.webrtc_screen_quality = None;
                     m.rdp_active = false;
-                    (m.presenter_window.clone(), m.webrtc_cmd_tx.clone())
+                    let unfs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
+                    (m.presenter_window.clone(), m.webrtc_cmd_tx.clone(), unfs)
                 };
                 if let Some(cmd_tx) = webrtc_cmd_tx {
                     let _ =
@@ -526,7 +533,12 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                             has_audio: false,
                         });
                 }
+                // Restore main window BEFORE `unfullscreen()` so Wayland compositors always
+                // apply unfullscreen to a mapped surface.
                 crate::presenter_window::restore_main_window_if_hidden(&media, &ctx.window);
+                if unfs {
+                    ctx.window.unfullscreen();
+                }
                 if let Some(pw) = pw_to_hide {
                     pw.hide();
                 }
@@ -534,7 +546,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 set_dock_btn_state(
                     &share_btn_for_loop,
                     "screen-shared-symbolic",
-                    "Share",
+                    &tr("dock.share"),
                     DockStyle::Normal,
                 );
                 status_pill.set_tooltip_text(Some(&format!("Viewing {presenter_name}'s screen")));

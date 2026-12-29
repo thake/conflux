@@ -266,6 +266,7 @@
   "breakouts.template_save": "Speichern",
   "breakouts.template_saved": "Breakout-Vorlage „{name}“ gespeichert",
   "breakouts.duration_label": "Dauer (Min.):",
+  "breakouts.duration_unlimited": "Unbegrenzt",
   "breakouts.free_join": "Teilnehmende dürfen Raum wählen",
   "breakouts.room_names_heading": "Raumnamen",
   "breakouts.rooms_label": "Räume:",
@@ -359,5 +360,10 @@
   "settings.rvm_progress": "Lade RVM… {pct}%",
   "settings.rvm_download_failed": "Download fehlgeschlagen: {err}",
   "settings.pinned_layout": "Bevorzugte Ansicht beim Anheften",
-  "settings.pinned_layout_tooltip": "Wählt das Bühnenlayout, das automatisch aktiviert wird, wenn ein Stream oder geteilter Bildschirm aus der Galerie angeheftet wird"
+  "settings.pinned_layout_tooltip": "Wählt das Bühnenlayout, das automatisch aktiviert wird, wenn ein Stream oder geteilter Bildschirm aus der Galerie angeheftet wird",
+  "view.strip_left": "Ansicht: Leiste links",
+  "view.opt_strip_left": "Leiste links",
+  "view.enlarge_self": "Eigenansicht vergrößern",
+  "pip.enlarge_tooltip": "Eigenansicht vergrößern",
+  "pip.shrink_tooltip": "Eigenansicht verkleinern"
 }

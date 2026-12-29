@@ -7,7 +7,7 @@ impl AppContext {
     /// Single source of truth for tearing down live audio, video, screen share, popout,
     /// presenter companion, and screen-sleep inhibition.
     pub(crate) fn teardown_media(&self) {
-        let (popout_to_close, pw_to_hide, should_restore_main) = {
+        let (popout_to_close, pw_to_hide, should_restore_main, was_auto_fs) = {
             self.webrtc_start_gen.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut g) = self.webrtc_start_task.lock()
                 && let Some(h) = g.take()
@@ -77,6 +77,11 @@ impl AppContext {
             m.breakout_timers.clear();
             m.typing_users.clear();
             m.unread_chat_count = 0;
+            m.first_unread_chat_row = None;
+            m.stage_pointer_pressed = false;
+            m.strip_drag_pending = false;
+            m.pip_drag_active = false;
+            let was_auto_fs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
             m.active_speaker_name = None;
             m.ptt_active = false;
             m.prejoin_cam_wanted = false;
@@ -120,13 +125,18 @@ impl AppContext {
                 m.popout_window.take(),
                 m.presenter_window.clone(),
                 should_restore,
+                was_auto_fs,
             )
         };
-        // Present main window ONLY AFTER `MediaState` RefCell borrow is dropped!
+        // Present main window ONLY AFTER `MediaState` RefCell borrow is dropped, and BEFORE
+        // `unfullscreen()` so Wayland compositors always apply unfullscreen to a mapped surface.
         if should_restore_main {
             self.window.set_visible(true);
             self.window.present();
             crate::stage::sync_remote_video_viewports(&self.meeting.stage_container, &self.media);
+        }
+        if was_auto_fs {
+            self.window.unfullscreen();
         }
         if let Some(pw) = pw_to_hide {
             pw.hide();
@@ -213,7 +223,14 @@ impl AppContext {
     /// (WebRTC, SfB VbSS, SfB Legacy RDP) — invoked from the dock Share button, Minimal Mode Stop,
     /// capability revocation, and external GNOME/Wayland PipeWire termination.
     pub(crate) fn stop_local_screen_share(&self) -> bool {
-        let (was_sharing, was_webrtc, cleared_rdp, pw_to_hide, should_restore_main) = {
+        let (
+            was_sharing,
+            was_webrtc,
+            cleared_rdp,
+            pw_to_hide,
+            should_restore_main,
+            should_unfullscreen,
+        ) = {
             let mut m = self.media.borrow_mut();
             let active = m.screencast.is_some()
                 || m.screen_capture.is_some()
@@ -222,9 +239,15 @@ impl AppContext {
                 || m.fake_screen_sharing;
             if !active {
                 let restore = m.take_restore_main_window();
-                (false, false, false, None, restore)
+                let unfs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
+                (false, false, false, None, restore, unfs)
             } else {
                 if let Some(h) = m.rdp_task.take() {
+                    h.abort();
+                }
+                if let Ok(mut g) = self.as_init_task.lock()
+                    && let Some(h) = g.take()
+                {
                     h.abort();
                 }
                 crate::app::vbss::clear_vbss_state(&mut m, &self.rt);
@@ -257,20 +280,26 @@ impl AppContext {
                     false
                 };
                 let restore = m.take_restore_main_window();
+                let unfs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
                 (
                     true,
                     was_webrtc,
                     cleared_rdp,
                     m.presenter_window.clone(),
                     restore,
+                    unfs,
                 )
             }
         };
-        // Present main window ONLY AFTER `MediaState` RefCell borrow is dropped!
+        // Present main window ONLY AFTER `MediaState` RefCell borrow is dropped, and BEFORE
+        // `unfullscreen()` so Wayland compositors always apply unfullscreen to a mapped surface.
         if should_restore_main {
             self.window.set_visible(true);
             self.window.present();
             crate::stage::sync_remote_video_viewports(&self.meeting.stage_container, &self.media);
+        }
+        if should_unfullscreen {
+            self.window.unfullscreen();
         }
         if !was_sharing {
             return false;
@@ -330,12 +359,24 @@ impl AppContext {
     ) {
         let mode = ShareStartMode::from_key(&self.media.borrow().settings.share_start_mode);
         let probe = probe_monitor_placement(&self.window, is_monitor, shared_pos, shared_size);
-        match decide_share_start_action(
+        let action = decide_share_start_action(
             mode,
             probe.monitor_count,
             probe.window_on_shared_monitor,
             probe.non_shared_monitor.is_some(),
-        ) {
+        );
+        tracing::info!(
+            ?mode,
+            ?action,
+            monitor_count = probe.monitor_count,
+            window_on_shared_monitor = probe.window_on_shared_monitor,
+            target_monitor = ?probe.non_shared_monitor.as_ref().and_then(|m| m.connector()),
+            is_monitor,
+            ?shared_pos,
+            ?shared_size,
+            "Resolved screen-share window placement"
+        );
+        match action {
             ShareStartAction::EnterMinimalMode => {
                 crate::presenter_window::enter_minimal_presenter_mode(
                     &self.media,
@@ -346,16 +387,20 @@ impl AppContext {
             }
             ShareStartAction::MoveFullWindowToOtherMonitor => {
                 if let Some(target_mon) = probe.non_shared_monitor {
-                    tracing::info!(
-                        monitor = ?target_mon.connector(),
-                        "Moving Conflux full window to non-shared monitor on screen share start"
-                    );
+                    // On Wayland, `fullscreen_on_monitor` is the compositor-sanctioned way to move
+                    // Conflux onto the non-shared monitor; avoid `window.present()` afterward so
+                    // we do not steal focus back from the shared application on the first monitor.
+                    // Mark `auto_fullscreened_for_share` so `fullscreen_check` keeps the sidebar
+                    // intact and stopping share cleanly restores windowed mode.
+                    if !self.window.is_fullscreen() {
+                        self.media.borrow_mut().auto_fullscreened_for_share = true;
+                    }
                     self.window.fullscreen_on_monitor(&target_mon);
                 }
-                self.window.present();
             }
             ShareStartAction::KeepFullWindow => {
-                self.window.present();
+                // Keep Conflux visible on the non-shared monitor without calling `present()`,
+                // avoiding raising Conflux over the shared application.
             }
         }
     }
@@ -457,24 +502,60 @@ fn probe_monitor_placement(
         a.geometry() == b.geometry() && a.connector() == b.connector()
     };
 
-    // Identify which monitor is being shared: prefer explicit portal origin+size center point,
-    // then fall back to matching a unique monitor's dimensions when sharing a full monitor.
-    let shared_mon = if let Some((px, py)) = shared_pos {
+    // Identify which monitor is being shared:
+    // 1. Prefer exact origin match when `is_monitor` (immune to HiDPI physical-size center
+    //    overshooting into a neighboring monitor regardless of `display.monitors()` order).
+    // 2. Otherwise match portal origin+size center point, guarding `in_log` so a physical-pixel
+    //    size (`sw > g.width() || sh > g.height()`) never spills into an adjacent monitor.
+    // 3. Fall through to unique monitor dimension matching when position is omitted or unmatched.
+    let match_by_pos = shared_pos.and_then(|(px, py)| {
+        if is_monitor
+            && let Some(exact) = monitors.iter().find(|m| {
+                let g = m.geometry();
+                px == g.x() && py == g.y()
+            })
+        {
+            return Some(exact);
+        }
         let (sw, sh) = shared_size.unwrap_or((1, 1));
-        let cx = px + sw / 2;
-        let cy = py + sh / 2;
         monitors.iter().find(|m| {
             let g = m.geometry();
-            cx >= g.x() && cx < g.x() + g.width() && cy >= g.y() && cy < g.y() + g.height()
+            let sf = m.scale_factor().max(1);
+            let origin_in_mon =
+                px >= g.x() && px < g.x() + g.width() && py >= g.y() && py < g.y() + g.height();
+            let size_fits_log = sw <= g.width() && sh <= g.height();
+            let cx_log = px + sw / 2;
+            let cy_log = py + sh / 2;
+            let in_log = size_fits_log
+                && (!is_monitor || origin_in_mon)
+                && cx_log >= g.x()
+                && cx_log < g.x() + g.width()
+                && cy_log >= g.y()
+                && cy_log < g.y() + g.height();
+            let cx_phys = px + (sw / sf) / 2;
+            let cy_phys = py + (sh / sf) / 2;
+            let in_phys = sf > 1
+                && (sw > g.width() || sh > g.height())
+                && origin_in_mon
+                && cx_phys >= g.x()
+                && cx_phys < g.x() + g.width()
+                && cy_phys >= g.y()
+                && cy_phys < g.y() + g.height();
+            in_log || in_phys
         })
-    } else if is_monitor && let Some((sw, sh)) = shared_size {
+    });
+    let shared_mon = match_by_pos.or_else(|| {
+        let (sw, sh) = shared_size?;
+        let height_slack = if is_monitor { 0 } else { 140 };
         let matches: Vec<&gdk::Monitor> = monitors
             .iter()
             .filter(|m| {
                 let g = m.geometry();
                 let sf = m.scale_factor().max(1);
-                (g.width() == sw && g.height() == sh)
-                    || (g.width() * sf == sw && g.height() * sf == sh)
+                (g.width() == sw && sh <= g.height() && g.height() - sh <= height_slack)
+                    || (g.width() * sf == sw
+                        && sh <= g.height() * sf
+                        && g.height() * sf - sh <= height_slack * sf)
             })
             .collect();
         if matches.len() == 1 {
@@ -482,19 +563,23 @@ fn probe_monitor_placement(
         } else {
             None
         }
-    } else {
-        None
-    };
+    });
 
-    let window_on_shared_monitor = match (win_mon.as_ref(), shared_mon) {
-        (Some(wm), Some(sm)) => same_monitor(wm, sm),
-        _ => false,
-    };
     let non_shared_monitor = match shared_mon {
         Some(sm) => monitors.iter().find(|m| !same_monitor(m, sm)).cloned(),
         None => win_mon
             .as_ref()
             .and_then(|wm| monitors.iter().find(|m| !same_monitor(m, wm)).cloned()),
+    };
+    // Only move Conflux when we know it sits on the shared monitor (or during a full-monitor
+    // share whose monitor couldn't be uniquely disambiguated). For single-window shares on
+    // identical dual monitors where Wayland omits `position`, PipeWire already isolates the
+    // window, so avoid blindly jumping fullscreen onto the other monitor (which might cover the
+    // shared app itself).
+    let window_on_shared_monitor = match (win_mon.as_ref(), shared_mon) {
+        (Some(wm), Some(sm)) => same_monitor(wm, sm),
+        (Some(_), None) => is_monitor && non_shared_monitor.is_some(),
+        _ => false,
     };
 
     MonitorPlacementProbe {

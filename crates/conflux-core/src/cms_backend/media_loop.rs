@@ -178,6 +178,7 @@ pub(super) fn spawn_cms_media_control_loop(
                                     },
                                     None => {
                                         sharing_active = active;
+                                        remote_extended_active = false;
                                         None
                                     }
                                 }
@@ -219,6 +220,11 @@ pub(super) fn spawn_cms_media_control_loop(
                                     {
                                         warn!(error = %e, "CMS screen share re-offer send failed; rebuilding peer");
                                         sharing_active = active;
+                                        remote_extended_active = false;
+                                        if active {
+                                            let _ = inbound_tx_for_ctrl
+                                                .send(WebRtcInboundSample::video_ended(sm.clone()));
+                                        }
                                         let _ = rebuild_cms_media(
                                             "CMS screen share re-offer send failed",
                                             &client_for_ctrl,
@@ -258,6 +264,14 @@ pub(super) fn spawn_cms_media_control_loop(
                                                 renegotiation_failed = true;
                                             } else {
                                                 sharing_active = active;
+                                                if active {
+                                                    remote_extended_active = false;
+                                                    let _ = inbound_tx_for_ctrl.send(
+                                                        WebRtcInboundSample::video_ended(
+                                                            sm.clone(),
+                                                        ),
+                                                    );
+                                                }
                                                 skf_for_ctrl.store(true, Ordering::Relaxed);
                                                 info!(
                                                     active,
@@ -274,6 +288,11 @@ pub(super) fn spawn_cms_media_control_loop(
                                     }
                                     if renegotiation_failed {
                                         sharing_active = active;
+                                        remote_extended_active = false;
+                                        if active {
+                                            let _ = inbound_tx_for_ctrl
+                                                .send(WebRtcInboundSample::video_ended(sm.clone()));
+                                        }
                                         let _ = rebuild_cms_media(
                                             "CMS screen share renegotiation failed",
                                             &client_for_ctrl,
@@ -341,7 +360,7 @@ pub(super) fn spawn_cms_media_control_loop(
                                         .send(WebRtcInboundSample::video_ended(sm));
                                 }
                             }
-                            remote_extended_active = has_extended;
+                            remote_extended_active = has_extended && !sharing_active;
                             last_advertised_streams = Some(streams.clone());
                             let selection =
                                 build_default_stream_selection(&streams, true, true, true);
@@ -390,6 +409,7 @@ pub(super) fn spawn_cms_media_control_loop(
                                 } else {
                                     "signaling reconnected while media was disrupted"
                                 };
+                                remote_extended_active = false;
                                 if rebuild_cms_media(
                                     reason,
                                     &client_for_ctrl,
@@ -435,7 +455,9 @@ pub(super) fn spawn_cms_media_control_loop(
                         Ok(CmsEvent::ServerStreamSelection {
                             extended_video_active,
                         }) => {
-                            if !extended_video_active && !sharing_active {
+                            if extended_video_active && !sharing_active {
+                                remote_extended_active = true;
+                            } else if !extended_video_active && !sharing_active {
                                 remote_extended_active = false;
                                 if let Some(sm) = peer_for_ctrl
                                     .lock()

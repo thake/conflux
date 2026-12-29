@@ -182,6 +182,7 @@ impl MeetingBackend for JitsiBackend {
             speakers_tx: speakers_tx.clone(),
             sink_tx: sink_tx_j,
             active_peer: Arc::clone(&self.active_peer),
+            remote_tracks: Arc::clone(&remote_tracks),
             mid_to_owner: Arc::clone(&mid_to_owner),
             colibri_tx: Arc::clone(&colibri_tx),
             colibri_task: Arc::clone(&colibri_task),
@@ -198,9 +199,18 @@ impl MeetingBackend for JitsiBackend {
 
         // Pre-allocate `JITSI_LOCAL_SCREEN_MID` as `a=inactive` from the very first offer so its
         // RFC 8829 m-line index stays fixed even after remote `source-add` tracks are appended.
+        // Partition pre-existing participants' sources out of `session-initiate` (late-join) so
+        // they receive dedicated Unified Plan m-sections and `mid_to_owner` entries immediately.
         if let Some(existing_offer) = self.client.last_jingle_offer().await {
-            *base_offer.lock().await = Some(existing_offer.clone());
-            if let Err(e) = accept_jingle_offer(&media_ctx, &existing_offer, Some(false)).await {
+            let (stripped_base, initial_remotes) =
+                partition_jingle_session_initiate(&existing_offer);
+            *base_offer.lock().await = Some(stripped_base.clone());
+            {
+                let mut tracks = remote_tracks.lock().await;
+                let mut owner_map = mid_to_owner.lock().await;
+                merge_jingle_sources_into_tracks(&initial_remotes, &mut tracks, &mut owner_map);
+            }
+            if let Err(e) = accept_jingle_offer(&media_ctx, &stripped_base, Some(false)).await {
                 warn!(error = %e, "Initial Jitsi Jingle session-initiate accept failed");
             } else {
                 for sa in self.client.pending_source_adds().await {
@@ -231,9 +241,12 @@ impl MeetingBackend for JitsiBackend {
                 };
                 match ev {
                     JitsiEvent::JingleOffer(offer) => {
-                        *base_offer.lock().await = Some(offer.clone());
+                        let (stripped_base, initial_remotes) =
+                            partition_jingle_session_initiate(&offer);
+                        *base_offer.lock().await = Some(stripped_base.clone());
                         {
                             let mut tracks = remote_tracks.lock().await;
+                            let mut owner_map = media_ctx.mid_to_owner.lock().await;
                             for t in tracks.drain(..) {
                                 if t.active {
                                     if t.media == "video" {
@@ -247,10 +260,17 @@ impl MeetingBackend for JitsiBackend {
                                     }
                                 }
                             }
+                            owner_map.clear();
+                            merge_jingle_sources_into_tracks(
+                                &initial_remotes,
+                                &mut tracks,
+                                &mut owner_map,
+                            );
                         }
                         *local_screen_slot.lock().await = None;
-                        media_ctx.mid_to_owner.lock().await.clear();
-                        if let Err(e) = accept_jingle_offer(&media_ctx, &offer, Some(false)).await {
+                        if let Err(e) =
+                            accept_jingle_offer(&media_ctx, &stripped_base, Some(false)).await
+                        {
                             warn!(error = %e, "Jitsi Jingle session-initiate accept failed");
                         }
                     }
@@ -550,6 +570,8 @@ impl MeetingBackend for JitsiBackend {
                         priority,
                         ..
                     } => {
+                        // Lock order: `remote_tracks` -> `mid_to_owner` (canonical across jitsi_backend).
+                        let tracks = remote_tracks_ctrl.lock().await;
                         let owner_map = mid_to_owner_ctrl.lock().await;
                         // Prune viewports for departed mids so the map stays bounded (including
                         // when the last remote participant leaves and `owner_map` becomes empty).
@@ -573,11 +595,41 @@ impl MeetingBackend for JitsiBackend {
                         let entries: Vec<(String, u32, bool, u8)> = viewports_by_mid
                             .iter()
                             .map(|(m, &(h, vis, prio))| {
-                                let nick = owner_map.get(m).cloned().unwrap_or_else(|| m.clone());
-                                (nick, h, vis, prio)
+                                let source_name = tracks
+                                    .iter()
+                                    .find(|t| t.active && t.mid == *m)
+                                    .and_then(|t| {
+                                        t.ssrcs
+                                            .iter()
+                                            .find_map(|s| {
+                                                s.label.as_deref().filter(|l| {
+                                                    l.rsplit_once("-v").is_some_and(|(_, idx)| {
+                                                        !idx.is_empty()
+                                                            && idx
+                                                                .bytes()
+                                                                .all(|b| b.is_ascii_digit())
+                                                    })
+                                                })
+                                            })
+                                            .map(str::to_string)
+                                            .or_else(|| {
+                                                owner_map.get(m).map(|nick| {
+                                                    if t.is_screenshare() {
+                                                        format!("{nick}-v1")
+                                                    } else {
+                                                        format!("{nick}-v0")
+                                                    }
+                                                })
+                                            })
+                                    })
+                                    .unwrap_or_else(|| {
+                                        owner_map.get(m).cloned().unwrap_or_else(|| m.clone())
+                                    });
+                                (source_name, h, vis, prio)
                             })
                             .collect();
                         drop(owner_map);
+                        drop(tracks);
                         let (default_h, last_n) = if publish_only { (0, 0) } else { (720, 12) };
                         let msg_str =
                             build_colibri_receiver_constraints(&entries, default_h, last_n)

@@ -117,7 +117,7 @@ pub(crate) fn spotlight_available_size(
             );
             (inner_w, (inner_h - strip - 10).max(1))
         }
-        LayoutMode::SideBySide if has_strip => {
+        LayoutMode::SideBySide | LayoutMode::StripLeft if has_strip => {
             let strip = right_strip_w.clamp(
                 MIN_RIGHT_STRIP_WIDTH,
                 MAX_RIGHT_STRIP_WIDTH.min((inner_w * 55 / 100).max(MIN_RIGHT_STRIP_WIDTH)),
@@ -196,7 +196,7 @@ pub(crate) fn page_size_for_mode_and_strip(
             let fit = ((avail + GAP) / (tile_w + GAP)) as usize;
             fit.clamp(1, strip_max)
         }
-        LayoutMode::SideBySide => {
+        LayoutMode::SideBySide | LayoutMode::StripLeft => {
             let strip_max = max_v.saturating_sub(1).max(1);
             let (_, tile_h) = vertical_strip_tile_size(right_strip_w);
             if stage_h == 0 {
@@ -374,7 +374,27 @@ mod tests {
         assert!(large_h_cap < default_h_cap);
         assert!(large_h_cap >= 1);
 
-        // Enlarging Strip Right (SideBySide) scales 16:9 vertical tiles up and reduces visible count.
+        // Enlarging Strip Left / Strip Right scales 16:9 vertical tiles up and reduces visible count.
+        assert_eq!(
+            page_size_for_mode_and_strip(
+                LayoutMode::StripLeft,
+                false,
+                1280,
+                720,
+                9,
+                DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+                DEFAULT_RIGHT_STRIP_WIDTH,
+            ),
+            page_size_for_mode_and_strip(
+                LayoutMode::SideBySide,
+                false,
+                1280,
+                720,
+                9,
+                DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+                DEFAULT_RIGHT_STRIP_WIDTH,
+            )
+        );
         let default_r_cap = page_size_for_mode_and_strip(
             LayoutMode::SideBySide,
             false,

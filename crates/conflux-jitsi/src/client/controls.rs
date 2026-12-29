@@ -782,7 +782,14 @@ pub fn build_colibri_receiver_constraints(
     let mut visible_count = 0usize;
 
     for (nick, height, visible, priority) in viewports {
-        let source_name = format!("{nick}-v0");
+        let source_name = if nick
+            .rsplit_once("-v")
+            .is_some_and(|(_, idx)| !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()))
+        {
+            nick.clone()
+        } else {
+            format!("{nick}-v0")
+        };
         let max_h = snap_jvb_height(*height, *visible);
         constraints.insert(
             source_name.clone(),

@@ -70,8 +70,8 @@ pub(crate) fn try_start_vbss_screencast(
     set_dock_btn_state(
         &ctx.meeting.share_btn,
         "screen-shared-symbolic",
-        "Stop Share",
-        DockStyle::Active,
+        &crate::i18n::tr("dock.stop_share"),
+        DockStyle::Danger,
     );
     ctx.header
         .status_pill
@@ -98,8 +98,8 @@ pub(crate) fn try_start_fake_vbss_share(ctx: &Rc<AppContext>) -> bool {
     set_dock_btn_state(
         &ctx.meeting.share_btn,
         "screen-shared-symbolic",
-        "Stop Share",
-        DockStyle::Active,
+        &crate::i18n::tr("dock.stop_share"),
+        DockStyle::Danger,
     );
     ctx.header
         .status_pill
@@ -128,7 +128,7 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
     if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
         return;
     }
-    let (popout_to_close, pw_to_hide, should_restore_main, restored_layout) = {
+    let (popout_to_close, pw_to_hide, should_restore_main, should_unfullscreen, restored_layout) = {
         let mut m = ctx.media.borrow_mut();
         m.rdp_active = false;
         m.rdp_resolution = None;
@@ -141,23 +141,20 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
         if let Some(h) = m.rdp_task.take() {
             h.abort();
         }
+        if let Ok(mut g) = ctx.as_init_task.lock()
+            && let Some(h) = g.take()
+        {
+            h.abort();
+        }
         clear_vbss_state(&mut m, &ctx.rt);
         let should_restore = m.take_restore_main_window();
-        let restored = if let Some(prev) = m.layout_before_auto_screenshare.take() {
-            m.layout_mode = prev;
-            m.stage_page = 0;
-            Some(prev)
-        } else if m.layout_mode == LayoutMode::SideBySide {
-            m.layout_mode = LayoutMode::Gallery;
-            m.stage_page = 0;
-            Some(LayoutMode::Gallery)
-        } else {
-            None
-        };
+        let should_unfs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
+        let restored = m.maybe_restore_layout_after_screenshare();
         (
             m.popout_window.take(),
             m.presenter_window.clone(),
             should_restore,
+            should_unfs,
             restored,
         )
     };
@@ -168,6 +165,9 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
         ctx.window.set_visible(true);
         ctx.window.present();
         crate::stage::sync_remote_video_viewports(&ctx.meeting.stage_container, &ctx.media);
+    }
+    if should_unfullscreen {
+        ctx.window.unfullscreen();
     }
     if let Some(pw) = pw_to_hide {
         pw.hide();
@@ -181,7 +181,7 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
     set_dock_btn_state(
         &ctx.meeting.share_btn,
         "screen-shared-symbolic",
-        "Share",
+        &crate::i18n::tr("dock.share"),
         DockStyle::Normal,
     );
     let offer_slot = Arc::clone(&ctx.app_sharing_offer);
@@ -191,11 +191,6 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
     ctx.meeting
         .video_picture
         .set_paintable(None::<&gdk::Paintable>);
-    if ctx.media.borrow().layout_mode == LayoutMode::Gallery {
-        ctx.programmatic_layout.set(true);
-        ctx.header.gallery_mode_btn.set_active(true);
-        ctx.programmatic_layout.set(false);
-    }
     rebuild_stage(
         &ctx.meeting.stage_container,
         &ctx.meeting.video_picture,
@@ -216,15 +211,22 @@ pub(crate) fn handle_screen_share_failed(ctx: &Rc<AppContext>, reason: &str) {
     if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
         return;
     }
-    let (pw_to_hide, webrtc_cmd_tx, should_restore_main) = {
+    let (pw_to_hide, webrtc_cmd_tx, should_restore_main, should_unfullscreen) = {
         let mut m = ctx.media.borrow_mut();
         m.fake_screen_sharing = false;
         m.stop_screen_audio();
         m.screen_capture = None;
         m.screencast = None;
         let should_restore = m.take_restore_main_window();
+        let should_unfs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
         m.webrtc_screen_tx = None;
+        m.webrtc_screen_quality = None;
         if let Some(h) = m.rdp_task.take() {
+            h.abort();
+        }
+        if let Ok(mut g) = ctx.as_init_task.lock()
+            && let Some(h) = g.take()
+        {
             h.abort();
         }
         clear_vbss_state(&mut m, &ctx.rt);
@@ -232,12 +234,16 @@ pub(crate) fn handle_screen_share_failed(ctx: &Rc<AppContext>, reason: &str) {
             m.presenter_window.clone(),
             m.webrtc_cmd_tx.clone(),
             should_restore,
+            should_unfs,
         )
     };
     if should_restore_main {
         ctx.window.set_visible(true);
         ctx.window.present();
         crate::stage::sync_remote_video_viewports(&ctx.meeting.stage_container, &ctx.media);
+    }
+    if should_unfullscreen {
+        ctx.window.unfullscreen();
     }
     if let Some(cmd_tx) = webrtc_cmd_tx {
         let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
@@ -254,7 +260,7 @@ pub(crate) fn handle_screen_share_failed(ctx: &Rc<AppContext>, reason: &str) {
     set_dock_btn_state(
         &ctx.meeting.share_btn,
         "screen-shared-symbolic",
-        "Share",
+        &crate::i18n::tr("dock.share"),
         DockStyle::Normal,
     );
     let offer_slot = Arc::clone(&ctx.app_sharing_offer);
@@ -375,7 +381,7 @@ pub(crate) fn spawn_sfb_screen_sharer(
     let vbss_slot = Arc::clone(&ctx.media.borrow().vbss_slot);
     let tx = ctx.ui_tx.clone();
     let session_gen = ctx.session_gen.load(Ordering::SeqCst);
-    ctx.rt.spawn(async move {
+    let task = ctx.rt.spawn(async move {
         if stop_prior_first {
             let _ = sfb_c.read().await.stop_application_sharing().await;
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -441,6 +447,7 @@ pub(crate) fn spawn_sfb_screen_sharer(
             }
             Err(e) => {
                 error!(error = %e, "Failed to start RDP screen sharing");
+                *rx_slot.lock().await = None;
                 let _ = tx
                     .send(UiMsg::SessionScoped {
                         session_gen,
@@ -452,6 +459,11 @@ pub(crate) fn spawn_sfb_screen_sharer(
             }
         }
     });
+    if let Ok(mut g) = ctx.as_init_task.lock()
+        && let Some(prev) = g.replace(task)
+    {
+        prev.abort();
+    }
 }
 
 /// Activates the `libnice` VbSS RTP/RTCP bridge when `RTCASMCU` answers with `m=video`.
@@ -580,6 +592,15 @@ pub(crate) fn handle_vbss_media_ready(
         }
         AppSharingRole::Sharer => {
             let mut m = ctx.media.borrow_mut();
+            // Stale Sharer ICE activation arriving after local Stop Share or remote presenter
+            // takeover: drop cleanly without clobbering any active remote viewer or surfacing a
+            // spurious failure toast.
+            if !m.fake_screen_sharing && m.screencast.is_none() {
+                if let Some(h) = vsr_task {
+                    h.abort();
+                }
+                return;
+            }
             if let Some(prev) = m.vbss_vsr_task.replace_or_clear(vsr_task) {
                 prev.abort();
             }
@@ -600,10 +621,9 @@ pub(crate) fn handle_vbss_media_ready(
                     Some(local_ssrc),
                 )
             } else {
-                Err(conflux_media::MediaError::Pipeline(
-                    "No active screen capture source for VbSS sharer".into(),
-                ))
+                unreachable!("checked above")
             };
+            let mut sender_err: Option<String> = None;
             match tx_res {
                 Ok(tx) => {
                     if let Some(q) = video_quality {
@@ -614,6 +634,7 @@ pub(crate) fn handle_vbss_media_ready(
                             h.abort();
                         }
                         error!(error = %e, "Failed to start VbSS screen-share sender");
+                        sender_err = Some(e.to_string());
                     } else {
                         info!(
                             pt = payload_type,
@@ -628,7 +649,17 @@ pub(crate) fn handle_vbss_media_ready(
                         h.abort();
                     }
                     error!(error = %e, "Failed to create VbSS screen-share sender");
+                    sender_err = Some(e.to_string());
                 }
+            }
+            if let Some(err_msg) = sender_err {
+                drop(m);
+                if let Some(client) = ctx.active_sfb_client() {
+                    ctx.rt.spawn(async move {
+                        let _ = client.read().await.stop_application_sharing().await;
+                    });
+                }
+                handle_screen_share_failed(ctx, &err_msg);
             }
         }
     }

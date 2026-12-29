@@ -1,25 +1,5 @@
+use super::publish_guard::{SfuAbortGuard, refresh_turn_servers};
 use super::*;
-
-/// Fetches fresh BBB 3.0 TURN/ICE servers before opening a new outbound PeerConnection, falling
-/// back to the startup list when the refresh returns none.
-async fn refresh_turn_servers(
-    bbb_client: &conflux_bbb::BbbClient,
-    fallback: &[conflux_media::TurnServerConfig],
-) -> Vec<conflux_media::TurnServerConfig> {
-    let fresh: Vec<conflux_media::TurnServerConfig> = bbb_client
-        .fetch_turn_servers()
-        .await
-        .into_iter()
-        .filter_map(|(url, user, pass)| {
-            conflux_media::TurnServerConfig::parse_ice_url(&url, &user, &pass)
-        })
-        .collect();
-    if fresh.is_empty() {
-        fallback.to_vec()
-    } else {
-        fresh
-    }
-}
 
 pub(super) struct SfuCtrlCtx {
     pub(super) sfu_closed: Arc<std::sync::atomic::AtomicBool>,
@@ -31,7 +11,7 @@ pub(super) struct SfuCtrlCtx {
     pub(super) audio_sfu_watch: Option<tokio::task::JoinHandle<()>>,
     pub(super) shared_video_sfu_ctrl: SharedVideoSfuSlot,
     pub(super) remote_cam_handles: RemoteCamMap,
-    pub(super) remote_screen_handle: Arc<std::sync::Mutex<Option<(BbbSfuClient, WebRtcHandle)>>>,
+    pub(super) remote_screen_handle: RemoteScreenSlot,
     pub(super) cmd_rx: mpsc::Receiver<WebRtcMediaCommand>,
     pub(super) bbb_client: conflux_bbb::BbbClient,
     pub(super) events_tx_sfu: broadcast::Sender<ConferenceEvent>,
@@ -48,6 +28,7 @@ pub(super) struct SfuCtrlCtx {
     pub(super) outbound_sinks_tx: tokio::sync::watch::Sender<SfuOutboundSinks>,
     pub(super) inbound_tx: broadcast::Sender<conflux_media::webrtc::WebRtcInboundSample>,
     pub(super) local_sharing_screen: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) local_sharing_tx: tokio::sync::watch::Sender<LocalShareSignal>,
     pub(super) session_cam_stream_name: String,
     pub(super) self_uid: String,
     pub(super) viewport_bus: Option<ViewportVisibilityBus>,
@@ -82,76 +63,13 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
         outbound_sinks_tx,
         inbound_tx,
         local_sharing_screen,
+        local_sharing_tx,
         session_cam_stream_name,
         self_uid,
         viewport_bus,
         codec_tx,
     } = ctx;
     tokio::spawn(async move {
-        // RAII drop guard guarantees that even if `sfu_ctrl_task` is aborted immediately by
-        // `BbbBackend::leave()` or `Drop` (before reaching the post-loop cleanup block),
-        // every child task is aborted and every SFU WebSocket + `str0m` peer is closed.
-        struct SfuAbortGuard {
-            sfu_closed: Arc<std::sync::atomic::AtomicBool>,
-            fixed_tasks: Vec<tokio::task::JoinHandle<()>>,
-            cam_announce_task: Option<tokio::task::JoinHandle<()>>,
-            screen_watch_task: Option<tokio::task::JoinHandle<()>>,
-            audio_sfu_opt: Option<BbbSfuClient>,
-            audio_peer_opt: Option<WebRtcHandle>,
-            audio_rx_task: Option<tokio::task::JoinHandle<()>>,
-            audio_sfu_watch: Option<tokio::task::JoinHandle<()>>,
-            active_cam_sfu: Option<(String, Arc<BbbSfuClient>, WebRtcHandle)>,
-            active_screen_sfu: Option<(BbbSfuClient, WebRtcHandle)>,
-            shared_video_sfu: SharedVideoSfuSlot,
-            remote_cam_handles: RemoteCamMap,
-            remote_screen_handle: Arc<std::sync::Mutex<Option<(BbbSfuClient, WebRtcHandle)>>>,
-        }
-        impl Drop for SfuAbortGuard {
-            fn drop(&mut self) {
-                self.sfu_closed
-                    .store(true, std::sync::atomic::Ordering::Release);
-                for t in self.fixed_tasks.drain(..) {
-                    t.abort();
-                }
-                if let Some(h) = self.cam_announce_task.take() {
-                    h.abort();
-                }
-                if let Some(h) = self.screen_watch_task.take() {
-                    h.abort();
-                }
-                if let Some(h) = self.audio_rx_task.take() {
-                    h.abort();
-                }
-                if let Some(h) = self.audio_sfu_watch.take() {
-                    h.abort();
-                }
-                if let Some((sfu, handle)) = self.active_screen_sfu.take() {
-                    handle.stop();
-                    sfu.close();
-                }
-                if let Some((_, _sfu, handle)) = self.active_cam_sfu.take() {
-                    handle.stop();
-                }
-                if let Ok(mut g) = self.remote_screen_handle.lock()
-                    && let Some((sfu, peer)) = g.take()
-                {
-                    peer.stop();
-                    sfu.close();
-                }
-                if let Ok(mut map) = self.remote_cam_handles.lock() {
-                    for (_, (_sfu, peer)) in map.drain() {
-                        peer.stop();
-                    }
-                }
-                self.shared_video_sfu.take_and_close();
-                if let Some(peer) = self.audio_peer_opt.take() {
-                    peer.stop();
-                }
-                if let Some(sfu) = self.audio_sfu_opt.take() {
-                    sfu.close();
-                }
-            }
-        }
         let fixed_tasks = vec![outbound_router_task, remote_cam_task];
         let mut guard = SfuAbortGuard {
             sfu_closed: Arc::clone(&sfu_closed),
@@ -624,6 +542,32 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                     if active && guard.active_screen_sfu.is_none() {
                         last_screen_dims = (width.max(640), height.max(360));
                         last_screen_has_audio = has_audio;
+                        // Verify meeting/voiceBridge context BEFORE mutating `local_sharing_screen`
+                        // or tearing down an active remote viewer so an early exit never strands
+                        // `want_screen` / `local_sharing_screen` or silently omits `ScreenShareFailed`.
+                        let Some((meeting_id, voice_conf, user_id, user_name)) =
+                            bbb_client.screenshare_context().await
+                        else {
+                            warn!(
+                                "Cannot start BBB 3.0 SFU screen share: missing meetingId/voiceConf"
+                            );
+                            want_screen = false;
+                            let _ = events_tx_sfu.send(ConferenceEvent::ScreenShareFailed {
+                                reason: "BBB 3.0 meeting context unavailable for screen share"
+                                    .into(),
+                            });
+                            continue;
+                        };
+                        // Mark local sharing active immediately and notify `viewers.rs` to cancel
+                        // any in-flight or active remote screenshare viewer so presenter takeover
+                        // never leaves the previous presenter's stopped stream as a black frame.
+                        local_sharing_screen.store(true, std::sync::atomic::Ordering::Release);
+                        let _ = local_sharing_tx.send(LocalShareSignal::Active);
+                        if close_remote_screen_slot(&remote_screen_handle, &inbound_tx) {
+                            info!(
+                                "Closed active remote BBB 3.0 SFU screen share viewer on local presenter takeover"
+                            );
+                        }
                         // BBB 3.0 SFU uses independent mediasoup producers for webcam (`active_cam_sfu`)
                         // and screenshare (`active_screen_sfu`), so keep any active webcam running
                         // concurrently alongside the screen share.
@@ -632,14 +576,6 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                             // Give akka-bbb-apps a brief moment to apply presenter rights before SFU auth check
                             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                         }
-                        let Some((meeting_id, voice_conf, user_id, user_name)) =
-                            bbb_client.screenshare_context().await
-                        else {
-                            warn!(
-                                "Cannot start BBB 3.0 SFU screen share: missing meetingId/voiceConf"
-                            );
-                            continue;
-                        };
                         let ss_turn_servers =
                             refresh_turn_servers(&bbb_client, &turn_servers_for_sfu).await;
                         // Try native `hasAudio: true` (dual m=audio + m=video) first when requested;
@@ -724,7 +660,8 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                                     ConferenceState::Connected,
                                                 ));
                                             local_sharing_screen
-                                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                                                .store(true, std::sync::atomic::Ordering::Release);
+                                            let _ = local_sharing_tx.send(LocalShareSignal::Active);
                                             let ss_connected = handle.connected_flag();
                                             let ss_tx_frames = handle.tx_video_counter();
                                             let ss_cmd_tx = cmd_tx_self.clone();
@@ -819,28 +756,37 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                         }
                         if guard.active_screen_sfu.is_none() {
                             want_screen = false;
+                            local_sharing_screen.store(false, std::sync::atomic::Ordering::Release);
+                            let _ = local_sharing_tx
+                                .send(LocalShareSignal::Idle { check_remote: true });
                             let _ = events_tx_sfu.send(ConferenceEvent::ScreenShareFailed {
                                 reason: last_ss_err
                                     .unwrap_or_else(|| "BBB 3.0 SFU rejected screen share".into()),
                             });
                         }
-                    } else if !active && let Some((ss_sfu, handle)) = guard.active_screen_sfu.take()
-                    {
-                        if let Some(h) = guard.screen_watch_task.take() {
-                            h.abort();
+                    } else if !active {
+                        if let Some((ss_sfu, handle)) = guard.active_screen_sfu.take() {
+                            if let Some(h) = guard.screen_watch_task.take() {
+                                h.abort();
+                            }
+                            outbound_sinks_tx.send_modify(|s| {
+                                s.screen_has_audio = false;
+                                s.screen = None;
+                            });
+                            screen_ice_disc_since = None;
+                            handle.stop_graceful().await;
+                            let _ = ss_sfu
+                                .stop_media(SfuMediaType::Screenshare, SfuRole::Send, None)
+                                .await;
+                            ss_sfu.close();
+                            info!("Stopped BBB 3.0 SFU outbound screen share");
                         }
-                        local_sharing_screen.store(false, std::sync::atomic::Ordering::Relaxed);
-                        outbound_sinks_tx.send_modify(|s| {
-                            s.screen_has_audio = false;
-                            s.screen = None;
-                        });
-                        screen_ice_disc_since = None;
-                        handle.stop_graceful().await;
-                        let _ = ss_sfu
-                            .stop_media(SfuMediaType::Screenshare, SfuRole::Send, None)
-                            .await;
-                        ss_sfu.close();
-                        info!("Stopped BBB 3.0 SFU outbound screen share");
+                        // Clear `local_sharing_screen` AFTER `stop_media`/`close` and only probe
+                        // for a remote share if another user took presenter rights (preventing
+                        // voluntary local stops from subscribing to our own dying GraphQL row).
+                        let check_remote = !bbb_client.is_presenter().await;
+                        local_sharing_screen.store(false, std::sync::atomic::Ordering::Release);
+                        let _ = local_sharing_tx.send(LocalShareSignal::Idle { check_remote });
                     }
                 }
                 WebRtcMediaCommand::SetRemoteVideoViewport { mid, visible, .. } => {
@@ -874,7 +820,10 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
             h.abort();
         }
         if let Some((ss_sfu, handle)) = guard.active_screen_sfu.take() {
-            local_sharing_screen.store(false, std::sync::atomic::Ordering::Relaxed);
+            local_sharing_screen.store(false, std::sync::atomic::Ordering::Release);
+            let _ = local_sharing_tx.send(LocalShareSignal::Idle {
+                check_remote: false,
+            });
             outbound_sinks_tx.send_modify(|s| s.screen = None);
             handle.stop_graceful().await;
             let _ = ss_sfu
@@ -895,7 +844,8 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
             .lock()
             .ok()
             .and_then(|mut g| g.take());
-        if let Some((sfu, peer)) = taken_screen {
+        if let Some((sfu, peer, fwd_task)) = taken_screen {
+            fwd_task.abort();
             peer.stop_graceful().await;
             let _ = sfu
                 .stop_media(SfuMediaType::Screenshare, SfuRole::Recv, None)

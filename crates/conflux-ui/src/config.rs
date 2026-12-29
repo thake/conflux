@@ -118,11 +118,15 @@ pub struct UserSettings {
     pub selected_camera: Option<String>,
     pub default_layout: String,
     /// Preferred spotlight layout when a stream or screen share gets pinned from Gallery
-    /// (`"speaker"` = Strip Bottom, `"top_strip"` = Strip Top, `"side_by_side"` = Strip Right,
-    /// `"focus"` = No Strip).
+    /// (`"speaker"` = Strip Bottom, `"top_strip"` = Strip Top, `"strip_left"` = Strip Left,
+    /// `"side_by_side"` = Strip Right, `"focus"` = No Strip).
     pub pinned_layout: String,
     pub join_muted: bool,
     pub hide_self_view: bool,
+    pub enlarge_self_view: bool,
+    /// Optional user-dragged corner for the self-view PiP (`"top_left"`, `"top_right"`,
+    /// `"bottom_left"`, `"bottom_right"`). `None` uses automatic per-layout placement.
+    pub self_pip_corner: Option<String>,
     pub hide_non_video: bool,
     pub hide_whiteboard: bool,
     pub breakout_default_rooms: u32,
@@ -167,10 +171,12 @@ impl Default for UserSettings {
             pinned_layout: "speaker".to_string(),
             join_muted: false,
             hide_self_view: false,
+            enlarge_self_view: false,
+            self_pip_corner: None,
             hide_non_video: false,
             hide_whiteboard: false,
             breakout_default_rooms: 15,
-            breakout_default_minutes: 15,
+            breakout_default_minutes: 0,
             presenter_window_on_share: true,
             share_start_mode: "auto".to_string(),
             share_screen_audio: true,
@@ -198,9 +204,16 @@ impl Default for UserSettings {
 }
 
 impl UserSettings {
+    pub(crate) fn self_pip_corner_override(&self) -> Option<crate::state::PipCorner> {
+        self.self_pip_corner
+            .as_deref()
+            .and_then(crate::state::PipCorner::from_key)
+    }
+
     pub(crate) fn pinned_layout_mode(&self) -> crate::state::LayoutMode {
         match self.pinned_layout.as_str() {
             "top_strip" => crate::state::LayoutMode::TopStrip,
+            "strip_left" => crate::state::LayoutMode::StripLeft,
             "side_by_side" => crate::state::LayoutMode::SideBySide,
             "focus" => crate::state::LayoutMode::Focus,
             _ => crate::state::LayoutMode::Speaker,
@@ -246,7 +259,7 @@ impl UserSettings {
                 }
                 if !matches!(
                     settings.pinned_layout.as_str(),
-                    "speaker" | "top_strip" | "side_by_side" | "focus"
+                    "speaker" | "top_strip" | "strip_left" | "side_by_side" | "focus"
                 ) {
                     settings.pinned_layout = "speaker".to_string();
                 }

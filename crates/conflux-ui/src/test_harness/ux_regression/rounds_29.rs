@@ -526,6 +526,7 @@ pub(super) async fn run_rounds_29(
             crate::state::LayoutMode::Gallery,
             crate::state::LayoutMode::Speaker,
             crate::state::LayoutMode::TopStrip,
+            crate::state::LayoutMode::StripLeft,
             crate::state::LayoutMode::SideBySide,
             crate::state::LayoutMode::Focus,
         ] {
@@ -552,6 +553,7 @@ pub(super) async fn run_rounds_29(
                 ),
                 crate::state::LayoutMode::Speaker
                 | crate::state::LayoutMode::TopStrip
+                | crate::state::LayoutMode::StripLeft
                 | crate::state::LayoutMode::SideBySide => (
                     "Participant 02".to_string(),
                     format!("Participant {:02}", 2 + page_cap),

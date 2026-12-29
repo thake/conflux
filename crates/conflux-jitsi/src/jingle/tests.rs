@@ -104,6 +104,7 @@ fn jingle_simulcast_offer_and_plan_b_sim_accept_roundtrip() {
                 label: None,
                 mslabel: None,
                 owner: Some("peer1".into()),
+                video_type: None,
             },
             JingleSsrc {
                 ssrc: "1002".into(),
@@ -112,6 +113,7 @@ fn jingle_simulcast_offer_and_plan_b_sim_accept_roundtrip() {
                 label: None,
                 mslabel: None,
                 owner: Some("peer1".into()),
+                video_type: None,
             },
             JingleSsrc {
                 ssrc: "1003".into(),
@@ -120,6 +122,7 @@ fn jingle_simulcast_offer_and_plan_b_sim_accept_roundtrip() {
                 label: None,
                 mslabel: None,
                 owner: Some("peer1".into()),
+                video_type: None,
             },
             JingleSsrc {
                 ssrc: "2001".into(),
@@ -128,6 +131,7 @@ fn jingle_simulcast_offer_and_plan_b_sim_accept_roundtrip() {
                 label: None,
                 mslabel: None,
                 owner: Some("peer1".into()),
+                video_type: None,
             },
         ],
         ssrc_groups: vec![
@@ -494,4 +498,53 @@ fn parse_jingle_iq_decodes_jicofo_json_encoded_sources_and_data_content() {
     assert_eq!(sa_audio.ssrcs.len(), 1);
     assert_eq!(sa_audio.ssrcs[0].ssrc, "1893528687");
     assert_eq!(sa_audio.ssrcs[0].owner.as_deref(), Some("5f2372f1"));
+}
+
+#[test]
+fn parses_jitsi_desktop_screenshare_video_type_from_xml_and_json_sources() {
+    let xml_sa = r#"<iq id='iq-ss-xml' from='room@muc.meet.jitsi/focus' to='me@meet.jitsi/r' type='set'>
+  <jingle action='source-add' sid='sid-ss-1' xmlns='urn:xmpp:jingle:1'>
+    <content name='video' creator='initiator'>
+      <description media='video' xmlns='urn:xmpp:jingle:apps:rtp:1'>
+        <source ssrc='7701' name='alice-v0' videoType='camera' xmlns='urn:xmpp:jingle:apps:rtp:ssma:0'>
+          <ssrc-info owner='room@muc.meet.jitsi/alice' xmlns='http://jitsi.org/jitmeet'/>
+        </source>
+        <source ssrc='7702' name='alice-v1' videoType='desktop' xmlns='urn:xmpp:jingle:apps:rtp:ssma:0'>
+          <ssrc-info owner='room@muc.meet.jitsi/alice' xmlns='http://jitsi.org/jitmeet'/>
+        </source>
+      </description>
+    </content>
+  </jingle>
+</iq>"#;
+    let parsed_xml = parse_jingle_iq(xml_sa).expect("parse xml source-add");
+    let v_xml = parsed_xml
+        .contents
+        .iter()
+        .find(|c| c.media == "video")
+        .unwrap();
+    assert!(!v_xml.ssrcs[0].is_desktop());
+    assert!(v_xml.ssrcs[1].is_desktop());
+    assert_eq!(v_xml.ssrcs[1].label.as_deref(), Some("alice-v1"));
+
+    let json_sa = r#"<iq id='iq-ss-json' from='room@muc.meet.jitsi/focus' to='me@meet.jitsi/r' type='set'>
+  <jingle action='source-add' sid='sid-ss-2' xmlns='urn:xmpp:jingle:1'>
+    <json-message xmlns='http://jitsi.org/jitmeet'>{"sources":{"bob":[[{"s":8801,"n":"bob-v0","v":"c"},{"s":8802,"n":"bob-v1","v":"d"}],[],[]]}}</json-message>
+  </jingle>
+</iq>"#;
+    let parsed_json = parse_jingle_iq(json_sa).expect("parse json source-add");
+    let v_json = parsed_json
+        .contents
+        .iter()
+        .find(|c| c.media == "video")
+        .unwrap();
+    assert!(!v_json.ssrcs[0].is_desktop());
+    assert!(v_json.ssrcs[1].is_desktop());
+    let track = UnifiedPlanRemoteTrack {
+        mid: "r-v-bob-8802".into(),
+        media: "video".into(),
+        ssrcs: vec![v_json.ssrcs[1].clone()],
+        ssrc_groups: Vec::new(),
+        active: true,
+    };
+    assert!(track.is_screenshare());
 }

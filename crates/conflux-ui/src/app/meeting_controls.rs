@@ -277,8 +277,10 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         let tx_err = ui_tx.clone();
         let sgen_bc = Arc::clone(&session_gen);
         breakout_create_btn.connect_clicked(move |_| {
+            count_spin.update();
+            dur_spin.update();
             let room_count = count_spin.value_as_int().clamp(1, 24) as u32;
-            let duration_minutes = dur_spin.value_as_int().clamp(1, 180) as u32;
+            let duration_minutes = dur_spin.value_as_int().clamp(0, 1440) as u32;
             let free_join = free_join_chk.is_active();
             let draft_names = names_br.borrow().clone();
             let assignments = plan_br.borrow().to_request_assignments(room_count);

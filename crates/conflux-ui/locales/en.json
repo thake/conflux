@@ -266,6 +266,7 @@
   "breakouts.template_save": "Save",
   "breakouts.template_saved": "Saved breakout template \"{name}\"",
   "breakouts.duration_label": "Duration (min):",
+  "breakouts.duration_unlimited": "Unlimited",
   "breakouts.free_join": "Allow attendees to choose room",
   "breakouts.room_names_heading": "Room Names",
   "breakouts.rooms_label": "Rooms:",
@@ -359,5 +360,10 @@
   "settings.rvm_progress": "Downloading RVM… {pct}%",
   "settings.rvm_download_failed": "Download failed: {err}",
   "settings.pinned_layout": "Preferred view when pinned",
-  "settings.pinned_layout_tooltip": "Choose which stage layout opens automatically when a participant or screen share is pinned from Gallery view"
+  "settings.pinned_layout_tooltip": "Choose which stage layout opens automatically when a participant or screen share is pinned from Gallery view",
+  "view.strip_left": "View: Strip Left",
+  "view.opt_strip_left": "Strip Left",
+  "view.enlarge_self": "Enlarge Self-View",
+  "pip.enlarge_tooltip": "Enlarge self-view",
+  "pip.shrink_tooltip": "Shrink self-view"
 }

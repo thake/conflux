@@ -266,6 +266,7 @@
   "breakouts.template_save": "Salva",
   "breakouts.template_saved": "Modello «{name}» salvato",
   "breakouts.duration_label": "Durata (min):",
+  "breakouts.duration_unlimited": "Illimitata",
   "breakouts.free_join": "Consenti ai partecipanti di scegliere la stanza",
   "breakouts.room_names_heading": "Nomi delle stanze",
   "breakouts.rooms_label": "Stanze:",
@@ -359,5 +360,10 @@
   "settings.rvm_progress": "Download di RVM… {pct}%",
   "settings.rvm_download_failed": "Download non riuscito: {err}",
   "settings.pinned_layout": "Vista preferita quando fissato",
-  "settings.pinned_layout_tooltip": "Scegli il layout che si apre automaticamente quando un partecipante o uno schermo condiviso viene fissato dalla Galleria"
+  "settings.pinned_layout_tooltip": "Scegli il layout che si apre automaticamente quando un partecipante o uno schermo condiviso viene fissato dalla Galleria",
+  "view.strip_left": "Vista: Fascia a sinistra",
+  "view.opt_strip_left": "Fascia a sinistra",
+  "view.enlarge_self": "Ingrandisci anteprima personale",
+  "pip.enlarge_tooltip": "Ingrandisci anteprima personale",
+  "pip.shrink_tooltip": "Riduci anteprima personale"
 }

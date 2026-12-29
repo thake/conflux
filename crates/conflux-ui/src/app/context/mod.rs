@@ -527,6 +527,11 @@ impl AppContext {
             m.participant_meta.clear();
             m.self_participant_id = None;
             m.has_unread_poll = false;
+            m.unread_chat_count = 0;
+            m.first_unread_chat_row = None;
+            m.stage_pointer_pressed = false;
+            m.strip_drag_pending = false;
+            m.pip_drag_active = false;
             m.layout_mode
         };
         self.settings
@@ -541,6 +546,7 @@ impl AppContext {
             LayoutMode::Gallery => self.header.gallery_mode_btn.set_active(true),
             LayoutMode::Speaker => self.header.speaker_mode_btn.set_active(true),
             LayoutMode::TopStrip => self.header.top_strip_btn.set_active(true),
+            LayoutMode::StripLeft => self.header.strip_left_btn.set_active(true),
             LayoutMode::SideBySide => self.header.side_by_side_btn.set_active(true),
             LayoutMode::Focus => self.header.focus_mode_btn.set_active(true),
         }
@@ -600,7 +606,7 @@ impl AppContext {
             let s = &self.media.borrow().settings;
             (
                 s.breakout_default_rooms.clamp(1, 24),
-                s.breakout_default_minutes.clamp(1, 180),
+                s.breakout_default_minutes.min(1440),
             )
         };
         self.meeting
@@ -848,6 +854,7 @@ impl AppContext {
             LayoutMode::Gallery => self.header.gallery_mode_btn.set_active(true),
             LayoutMode::Speaker => self.header.speaker_mode_btn.set_active(true),
             LayoutMode::TopStrip => self.header.top_strip_btn.set_active(true),
+            LayoutMode::StripLeft => self.header.strip_left_btn.set_active(true),
             LayoutMode::SideBySide => self.header.side_by_side_btn.set_active(true),
             LayoutMode::Focus => self.header.focus_mode_btn.set_active(true),
         }

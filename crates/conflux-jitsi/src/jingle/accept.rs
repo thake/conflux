@@ -481,6 +481,7 @@ pub fn extract_sdp_section_ssrcs(
                     label: None,
                     mslabel: None,
                     owner: None,
+                    video_type: None,
                 });
                 ssrcs.last_mut().expect("just pushed")
             };

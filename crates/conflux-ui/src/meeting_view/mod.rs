@@ -2,18 +2,21 @@ use crate::i18n::tr;
 use crate::theme::{DockStyle, make_dock_button};
 use gtk4::prelude::*;
 use gtk4::{
-    Box as GtkBox, Button, CenterBox, CheckButton, ContentFit, EmojiChooser, Entry,
-    EventControllerMotion, Label, ListBox, MenuButton, Orientation, Overflow, Overlay, Paned,
-    Picture, ScrolledWindow, Separator, Stack, StackTransitionType, TextBuffer, TextView, WrapMode,
+    Box as GtkBox, Button, CenterBox, CheckButton, ContentFit, Entry, Label, ListBox, MenuButton,
+    Orientation, Overflow, Overlay, Paned, Picture, Popover, ScrolledWindow, Separator, Stack,
+    StackTransitionType, TextBuffer, TextView, WrapMode,
 };
 
 mod drawer;
+mod self_pip;
+pub(crate) use drawer::configure_unlimited_duration_spin;
 
 pub(crate) struct MeetingView {
     pub(crate) root: GtkBox,
     pub(crate) stage_container: GtkBox,
     pub(crate) video_picture: Picture,
     pub(crate) local_preview_picture: Picture,
+    pub(crate) local_preview_clamp: ScrolledWindow,
     pub(crate) local_preview_frame: Overlay,
     pub(crate) local_preview_hand_badge: Label,
     pub(crate) local_preview_reaction_badge: Label,
@@ -103,7 +106,7 @@ pub(crate) struct MeetingView {
 }
 
 impl MeetingView {
-    pub(crate) fn new(hide_self_check: &CheckButton) -> Self {
+    pub(crate) fn new(hide_self_check: &CheckButton, enlarge_self_check: &CheckButton) -> Self {
         let meeting_root = GtkBox::builder()
             .orientation(Orientation::Vertical)
             .spacing(0)
@@ -134,94 +137,12 @@ impl MeetingView {
             .build();
 
         // Compact rounded self-view PiP strictly clamped to 184x104 regardless of webcam resolution
-        let local_preview_picture = Picture::builder()
-            .hexpand(true)
-            .vexpand(true)
-            .can_shrink(true)
-            .content_fit(ContentFit::Cover)
-            .build();
-        let local_preview_clamp = ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::External)
-            .vscrollbar_policy(gtk4::PolicyType::External)
-            .propagate_natural_width(false)
-            .propagate_natural_height(false)
-            .min_content_width(184)
-            .max_content_width(184)
-            .min_content_height(104)
-            .max_content_height(104)
-            .child(&local_preview_picture)
-            .build();
-        let local_preview_pill = Label::builder()
-            .label("You")
-            .halign(gtk4::Align::Start)
-            .valign(gtk4::Align::End)
-            .margin_start(4)
-            .margin_bottom(4)
-            .css_classes(["name-pill"])
-            .build();
-        let local_preview_hide_btn = Button::builder()
-            .icon_name("window-close-symbolic")
-            .tooltip_text("Hide self-view")
-            .halign(gtk4::Align::End)
-            .valign(gtk4::Align::Start)
-            .margin_end(6)
-            .margin_top(6)
-            .focus_on_click(false)
-            .visible(false)
-            .css_classes(["pip-close-btn"])
-            .build();
-        let local_preview_badges = GtkBox::builder()
-            .orientation(Orientation::Horizontal)
-            .spacing(4)
-            .halign(gtk4::Align::Start)
-            .valign(gtk4::Align::Start)
-            .margin_start(6)
-            .margin_top(6)
-            .build();
-        let local_preview_hand_badge = Label::builder()
-            .label("✋")
-            .visible(false)
-            .css_classes(["hand-badge"])
-            .build();
-        let local_preview_reaction_badge = Label::builder()
-            .label("")
-            .visible(false)
-            .css_classes(["reaction-badge"])
-            .build();
-        local_preview_badges.append(&local_preview_hand_badge);
-        local_preview_badges.append(&local_preview_reaction_badge);
-        let local_preview_frame = Overlay::builder()
-            .width_request(184)
-            .height_request(104)
-            .halign(gtk4::Align::End)
-            .valign(gtk4::Align::End)
-            .margin_end(14)
-            .margin_bottom(14)
-            .overflow(Overflow::Hidden)
-            .css_classes(["self-pip"])
-            .visible(false)
-            .build();
-        local_preview_frame.set_child(Some(&local_preview_clamp));
-        local_preview_frame.add_overlay(&local_preview_pill);
-        local_preview_frame.set_measure_overlay(&local_preview_pill, false);
-        local_preview_frame.add_overlay(&local_preview_badges);
-        local_preview_frame.set_measure_overlay(&local_preview_badges, false);
-        local_preview_frame.add_overlay(&local_preview_hide_btn);
-        local_preview_frame.set_measure_overlay(&local_preview_hide_btn, false);
-        {
-            let pip_motion = EventControllerMotion::new();
-            let hide_enter = local_preview_hide_btn.clone();
-            pip_motion.connect_enter(move |_, _, _| hide_enter.set_visible(true));
-            let hide_leave = local_preview_hide_btn.clone();
-            pip_motion.connect_leave(move |_| hide_leave.set_visible(false));
-            local_preview_frame.add_controller(pip_motion);
-        }
-        {
-            let hide_self_c = hide_self_check.clone();
-            local_preview_hide_btn.connect_clicked(move |_| {
-                hide_self_c.set_active(true);
-            });
-        }
+        let self_pip = self_pip::build_self_pip(hide_self_check, enlarge_self_check);
+        let local_preview_picture = self_pip.picture;
+        let local_preview_clamp = self_pip.clamp;
+        let local_preview_frame = self_pip.frame;
+        let local_preview_hand_badge = self_pip.hand_badge;
+        let local_preview_reaction_badge = self_pip.reaction_badge;
 
         // Return to Lobby button (placed inside the bottom floating control dock so it never covers video)
         let breakout_active_banner = GtkBox::builder()
@@ -445,58 +366,63 @@ impl MeetingView {
         // across any monitor resolution or after maximizing/resizing while the drawer was hidden,
         // instead of leaving a stale fixed pixel split that makes Chat wider than the stage.
         {
-            const DEFAULT_SIDEBAR_WIDTH: i32 = 340;
-            const MIN_SIDEBAR_WIDTH: i32 = 280;
+            const DEFAULT_SIDEBAR_WIDTH: i32 = 348;
+            const MIN_SIDEBAR_WIDTH: i32 = 300;
             const MAX_SIDEBAR_WIDTH: i32 = 520;
             let desired_w = std::rc::Rc::new(std::cell::Cell::new(DEFAULT_SIDEBAR_WIDTH));
             let applying = std::rc::Rc::new(std::cell::Cell::new(false));
+            let initialized = std::rc::Rc::new(std::cell::Cell::new(false));
             let apply_sidebar_width = {
-                let desired_w = std::rc::Rc::clone(&desired_w);
-                let applying = std::rc::Rc::clone(&applying);
+                let (desired_w, applying, initialized) = (
+                    std::rc::Rc::clone(&desired_w),
+                    std::rc::Rc::clone(&applying),
+                    std::rc::Rc::clone(&initialized),
+                );
                 move |p: &Paned| {
                     let total_w = p.width();
                     if total_w <= 400 {
                         return;
                     }
-                    let max_w = (total_w * 38 / 100).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                    let max_w = (total_w * 33 / 100).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
                     let target_w = desired_w.get().clamp(MIN_SIDEBAR_WIDTH, max_w);
                     let target_pos = (total_w - target_w).max(320);
                     applying.set(true);
                     p.set_position(target_pos);
                     applying.set(false);
+                    initialized.set(true);
                 }
             };
             {
                 let paned_w = paned.downgrade();
                 let apply_c = apply_sidebar_width.clone();
+                let schedule_apply = move |sb: &GtkBox| {
+                    if !sb.is_visible() {
+                        return;
+                    }
+                    if let Some(p) = paned_w.upgrade() {
+                        apply_c(&p);
+                        let (paned_idle, apply_idle, sb_idle) =
+                            (p.downgrade(), apply_c.clone(), sb.downgrade());
+                        gtk4::glib::idle_add_local_once(move || {
+                            if let (Some(p), Some(s)) = (paned_idle.upgrade(), sb_idle.upgrade())
+                                && s.is_visible()
+                            {
+                                apply_idle(&p);
+                            }
+                        });
+                    }
+                };
+                let sc_vis = schedule_apply.clone();
                 drawer
                     .sidebar
-                    .connect_notify_local(Some("visible"), move |sb, _| {
-                        if !sb.is_visible() {
-                            return;
-                        }
-                        if let Some(p) = paned_w.upgrade() {
-                            apply_c(&p);
-                            let paned_idle = p.downgrade();
-                            let apply_idle = apply_c.clone();
-                            let sb_idle = sb.downgrade();
-                            gtk4::glib::idle_add_local_once(move || {
-                                if let (Some(p), Some(s)) =
-                                    (paned_idle.upgrade(), sb_idle.upgrade())
-                                    && s.is_visible()
-                                {
-                                    apply_idle(&p);
-                                }
-                            });
-                        }
-                    });
+                    .connect_notify_local(Some("visible"), move |sb, _| sc_vis(sb));
+                drawer.sidebar.connect_map(move |sb| schedule_apply(sb));
             }
             {
                 let sb_w = drawer.sidebar.downgrade();
-                let desired_w = std::rc::Rc::clone(&desired_w);
-                let applying = std::rc::Rc::clone(&applying);
+                let clamp_queued = std::rc::Rc::new(std::cell::Cell::new(false));
                 paned.connect_position_notify(move |p| {
-                    if applying.get() {
+                    if applying.get() || !initialized.get() {
                         return;
                     }
                     let Some(sb) = sb_w.upgrade() else {
@@ -510,8 +436,43 @@ impl MeetingView {
                         return;
                     }
                     let w = total_w - p.position();
-                    if (MIN_SIDEBAR_WIDTH..=MAX_SIDEBAR_WIDTH).contains(&w) {
-                        desired_w.set(w);
+                    if crate::stage::is_pointer_button_held(p) {
+                        if (MIN_SIDEBAR_WIDTH..=MAX_SIDEBAR_WIDTH).contains(&w) {
+                            desired_w.set(w);
+                        }
+                        return;
+                    }
+                    // When the window shrinks / un-maximizes while the drawer is open,
+                    // `resize_end_child(false)` keeps the old pixel width and squeezes the stage.
+                    // Defer re-clamping to idle without overwriting `desired_w`.
+                    let max_w = (total_w * 33 / 100).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                    if w > max_w && !clamp_queued.replace(true) {
+                        let (pw, sb_i, app_i, q_i) = (
+                            p.downgrade(),
+                            sb.downgrade(),
+                            std::rc::Rc::clone(&applying),
+                            std::rc::Rc::clone(&clamp_queued),
+                        );
+                        gtk4::glib::idle_add_local_once(move || {
+                            q_i.set(false);
+                            let (Some(p), Some(s)) = (pw.upgrade(), sb_i.upgrade()) else {
+                                return;
+                            };
+                            if !s.is_visible() || crate::stage::is_pointer_button_held(&p) {
+                                return;
+                            }
+                            let tw = p.width();
+                            if tw <= 400 {
+                                return;
+                            }
+                            let mw = (tw * 33 / 100).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                            let target_pos = (tw - mw).max(320);
+                            if tw - p.position() > mw && target_pos != p.position() {
+                                app_i.set(true);
+                                p.set_position(target_pos);
+                                app_i.set(false);
+                            }
+                        });
                     }
                 });
             }
@@ -798,6 +759,7 @@ impl MeetingView {
             stage_container,
             video_picture,
             local_preview_picture,
+            local_preview_clamp,
             local_preview_frame,
             local_preview_hand_badge,
             local_preview_reaction_badge,

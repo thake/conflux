@@ -25,6 +25,21 @@ fn snaps_jvb_heights_and_builds_receiver_video_constraints() {
     assert_eq!(msg["constraints"]["carol-v0"]["maxHeight"], 0);
     assert_eq!(msg["onStageSources"], serde_json::json!(["alice-v0"]));
     assert_eq!(msg["selectedSources"], serde_json::json!(["alice-v0"]));
+
+    // Qualified `-v1` screenshare source names must pass through verbatim alongside `-v0` camera!
+    let ss_msg = build_colibri_receiver_constraints(
+        &[
+            ("alice-v0".to_string(), 180, false, 0),
+            ("alice-v1".to_string(), 1080, true, 1),
+        ],
+        720,
+        12,
+    );
+    assert_eq!(ss_msg["lastN"], 1);
+    assert_eq!(ss_msg["constraints"]["alice-v0"]["maxHeight"], 0);
+    assert_eq!(ss_msg["constraints"]["alice-v1"]["maxHeight"], 1080);
+    assert_eq!(ss_msg["onStageSources"], serde_json::json!(["alice-v1"]));
+    assert_eq!(ss_msg["selectedSources"], serde_json::json!(["alice-v1"]));
 }
 
 #[test]

@@ -536,6 +536,17 @@ impl BbbClient {
             })
             .collect();
 
+        // BBB 3.0/4.0's `MeetingActor` closes breakout rooms immediately when `durationInSeconds == 0`,
+        // so map `0` ("Unlimited") to the protocol-safe maximum of 24 hours (1440 minutes / 86400s),
+        // and cap arbitrary caller values below `i32::MAX / 60` to prevent GraphQL `Int!` overflow.
+        const BBB_UNLIMITED_BREAKOUT_DURATION_MINUTES: u32 = 1440;
+        const BBB_MAX_SAFE_MINUTES: u32 = (i32::MAX as u32) / 60;
+        let effective_duration_minutes = if req.duration_minutes == 0 {
+            BBB_UNLIMITED_BREAKOUT_DURATION_MINUTES
+        } else {
+            req.duration_minutes.min(BBB_MAX_SAFE_MINUTES)
+        };
+
         if is_v4 {
             self.execute_mutation(
                 "mutation BreakoutRoomCreate($record: Boolean!, $captureNotes: Boolean!, $captureSlides: Boolean!, $durationInSeconds: Int!, $sendInviteToModerators: Boolean!, $inheritLockSettings: Boolean!, $rooms: [BreakoutRoom]!) { breakoutRoomCreate(record: $record, captureNotes: $captureNotes, captureSlides: $captureSlides, durationInSeconds: $durationInSeconds, sendInviteToModerators: $sendInviteToModerators, inheritLockSettings: $inheritLockSettings, rooms: $rooms) }",
@@ -543,7 +554,7 @@ impl BbbClient {
                     "record": req.record,
                     "captureNotes": false,
                     "captureSlides": false,
-                    "durationInSeconds": req.duration_minutes.saturating_mul(60),
+                    "durationInSeconds": effective_duration_minutes.saturating_mul(60),
                     "sendInviteToModerators": false,
                     "inheritLockSettings": false,
                     "rooms": rooms,
@@ -557,7 +568,7 @@ impl BbbClient {
                     "record": req.record,
                     "captureNotes": false,
                     "captureSlides": false,
-                    "durationInMinutes": req.duration_minutes,
+                    "durationInMinutes": effective_duration_minutes,
                     "sendInviteToModerators": false,
                     "inheritLockSettings": false,
                     "rooms": rooms,

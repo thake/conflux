@@ -13,8 +13,10 @@ mod paging;
 mod strip_resize;
 mod viewport;
 
-pub(crate) use cards::{detach_picture, make_status_badges, sync_popout_window};
-use cards::{make_avatar_tile, make_compact_audio_chip, make_screen_card, position_self_pip};
+pub(crate) use cards::{
+    detach_picture, make_status_badges, position_self_pip, sync_popout_window, wire_self_pip_drag,
+};
+use cards::{make_avatar_tile, make_compact_audio_chip, make_screen_card};
 use layout::{StageTileInput, compute_stage_plan_for_strip};
 pub(crate) use paging::{
     DEFAULT_HORIZONTAL_STRIP_HEIGHT, DEFAULT_RIGHT_STRIP_WIDTH, optimal_grid_columns,
@@ -50,6 +52,7 @@ pub(crate) fn rebuild_stage(
         max_videos_per_page,
         horizontal_strip_h,
         right_strip_w,
+        pip_corner,
     ) = {
         let m = media.borrow();
         let rdp_inline = m.rdp_active
@@ -85,6 +88,7 @@ pub(crate) fn rebuild_stage(
             m.settings.max_videos_per_page as usize,
             m.horizontal_strip_height,
             m.right_strip_width,
+            m.settings.self_pip_corner_override(),
         )
     };
     let is_speaking_name = |name: &str| -> bool {
@@ -282,21 +286,7 @@ pub(crate) fn rebuild_stage(
                 ) else {
                     return;
                 };
-                {
-                    let mut m = media.borrow_mut();
-                    if let Some(pos) = m.pinned_ssrcs.iter().position(|&s| s == ssrc) {
-                        m.pinned_ssrcs.remove(pos);
-                    } else {
-                        if m.pinned_ssrcs.len() >= 4 {
-                            m.pinned_ssrcs.remove(0);
-                        }
-                        m.pinned_ssrcs.push(ssrc);
-                        if m.layout_mode == LayoutMode::Gallery {
-                            m.layout_mode = m.settings.pinned_layout_mode();
-                            m.stage_page = 0;
-                        }
-                    }
-                }
+                media.borrow_mut().toggle_pin_tile(ssrc);
                 rebuild_stage(&stage_c, &screen_p, &pip_c, &media, &layout_b);
             });
             card.add_controller(click);
@@ -360,7 +350,12 @@ pub(crate) fn rebuild_stage(
                 right_strip_w,
             );
             let cols = paging::optimal_grid_columns(spot_items.len(), spot_w, spot_h);
-            media.borrow_mut().last_stage_grid_cols = cols;
+            {
+                let mut m = media.borrow_mut();
+                m.last_stage_grid_cols = cols;
+                m.last_stage_grid_item_count = spot_items.len();
+                m.last_stage_has_strip = has_strip;
+            }
             return Some(build_uniform_grid(spot_items, cols as i32).upcast());
         }
         None
@@ -476,10 +471,41 @@ pub(crate) fn rebuild_stage(
         };
 
     let has_anything = rdp_inline || !tiles.is_empty() || !audio_only_names.is_empty();
+    let (stage_is_wb, pip_drag_active) = {
+        let mut m = media.borrow_mut();
+        m.last_stage_grid_cols = 0;
+        m.last_stage_grid_item_count = 0;
+        m.last_stage_has_strip = false;
+        (m.stage_is_whiteboard, m.pip_drag_active)
+    };
+    let place_pip = |has_strip: bool, raw_h: i32, raw_v: i32| {
+        let eff_h = if stage_h >= 180 {
+            raw_h.min((stage_h as i32 * 55 / 100).max(56))
+        } else {
+            raw_h
+        };
+        let eff_v = if stage_w >= 260 {
+            raw_v.min((stage_w as i32 * 55 / 100).max(160))
+        } else {
+            raw_v
+        };
+        media.borrow_mut().last_rendered_pip_strip = (has_strip, eff_h, eff_v);
+        if !pip_drag_active {
+            position_self_pip(
+                local_preview_frame,
+                mode,
+                has_strip,
+                eff_h,
+                eff_v,
+                pip_corner,
+                stage_is_wb,
+            );
+        }
+    };
 
     match mode {
         LayoutMode::Gallery => {
-            position_self_pip(local_preview_frame, mode, false, 0);
+            place_pip(false, 0, 0);
             if !has_anything {
                 stage_container.append(&empty_placeholder());
             } else {
@@ -544,7 +570,12 @@ pub(crate) fn rebuild_stage(
                         right_strip_w,
                     );
                     let cols = paging::optimal_grid_columns(video_items.len(), gal_w, gal_h);
-                    media.borrow_mut().last_stage_grid_cols = cols;
+                    {
+                        let mut m = media.borrow_mut();
+                        m.last_stage_grid_cols = cols;
+                        m.last_stage_grid_item_count = video_items.len();
+                        m.last_stage_has_strip = false;
+                    }
                     vbox.append(&build_uniform_grid(video_items, cols as i32));
                     if !audio_only_names.is_empty() {
                         const MAX_VISIBLE_CHIPS: usize = 5;
@@ -585,7 +616,7 @@ pub(crate) fn rebuild_stage(
         }
         LayoutMode::Speaker | LayoutMode::TopStrip => {
             if !has_anything {
-                position_self_pip(local_preview_frame, mode, false, 0);
+                place_pip(false, 0, 0);
                 stage_container.append(&empty_placeholder());
             } else {
                 let (main_widget, strip_opt): (
@@ -637,12 +668,7 @@ pub(crate) fn rebuild_stage(
                             media,
                             layout_btn,
                         );
-                        position_self_pip(
-                            local_preview_frame,
-                            mode,
-                            mode == LayoutMode::Speaker,
-                            horizontal_strip_h,
-                        );
+                        place_pip(true, horizontal_strip_h, right_strip_w);
                         stage_container.append(&split);
                     }
                     (main_w, strip_pair) => {
@@ -664,7 +690,7 @@ pub(crate) fn rebuild_stage(
                             if let Some(w) = main_w {
                                 vbox.append(&w);
                             }
-                            position_self_pip(local_preview_frame, mode, false, 0);
+                            place_pip(has_strip, 56, right_strip_w);
                         } else {
                             if let Some(w) = main_w {
                                 vbox.append(&w);
@@ -672,16 +698,16 @@ pub(crate) fn rebuild_stage(
                             if let Some((strip, _)) = strip_pair {
                                 vbox.append(&strip);
                             }
-                            position_self_pip(local_preview_frame, mode, has_strip, 56);
+                            place_pip(has_strip, 56, right_strip_w);
                         }
                         stage_container.append(&vbox);
                     }
                 }
             }
         }
-        LayoutMode::SideBySide => {
+        LayoutMode::SideBySide | LayoutMode::StripLeft => {
             if !has_anything {
-                position_self_pip(local_preview_frame, mode, false, 0);
+                place_pip(false, 0, 0);
                 stage_container.append(&empty_placeholder());
             } else {
                 let (main_widget, has_video_strip, remaining_avatars): (
@@ -719,19 +745,21 @@ pub(crate) fn rebuild_stage(
                 };
 
                 if !has_video_strip && remaining_avatars.is_empty() {
-                    position_self_pip(local_preview_frame, mode, false, 0);
+                    place_pip(false, 0, 0);
                     main_widget.set_margin_top(6);
                     main_widget.set_margin_bottom(6);
                     main_widget.set_margin_start(6);
                     main_widget.set_margin_end(6);
                     stage_container.append(&main_widget);
                 } else {
-                    position_self_pip(local_preview_frame, mode, true, 0);
+                    place_pip(true, horizontal_strip_h, right_strip_w);
                     let (r_tile_w, r_tile_h) = vertical_strip_tile_size(right_strip_w);
+                    let strip_on_left = mode == LayoutMode::StripLeft;
                     let strip = GtkBox::builder()
                         .orientation(Orientation::Vertical)
                         .spacing(6)
-                        .margin_start(4)
+                        .margin_start(if strip_on_left { 0 } else { 4 })
+                        .margin_end(if strip_on_left { 4 } else { 0 })
                         .build();
                     let mut strip_tiles = Vec::with_capacity(plan.visible_strip_indices.len());
                     for &idx in &plan.visible_strip_indices {
@@ -783,7 +811,8 @@ pub(crate) fn rebuild_stage(
                         .width_request(MIN_RIGHT_STRIP_WIDTH)
                         .build();
                     side_col.append(&scroll);
-                    let split = strip_resize::build_resizable_right_strip_paned(
+                    let split = strip_resize::build_resizable_vertical_strip_paned(
+                        mode,
                         &main_widget,
                         &side_col,
                         strip_tiles,
@@ -799,7 +828,7 @@ pub(crate) fn rebuild_stage(
             }
         }
         LayoutMode::Focus => {
-            position_self_pip(local_preview_frame, mode, false, 0);
+            place_pip(false, 0, 0);
             if let Some(main_widget) = build_spotlight_widget() {
                 let vbox = GtkBox::builder()
                     .orientation(Orientation::Vertical)

@@ -91,7 +91,7 @@ fn handles_partial_unknown_and_corrupted_json_gracefully() {
     );
     assert!(!partial.join_muted);
     assert_eq!(partial.breakout_default_rooms, 15);
-    assert_eq!(partial.breakout_default_minutes, 15);
+    assert_eq!(partial.breakout_default_minutes, 0);
 
     // Forward compatibility: unknown future fields do not break deserialization
     let future: UserSettings =

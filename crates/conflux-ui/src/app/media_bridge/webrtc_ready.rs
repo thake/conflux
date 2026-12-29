@@ -168,10 +168,11 @@ pub(super) fn handle_webrtc_media_ready(
                         aec_probe_mid = None;
                     }
                     slot_book.prune_expired_failures(now);
-                    // Reap idle off-page GStreamer decoders after IDLE_VIDEO_TTL without
-                    // removing announced tile slots (only explicit `Ended` removes tiles).
-                    video_tiles.retain(|_, (_, _, _, last_rx)| {
-                        now.saturating_duration_since(*last_rx) < IDLE_VIDEO_TTL
+                    // Reap idle off-page camera decoders after IDLE_VIDEO_TTL without
+                    // removing announced tile slots; keep remote screenshare decoders alive
+                    // across long static slides until explicit `Ended`.
+                    video_tiles.retain(|_, (_, is_ss, _, last_rx)| {
+                        *is_ss || now.saturating_duration_since(*last_rx) < IDLE_VIDEO_TTL
                     });
                 }
                 Ok(()) = codec_rx.changed() => {
@@ -289,7 +290,11 @@ pub(super) fn handle_webrtc_media_ready(
                             WebRtcInboundPayload::Announced,
                         ) => {
                             let is_ss = kind == WebRtcMediaKind::ScreenVideo
-                                || sample.mid == "screenshare";
+                                || sample.mid == "screenshare"
+                                || sample
+                                    .label
+                                    .as_deref()
+                                    .is_some_and(|l| crate::state::is_screen_share_tile(0, l));
                             if let Some(ssrc) = slot_book.announce(&sample.mid, is_ss) {
                                 let label = RemoteVideoSlotBook::format_label(
                                     sample.label.as_deref(),
@@ -355,7 +360,10 @@ pub(super) fn handle_webrtc_media_ready(
                                     Ok(tile) => {
                                         slot_book.clear_failure(&sample.mid);
                                         let is_ss = kind == WebRtcMediaKind::ScreenVideo
-                                            || sample.mid == "screenshare";
+                                            || sample.mid == "screenshare"
+                                            || sample.label.as_deref().is_some_and(|l| {
+                                                crate::state::is_screen_share_tile(0, l)
+                                            });
                                         let ssrc = slot_book.get_or_allocate(&sample.mid, is_ss);
                                         let label = RemoteVideoSlotBook::format_label(
                                             sample.label.as_deref(),

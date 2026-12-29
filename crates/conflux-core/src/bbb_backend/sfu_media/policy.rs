@@ -226,6 +226,12 @@ impl RemoteScreenCoordinator {
         self.generation
     }
 
+    pub(super) fn on_local_takeover(&mut self) -> u64 {
+        self.want_active = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
     #[cfg(test)]
     pub(super) fn should_commit(&self, task_gen: u64, closed: bool, local_sharing: bool) -> bool {
         !closed && !local_sharing && self.want_active && self.generation == task_gen
@@ -347,5 +353,12 @@ mod tests {
         assert!(coord.should_commit(3, false, false));
         assert!(!coord.should_commit(3, true, false));
         assert!(!coord.should_commit(3, false, true));
+
+        // Local presenter takeover invalidates generation 3 so no stale remote viewer commits,
+        // and once local sharing stops, a subsequent remote presenter gets generation 5.
+        assert_eq!(coord.on_local_takeover(), 4);
+        assert!(!coord.should_commit(3, false, false));
+        assert_eq!(coord.on_started(false, false, false), Some(5));
+        assert!(coord.should_commit(5, false, false));
     }
 }

@@ -982,4 +982,10 @@
         window.conflux-light .stage-pager-label {
             color: #18181b;
         }
+        .reaction-emoji-btn {
+            font-size: 18px;
+            min-width: 32px;
+            min-height: 32px;
+            padding: 2px;
+        }
         

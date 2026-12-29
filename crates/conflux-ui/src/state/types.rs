@@ -11,6 +11,7 @@ pub(crate) enum LayoutMode {
     Gallery,
     Speaker,
     TopStrip,
+    StripLeft,
     SideBySide,
     Focus,
 }
@@ -21,6 +22,7 @@ impl LayoutMode {
             LayoutMode::Gallery => crate::i18n::tr("view.gallery"),
             LayoutMode::Speaker => crate::i18n::tr("view.speaker"),
             LayoutMode::TopStrip => crate::i18n::tr("view.top_strip"),
+            LayoutMode::StripLeft => crate::i18n::tr("view.strip_left"),
             LayoutMode::SideBySide => crate::i18n::tr("view.side_by_side"),
             LayoutMode::Focus => crate::i18n::tr("view.focus"),
         }
@@ -31,6 +33,7 @@ impl LayoutMode {
             LayoutMode::Gallery => "gallery",
             LayoutMode::Speaker => "speaker",
             LayoutMode::TopStrip => "top_strip",
+            LayoutMode::StripLeft => "strip_left",
             LayoutMode::SideBySide => "side_by_side",
             LayoutMode::Focus => "focus",
         }
@@ -40,9 +43,39 @@ impl LayoutMode {
         match key {
             "speaker" => LayoutMode::Speaker,
             "top_strip" => LayoutMode::TopStrip,
+            "strip_left" => LayoutMode::StripLeft,
             "side_by_side" => LayoutMode::SideBySide,
             "focus" => LayoutMode::Focus,
             _ => LayoutMode::Gallery,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl PipCorner {
+    pub(crate) fn as_key(self) -> &'static str {
+        match self {
+            PipCorner::TopLeft => "top_left",
+            PipCorner::TopRight => "top_right",
+            PipCorner::BottomLeft => "bottom_left",
+            PipCorner::BottomRight => "bottom_right",
+        }
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "top_left" => Some(PipCorner::TopLeft),
+            "top_right" => Some(PipCorner::TopRight),
+            "bottom_left" => Some(PipCorner::BottomLeft),
+            "bottom_right" => Some(PipCorner::BottomRight),
+            _ => None,
         }
     }
 }

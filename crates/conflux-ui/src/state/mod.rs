@@ -14,11 +14,12 @@ use std::rc::Rc;
 use tracing::{error, info};
 
 mod device_switch;
+mod pinning;
 mod types;
 #[cfg(any(debug_assertions, feature = "test-harness"))]
 pub(crate) use device_switch::hot_switch_audio_devices;
 pub(crate) use device_switch::{hot_switch_audio_devices_selective, hot_switch_camera_device};
-pub(crate) use types::{LayoutMode, RemoteTileData, is_screen_share_tile};
+pub(crate) use types::{LayoutMode, PipCorner, RemoteTileData, is_screen_share_tile};
 
 #[derive(Debug)]
 pub(crate) enum UiMsg {
@@ -216,6 +217,10 @@ pub(crate) struct MediaState {
     pub(crate) prejoin_join_muted: bool,
     pub(crate) prejoin_cam_wanted: bool,
     pub(crate) unread_chat_count: usize,
+    /// Weak reference to the oldest unread `ListBoxRow` appended while Chat was hidden/unmapped.
+    pub(crate) first_unread_chat_row: Option<gtk4::glib::WeakRef<gtk4::Widget>>,
+    /// True when `apply_share_started_window_mode` moved Conflux fullscreen onto a 2nd monitor.
+    pub(crate) auto_fullscreened_for_share: bool,
     pub(crate) active_speaker_name: Option<String>,
     /// Most-recently-active speakers (MRU front, bounded) so Minimal Presenter Mode keeps recent
     /// speakers visible even between speech bursts.
@@ -267,6 +272,10 @@ pub(crate) struct MediaState {
     pub(crate) last_viewport_reports: HashMap<String, (u32, u32, bool, u32)>,
     pub(crate) last_stage_page_capacity: usize,
     pub(crate) last_stage_grid_cols: usize,
+    pub(crate) last_stage_grid_item_count: usize,
+    pub(crate) last_stage_has_strip: bool,
+    /// Last rendered `(has_strip, eff_horizontal_strip_h, eff_vertical_strip_w)` for PiP clearance.
+    pub(crate) last_rendered_pip_strip: (bool, i32, i32),
     /// User-resized horizontal filmstrip height in Speaker (bottom) and Top Strip modes.
     pub(crate) horizontal_strip_height: i32,
     /// User-resized vertical filmstrip width in Strip Right (Side-by-Side) mode.
@@ -275,6 +284,8 @@ pub(crate) struct MediaState {
     pub(crate) stage_pointer_pressed: bool,
     /// True while a filmstrip Paned drag/settle is active (suppresses 1s polling rebuild races).
     pub(crate) strip_drag_pending: bool,
+    /// True while the user is actively dragging the Self-View PiP overlay across the stage.
+    pub(crate) pip_drag_active: bool,
     /// Persistent slot in the bottom action-button row where stage pagination renders.
     pub(crate) stage_pager_slot: Option<gtk4::Box>,
     pub(crate) webrtc_audio_rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -409,6 +420,8 @@ impl MediaState {
             prejoin_join_muted: true,
             prejoin_cam_wanted: false,
             unread_chat_count: 0,
+            first_unread_chat_row: None,
+            auto_fullscreened_for_share: false,
             active_speaker_name: None,
             recent_speakers: std::collections::VecDeque::new(),
             main_window_hidden_for_share: false,
@@ -454,10 +467,14 @@ impl MediaState {
             last_viewport_reports: HashMap::new(),
             last_stage_page_capacity: 0,
             last_stage_grid_cols: 0,
+            last_stage_grid_item_count: 0,
+            last_stage_has_strip: false,
+            last_rendered_pip_strip: (false, 0, 0),
             horizontal_strip_height: crate::stage::DEFAULT_HORIZONTAL_STRIP_HEIGHT,
             right_strip_width: crate::stage::DEFAULT_RIGHT_STRIP_WIDTH,
             stage_pointer_pressed: false,
             strip_drag_pending: false,
+            pip_drag_active: false,
             stage_pager_slot: None,
             webrtc_audio_rx_packets: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             webrtc_speaker_muted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -856,66 +873,6 @@ impl MediaState {
             }
         }
         None
-    }
-
-    /// Automatically pins a newly arrived remote screen-share tile and promotes `Gallery` ->
-    /// `self.settings.pinned_layout_mode()` so any remote screen share opens large in spotlight
-    /// without manual clicking.
-    ///
-    /// Returns `Some(target_mode)` when `layout_mode` switched from `Gallery` so callers can
-    /// programmatically sync the View menu radio button without overwriting `default_layout`.
-    pub(crate) fn auto_pin_screenshare_tile(&mut self, ssrc: u32) -> Option<LayoutMode> {
-        // Yield non-screenshare camera pins to the incoming screen share while preserving
-        // any concurrent remote screen-share pins in multi-sharer rooms.
-        let active_screen_ssrcs: std::collections::HashSet<u32> = self
-            .remote_tiles
-            .iter()
-            .filter(|t| is_screen_share_tile(t.ssrc, &t.label))
-            .map(|t| t.ssrc)
-            .collect();
-        self.pinned_ssrcs
-            .retain(|s| active_screen_ssrcs.contains(s));
-        if !self.pinned_ssrcs.contains(&ssrc) {
-            if self.pinned_ssrcs.len() >= 4 {
-                self.pinned_ssrcs.remove(0);
-            }
-            self.pinned_ssrcs.push(ssrc);
-        }
-        self.stage_page = 0;
-        if self.layout_mode == LayoutMode::Gallery {
-            let target = self.settings.pinned_layout_mode();
-            self.layout_before_auto_screenshare
-                .get_or_insert(LayoutMode::Gallery);
-            self.layout_mode = target;
-            Some(target)
-        } else {
-            None
-        }
-    }
-
-    /// Restores the pre-screenshare layout (e.g. `Gallery`) once no remote screen shares remain
-    /// and the user has no remaining manual pins.
-    pub(crate) fn maybe_restore_layout_after_screenshare(&mut self) -> Option<LayoutMode> {
-        let has_remote_share = (self.rdp_active && !self.stage_is_whiteboard)
-            || self
-                .remote_tiles
-                .iter()
-                .any(|t| is_screen_share_tile(t.ssrc, &t.label));
-        if has_remote_share || !self.pinned_ssrcs.is_empty() {
-            return None;
-        }
-        let prev = self.layout_before_auto_screenshare.take()?;
-        self.layout_mode = prev;
-        self.stage_page = 0;
-        Some(prev)
-    }
-
-    /// Pure state transition clearing Minimal Presenter Mode flags and returning whether the main
-    /// window was hidden for sharing. Callers MUST drop the `RefCell` borrow BEFORE calling
-    /// `main_window.set_visible(true)` / `main_window.present()`.
-    pub(crate) fn take_restore_main_window(&mut self) -> bool {
-        self.main_window_hold_guard = None;
-        std::mem::replace(&mut self.main_window_hidden_for_share, false)
     }
 }
 

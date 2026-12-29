@@ -78,12 +78,13 @@ pub(super) struct RemoteViewersCtx {
     pub(super) self_uid_view: String,
     pub(super) inbound_tx_cam: broadcast::Sender<conflux_media::webrtc::WebRtcInboundSample>,
     pub(super) local_sharing_view: Arc<AtomicBool>,
+    pub(super) local_sharing_rx: tokio::sync::watch::Receiver<LocalShareSignal>,
     pub(super) quality_for_cam_policy: Arc<conflux_media::AdaptiveVideoQuality>,
     pub(super) viewport_bus: ViewportVisibilityBus,
     pub(super) viewport_vis_rx: tokio::sync::watch::Receiver<u64>,
     pub(super) sfu_closed_view: Arc<AtomicBool>,
     pub(super) remote_cams_bg: RemoteCamMap,
-    pub(super) remote_screen_bg: Arc<std::sync::Mutex<Option<(BbbSfuClient, WebRtcHandle)>>>,
+    pub(super) remote_screen_bg: RemoteScreenSlot,
     pub(super) shared_video_sfu_view: SharedVideoSfuSlot,
     pub(super) bind_addr: SocketAddr,
     pub(super) turn_servers: Vec<conflux_media::TurnServerConfig>,
@@ -100,6 +101,7 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
         self_uid_view,
         inbound_tx_cam,
         local_sharing_view,
+        mut local_sharing_rx,
         quality_for_cam_policy,
         viewport_bus,
         mut viewport_vis_rx,
@@ -226,18 +228,71 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                         }
                         None
                     }
+                    changed = local_sharing_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let sig = *local_sharing_rx.borrow_and_update();
+                        match sig {
+                            LocalShareSignal::Active => {
+                                want_remote_screen.store(false, Ordering::Release);
+                                let stop_gen = screen_coord.on_local_takeover();
+                                remote_screen_gen.store(stop_gen, Ordering::Release);
+                                let was_connecting = screen_connect_slot.abort_and_clear();
+                                let closed_active =
+                                    close_remote_screen_slot(&remote_screen_bg, &inbound_tx_cam);
+                                if !closed_active && was_connecting {
+                                    let _ = inbound_tx_cam
+                                        .send(WebRtcInboundSample::video_ended("screenshare"));
+                                    let _ = inbound_tx_cam
+                                        .send(WebRtcInboundSample::audio_ended("screenshare-audio"));
+                                }
+                                None
+                            }
+                            LocalShareSignal::Idle { check_remote: true }
+                                if bbb_client_view.has_active_screenshare().await =>
+                            {
+                                // Local share failed or was preempted by a remote presenter:
+                                // immediately re-trigger remote viewer subscription.
+                                Some(BbbEvent::ScreenShareStarted {
+                                    presenter_id: "presenter".into(),
+                                    presenter_name: "Presenter".into(),
+                                })
+                            }
+                            LocalShareSignal::Idle { .. } => None,
+                        }
+                    }
                 }
             };
 
             if let Some(ev) = ev_opt {
                 match ev {
                     BbbEvent::ScreenShareStarted { .. } => {
+                        let local_sharing = local_sharing_view.load(Ordering::Acquire);
+                        if local_sharing {
+                            // Local presenter took over screensharing: invalidate any in-flight or
+                            // lingering remote viewer immediately so the old presenter's stream
+                            // cannot stay open as a black frame.
+                            want_remote_screen.store(false, Ordering::Release);
+                            let stop_gen = screen_coord.on_local_takeover();
+                            remote_screen_gen.store(stop_gen, Ordering::Release);
+                            let was_connecting = screen_connect_slot.abort_and_clear();
+                            if close_remote_screen_slot(&remote_screen_bg, &inbound_tx_cam) {
+                                info!(
+                                    "Stopped stale remote BBB 3.0 SFU screen share viewer while local user is sharing"
+                                );
+                            } else if was_connecting {
+                                let _ = inbound_tx_cam
+                                    .send(WebRtcInboundSample::video_ended("screenshare"));
+                                let _ = inbound_tx_cam
+                                    .send(WebRtcInboundSample::audio_ended("screenshare-audio"));
+                            }
+                            continue;
+                        }
                         want_remote_screen.store(true, Ordering::Release);
-                        let local_sharing = local_sharing_view.load(Ordering::Relaxed);
                         let has_active = remote_screen_bg.lock().is_ok_and(|g| g.is_some());
                         let has_inflight = screen_connect_slot.is_inflight();
-                        let Some(my_gen) =
-                            screen_coord.on_started(local_sharing, has_active, has_inflight)
+                        let Some(my_gen) = screen_coord.on_started(false, has_active, has_inflight)
                         else {
                             continue;
                         };
@@ -322,7 +377,7 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                                                     // concurrent `ScreenShareStopped` can never leave a stale
                                                     // handle poisoning future remote screen shares.
                                                     let stale = closed_c.load(Ordering::Acquire)
-                                                        || local_sh_c.load(Ordering::Relaxed)
+                                                        || local_sh_c.load(Ordering::Acquire)
                                                         || !want_c.load(Ordering::Acquire)
                                                         || gen_c.load(Ordering::Acquire) != my_gen;
                                                     if stale {
@@ -334,20 +389,52 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                                                         &mut handle.inbound_rx,
                                                         mpsc::channel(1).1,
                                                     );
+                                                    // Commit under `screen_slot_c` BEFORE spawning
+                                                    // `fwd_task` so a rejected/cancelled viewer can
+                                                    // never emit a sample after `video_ended`.
                                                     let rejected =
                                                         if let Ok(mut g) = screen_slot_c.lock() {
                                                             if closed_c.load(Ordering::Acquire)
                                                                 || local_sh_c
-                                                                    .load(Ordering::Relaxed)
+                                                                    .load(Ordering::Acquire)
                                                                 || !want_c.load(Ordering::Acquire)
                                                                 || gen_c.load(Ordering::Acquire)
                                                                     != my_gen
                                                             {
                                                                 Some((sfu, handle))
                                                             } else {
-                                                                if let Some((old_sfu, old_h)) =
-                                                                    g.replace((sfu, handle))
-                                                                {
+                                                                let fwd = inbound_c.clone();
+                                                                let fwd_task =
+                                                                    tokio::spawn(async move {
+                                                                        while let Some(mut sample) =
+                                                                            ss_rx.recv().await
+                                                                        {
+                                                                            if sample.kind
+                                                                                == WebRtcMediaKind::Audio
+                                                                            {
+                                                                                sample.mid =
+                                                                                    "screenshare-audio"
+                                                                                        .to_string();
+                                                                            } else {
+                                                                                sample.mid =
+                                                                                    "screenshare"
+                                                                                        .to_string();
+                                                                                sample.label = Some(
+                                                                                    "Screen Share"
+                                                                                        .to_string(),
+                                                                                );
+                                                                            }
+                                                                            let _ = fwd.send(sample);
+                                                                        }
+                                                                    });
+                                                                if let Some((
+                                                                    old_sfu,
+                                                                    old_h,
+                                                                    old_fwd,
+                                                                )) = g.replace((
+                                                                    sfu, handle, fwd_task,
+                                                                )) {
+                                                                    old_fwd.abort();
                                                                     old_h.stop();
                                                                     old_sfu.close();
                                                                 }
@@ -361,24 +448,6 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                                                         sfu.close();
                                                         return;
                                                     }
-                                                    let fwd = inbound_c.clone();
-                                                    tokio::spawn(async move {
-                                                        while let Some(mut sample) =
-                                                            ss_rx.recv().await
-                                                        {
-                                                            if sample.kind == WebRtcMediaKind::Audio
-                                                            {
-                                                                sample.mid = "screenshare-audio"
-                                                                    .to_string();
-                                                            } else {
-                                                                sample.mid =
-                                                                    "screenshare".to_string();
-                                                                sample.label =
-                                                                    Some("Screen Share".to_string());
-                                                            }
-                                                            let _ = fwd.send(sample);
-                                                        }
-                                                    });
                                                     info!(
                                                         has_audio = remote_has_audio,
                                                         "Subscribed to remote BBB 3.0 SFU screen share"
@@ -408,14 +477,7 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                         let stop_gen = screen_coord.on_stopped();
                         remote_screen_gen.store(stop_gen, Ordering::Release);
                         let was_connecting = screen_connect_slot.abort_and_clear();
-                        let taken = remote_screen_bg.lock().ok().and_then(|mut g| g.take());
-                        if let Some((sfu, peer)) = taken {
-                            peer.stop();
-                            sfu.close();
-                            let _ = inbound_tx_cam
-                                .send(WebRtcInboundSample::video_ended("screenshare"));
-                            let _ = inbound_tx_cam
-                                .send(WebRtcInboundSample::audio_ended("screenshare-audio"));
+                        if close_remote_screen_slot(&remote_screen_bg, &inbound_tx_cam) {
                             info!("Stopped remote BBB 3.0 SFU screen share viewer");
                         } else if was_connecting {
                             let _ = inbound_tx_cam

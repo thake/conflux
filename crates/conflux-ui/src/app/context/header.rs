@@ -34,9 +34,11 @@ pub(crate) struct HeaderWidgets {
     pub(crate) gallery_mode_btn: CheckButton,
     pub(crate) speaker_mode_btn: CheckButton,
     pub(crate) top_strip_btn: CheckButton,
+    pub(crate) strip_left_btn: CheckButton,
     pub(crate) side_by_side_btn: CheckButton,
     pub(crate) focus_mode_btn: CheckButton,
     pub(crate) hide_self_check: CheckButton,
+    pub(crate) enlarge_self_check: CheckButton,
     pub(crate) hide_non_video_check: CheckButton,
     pub(crate) hide_whiteboard_check: CheckButton,
     pub(crate) show_sidebar_check: CheckButton,
@@ -104,6 +106,10 @@ impl HeaderWidgets {
             .label(tr("view.opt_top_strip"))
             .group(&gallery_mode_btn)
             .build();
+        let strip_left_btn = CheckButton::builder()
+            .label(tr("view.opt_strip_left"))
+            .group(&gallery_mode_btn)
+            .build();
         let side_by_side_btn = CheckButton::builder()
             .label(tr("view.opt_side_by_side"))
             .group(&gallery_mode_btn)
@@ -113,6 +119,7 @@ impl HeaderWidgets {
             .group(&gallery_mode_btn)
             .build();
         let hide_self_check = CheckButton::with_label(&tr("view.hide_self"));
+        let enlarge_self_check = CheckButton::with_label(&tr("view.enlarge_self"));
         let hide_non_video_check = CheckButton::with_label(&tr("view.hide_non_video"));
         let hide_whiteboard_check = CheckButton::with_label(&tr("view.hide_whiteboard"));
         let show_sidebar_check = CheckButton::builder()
@@ -127,10 +134,12 @@ impl HeaderWidgets {
         layout_box.append(&gallery_mode_btn);
         layout_box.append(&speaker_mode_btn);
         layout_box.append(&top_strip_btn);
+        layout_box.append(&strip_left_btn);
         layout_box.append(&side_by_side_btn);
         layout_box.append(&focus_mode_btn);
         layout_box.append(&Separator::new(Orientation::Horizontal));
         layout_box.append(&hide_self_check);
+        layout_box.append(&enlarge_self_check);
         layout_box.append(&hide_non_video_check);
         layout_box.append(&hide_whiteboard_check);
         layout_box.append(&show_sidebar_check);
@@ -243,9 +252,11 @@ impl HeaderWidgets {
             gallery_mode_btn,
             speaker_mode_btn,
             top_strip_btn,
+            strip_left_btn,
             side_by_side_btn,
             focus_mode_btn,
             hide_self_check,
+            enlarge_self_check,
             hide_non_video_check,
             hide_whiteboard_check,
             show_sidebar_check,

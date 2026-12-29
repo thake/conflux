@@ -43,7 +43,7 @@ pub(super) async fn try_handle_breakout_mutation(
                     && r.get("allPages").and_then(Value::as_bool).is_some()
                     && r.get("presId").and_then(Value::as_str).is_some()
             });
-        if dur_secs.is_none()
+        if dur_secs.is_none_or(|d| d == 0)
             || !has_lock_flag
             || !rooms_valid
             || !query.contains("[BreakoutRoom]!")

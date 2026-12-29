@@ -505,6 +505,159 @@ async fn jitsi_source_remove_and_participant_left_emit_audio_ended() {
 }
 
 #[tokio::test]
+async fn jitsi_json_source_add_keeps_rtx_and_sim_unified_while_separating_desktop() {
+    let base_xml = r#"<iq id="init1" from="r@muc.meet.jitsi/focus" to="me@meet.jitsi/1" type="set" xmlns="jabber:client">
+      <jingle action="session-initiate" initiator="r@muc.meet.jitsi/focus" sid="s-ss" xmlns="urn:xmpp:jingle:1">
+        <content creator="initiator" name="video" senders="both">
+          <description media="video" xmlns="urn:xmpp:jingle:apps:rtp:1">
+            <payload-type id="100" name="VP8" clockrate="90000"/>
+          </description>
+          <transport ufrag="u1" pwd="p1" xmlns="urn:xmpp:jingle:transports:ice-udp:1"/>
+        </content>
+      </jingle>
+    </iq>"#;
+    let base_offer = Arc::new(Mutex::new(Some(
+        conflux_jitsi::parse_jingle_iq(base_xml).unwrap(),
+    )));
+    let remote_tracks: Arc<Mutex<Vec<UnifiedPlanRemoteTrack>>> = Arc::new(Mutex::new(Vec::new()));
+    let mid_to_owner: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    let active_peer: Arc<Mutex<Option<JitsiActivePeer>>> = Arc::new(Mutex::new(None));
+
+    // Real Jicofo json-encoded-sources pattern: `"m"` only on primary SSRC, `"n"` on all SSRCs,
+    // `"v":"d"` only on primary desktop SSRC; FID/SIM link primary+RTX+simulcast layers.
+    let add_xml = r#"<iq id="add-ss" from="r@muc.meet.jitsi/focus" to="me@meet.jitsi/1" type="set" xmlns="jabber:client">
+      <jingle action="source-add" initiator="r@muc.meet.jitsi/focus" sid="s-ss" xmlns="urn:xmpp:jingle:1">
+        <json-message xmlns="http://jitsi.org/jitmeet">{"sources":{"alice":[[{"s":1001,"n":"alice-v0","m":"ms1 v0"},{"s":1002,"n":"alice-v0"},{"s":1003,"n":"alice-v0"},{"s":2001,"n":"alice-v1","m":"ms2 v1","v":"d"},{"s":2002,"n":"alice-v1"}],[["f",1001,1002],["s",1001,1003],["f",2001,2002]],[]]}}</json-message>
+      </jingle>
+    </iq>"#;
+    let add = conflux_jitsi::parse_jingle_iq(add_xml).unwrap();
+    apply_jingle_source_add(
+        &add,
+        &base_offer,
+        &remote_tracks,
+        &mid_to_owner,
+        &active_peer,
+        &["q", "f"],
+        None,
+    )
+    .await;
+
+    let tracks = remote_tracks.lock().await;
+    assert_eq!(
+        tracks.len(),
+        2,
+        "camera (3 SSRCs) and desktop (2 SSRCs) must form exactly 2 Unified Plan tracks, got {tracks:?}"
+    );
+    let cam = tracks
+        .iter()
+        .find(|t| !t.is_screenshare())
+        .expect("camera track");
+    let ss = tracks
+        .iter()
+        .find(|t| t.is_screenshare())
+        .expect("desktop track");
+    assert_eq!(cam.ssrcs.len(), 3);
+    assert_eq!(ss.ssrcs.len(), 2);
+}
+
+#[tokio::test]
+async fn jitsi_late_join_session_initiate_partitions_preexisting_sources_and_avoids_rtx_bridging() {
+    // Late-join `session-initiate` containing JVB dummy sources + pre-existing Alice's camera
+    // and simultaneous desktop screenshare (whose RTX SSRCs omit both `label` and `msid`).
+    let late_init_xml = r#"<iq id="init-late" from="r@muc.meet.jitsi/focus" to="me@meet.jitsi/1" type="set" xmlns="jabber:client">
+      <jingle action="session-initiate" initiator="r@muc.meet.jitsi/focus" sid="s-late" xmlns="urn:xmpp:jingle:1">
+        <content creator="initiator" name="audio" senders="both">
+          <description media="audio" xmlns="urn:xmpp:jingle:apps:rtp:1">
+            <payload-type id="111" name="opus" clockrate="48000" channels="2"/>
+            <source ssrc="1111" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0">
+              <parameter name="msid" value="mixedmslabel mixedlabelaudio0"/>
+              <ssrc-info owner="jvb" xmlns="http://jitsi.org/jitmeet"/>
+            </source>
+            <source ssrc="2222" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0">
+              <parameter name="msid" value="alice-ms a0"/>
+              <ssrc-info owner="r@muc.meet.jitsi/alice" xmlns="http://jitsi.org/jitmeet"/>
+            </source>
+          </description>
+          <transport ufrag="u1" pwd="p1" xmlns="urn:xmpp:jingle:transports:ice-udp:1"/>
+        </content>
+        <content creator="initiator" name="video" senders="both">
+          <description media="video" xmlns="urn:xmpp:jingle:apps:rtp:1">
+            <payload-type id="100" name="VP8" clockrate="90000"/>
+            <source ssrc="9999" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0">
+              <ssrc-info owner="jvb" xmlns="http://jitsi.org/jitmeet"/>
+            </source>
+            <source ssrc="3001" videoType="camera" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0">
+              <parameter name="msid" value="alice-ms v0"/>
+              <ssrc-info owner="r@muc.meet.jitsi/alice" xmlns="http://jitsi.org/jitmeet"/>
+            </source>
+            <source ssrc="3002" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0">
+              <ssrc-info owner="r@muc.meet.jitsi/alice" xmlns="http://jitsi.org/jitmeet"/>
+            </source>
+            <source ssrc="4001" videoType="desktop" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0">
+              <parameter name="msid" value="alice-ms v1"/>
+              <ssrc-info owner="r@muc.meet.jitsi/alice" xmlns="http://jitsi.org/jitmeet"/>
+            </source>
+            <source ssrc="4002" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0">
+              <ssrc-info owner="r@muc.meet.jitsi/alice" xmlns="http://jitsi.org/jitmeet"/>
+            </source>
+            <ssrc-group semantics="FID" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0">
+              <source ssrc="3001"/>
+              <source ssrc="3002"/>
+            </ssrc-group>
+            <ssrc-group semantics="FID" xmlns="urn:xmpp:jingle:apps:rtp:ssma:0">
+              <source ssrc="4001"/>
+              <source ssrc="4002"/>
+            </ssrc-group>
+          </description>
+          <transport ufrag="u1" pwd="p1" xmlns="urn:xmpp:jingle:transports:ice-udp:1"/>
+        </content>
+      </jingle>
+    </iq>"#;
+    let offer = conflux_jitsi::parse_jingle_iq(late_init_xml).unwrap();
+    let (stripped, remotes) = partition_jingle_session_initiate(&offer);
+
+    // JVB dummy sources remain in `stripped`, while Alice's sources are extracted.
+    let base_audio = stripped
+        .contents
+        .iter()
+        .find(|c| c.media == "audio")
+        .unwrap();
+    assert_eq!(base_audio.ssrcs.len(), 1);
+    assert_eq!(base_audio.ssrcs[0].ssrc, "1111");
+    let base_video = stripped
+        .contents
+        .iter()
+        .find(|c| c.media == "video")
+        .unwrap();
+    assert_eq!(base_video.ssrcs.len(), 1);
+    assert_eq!(base_video.ssrcs[0].ssrc, "9999");
+
+    let mut tracks = Vec::new();
+    let mut owner_map = HashMap::new();
+    assert!(merge_jingle_sources_into_tracks(
+        &remotes,
+        &mut tracks,
+        &mut owner_map
+    ));
+
+    // Must yield 3 separate Unified Plan tracks: Alice audio, Alice camera (FID 3001+3002),
+    // and Alice desktop screenshare (FID 4001+4002) — never bridging bare RTX 3002 & 4002!
+    assert_eq!(tracks.len(), 3, "got tracks: {tracks:?}");
+    let v_tracks: Vec<&UnifiedPlanRemoteTrack> =
+        tracks.iter().filter(|t| t.media == "video").collect();
+    assert_eq!(v_tracks.len(), 2);
+    let cam = v_tracks.iter().find(|t| !t.is_screenshare()).expect("cam");
+    let ss = v_tracks
+        .iter()
+        .find(|t| t.is_screenshare())
+        .expect("desktop");
+    assert_eq!(cam.ssrcs.len(), 2);
+    assert_eq!(ss.ssrcs.len(), 2);
+    assert_eq!(owner_map.get(&cam.mid).map(String::as_str), Some("alice"));
+    assert_eq!(owner_map.get(&ss.mid).map(String::as_str), Some("alice"));
+}
+
+#[tokio::test]
 async fn jitsi_new_poll_muc_echo_preserves_cast_votes() {
     let pending_new_poll: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));

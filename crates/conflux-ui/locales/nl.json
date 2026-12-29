@@ -266,6 +266,7 @@
   "breakouts.template_save": "Opslaan",
   "breakouts.template_saved": "Sjabloon \"{name}\" opgeslagen",
   "breakouts.duration_label": "Duur (min):",
+  "breakouts.duration_unlimited": "Onbeperkt",
   "breakouts.free_join": "Deelnemers zelf ruimte laten kiezen",
   "breakouts.room_names_heading": "Ruimtenamen",
   "breakouts.rooms_label": "Ruimtes:",
@@ -359,5 +360,10 @@
   "settings.rvm_progress": "RVM downloaden… {pct}%",
   "settings.rvm_download_failed": "Download mislukt: {err}",
   "settings.pinned_layout": "Voorkeursweergave bij vastzetten",
-  "settings.pinned_layout_tooltip": "Kies welke weergave automatisch opent wanneer een deelnemer of gedeeld scherm wordt vastgezet vanuit Galerij"
+  "settings.pinned_layout_tooltip": "Kies welke weergave automatisch opent wanneer een deelnemer of gedeeld scherm wordt vastgezet vanuit Galerij",
+  "view.strip_left": "Weergave: Balk links",
+  "view.opt_strip_left": "Balk links",
+  "view.enlarge_self": "Eigen beeld vergroten",
+  "pip.enlarge_tooltip": "Eigen beeld vergroten",
+  "pip.shrink_tooltip": "Eigen beeld verkleinen"
 }

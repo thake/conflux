@@ -52,6 +52,18 @@ pub struct JingleSsrc {
     pub label: Option<String>,
     pub mslabel: Option<String>,
     pub owner: Option<String>,
+    /// Jitsi video source type (`"camera"` / `"desktop"`), parsed from `<source videoType="…">`
+    /// or Jicofo `json-encoded-sources` (`"v": "d"` / `"desktop"`).
+    pub video_type: Option<String>,
+}
+
+impl JingleSsrc {
+    /// Returns `true` when Jitsi signaled this SSRC as a desktop screen-share track.
+    pub fn is_desktop(&self) -> bool {
+        self.video_type
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("desktop") || v.eq_ignore_ascii_case("d"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,6 +224,19 @@ fn merge_json_encoded_sources(raw_json: &str, contents: &mut Vec<JingleContent>)
             };
             let msid = item.get("m").and_then(|v| v.as_str()).map(str::to_string);
             let label = item.get("n").and_then(|v| v.as_str()).map(str::to_string);
+            let video_type = item
+                .get("v")
+                .or_else(|| item.get("videoType"))
+                .and_then(|v| v.as_str())
+                .map(|s| {
+                    if s.eq_ignore_ascii_case("d") {
+                        "desktop".to_string()
+                    } else if s.eq_ignore_ascii_case("c") {
+                        "camera".to_string()
+                    } else {
+                        s.to_string()
+                    }
+                });
             out.push(JingleSsrc {
                 ssrc,
                 cname: None,
@@ -219,6 +244,7 @@ fn merge_json_encoded_sources(raw_json: &str, contents: &mut Vec<JingleContent>)
                 label,
                 mslabel: None,
                 owner: Some(owner.to_string()),
+                video_type,
             });
         }
         out
@@ -397,9 +423,10 @@ fn parse_jingle_content(c: Node<'_, '_>) -> Option<JingleContent> {
                             ssrc: ssrc.to_string(),
                             cname: None,
                             msid: None,
-                            label: None,
+                            label: child.attribute("name").map(str::to_string),
                             mslabel: None,
                             owner: None,
+                            video_type: child.attribute("videoType").map(str::to_string),
                         };
                         for sub in child.children().filter(|n| n.is_element()) {
                             match sub.tag_name().name() {
@@ -411,6 +438,7 @@ fn parse_jingle_content(c: Node<'_, '_>) -> Option<JingleContent> {
                                         "msid" => s.msid = Some(v),
                                         "label" => s.label = Some(v),
                                         "mslabel" => s.mslabel = Some(v),
+                                        "videoType" => s.video_type = Some(v),
                                         _ => {}
                                     }
                                 }

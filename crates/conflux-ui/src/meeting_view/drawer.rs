@@ -131,6 +131,8 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .halign(gtk4::Align::Start)
         .valign(gtk4::Align::Center)
         .margin_start(10)
+        .margin_end(8)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
         .css_classes(["dim-label", "chat-placeholder"])
         .can_target(false)
         .build();
@@ -155,18 +157,13 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     chat_input_overlay.add_overlay(&chat_placeholder);
     chat_input_overlay.set_measure_overlay(&chat_placeholder, false);
 
-    let emoji_chooser = EmojiChooser::new();
-    {
-        let buf_e = chat_buffer.clone();
-        emoji_chooser.connect_emoji_picked(move |_, emoji| {
-            buf_e.insert_at_cursor(emoji);
-        });
-    }
+    let emoji_popover = build_fast_emoji_popover(&chat_buffer, &chat_view);
     let emoji_btn = MenuButton::builder()
         .icon_name("face-smile-symbolic")
-        .popover(&emoji_chooser)
+        .popover(&emoji_popover)
         .tooltip_text(tr("chat.emoji_tooltip"))
         .valign(gtk4::Align::End)
+        .focus_on_click(false)
         .css_classes(["flat"])
         .build();
     emoji_btn.update_property(&[gtk4::accessible::Property::Label(&tr("chat.emoji_tooltip"))]);
@@ -175,6 +172,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .icon_name("mail-send-symbolic")
         .tooltip_text(tr("chat.send_tooltip"))
         .valign(gtk4::Align::End)
+        .focus_on_click(false)
         .css_classes(["suggested-action"])
         .build();
     chat_send_btn.update_property(&[gtk4::accessible::Property::Label(&tr("chat.send_tooltip"))]);
@@ -254,6 +252,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     let breakouts_content = GtkBox::builder()
         .orientation(Orientation::Vertical)
         .spacing(8)
+        .margin_end(6)
         .build();
 
     // Phase 1: Moderator Setup controls (visible only when can_breakout_control && no active rooms)
@@ -265,7 +264,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
 
     let breakout_template_row = GtkBox::new(Orientation::Horizontal, 6);
     let breakout_template_dropdown =
-        gtk4::DropDown::from_strings(&[&tr("breakouts.template_custom")]);
+        make_ellipsizing_dropdown(&[&tr("breakouts.template_custom")], 18);
     breakout_template_dropdown.set_hexpand(true);
     breakout_template_dropdown.set_tooltip_text(Some(&tr("breakouts.template_select_tooltip")));
     breakout_template_dropdown.update_property(&[gtk4::accessible::Property::Label(&tr(
@@ -297,6 +296,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     let breakout_template_name_entry = Entry::builder()
         .placeholder_text(tr("breakouts.template_name_placeholder"))
         .enable_emoji_completion(true)
+        .width_chars(8)
         .hexpand(true)
         .build();
     breakout_template_name_entry.update_property(&[gtk4::accessible::Property::Label(&tr(
@@ -314,6 +314,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .label(tr("breakouts.rooms_label"))
         .xalign(0.0)
         .hexpand(true)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
         .css_classes(["dim-label", "chat-time"])
         .build();
     let breakout_room_count_spin = gtk4::SpinButton::with_range(1.0, 24.0, 1.0);
@@ -335,19 +336,25 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .label(tr("breakouts.duration_label"))
         .xalign(0.0)
         .hexpand(true)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
         .css_classes(["dim-label", "chat-time"])
         .build();
-    let breakout_duration_spin = gtk4::SpinButton::with_range(1.0, 180.0, 1.0);
-    breakout_duration_spin.set_value(15.0);
-    breakout_duration_spin.set_width_chars(3);
+    let breakout_duration_spin = gtk4::SpinButton::with_range(0.0, 1440.0, 1.0);
+    configure_unlimited_duration_spin(&breakout_duration_spin);
+    breakout_duration_spin.set_value(0.0);
     breakout_duration_spin.update_property(&[gtk4::accessible::Property::Label(&tr(
         "breakouts.duration_label",
     ))]);
     breakout_duration_row.append(&breakout_duration_lbl);
     breakout_duration_row.append(&breakout_duration_spin);
 
-    let breakout_free_join_check = CheckButton::builder()
+    let breakout_free_join_lbl = Label::builder()
         .label(tr("breakouts.free_join"))
+        .wrap(true)
+        .xalign(0.0)
+        .build();
+    let breakout_free_join_check = CheckButton::builder()
+        .child(&breakout_free_join_lbl)
         .active(true)
         .visible(false)
         .build();
@@ -420,6 +427,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     let breakout_broadcast_entry = Entry::builder()
         .placeholder_text(tr("breakouts.broadcast_placeholder"))
         .enable_emoji_completion(true)
+        .width_chars(8)
         .hexpand(true)
         .build();
     let breakout_broadcast_btn = Button::with_label(&tr("breakouts.send"));
@@ -440,13 +448,14 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .spacing(4)
         .visible(false)
         .build();
-    let breakout_assign_header = GtkBox::new(Orientation::Horizontal, 6);
     let breakout_assign_title = Label::builder()
         .label(tr("breakouts.assign_heading"))
         .xalign(0.0)
         .hexpand(true)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
         .css_classes(["dim-label", "chat-time"])
         .build();
+    let breakout_assign_actions = GtkBox::new(Orientation::Horizontal, 6);
     let breakout_auto_assign_btn = Button::builder()
         .label(tr("breakouts.auto_assign"))
         .css_classes(["flat"])
@@ -458,21 +467,18 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .visible(false)
         .sensitive(false)
         .build();
-    breakout_assign_header.append(&breakout_assign_title);
-    breakout_assign_header.append(&breakout_auto_assign_btn);
-    breakout_assign_header.append(&breakout_clear_assign_btn);
+    breakout_assign_actions.append(&breakout_auto_assign_btn);
+    breakout_assign_actions.append(&breakout_clear_assign_btn);
     let breakout_assign_list = ListBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
         .css_classes(["chat-list"])
         .build();
-    let breakout_assign_scroll = ScrolledWindow::builder()
-        .max_content_height(180)
-        .propagate_natural_height(true)
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .child(&breakout_assign_list)
-        .build();
-    breakout_assign_box.append(&breakout_assign_header);
-    breakout_assign_box.append(&breakout_assign_scroll);
+    // Embed `breakout_assign_list` directly inside `breakouts_scroll` instead of nesting a
+    // second capped `ScrolledWindow`, and keep action buttons on their own row beneath the title
+    // so long localized labels (DE/ES/NL/PL) never clip horizontally.
+    breakout_assign_box.append(&breakout_assign_title);
+    breakout_assign_box.append(&breakout_assign_actions);
+    breakout_assign_box.append(&breakout_assign_list);
 
     breakouts_content.append(&breakout_setup_box);
     breakouts_content.append(&breakout_active_controls_box);
@@ -481,6 +487,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
 
     let breakouts_scroll = ScrolledWindow::builder()
         .vexpand(true)
+        .propagate_natural_width(false)
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .child(&breakouts_content)
         .build();
@@ -641,4 +648,141 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         poll_status_label,
         poll_options_box,
     }
+}
+
+/// Curated meeting & chat emojis rendered in a lightweight `Popover` grid.
+///
+/// Replaces GTK4's built-in `GtkEmojiChooser`, which synchronously parses CLDR and lays out
+/// ~3,600 Noto Color Emoji widgets on the main thread (causing a multi-second UI stall).
+const CHAT_QUICK_EMOJIS: &[&str] = &[
+    "😀", "😂", "😊", "😍", "🤔", "😎", "😢", "😮", "👍", "👎", "👏", "🙌", "🙏", "🤝", "👋", "✋",
+    "❤️", "🔥", "🎉", "✨", "⭐", "💯", "✅", "❌", "💡", "🚀", "📌", "📎", "📝", "💻", "📊", "⏰",
+    "👀", "🎯", "⚡", "🛠️", "🐛", "❓", "❗", "☕", "🍕", "🎵", "🔇", "🔊", "🎥", "🖥️", "🌍", "🏆",
+];
+
+fn build_fast_emoji_popover(chat_buffer: &TextBuffer, chat_view: &TextView) -> Popover {
+    let grid = gtk4::Grid::builder()
+        .row_spacing(2)
+        .column_spacing(2)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
+    let popover = Popover::builder()
+        .position(gtk4::PositionType::Top)
+        .child(&grid)
+        .build();
+    for (idx, &emoji) in CHAT_QUICK_EMOJIS.iter().enumerate() {
+        let btn = Button::builder()
+            .label(emoji)
+            .focus_on_click(false)
+            .css_classes(["flat", "reaction-emoji-btn"])
+            .build();
+        let buf = chat_buffer.clone();
+        let view_w = chat_view.downgrade();
+        let pop_w = popover.downgrade();
+        btn.connect_clicked(move |_| {
+            buf.insert_at_cursor(emoji);
+            if let Some(pop) = pop_w.upgrade() {
+                pop.popdown();
+            }
+            if let Some(view) = view_w.upgrade() {
+                view.grab_focus();
+            }
+        });
+        grid.attach(&btn, (idx % 8) as i32, (idx / 8) as i32, 1, 1);
+    }
+    // Restore focus to `chat_view` whenever the popover closes (including Escape or click-outside)
+    // so pressing Space afterward never falls through to global Push-to-Talk.
+    let view_closed_w = chat_view.downgrade();
+    popover.connect_closed(move |_| {
+        let vw = view_closed_w.clone();
+        gtk4::glib::idle_add_local_once(move || {
+            if let Some(view) = vw.upgrade()
+                && view.is_mapped()
+                && view.is_sensitive()
+            {
+                view.grab_focus();
+            }
+        });
+    });
+    popover
+}
+
+/// Configures a breakout duration `SpinButton` (`0..=1440`) so `0` renders as localized
+/// `"Unlimited"` (and parses `"Unlimited"` / `"0"` back to `0.0`).
+pub(crate) fn configure_unlimited_duration_spin(spin: &gtk4::SpinButton) {
+    spin.set_numeric(false);
+    let min_chars = (tr("breakouts.duration_unlimited").chars().count() as i32 + 1).clamp(10, 15);
+    spin.set_width_chars(min_chars);
+    spin.connect_output(|s| {
+        if s.value_as_int() <= 0 {
+            let lbl = tr("breakouts.duration_unlimited");
+            if s.text().as_str() != lbl {
+                s.set_text(&lbl);
+            }
+            gtk4::glib::Propagation::Stop
+        } else {
+            gtk4::glib::Propagation::Proceed
+        }
+    });
+    spin.connect_input(|s| {
+        let raw = s.text();
+        let trimmed = raw.trim();
+        let unlimited = tr("breakouts.duration_unlimited");
+        if trimmed.is_empty()
+            || trimmed.to_lowercase() == unlimited.to_lowercase()
+            || trimmed.eq_ignore_ascii_case("unlimited")
+            || trimmed == "0"
+        {
+            return Some(Ok(0.0));
+        }
+        match trimmed.parse::<f64>() {
+            Ok(v) if v.is_finite() => Some(Ok(v.round().clamp(0.0, 1440.0))),
+            _ => Some(Err(())),
+        }
+    });
+    spin.update();
+}
+
+fn make_ellipsizing_dropdown(items: &[&str], max_chars: i32) -> gtk4::DropDown {
+    let factory = gtk4::SignalListItemFactory::new();
+    factory.connect_setup(move |_, obj| {
+        if let Some(item) = obj.downcast_ref::<gtk4::ListItem>() {
+            let lbl = Label::builder()
+                .xalign(0.0)
+                .ellipsize(gtk4::pango::EllipsizeMode::End)
+                .max_width_chars(max_chars)
+                .build();
+            item.set_child(Some(&lbl));
+        }
+    });
+    factory.connect_bind(|_, obj| {
+        if let Some(item) = obj.downcast_ref::<gtk4::ListItem>()
+            && let Some(lbl) = item.child().and_downcast::<Label>()
+            && let Some(so) = item.item().and_downcast::<gtk4::StringObject>()
+        {
+            lbl.set_text(&so.string());
+        }
+    });
+    let list_factory = gtk4::SignalListItemFactory::new();
+    list_factory.connect_setup(|_, obj| {
+        if let Some(item) = obj.downcast_ref::<gtk4::ListItem>() {
+            let lbl = Label::builder().xalign(0.0).build();
+            item.set_child(Some(&lbl));
+        }
+    });
+    list_factory.connect_bind(|_, obj| {
+        if let Some(item) = obj.downcast_ref::<gtk4::ListItem>()
+            && let Some(lbl) = item.child().and_downcast::<Label>()
+            && let Some(so) = item.item().and_downcast::<gtk4::StringObject>()
+        {
+            lbl.set_text(&so.string());
+        }
+    });
+    let dd = gtk4::DropDown::new(Some(gtk4::StringList::new(items)), gtk4::Expression::NONE);
+    dd.set_factory(Some(&factory));
+    dd.set_list_factory(Some(&list_factory));
+    dd
 }

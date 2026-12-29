@@ -72,6 +72,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
     let gallery_mode_btn = ctx.header.gallery_mode_btn.clone();
     let hide_non_video_check = ctx.header.hide_non_video_check.clone();
     let hide_self_check = ctx.header.hide_self_check.clone();
+    let enlarge_self_check = ctx.header.enlarge_self_check.clone();
     let hide_whiteboard_check = ctx.header.hide_whiteboard_check.clone();
     let layout_btn = ctx.header.layout_btn.clone();
     let layout_popover = ctx.header.layout_popover.clone();
@@ -86,6 +87,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
     let raise_hand_btn = ctx.meeting.raise_hand_btn.clone();
     let share_btn = ctx.meeting.share_btn.clone();
     let show_sidebar_check = ctx.header.show_sidebar_check.clone();
+    let strip_left_btn = ctx.header.strip_left_btn.clone();
     let side_by_side_btn = ctx.header.side_by_side_btn.clone();
     let sidebar = ctx.meeting.sidebar.clone();
     let sidebar_close_btn = ctx.meeting.sidebar_close_btn.clone();
@@ -96,7 +98,6 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
     let stack = ctx.stack.clone();
     let stage_container = ctx.meeting.stage_container.clone();
     let top_strip_btn = ctx.header.top_strip_btn.clone();
-    let unpin_btn = ctx.header.unpin_btn.clone();
     let video_picture = ctx.meeting.video_picture.clone();
     let wb_draw_toggle_btn = ctx.meeting.wb_draw_toggle_btn.clone();
     let whiteboard_draw_bar = ctx.meeting.whiteboard_draw_bar.clone();
@@ -153,15 +154,17 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
         wire_layout(&gallery_mode_btn, LayoutMode::Gallery);
         wire_layout(&speaker_mode_btn, LayoutMode::Speaker);
         wire_layout(&top_strip_btn, LayoutMode::TopStrip);
+        wire_layout(&strip_left_btn, LayoutMode::StripLeft);
         wire_layout(&side_by_side_btn, LayoutMode::SideBySide);
         wire_layout(&focus_mode_btn, LayoutMode::Focus);
 
-        // Keep layout radio buttons in sync when stage.rs switches to Speaker on click-to-pin
+        // Keep layout radio buttons in sync when stage.rs switches layout on click-to-pin
         let media_sync = Rc::clone(&media);
         let prog_sync = Rc::clone(&programmatic_layout);
         let g_btn = gallery_mode_btn.clone();
         let s_btn = speaker_mode_btn.clone();
         let t_btn = top_strip_btn.clone();
+        let sl_btn = strip_left_btn.clone();
         let sb_btn = side_by_side_btn.clone();
         let f_btn = focus_mode_btn.clone();
         layout_popover.connect_show(move |_| {
@@ -171,12 +174,29 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 LayoutMode::Gallery => g_btn.set_active(true),
                 LayoutMode::Speaker => s_btn.set_active(true),
                 LayoutMode::TopStrip => t_btn.set_active(true),
+                LayoutMode::StripLeft => sl_btn.set_active(true),
                 LayoutMode::SideBySide => sb_btn.set_active(true),
                 LayoutMode::Focus => f_btn.set_active(true),
             }
             prog_sync.set(false);
         });
     }
+    {
+        let media = Rc::clone(&media);
+        enlarge_self_check.connect_toggled(move |b| {
+            let mut m = media.borrow_mut();
+            m.settings.enlarge_self_view = b.is_active();
+            if m.persist_settings {
+                m.settings.save();
+            }
+        });
+    }
+    crate::stage::wire_self_pip_drag(
+        &ctx.meeting.local_preview_clamp,
+        &local_preview_frame,
+        &stage_container,
+        &media,
+    );
     {
         let media = Rc::clone(&media);
         let local_preview_frame = local_preview_frame.clone();
@@ -273,6 +293,8 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
         let people_dock_c = people_dock_btn.clone();
         let breakouts_dock_c = breakouts_dock_btn.clone();
         let polls_dock_c = polls_dock_btn.clone();
+        let chat_scroll_c = ctx.meeting.chat_scroll.clone();
+        let chat_list_c = ctx.meeting.chat_list.clone();
         let media_c = Rc::clone(&media);
         show_sidebar_check.connect_toggled(move |b| {
             let open = b.is_active();
@@ -280,15 +302,24 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 .visible_child_name()
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "chat".to_string());
-            let (count, unread) = {
+            let (count, unread, first_unread_row, had_unread) = {
                 let mut m = media_c.borrow_mut();
-                if open && tab == "chat" {
+                let (first_unread, had_unread) = if open && tab == "chat" {
+                    let had = m.unread_chat_count > 0;
                     m.unread_chat_count = 0;
                     if let Some(ref pw) = m.presenter_window {
                         pw.sync_control_states(&m);
                     }
-                }
-                (m.roster_participants.len(), m.unread_chat_count)
+                    (m.first_unread_chat_row.take(), had)
+                } else {
+                    (None, false)
+                };
+                (
+                    m.roster_participants.len(),
+                    m.unread_chat_count,
+                    first_unread,
+                    had_unread,
+                )
             };
             sync_drawer_ui(
                 &sidebar,
@@ -301,6 +332,14 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 count,
                 unread,
             );
+            if open && tab == "chat" {
+                crate::chat::scroll_chat_on_open(
+                    &chat_scroll_c,
+                    &chat_list_c,
+                    first_unread_row,
+                    had_unread,
+                );
+            }
             // UX Fix #5: Keep Breakouts & Polls dock buttons cleanly synced with active sidebar tab
             set_dock_btn_state(
                 &breakouts_dock_c,
@@ -354,6 +393,8 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
         let breakouts_dock_c = breakouts_dock_btn.clone();
         let polls_dock_c = polls_dock_btn.clone();
         let show_sidebar_c = show_sidebar_check.clone();
+        let chat_scroll_c = ctx.meeting.chat_scroll.clone();
+        let chat_list_c = ctx.meeting.chat_list.clone();
         let media_c = Rc::clone(&media);
         sidebar_dock_btn.connect_clicked(move |_| {
             let open = show_sidebar_c.is_active();
@@ -362,17 +403,22 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 show_sidebar_c.set_active(false);
             } else {
                 sidebar_stack_c.set_visible_child_name("chat");
-                let count = {
-                    let mut m = media_c.borrow_mut();
-                    m.unread_chat_count = 0;
-                    if let Some(ref pw) = m.presenter_window {
-                        pw.sync_control_states(&m);
-                    }
-                    m.roster_participants.len()
-                };
                 if !open {
                     show_sidebar_c.set_active(true);
                 } else {
+                    let (count, first_unread_row, had_unread) = {
+                        let mut m = media_c.borrow_mut();
+                        let had = m.unread_chat_count > 0;
+                        m.unread_chat_count = 0;
+                        if let Some(ref pw) = m.presenter_window {
+                            pw.sync_control_states(&m);
+                        }
+                        (
+                            m.roster_participants.len(),
+                            m.first_unread_chat_row.take(),
+                            had,
+                        )
+                    };
                     sync_drawer_ui(
                         &sidebar,
                         &sidebar_stack_c,
@@ -383,6 +429,12 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                         "chat",
                         count,
                         0,
+                    );
+                    crate::chat::scroll_chat_on_open(
+                        &chat_scroll_c,
+                        &chat_list_c,
+                        first_unread_row,
+                        had_unread,
                     );
                     set_dock_btn_state(
                         &breakouts_dock_c,
@@ -522,17 +574,26 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
         let show_sidebar_fs = show_sidebar_check.clone();
         let fs_overlay_btn = fullscreen_overlay_btn.clone();
         let layout_popover_fs = layout_popover.clone();
+        let media_fs = Rc::clone(&media);
         fullscreen_check.connect_toggled(move |b| {
             let fs = b.is_active();
+            let auto_share_fs = media_fs.borrow().auto_fullscreened_for_share;
             if fs {
-                if let Some(w) = window_fs.upgrade() {
+                if !auto_share_fs
+                    && let Some(w) = window_fs.upgrade()
+                    && !w.is_fullscreen()
+                {
                     w.fullscreen();
                 }
                 controls_fs.set_visible(true);
-                if show_sidebar_fs.is_active() {
-                    show_sidebar_fs.set_active(false);
+                // Keep the sidebar intact when fullscreen was entered automatically to move
+                // Conflux onto a second monitor during screen sharing.
+                if !auto_share_fs {
+                    if show_sidebar_fs.is_active() {
+                        show_sidebar_fs.set_active(false);
+                    }
+                    sidebar_fs.set_visible(false);
                 }
-                sidebar_fs.set_visible(false);
                 set_dock_btn_state(
                     &fs_overlay_btn,
                     "view-restore-symbolic",
@@ -541,7 +602,10 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 );
                 fs_overlay_btn.set_tooltip_text(Some("Exit fullscreen (F11)"));
             } else {
-                if let Some(w) = window_fs.upgrade() {
+                media_fs.borrow_mut().auto_fullscreened_for_share = false;
+                if let Some(w) = window_fs.upgrade()
+                    && w.is_fullscreen()
+                {
                     w.unfullscreen();
                 }
                 controls_fs.set_visible(true);
@@ -799,52 +863,6 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
             }
         });
         window.add_controller(key_ctrl);
-
-        // Release Push-to-Talk automatically if the window loses focus while Spacebar is held
-        let media_blur = Rc::clone(&media);
-        let mic_btn_blur = mic_btn.clone();
-        window.connect_is_active_notify(move |w| {
-            if !w.is_active() {
-                let mut m = media_blur.borrow_mut();
-                if m.ptt_active {
-                    m.ptt_active = false;
-                    if let Some(wmic) = m.webrtc_mic.as_ref() {
-                        wmic.set_muted(true);
-                        m.sync_webrtc_server_mic_mute();
-                    }
-                    if let Some(srtp) = m.srtp_audio.as_mut() {
-                        srtp.set_muted(true);
-                    }
-                    if let Some(ref pw) = m.presenter_window {
-                        pw.sync_control_states(&m);
-                    }
-                    set_dock_btn_state(
-                        &mic_btn_blur,
-                        "microphone-disabled-symbolic",
-                        "Muted",
-                        DockStyle::Danger,
-                    );
-                }
-            }
-        });
     }
-    {
-        let media = Rc::clone(&media);
-        let stage_container = stage_container.clone();
-        let video_picture = video_picture.clone();
-        let local_preview_frame = local_preview_frame.clone();
-        let layout_btn = layout_btn.clone();
-        let layout_popover = layout_popover.clone();
-        unpin_btn.connect_clicked(move |_| {
-            media.borrow_mut().pinned_ssrcs.clear();
-            rebuild_stage(
-                &stage_container,
-                &video_picture,
-                &local_preview_frame,
-                &media,
-                &layout_btn,
-            );
-            layout_popover.popdown();
-        });
-    }
+    super::window_hooks::wire_window_focus_and_chat_visibility_hooks(ctx);
 }

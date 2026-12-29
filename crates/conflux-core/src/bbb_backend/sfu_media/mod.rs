@@ -1,5 +1,6 @@
 mod policy;
 mod publish;
+mod publish_guard;
 mod viewers;
 
 use super::*;
@@ -26,7 +27,41 @@ impl SharedVideoSfuSlot {
     }
 }
 
+/// State signal sent from `publish.rs` to `viewers.rs` whenever local BBB 3.0 screensharing
+/// starts, fails, or stops.
+///
+/// `Idle { check_remote: true }` is sent only when local sharing failed (never published) or was
+/// preempted by another presenter (`!is_presenter`), preventing voluntary local stops from
+/// subscribing to our own dying GraphQL `screenshare` row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocalShareSignal {
+    Idle { check_remote: bool },
+    Active,
+}
+
 type RemoteCamMap = Arc<std::sync::Mutex<HashMap<String, (Arc<BbbSfuClient>, WebRtcHandle)>>>;
+pub(super) type RemoteScreenSlot =
+    Arc<std::sync::Mutex<Option<(BbbSfuClient, WebRtcHandle, tokio::task::JoinHandle<()>)>>>;
+
+/// Tears down any active remote BBB 3.0 SFU screenshare viewer, aborting its sample forwarder
+/// BEFORE closing the peer/SFU and emitting `video_ended`/`audio_ended` so buffered frames can
+/// never resurrect the closed tile.
+pub(super) fn close_remote_screen_slot(
+    slot: &RemoteScreenSlot,
+    inbound_tx: &broadcast::Sender<conflux_media::webrtc::WebRtcInboundSample>,
+) -> bool {
+    let taken = slot.lock().ok().and_then(|mut g| g.take());
+    if let Some((sfu, peer, fwd_task)) = taken {
+        fwd_task.abort();
+        peer.stop();
+        sfu.close();
+        let _ = inbound_tx.send(WebRtcInboundSample::video_ended("screenshare"));
+        let _ = inbound_tx.send(WebRtcInboundSample::audio_ended("screenshare-audio"));
+        true
+    } else {
+        false
+    }
+}
 
 /// Consolidated lock-free outbound WebRTC sink set carried by a single `watch` channel so
 /// `outbound_router_task` exits cleanly on channel closure without busy-spinning.
@@ -388,6 +423,10 @@ impl BbbBackend {
         let inbound_tx_cam = inbound_tx.clone();
         let local_sharing_screen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let local_sharing_view = Arc::clone(&local_sharing_screen);
+        let (local_sharing_tx, local_sharing_rx) =
+            tokio::sync::watch::channel(LocalShareSignal::Idle {
+                check_remote: false,
+            });
         let sfu_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let quality = Arc::new(conflux_media::AdaptiveVideoQuality::new(
             conflux_media::AdaptiveBitrateConfig::webrtc_camera(),
@@ -396,8 +435,7 @@ impl BbbBackend {
         let sfu_closed_view = Arc::clone(&sfu_closed);
         let remote_cam_handles: RemoteCamMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let remote_cams_bg = Arc::clone(&remote_cam_handles);
-        let remote_screen_handle: Arc<std::sync::Mutex<Option<(BbbSfuClient, WebRtcHandle)>>> =
-            Arc::new(std::sync::Mutex::new(None));
+        let remote_screen_handle: RemoteScreenSlot = Arc::new(std::sync::Mutex::new(None));
         let remote_screen_bg = Arc::clone(&remote_screen_handle);
         let (viewport_bus, remote_cam_task) = if publish_only {
             // Share the exact same debouncer + presenter-privilege policy in PublishOnly mode
@@ -502,6 +540,7 @@ impl BbbBackend {
                 self_uid_view,
                 inbound_tx_cam,
                 local_sharing_view,
+                local_sharing_rx,
                 quality_for_cam_policy,
                 viewport_bus: vbus.clone(),
                 viewport_vis_rx: vrx,
@@ -571,6 +610,7 @@ impl BbbBackend {
             outbound_sinks_tx,
             inbound_tx,
             local_sharing_screen,
+            local_sharing_tx,
             session_cam_stream_name,
             self_uid,
             viewport_bus,

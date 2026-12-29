@@ -178,8 +178,8 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                             set_dock_btn_state(
                                 &share_btn_clone,
                                 "screen-shared-symbolic",
-                                "Stop Share",
-                                DockStyle::Active,
+                                &tr("dock.stop_share"),
+                                DockStyle::Danger,
                             );
                             status_pill_share
                                 .set_tooltip_text(Some("Sharing screen over WebRTC (1280x720)"));
@@ -216,8 +216,8 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                         set_dock_btn_state(
                             &share_btn_clone,
                             "screen-shared-symbolic",
-                            "Stop Share",
-                            DockStyle::Active,
+                            &tr("dock.stop_share"),
+                            DockStyle::Danger,
                         );
                         status_pill_share.set_tooltip_text(Some("Sharing screen (640x360)"));
                         drop(m);
@@ -225,15 +225,32 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                         if let Some(c) = sfb_share.lock().ok().and_then(|g| g.clone()) {
                             let offer_slot = Arc::clone(&offer_slot);
                             let rx_slot = Arc::clone(&sharer_rx_share);
+                            let tx_rdp = tx.clone();
+                            let sgen_rdp = sc_gen_share.load(std::sync::atomic::Ordering::SeqCst);
                             rt.spawn(async move {
                                 *rx_slot.lock().await = Some((frame_rx, 640, 360));
-                                if let Ok(offer) = c
+                                match c
                                     .read()
                                     .await
                                     .start_application_sharing_with_role(AppSharingRole::Sharer)
                                     .await
                                 {
-                                    *offer_slot.lock().await = Some(offer);
+                                    Ok(offer) => {
+                                        *offer_slot.lock().await = Some(offer);
+                                    }
+                                    Err(e) => {
+                                        error!(error = %e, "Failed to start fake RDP screen sharing");
+                                        let _ = tx_rdp
+                                            .send(UiMsg::SessionScoped {
+                                                session_gen: sgen_rdp,
+                                                msg: Box::new(UiMsg::Conference(
+                                                    ConferenceEvent::ScreenShareFailed {
+                                                        reason: e.to_string(),
+                                                    },
+                                                )),
+                                            })
+                                            .await;
+                                    }
                                 }
                             });
                         }
@@ -323,6 +340,8 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 m.srtp_video_rx = None;
                 m.remote_tiles.clear();
                 m.breakout_timers.clear();
+                m.unread_chat_count = 0;
+                m.first_unread_chat_row = None;
                 m.video = None;
                 m.prejoin_video = None;
                 m.mic_monitor = None;

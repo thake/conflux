@@ -656,3 +656,69 @@ async fn breakout_create_preserves_custom_names_free_join_and_duration_with_blan
         let _ = client.leave().await;
     }
 }
+
+#[tokio::test]
+async fn create_breakout_rooms_maps_zero_duration_to_protocol_maximum_for_v3_and_v4() {
+    use crate::mock_server::{BbbMockConfig, BbbMockServerMode, start_bbb_mock_server};
+
+    for mode in [BbbMockServerMode::V3Sfu, BbbMockServerMode::V4LiveKit] {
+        let srv = start_bbb_mock_server(
+            "127.0.0.1:0".parse().unwrap(),
+            BbbMockConfig {
+                mode,
+                lobby_delay: std::time::Duration::from_millis(10),
+                moderator: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start mock BBB server");
+
+        let client = BbbClient::new().expect("client");
+        let mut rx = client.subscribe();
+        client
+            .join(&srv.greenlight_url(), "Alice Mod")
+            .await
+            .expect("join mock BBB");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(BbbEvent::StateChanged(BbbState::Connected))) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
+            {
+                break;
+            }
+        }
+
+        client
+            .create_breakout_rooms(BbbCreateBreakoutRoomsRequest {
+                room_count: 2,
+                duration_minutes: 0,
+                free_join: true,
+                record: false,
+                room_names: vec![],
+                assignments: vec![],
+            })
+            .await
+            .expect("create breakout rooms with unlimited duration (0)");
+
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut rooms = Vec::new();
+        while tokio::time::Instant::now() < dl {
+            if let Ok(Ok(BbbEvent::BreakoutRoomsUpdated(rs))) =
+                tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv()).await
+                && rs.len() == 2
+            {
+                rooms = rs;
+                break;
+            }
+        }
+        assert_eq!(rooms.len(), 2, "expected 2 rooms ({mode:?})");
+        assert_eq!(
+            rooms[0].duration_secs,
+            1440 * 60,
+            "0 minutes (Unlimited) must map to BBB protocol-safe max 1440 min ({mode:?})"
+        );
+
+        let _ = client.leave().await;
+    }
+}

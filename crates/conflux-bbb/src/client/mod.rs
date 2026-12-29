@@ -108,7 +108,7 @@ struct SharedBbbState {
     private_chats_by_user: HashMap<String, String>,
     private_chat_peers: HashMap<String, (String, String)>,
     active_typers: HashMap<String, String>,
-    seen_screenshare: bool,
+    active_screenshare_stream: Option<String>,
     screenshare_has_audio: bool,
 }
 
@@ -160,7 +160,7 @@ impl Default for SharedBbbState {
             private_chats_by_user: HashMap::new(),
             private_chat_peers: HashMap::new(),
             active_typers: HashMap::new(),
-            seen_screenshare: false,
+            active_screenshare_stream: None,
             screenshare_has_audio: false,
         }
     }
@@ -227,7 +227,7 @@ impl BbbClient {
 
     /// Returns whether a remote screen share is already active in this meeting.
     pub async fn has_active_screenshare(&self) -> bool {
-        self.shared.read().await.seen_screenshare
+        self.shared.read().await.active_screenshare_stream.is_some()
     }
 
     /// Whether the currently active remote BBB screenshare advertises `hasAudio: true`.

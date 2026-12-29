@@ -224,6 +224,11 @@ pub(crate) fn handle_switch_to_breakout_room(
     while let Some(child) = chat_list.first_child() {
         chat_list.remove(&child);
     }
+    {
+        let mut m = media.borrow_mut();
+        m.unread_chat_count = 0;
+        m.first_unread_chat_row = None;
+    }
     let cur_tab = sidebar_stack_for_loop
         .visible_child_name()
         .map(|s| s.to_string())
@@ -615,6 +620,11 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
     }
     while let Some(child) = chat_list.first_child() {
         chat_list.remove(&child);
+    }
+    {
+        let mut m = media.borrow_mut();
+        m.unread_chat_count = 0;
+        m.first_unread_chat_row = None;
     }
     let ret_tab = sidebar_stack_for_loop
         .visible_child_name()

@@ -1,5 +1,27 @@
 use super::*;
 
+/// Maximum outbound WebRTC screenshare bounds (matches official BigBlueButton 3.0 HTML5
+/// `kurento.screenshare.constraints`: `2560 × 1600`).
+const MAX_SCREENSHARE_WIDTH: i32 = 2560;
+const MAX_SCREENSHARE_HEIGHT: i32 = 1600;
+
+/// Proportionally scales `(src_w, src_h)` to fit within `2560 × 1600` without upscaling or
+/// distorting aspect ratio (e.g. 16:10, 21:9 ultrawide, or portrait windows), rounding to even
+/// pixel dimensions required by YUV420 hardware/software video encoders.
+pub(crate) fn scale_screenshare_dimensions(src_w: u32, src_h: u32) -> (i32, i32) {
+    if src_w == 0 || src_h == 0 {
+        return (1920, 1080);
+    }
+    let sw = src_w as f64;
+    let sh = src_h as f64;
+    let scale = (f64::from(MAX_SCREENSHARE_WIDTH) / sw)
+        .min(f64::from(MAX_SCREENSHARE_HEIGHT) / sh)
+        .min(1.0);
+    let w = (((sw * scale).round() as i32) & !1).clamp(64, MAX_SCREENSHARE_WIDTH);
+    let h = (((sh * scale).round() as i32) & !1).clamp(64, MAX_SCREENSHARE_HEIGHT);
+    (w, h)
+}
+
 #[allow(unused_variables)]
 pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::ScreenCastSession) {
     let active_backend_for_loop = Arc::clone(&ctx.active_backend);
@@ -45,6 +67,14 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
         (m.webrtc_outbound_tx.clone(), m.webrtc_video_codec)
     };
     if let Some(outbound_tx) = webrtc_outbound {
+        // Use the un-clamped Wayland portal dimensions (`portal_size`, e.g. 2560x1440) when
+        // available so WebRTC screenshare transports up to 2560x1600 proportionally (matching
+        // BBB 3.0) instead of inheriting the legacy 1920x1080 RDP cap from `sc.width/height`.
+        let (raw_w, raw_h) = match sc_size {
+            Some((pw, ph)) if pw > 0 && ph > 0 => (pw as u32, ph as u32),
+            _ => (u32::from(share_w), u32::from(share_h)),
+        };
+        let (enc_w, enc_h) = scale_screenshare_dimensions(raw_w, raw_h);
         // Keep any active webcam running concurrently alongside the screen share
         match WebRtcVideoSender::start_with_codec(
             VideoSource::PipeWireNode { fd, node_id },
@@ -53,9 +83,9 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
             webrtc_codec,
             None,
             None,
-            (share_w as i32).clamp(320, 1920),
-            (share_h as i32).clamp(240, 1080),
-            15,
+            enc_w,
+            enc_h,
+            10,
         ) {
             Ok(vtx) => {
                 let end_tx = tx_for_media.clone();
@@ -86,8 +116,8 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
                     let _ =
                         cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
                             active: true,
-                            width: share_w as u32,
-                            height: share_h as u32,
+                            width: enc_w as u32,
+                            height: enc_h as u32,
                             has_audio,
                         });
                 }
@@ -95,11 +125,11 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
                 set_dock_btn_state(
                     &share_btn_for_loop,
                     "screen-shared-symbolic",
-                    "Stop Share",
-                    DockStyle::Active,
+                    &tr("dock.stop_share"),
+                    DockStyle::Danger,
                 );
                 status_pill.set_tooltip_text(Some(&format!(
-                    "Sharing screen over WebRTC ({share_w}x{share_h})"
+                    "Sharing screen over WebRTC ({enc_w}x{enc_h})"
                 )));
                 drop(m);
                 ctx.apply_share_started_window_mode(sc_is_monitor, sc_pos, sc_size);
@@ -195,8 +225,8 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
             set_dock_btn_state(
                 &share_btn_for_loop,
                 "screen-shared-symbolic",
-                "Stop Share",
-                DockStyle::Active,
+                &tr("dock.stop_share"),
+                DockStyle::Danger,
             );
             status_pill.set_tooltip_text(Some(&format!("Sharing screen ({share_w}x{share_h})")));
             ctx.apply_share_started_window_mode(sc_is_monitor, sc_pos, sc_size);
@@ -207,7 +237,7 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
             let rx_slot = Arc::clone(&sharer_rx_for_media);
             let tx = tx_for_media.clone();
             let sgen = ctx.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-            rt_for_media.spawn(async move {
+            let task = rt_for_media.spawn(async move {
                 let _ = c.read().await.stop_application_sharing().await;
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 *rx_slot.lock().await = Some((frame_rx, share_w, share_h));
@@ -229,17 +259,25 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
                     }
                     Err(e) => {
                         error!(error = %e, "Failed to start RDP screen sharing");
+                        *rx_slot.lock().await = None;
                         let _ = tx
                             .send(UiMsg::SessionScoped {
                                 session_gen: sgen,
-                                msg: Box::new(UiMsg::MediaStatus(format!(
-                                    "Screen Share Failed: {e}"
-                                ))),
+                                msg: Box::new(UiMsg::Conference(
+                                    ConferenceEvent::ScreenShareFailed {
+                                        reason: e.to_string(),
+                                    },
+                                )),
                             })
                             .await;
                     }
                 }
             });
+            if let Ok(mut g) = ctx.as_init_task.lock()
+                && let Some(prev) = g.replace(task)
+            {
+                prev.abort();
+            }
         }
         Err(e) => {
             error!(error = %e, "PipeWire RGBA screen capture init failed");
@@ -257,5 +295,28 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scale_screenshare_dimensions;
+
+    #[test]
+    fn scales_screenshare_proportionally_within_2560x1600_even_dimensions() {
+        assert_eq!(scale_screenshare_dimensions(1920, 1080), (1920, 1080));
+        assert_eq!(scale_screenshare_dimensions(2560, 1440), (2560, 1440));
+        assert_eq!(scale_screenshare_dimensions(2560, 1600), (2560, 1600));
+        assert_eq!(scale_screenshare_dimensions(1920, 1200), (1920, 1200));
+        assert_eq!(scale_screenshare_dimensions(1280, 800), (1280, 800));
+        // 4K 16:9 downscales proportionally to 2560x1440
+        assert_eq!(scale_screenshare_dimensions(3840, 2160), (2560, 1440));
+        // 21:9 ultrawide preserves aspect ratio without squashing to 16:9
+        assert_eq!(scale_screenshare_dimensions(3440, 1440), (2560, 1072));
+        // Tall portrait window fits inside max height 1600 proportionally
+        assert_eq!(scale_screenshare_dimensions(1000, 2000), (800, 1600));
+        // Odd window dimensions round down to even pixels for YUV420 encoders
+        assert_eq!(scale_screenshare_dimensions(1367, 769), (1366, 768));
+        assert_eq!(scale_screenshare_dimensions(0, 0), (1920, 1080));
     }
 }

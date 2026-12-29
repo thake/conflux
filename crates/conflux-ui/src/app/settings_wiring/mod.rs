@@ -131,6 +131,8 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
         let breakouts_dock_pw = breakouts_dock_btn.clone();
         let polls_dock_pw = polls_dock_btn.clone();
         let show_sidebar_pw = show_sidebar_check.clone();
+        let chat_scroll_pw = ctx.meeting.chat_scroll.clone();
+        let chat_list_pw = ctx.meeting.chat_list.clone();
         let media_pw_chat = Rc::downgrade(&media);
         let pw = crate::presenter_window::PresenterWindow::new(
             Rc::clone(&media),
@@ -145,15 +147,27 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 };
                 // Switch tab BEFORE opening sidebar so `show_sidebar_pw` does not momentarily
                 // activate `"polls"` and erase `has_unread_poll`.
+                let was_open = show_sidebar_pw.is_active();
+                let already_on_chat =
+                    was_open && sidebar_stack_pw.visible_child_name().as_deref() == Some("chat");
                 sidebar_stack_pw.set_visible_child_name("chat");
-                show_sidebar_pw.set_active(true);
-                let (count, has_unread_poll) = {
+                if !was_open {
+                    show_sidebar_pw.set_active(true);
+                    return;
+                }
+                let (count, has_unread_poll, first_unread_row, had_unread) = {
                     let mut m = media_pw_chat.borrow_mut();
+                    let had = m.unread_chat_count > 0;
                     m.unread_chat_count = 0;
                     if let Some(ref pw_inner) = m.presenter_window {
                         pw_inner.sync_control_states(&m);
                     }
-                    (m.roster_participants.len(), m.has_unread_poll)
+                    (
+                        m.roster_participants.len(),
+                        m.has_unread_poll,
+                        m.first_unread_chat_row.take(),
+                        had,
+                    )
                 };
                 sync_drawer_ui(
                     &sidebar_pw,
@@ -166,6 +180,17 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                     count,
                     0,
                 );
+                // If Chat was already the active tab when `restore_and_present_main_window`
+                // showed `main_window`, `window.connect_visible_notify` already consumed
+                // `first_unread_chat_row` and queued the exact unread scroll — don't overwrite it!
+                if !already_on_chat || had_unread {
+                    crate::chat::scroll_chat_on_open(
+                        &chat_scroll_pw,
+                        &chat_list_pw,
+                        first_unread_row,
+                        had_unread,
+                    );
+                }
                 set_dock_btn_state(
                     &breakouts_dock_pw,
                     "view-grid-symbolic",
@@ -197,8 +222,9 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
         pinned_layout_dropdown.connect_selected_notify(move |dd| {
             let key = match dd.selected() {
                 1 => "top_strip",
-                2 => "side_by_side",
-                3 => "focus",
+                2 => "strip_left",
+                3 => "side_by_side",
+                4 => "focus",
                 _ => "speaker",
             };
             let mut m = media_pl.borrow_mut();
@@ -567,7 +593,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
         let media_br = Rc::clone(&media);
         let dur_sync = ctx.meeting.breakout_duration_spin.clone();
         settings_br_duration_spin.connect_value_changed(move |s| {
-            let val = s.value_as_int().clamp(1, 180) as u32;
+            let val = s.value_as_int().clamp(0, 1440) as u32;
             dur_sync.set_value(f64::from(val));
             let mut m = media_br.borrow_mut();
             m.settings.breakout_default_minutes = val;
@@ -641,7 +667,14 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
         let test_vid_btn_close = ctx.settings.test_video_btn.clone();
         let test_vid_prev_close = ctx.settings.test_video_preview.clone();
         let stack_close = ctx.stack.clone();
+        let br_dur_close = settings_br_duration_spin.clone();
+        let br_rooms_close = settings_br_rooms_spin.clone();
+        let max_vids_close = ctx.settings.max_videos_per_page_spin.clone();
         ctx.settings.window.connect_close_request(move |_| {
+            // Commit any typed-but-unblurred SpinButton edits before closing Settings.
+            br_dur_close.update();
+            br_rooms_close.update();
+            max_vids_close.update();
             let on_join = stack_close.visible_child_name().as_deref() == Some("join");
             let mut m = media_close.borrow_mut();
             if !on_join && m.mic_monitor.take().is_some() {

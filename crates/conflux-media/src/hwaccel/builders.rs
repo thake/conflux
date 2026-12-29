@@ -85,6 +85,73 @@ pub(super) fn has_prop(elem: &gst::Element, name: &str) -> bool {
     elem.find_property(name).is_some()
 }
 
+/// Applies content- and resolution-aware software libvpx tuning (`cpu-used`, `threads`,
+/// `static-threshold`) without affecting hardware encoders or non-VPX codecs.
+///
+/// - **Screenshare (`is_screenshare == true`):** `cpu-used = 8`, `static-threshold = 100`
+///   (GStreamer's recommended screen/window-sharing threshold skipping unchanged desktop
+///   macroblocks), `threads = min(cpus, 4)`.
+/// - **Webcam / simulcast layers:** `cpu-used = 6`, `static-threshold = 1` (preserves subtle
+///   facial motion & BWE probe density), `threads = 1` below 480p or `min(cpus, 2)` at HD
+///   (prevents 3-layer SW simulcast from oversubscribing 12–16 threads).
+pub fn tune_vpx_encoder(built: &BuiltVideoEncoder, is_screenshare: bool, height: i32) {
+    if built.is_hardware || !matches!(built.element_name.as_str(), "vp8enc" | "vp9enc") {
+        return;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as i32)
+        .unwrap_or(2)
+        .max(1);
+    let (cpu_used, static_threshold, threads) = if is_screenshare {
+        (8i32, 100i32, cpus.min(4))
+    } else if height < 480 {
+        (6i32, 1i32, 1i32)
+    } else {
+        (6i32, 1i32, cpus.min(2))
+    };
+    if has_prop(&built.element, "cpu-used") {
+        built.element.set_property("cpu-used", cpu_used);
+    }
+    if has_prop(&built.element, "static-threshold") {
+        built
+            .element
+            .set_property("static-threshold", static_threshold);
+    }
+    if has_prop(&built.element, "threads") {
+        built.element.set_property("threads", threads);
+    }
+}
+
+#[cfg(test)]
+mod vpx_tune_tests {
+    use super::*;
+
+    #[test]
+    fn tune_vpx_encoder_distinguishes_screenshare_sd_and_hd_webcams() {
+        let _ = gst::init();
+        let Ok(enc) = make_configured_encoder("vp8enc", VideoCodec::Vp8, 1_500_000, 30, false)
+        else {
+            return;
+        };
+        tune_vpx_encoder(&enc, true, 1440);
+        assert_eq!(enc.element.property::<i32>("cpu-used"), 8);
+        assert_eq!(enc.element.property::<i32>("static-threshold"), 100);
+        let ss_threads = enc.element.property::<i32>("threads");
+        assert!((1..=4).contains(&ss_threads));
+
+        tune_vpx_encoder(&enc, false, 360);
+        assert_eq!(enc.element.property::<i32>("cpu-used"), 6);
+        assert_eq!(enc.element.property::<i32>("static-threshold"), 1);
+        assert_eq!(enc.element.property::<i32>("threads"), 1);
+
+        tune_vpx_encoder(&enc, false, 720);
+        assert_eq!(enc.element.property::<i32>("cpu-used"), 6);
+        assert_eq!(enc.element.property::<i32>("static-threshold"), 1);
+        let hd_threads = enc.element.property::<i32>("threads");
+        assert!((1..=2).contains(&hd_threads));
+    }
+}
+
 pub(super) fn make_configured_encoder(
     name: &str,
     codec: VideoCodec,
@@ -130,8 +197,11 @@ pub(super) fn make_configured_encoder(
         }
         "vp8enc" | "vp9enc" => {
             elem.set_property("deadline", 1i64);
-            elem.set_property("cpu-used", if name == "vp9enc" { 6i32 } else { 4i32 });
+            elem.set_property("cpu-used", 6i32);
             elem.set_property("keyframe-max-dist", keyframe_interval.max(15));
+            if name == "vp9enc" && has_prop(&elem, "row-mt") {
+                elem.set_property("row-mt", true);
+            }
             let init_vpx_bps = if name == "vp9enc" {
                 initial_bitrate_bps.clamp(90_000, 12_000_000) as i32
             } else {

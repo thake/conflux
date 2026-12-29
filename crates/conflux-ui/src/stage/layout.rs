@@ -167,7 +167,11 @@ pub(crate) fn compute_stage_plan_for_strip(
                 focus_order: Vec::new(),
             }
         }
-        LayoutMode::Speaker | LayoutMode::TopStrip | LayoutMode::SideBySide | LayoutMode::Focus => {
+        LayoutMode::Speaker
+        | LayoutMode::TopStrip
+        | LayoutMode::StripLeft
+        | LayoutMode::SideBySide
+        | LayoutMode::Focus => {
             let pinned_indices: Vec<usize> = pinned
                 .iter()
                 .filter_map(|&s| tiles.iter().position(|t| t.ssrc == s))

@@ -326,7 +326,8 @@ impl PresenterWindow {
             let main_win_weak = main_window.downgrade();
             let media_c = Rc::downgrade(&media);
             pw.chat_btn.connect_clicked(move |_| {
-                on_open_chat();
+                // Restore & present the main window BEFORE opening/scrolling Chat so
+                // `chat_scroll` is mapped and measurable when `scroll_chat_on_open` runs.
                 if let Some(main_win) = main_win_weak.upgrade() {
                     if let Some(m_rc) = media_c.upgrade() {
                         restore_and_present_main_window(&m_rc, &main_win);
@@ -335,6 +336,7 @@ impl PresenterWindow {
                         main_win.present();
                     }
                 }
+                on_open_chat();
                 if let Some(p) = pw_c.upgrade() {
                     p.hide();
                 }

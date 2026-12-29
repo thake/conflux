@@ -357,9 +357,10 @@ impl SettingsDialog {
             .xalign(0.0)
             .hexpand(true)
             .build();
-        let settings_br_duration_spin = SpinButton::with_range(1.0, 180.0, 1.0);
+        let settings_br_duration_spin = SpinButton::with_range(0.0, 1440.0, 1.0);
+        crate::meeting_view::configure_unlimited_duration_spin(&settings_br_duration_spin);
         settings_br_duration_spin.set_value(f64::from(
-            loaded_settings.breakout_default_minutes.clamp(1, 180),
+            loaded_settings.breakout_default_minutes.min(1440),
         ));
         br_duration_row.append(&br_duration_lbl);
         br_duration_row.append(&settings_br_duration_spin);
@@ -578,6 +579,7 @@ impl SettingsDialog {
         let pinned_opts = [
             tr("view.opt_speaker"),
             tr("view.opt_top_strip"),
+            tr("view.opt_strip_left"),
             tr("view.opt_side_by_side"),
             tr("view.opt_focus"),
         ];
@@ -585,8 +587,9 @@ impl SettingsDialog {
         let pinned_layout_dropdown = DropDown::from_strings(&pinned_refs);
         pinned_layout_dropdown.set_selected(match loaded_settings.pinned_layout.as_str() {
             "top_strip" => 1,
-            "side_by_side" => 2,
-            "focus" => 3,
+            "strip_left" => 2,
+            "side_by_side" => 3,
+            "focus" => 4,
             _ => 0,
         });
         pinned_layout_dropdown.set_tooltip_text(Some(&tr("settings.pinned_layout_tooltip")));

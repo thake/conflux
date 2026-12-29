@@ -9,6 +9,7 @@ pub(super) struct JingleMediaCtx {
         Option<mpsc::Sender<conflux_media::webrtc::WebRtcOutboundSample>>,
     >,
     pub(super) active_peer: Arc<Mutex<Option<JitsiActivePeer>>>,
+    pub(super) remote_tracks: Arc<Mutex<Vec<UnifiedPlanRemoteTrack>>>,
     pub(super) mid_to_owner: Arc<Mutex<HashMap<String, String>>>,
     pub(super) colibri_tx: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     pub(super) colibri_task: Arc<Mutex<Option<AbortOnDrop>>>,
@@ -83,7 +84,9 @@ pub(super) async fn accept_jingle_offer(
     offer: &JingleStanza,
     local_screen: Option<bool>,
 ) -> CoreResult<()> {
-    let offer_sdp = jingle_to_unified_plan_sdp_full(offer, &[], &ctx.simulcast_rids, local_screen);
+    let initial_tracks = ctx.remote_tracks.lock().await.clone();
+    let offer_sdp =
+        jingle_to_unified_plan_sdp_full(offer, &initial_tracks, &ctx.simulcast_rids, local_screen);
     let content_summary: Vec<String> = offer
         .contents
         .iter()
@@ -192,6 +195,7 @@ pub(super) async fn accept_jingle_offer(
 
     let fwd_tx = ctx.inbound_tx.clone();
     let speakers_tx_dc = ctx.speakers_tx.clone();
+    let remote_tracks_map = Arc::clone(&ctx.remote_tracks);
     let mid_map = Arc::clone(&ctx.mid_to_owner);
     let client_lbl = ctx.client.clone();
     let bridge_kf = Arc::clone(&ctx.bridge_keyframe_flag);
@@ -202,9 +206,9 @@ pub(super) async fn accept_jingle_offer(
     let sim_tx_bg = ctx.sim_tx.clone();
     let fwd_task = tokio::spawn(async move {
         let mut kf_iv = tokio::time::interval(std::time::Duration::from_millis(50));
-        // Task-local label cache avoids per-video-frame async mutex & full-roster clones
-        // (eliminating hundreds of lock acquisitions & thousands of String allocs/sec).
-        let mut label_cache: HashMap<String, String> = HashMap::new();
+        // Task-local label + screenshare cache avoids per-video-frame async mutex & full-roster
+        // clones (eliminating hundreds of lock acquisitions & thousands of String allocs/sec).
+        let mut label_cache: HashMap<String, (String, bool)> = HashMap::new();
         let mut dc_open = true;
         loop {
             tokio::select! {
@@ -229,22 +233,45 @@ pub(super) async fn accept_jingle_offer(
                     if sample.is_ended() {
                         label_cache.remove(&sample.mid);
                     } else if sample.kind != WebRtcMediaKind::Audio && sample.label.is_none() {
-                        if let Some(cached) = label_cache.get(&sample.mid) {
+                        if let Some((cached, is_ss)) = label_cache.get(&sample.mid) {
                             sample.label = Some(cached.clone());
+                            if *is_ss {
+                                sample.kind = WebRtcMediaKind::ScreenVideo;
+                            }
                         } else {
+                            let is_ss = remote_tracks_map
+                                .lock()
+                                .await
+                                .iter()
+                                .find(|t| t.active && t.mid == sample.mid)
+                                .is_some_and(UnifiedPlanRemoteTrack::is_screenshare);
                             let owner = mid_map.lock().await.get(&sample.mid).cloned();
                             if let Some(nick) = owner {
-                                let resolved = client_lbl
+                                let name = client_lbl
                                     .participant_display_name(&nick)
                                     .await
                                     .unwrap_or(nick);
+                                let resolved = if is_ss {
+                                    format!("{name} (Screen Share)")
+                                } else {
+                                    name
+                                };
                                 if label_cache.len() >= 128 {
                                     label_cache.clear();
                                 }
-                                label_cache.insert(sample.mid.clone(), resolved.clone());
+                                label_cache.insert(sample.mid.clone(), (resolved.clone(), is_ss));
                                 sample.label = Some(resolved);
                             } else {
-                                sample.label = Some("Jitsi Participant".to_string());
+                                // Do not cache unresolved fallback labels so once `mid_to_owner`
+                                // is populated the next frame resolves the real display name.
+                                sample.label = Some(if is_ss {
+                                    "Screen Share".to_string()
+                                } else {
+                                    "Jitsi Participant".to_string()
+                                });
+                            }
+                            if is_ss {
+                                sample.kind = WebRtcMediaKind::ScreenVideo;
                             }
                         }
                     }
@@ -274,31 +301,173 @@ pub(super) async fn accept_jingle_offer(
     Ok(())
 }
 
-pub(super) async fn apply_jingle_source_add(
-    src_add: &JingleStanza,
-    base_offer: &Arc<Mutex<Option<JingleStanza>>>,
-    remote_tracks: &Arc<Mutex<Vec<UnifiedPlanRemoteTrack>>>,
-    mid_to_owner: &Arc<Mutex<HashMap<String, String>>>,
-    active_peer: &Arc<Mutex<Option<JitsiActivePeer>>>,
-    simulcast_rids: &[&str],
-    local_screen: Option<bool>,
-) {
-    let Some(base) = base_offer.lock().await.clone() else {
-        return;
-    };
-    let mut tracks = remote_tracks.lock().await;
-    let mut owner_map = mid_to_owner.lock().await;
-    let mut changed = false;
+fn is_jvb_bridge_ssrc(s: &JingleSsrc) -> bool {
+    if let Some(o) = s.owner.as_deref() {
+        let nick = o.split('/').next_back().unwrap_or(o);
+        if nick.eq_ignore_ascii_case("jvb") {
+            return true;
+        }
+        if !nick.is_empty() {
+            return false;
+        }
+    }
+    if let Some(m) = s.msid.as_deref() {
+        if m.starts_with("mixedmslabel") {
+            return true;
+        }
+        if !m.trim().is_empty() {
+            return false;
+        }
+    }
+    s.label.as_deref().is_none_or(|l| l.trim().is_empty())
+}
 
-    for content in &src_add.contents {
+/// Partitions a Jingle `session-initiate` into:
+/// - `stripped_base`: the base offer containing only JVB bridge/dummy sources (`jvb` /
+///   `mixedmslabel*`) for the primary `m=audio`/`m=video` sections, and
+/// - `initial_remotes`: a synthetic stanza containing all pre-existing participants' remote
+///   audio/video sources (for late-join into an already-active Jitsi room) so they are promoted
+///   into dedicated Unified Plan `remote_tracks` + `mid_to_owner` entries from the first SDP.
+pub(super) fn partition_jingle_session_initiate(
+    offer: &JingleStanza,
+) -> (JingleStanza, JingleStanza) {
+    let mut stripped = offer.clone();
+    let mut remotes = offer.clone();
+    remotes.contents.clear();
+
+    for content in &mut stripped.contents {
         if content.ssrcs.is_empty() || (content.media != "audio" && content.media != "video") {
             continue;
         }
-        // Group SSRCs belonging to the same stream (`(owner_nick, msid_stream)` so a single
-        // participant's camera AND simultaneous screenshare produce distinct Unified Plan mids!).
-        let mut by_key: Vec<((String, String), Vec<JingleSsrc>)> = Vec::new();
-        for s in &content.ssrcs {
-            let owner_nick = s
+        // Mark any SSRC explicitly attributed to a non-JVB participant, then propagate across
+        // `FID`/`SIM` `ssrc_groups` so unattributed companion RTX SSRCs move with their primary.
+        let mut is_remote: Vec<bool> = content
+            .ssrcs
+            .iter()
+            .map(|s| !is_jvb_bridge_ssrc(s))
+            .collect();
+        let ssrc_idx: HashMap<&str, usize> = content
+            .ssrcs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.ssrc.as_str(), i))
+            .collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for g in &content.ssrc_groups {
+                let any_remote = g
+                    .ssrcs
+                    .iter()
+                    .filter_map(|sid| ssrc_idx.get(sid.as_str()))
+                    .any(|&i| is_remote[i]);
+                if any_remote {
+                    for sid in &g.ssrcs {
+                        if let Some(&i) = ssrc_idx.get(sid.as_str())
+                            && !is_remote[i]
+                        {
+                            is_remote[i] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !is_remote.iter().any(|&r| r) {
+            continue;
+        }
+        let mut jvb_ssrcs = Vec::new();
+        let mut remote_ssrcs = Vec::new();
+        let mut remote_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (idx, s) in std::mem::take(&mut content.ssrcs).into_iter().enumerate() {
+            if is_remote[idx] {
+                remote_set.insert(s.ssrc.clone());
+                remote_ssrcs.push(s);
+            } else {
+                jvb_ssrcs.push(s);
+            }
+        }
+        let mut jvb_groups = Vec::new();
+        let mut remote_groups = Vec::new();
+        for g in std::mem::take(&mut content.ssrc_groups) {
+            if g.ssrcs.iter().any(|sid| remote_set.contains(sid)) {
+                remote_groups.push(g);
+            } else {
+                jvb_groups.push(g);
+            }
+        }
+        content.ssrcs = jvb_ssrcs;
+        content.ssrc_groups = jvb_groups;
+
+        let mut rc = content.clone();
+        rc.ssrcs = remote_ssrcs;
+        rc.ssrc_groups = remote_groups;
+        remotes.contents.push(rc);
+    }
+
+    (stripped, remotes)
+}
+
+/// Merges remote audio/video sources from a `source-add` (or extracted late-join
+/// `session-initiate`) into `tracks` and `owner_map`. Returns `true` if any track was added.
+pub(super) fn merge_jingle_sources_into_tracks(
+    stanza: &JingleStanza,
+    tracks: &mut Vec<UnifiedPlanRemoteTrack>,
+    owner_map: &mut HashMap<String, String>,
+) -> bool {
+    let mut changed = false;
+
+    for content in &stanza.contents {
+        if content.ssrcs.is_empty() || (content.media != "audio" && content.media != "video") {
+            continue;
+        }
+        // Group SSRCs belonging to the same stream so companion FID/SIM RTX/simulcast SSRCs
+        // stay attached to their primary SSRC (even when Jicofo `json-encoded-sources` omits
+        // `"m"`/`"v"` on secondary SSRCs), while a participant's camera (`-v0`) and simultaneous
+        // screenshare (`-v1` / `videoType="desktop"`) always produce distinct Unified Plan mids.
+        let mut ssrc_to_idx: HashMap<&str, usize> = HashMap::with_capacity(content.ssrcs.len());
+        for (idx, s) in content.ssrcs.iter().enumerate() {
+            ssrc_to_idx.insert(s.ssrc.as_str(), idx);
+        }
+        let mut parent: Vec<usize> = (0..content.ssrcs.len()).collect();
+        let find_root = |parent: &mut Vec<usize>, mut x: usize| -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        };
+        let union_idx = |parent: &mut Vec<usize>, a: usize, b: usize| {
+            let ra = find_root(parent, a);
+            let rb = find_root(parent, b);
+            if ra != rb {
+                parent[rb] = ra;
+            }
+        };
+        // 1. Unify SSRCs explicitly linked by `FID` / `SIM` `ssrc-group`s.
+        let mut in_ssrc_group = vec![false; content.ssrcs.len()];
+        for g in &content.ssrc_groups {
+            let mut first: Option<usize> = None;
+            for sid in &g.ssrcs {
+                if let Some(&idx) = ssrc_to_idx.get(sid.as_str()) {
+                    in_ssrc_group[idx] = true;
+                    if let Some(f) = first {
+                        union_idx(&mut parent, f, idx);
+                    } else {
+                        first = Some(idx);
+                    }
+                }
+            }
+        }
+        // 2. Unify SSRCs sharing the same `(owner_nick, source_key)` — preferring Jitsi
+        //    `source-name` (`label`, e.g. `alice-v0` vs `alice-v1`) over `msid` because Jicofo
+        //    `json-encoded-sources` puts `"n"` on all SSRCs of a track and `"m"` only on primary.
+        //    Skip bare (`source_key.is_empty()`) SSRCs already linked by `FID`/`SIM` in Step 1 so
+        //    two disjoint `FID` groups with unattributed RTX SSRCs never bridge together.
+        let mut key_first: HashMap<(String, String, bool), usize> = HashMap::new();
+        let mut owners: Vec<(String, bool)> = Vec::with_capacity(content.ssrcs.len());
+        for (idx, s) in content.ssrcs.iter().enumerate() {
+            let explicit_owner = s
                 .owner
                 .as_deref()
                 .and_then(|o| o.split('/').next_back())
@@ -309,27 +478,55 @@ pub(super) async fn apply_jingle_source_add(
                         .as_deref()
                         .and_then(|m| m.split_whitespace().next())
                         .map(str::to_string)
-                })
-                .unwrap_or_else(|| format!("ssrc{}", s.ssrc));
-            let stream_key = s
-                .msid
+                });
+            let has_explicit_owner = explicit_owner.is_some();
+            let owner_nick = explicit_owner.unwrap_or_else(|| format!("ssrc{}", s.ssrc));
+            let source_key = s
+                .label
                 .as_deref()
-                .and_then(|m| {
-                    m.split_whitespace()
-                        .nth(1)
-                        .or_else(|| m.split_whitespace().next())
+                .filter(|l| !l.is_empty())
+                .or_else(|| {
+                    s.msid.as_deref().and_then(|m| {
+                        m.split_whitespace()
+                            .nth(1)
+                            .or_else(|| m.split_whitespace().next())
+                    })
                 })
                 .unwrap_or("")
                 .to_string();
-            let key = (owner_nick, stream_key);
-            if let Some((_, list)) = by_key.iter_mut().find(|(k, _)| k == &key) {
+            let desktop_tiebreak = if source_key.is_empty() {
+                s.is_desktop()
+            } else {
+                false
+            };
+            if !(source_key.is_empty() && in_ssrc_group[idx]) {
+                let key = (owner_nick.clone(), source_key, desktop_tiebreak);
+                if let Some(&prev) = key_first.get(&key) {
+                    union_idx(&mut parent, prev, idx);
+                } else {
+                    key_first.insert(key, idx);
+                }
+            }
+            owners.push((owner_nick, has_explicit_owner));
+        }
+        let mut by_root: Vec<(usize, String, bool, Vec<JingleSsrc>)> = Vec::new();
+        for (idx, s) in content.ssrcs.iter().enumerate() {
+            let root = find_root(&mut parent, idx);
+            let (ref own, explicit) = owners[idx];
+            if let Some((_, existing_own, existing_exp, list)) =
+                by_root.iter_mut().find(|(r, _, _, _)| *r == root)
+            {
+                if !*existing_exp && explicit {
+                    *existing_own = own.clone();
+                    *existing_exp = true;
+                }
                 list.push(s.clone());
             } else {
-                by_key.push((key, vec![s.clone()]));
+                by_root.push((root, own.clone(), explicit, vec![s.clone()]));
             }
         }
 
-        for ((owner_nick, _stream_key), ssrcs) in by_key {
+        for (_, owner_nick, _, ssrcs) in by_root {
             let primary_ssrc = ssrcs.first().map(|s| s.ssrc.as_str()).unwrap_or("0");
             let sanitized: String = owner_nick
                 .chars()
@@ -375,6 +572,25 @@ pub(super) async fn apply_jingle_source_add(
             changed = true;
         }
     }
+
+    changed
+}
+
+pub(super) async fn apply_jingle_source_add(
+    src_add: &JingleStanza,
+    base_offer: &Arc<Mutex<Option<JingleStanza>>>,
+    remote_tracks: &Arc<Mutex<Vec<UnifiedPlanRemoteTrack>>>,
+    mid_to_owner: &Arc<Mutex<HashMap<String, String>>>,
+    active_peer: &Arc<Mutex<Option<JitsiActivePeer>>>,
+    simulcast_rids: &[&str],
+    local_screen: Option<bool>,
+) {
+    let Some(base) = base_offer.lock().await.clone() else {
+        return;
+    };
+    let mut tracks = remote_tracks.lock().await;
+    let mut owner_map = mid_to_owner.lock().await;
+    let changed = merge_jingle_sources_into_tracks(src_add, &mut tracks, &mut owner_map);
 
     if !changed {
         return;

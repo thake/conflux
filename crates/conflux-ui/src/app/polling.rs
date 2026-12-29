@@ -97,7 +97,8 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                 }
                 gtk4::gdk::EventType::ButtonRelease
                 | gtk4::gdk::EventType::TouchEnd
-                | gtk4::gdk::EventType::TouchCancel => {
+                | gtk4::gdk::EventType::TouchCancel
+                | gtk4::gdk::EventType::GrabBroken => {
                     media_ptr.borrow_mut().stage_pointer_pressed = false;
                 }
                 _ => {}
@@ -163,69 +164,65 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                 }
             }
             if vp_tick.is_multiple_of(5) && !media_sp.borrow().remote_tiles.is_empty() {
-                let needs_strip_resize =
-                    if stack_vp.visible_child_name().as_deref() == Some("meeting") {
-                        let m = media_sp.borrow();
-                        let drag_active = m.stage_pointer_pressed
-                            || m.strip_drag_pending
-                            || crate::stage::is_pointer_button_held(&stage_vp);
-                        let is_strip_mode = matches!(
-                            m.layout_mode,
-                            LayoutMode::Speaker | LayoutMode::TopStrip | LayoutMode::SideBySide
-                        );
-                        if !drag_active {
-                            let sw = stage_vp.width().max(0) as u32;
-                            let sh = stage_vp.height().max(0) as u32;
-                            let rdp_inline = m.rdp_active
-                                && m.popout_window.is_none()
-                                && !(m.stage_is_whiteboard && m.hide_whiteboard);
-                            let cap_changed = if is_strip_mode {
-                                let new_cap = crate::stage::page_size_for_mode_and_strip(
-                                    m.layout_mode,
-                                    rdp_inline,
-                                    sw,
-                                    sh,
-                                    m.settings.max_videos_per_page as usize,
-                                    m.horizontal_strip_height,
-                                    m.right_strip_width,
-                                );
-                                sw > 0 && sh > 0 && new_cap != m.last_stage_page_capacity
-                            } else {
-                                false
-                            };
-                            let grid_changed = if sw > 0 && sh > 0 && m.last_stage_grid_cols > 0 {
-                                let grid_count = if m.layout_mode == LayoutMode::Gallery {
-                                    m.remote_tiles.len().min(m.last_stage_page_capacity.max(1))
-                                        + usize::from(rdp_inline)
-                                } else {
-                                    m.pinned_ssrcs.len() + usize::from(rdp_inline)
-                                };
-                                if grid_count >= 2 {
-                                    let has_strip = is_strip_mode
-                                        && m.remote_tiles.len() > m.pinned_ssrcs.len();
-                                    let (aw, ah) = crate::stage::spotlight_available_size(
-                                        m.layout_mode,
-                                        sw as i32,
-                                        sh as i32,
-                                        has_strip,
-                                        m.horizontal_strip_height,
-                                        m.right_strip_width,
-                                    );
-                                    crate::stage::optimal_grid_columns(grid_count, aw, ah)
-                                        != m.last_stage_grid_cols
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            };
-                            cap_changed || grid_changed
+                let needs_strip_resize = if stack_vp.visible_child_name().as_deref()
+                    == Some("meeting")
+                {
+                    let m = media_sp.borrow();
+                    let drag_active = m.stage_pointer_pressed
+                        || m.strip_drag_pending
+                        || crate::stage::is_pointer_button_held(&stage_vp);
+                    let is_strip_mode = matches!(
+                        m.layout_mode,
+                        LayoutMode::Speaker
+                            | LayoutMode::TopStrip
+                            | LayoutMode::StripLeft
+                            | LayoutMode::SideBySide
+                    );
+                    if !drag_active {
+                        let sw = stage_vp.width().max(0) as u32;
+                        let sh = stage_vp.height().max(0) as u32;
+                        let rdp_inline = m.rdp_active
+                            && m.popout_window.is_none()
+                            && !(m.stage_is_whiteboard && m.hide_whiteboard);
+                        let cap_changed = if is_strip_mode {
+                            let new_cap = crate::stage::page_size_for_mode_and_strip(
+                                m.layout_mode,
+                                rdp_inline,
+                                sw,
+                                sh,
+                                m.settings.max_videos_per_page as usize,
+                                m.horizontal_strip_height,
+                                m.right_strip_width,
+                            );
+                            sw > 0 && sh > 0 && new_cap != m.last_stage_page_capacity
                         } else {
                             false
-                        }
+                        };
+                        let grid_changed = if sw > 0
+                            && sh > 0
+                            && m.last_stage_grid_cols > 0
+                            && m.last_stage_grid_item_count >= 2
+                        {
+                            let (aw, ah) = crate::stage::spotlight_available_size(
+                                m.layout_mode,
+                                sw as i32,
+                                sh as i32,
+                                m.last_stage_has_strip,
+                                m.horizontal_strip_height,
+                                m.right_strip_width,
+                            );
+                            crate::stage::optimal_grid_columns(m.last_stage_grid_item_count, aw, ah)
+                                != m.last_stage_grid_cols
+                        } else {
+                            false
+                        };
+                        cap_changed || grid_changed
                     } else {
                         false
-                    };
+                    }
+                } else {
+                    false
+                };
                 if needs_strip_resize {
                     rebuild_stage(
                         &stage_vp,

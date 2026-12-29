@@ -196,3 +196,48 @@ fn auto_pin_screenshare_switches_to_speaker_pins_share_and_restores_gallery_on_s
     assert_eq!(m.pinned_ssrcs, vec![9000]);
     assert_eq!(m.layout_before_auto_screenshare, None);
 }
+
+#[test]
+fn pin_rotation_never_evicts_screenshare_until_explicitly_unpinned() {
+    use gtk4::{gdk, glib, prelude::Cast};
+
+    let mk_tile = |ssrc: u32, label: &str| super::RemoteTileData {
+        ssrc,
+        mid: None,
+        label: label.to_string(),
+        paintable: gdk::MemoryTexture::new(
+            2,
+            2,
+            gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from(&[0u8; 16]),
+            8,
+        )
+        .upcast(),
+    };
+
+    let mut m = super::MediaState::new_headless();
+    m.layout_mode = super::LayoutMode::Speaker;
+    m.remote_tiles = vec![
+        mk_tile(9000, "Echo Bot (Screen Share)"),
+        mk_tile(9001, "Alice"),
+        mk_tile(9002, "Bob"),
+        mk_tile(9003, "Carol"),
+        mk_tile(9004, "Dave"),
+        mk_tile(9005, "Eve"),
+    ];
+    m.auto_pin_screenshare_tile(9000);
+    m.toggle_pin_tile(9001);
+    m.toggle_pin_tile(9002);
+    m.toggle_pin_tile(9003);
+    assert_eq!(m.pinned_ssrcs, vec![9000, 9001, 9002, 9003]);
+
+    // Pinning 4th and 5th cameras rotates out oldest camera pins (9001, 9002), NEVER 9000.
+    m.toggle_pin_tile(9004);
+    assert_eq!(m.pinned_ssrcs, vec![9000, 9002, 9003, 9004]);
+    m.toggle_pin_tile(9005);
+    assert_eq!(m.pinned_ssrcs, vec![9000, 9003, 9004, 9005]);
+
+    // Explicitly clicking the screen share unpins it.
+    m.toggle_pin_tile(9000);
+    assert_eq!(m.pinned_ssrcs, vec![9003, 9004, 9005]);
+}

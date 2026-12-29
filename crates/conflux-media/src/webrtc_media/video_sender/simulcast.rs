@@ -184,6 +184,7 @@ pub(super) fn build_simulcast_branches(
             spec.max_fps.max(10),
             allow_hw_for_layer,
         )?;
+        hwaccel::tune_vpx_encoder(&built_enc, false, spec.height);
         let enc_fmt_caps = gst::Caps::builder("video/x-raw")
             .field("format", built_enc.input_format)
             .field("width", spec.width)

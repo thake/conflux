@@ -30,9 +30,11 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
             }
             let had_sc = m.screencast.take().is_some();
             let had_tx = m.webrtc_screen_tx.take().is_some();
+            let had_vbss = m.vbss_video_tx.is_some();
+            m.webrtc_screen_quality = None;
             let had_fake = std::mem::replace(&mut m.fake_screen_sharing, false);
             m.stop_screen_audio();
-            was_rdp_sharing || had_sc || had_tx || had_fake
+            was_rdp_sharing || had_sc || had_tx || had_vbss || had_fake
         } else {
             false
         };
@@ -67,6 +69,15 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
                             && t.label.eq_ignore_ascii_case("Screen Share"))
                     });
                 }
+            } else if !presenter_id.is_empty() && m.webrtc_cmd_tx.is_some() {
+                // Unmatched non-empty `presenter_id` on a WebRTC-managed call (e.g. BBB 4.0
+                // LiveKit GraphQL sending an old stream ID after LiveKit already delivered the
+                // next presenter's named track): only clear generic `"Screen Share"` tiles and
+                // let `GalleryStreamRemoved` own named remote track teardown.
+                m.remote_tiles.retain(|t| {
+                    !(crate::state::is_screen_share_tile(t.ssrc, &t.label)
+                        && t.label.eq_ignore_ascii_case("Screen Share"))
+                });
             } else {
                 m.remote_tiles
                     .retain(|t| !crate::state::is_screen_share_tile(t.ssrc, &t.label));
@@ -84,10 +95,13 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
         ctx.sync_layout_radio(prev);
     }
     if stopped_local {
-        // Restore main window BEFORE hiding `PresenterWindow` so `connect_hide` ->
-        // `sync_remote_video_viewports` sees `main_window_hidden_for_share == false` and
-        // releases `main_window_hold_guard`; bind `pw` separately so `Ref` drops before `hide()`.
+        // Restore main window BEFORE unfullscreening or hiding `PresenterWindow` so Wayland
+        // always processes `unfullscreen()` on a mapped surface and `connect_hide` sees
+        // `main_window_hidden_for_share == false` and releases `main_window_hold_guard`.
         crate::presenter_window::restore_main_window_if_hidden(&media, &ctx.window);
+        if std::mem::replace(&mut media.borrow_mut().auto_fullscreened_for_share, false) {
+            ctx.window.unfullscreen();
+        }
         let pw = media.borrow().presenter_window.clone();
         if let Some(pw) = pw {
             pw.hide();
@@ -96,9 +110,12 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
         set_dock_btn_state(
             &share_btn_for_loop,
             "screen-shared-symbolic",
-            "Share",
+            &tr("dock.share"),
             DockStyle::Normal,
         );
+        ctx.header
+            .status_pill
+            .set_tooltip_text(Some("Connected to meeting"));
     }
     rebuild_stage(
         &stage_container,

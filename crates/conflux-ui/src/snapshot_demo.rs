@@ -9,8 +9,19 @@ pub(crate) fn capture_window_snapshot<W: IsA<gtk4::Widget> + IsA<gtk4::Native>>(
     let w = window.width().max(220);
     let h = window.height().max(200);
     let paintable = gtk4::WidgetPaintable::new(Some(window));
+    let main_ctx = glib::MainContext::default();
     let mut node = None;
-    for _ in 0..3 {
+    for attempt in 0..8 {
+        if attempt > 0 {
+            window.queue_draw();
+            while main_ctx.pending() {
+                main_ctx.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            while main_ctx.pending() {
+                main_ctx.iteration(false);
+            }
+        }
         let snapshot = gtk4::Snapshot::new();
         paintable.snapshot(&snapshot, w as f64, h as f64);
         if let Some(n) = snapshot.to_node() {

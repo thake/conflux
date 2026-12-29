@@ -11,6 +11,13 @@ pub struct UnifiedPlanRemoteTrack {
     pub active: bool,
 }
 
+impl UnifiedPlanRemoteTrack {
+    /// Returns `true` when this remote video track was signaled by Jitsi as a desktop screen share.
+    pub fn is_screenshare(&self) -> bool {
+        self.media == "video" && self.ssrcs.iter().any(JingleSsrc::is_desktop)
+    }
+}
+
 /// Converts a parsed Jingle `session-initiate` into an RFC 8829 Unified Plan SDP offer
 /// accepted by `str0m::Rtc` (`WebRtcPeer::accept_offer`).
 pub fn jingle_to_sdp_offer(jingle: &JingleStanza) -> String {

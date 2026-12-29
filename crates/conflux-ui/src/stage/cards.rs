@@ -510,34 +510,272 @@ pub(super) fn make_screen_card(
     card
 }
 
-pub(super) fn position_self_pip(
+pub(crate) fn position_self_pip(
     pip: &Overlay,
     mode: LayoutMode,
     has_strip: bool,
-    bottom_strip_height: i32,
+    horizontal_strip_h: i32,
+    vertical_strip_w: i32,
+    corner_override: Option<crate::state::PipCorner>,
+    stage_is_whiteboard: bool,
 ) {
-    match mode {
-        LayoutMode::Speaker if has_strip => {
-            pip.set_halign(gtk4::Align::End);
-            pip.set_valign(gtk4::Align::End);
-            pip.set_margin_start(0);
-            pip.set_margin_end(16);
-            pip.set_margin_bottom(bottom_strip_height.max(56) + 24);
+    use crate::state::PipCorner;
+    let corner = corner_override.unwrap_or(match mode {
+        LayoutMode::SideBySide if has_strip => PipCorner::BottomLeft,
+        _ => PipCorner::BottomRight,
+    });
+    let top_base = if has_strip && mode == LayoutMode::TopStrip {
+        horizontal_strip_h.max(56) + 24
+    } else {
+        14
+    };
+    // Clear top-right `fullscreen_overlay_btn` and top-left `whiteboard_draw_bar` so PiP hover
+    // buttons (Enlarge / Hide) are never buried beneath stage overlay controls.
+    let top_clear = match corner {
+        PipCorner::TopRight => top_base.max(58),
+        PipCorner::TopLeft if stage_is_whiteboard => top_base.max(58),
+        _ => top_base,
+    };
+    let bottom_clear = if has_strip && mode == LayoutMode::Speaker {
+        horizontal_strip_h.max(56) + 24
+    } else {
+        14
+    };
+    let left_clear = if has_strip && mode == LayoutMode::StripLeft {
+        vertical_strip_w.max(160) + 20
+    } else {
+        16
+    };
+    let right_clear = if has_strip && mode == LayoutMode::SideBySide {
+        vertical_strip_w.max(160) + 20
+    } else {
+        16
+    };
+    match corner {
+        PipCorner::TopLeft => {
+            pip.set_halign(gtk4::Align::Start);
+            pip.set_valign(gtk4::Align::Start);
+            pip.set_margin_start(left_clear);
+            pip.set_margin_end(0);
+            pip.set_margin_top(top_clear);
+            pip.set_margin_bottom(0);
         }
-        LayoutMode::SideBySide if has_strip => {
-            // Place PiP at bottom-left so it never obscures the right filmstrip
+        PipCorner::TopRight => {
+            pip.set_halign(gtk4::Align::End);
+            pip.set_valign(gtk4::Align::Start);
+            pip.set_margin_start(0);
+            pip.set_margin_end(right_clear);
+            pip.set_margin_top(top_clear);
+            pip.set_margin_bottom(0);
+        }
+        PipCorner::BottomLeft => {
             pip.set_halign(gtk4::Align::Start);
             pip.set_valign(gtk4::Align::End);
-            pip.set_margin_start(16);
+            pip.set_margin_start(left_clear);
             pip.set_margin_end(0);
-            pip.set_margin_bottom(14);
+            pip.set_margin_top(0);
+            pip.set_margin_bottom(bottom_clear);
         }
-        _ => {
+        PipCorner::BottomRight => {
             pip.set_halign(gtk4::Align::End);
             pip.set_valign(gtk4::Align::End);
             pip.set_margin_start(0);
-            pip.set_margin_end(16);
-            pip.set_margin_bottom(14);
+            pip.set_margin_end(right_clear);
+            pip.set_margin_top(0);
+            pip.set_margin_bottom(bottom_clear);
         }
     }
+}
+
+/// Wires mouse/touch dragging on `local_preview_clamp` so the user can drag the Self-View PiP
+/// smoothly across the stage and snap it to any of the 4 corners (persisted in `settings.json`).
+///
+/// Pointer motion is projected into fixed `stage_container` coordinates on every event so mutating
+/// `local_preview_frame`'s margins never creates a GTK4 local-coordinate feedback loop.
+pub(crate) fn wire_self_pip_drag(
+    local_preview_clamp: &ScrolledWindow,
+    local_preview_frame: &Overlay,
+    stage_container: &GtkBox,
+    media: &Rc<RefCell<MediaState>>,
+) {
+    #[derive(Clone, Copy)]
+    struct PipDragStart {
+        ha: gtk4::Align,
+        va: gtk4::Align,
+        ms: i32,
+        me: i32,
+        mt: i32,
+        mb: i32,
+        local_x: f32,
+        local_y: f32,
+        stage_x: f32,
+        stage_y: f32,
+        max_dx: f32,
+        max_dy: f32,
+    }
+    let drag = gtk4::GestureDrag::new();
+    let start_state = Rc::new(std::cell::Cell::new(PipDragStart {
+        ha: gtk4::Align::End,
+        va: gtk4::Align::End,
+        ms: 0,
+        me: 16,
+        mt: 0,
+        mb: 14,
+        local_x: 0.0,
+        local_y: 0.0,
+        stage_x: 0.0,
+        stage_y: 0.0,
+        max_dx: 0.0,
+        max_dy: 0.0,
+    }));
+    let pip_b = local_preview_frame.downgrade();
+    let clamp_b = local_preview_clamp.downgrade();
+    let stage_b = stage_container.downgrade();
+    let media_b = Rc::downgrade(media);
+    let st_b = Rc::clone(&start_state);
+    drag.connect_drag_begin(move |_, x, y| {
+        let (Some(pip), Some(clamp), Some(stage)) =
+            (pip_b.upgrade(), clamp_b.upgrade(), stage_b.upgrade())
+        else {
+            return;
+        };
+        let stage_pt = clamp
+            .compute_point(&stage, &gtk4::graphene::Point::new(x as f32, y as f32))
+            .unwrap_or_else(|| gtk4::graphene::Point::new(x as f32, y as f32));
+        st_b.set(PipDragStart {
+            ha: pip.halign(),
+            va: pip.valign(),
+            ms: pip.margin_start(),
+            me: pip.margin_end(),
+            mt: pip.margin_top(),
+            mb: pip.margin_bottom(),
+            local_x: x as f32,
+            local_y: y as f32,
+            stage_x: stage_pt.x(),
+            stage_y: stage_pt.y(),
+            max_dx: 0.0,
+            max_dy: 0.0,
+        });
+        if let Some(m_rc) = media_b.upgrade() {
+            m_rc.borrow_mut().pip_drag_active = true;
+        }
+        clamp.set_cursor_from_name(Some("grabbing"));
+    });
+    let pip_u = local_preview_frame.downgrade();
+    let clamp_u = local_preview_clamp.downgrade();
+    let stage_u = stage_container.downgrade();
+    let st_u = Rc::clone(&start_state);
+    drag.connect_drag_update(move |_, dx, dy| {
+        let (Some(pip), Some(clamp), Some(stage)) =
+            (pip_u.upgrade(), clamp_u.upgrade(), stage_u.upgrade())
+        else {
+            return;
+        };
+        let mut st = st_u.get();
+        let cur_pt = clamp
+            .compute_point(
+                &stage,
+                &gtk4::graphene::Point::new(st.local_x + dx as f32, st.local_y + dy as f32),
+            )
+            .unwrap_or_else(|| {
+                gtk4::graphene::Point::new(st.stage_x + dx as f32, st.stage_y + dy as f32)
+            });
+        let sdx = cur_pt.x() - st.stage_x;
+        let sdy = cur_pt.y() - st.stage_y;
+        st.max_dx = st.max_dx.max(sdx.abs());
+        st.max_dy = st.max_dy.max(sdy.abs());
+        st_u.set(st);
+        let max_h_margin = (stage.width() - pip.width()).max(0);
+        let max_v_margin = (stage.height() - pip.height()).max(0);
+        let (idx, idy) = (sdx.round() as i32, sdy.round() as i32);
+        if st.ha == gtk4::Align::Start {
+            pip.set_margin_start((st.ms + idx).clamp(0, max_h_margin));
+        } else {
+            pip.set_margin_end((st.me - idx).clamp(0, max_h_margin));
+        }
+        if st.va == gtk4::Align::Start {
+            pip.set_margin_top((st.mt + idy).clamp(0, max_v_margin));
+        } else {
+            pip.set_margin_bottom((st.mb - idy).clamp(0, max_v_margin));
+        }
+    });
+    let pip_c = local_preview_frame.downgrade();
+    let clamp_c = local_preview_clamp.downgrade();
+    let media_c = Rc::downgrade(media);
+    let st_c = Rc::clone(&start_state);
+    drag.connect_cancel(move |_, _| {
+        if let Some(m_rc) = media_c.upgrade() {
+            m_rc.borrow_mut().pip_drag_active = false;
+        }
+        if let Some(clamp) = clamp_c.upgrade() {
+            clamp.set_cursor_from_name(Some("grab"));
+        }
+        if let Some(pip) = pip_c.upgrade() {
+            let st = st_c.get();
+            pip.set_halign(st.ha);
+            pip.set_valign(st.va);
+            pip.set_margin_start(st.ms);
+            pip.set_margin_end(st.me);
+            pip.set_margin_top(st.mt);
+            pip.set_margin_bottom(st.mb);
+        }
+    });
+    let pip_e = local_preview_frame.downgrade();
+    let clamp_e = local_preview_clamp.downgrade();
+    let stage_e = stage_container.downgrade();
+    let media_e = Rc::downgrade(media);
+    let st_e = Rc::clone(&start_state);
+    drag.connect_drag_end(move |_, _, _| {
+        if let Some(clamp) = clamp_e.upgrade() {
+            clamp.set_cursor_from_name(Some("grab"));
+        }
+        let Some(m_rc) = media_e.upgrade() else {
+            return;
+        };
+        m_rc.borrow_mut().pip_drag_active = false;
+        let (Some(pip), Some(stage)) = (pip_e.upgrade(), stage_e.upgrade()) else {
+            return;
+        };
+        let st = st_e.get();
+        if st.max_dx < 10.0 && st.max_dy < 10.0 {
+            pip.set_halign(st.ha);
+            pip.set_valign(st.va);
+            pip.set_margin_start(st.ms);
+            pip.set_margin_end(st.me);
+            pip.set_margin_top(st.mt);
+            pip.set_margin_bottom(st.mb);
+            return;
+        }
+        let sw = stage.width().max(1) as f32;
+        let sh = stage.height().max(1) as f32;
+        let center = pip
+            .compute_point(
+                &stage,
+                &gtk4::graphene::Point::new(pip.width() as f32 * 0.5, pip.height() as f32 * 0.5),
+            )
+            .unwrap_or_else(|| gtk4::graphene::Point::new(sw, sh));
+        let corner = match (center.x() < sw * 0.5, center.y() < sh * 0.5) {
+            (true, true) => crate::state::PipCorner::TopLeft,
+            (false, true) => crate::state::PipCorner::TopRight,
+            (true, false) => crate::state::PipCorner::BottomLeft,
+            (false, false) => crate::state::PipCorner::BottomRight,
+        };
+        let (mode, has_strip, h_strip, v_strip, is_wb) = {
+            let mut m = m_rc.borrow_mut();
+            m.settings.self_pip_corner = Some(corner.as_key().to_string());
+            if m.persist_settings {
+                m.settings.save();
+            }
+            let (has_strip, h_strip, v_strip) = m.last_rendered_pip_strip;
+            (
+                m.layout_mode,
+                has_strip,
+                h_strip,
+                v_strip,
+                m.stage_is_whiteboard,
+            )
+        };
+        position_self_pip(&pip, mode, has_strip, h_strip, v_strip, Some(corner), is_wb);
+    });
+    local_preview_clamp.add_controller(drag);
 }

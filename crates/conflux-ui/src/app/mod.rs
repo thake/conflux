@@ -15,6 +15,7 @@ mod presentation_controls;
 mod session_actions;
 pub(crate) mod settings_wiring;
 mod vbss;
+mod window_hooks;
 
 use crate::chat::{MAX_CHAT_ROWS, append_chat_row_capped, make_system_divider};
 use crate::config::UserSettings;
@@ -155,7 +156,7 @@ pub fn build_ui(
     stack.add_named(&lobby.root, Some("lobby"));
 
     // --- 3. Active Meeting Screen ---
-    let meeting = MeetingView::new(&header.hide_self_check);
+    let meeting = MeetingView::new(&header.hide_self_check, &header.enlarge_self_check);
     stack.add_named(&meeting.root, Some("meeting"));
     stack.set_visible_child_name("join");
     header_bar.pack_start(&meeting.presenter_dock_btn);
@@ -166,12 +167,16 @@ pub fn build_ui(
         LayoutMode::Gallery => header.gallery_mode_btn.set_active(true),
         LayoutMode::Speaker => header.speaker_mode_btn.set_active(true),
         LayoutMode::TopStrip => header.top_strip_btn.set_active(true),
+        LayoutMode::StripLeft => header.strip_left_btn.set_active(true),
         LayoutMode::SideBySide => header.side_by_side_btn.set_active(true),
         LayoutMode::Focus => header.focus_mode_btn.set_active(true),
     }
     header
         .hide_self_check
         .set_active(loaded_settings.hide_self_view);
+    header
+        .enlarge_self_check
+        .set_active(loaded_settings.enlarge_self_view);
     header
         .hide_non_video_check
         .set_active(loaded_settings.hide_non_video);

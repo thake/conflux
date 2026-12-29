@@ -266,6 +266,7 @@
   "breakouts.template_save": "Zapisz",
   "breakouts.template_saved": "Zapisano szablon „{name}”",
   "breakouts.duration_label": "Czas trwania (min):",
+  "breakouts.duration_unlimited": "Bez limitu",
   "breakouts.free_join": "Pozwól uczestnikom wybrać pokój",
   "breakouts.room_names_heading": "Nazwy pokoi",
   "breakouts.rooms_label": "Pokoje:",
@@ -359,5 +360,10 @@
   "settings.rvm_progress": "Pobieranie RVM… {pct}%",
   "settings.rvm_download_failed": "Pobieranie nie powiodło się: {err}",
   "settings.pinned_layout": "Preferowany widok po przypięciu",
-  "settings.pinned_layout_tooltip": "Wybierz układ uruchamiany automatycznie po przypięciu uczestnika lub udostępnionego ekranu z widoku Galerii"
+  "settings.pinned_layout_tooltip": "Wybierz układ uruchamiany automatycznie po przypięciu uczestnika lub udostępnionego ekranu z widoku Galerii",
+  "view.strip_left": "Widok: Pasek po lewej",
+  "view.opt_strip_left": "Pasek po lewej",
+  "view.enlarge_self": "Powiększ własny podgląd",
+  "pip.enlarge_tooltip": "Powiększ własny podgląd",
+  "pip.shrink_tooltip": "Zmniejsz własny podgląd"
 }

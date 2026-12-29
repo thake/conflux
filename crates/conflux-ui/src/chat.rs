@@ -303,6 +303,130 @@ pub(crate) fn append_chat_row_capped(
     }
 }
 
+/// Computes the vertical scroll position when opening the Chat drawer:
+/// - If there are no unread messages (`oldest_unread_y == None`), scrolls to the very bottom
+///   (`max_scroll`) so the latest message is shown.
+/// - If all unread messages fit in the viewport (`y >= max_scroll`), returns `max_scroll` so
+///   the oldest unread message stays in view AND the latest message is visible at the bottom.
+/// - If more unread messages exist than fit in one viewport (`y < max_scroll`), returns `y` so
+///   the oldest unread message sits at the top of the viewport with as many subsequent unread
+///   messages visible below it as fit.
+pub(crate) fn compute_unread_chat_scroll_target(
+    oldest_unread_y: Option<f64>,
+    upper: f64,
+    page_size: f64,
+) -> f64 {
+    let max_scroll = (upper - page_size).max(0.0);
+    match oldest_unread_y {
+        Some(y) if y.is_finite() => y.max(0.0).min(max_scroll),
+        _ => max_scroll,
+    }
+}
+
+/// Scrolls `chat_scroll` after opening or switching to the Chat tab so the oldest unread row
+/// stays in view while showing as many unread messages as possible (or the latest message at the
+/// bottom when there are no unread messages).
+///
+/// Generation-gated so switching tabs, closing Chat, or leaving the meeting within the 45ms
+/// settle window never mutates a stale or hidden scroll adjustment.
+pub(crate) fn scroll_chat_on_open(
+    chat_scroll: &gtk4::ScrolledWindow,
+    chat_list: &gtk4::ListBox,
+    first_unread_row: Option<glib::WeakRef<gtk4::Widget>>,
+    had_unread: bool,
+) {
+    thread_local! {
+        static CHAT_SCROLL_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let my_gen = CHAT_SCROLL_GEN.with(|g| {
+        let next = g.get().wrapping_add(1);
+        g.set(next);
+        next
+    });
+    enum UnreadY {
+        Measured(f64),
+        Unallocated,
+        None,
+    }
+    let resolve_oldest_y =
+        move |list: &gtk4::ListBox, row: Option<&glib::WeakRef<gtk4::Widget>>| -> UnreadY {
+            if let Some(w) = row
+                .and_then(|wr| wr.upgrade())
+                .filter(|w| w.parent().is_some())
+            {
+                return match w.compute_bounds(list) {
+                    Some(r) => UnreadY::Measured(f64::from(r.y())),
+                    None => UnreadY::Unallocated,
+                };
+            }
+            // If > MAX_CHAT_ROWS unread messages arrived and evicted the recorded oldest row,
+            // fall back to the top of the oldest remaining message (0.0) rather than jumping
+            // straight to the bottom and skipping all 500 unread messages.
+            if had_unread && list.first_child().is_some() {
+                UnreadY::Measured(0.0)
+            } else {
+                UnreadY::None
+            }
+        };
+    let scroll_w = chat_scroll.downgrade();
+    let list_w = chat_list.downgrade();
+    glib::idle_add_local_once(move || {
+        if CHAT_SCROLL_GEN.with(|g| g.get()) != my_gen {
+            return;
+        }
+        let (Some(scroll_c), Some(list_c)) = (scroll_w.upgrade(), list_w.upgrade()) else {
+            return;
+        };
+        if !scroll_c.is_mapped() {
+            return;
+        }
+        let adj = scroll_c.vadjustment();
+        let (initial_unallocated, snapped) =
+            match resolve_oldest_y(&list_c, first_unread_row.as_ref()) {
+                UnreadY::Unallocated => (true, adj.value()),
+                UnreadY::Measured(y) => {
+                    let target =
+                        compute_unread_chat_scroll_target(Some(y), adj.upper(), adj.page_size());
+                    adj.set_value(target);
+                    (adj.upper() <= 1.0, target)
+                }
+                UnreadY::None => {
+                    let target =
+                        compute_unread_chat_scroll_target(None, adj.upper(), adj.page_size());
+                    adj.set_value(target);
+                    (adj.upper() <= 1.0, target)
+                }
+            };
+        let scroll_w2 = scroll_c.downgrade();
+        let list_w2 = list_c.downgrade();
+        // Follow-up pass after GTK4 finishes measuring newly-visible wrapped Pango labels.
+        glib::timeout_add_local_once(std::time::Duration::from_millis(45), move || {
+            if CHAT_SCROLL_GEN.with(|g| g.get()) != my_gen {
+                return;
+            }
+            let (Some(scroll_idle), Some(list_idle)) = (scroll_w2.upgrade(), list_w2.upgrade())
+            else {
+                return;
+            };
+            if !scroll_idle.is_mapped() {
+                return;
+            }
+            let adj = scroll_idle.vadjustment();
+            // Do not override if the user already scrolled manually during the 45ms settle window
+            // (skip guard when pass 1 ran before layout allocated the unread row or `upper`).
+            if !initial_unallocated && (adj.value() - snapped).abs() > 48.0 {
+                return;
+            }
+            let oldest_y = match resolve_oldest_y(&list_idle, first_unread_row.as_ref()) {
+                UnreadY::Measured(y) => Some(y),
+                UnreadY::Unallocated | UnreadY::None => None,
+            };
+            let target = compute_unread_chat_scroll_target(oldest_y, adj.upper(), adj.page_size());
+            adj.set_value(target);
+        });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +475,32 @@ mod tests {
         let safe = "Mail alice.smith+team@example.org";
         let out_safe = linkify_pango_markup(safe);
         assert!(out_safe.contains("<a href=\"mailto:alice.smith+team@example.org\">"));
+    }
+
+    #[test]
+    fn computes_unread_chat_scroll_target_for_all_cases() {
+        // No unread messages -> jump to latest message at bottom (1000 - 400 = 600).
+        assert_eq!(
+            compute_unread_chat_scroll_target(None, 1000.0, 400.0),
+            600.0
+        );
+        // Unread messages start at y=750 (fit inside 400px viewport) -> scroll all the way to
+        // bottom (600) so oldest unread (750) AND latest message (1000) are both visible.
+        assert_eq!(
+            compute_unread_chat_scroll_target(Some(750.0), 1000.0, 400.0),
+            600.0
+        );
+        // Many unread messages starting at y=220 (more than 400px tall) -> pin oldest unread at
+        // top of viewport (220) showing as many unread messages below it as fit (220..620).
+        assert_eq!(
+            compute_unread_chat_scroll_target(Some(220.0), 1000.0, 400.0),
+            220.0
+        );
+        // Short history that fits without scrolling -> stays at 0.0.
+        assert_eq!(
+            compute_unread_chat_scroll_target(Some(40.0), 250.0, 400.0),
+            0.0
+        );
+        assert_eq!(compute_unread_chat_scroll_target(None, 250.0, 400.0), 0.0);
     }
 }

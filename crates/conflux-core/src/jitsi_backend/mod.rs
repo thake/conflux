@@ -551,5 +551,6 @@ mod tests;
 use jingle_media::{
     JingleMediaCtx, accept_jingle_offer, apply_jingle_source_add, apply_jingle_source_remove,
     apply_jitsi_sender_video_constraints, deactivate_tracks_for_participant,
-    emit_jitsi_dominant_speaker,
+    emit_jitsi_dominant_speaker, merge_jingle_sources_into_tracks,
+    partition_jingle_session_initiate,
 };

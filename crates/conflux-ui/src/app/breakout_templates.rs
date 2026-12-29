@@ -169,7 +169,7 @@ pub(crate) fn build_create_breakout_request(
     CreateBreakoutRoomsRequest {
         room_count: count,
         duration_minutes: if supports_duration {
-            duration_minutes.clamp(1, 180)
+            duration_minutes.min(1440)
         } else {
             0
         },
@@ -290,6 +290,7 @@ pub(crate) fn rebuild_breakout_room_name_rows(ctx: &Rc<AppContext>) {
         let entry = Entry::builder()
             .placeholder_text(tr_fmt("breakouts.room_n", &[("n", &seq_s)]))
             .enable_emoji_completion(true)
+            .width_chars(8)
             .hexpand(true)
             .build();
         entry.update_property(&[gtk4::accessible::Property::Label(&tr_fmt(
@@ -326,7 +327,7 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
         .borrow()
         .settings
         .breakout_default_minutes
-        .clamp(1, 180);
+        .min(1440);
     ctx.meeting
         .breakout_duration_spin
         .set_value(f64::from(default_mins));
@@ -581,6 +582,10 @@ mod tests {
         assert!(jitsi_req.free_join);
         assert!(!jitsi_req.record);
         assert_eq!(jitsi_req.room_names, vec!["🚀 Design", "", "👩‍💻 Backend"]);
+
+        // Unlimited duration (0) is preserved for protocol-level maximum resolution
+        let unlimited_req = build_create_breakout_request(2, &[], 0, true, true, true, vec![]);
+        assert_eq!(unlimited_req.duration_minutes, 0);
 
         // All-blank draft emits empty room_names so servers use default room naming
         let blank_req = build_create_breakout_request(

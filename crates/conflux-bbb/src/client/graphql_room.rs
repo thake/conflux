@@ -664,30 +664,42 @@ pub(super) async fn handle_room_media_data(
                 .get("hasAudio")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if !s.seen_screenshare {
-                s.seen_screenshare = true;
-                let presenter_id = item
-                    .get("stream")
-                    .or_else(|| item.get("screenshareId"))
-                    .or_else(|| item.get("presenterId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("presenter")
-                    .to_string();
-                let presenter_name = item
-                    .get("presenterName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Presenter")
-                    .to_string();
+            let presenter_id = item
+                .get("stream")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    item.get("screenshareId")
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.is_empty())
+                })
+                .or_else(|| {
+                    item.get("presenterId")
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.is_empty())
+                })
+                .unwrap_or("presenter")
+                .to_string();
+            let presenter_name = item
+                .get("presenterName")
+                .and_then(Value::as_str)
+                .unwrap_or("Presenter")
+                .to_string();
+            if s.active_screenshare_stream.as_deref() != Some(presenter_id.as_str()) {
+                if let Some(prev_id) = s.active_screenshare_stream.replace(presenter_id.clone()) {
+                    let _ = events_tx.send(BbbEvent::ScreenShareStopped {
+                        presenter_id: prev_id,
+                    });
+                }
                 let _ = events_tx.send(BbbEvent::ScreenShareStarted {
                     presenter_id,
                     presenter_name,
                 });
             }
-        } else if s.seen_screenshare {
-            s.seen_screenshare = false;
+        } else if let Some(prev_id) = s.active_screenshare_stream.take() {
             s.screenshare_has_audio = false;
             let _ = events_tx.send(BbbEvent::ScreenShareStopped {
-                presenter_id: "presenter".into(),
+                presenter_id: prev_id,
             });
         }
     }

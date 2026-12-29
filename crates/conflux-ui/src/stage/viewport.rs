@@ -113,7 +113,8 @@ pub(crate) fn compute_remote_tile_viewports_with_strip(
             let visible_set: std::collections::HashSet<usize> =
                 plan.visible_gallery_indices.iter().copied().collect();
             let visible_count = plan.visible_gallery_indices.len() + usize::from(rdp_inline);
-            let cols = super::paging::gallery_grid_columns(visible_count) as u32;
+            let cols =
+                super::paging::optimal_grid_columns(visible_count, sw as i32, sh as i32) as u32;
             let rows: u32 = (visible_count as u32).div_ceil(cols).max(1);
             let cell_w = phys((sw / cols).max(160));
             let cell_h = phys((sh / rows).max(120));
@@ -130,13 +131,15 @@ pub(crate) fn compute_remote_tile_viewports_with_strip(
                 }
             }
         }
-        LayoutMode::Speaker | LayoutMode::TopStrip | LayoutMode::SideBySide | LayoutMode::Focus => {
+        LayoutMode::Speaker
+        | LayoutMode::TopStrip
+        | LayoutMode::StripLeft
+        | LayoutMode::SideBySide
+        | LayoutMode::Focus => {
             let visible_strip_set: std::collections::HashSet<usize> =
                 plan.visible_strip_indices.iter().copied().collect();
             let has_strip = mode != LayoutMode::Focus && !plan.all_strip_indices.is_empty();
             let spot_n = (plan.spotlight_indices.len() + usize::from(rdp_inline)).max(1);
-            let spot_cols = super::paging::gallery_grid_columns(spot_n) as u32;
-            let spot_rows = (spot_n as u32).div_ceil(spot_cols).max(1);
             let (h_tile_w, h_tile_h) =
                 super::paging::horizontal_strip_tile_size(horizontal_strip_h);
             let (r_tile_w, r_tile_h) = super::paging::vertical_strip_tile_size(right_strip_w);
@@ -146,20 +149,24 @@ pub(crate) fn compute_remote_tile_viewports_with_strip(
                     sh.saturating_sub(horizontal_strip_h.max(96) as u32 + 8)
                         .max(180),
                 ),
-                LayoutMode::SideBySide if has_strip => (
+                LayoutMode::SideBySide | LayoutMode::StripLeft if has_strip => (
                     sw.saturating_sub(right_strip_w.max(160) as u32 + 8)
                         .max(240),
                     sh,
                 ),
                 _ => (sw, sh),
             };
+            let spot_cols =
+                super::paging::optimal_grid_columns(spot_n, area_w as i32, area_h as i32) as u32;
+            let spot_rows = (spot_n as u32).div_ceil(spot_cols).max(1);
             let spot_w = (area_w / spot_cols).max(240);
             let spot_h = (area_h / spot_rows).max(120);
-            let (strip_tile_w, strip_tile_h) = if mode == LayoutMode::SideBySide {
-                (r_tile_w as u32, r_tile_h as u32)
-            } else {
-                (h_tile_w as u32, h_tile_h as u32)
-            };
+            let (strip_tile_w, strip_tile_h) =
+                if matches!(mode, LayoutMode::SideBySide | LayoutMode::StripLeft) {
+                    (r_tile_w as u32, r_tile_h as u32)
+                } else {
+                    (h_tile_w as u32, h_tile_h as u32)
+                };
             for (idx, &(_, mid_opt)) in tiles.iter().enumerate() {
                 let Some(mid) = mid_opt else {
                     continue;

@@ -58,17 +58,23 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 Some(_) => format!("{} (Private)", chat.sender_name),
                 None => chat.sender_name.clone(),
             };
+            let chat_visible = stack_for_loop.visible_child_name().as_deref() == Some("meeting")
+                && window_for_loop.is_visible()
+                && sidebar_for_loop.is_visible()
+                && sidebar_stack_for_loop.visible_child_name().as_deref() == Some("chat");
             let adj = chat_scroll_for_loop.vadjustment();
             let prev_val = adj.value();
             let is_self = chat.is_self;
-            let should_autoscroll = is_self
-                || (adj.upper() - adj.page_size()) <= 1.0
-                || (prev_val + adj.page_size() >= adj.upper() - 48.0);
+            let should_autoscroll = chat_visible
+                && (is_self
+                    || (adj.upper() - adj.page_size()) <= 1.0
+                    || (prev_val + adj.page_size() >= adj.upper() - 48.0));
             append_chat_row_capped(
                 &chat_list,
                 &make_chat_bubble(&display_sender, &chat.text, &time, is_self),
                 MAX_CHAT_ROWS,
             );
+            let appended_row = chat_list.last_child();
             if should_autoscroll {
                 let scroll_c = chat_scroll_for_loop.clone();
                 glib::idle_add_local_once(move || {
@@ -90,13 +96,24 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     });
                 });
             }
-            let chat_visible = sidebar_for_loop.is_visible()
-                && sidebar_stack_for_loop.visible_child_name().as_deref() == Some("chat");
             let (count, unread) = {
                 let mut m = media.borrow_mut();
                 m.typing_users.remove(&chat.sender_name);
                 update_typing_label(&typing_label_for_loop, &m.typing_users);
                 if !chat.is_self && !chat_visible {
+                    let existing_valid = m
+                        .first_unread_chat_row
+                        .as_ref()
+                        .and_then(|wr| wr.upgrade())
+                        .is_some_and(|w| w.parent().is_some());
+                    if !existing_valid {
+                        let target_row = if m.unread_chat_count > 0 {
+                            chat_list.first_child().or(appended_row)
+                        } else {
+                            appended_row
+                        };
+                        m.first_unread_chat_row = target_row.map(|w| w.downgrade());
+                    }
                     m.unread_chat_count += 1;
                     if let Some(ref pw) = m.presenter_window {
                         pw.sync_control_states(&m);

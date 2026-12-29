@@ -266,6 +266,7 @@
   "breakouts.template_save": "Enregistrer",
   "breakouts.template_saved": "Modèle « {name} » enregistré",
   "breakouts.duration_label": "Durée (min) :",
+  "breakouts.duration_unlimited": "Illimitée",
   "breakouts.free_join": "Autoriser le choix de la salle",
   "breakouts.room_names_heading": "Noms des salles",
   "breakouts.rooms_label": "Salles :",
@@ -359,5 +360,10 @@
   "settings.rvm_progress": "Téléchargement de RVM… {pct}%",
   "settings.rvm_download_failed": "Échec du téléchargement : {err}",
   "settings.pinned_layout": "Vue préférée lors de l'épinglage",
-  "settings.pinned_layout_tooltip": "Choisit la disposition activée automatiquement lorsqu'un participant ou un partage d'écran est épinglé depuis la Galerie"
+  "settings.pinned_layout_tooltip": "Choisit la disposition activée automatiquement lorsqu'un participant ou un partage d'écran est épinglé depuis la Galerie",
+  "view.strip_left": "Vue : Bandeau gauche",
+  "view.opt_strip_left": "Bandeau gauche",
+  "view.enlarge_self": "Agrandir l'aperçu de soi",
+  "pip.enlarge_tooltip": "Agrandir l'aperçu de soi",
+  "pip.shrink_tooltip": "Réduire l'aperçu de soi"
 }

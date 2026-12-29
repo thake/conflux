@@ -241,7 +241,7 @@ impl Default for CreateBreakoutRoomsRequest {
     fn default() -> Self {
         Self {
             room_count: 2,
-            duration_minutes: 15,
+            duration_minutes: 0,
             free_join: true,
             record: false,
             room_names: Vec::new(),
