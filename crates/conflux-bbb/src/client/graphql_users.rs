@@ -315,7 +315,7 @@ pub(super) async fn handle_graphql_frame(
                     ),
                     (
                         "UserListSubscription",
-                        "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter raiseHand reactionEmoji voice { joined listenOnly deafened muted talking } cameras { streamId } } }",
+                        "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter pinned raiseHand reactionEmoji voice { joined listenOnly deafened muted talking floor } cameras { streamId } } }",
                         json!({}),
                     ),
                     (
@@ -443,6 +443,7 @@ pub(super) async fn handle_graphql_frame(
     if let Some(users) = data.get("user").and_then(Value::as_array) {
         let mut new_map = HashMap::new();
         let mut self_voice_joined_opt: Option<bool> = None;
+        let mut self_priv_opt: Option<(bool, bool)> = None;
         let current_self_uid = shared.read().await.self_user_id.clone();
         for u in users {
             let Some(uid) = u.get("userId").and_then(Value::as_str) else {
@@ -454,6 +455,12 @@ pub(super) async fn handle_graphql_frame(
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                 );
+                let pinned = u.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                let floor = u
+                    .pointer("/voice/floor")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self_priv_opt = Some((pinned, floor));
             }
             let name = u.get("name").and_then(Value::as_str).unwrap_or("Guest");
             let role_str = u.get("role").and_then(Value::as_str).unwrap_or("VIEWER");
@@ -524,6 +531,17 @@ pub(super) async fn handle_graphql_frame(
                 s.self_voice_joined = joined;
                 if joined {
                     s.voice_joined_notify.notify_waiters();
+                }
+            }
+            if let Some((pinned, floor)) = self_priv_opt {
+                let privileged = pinned || floor;
+                if s.self_camera_privileged != privileged {
+                    s.self_camera_privileged = privileged;
+                    events_to_send.push(BbbEvent::SelfCameraPrivilegeUpdated {
+                        privileged,
+                        pinned,
+                        floor,
+                    });
                 }
             }
             let self_uid = s.self_user_id.clone();

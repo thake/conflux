@@ -505,6 +505,13 @@ pub enum BbbEvent {
         is_moderator: bool,
         is_presenter: bool,
     },
+    /// Official BBB 3.0 `cameraQualityThresholds.privilegedStreams` signal:
+    /// true iff local user holds voice floor (`voice.floor`) or is pinned (`user.pinned`).
+    SelfCameraPrivilegeUpdated {
+        privileged: bool,
+        pinned: bool,
+        floor: bool,
+    },
     SelfForceMuted(bool),
     ServerInfo {
         version: BbbServerVersion,

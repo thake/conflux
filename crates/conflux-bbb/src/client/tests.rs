@@ -809,3 +809,123 @@ async fn bbb_voice_mute_distinguishes_no_audio_muted_and_talking() {
         "voice-joined unmuted user must not show muted"
     );
 }
+
+#[tokio::test]
+async fn self_camera_privilege_matches_official_bbb3_floor_or_pinned_not_presenter() {
+    let (events_tx, mut events_rx) = broadcast::channel(32);
+    let mut st = SharedBbbState::default();
+    st.self_user_id = Some("u_self".into());
+    let shared = Arc::new(RwLock::new(st));
+    let pending: PendingMutations = Arc::new(Mutex::new(HashMap::new()));
+    let http = Client::new();
+    let origin = "https://bbb.example.test";
+
+    let send_user = |presenter: bool, pinned: bool, floor: bool| {
+        json!({
+            "id": "sub-users",
+            "type": "next",
+            "payload": {
+                "data": {
+                    "user": [{
+                        "userId": "u_self",
+                        "name": "Self",
+                        "role": "MODERATOR",
+                        "presenter": presenter,
+                        "pinned": pinned,
+                        "raiseHand": false,
+                        "reactionEmoji": "none",
+                        "voice": { "joined": true, "listenOnly": false, "deafened": false, "muted": !floor, "talking": floor, "floor": floor },
+                        "cameras": [{ "streamId": "u_self_cam" }]
+                    }]
+                }
+            }
+        })
+    };
+
+    let mut out = Vec::new();
+    // 1. Presenter while muted & unpinned must NOT become camera-privileged.
+    handle_graphql_frame(
+        &send_user(true, false, false),
+        &events_tx,
+        &shared,
+        &pending,
+        &http,
+        origin,
+        &mut out,
+    )
+    .await;
+    assert!(!shared.read().await.self_camera_privileged);
+    while let Ok(ev) = events_rx.try_recv() {
+        assert!(
+            !matches!(ev, BbbEvent::SelfCameraPrivilegeUpdated { .. }),
+            "becoming presenter alone must not emit SelfCameraPrivilegeUpdated"
+        );
+    }
+
+    // 2. Voice floor grants camera privilege (official BBB 3.0 `e.floor || e?.pinned`).
+    handle_graphql_frame(
+        &send_user(true, false, true),
+        &events_tx,
+        &shared,
+        &pending,
+        &http,
+        origin,
+        &mut out,
+    )
+    .await;
+    assert!(shared.read().await.self_camera_privileged);
+    let mut saw_floor = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        if matches!(
+            ev,
+            BbbEvent::SelfCameraPrivilegeUpdated {
+                privileged: true,
+                pinned: false,
+                floor: true
+            }
+        ) {
+            saw_floor = true;
+        }
+    }
+    assert!(saw_floor);
+
+    // 3. Losing voice floor while moderator-pinned stays privileged (no duplicate toggle).
+    handle_graphql_frame(
+        &send_user(false, true, false),
+        &events_tx,
+        &shared,
+        &pending,
+        &http,
+        origin,
+        &mut out,
+    )
+    .await;
+    assert!(shared.read().await.self_camera_privileged);
+
+    // 4. Clearing both pinned and floor revokes camera privilege.
+    handle_graphql_frame(
+        &send_user(true, false, false),
+        &events_tx,
+        &shared,
+        &pending,
+        &http,
+        origin,
+        &mut out,
+    )
+    .await;
+    assert!(!shared.read().await.self_camera_privileged);
+    let mut saw_revoke = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        if matches!(
+            ev,
+            BbbEvent::SelfCameraPrivilegeUpdated {
+                privileged: false,
+                pinned: false,
+                floor: false
+            }
+        ) {
+            saw_revoke = true;
+        }
+    }
+    assert!(saw_revoke);
+}

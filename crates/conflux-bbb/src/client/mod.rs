@@ -98,6 +98,7 @@ struct SharedBbbState {
     camera_quality_policy: BbbCameraQualityPolicy,
     last_self_role: Option<(bool, bool)>,
     last_self_muted: Option<bool>,
+    self_camera_privileged: bool,
     self_voice_joined: bool,
     voice_joined_notify: Arc<tokio::sync::Notify>,
     last_app_rtt_ms: Option<f64>,
@@ -150,6 +151,7 @@ impl Default for SharedBbbState {
             camera_quality_policy: BbbCameraQualityPolicy::default(),
             last_self_role: None,
             last_self_muted: None,
+            self_camera_privileged: false,
             self_voice_joined: false,
             voice_joined_notify: Arc::new(tokio::sync::Notify::new()),
             last_app_rtt_ms: None,
@@ -212,6 +214,10 @@ impl BbbClient {
 
     pub async fn is_presenter(&self) -> bool {
         self.shared.read().await.is_presenter
+    }
+
+    pub async fn is_camera_privileged(&self) -> bool {
+        self.shared.read().await.self_camera_privileged
     }
 
     /// Returns cached active BBB 3.0 camera streams `(stream_id, user_id, user_name)` so

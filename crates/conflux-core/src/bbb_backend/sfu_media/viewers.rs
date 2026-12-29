@@ -153,7 +153,7 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
         let mut latest_streams: Vec<(String, String, String)> = Vec::new();
         let mut reconciler = CameraViewerReconciler::default();
         let mut cam_policy = bbb_client_view.camera_quality_policy().await;
-        let mut is_privileged = bbb_client_view.is_presenter().await;
+        let mut is_privileged = bbb_client_view.is_camera_privileged().await;
         let mut debouncer = CameraThresholdDebouncer::new(
             quality_for_cam_policy.external_cap_bps(),
             quality_for_cam_policy.external_max_height(),
@@ -210,7 +210,7 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                             warn!(skipped, "BBB 3.0 SFU remote-viewer event receiver lagged; re-hydrating state");
                             latest_streams = bbb_client_view.active_camera_streams().await;
                             cam_policy = bbb_client_view.camera_quality_policy().await;
-                            is_privileged = bbb_client_view.is_presenter().await;
+                            is_privileged = bbb_client_view.is_camera_privileged().await;
                             reconcile_cameras = true;
                             None
                         }
@@ -493,9 +493,9 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                         cam_policy = pol;
                         reconcile_cameras = true;
                     }
-                    BbbEvent::SelfRoleUpdated { is_presenter, .. } => {
-                        if is_privileged != is_presenter {
-                            is_privileged = is_presenter;
+                    BbbEvent::SelfCameraPrivilegeUpdated { privileged, .. } => {
+                        if is_privileged != privileged {
+                            is_privileged = privileged;
                             reconcile_cameras = true;
                         }
                     }

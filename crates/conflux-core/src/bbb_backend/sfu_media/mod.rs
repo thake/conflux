@@ -443,7 +443,7 @@ impl BbbBackend {
             let task = tokio::spawn(async move {
                 let mut bbb_events = bbb_events;
                 let mut cam_policy = bbb_client_view.camera_quality_policy().await;
-                let mut is_privileged = bbb_client_view.is_presenter().await;
+                let mut is_privileged = bbb_client_view.is_camera_privileged().await;
                 let mut active_count = bbb_client_view.active_camera_streams().await.len();
                 let mut debouncer = CameraThresholdDebouncer::new(
                     quality_for_cam_policy.external_cap_bps(),
@@ -491,9 +491,9 @@ impl BbbBackend {
                                 cam_policy = p;
                                 changed = true;
                             }
-                            Ok(BbbEvent::SelfRoleUpdated { is_presenter, .. }) => {
-                                if is_privileged != is_presenter {
-                                    is_privileged = is_presenter;
+                            Ok(BbbEvent::SelfCameraPrivilegeUpdated { privileged, .. }) => {
+                                if is_privileged != privileged {
+                                    is_privileged = privileged;
                                     changed = true;
                                 }
                             }
@@ -503,7 +503,7 @@ impl BbbBackend {
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
                                 active_count = bbb_client_view.active_camera_streams().await.len();
-                                is_privileged = bbb_client_view.is_presenter().await;
+                                is_privileged = bbb_client_view.is_camera_privileged().await;
                                 changed = true;
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
