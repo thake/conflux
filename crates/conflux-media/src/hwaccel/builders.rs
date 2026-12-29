@@ -512,6 +512,28 @@ pub(super) fn make_configured_encoder(
     })
 }
 
+/// Caps software video decoder worker threads so multi-tile galleries don't spawn 8+ idle
+/// threads per tile (e.g. 9×8 = 72 threads on a 3×3 grid), while keeping 4 threads for
+/// high-resolution QHD/4K remote screen shares.
+pub fn tune_software_video_decoder(built: &BuiltVideoDecoder, is_screenshare: bool) {
+    if built.is_hardware {
+        return;
+    }
+    let threads = if is_screenshare { 4u32 } else { 2u32 };
+    match built.element_name.as_str() {
+        "vp8dec" | "vp9dec" if has_prop(&built.element, "threads") => {
+            built.element.set_property("threads", threads);
+        }
+        "avdec_h264" | "avdec_vp8" | "avdec_vp9" if has_prop(&built.element, "max-threads") => {
+            built.element.set_property("max-threads", threads as i32);
+        }
+        "dav1ddec" if has_prop(&built.element, "n-threads") => {
+            built.element.set_property("n-threads", threads);
+        }
+        _ => {}
+    }
+}
+
 /// Builds the best available video decoder for `codec`, preferring verified GPU hardware
 /// acceleration when `allow_hw` is `true`, and falling back transparently to CPU decoders.
 pub fn build_video_decoder(codec: VideoCodec, allow_hw: bool) -> Result<BuiltVideoDecoder> {
@@ -550,13 +572,15 @@ pub fn build_video_decoder(codec: VideoCodec, allow_hw: bool) -> Result<BuiltVid
     };
     for &name in candidates {
         if let Ok(element) = gst::ElementFactory::make(name).build() {
-            return Ok(BuiltVideoDecoder {
+            let built = BuiltVideoDecoder {
                 element,
                 element_name: name.to_string(),
                 codec,
                 is_hardware: false,
                 parser_name,
-            });
+            };
+            tune_software_video_decoder(&built, false);
+            return Ok(built);
         }
     }
     Err(MediaError::MissingElement(candidates.join(" / ")))
@@ -618,6 +642,11 @@ mod tests {
         assert_eq!(sw_h264_dec.parser_name, Some("h264parse"));
 
         let sw_vp8_dec = build_video_decoder(VideoCodec::Vp8, false).expect("SW VP8 dec");
+        if sw_vp8_dec.element_name == "vp8dec" {
+            assert_eq!(sw_vp8_dec.element.property::<u32>("threads"), 2);
+            tune_software_video_decoder(&sw_vp8_dec, true);
+            assert_eq!(sw_vp8_dec.element.property::<u32>("threads"), 4);
+        }
         assert!(!sw_vp8_dec.is_hardware);
 
         // When hardware is detected, allow_hw=true must select the verified hardware elements

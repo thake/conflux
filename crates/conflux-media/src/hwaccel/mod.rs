@@ -8,7 +8,9 @@
 mod builders;
 mod probe;
 
-pub use builders::{build_video_decoder, build_video_encoder, tune_vpx_encoder};
+pub use builders::{
+    build_video_decoder, build_video_encoder, tune_software_video_decoder, tune_vpx_encoder,
+};
 use builders::{has_prop, make_configured_encoder};
 use probe::run_live_hardware_probe;
 

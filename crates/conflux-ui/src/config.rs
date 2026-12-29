@@ -96,7 +96,7 @@ impl Default for NotificationSettings {
     fn default() -> Self {
         Self {
             sound_enabled: true,
-            desktop_enabled: true,
+            desktop_enabled: false,
             only_when_unfocused: true,
             on_chat: true,
             on_participant_join_leave: true,

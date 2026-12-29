@@ -356,14 +356,15 @@ pub(super) fn handle_webrtc_media_ready(
                                         continue;
                                     }
                                 }
-                                match WebRtcVideoDecoderTile::start(&codec) {
+                                let is_ss = kind == WebRtcMediaKind::ScreenVideo
+                                    || sample.mid == "screenshare"
+                                    || sample
+                                        .label
+                                        .as_deref()
+                                        .is_some_and(|l| crate::state::is_screen_share_tile(0, l));
+                                match WebRtcVideoDecoderTile::start_with_mode(&codec, is_ss) {
                                     Ok(tile) => {
                                         slot_book.clear_failure(&sample.mid);
-                                        let is_ss = kind == WebRtcMediaKind::ScreenVideo
-                                            || sample.mid == "screenshare"
-                                            || sample.label.as_deref().is_some_and(|l| {
-                                                crate::state::is_screen_share_tile(0, l)
-                                            });
                                         let ssrc = slot_book.get_or_allocate(&sample.mid, is_ss);
                                         let label = RemoteVideoSlotBook::format_label(
                                             sample.label.as_deref(),

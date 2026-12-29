@@ -12,8 +12,12 @@ pub struct WebRtcVideoDecoderTile {
 
 impl WebRtcVideoDecoderTile {
     pub fn start(codec: &str) -> Result<Self> {
+        Self::start_with_mode(codec, false)
+    }
+
+    pub fn start_with_mode(codec: &str, is_screenshare: bool) -> Result<Self> {
         let prefer_hw = hwaccel::is_hw_accel_enabled();
-        match Self::start_with_hw(codec, prefer_hw) {
+        match Self::start_with_hw(codec, prefer_hw, is_screenshare) {
             Ok(tile) => Ok(tile),
             Err(hw_err) if prefer_hw => {
                 tracing::warn!(
@@ -21,13 +25,13 @@ impl WebRtcVideoDecoderTile {
                     %codec,
                     "WebRtcVideoDecoderTile hardware decoder start failed; falling back to CPU software decoder"
                 );
-                Self::start_with_hw(codec, false)
+                Self::start_with_hw(codec, false, is_screenshare)
             }
             Err(e) => Err(e),
         }
     }
 
-    fn start_with_hw(codec: &str, allow_hw: bool) -> Result<Self> {
+    fn start_with_hw(codec: &str, allow_hw: bool, is_screenshare: bool) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("conflux-webrtc-video-rx");
         let start_guard =
             crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-webrtc-video-rx");
@@ -52,6 +56,7 @@ impl WebRtcVideoDecoderTile {
             .map_err(|_| MediaError::Pipeline("video rx src is not AppSrc".into()))?;
         crate::pipeline::configure_live_appsrc(&src, 16, 4 * 1024 * 1024);
         let built_dec = hwaccel::build_video_decoder(parsed_codec, allow_hw)?;
+        hwaccel::tune_software_video_decoder(&built_dec, is_screenshare);
         let decoder_name = built_dec.element_name.clone();
         let is_hardware_decoder = built_dec.is_hardware;
         let dec_label = built_dec.display_label();

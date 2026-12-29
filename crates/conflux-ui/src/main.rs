@@ -53,7 +53,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = conflux_media::hwaccel::probe_capabilities();
     });
 
-    let rt = Arc::new(tokio::runtime::Runtime::new()?);
+    // Cap Tokio worker pool to 4 threads (sufficient for WebRTC/signaling async I/O without
+    // spawning 16+ idle worker threads across all logical CPUs on multi-core laptops).
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()?,
+    );
     let rt_for_activate = Arc::clone(&rt);
 
     #[cfg(any(debug_assertions, feature = "test-harness"))]

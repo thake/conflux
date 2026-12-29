@@ -267,3 +267,13 @@ fn redacts_access_code_percent_encoded_keys_and_nested_lync15_urls() {
         "nested secret leaked: {cleaned}"
     );
 }
+
+#[test]
+fn desktop_notifications_are_disabled_by_default() {
+    let n = NotificationSettings::default();
+    assert!(!n.desktop_enabled);
+    assert!(n.sound_enabled);
+    assert!(n.only_when_unfocused);
+    let parsed: UserSettings = serde_json::from_str("{}").expect("empty settings JSON parses");
+    assert!(!parsed.notifications.desktop_enabled);
+}
