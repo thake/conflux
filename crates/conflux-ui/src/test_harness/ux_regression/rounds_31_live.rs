@@ -392,4 +392,248 @@ pub(super) async fn run_rounds_31_live(
             ));
         }
     }
+
+    // R31.7: Dragging the strip Paned divider in Speaker (bottom), Top Strip, and Strip Right
+    // (SideBySide) enlarges strip tiles live in 16:9, reduces visible streams per page after the
+    // settle debounce (pausing newly off-page SFU streams), and restores capacity when dragged back.
+    if should_run("R31.7") {
+        *ran_cases += 1;
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::StateChanged(
+                ConferenceState::Connected,
+            )))
+            .await;
+        tick().await;
+        h.show_sidebar_check.set_active(false);
+        h.window.set_default_size(1280, 760);
+        tick().await;
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(256);
+        let mk_tex = || -> gdk::Paintable {
+            gdk::MemoryTexture::new(
+                2,
+                2,
+                gdk::MemoryFormat::R8g8b8a8,
+                &glib::Bytes::from(&[0u8; 16]),
+                8,
+            )
+            .upcast()
+        };
+        {
+            let mut m = h.media.borrow_mut();
+            m.webrtc_cmd_tx = Some(cmd_tx);
+            m.last_viewport_reports.clear();
+            m.pinned_ssrcs.clear();
+            m.stage_page = 0;
+            m.settings.max_videos_per_page = 9;
+            m.horizontal_strip_height = crate::stage::DEFAULT_HORIZONTAL_STRIP_HEIGHT;
+            m.right_strip_width = crate::stage::DEFAULT_RIGHT_STRIP_WIDTH;
+            m.remote_tiles = (1..=19)
+                .map(|i| crate::state::RemoteTileData {
+                    ssrc: 9700 + i as u32,
+                    mid: Some(format!("cam_{i}")),
+                    label: format!("Participant {i:02}"),
+                    paintable: mk_tex(),
+                })
+                .collect();
+        }
+
+        fn find_strip_paned(root: &gtk4::Widget) -> Option<gtk4::Paned> {
+            let mut stack = vec![root.clone()];
+            while let Some(w) = stack.pop() {
+                if let Ok(p) = w.clone().downcast::<gtk4::Paned>()
+                    && p.has_css_class("stage-strip-paned")
+                {
+                    return Some(p);
+                }
+                let mut child = w.first_child();
+                while let Some(c) = child {
+                    stack.push(c.clone());
+                    child = c.next_sibling();
+                }
+            }
+            None
+        }
+
+        fn count_video_tiles(root: &gtk4::Widget) -> usize {
+            let mut n = usize::from(root.has_css_class("video-tile"));
+            let mut c = root.first_child();
+            while let Some(child) = c {
+                n += count_video_tiles(&child);
+                c = child.next_sibling();
+            }
+            n
+        }
+
+        let wait_settle = || async {
+            glib::timeout_future(std::time::Duration::from_millis(280)).await;
+            tick().await;
+        };
+
+        let mut drag_errors = Vec::new();
+
+        // 1. Speaker (bottom strip): drag divider up -> enlarges strip & reduces visible streams,
+        //    then drag back down -> restores higher visible count.
+        {
+            let mut m = h.media.borrow_mut();
+            m.layout_mode = LayoutMode::Speaker;
+            m.stage_page = 0;
+            m.horizontal_strip_height = crate::stage::DEFAULT_HORIZONTAL_STRIP_HEIGHT;
+        }
+        rebuild_stage(
+            &h.stage_container,
+            &h.video_picture,
+            &h.local_preview_frame,
+            &h.media,
+            &h.layout_btn,
+        );
+        tick().await;
+        let sp_init_cap = h.media.borrow().last_stage_page_capacity;
+        let sp_init_tiles = count_video_tiles(h.stage_container.upcast_ref());
+        if let Some(paned) = find_strip_paned(h.stage_container.upcast_ref()) {
+            let total_h = paned.height();
+            while cmd_rx.try_recv().is_ok() {}
+            // Drag divider upward so bottom strip grows to ~290px
+            paned.set_position((total_h - 290).max(120));
+            tick().await;
+            let live_h = h.media.borrow().horizontal_strip_height;
+            wait_settle().await;
+            let sp_large_cap = h.media.borrow().last_stage_page_capacity;
+            let sp_large_tiles = count_video_tiles(h.stage_container.upcast_ref());
+            let mut paused_any = false;
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                if let conflux_core::WebRtcMediaCommand::SetRemoteVideoViewport {
+                    visible: false,
+                    ..
+                } = cmd
+                {
+                    paused_any = true;
+                }
+            }
+            // Drag back down toward default 124px on the rebuilt Paned
+            let sp_shrunk_ok =
+                if let Some(paned2) = find_strip_paned(h.stage_container.upcast_ref()) {
+                    let h2 = paned2.height();
+                    paned2.set_position((h2 - 124).max(120));
+                    wait_settle().await;
+                    let cap_after = h.media.borrow().last_stage_page_capacity;
+                    cap_after > sp_large_cap
+                } else {
+                    false
+                };
+            if live_h < 220
+                || sp_large_cap >= sp_init_cap
+                || sp_large_tiles >= sp_init_tiles
+                || !paused_any
+                || !sp_shrunk_ok
+            {
+                drag_errors.push(format!(
+                    "Speaker(total_h={total_h}, live_h={live_h}, cap={sp_init_cap}->{sp_large_cap}, tiles={sp_init_tiles}->{sp_large_tiles}, paused={paused_any}, shrunk_ok={sp_shrunk_ok})"
+                ));
+            }
+        } else {
+            drag_errors.push("Speaker(missing_stage_strip_paned)".into());
+        }
+
+        // 2. Top Strip: drag divider down -> enlarges top strip & reduces visible streams.
+        {
+            let mut m = h.media.borrow_mut();
+            m.layout_mode = LayoutMode::TopStrip;
+            m.stage_page = 0;
+            m.horizontal_strip_height = crate::stage::DEFAULT_HORIZONTAL_STRIP_HEIGHT;
+        }
+        rebuild_stage(
+            &h.stage_container,
+            &h.video_picture,
+            &h.local_preview_frame,
+            &h.media,
+            &h.layout_btn,
+        );
+        tick().await;
+        let top_init_cap = h.media.borrow().last_stage_page_capacity;
+        let top_init_tiles = count_video_tiles(h.stage_container.upcast_ref());
+        if let Some(paned) = find_strip_paned(h.stage_container.upcast_ref()) {
+            paned.set_position(290);
+            tick().await;
+            let live_h = h.media.borrow().horizontal_strip_height;
+            wait_settle().await;
+            let top_large_cap = h.media.borrow().last_stage_page_capacity;
+            let top_large_tiles = count_video_tiles(h.stage_container.upcast_ref());
+            if live_h < 220 || top_large_cap >= top_init_cap || top_large_tiles >= top_init_tiles {
+                drag_errors.push(format!(
+                    "TopStrip(live_h={live_h}, cap={top_init_cap}->{top_large_cap}, tiles={top_init_tiles}->{top_large_tiles})"
+                ));
+            }
+        } else {
+            drag_errors.push("TopStrip(missing_stage_strip_paned)".into());
+        }
+
+        // 3. Strip Right (SideBySide): drag divider left -> enlarges right strip & reduces visible
+        //    streams, then drag back right -> restores higher visible count.
+        {
+            let mut m = h.media.borrow_mut();
+            m.layout_mode = LayoutMode::SideBySide;
+            m.stage_page = 0;
+            m.right_strip_width = crate::stage::DEFAULT_RIGHT_STRIP_WIDTH;
+        }
+        rebuild_stage(
+            &h.stage_container,
+            &h.video_picture,
+            &h.local_preview_frame,
+            &h.media,
+            &h.layout_btn,
+        );
+        tick().await;
+        let right_init_cap = h.media.borrow().last_stage_page_capacity;
+        let right_init_tiles = count_video_tiles(h.stage_container.upcast_ref());
+        if let Some(paned) = find_strip_paned(h.stage_container.upcast_ref()) {
+            let total_w = paned.width();
+            paned.set_position((total_w - 420).max(160));
+            tick().await;
+            let live_w = h.media.borrow().right_strip_width;
+            wait_settle().await;
+            let right_large_cap = h.media.borrow().last_stage_page_capacity;
+            let right_large_tiles = count_video_tiles(h.stage_container.upcast_ref());
+            let right_shrunk_ok =
+                if let Some(paned2) = find_strip_paned(h.stage_container.upcast_ref()) {
+                    let w2 = paned2.width();
+                    paned2.set_position((w2 - 214).max(160));
+                    wait_settle().await;
+                    let cap_after = h.media.borrow().last_stage_page_capacity;
+                    cap_after > right_large_cap
+                } else {
+                    false
+                };
+            if live_w < 340
+                || right_large_cap >= right_init_cap
+                || right_large_tiles >= right_init_tiles
+                || !right_shrunk_ok
+            {
+                drag_errors.push(format!(
+                    "StripRight(total_w={total_w}, live_w={live_w}, cap={right_init_cap}->{right_large_cap}, tiles={right_init_tiles}->{right_large_tiles}, shrunk_ok={right_shrunk_ok})"
+                ));
+            }
+        } else {
+            drag_errors.push("StripRight(missing_stage_strip_paned)".into());
+        }
+
+        // Cleanup R31.7 state
+        {
+            let mut m = h.media.borrow_mut();
+            m.remote_tiles.clear();
+            m.pinned_ssrcs.clear();
+            m.stage_page = 0;
+            m.layout_mode = LayoutMode::Gallery;
+            m.horizontal_strip_height = crate::stage::DEFAULT_HORIZONTAL_STRIP_HEIGHT;
+            m.right_strip_width = crate::stage::DEFAULT_RIGHT_STRIP_WIDTH;
+        }
+        h.leave_btn.emit_clicked();
+        tick().await;
+
+        if !drag_errors.is_empty() {
+            failures.push(format!(
+                "R31.7: Draggable strip resize failed: {drag_errors:?}"
+            ));
+        }
+    }
 }
