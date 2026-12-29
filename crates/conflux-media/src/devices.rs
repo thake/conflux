@@ -101,6 +101,28 @@ pub fn reconcile_device_selection(
 
 fn extract_target(d: &gstreamer::Device) -> Option<String> {
     let props = d.properties()?;
+    // For Linux video cameras, prefer the direct V4L2 device path (e.g. `/dev/video4`) over
+    // PipeWire's numeric `object.serial`: targeted `pipewiresrc` can fail caps negotiation with
+    // `-22 (Invalid argument)` on DMABuf-first USB webcams (e.g. Logitech MX Brio) when downstream
+    // requests scaled RGBA/I420.
+    if d.device_class().contains("Video/Source") {
+        if let Ok(path) = props.get::<String>("api.v4l2.path")
+            && path.starts_with("/dev/video")
+        {
+            return Some(path);
+        }
+        if let Ok(path) = props.get::<String>("object.path")
+            && let Some(dev) = path.strip_prefix("v4l2:")
+            && dev.starts_with("/dev/video")
+        {
+            return Some(dev.to_string());
+        }
+        if let Ok(path) = props.get::<String>("device.path")
+            && path.starts_with("/dev/video")
+        {
+            return Some(path);
+        }
+    }
     if let Ok(serial) = props.get::<u64>("object.serial") {
         return Some(serial.to_string());
     }
@@ -128,10 +150,29 @@ fn extract_target(d: &gstreamer::Device) -> Option<String> {
     None
 }
 
+fn is_ir_only_camera(d: &gstreamer::Device) -> bool {
+    if !d.device_class().contains("Video/Source") {
+        return false;
+    }
+    let Some(caps) = d.caps() else {
+        return false;
+    };
+    if caps.is_empty() {
+        return false;
+    }
+    caps.iter().all(|s| {
+        let fmt = s.get::<&str>("format").ok().unwrap_or("");
+        let drm = s.get::<&str>("drm-format").ok().unwrap_or("").trim();
+        matches!(fmt, "GRAY8" | "GRAY16_LE" | "GRAY16_BE")
+            || (fmt == "DMA_DRM" && matches!(drm, "R8" | "R16"))
+    })
+}
+
 fn map_gst_devices(monitor: &gstreamer::DeviceMonitor) -> Vec<MediaDeviceInfo> {
     monitor
         .devices()
         .into_iter()
+        .filter(|d| !is_ir_only_camera(d))
         .map(|d| MediaDeviceInfo {
             display_name: d.display_name().to_string(),
             device_class: d.device_class().to_string(),

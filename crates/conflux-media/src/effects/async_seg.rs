@@ -38,8 +38,9 @@ pub(super) const DEFAULT_GPU_DEADLINE: Duration = Duration::from_millis(24);
 /// CPU fallback deadline (~20 ms leaves ~13 ms for CPU Guided Filter + blur/blend to hold 30 fps).
 pub(super) const DEFAULT_CPU_DEADLINE: Duration = Duration::from_millis(20);
 
-/// Input tensor layout resolved on the GPU worker thread for a given segmentation quality.
-pub(super) type GpuInputSpec = (SegmentationQuality, usize, usize, bool, bool);
+/// Input tensor layout resolved on the GPU worker thread for a given segmentation quality:
+/// `(effective_quality, mask_w, mask_h, is_nchw, is_f16, norm_neg1_1)`.
+pub(super) type GpuInputSpec = (SegmentationQuality, usize, usize, bool, bool, bool);
 
 pub(super) struct CpuSegResult {
     pub(super) mask: Vec<f32>,

@@ -294,6 +294,7 @@ pub fn make_camera_source(device: Option<&str>) -> Result<gst::Element> {
             if dev.starts_with("/dev/video") {
                 gst::ElementFactory::make("v4l2src")
                     .property("device", dev)
+                    .property("do-timestamp", true)
                     .build()
                     .map_err(|_| MediaError::MissingElement("v4l2src".into()))
             } else {

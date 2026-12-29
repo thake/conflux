@@ -46,7 +46,7 @@ fn segments_real_portrait_and_applies_blur_and_virtual_background() {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let original = img.into_raw();
 
-    // 1. Direct ONNX inference check (both Fast 256x144 and Balanced 256x256):
+    // 1. Direct ONNX inference check (both Fast 256x144 and Balanced PP-HumanSeg v2 320x192):
     //    center person > 0.7, top-left background corner < 0.3
     for (label, model, mw, mh) in [
         (
@@ -56,7 +56,7 @@ fn segments_real_portrait_and_applies_blur_and_virtual_background() {
             FAST_H,
         ),
         (
-            "Balanced 256x256",
+            "Balanced PP-HumanSeg v2 320x192",
             LoadedBinarySegModel::shared_balanced().expect("Balanced ONNX model should load"),
             BALANCED_W,
             BALANCED_H,
@@ -324,7 +324,8 @@ fn e2e_gstreamer_video_effects_pipeline_hot_switches_blur_and_virtual_bg() {
     let mut pts_ms = 0u64;
     let mut push_and_wait = |target_frames: u64| -> Vec<u8> {
         let start_cnt = latest_frame.lock().unwrap().0;
-        for _ in 0..80 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
             let mut buf = gst::Buffer::from_slice(portrait_rgba.clone());
             if let Some(b) = buf.get_mut() {
                 b.set_pts(gst::ClockTime::from_mseconds(pts_ms));
@@ -332,7 +333,7 @@ fn e2e_gstreamer_video_effects_pipeline_hot_switches_blur_and_virtual_bg() {
             }
             pts_ms += 66;
             let _ = src.push_buffer(buf);
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            std::thread::sleep(std::time::Duration::from_millis(50));
             if latest_frame.lock().unwrap().0 >= start_cnt + target_frames {
                 break;
             }

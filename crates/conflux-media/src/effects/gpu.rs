@@ -333,6 +333,7 @@ pub(super) struct GpuZeroCopyRequest<'a> {
     pub(super) raw_fgr_buf: Option<&'a wgpu::Buffer>,
     pub(super) raw_is_f16: bool,
     pub(super) raw_is_two_ch: bool,
+    pub(super) raw_is_planar_two_ch: bool,
     pub(super) apply_ema: bool,
     pub(super) refine_radius: u32,
     pub(super) lo: f32,
@@ -576,6 +577,7 @@ impl GpuEffectEngine {
         mask_h: usize,
         is_nchw: bool,
         is_f16: bool,
+        norm_neg1_1: bool,
         is_i420: bool,
         alloc_tensor: impl FnOnce(DatumType, [usize; 4]) -> Option<DeviceTensor>,
     ) -> Option<Tensor> {
@@ -641,7 +643,7 @@ impl GpuEffectEngine {
         }
 
         let (_, _, dev_tensor, ingest_bg) = bufs.ingest_slots[slot_idx].as_ref()?;
-        let flags = u32::from(is_f16) | (u32::from(is_nchw) << 4);
+        let flags = u32::from(is_f16) | (u32::from(is_nchw) << 4) | (u32::from(norm_neg1_1) << 5);
         let ip = IngestParams {
             width: width as u32,
             height: height as u32,
@@ -733,7 +735,8 @@ impl GpuEffectEngine {
             | (u32::from(req.raw_is_two_ch) << 1)
             | (u32::from(req.apply_ema) << 2)
             | (u32::from(has_prev) << 3)
-            | (u32::from(is_rvm_direct) << 5);
+            | (u32::from(is_rvm_direct) << 5)
+            | (u32::from(req.raw_is_planar_two_ch) << 6);
 
         let params = GpuParams {
             width: req.width as u32,

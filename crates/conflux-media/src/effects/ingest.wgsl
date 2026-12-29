@@ -6,7 +6,8 @@ struct IngestParams {
     height: u32,
     mask_w: u32,
     mask_h: u32,
-    /// Bit 0: output is F16 (else F32); Bit 4: output is NCHW (else NHWC).
+    /// Bit 0: output is F16 (else F32); Bit 4: output is NCHW (else NHWC);
+    /// Bit 5: normalize RGB to [-1, 1] (`c * 2 - 1`, for PP-HumanSeg v2) else [0, 1].
     flags: u32,
     _pad0: u32,
     _pad1: u32,
@@ -57,10 +58,15 @@ fn ingest_rgba(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let mx0 = px_pair << 1u;
     let mx1 = mx0 + 1u;
-    let c0 = sample_src_box(mx0, my);
-    let c1 = sample_src_box(mx1, my);
+    var c0 = sample_src_box(mx0, my);
+    var c1 = sample_src_box(mx1, my);
     let is_f16 = (params.flags & 1u) != 0u;
     let is_nchw = (params.flags & 16u) != 0u;
+    let norm_neg1_1 = (params.flags & 32u) != 0u;
+    if (norm_neg1_1) {
+        c0 = c0 * 2.0 - vec3<f32>(1.0);
+        c1 = c1 * 2.0 - vec3<f32>(1.0);
+    }
     let plane = params.mask_w * params.mask_h;
 
     if (is_nchw) {

@@ -399,7 +399,7 @@ impl BackgroundProcessor {
             .quality_override
             .unwrap_or_else(global_segmentation_quality);
         let worker = self.async_seg.get_or_insert_with(AsyncSegmenter::spawn);
-        let Some((eff_quality, mask_w, mask_h, is_nchw, is_f16)) =
+        let Some((eff_quality, mask_w, mask_h, is_nchw, is_f16, norm_neg1_1)) =
             worker.query_gpu_spec(requested_quality)
         else {
             return false;
@@ -425,6 +425,7 @@ impl BackgroundProcessor {
                 mask_h,
                 is_nchw,
                 is_f16,
+                norm_neg1_1,
                 is_i420,
                 |dt, shape| worker.alloc_ingest_tensor(dt, shape),
             ) else {
@@ -476,6 +477,7 @@ impl BackgroundProcessor {
             },
             raw_is_f16: gpu_out.is_f16,
             raw_is_two_ch: gpu_out.is_two_ch,
+            raw_is_planar_two_ch: gpu_out.is_planar_two_ch,
             apply_ema: !gpu_out.is_rvm && !is_stale,
             refine_radius,
             lo,

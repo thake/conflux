@@ -1,6 +1,6 @@
 //! 3-tier AI segmentation engine for webcam virtual backgrounds:
 //! - [`SegmentationQuality::Fast`]: bundled Apache-2.0 MediaPipe Selfie Segmentation Landscape (`256×144`, 444 KB).
-//! - [`SegmentationQuality::Balanced`]: bundled Apache-2.0 MediaPipe Selfie Segmentation General (`256×256`, 452 KB).
+//! - [`SegmentationQuality::Balanced`]: bundled Apache-2.0 PaddleSeg PP-HumanSeg v2 Lite (`320×192`, native widescreen).
 //! - [`SegmentationQuality::UltraRvm`]: optional user-downloaded Robust Video Matting MobileNetV3 (`512×288`,
 //!   14.3 MB, GPL-3.0, NEVER bundled in repo/binary; stored in `$XDG_CACHE_HOME/conflux/models/` with strict
 //!   SHA-256 verification and 4 recurrent ConvGRU temporal hidden states + foreground color decontamination).
@@ -23,12 +23,12 @@ use super::filters::downsample_rgba_to_rgb_f32;
 use super::rvm_download::rvm_model_path;
 
 const FAST_MODEL_BYTES: &[u8] = include_bytes!("../../assets/selfie_segmentation_landscape.onnx");
-const BALANCED_MODEL_BYTES: &[u8] = include_bytes!("../../assets/selfie_segmentation_256x256.onnx");
+const BALANCED_MODEL_BYTES: &[u8] = include_bytes!("../../assets/pp_humansegv2_lite_320x192.onnx");
 
 pub(super) const FAST_W: usize = 256;
 pub(super) const FAST_H: usize = 144;
-pub(super) const BALANCED_W: usize = 256;
-pub(super) const BALANCED_H: usize = 256;
+pub(super) const BALANCED_W: usize = 320;
+pub(super) const BALANCED_H: usize = 192;
 pub(super) const RVM_W: usize = 512;
 pub(super) const RVM_H: usize = 288;
 const RVM_DOWNSAMPLE_RATIO: f32 = 0.5;
@@ -36,12 +36,12 @@ const RVM_DOWNSAMPLE_RATIO: f32 = 0.5;
 /// User-selectable AI segmentation quality tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SegmentationQuality {
-    /// Bundled Apache-2.0 MediaPipe Landscape `256×144` (~3.5 ms GPU / ~15 ms CPU).
+    /// Bundled Apache-2.0 MediaPipe Landscape `256×144` (~5 ms GPU / ~15 ms CPU).
     Fast,
-    /// Bundled Apache-2.0 MediaPipe General `256×256` (~3.5 ms GPU / ~26 ms CPU, default).
+    /// Bundled Apache-2.0 PaddleSeg PP-HumanSeg v2 Lite `320×192` (~12 ms GPU, default).
     #[default]
     Balanced,
-    /// Optional user-downloaded RVM MobileNetV3 `512×288` (GPL-3.0, ~18 ms FP16 GPU / ~165 ms CPU).
+    /// Optional user-downloaded RVM MobileNetV3 `512×288` (GPL-3.0, ~22 ms FP16 GPU / ~165 ms CPU).
     UltraRvm,
 }
 
@@ -86,6 +86,7 @@ pub(super) struct GpuInferenceOutput {
     pub(super) is_rvm: bool,
     pub(super) is_f16: bool,
     pub(super) is_two_ch: bool,
+    pub(super) is_planar_two_ch: bool,
     _mask_tv: TValue,
     pub(super) mask_buf: wgpu::Buffer,
     _fgr_tv: Option<TValue>,
@@ -215,6 +216,8 @@ pub(super) struct LoadedBinarySegModel {
     bytes: &'static [u8],
     label: &'static str,
     is_nchw: bool,
+    norm_neg1_1: bool,
+    out_planar_2ch: bool,
     pub(super) model_w: usize,
     pub(super) model_h: usize,
     gpu_plan: OnceLock<Option<GpuPlan>>,
@@ -227,15 +230,22 @@ static SHARED_BALANCED_MODEL: OnceLock<Option<Arc<LoadedBinarySegModel>>> = Once
 impl LoadedBinarySegModel {
     pub(super) fn shared_fast() -> Option<Arc<Self>> {
         SHARED_FAST_MODEL
-            .get_or_init(
-                || match Self::new(FAST_MODEL_BYTES, FAST_W, FAST_H, "Fast 256x144") {
+            .get_or_init(|| {
+                match Self::new(
+                    FAST_MODEL_BYTES,
+                    FAST_W,
+                    FAST_H,
+                    false,
+                    false,
+                    "Fast 256x144",
+                ) {
                     Ok(m) => Some(Arc::new(m)),
                     Err(e) => {
                         warn!(error = %e, "Failed to load Fast 256x144 segmentation model");
                         None
                     }
-                },
-            )
+                }
+            })
             .clone()
     }
 
@@ -246,11 +256,13 @@ impl LoadedBinarySegModel {
                     BALANCED_MODEL_BYTES,
                     BALANCED_W,
                     BALANCED_H,
-                    "Balanced 256x256",
+                    true,
+                    true,
+                    "Balanced PP-HumanSeg v2 320x192",
                 ) {
                     Ok(m) => Some(Arc::new(m)),
                     Err(e) => {
-                        warn!(error = %e, "Failed to load Balanced 256x256 segmentation model");
+                        warn!(error = %e, "Failed to load Balanced PP-HumanSeg v2 320x192 segmentation model");
                         None
                     }
                 }
@@ -262,6 +274,8 @@ impl LoadedBinarySegModel {
         bytes: &'static [u8],
         model_w: usize,
         model_h: usize,
+        norm_neg1_1: bool,
+        out_planar_2ch: bool,
         label: &'static str,
     ) -> Result<Self, String> {
         let (_typed, is_nchw) = Self::parse_typed(bytes, model_w, model_h)?;
@@ -272,6 +286,8 @@ impl LoadedBinarySegModel {
             bytes,
             label,
             is_nchw,
+            norm_neg1_1,
+            out_planar_2ch,
             model_w,
             model_h,
             gpu_plan: OnceLock::new(),
@@ -343,12 +359,12 @@ impl LoadedBinarySegModel {
             .as_ref()
     }
 
-    /// Resolves `(effective_quality, mask_w, mask_h, is_nchw, is_f16)` for GPU ingest before
-    /// submitting a `DeviceTensor` to the async segmentation worker. Falls back from `UltraRvm`
-    /// to `Balanced` if RVM is not installed.
+    /// Resolves `(effective_quality, mask_w, mask_h, is_nchw, is_f16, norm_neg1_1)` for GPU ingest
+    /// before submitting a `DeviceTensor` to the async segmentation worker. Falls back from
+    /// `UltraRvm` to `Balanced` if RVM is not installed.
     pub(super) fn gpu_input_spec(
         requested: SegmentationQuality,
-    ) -> Option<(SegmentationQuality, usize, usize, bool, bool)> {
+    ) -> Option<(SegmentationQuality, usize, usize, bool, bool, bool)> {
         match requested {
             SegmentationQuality::UltraRvm => {
                 if let Some(m) = LoadedRvmModel::shared()
@@ -360,6 +376,7 @@ impl LoadedBinarySegModel {
                         RVM_H,
                         true,
                         gpu.is_f16,
+                        false,
                     ));
                 }
                 let bal = Self::shared_balanced()?;
@@ -370,6 +387,7 @@ impl LoadedBinarySegModel {
                     bal.model_h,
                     bal.is_nchw,
                     gpu.is_f16,
+                    bal.norm_neg1_1,
                 ))
             }
             SegmentationQuality::Balanced => {
@@ -381,6 +399,7 @@ impl LoadedBinarySegModel {
                     bal.model_h,
                     bal.is_nchw,
                     gpu.is_f16,
+                    bal.norm_neg1_1,
                 ))
             }
             SegmentationQuality::Fast => {
@@ -392,6 +411,7 @@ impl LoadedBinarySegModel {
                     fast.model_h,
                     fast.is_nchw,
                     gpu.is_f16,
+                    fast.norm_neg1_1,
                 ))
             }
         }
@@ -422,6 +442,7 @@ impl LoadedBinarySegModel {
             is_rvm: false,
             is_f16,
             is_two_ch,
+            is_planar_two_ch: self.out_planar_2ch,
             _mask_tv: mask_tv,
             mask_buf,
             _fgr_tv: None,
@@ -446,6 +467,11 @@ impl LoadedBinarySegModel {
             return (false, false);
         }
         downsample_rgba_to_rgb_f32(rgba, width, height, mw, mh, self.is_nchw, input);
+        if self.norm_neg1_1 {
+            for v in &mut input[..3 * plane] {
+                *v = *v * 2.0 - 1.0;
+            }
+        }
         mask_out.resize(plane, 0.0);
 
         let shape: &[usize] = if self.is_nchw {
@@ -467,13 +493,18 @@ impl LoadedBinarySegModel {
             return (false, false);
         };
         (
-            extract_binary_mask_tensor(out_tensor, plane, mask_out),
+            extract_binary_mask_tensor(out_tensor, plane, self.out_planar_2ch, mask_out),
             false,
         )
     }
 }
 
-fn extract_binary_mask_tensor(out_tensor: &TValue, plane: usize, mask_out: &mut [f32]) -> bool {
+fn extract_binary_mask_tensor(
+    out_tensor: &TValue,
+    plane: usize,
+    planar_two_ch: bool,
+    mask_out: &mut [f32],
+) -> bool {
     if out_tensor.datum_type() == f16::datum_type() {
         let Ok(view) = out_tensor.to_plain_array_view::<f16>() else {
             return false;
@@ -481,7 +512,9 @@ fn extract_binary_mask_tensor(out_tensor: &TValue, plane: usize, mask_out: &mut 
         let Some(slice) = view.as_slice() else {
             return false;
         };
-        return write_mask_from_iter(slice.len(), plane, mask_out, |i| slice[i].to_f32());
+        return write_mask_from_iter(slice.len(), plane, planar_two_ch, mask_out, |i| {
+            slice[i].to_f32()
+        });
     }
     let Ok(view) = out_tensor.to_plain_array_view::<f32>() else {
         return false;
@@ -489,12 +522,13 @@ fn extract_binary_mask_tensor(out_tensor: &TValue, plane: usize, mask_out: &mut 
     let Some(slice) = view.as_slice() else {
         return false;
     };
-    write_mask_from_iter(slice.len(), plane, mask_out, |i| slice[i])
+    write_mask_from_iter(slice.len(), plane, planar_two_ch, mask_out, |i| slice[i])
 }
 
 fn write_mask_from_iter(
     len: usize,
     plane: usize,
+    planar_two_ch: bool,
     mask_out: &mut [f32],
     get: impl Fn(usize) -> f32,
 ) -> bool {
@@ -505,8 +539,11 @@ fn write_mask_from_iter(
         true
     } else if len == plane * 2 {
         for (i, dst) in mask_out.iter_mut().enumerate().take(plane) {
-            let bg = get(i * 2);
-            let fg = get(i * 2 + 1);
+            let (bg, fg) = if planar_two_ch {
+                (get(i), get(plane + i))
+            } else {
+                (get(i * 2), get(i * 2 + 1))
+            };
             let prob = if (0.0..=1.0).contains(&fg) && (bg + fg - 1.0).abs() < 0.05 {
                 fg
             } else {
@@ -763,6 +800,7 @@ impl RvmSession {
             is_rvm: true,
             is_f16,
             is_two_ch: false,
+            is_planar_two_ch: false,
             _mask_tv: pha_tv,
             mask_buf,
             _fgr_tv: fgr_tv_opt,

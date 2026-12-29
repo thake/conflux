@@ -22,7 +22,8 @@ struct Params {
     blur_h: u32,
     /// Bit 0: raw mask/fgr (or ingest) is F16 (else F32); Bit 1: raw mask is 2-ch [bg, fg];
     /// Bit 2: apply temporal EMA; Bit 3: EMA has valid prev frame; Bit 4: ingest is NCHW (else NHWC);
-    /// Bit 5: RVM direct-mask mode (sample raw_model_mask directly in blur/composite, skipping ema & refine).
+    /// Bit 5: RVM direct-mask mode (sample raw_model_mask directly in blur/composite, skipping ema & refine);
+    /// Bit 6: 2-ch mask is planar NCHW `[1, 2, H, W]` (else interleaved NHWC `[1, H, W, 2]`).
     flags: u32,
     _pad0: u32,
     _pad1: u32,
@@ -111,11 +112,17 @@ fn ema_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
     let is_two_ch = (params.flags & 2u) != 0u;
     let do_ema = (params.flags & 4u) != 0u;
     let has_prev = (params.flags & 8u) != 0u;
+    let is_planar_two_ch = (params.flags & 64u) != 0u;
 
     var prob = 0.0;
     if (is_two_ch) {
-        let bg = read_raw_mask(idx * 2u, is_f16);
-        let fg = read_raw_mask(idx * 2u + 1u, is_f16);
+        let plane = params.mask_w * params.mask_h;
+        let bg = select(read_raw_mask(idx * 2u, is_f16), read_raw_mask(idx, is_f16), is_planar_two_ch);
+        let fg = select(
+            read_raw_mask(idx * 2u + 1u, is_f16),
+            read_raw_mask(plane + idx, is_f16),
+            is_planar_two_ch,
+        );
         if (fg >= 0.0 && fg <= 1.0 && abs(bg + fg - 1.0) < 0.05) {
             prob = fg;
         } else {

@@ -1,7 +1,7 @@
 //! Settings -> Background UI for:
 //! - Animated built-in background presets (`Ambient Aurora`, `Soft Daylight Motion`)
 //! - Custom looping video background selector (`.mp4` / `.webm` / `.mov` / `.mkv`)
-//! - 3-tier AI segmentation engine selector (`Fast 256×144`, `Balanced 256×256`,
+//! - 3-tier AI segmentation engine selector (`Fast 256×144`, `Balanced 320×192`,
 //!   and optional user-downloaded `Ultra — RVM Matting` with explicit GPL-3.0 notice,
 //!   SHA-256 checksum verification, progress indicator, and Delete button)
 //! - Active Vulkan GPU vs CPU compute status indicator.
