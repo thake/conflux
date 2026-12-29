@@ -2,9 +2,9 @@
 use crate::error::MediaError;
 use crate::error::Result;
 #[cfg(target_os = "linux")]
-use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+use ashpd::desktop::PersistMode;
 #[cfg(target_os = "linux")]
-use ashpd::desktop::{PersistMode, Session as PortalSession};
+use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd};
 use tracing::info;
@@ -18,14 +18,15 @@ use tracing::info;
 pub struct ScreenCastSession {
     #[cfg(target_os = "linux")]
     pub pipewire_fd: OwnedFd,
-    /// Keeps the `xdg-desktop-portal` ScreenCast session alive for the entire share duration
-    /// (dropping the portal session causes compositors to tear down the PipeWire stream).
+    /// Signals the background `xdg-desktop-portal` session owner task to call `session.close()`
+    /// when this [`ScreenCastSession`] is dropped (works cleanly from any thread, including the
+    /// GTK4 main thread).
     #[cfg(target_os = "linux")]
-    portal_session: Option<PortalSession<Screencast>>,
-    /// Captured Tokio runtime handle so `Drop` on the GTK4 `glib` main thread (where
-    /// `Handle::try_current()` is absent) still closes the portal session cleanly.
-    #[cfg(target_os = "linux")]
-    rt_handle: Option<tokio::runtime::Handle>,
+    portal_stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Fires when the compositor / desktop portal externally closes the ScreenCast session
+    /// (e.g., clicking "Stop" in GNOME Shell's top-bar orange sharing indicator), which often
+    /// halts PipeWire buffers without emitting a GStreamer EOS.
+    portal_closed_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     pub node_id: u32,
     pub width: u16,
     pub height: u16,
@@ -41,21 +42,19 @@ pub struct ScreenCastSession {
 #[cfg(target_os = "linux")]
 impl Drop for ScreenCastSession {
     fn drop(&mut self) {
-        if let Some(session) = self.portal_session.take() {
-            let handle = self
-                .rt_handle
-                .take()
-                .or_else(|| tokio::runtime::Handle::try_current().ok());
-            if let Some(h) = handle {
-                h.spawn(async move {
-                    let _ = session.close().await;
-                });
-            }
+        if let Some(tx) = self.portal_stop_tx.take() {
+            let _ = tx.send(());
         }
     }
 }
 
 impl ScreenCastSession {
+    /// Takes the one-shot notification channel that resolves if the compositor / desktop portal
+    /// externally terminates the active ScreenCast session (e.g. GNOME top-bar Stop button).
+    pub fn take_closed_receiver(&mut self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        self.portal_closed_rx.take()
+    }
+
     pub fn raw_fd(&self) -> i32 {
         #[cfg(target_os = "linux")]
         {
@@ -94,8 +93,8 @@ impl ScreenCastSession {
             let file = std::fs::File::open("/dev/null").ok()?;
             Some(Self {
                 pipewire_fd: OwnedFd::from(file),
-                portal_session: None,
-                rt_handle: None,
+                portal_stop_tx: None,
+                portal_closed_rx: None,
                 node_id: 0,
                 width,
                 height,
@@ -107,6 +106,7 @@ impl ScreenCastSession {
         #[cfg(not(target_os = "linux"))]
         {
             Some(Self {
+                portal_closed_rx: None,
                 node_id: 0,
                 width,
                 height,
@@ -206,6 +206,29 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
         }
     };
 
+    let (closed_tx, portal_closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let (portal_stop_tx, portal_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let closed_stream = session.receive_closed().await.ok();
+        tokio::select! {
+            _ = portal_stop_rx => {
+                let _ = session.close().await;
+            }
+            _ = async {
+                if let Some(mut stream) = closed_stream {
+                    use futures_util::StreamExt;
+                    if stream.next().await.is_some() {
+                        return;
+                    }
+                }
+                std::future::pending::<()>().await;
+            } => {
+                info!("xdg-desktop-portal ScreenCast session closed externally by compositor");
+                let _ = closed_tx.send(());
+            }
+        }
+    });
+
     info!(
         node_id,
         width,
@@ -217,8 +240,8 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
     );
     Ok(ScreenCastSession {
         pipewire_fd,
-        portal_session: Some(session),
-        rt_handle: tokio::runtime::Handle::try_current().ok(),
+        portal_stop_tx: Some(portal_stop_tx),
+        portal_closed_rx: Some(portal_closed_rx),
         node_id,
         width,
         height,
@@ -237,6 +260,7 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
         height, "Native desktop screen capture session initialized"
     );
     Ok(ScreenCastSession {
+        portal_closed_rx: None,
         node_id: 0,
         width,
         height,

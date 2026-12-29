@@ -122,12 +122,46 @@ pub fn effective_video_codec_policy_override() -> Option<WebRtcVideoCodecPolicy>
     }
 }
 
+/// Best-effort enlargement of UDP `SO_SNDBUF` / `SO_RCVBUF` to 2 MiB so multi-packet QHD/HD
+/// screen-share keyframes (~100–250 KB) never overflow Linux's default 212 KiB UDP socket buffer
+/// and trigger loopback/LAN packet drops + RTCP PLI storms.
+#[cfg(unix)]
+fn enlarge_udp_socket_buffers(socket: &UdpSocket) {
+    use std::os::fd::AsRawFd;
+    let fd = socket.as_raw_fd();
+    let buf_bytes: libc::c_int = 2 * 1024 * 1024;
+    let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `fd` is a live open UDP socket descriptor owned by `socket`, and `buf_bytes` is a
+    // valid aligned `c_int` matching `len`. Failures are intentionally ignored (kernel caps to
+    // `net.core.{w,r}mem_max`).
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const buf_bytes).cast(),
+            len,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw const buf_bytes).cast(),
+            len,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn enlarge_udp_socket_buffers(_socket: &UdpSocket) {}
+
 impl WebRtcPeer {
     /// Creates an offering WebRTC peer and generates its initial SDP offer.
     pub async fn new_offerer(cfg: WebRtcSessionConfig) -> Result<(Self, String)> {
         let socket = UdpSocket::bind(cfg.bind_addr)
             .await
             .map_err(|e| MediaError::Pipeline(format!("WebRTC UDP bind failed: {e}")))?;
+        enlarge_udp_socket_buffers(&socket);
         let raw_local = socket
             .local_addr()
             .map_err(|e| MediaError::Pipeline(format!("WebRTC local_addr failed: {e}")))?;
@@ -409,6 +443,7 @@ impl WebRtcPeer {
         let socket = UdpSocket::bind(bind_addr)
             .await
             .map_err(|e| MediaError::Pipeline(format!("WebRTC UDP bind failed: {e}")))?;
+        enlarge_udp_socket_buffers(&socket);
         let raw_local = socket
             .local_addr()
             .map_err(|e| MediaError::Pipeline(format!("WebRTC local_addr failed: {e}")))?;

@@ -23,7 +23,10 @@ pub(crate) fn scale_screenshare_dimensions(src_w: u32, src_h: u32) -> (i32, i32)
 }
 
 #[allow(unused_variables)]
-pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::ScreenCastSession) {
+pub(super) fn handle_screencast_ready(
+    ctx: &Rc<AppContext>,
+    mut sc: conflux_media::ScreenCastSession,
+) {
     let active_backend_for_loop = Arc::clone(&ctx.active_backend);
     let as_offer_for_media = Arc::clone(&ctx.app_sharing_offer);
     let cam_btn_for_media = ctx.meeting.cam_btn.clone();
@@ -57,6 +60,22 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
     if stack.visible_child_name().as_deref() != Some("meeting") || !ctx.can_screenshare.get() {
         drop(sc);
         return;
+    }
+    // Watch xdg-desktop-portal `Session.Closed` (e.g., GNOME top-bar orange "Stop" button),
+    // which can halt PipeWire frames without emitting a GStreamer EOS.
+    if let Some(portal_closed_rx) = sc.take_closed_receiver() {
+        let end_tx = tx_for_media.clone();
+        let end_gen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
+        rt_for_media.spawn(async move {
+            if portal_closed_rx.await.is_ok() {
+                let _ = end_tx
+                    .send(UiMsg::SessionScoped {
+                        session_gen: end_gen,
+                        msg: Box::new(UiMsg::ScreenCastEndedExternally),
+                    })
+                    .await;
+            }
+        });
     }
     let node_id = sc.node_id;
     let fd = sc.raw_fd();

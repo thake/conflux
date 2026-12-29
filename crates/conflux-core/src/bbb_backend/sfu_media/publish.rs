@@ -627,7 +627,11 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                 caller_name: &user_id,
                                 has_audio: try_audio,
                                 content_type: "screenshare",
-                                bitrate: 1500,
+                                bitrate: if width > 1920 || height > 1080 {
+                                    2500
+                                } else {
+                                    1800
+                                },
                                 width,
                                 height,
                             };
