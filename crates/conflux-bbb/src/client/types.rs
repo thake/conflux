@@ -545,3 +545,130 @@ impl std::fmt::Debug for BbbProbeInfo {
 }
 
 pub(super) type PendingMutations = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>;
+
+pub(super) struct SharedBbbState {
+    pub(super) origin: String,
+    pub(super) client_session_uuid: String,
+    pub(super) self_user_id: Option<String>,
+    pub(super) self_display_name: Option<String>,
+    pub(super) is_moderator: bool,
+    pub(super) is_presenter: bool,
+    pub(super) meeting_id: Option<String>,
+    pub(super) voice_conf: Option<String>,
+    pub(super) join_sent: bool,
+    pub(super) in_meeting_subscribed: bool,
+    pub(super) livekit_v4_sub_id: Option<String>,
+    pub(super) livekit_v3_fallback_sent: bool,
+    pub(super) user_list_sub_id: Option<String>,
+    pub(super) user_list_no_deafened_sent: bool,
+    pub(super) user_current_state_sub_id: Option<String>,
+    pub(super) user_current_no_deafened_sent: bool,
+    pub(super) session_token: Option<String>,
+    pub(super) ws_cookie: Option<String>,
+    pub(super) ws_sfu_url: Option<String>,
+    pub(super) ws_livekit_url: Option<String>,
+    pub(super) livekit_token: Option<String>,
+    pub(super) livekit_room_name: Option<String>,
+    pub(super) server_version: BbbServerVersion,
+    pub(super) media_bridges: BbbMediaBridges,
+    pub(super) state: Option<BbbState>,
+    pub(super) breakout_rooms: Vec<BbbBreakoutRoom>,
+    pub(super) breakout_duration_secs: Option<u32>,
+    pub(super) breakout_started_at: Option<Timestamp>,
+    pub(super) breakout_free_join: Option<bool>,
+    pub(super) active_breakout_id: Option<String>,
+    pub(super) current_slide: Option<BbbPresentationSlide>,
+    pub(super) slide_fetch_task: Option<tokio::task::JoinHandle<()>>,
+    pub(super) participants: HashMap<String, BbbParticipant>,
+    pub(super) roster_initialized: bool,
+    pub(super) joined_at: Timestamp,
+    pub(super) active_cameras: Vec<(String, String, String)>,
+    pub(super) camera_quality_policy: BbbCameraQualityPolicy,
+    pub(super) last_self_role: Option<(bool, bool)>,
+    pub(super) last_self_muted: Option<bool>,
+    pub(super) self_camera_privileged: bool,
+    pub(super) self_voice_joined: bool,
+    pub(super) voice_joined_notify: Arc<tokio::sync::Notify>,
+    pub(super) last_app_rtt_ms: Option<f64>,
+    pub(super) pending_chat_last_seen: Option<(String, String)>,
+    pub(super) seen_chat_ids: BoundedSeenSet,
+    pub(super) seen_reaction_events: BoundedSeenSet,
+    pub(super) reactions_stream_active: bool,
+    pub(super) private_chats_by_user: HashMap<String, String>,
+    pub(super) private_chat_peers: HashMap<String, (String, String)>,
+    pub(super) active_typers: HashMap<String, String>,
+    pub(super) active_screenshare_stream: Option<String>,
+    pub(super) screenshare_has_audio: bool,
+}
+
+impl Default for SharedBbbState {
+    fn default() -> Self {
+        Self {
+            origin: String::new(),
+            client_session_uuid: String::new(),
+            self_user_id: None,
+            self_display_name: None,
+            is_moderator: false,
+            is_presenter: false,
+            meeting_id: None,
+            voice_conf: None,
+            join_sent: false,
+            in_meeting_subscribed: false,
+            livekit_v4_sub_id: None,
+            livekit_v3_fallback_sent: false,
+            user_list_sub_id: None,
+            user_list_no_deafened_sent: false,
+            user_current_state_sub_id: None,
+            user_current_no_deafened_sent: false,
+            session_token: None,
+            ws_cookie: None,
+            ws_sfu_url: None,
+            ws_livekit_url: None,
+            livekit_token: None,
+            livekit_room_name: None,
+            server_version: BbbServerVersion::default(),
+            media_bridges: BbbMediaBridges::default(),
+            state: None,
+            breakout_rooms: Vec::new(),
+            breakout_duration_secs: None,
+            breakout_started_at: None,
+            breakout_free_join: None,
+            active_breakout_id: None,
+            current_slide: None,
+            slide_fetch_task: None,
+            participants: HashMap::new(),
+            roster_initialized: false,
+            joined_at: Timestamp::now(),
+            active_cameras: Vec::new(),
+            camera_quality_policy: BbbCameraQualityPolicy::default(),
+            last_self_role: None,
+            last_self_muted: None,
+            self_camera_privileged: false,
+            self_voice_joined: false,
+            voice_joined_notify: Arc::new(tokio::sync::Notify::new()),
+            last_app_rtt_ms: None,
+            pending_chat_last_seen: None,
+            seen_chat_ids: BoundedSeenSet::new(MAX_SEEN_CHAT_IDS),
+            seen_reaction_events: BoundedSeenSet::new(128),
+            reactions_stream_active: false,
+            private_chats_by_user: HashMap::new(),
+            private_chat_peers: HashMap::new(),
+            active_typers: HashMap::new(),
+            active_screenshare_stream: None,
+            screenshare_has_audio: false,
+        }
+    }
+}
+
+impl Drop for SharedBbbState {
+    fn drop(&mut self) {
+        if let Some(h) = self.slide_fetch_task.take() {
+            h.abort();
+        }
+        if let Some(sl) = self.current_slide.take()
+            && let Some(bytes) = sl.image_bytes
+        {
+            bytes.clear();
+        }
+    }
+}

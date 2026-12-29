@@ -100,6 +100,47 @@ pub(crate) fn compute_remote_tile_viewports_with_strip_and_self(
     right_strip_w: i32,
     tiles: &[(u32, Option<&str>)],
 ) -> Vec<(String, u32, u32, bool, u32)> {
+    let detailed: Vec<(u32, Option<&str>, bool)> = tiles
+        .iter()
+        .map(|&(ssrc, mid)| (ssrc, mid, screen_share_ssrc == Some(ssrc)))
+        .collect();
+    compute_remote_tile_viewports_detailed(
+        mode,
+        stage_w,
+        stage_h,
+        scale_factor,
+        rdp_inline,
+        dock_self,
+        pinned,
+        active_speaker_ssrc,
+        main_window_hidden,
+        presenter_strip_indices,
+        stage_page,
+        max_videos_per_page,
+        horizontal_strip_h,
+        right_strip_w,
+        &detailed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_remote_tile_viewports_detailed(
+    mode: LayoutMode,
+    stage_w: u32,
+    stage_h: u32,
+    scale_factor: u32,
+    rdp_inline: bool,
+    dock_self: bool,
+    pinned: &[u32],
+    active_speaker_ssrc: Option<u32>,
+    main_window_hidden: bool,
+    presenter_strip_indices: &[usize],
+    stage_page: usize,
+    max_videos_per_page: usize,
+    horizontal_strip_h: i32,
+    right_strip_w: i32,
+    tiles: &[(u32, Option<&str>, bool)],
+) -> Vec<(String, u32, u32, bool, u32)> {
     let scale = scale_factor.max(1);
     let phys = |v: u32| v.saturating_mul(scale);
     let sw = stage_w.max(320);
@@ -111,7 +152,7 @@ pub(crate) fn compute_remote_tile_viewports_with_strip_and_self(
     // tiles should remain subscribed (preventing >16-camera SFU floods & decoder thrashing).
     if main_window_hidden {
         let mut out = Vec::with_capacity(tiles.len());
-        for (idx, &(_, mid_opt)) in tiles.iter().enumerate() {
+        for (idx, &(_, mid_opt, _)) in tiles.iter().enumerate() {
             let Some(mid) = mid_opt else {
                 continue;
             };
@@ -126,9 +167,9 @@ pub(crate) fn compute_remote_tile_viewports_with_strip_and_self(
 
     let tile_inputs: Vec<super::layout::StageTileInput> = tiles
         .iter()
-        .map(|&(ssrc, _)| super::layout::StageTileInput {
+        .map(|&(ssrc, _, is_screenshare)| super::layout::StageTileInput {
             ssrc,
-            is_screenshare: screen_share_ssrc == Some(ssrc),
+            is_screenshare,
             is_speaking: active_speaker_ssrc == Some(ssrc),
         })
         .collect();
@@ -160,10 +201,14 @@ pub(crate) fn compute_remote_tile_viewports_with_strip_and_self(
             let rows: u32 = (visible_count as u32).div_ceil(cols).max(1);
             let cell_w = phys((sw / cols).max(160));
             let cell_h = phys((sh / rows).max(120));
-            for (idx, &(ssrc, mid_opt)) in tiles.iter().enumerate() {
+            for (idx, &(ssrc, mid_opt, is_ss)) in tiles.iter().enumerate() {
                 if let Some(mid) = mid_opt {
                     if visible_set.contains(&idx) {
-                        let prio = if pinned.contains(&ssrc) { 1 } else { 2 };
+                        let prio = if is_ss || pinned.contains(&ssrc) {
+                            1
+                        } else {
+                            2
+                        };
                         out.push((mid.to_string(), cell_w, cell_h, true, prio));
                     } else if presenter_set.contains(&idx) {
                         out.push((mid.to_string(), phys(196), phys(114), true, 2));
@@ -180,7 +225,8 @@ pub(crate) fn compute_remote_tile_viewports_with_strip_and_self(
         | LayoutMode::Focus => {
             let visible_strip_set: std::collections::HashSet<usize> =
                 plan.visible_strip_indices.iter().copied().collect();
-            let has_strip = mode != LayoutMode::Focus && !plan.all_strip_indices.is_empty();
+            let has_strip =
+                mode != LayoutMode::Focus && (!plan.all_strip_indices.is_empty() || dock_self);
             let spot_n = (plan.spotlight_indices.len() + usize::from(rdp_inline)).max(1);
             let (h_tile_w, h_tile_h) =
                 super::paging::horizontal_strip_tile_size(horizontal_strip_h);
@@ -209,7 +255,7 @@ pub(crate) fn compute_remote_tile_viewports_with_strip_and_self(
                 } else {
                     (h_tile_w as u32, h_tile_h as u32)
                 };
-            for (idx, &(_, mid_opt)) in tiles.iter().enumerate() {
+            for (idx, &(_, mid_opt, _)) in tiles.iter().enumerate() {
                 let Some(mid) = mid_opt else {
                     continue;
                 };
@@ -284,28 +330,29 @@ pub(crate) fn sync_remote_video_viewports(
         } else {
             Vec::new()
         };
-    let screen_share_ssrc = m
-        .remote_tiles
-        .iter()
-        .find(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label))
-        .map(|t| t.ssrc);
     let active_speaker_ssrc = m.active_speaker_name.as_deref().and_then(|speaker| {
         m.remote_tiles
             .iter()
             .find(|t| t.label.eq_ignore_ascii_case(speaker))
             .map(|t| t.ssrc)
     });
-    let tile_refs: Vec<(u32, Option<&str>)> = m
+    let tile_refs: Vec<(u32, Option<&str>, bool)> = m
         .remote_tiles
         .iter()
-        .map(|t| (t.ssrc, t.mid.as_deref()))
+        .map(|t| {
+            (
+                t.ssrc,
+                t.mid.as_deref(),
+                crate::state::is_screen_share_tile(t.ssrc, &t.label),
+            )
+        })
         .collect();
     let dock_self = m
         .docked_self_tile
         .as_ref()
         .and_then(|w| w.upgrade())
         .is_some();
-    let reports = compute_remote_tile_viewports_with_strip_and_self(
+    let reports = compute_remote_tile_viewports_detailed(
         m.layout_mode,
         stage_w,
         stage_h,
@@ -313,7 +360,6 @@ pub(crate) fn sync_remote_video_viewports(
         rdp_inline,
         dock_self,
         &m.pinned_ssrcs,
-        screen_share_ssrc,
         active_speaker_ssrc,
         m.main_window_hidden_for_share,
         &presenter_strip_indices,
@@ -801,5 +847,82 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn multi_screenshare_gallery_and_docked_self_strip_viewport_parity() {
+        // 10 webcams followed by TWO simultaneous remote screenshares on page 0 (0-indexed):
+        // BOTH screenshares must be prioritized onto page 0 with priority 1 (matching
+        // `stage/mod.rs` per-tile `is_screenshare`).
+        let mut tiles: Vec<(u32, Option<&str>, bool)> =
+            (0..10u32).map(|i| (200 + i, Some("cam"), false)).collect();
+        tiles.push((100, Some("ss_a"), true));
+        tiles.push((101, Some("ss_b"), true));
+        let page0 = compute_remote_tile_viewports_detailed(
+            LayoutMode::Gallery,
+            1280,
+            720,
+            1,
+            false,
+            false,
+            &[],
+            None,
+            false,
+            &[],
+            0,
+            9,
+            super::paging::DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+            super::paging::DEFAULT_RIGHT_STRIP_WIDTH,
+            &tiles,
+        );
+        assert!(
+            page0[10].3 && page0[10].4 == 1,
+            "first screenshare must be prioritized onto page 0"
+        );
+        assert!(
+            page0[11].3 && page0[11].4 == 1,
+            "second screenshare must ALSO be prioritized onto page 0"
+        );
+
+        // Single spotlight remote + docked self-view in Speaker mode: `has_strip` must be true
+        // so spotlight height subtracts the horizontal strip height.
+        let single_no_self = compute_remote_tile_viewports_detailed(
+            LayoutMode::Speaker,
+            1280,
+            720,
+            1,
+            false,
+            false,
+            &[],
+            None,
+            false,
+            &[],
+            0,
+            9,
+            super::paging::DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+            super::paging::DEFAULT_RIGHT_STRIP_WIDTH,
+            &[(10, Some("cam0"), false)],
+        );
+        let single_with_self = compute_remote_tile_viewports_detailed(
+            LayoutMode::Speaker,
+            1280,
+            720,
+            1,
+            false,
+            true,
+            &[],
+            None,
+            false,
+            &[],
+            0,
+            9,
+            super::paging::DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+            super::paging::DEFAULT_RIGHT_STRIP_WIDTH,
+            &[(10, Some("cam0"), false)],
+        );
+        assert!(
+            single_with_self[0].2 < single_no_self[0].2,
+            "docked self-view in strip must reduce spotlight height"
+        );
     }
 }

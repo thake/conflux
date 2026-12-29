@@ -376,7 +376,7 @@ impl GpuEffectEngine {
         }
         let dev = &self.ctx.device;
         let frame_bytes = (width * height * 4).max(16) as u64;
-        let i420_bytes = ((width * height * 3) / 2).max(16) as u64;
+        let i420_bytes = (((width * height * 3) / 2).max(16) as u64).next_multiple_of(4);
         let mask_bytes = (mask_w * mask_h * 4).max(16) as u64;
         let blur_w = width.div_ceil(2);
         let blur_h = height.div_ceil(2);

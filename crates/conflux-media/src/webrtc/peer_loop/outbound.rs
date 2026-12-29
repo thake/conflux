@@ -458,3 +458,129 @@ impl RtpTimestampClock {
         ts
     }
 }
+
+/// Non-blocking UDP burst pacer for `!bwe_enabled` peers (e.g. BBB 3.0 SFU):
+/// sends small packets (<400 B: STUN, RTCP, DTLS, Opus audio) and the first 10 large video
+/// packets immediately, then drains excess keyframe packets 10 per 2 ms via `tokio::select!`.
+pub(super) struct NonBweBurstPacer {
+    queue: std::collections::VecDeque<str0m::net::Transmit>,
+    next_flush: Option<Instant>,
+    immediate_large: u32,
+}
+
+impl NonBweBurstPacer {
+    pub(super) fn new() -> Self {
+        Self {
+            queue: std::collections::VecDeque::new(),
+            next_flush: None,
+            immediate_large: 0,
+        }
+    }
+
+    pub(super) fn begin_poll_pass(&mut self) {
+        self.immediate_large = 0;
+    }
+
+    /// Returns `None` if `t` was queued for paced delivery, or `Some(t)` to transmit immediately.
+    pub(super) fn enqueue_or_pass(
+        &mut self,
+        bwe_enabled: bool,
+        t: str0m::net::Transmit,
+    ) -> Option<str0m::net::Transmit> {
+        let is_large = t.contents.len() >= 400;
+        if !bwe_enabled && is_large && (!self.queue.is_empty() || self.immediate_large >= 10) {
+            if self.queue.len() < 512 {
+                self.queue.push_back(t);
+                if self.next_flush.is_none() {
+                    self.next_flush = Some(Instant::now() + Duration::from_millis(2));
+                }
+            }
+            return None;
+        }
+        if is_large {
+            self.immediate_large += 1;
+        }
+        Some(t)
+    }
+
+    pub(super) fn sleep_duration(&self, now: Instant) -> Option<Duration> {
+        self.next_flush.map(|t| t.saturating_duration_since(now))
+    }
+
+    pub(super) fn take_batch(&mut self) -> Vec<str0m::net::Transmit> {
+        let mut out = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let Some(t) = self.queue.pop_front() else {
+                break;
+            };
+            out.push(t);
+        }
+        self.next_flush = if self.queue.is_empty() {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(2))
+        };
+        out
+    }
+}
+
+pub(super) async fn send_transmit_pkt(
+    socket: &UdpSocket,
+    turn_relay: Option<&TurnAllocation>,
+    local_addr: SocketAddr,
+    send_err_logged: &mut bool,
+    t: &str0m::net::Transmit,
+) {
+    if let Some(turn) = turn_relay
+        && t.source == turn.relayed_addr()
+    {
+        turn.send_to_peer(t.destination, t.contents.to_vec());
+    } else if let Err(e) = socket.send_to(&t.contents, t.destination).await
+        && !*send_err_logged
+    {
+        *send_err_logged = true;
+        warn!(%local_addr, dest = %t.destination, error = %e, "WebRTC UDP send_to error");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use str0m::net::{Protocol, Transmit};
+
+    fn make_pkt(size: usize) -> Transmit {
+        let addr: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        Transmit {
+            proto: Protocol::Udp,
+            source: addr,
+            destination: addr,
+            contents: vec![0xAB; size].into(),
+        }
+    }
+
+    #[test]
+    fn non_bwe_burst_pacer_bypasses_control_packets_and_paces_large_bursts() {
+        let mut pacer = NonBweBurstPacer::new();
+        pacer.begin_poll_pass();
+        // First 10 large packets transmit immediately without queueing.
+        for _ in 0..10 {
+            assert!(pacer.enqueue_or_pass(false, make_pkt(1200)).is_some());
+        }
+        assert!(pacer.sleep_duration(Instant::now()).is_none());
+
+        // Packets 11..=25 queue for 2 ms paced flush without blocking.
+        for _ in 0..15 {
+            assert!(pacer.enqueue_or_pass(false, make_pkt(1200)).is_none());
+        }
+        assert!(pacer.sleep_duration(Instant::now()).is_some());
+
+        // Small control/audio packets (<400 B) bypass even while large video burst is queued!
+        assert!(pacer.enqueue_or_pass(false, make_pkt(80)).is_some());
+
+        // Draining takes 10 then 5 packets and clears the flush timer.
+        assert_eq!(pacer.take_batch().len(), 10);
+        assert!(pacer.sleep_duration(Instant::now()).is_some());
+        assert_eq!(pacer.take_batch().len(), 5);
+        assert!(pacer.sleep_duration(Instant::now()).is_none());
+    }
+}

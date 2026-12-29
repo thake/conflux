@@ -431,6 +431,9 @@ impl BbbBackend {
         let quality = Arc::new(conflux_media::AdaptiveVideoQuality::new(
             conflux_media::AdaptiveBitrateConfig::webrtc_camera(),
         ));
+        let screen_quality = Arc::new(conflux_media::AdaptiveVideoQuality::new(
+            conflux_media::AdaptiveBitrateConfig::webrtc_screenshare(),
+        ));
         let quality_for_cam_policy = Arc::clone(&quality);
         let sfu_closed_view = Arc::clone(&sfu_closed);
         let remote_cam_handles: RemoteCamMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -503,6 +506,7 @@ impl BbbBackend {
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
                                 active_count = bbb_client_view.active_camera_streams().await.len();
+                                cam_policy = bbb_client_view.camera_quality_policy().await;
                                 is_privileged = bbb_client_view.is_camera_privileged().await;
                                 changed = true;
                             }
@@ -583,6 +587,8 @@ impl BbbBackend {
         let screen_keyframe_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let screen_keyframe_for_sfu = Arc::clone(&screen_keyframe_requested);
         let quality_for_sfu = Arc::clone(&quality);
+        let screen_quality_for_sfu = Arc::clone(&screen_quality);
+        self.register_media_cmd_tx(&cmd_tx);
         let sfu_ctrl_task = publish::spawn_sfu_ctrl_task(publish::SfuCtrlCtx {
             sfu_closed,
             outbound_router_task,
@@ -602,6 +608,7 @@ impl BbbBackend {
             keyframe_for_sfu,
             screen_keyframe_for_sfu,
             quality_for_sfu,
+            screen_quality_for_sfu,
             ws_sfu_url,
             token,
             cookie,
@@ -634,6 +641,7 @@ impl BbbBackend {
             keyframe_requested,
             screen_keyframe_requested,
             quality,
+            screen_quality: Some(screen_quality),
             negotiated_video_codec,
             negotiated_simulcast_rids,
             sfu_subscribed_simulcast_mask,

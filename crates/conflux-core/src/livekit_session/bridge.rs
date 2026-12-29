@@ -432,6 +432,7 @@ pub(crate) async fn spawn_livekit_media_bridge<H: LiveKitBridgeHooks>(
         keyframe_requested,
         screen_keyframe_requested,
         quality,
+        screen_quality: None,
         negotiated_video_codec,
         negotiated_simulcast_rids,
         sfu_subscribed_simulcast_mask,

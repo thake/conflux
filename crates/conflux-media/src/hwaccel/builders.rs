@@ -92,12 +92,12 @@ pub(super) fn has_prop(elem: &gst::Element, name: &str) -> bool {
 /// - **All real-time WebRTC VPX streams:** `end-usage = "cbr"`, `lag-in-frames = 0`,
 ///   `undershoot = 100`, `buffer-initial-size = 500`, `buffer-optimal-size = 600`,
 ///   `buffer-size = 1000`, `min-quantizer = 2`, `max-quantizer = 56`.
-/// - **Screenshare (`is_screenshare == true`):** `cpu-used = 6` (preserves fine 4×4 intra/inter
-///   modes for crisp desktop/terminal text), `static-threshold = 100` (skips unchanged desktop
-///   macroblocks), `token-partitions = "4"` (parallel entropy coding across `threads = min(cpus, 4)`),
-///   `noise-sensitivity = 0` (crisp UI/text edges), `keyframe-max-dist = 300` (long GOP relying
-///   on RTCP PLI/FIR), `overshoot = 100`, `max-intra-bitrate = 0` (uncapped high-res keyframes),
-///   and `dropframe-threshold = 0` (no forced frame drops during window switches).
+/// - **Screenshare (`is_screenshare == true`):** `cpu-used = 8`, `static-threshold = 100`
+///   (skips unchanged desktop macroblocks), `token-partitions = "4"` (VP8) / `tile-columns = 2`
+///   (VP9) across `threads = min(cpus, 4)`, `noise-sensitivity = 0` (crisp UI/text edges),
+///   `keyframe-max-dist = 300`, `overshoot = 25`, `max-intra-bitrate = 600` (bounded sharp QHD
+///   keyframes without UDP burst drops), and `dropframe-threshold = 0` (pre-encoder
+///   `BitrateFrameDropper` handles drops cleanly).
 /// - **Webcam / simulcast layers:** `cpu-used = 6`, `static-threshold = 1`, `overshoot = 15`,
 ///   `threads = 1` / `token-partitions = "2"` below 480p or `min(cpus, 2)` /
 ///   `token-partitions = "4"` at HD.
@@ -131,6 +131,10 @@ pub fn tune_vpx_encoder(built: &BuiltVideoEncoder, is_screenshare: bool, height:
         built
             .element
             .set_property_from_str("token-partitions", token_partitions);
+    }
+    if built.element_name == "vp9enc" && has_prop(&built.element, "tile-columns") {
+        let tile_cols = if threads >= 4 { 2i32 } else { 1i32 };
+        built.element.set_property("tile-columns", tile_cols);
     }
     if has_prop(&built.element, "end-usage") {
         built.element.set_property_from_str("end-usage", "cbr");
@@ -524,8 +528,15 @@ pub fn tune_software_video_decoder(built: &BuiltVideoDecoder, is_screenshare: bo
         "vp8dec" | "vp9dec" if has_prop(&built.element, "threads") => {
             built.element.set_property("threads", threads);
         }
-        "avdec_h264" | "avdec_vp8" | "avdec_vp9" if has_prop(&built.element, "max-threads") => {
-            built.element.set_property("max-threads", threads as i32);
+        "avdec_h264" | "avdec_vp8" | "avdec_vp9" => {
+            if has_prop(&built.element, "max-threads") {
+                built.element.set_property("max-threads", threads as i32);
+            }
+            // Force slice-level threading so libavcodec never activates `FF_THREAD_FRAME`
+            // multi-frame lookahead (which buffers 3–4 frames and stalls 1–2 fps screenshares).
+            if has_prop(&built.element, "thread-type") {
+                built.element.set_property_from_str("thread-type", "slice");
+            }
         }
         "dav1ddec" if has_prop(&built.element, "n-threads") => {
             built.element.set_property("n-threads", threads);

@@ -135,6 +135,7 @@ impl BbbBackend {
         })
         .await?;
 
+        self.register_media_cmd_tx(&bridge.cmd_tx);
         if let Ok(mut tasks) = self.media_tasks.lock() {
             tasks.retain(|h| !h.is_finished());
             tasks.extend(handles);

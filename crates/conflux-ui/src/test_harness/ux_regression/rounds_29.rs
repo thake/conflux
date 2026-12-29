@@ -371,13 +371,28 @@ pub(super) async fn run_rounds_29(
 
         // Simulate GNOME top-bar "Stop Sharing" -> PipeWire EOS / not-negotiated -> ScreenCastEndedExternally
         let sgen = h.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let sc_gen = h.screencast_gen.load(std::sync::atomic::Ordering::SeqCst);
+        // Stale screencast_gen must be ignored without stopping the active share
         let _ = ui_tx_u
             .send(UiMsg::SessionScoped {
                 session_gen: sgen,
-                msg: Box::new(UiMsg::ScreenCastEndedExternally),
+                msg: Box::new(UiMsg::ScreenCastEndedExternally(sc_gen.wrapping_add(99))),
             })
             .await;
         tick().await;
+        let survived_stale = media_u.borrow().screencast.is_some();
+        let _ = ui_tx_u
+            .send(UiMsg::SessionScoped {
+                session_gen: sgen,
+                msg: Box::new(UiMsg::ScreenCastEndedExternally(sc_gen)),
+            })
+            .await;
+        tick().await;
+        if !survived_stale {
+            failures.push(
+                "R29.6: stale ScreenCastEndedExternally generation stopped active share".into(),
+            );
+        }
 
         let main_restored = h.window.is_visible();
         let pw_closed = media_u

@@ -383,7 +383,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     && let Some(outbound_tx) = m.webrtc_outbound_tx.clone()
                 {
                     let restart_src = if m.fake_screen_sharing {
-                        Some((VideoSource::TestPattern, 1280, 720))
+                        Some((VideoSource::TestPattern, 1280, 720, None))
                     } else {
                         m.screencast.as_ref().map(|sc| {
                             let (raw_w, raw_h) = match sc.portal_size {
@@ -399,69 +399,104 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                                 },
                                 enc_w,
                                 enc_h,
+                                Some(sc.owned_fd()),
                             )
                         })
                     };
-                    let mut screen_restart_err: Option<String> = None;
-                    if let Some((src, sw, sh)) = restart_src {
-                        let is_pw = matches!(src, VideoSource::PipeWireNode { .. });
-                        if let Some(old_tx) = m.webrtc_screen_tx.take() {
-                            ctx.rt.spawn_blocking(move || drop(old_tx));
-                        }
+                    if let Some((src, sw, sh, owned_fd)) = restart_src {
+                        // Bump screencast_gen and serialize old PipeWire teardown BEFORE starting
+                        // the replacement sender on a blocking worker thread so the two
+                        // `pipewiresrc` pipelines never contend on the same PipeWire node or
+                        // block the GTK4 main loop.
+                        let next_sc_gen = ctx
+                            .screencast_gen
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                            + 1;
+                        let old_tx = m.webrtc_screen_tx.take();
                         let screen_fps = m.webrtc_screenshare_fps.clamp(5, 30) as i32;
-                        match WebRtcVideoSender::start_with_codec(
-                            src,
-                            outbound_tx,
-                            conflux_media::webrtc::WebRtcMediaKind::ScreenVideo,
-                            next_codec,
-                            None,
-                            None,
-                            sw,
-                            sh,
-                            screen_fps,
-                        ) {
-                            Ok(stx) => {
+                        let kf_opt = m
+                            .webrtc_screen_keyframe_flag
+                            .as_ref()
+                            .or(m.webrtc_keyframe_flag.as_ref())
+                            .cloned();
+                        let sq = Arc::clone(m.webrtc_screen_quality.get_or_insert_with(|| {
+                            Arc::new(conflux_media::AdaptiveVideoQuality::new(
+                                conflux_media::AdaptiveBitrateConfig::webrtc_screenshare(),
+                            ))
+                        }));
+                        let end_tx = tx_for_media.clone();
+                        let end_gen = ctx.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+                        let is_pw = matches!(src, VideoSource::PipeWireNode { .. });
+                        ctx.rt.spawn_blocking(move || {
+                            drop(old_tx);
+                            let res = WebRtcVideoSender::start_with_codec(
+                                src,
+                                outbound_tx,
+                                conflux_media::webrtc::WebRtcMediaKind::ScreenVideo,
+                                next_codec,
+                                None,
+                                None,
+                                sw,
+                                sh,
+                                screen_fps,
+                            )
+                            .inspect(|stx| {
+                                if let Some(fd_owner) = owned_fd {
+                                    stx.set_portal_fd_owner(fd_owner);
+                                }
                                 if is_pw {
-                                    let end_tx = tx_for_media.clone();
-                                    let end_gen =
-                                        ctx.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+                                    let end_tx_cb = end_tx.clone();
                                     stx.set_on_stream_ended(move || {
-                                        let _ = end_tx.try_send(UiMsg::SessionScoped {
+                                        let _ = end_tx_cb.try_send(UiMsg::SessionScoped {
                                             session_gen: end_gen,
-                                            msg: Box::new(UiMsg::ScreenCastEndedExternally),
+                                            msg: Box::new(UiMsg::ScreenCastEndedExternally(
+                                                next_sc_gen,
+                                            )),
                                         });
                                     });
                                 }
-                                if let Some(kf) = m
-                                    .webrtc_screen_keyframe_flag
-                                    .as_ref()
-                                    .or(m.webrtc_keyframe_flag.as_ref())
-                                {
-                                    stx.set_keyframe_flag(Arc::clone(kf));
+                                if let Some(kf) = kf_opt {
+                                    stx.set_keyframe_flag(kf);
                                 }
-                                let sq = m.webrtc_screen_quality.get_or_insert_with(|| {
-                                    Arc::new(conflux_media::AdaptiveVideoQuality::new(
-                                        conflux_media::AdaptiveBitrateConfig::webrtc_screenshare(),
-                                    ))
-                                });
-                                stx.set_quality_controller(Arc::clone(sq));
-                                m.webrtc_screen_tx = Some(stx);
-                            }
-                            Err(e) => {
-                                error!(
-                                    error = %e,
-                                    codec = next_codec.as_str(),
-                                    "WebRTC screen-share restart after codec switch failed"
-                                );
-                                screen_restart_err = Some(e.to_string());
-                            }
-                        }
+                                stx.set_quality_controller(sq);
+                            })
+                            .map_err(|e| e.to_string());
+                            let _ = end_tx.send_blocking(UiMsg::SessionScoped {
+                                session_gen: end_gen,
+                                msg: Box::new(UiMsg::ScreenShareCodecRestarted {
+                                    screencast_gen: next_sc_gen,
+                                    result: res,
+                                }),
+                            });
+                        });
                     }
-                    if let Some(err_msg) = screen_restart_err {
-                        drop(m);
-                        ctx.stop_local_screen_share();
-                        ctx.show_toast(&format!("Screen share stopped: {err_msg}"), 5);
-                    }
+                }
+            }
+        }
+        UiMsg::ScreenShareCodecRestarted {
+            screencast_gen,
+            result,
+        } => {
+            let cur_sc_gen = ctx.screencast_gen.load(std::sync::atomic::Ordering::SeqCst);
+            if screencast_gen != cur_sc_gen
+                || stack.visible_child_name().as_deref() != Some("meeting")
+            {
+                if let Ok(stale_tx) = result {
+                    ctx.rt.spawn_blocking(move || drop(stale_tx));
+                }
+                return;
+            }
+            match result {
+                Ok(stx) => {
+                    media.borrow_mut().webrtc_screen_tx = Some(stx);
+                }
+                Err(err_msg) => {
+                    error!(
+                        error = %err_msg,
+                        "WebRTC screen-share restart after codec switch failed"
+                    );
+                    ctx.stop_local_screen_share();
+                    ctx.show_toast(&format!("Screen share stopped: {err_msg}"), 5);
                 }
             }
         }
@@ -677,9 +712,18 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                         } else {
                             m.srtp_video_rx = Some(rx);
                             let tx = tx_for_media.clone();
+                            let srtp_gen =
+                                ctx.session_gen.load(std::sync::atomic::Ordering::SeqCst);
                             rt_for_media.spawn(async move {
                                 while let Some(stream) = stream_rx.recv().await {
-                                    if tx.send(UiMsg::GalleryStreamAdded(stream)).await.is_err() {
+                                    if tx
+                                        .send(UiMsg::SessionScoped {
+                                            session_gen: srtp_gen,
+                                            msg: Box::new(UiMsg::GalleryStreamAdded(stream)),
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
                                         break;
                                     }
                                 }

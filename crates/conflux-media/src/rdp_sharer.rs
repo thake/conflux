@@ -39,6 +39,9 @@ pub struct ScreenCaptureSource {
     pub width: u16,
     pub height: u16,
     on_stream_ended: crate::pipeline::StreamEndedCallbackSlot,
+    /// Retains the Wayland portal PipeWire FD (if any) until *after* `pipeline` is stopped.
+    #[allow(dead_code)]
+    portal_fd_owner: std::sync::Mutex<Option<std::sync::Arc<std::os::fd::OwnedFd>>>,
 }
 
 impl ScreenCaptureSource {
@@ -144,9 +147,17 @@ impl ScreenCaptureSource {
                 width,
                 height,
                 on_stream_ended,
+                portal_fd_owner: std::sync::Mutex::new(None),
             },
             rx,
         ))
+    }
+
+    /// Retains ownership of the portal PipeWire FD until after `ScreenCaptureSource` stops and drops.
+    pub fn set_portal_fd_owner(&self, fd: std::sync::Arc<std::os::fd::OwnedFd>) {
+        if let Ok(mut guard) = self.portal_fd_owner.lock() {
+            *guard = Some(fd);
+        }
     }
 
     /// Registers a one-shot callback invoked when an external desktop-shell stop terminates the
@@ -158,6 +169,9 @@ impl ScreenCaptureSource {
     }
 
     pub fn stop(&self) {
+        if let Ok(mut guard) = self.on_stream_ended.lock() {
+            *guard = None;
+        }
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }

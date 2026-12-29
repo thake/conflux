@@ -879,6 +879,7 @@ pub use codec_plan::{
     livekit_simulcast_codec_plan, offer_requests_local_video_send, resolve_answer_codec_policy,
     resolve_offer_codec_policy,
 };
+pub(crate) use peer::enlarge_udp_socket_buffers;
 pub use peer::{
     effective_video_codec_policy_override, env_video_codec_policy, set_user_video_codec_policy,
     user_video_codec_policy,

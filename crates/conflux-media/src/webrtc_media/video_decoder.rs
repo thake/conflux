@@ -8,6 +8,7 @@ pub struct WebRtcVideoDecoderTile {
     sink: gst::Element,
     decoder_name: String,
     is_hardware_decoder: bool,
+    runtime_error: Arc<AtomicBool>,
 }
 
 impl WebRtcVideoDecoderTile {
@@ -29,6 +30,12 @@ impl WebRtcVideoDecoderTile {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Starts a CPU-only software decoder tile (used as a one-shot runtime fallback when a GPU
+    /// hardware decoder reports an asynchronous frame-1 bus error).
+    pub fn start_software_only(codec: &str, is_screenshare: bool) -> Result<Self> {
+        Self::start_with_hw(codec, false, is_screenshare)
     }
 
     fn start_with_hw(codec: &str, allow_hw: bool, is_screenshare: bool) -> Result<Self> {
@@ -92,6 +99,32 @@ impl WebRtcVideoDecoderTile {
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| MediaError::Pipeline(format!("WebRTC video rx start failed: {e}")))?;
+        let runtime_error = Arc::new(AtomicBool::new(false));
+        if let Some(bus) = pipeline.bus() {
+            while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
+                if let gst::MessageView::Error(e) = msg.view() {
+                    let _ = pipeline.set_state(gst::State::Null);
+                    return Err(MediaError::Pipeline(format!(
+                        "WebRTC video rx startup error: {} ({:?})",
+                        e.error(),
+                        e.debug()
+                    )));
+                }
+            }
+            let err_flag = Arc::clone(&runtime_error);
+            bus.set_sync_handler(move |_, msg| {
+                if let gst::MessageView::Error(e) = msg.view() {
+                    err_flag.store(true, Ordering::Release);
+                    tracing::error!(
+                        pipeline = "conflux-webrtc-video-rx",
+                        error = %e.error(),
+                        debug = ?e.debug(),
+                        "WebRtcVideoDecoderTile runtime bus error"
+                    );
+                }
+                gst::BusSyncReply::Drop
+            });
+        }
         start_guard.disarm();
 
         tracing::info!(decoder = %dec_label, "Started WebRtcVideoDecoderTile");
@@ -102,7 +135,14 @@ impl WebRtcVideoDecoderTile {
             sink,
             decoder_name,
             is_hardware_decoder,
+            runtime_error,
         })
+    }
+
+    /// Returns `true` if the GStreamer pipeline reported an asynchronous bus error (e.g., VA-API
+    /// hardware decoder surface/profile rejection on frame 1), allowing callers to fall back to SW.
+    pub fn has_runtime_error(&self) -> bool {
+        self.runtime_error.load(Ordering::Acquire)
     }
 
     pub fn decoder_name(&self) -> &str {

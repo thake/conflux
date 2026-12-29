@@ -107,6 +107,7 @@ impl WebRtcPeer {
                 std::collections::HashMap::new();
             let mut pending_ended: std::collections::VecDeque<WebRtcInboundSample> =
                 std::collections::VecDeque::new();
+            let mut burst_pacer = outbound::NonBweBurstPacer::new();
 
             loop {
                 // Flush any track-ended lifecycle sentinels that previously saw a full media channel
@@ -151,33 +152,25 @@ impl WebRtcPeer {
                         }
                     }
                 }
-                // Drain all str0m outputs until next timeout.
-                // When str0m BWE pacing is disabled (e.g. BBB 3.0 SFU), smooth large video
-                // keyframe bursts (>10 UDP packets) with a 2 ms yield per 10 packets so 100–200 KB
-                // QHD keyframes don't hit the kernel/SFU as a multi-Gbps microburst and drop packets.
-                let mut burst_pkts = 0u32;
+                // Drain all str0m outputs until next timeout without blocking on sleeps.
+                burst_pacer.begin_poll_pass();
                 let timeout = loop {
                     match self.rtc.poll_output() {
                         Ok(Output::Timeout(t)) => break t,
                         Ok(Output::Transmit(t)) => {
                             tx_pkts += 1;
-                            burst_pkts += 1;
-                            if !bwe_enabled && burst_pkts > 10 && burst_pkts.is_multiple_of(10) {
-                                tokio::time::sleep(Duration::from_millis(2)).await;
-                            }
                             if tx_pkts <= 20 {
                                 debug!(%local_addr, src = %t.source, dest = %t.destination, bytes = t.contents.len(), first_byte = t.contents.first().copied().unwrap_or(0), "WebRTC UDP TX");
                             }
-                            if let Some(ref turn) = self.turn_relay
-                                && t.source == turn.relayed_addr()
-                            {
-                                turn.send_to_peer(t.destination, t.contents.to_vec());
-                            } else if let Err(e) =
-                                self.socket.send_to(&t.contents, t.destination).await
-                                && !send_err_logged
-                            {
-                                send_err_logged = true;
-                                warn!(%local_addr, dest = %t.destination, error = %e, "WebRTC UDP send_to error");
+                            if let Some(t) = burst_pacer.enqueue_or_pass(bwe_enabled, t) {
+                                outbound::send_transmit_pkt(
+                                    &self.socket,
+                                    self.turn_relay.as_ref(),
+                                    local_addr,
+                                    &mut send_err_logged,
+                                    &t,
+                                )
+                                .await;
                             }
                         }
                         Ok(Output::Event(ev)) => match ev {
@@ -457,8 +450,32 @@ impl WebRtcPeer {
 
                 let now = Instant::now();
                 let sleep_dur = timeout.saturating_duration_since(now);
+                let pace_sleep_dur = burst_pacer.sleep_duration(now);
 
                 tokio::select! {
+                    biased;
+                    _ = async {
+                        match pace_sleep_dur {
+                            Some(d) => tokio::time::sleep(d).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        for t in burst_pacer.take_batch() {
+                            outbound::send_transmit_pkt(
+                                &self.socket,
+                                self.turn_relay.as_ref(),
+                                local_addr,
+                                &mut send_err_logged,
+                                &t,
+                            )
+                            .await;
+                        }
+                    }
+                    _ = tokio::time::sleep(sleep_dur) => {
+                        if self.rtc.handle_input(Input::Timeout(Instant::now())).is_err() {
+                            break;
+                        }
+                    }
                     _ = pli_watchdog.tick() => {
                         if connected_bg.load(Ordering::Relaxed)
                             && !ice_disconnected_bg.load(Ordering::Relaxed)
@@ -485,11 +502,6 @@ impl WebRtcPeer {
                                     last_pli_by_mid.insert(mid, now_w);
                                 }
                             }
-                        }
-                    }
-                    _ = tokio::time::sleep(sleep_dur) => {
-                        if self.rtc.handle_input(Input::Timeout(Instant::now())).is_err() {
-                            break;
                         }
                     }
                     Some((peer_src, data)) = async {

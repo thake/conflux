@@ -212,7 +212,22 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                             cam_policy = bbb_client_view.camera_quality_policy().await;
                             is_privileged = bbb_client_view.is_camera_privileged().await;
                             reconcile_cameras = true;
-                            None
+                            let remote_ss_active = bbb_client_view.has_active_screenshare().await;
+                            if remote_ss_active && !local_sharing_view.load(Ordering::Acquire) {
+                                Some(BbbEvent::ScreenShareStarted {
+                                    presenter_id: "presenter".into(),
+                                    presenter_name: "Presenter".into(),
+                                })
+                            } else if !remote_ss_active
+                                && (remote_screen_bg.lock().is_ok_and(|g| g.is_some())
+                                    || screen_connect_slot.is_inflight())
+                            {
+                                Some(BbbEvent::ScreenShareStopped {
+                                    presenter_id: String::new(),
+                                })
+                            } else {
+                                None
+                            }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     },
@@ -290,6 +305,19 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                             continue;
                         }
                         want_remote_screen.store(true, Ordering::Release);
+                        // Evict any dead remote screenshare viewer whose SFU WS or ICE dropped so
+                        // `on_started` can cleanly resubscribe instead of staying stuck on a black tile.
+                        let stale_screen_dead = remote_screen_bg.lock().is_ok_and(|g| {
+                            g.as_ref().is_some_and(|(sfu, peer, _)| {
+                                sfu.is_closed() || peer.is_ice_disconnected()
+                            })
+                        });
+                        if stale_screen_dead {
+                            warn!(
+                                "Evicting dead remote BBB 3.0 SFU screenshare viewer before resubscribe"
+                            );
+                            let _ = close_remote_screen_slot(&remote_screen_bg, &inbound_tx_cam);
+                        }
                         let has_active = remote_screen_bg.lock().is_ok_and(|g| g.is_some());
                         let has_inflight = screen_connect_slot.is_inflight();
                         let Some(my_gen) = screen_coord.on_started(false, has_active, has_inflight)
@@ -489,6 +517,25 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                             );
                         }
                     }
+                    BbbEvent::SelfRoleUpdated {
+                        is_presenter: false,
+                        ..
+                    } => {
+                        // If another user took presenter rights and started sharing while our
+                        // StopSharing raced ahead of GraphQL `user` update, subscribe now.
+                        if !local_sharing_view.load(Ordering::Acquire)
+                            && remote_screen_bg.lock().is_ok_and(|g| g.is_none())
+                            && !screen_connect_slot.is_inflight()
+                            && bbb_client_view.has_active_screenshare().await
+                        {
+                            let _ = local_sharing_rx.borrow_and_update();
+                            initial_iter = vec![BbbEvent::ScreenShareStarted {
+                                presenter_id: "presenter".into(),
+                                presenter_name: "Presenter".into(),
+                            }]
+                            .into_iter();
+                        }
+                    }
                     BbbEvent::CameraQualityPolicyUpdated(pol) => {
                         cam_policy = pol;
                         reconcile_cameras = true;
@@ -526,6 +573,21 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                     );
                 }
 
+                // Evict any dead remote SFU camera viewers whose shared WS closed or ICE dropped
+                // so the reconciler immediately re-subscribes them on the next pass.
+                if let Ok(mut map) = remote_cams_bg.lock() {
+                    let dead_ids: Vec<String> = map
+                        .iter()
+                        .filter(|(_, (sfu, peer))| sfu.is_closed() || peer.is_ice_disconnected())
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for sid in dead_ids {
+                        if let Some((_sfu, peer)) = map.remove(&sid) {
+                            warn!(%sid, "Evicting dead remote BBB 3.0 SFU webcam viewer for resubscribe");
+                            peer.stop();
+                        }
+                    }
+                }
                 let subscribed_now: HashSet<String> = remote_cams_bg
                     .lock()
                     .map(|m| m.keys().cloned().collect())

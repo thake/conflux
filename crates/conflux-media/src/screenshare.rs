@@ -7,7 +7,9 @@ use ashpd::desktop::PersistMode;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd};
-use tracing::info;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+use tracing::{info, warn};
 
 /// Active desktop screen-capture session.
 ///
@@ -17,7 +19,7 @@ use tracing::info;
 #[derive(Debug)]
 pub struct ScreenCastSession {
     #[cfg(target_os = "linux")]
-    pub pipewire_fd: OwnedFd,
+    pub pipewire_fd: Arc<OwnedFd>,
     /// Signals the background `xdg-desktop-portal` session owner task to call `session.close()`
     /// when this [`ScreenCastSession`] is dropped (works cleanly from any thread, including the
     /// GTK4 main thread).
@@ -66,6 +68,13 @@ impl ScreenCastSession {
         }
     }
 
+    /// Clones a ref-counted handle to the underlying PipeWire `OwnedFd` so downstream pipelines
+    /// structurally outlive `ScreenCastSession` regardless of struct field drop order.
+    #[cfg(target_os = "linux")]
+    pub fn owned_fd(&self) -> Arc<OwnedFd> {
+        Arc::clone(&self.pipewire_fd)
+    }
+
     /// Creates a lightweight synthetic `ScreenCastSession` (backed by `/dev/null`, no portal call)
     /// for headless UI regression tests.
     pub fn synthetic_for_test(width: u16, height: u16) -> Option<Self> {
@@ -92,7 +101,7 @@ impl ScreenCastSession {
         {
             let file = std::fs::File::open("/dev/null").ok()?;
             Some(Self {
-                pipewire_fd: OwnedFd::from(file),
+                pipewire_fd: Arc::new(OwnedFd::from(file)),
                 portal_stop_tx: None,
                 portal_closed_rx: None,
                 node_id: 0,
@@ -208,9 +217,20 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
 
     let (closed_tx, portal_closed_rx) = tokio::sync::oneshot::channel::<()>();
     let (portal_stop_tx, portal_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (sub_ready_tx, sub_ready_rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
-        let closed_stream = session.receive_closed().await.ok();
+        // Subscribe to `Session.Closed` BEFORE signaling `sub_ready_tx` so D-Bus `AddMatch`
+        // registration is guaranteed complete before `request_wayland_screencast()` returns.
+        let closed_stream = match session.receive_closed().await {
+            Ok(s) => Some(s),
+            Err(e) => {
+                warn!(error = %e, "Failed to subscribe xdg-desktop-portal ScreenCast Session.Closed");
+                None
+            }
+        };
+        let _ = sub_ready_tx.send(());
         tokio::select! {
+            biased;
             _ = portal_stop_rx => {
                 let _ = session.close().await;
             }
@@ -228,6 +248,7 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
             }
         }
     });
+    let _ = sub_ready_rx.await;
 
     info!(
         node_id,
@@ -239,7 +260,7 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
         "Wayland ScreenCast PipeWire stream acquired"
     );
     Ok(ScreenCastSession {
-        pipewire_fd,
+        pipewire_fd: Arc::new(pipewire_fd),
         portal_stop_tx: Some(portal_stop_tx),
         portal_closed_rx: Some(portal_closed_rx),
         node_id,

@@ -85,6 +85,7 @@ impl SrtpVideoReceiver {
         } else {
             gst::ElementFactory::make("gtk4paintablesink")
                 .name("gtk4-srtp-video-sink")
+                .property("enable-last-sample", false)
                 .build()
                 .map_err(|_| MediaError::MissingElement("gtk4paintablesink".into()))?
         };

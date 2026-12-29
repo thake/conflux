@@ -81,6 +81,36 @@ fn process_video_buffer_in_place(
     effect: &BackgroundEffect,
 ) {
     let is_single_mem = writable.n_memory() == 1;
+    let has_video_meta = writable.meta::<gst_video::VideoMeta>().is_some();
+
+    // Fast zero-copy path for plain tight-packed system I420 buffers without custom GstVideoMeta
+    // (maps the buffer only once instead of mapping/unmapping via VideoFrameRef first).
+    if is_single_mem && !has_video_meta && vinfo.format() == gst_video::VideoFormat::I420 {
+        let w = vinfo.width() as usize;
+        let h = vinfo.height() as usize;
+        if w > 0 && h > 0 && w.is_multiple_of(2) && h.is_multiple_of(2) {
+            let cw = w / 2;
+            let ch = h / 2;
+            let y_size = w * h;
+            let uv_size = cw * ch;
+            let expected = y_size + 2 * uv_size;
+            let strides = vinfo.stride();
+            let offsets = vinfo.offset();
+            if strides[0] == w as i32
+                && strides[1] == cw as i32
+                && strides[2] == cw as i32
+                && offsets[0] == 0
+                && offsets[1] == y_size
+                && offsets[2] == y_size + uv_size
+                && let Ok(mut map) = writable.map_writable()
+                && map.len() >= expected
+            {
+                proc.process_i420_in_place(&mut map.as_mut_slice()[..expected], w, h, effect);
+                return;
+            }
+        }
+    }
+
     let Ok(mut frame) = gst_video::VideoFrameRef::from_buffer_ref_writable(writable, vinfo) else {
         return;
     };
@@ -102,28 +132,12 @@ fn process_video_buffer_in_place(
             let expected = y_size + 2 * uv_size;
 
             let strides = frame.info().stride();
-            let offsets = frame.info().offset();
-            let y_stride = strides[0].max(0) as usize;
-            let u_stride = strides[1].max(0) as usize;
-            let v_stride = strides[2].max(0) as usize;
-
-            let is_tight = is_single_mem
-                && y_stride == w
-                && u_stride == cw
-                && v_stride == cw
-                && offsets[0] == 0
-                && offsets[1] == y_size
-                && offsets[2] == y_size + uv_size;
-
-            if is_tight {
-                drop(frame);
-                if let Ok(mut map) = writable.map_writable()
-                    && map.len() >= expected
-                {
-                    proc.process_i420_in_place(&mut map.as_mut_slice()[..expected], w, h, effect);
-                }
+            if strides[0] <= 0 || strides[1] <= 0 || strides[2] <= 0 {
                 return;
             }
+            let y_stride = strides[0] as usize;
+            let u_stride = strides[1] as usize;
+            let v_stride = strides[2] as usize;
 
             // Strided/padded GstVideoMeta path: gather tight I420 -> process -> scatter back.
             tight_scratch.resize(expected, 0);
@@ -188,15 +202,17 @@ fn process_video_buffer_in_place(
         gst_video::VideoFormat::Rgba => {
             let row_bytes = w * 4;
             let expected = row_bytes * h;
-            let stride = frame.info().stride()[0].max(0) as usize;
-            let offset = frame.info().offset()[0];
+            let raw_stride = frame.info().stride()[0];
+            if raw_stride <= 0 {
+                return;
+            }
+            let stride = raw_stride as usize;
 
-            if is_single_mem && stride == row_bytes && offset == 0 {
-                drop(frame);
-                if let Ok(mut map) = writable.map_writable()
-                    && map.len() >= expected
+            if stride == row_bytes {
+                if let Ok(dst) = frame.plane_data_mut(0)
+                    && dst.len() >= expected
                 {
-                    proc.process_rgba_in_place(&mut map.as_mut_slice()[..expected], w, h, effect);
+                    proc.process_rgba_in_place(&mut dst[..expected], w, h, effect);
                 }
                 return;
             }

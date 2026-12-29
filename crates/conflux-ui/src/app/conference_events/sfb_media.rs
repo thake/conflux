@@ -90,6 +90,7 @@ pub(super) fn handle_application_sharing_negotiated(ctx: &Rc<AppContext>, sdp_an
     let offer_slot = Arc::clone(&ctx.app_sharing_offer);
     let rx_slot = Arc::clone(&ctx.sharer_frame_rx);
     let tx = ctx.ui_tx.clone();
+    let rdp_session_gen = ctx.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     let handle = ctx.rt.spawn(async move {
         let Some(offer) = offer_slot.lock().await.clone() else {
             error!("ApplicationSharingNegotiated without local offer");
@@ -120,9 +121,12 @@ pub(super) fn handle_application_sharing_negotiated(ctx: &Rc<AppContext>, sdp_an
                 }
                 if !pending_flag.swap(true, std::sync::atomic::Ordering::AcqRel)
                     && tx_fwd
-                        .send(UiMsg::RdpScreenFrameReady {
-                            slot: Arc::clone(&latest_slot),
-                            pending: Arc::clone(&pending_flag),
+                        .send(UiMsg::SessionScoped {
+                            session_gen: rdp_session_gen,
+                            msg: Box::new(UiMsg::RdpScreenFrameReady {
+                                slot: Arc::clone(&latest_slot),
+                                pending: Arc::clone(&pending_flag),
+                            }),
                         })
                         .await
                         .is_err()
@@ -137,7 +141,12 @@ pub(super) fn handle_application_sharing_negotiated(ctx: &Rc<AppContext>, sdp_an
             error!(error = %e, "ApplicationSharing session failed");
         }
         fwd.abort();
-        let _ = tx.send(UiMsg::RdpScreenStopped).await;
+        let _ = tx
+            .send(UiMsg::SessionScoped {
+                session_gen: rdp_session_gen,
+                msg: Box::new(UiMsg::RdpScreenStopped),
+            })
+            .await;
     });
     ctx.media.borrow_mut().rdp_task = Some(handle);
 }

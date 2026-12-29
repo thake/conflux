@@ -42,8 +42,8 @@ mod types;
 use graphql_users::handle_graphql_frame;
 pub use presentation::MAX_PRESENTATION_UPLOAD_BYTES;
 use transport::*;
-use types::PendingMutations;
 pub use types::*;
+use types::{PendingMutations, SharedBbbState};
 
 struct ActiveConnection {
     ws_tx: mpsc::Sender<String>,
@@ -61,125 +61,6 @@ impl Drop for ActiveConnection {
 pub(crate) use conflux_common::{
     BROWSER_ACCEPT_LANGUAGE as BBB_ACCEPT_LANGUAGE, BROWSER_USER_AGENT as BBB_BROWSER_USER_AGENT,
 };
-
-struct SharedBbbState {
-    origin: String,
-    client_session_uuid: String,
-    self_user_id: Option<String>,
-    self_display_name: Option<String>,
-    is_moderator: bool,
-    is_presenter: bool,
-    meeting_id: Option<String>,
-    voice_conf: Option<String>,
-    join_sent: bool,
-    in_meeting_subscribed: bool,
-    livekit_v4_sub_id: Option<String>,
-    livekit_v3_fallback_sent: bool,
-    session_token: Option<String>,
-    ws_cookie: Option<String>,
-    ws_sfu_url: Option<String>,
-    ws_livekit_url: Option<String>,
-    livekit_token: Option<String>,
-    livekit_room_name: Option<String>,
-    server_version: BbbServerVersion,
-    media_bridges: BbbMediaBridges,
-    state: Option<BbbState>,
-    breakout_rooms: Vec<BbbBreakoutRoom>,
-    breakout_duration_secs: Option<u32>,
-    breakout_started_at: Option<Timestamp>,
-    breakout_free_join: Option<bool>,
-    active_breakout_id: Option<String>,
-    current_slide: Option<BbbPresentationSlide>,
-    slide_fetch_task: Option<tokio::task::JoinHandle<()>>,
-    participants: HashMap<String, BbbParticipant>,
-    roster_initialized: bool,
-    joined_at: Timestamp,
-    active_cameras: Vec<(String, String, String)>,
-    camera_quality_policy: BbbCameraQualityPolicy,
-    last_self_role: Option<(bool, bool)>,
-    last_self_muted: Option<bool>,
-    self_camera_privileged: bool,
-    self_voice_joined: bool,
-    voice_joined_notify: Arc<tokio::sync::Notify>,
-    last_app_rtt_ms: Option<f64>,
-    pending_chat_last_seen: Option<(String, String)>,
-    seen_chat_ids: BoundedSeenSet,
-    seen_reaction_events: BoundedSeenSet,
-    reactions_stream_active: bool,
-    private_chats_by_user: HashMap<String, String>,
-    private_chat_peers: HashMap<String, (String, String)>,
-    active_typers: HashMap<String, String>,
-    active_screenshare_stream: Option<String>,
-    screenshare_has_audio: bool,
-}
-
-impl Default for SharedBbbState {
-    fn default() -> Self {
-        Self {
-            origin: String::new(),
-            client_session_uuid: String::new(),
-            self_user_id: None,
-            self_display_name: None,
-            is_moderator: false,
-            is_presenter: false,
-            meeting_id: None,
-            voice_conf: None,
-            join_sent: false,
-            in_meeting_subscribed: false,
-            livekit_v4_sub_id: None,
-            livekit_v3_fallback_sent: false,
-            session_token: None,
-            ws_cookie: None,
-            ws_sfu_url: None,
-            ws_livekit_url: None,
-            livekit_token: None,
-            livekit_room_name: None,
-            server_version: BbbServerVersion::default(),
-            media_bridges: BbbMediaBridges::default(),
-            state: None,
-            breakout_rooms: Vec::new(),
-            breakout_duration_secs: None,
-            breakout_started_at: None,
-            breakout_free_join: None,
-            active_breakout_id: None,
-            current_slide: None,
-            slide_fetch_task: None,
-            participants: HashMap::new(),
-            roster_initialized: false,
-            joined_at: Timestamp::now(),
-            active_cameras: Vec::new(),
-            camera_quality_policy: BbbCameraQualityPolicy::default(),
-            last_self_role: None,
-            last_self_muted: None,
-            self_camera_privileged: false,
-            self_voice_joined: false,
-            voice_joined_notify: Arc::new(tokio::sync::Notify::new()),
-            last_app_rtt_ms: None,
-            pending_chat_last_seen: None,
-            seen_chat_ids: BoundedSeenSet::new(MAX_SEEN_CHAT_IDS),
-            seen_reaction_events: BoundedSeenSet::new(128),
-            reactions_stream_active: false,
-            private_chats_by_user: HashMap::new(),
-            private_chat_peers: HashMap::new(),
-            active_typers: HashMap::new(),
-            active_screenshare_stream: None,
-            screenshare_has_audio: false,
-        }
-    }
-}
-
-impl Drop for SharedBbbState {
-    fn drop(&mut self) {
-        if let Some(h) = self.slide_fetch_task.take() {
-            h.abort();
-        }
-        if let Some(sl) = self.current_slide.take()
-            && let Some(bytes) = sl.image_bytes
-        {
-            bytes.clear();
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct BbbClient {
@@ -792,7 +673,7 @@ impl BbbClient {
                                         .await;
                                         let mut send_failed = false;
                                         for frame in out_frames {
-                                            debug!(frame = %frame, "BBB GraphQL tx follow-up frame");
+                                            debug!(bytes = frame.len(), "BBB GraphQL tx follow-up frame");
                                             if ws_sink.send(Message::Text(frame.into())).await.is_err() {
                                                 send_failed = true;
                                                 break;
@@ -887,6 +768,8 @@ impl BbbClient {
                                 s.in_meeting_subscribed = false;
                                 s.join_sent = false;
                                 s.livekit_v3_fallback_sent = false;
+                                s.user_list_no_deafened_sent = false;
+                                s.user_current_no_deafened_sent = false;
                             }
                             let resub_msg = json!({
                                 "id": Uuid::new_v4().to_string(),

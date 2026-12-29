@@ -178,6 +178,7 @@ impl AppContext {
             save_room_dialog_tags_entry: self.save_room.tags_entry.clone(),
             save_room_dialog_url_entry: self.save_room.url_entry.clone(),
             save_room_dialog_window: self.save_room.window.clone(),
+            screencast_gen: Arc::clone(&self.screencast_gen),
             session_gen: Arc::clone(&self.session_gen),
             settings_br_duration_spin: self.settings.settings_br_duration_spin.clone(),
             settings_br_rooms_spin: self.settings.settings_br_rooms_spin.clone(),

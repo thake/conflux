@@ -30,6 +30,8 @@ pub struct WebRtcVideoSender {
     applied_bitrate_bps: Arc<AtomicU32>,
     applied_height: Arc<AtomicU32>,
     on_stream_ended: crate::pipeline::StreamEndedCallbackSlot,
+    #[cfg(target_os = "linux")]
+    _portal_fd_owner: std::sync::Mutex<Option<Arc<std::os::fd::OwnedFd>>>,
 }
 
 impl WebRtcVideoSender {
@@ -337,6 +339,8 @@ impl WebRtcVideoSender {
         }
 
         let sent_frames = Arc::new(AtomicU64::new(0));
+        let start_guard_flag_slot: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let keyframe_flag: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
             Arc::new(std::sync::Mutex::new(None));
         let quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>> =
@@ -628,8 +632,14 @@ impl WebRtcVideoSender {
             primary_encoder = built_enc;
             appsinks.push(appsink.clone());
 
-            let last_pli_kf: std::sync::Mutex<Option<std::time::Instant>> =
-                std::sync::Mutex::new(None);
+            let last_pli_kf = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+            screenshare::attach_pre_encode_pli_probe(
+                &primary_encoder,
+                is_screenshare,
+                Arc::clone(&keyframe_cb),
+                Arc::clone(&last_pli_kf),
+            );
+            let start_flag_cb = Arc::clone(&start_guard_flag_slot);
             appsink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |sink| {
@@ -648,6 +658,11 @@ impl WebRtcVideoSender {
                         }
                         let n = sent_cb.fetch_add(1, Ordering::Relaxed) + 1;
                         if n == 1 {
+                            if let Ok(guard) = start_flag_cb.try_lock()
+                                && let Some(ref f) = *guard
+                            {
+                                f.store(true, Ordering::Release);
+                            }
                             tracing::info!(
                                 encoder = %enc_cb.display_label(),
                                 bytes = bytes.len(),
@@ -686,7 +701,18 @@ impl WebRtcVideoSender {
                                 );
                             }
                         }
-                        if let Ok(guard) = keyframe_cb.try_lock()
+                        let is_keyframe_buf = !buf.flags().contains(gst::BufferFlags::DELTA_UNIT);
+                        if is_keyframe_buf {
+                            let now = std::time::Instant::now();
+                            if let Ok(mut lp) = last_pli_kf.try_lock() {
+                                *lp = Some(now);
+                            }
+                            if let Ok(guard) = keyframe_cb.try_lock()
+                                && let Some(ref flag) = *guard
+                            {
+                                flag.store(false, Ordering::Relaxed);
+                            }
+                        } else if let Ok(guard) = keyframe_cb.try_lock()
                             && let Some(ref flag) = *guard
                             && flag.load(Ordering::Relaxed)
                         {
@@ -719,7 +745,16 @@ impl WebRtcVideoSender {
                             ))
                             .is_err()
                         {
-                            let _ = enc_cb.force_keyframe();
+                            let now = std::time::Instant::now();
+                            let can_emit = last_pli_kf.try_lock().ok().is_some_and(|g| {
+                                screenshare::should_emit_pli_keyframe(is_screenshare, *g, now)
+                            });
+                            if can_emit {
+                                if let Ok(mut lp) = last_pli_kf.try_lock() {
+                                    *lp = Some(now);
+                                }
+                                let _ = enc_cb.force_keyframe();
+                            }
                         }
                         Ok(gst::FlowSuccess::Ok)
                     })
@@ -747,7 +782,18 @@ impl WebRtcVideoSender {
             }
         }
 
-        start_guard.disarm();
+        if is_pipewire_screen {
+            if let Some(flag) = start_guard.disarm_deferred() {
+                if sent_frames.load(Ordering::Acquire) > 0 {
+                    flag.store(true, Ordering::Release);
+                }
+                if let Ok(mut g) = start_guard_flag_slot.lock() {
+                    *g = Some(flag);
+                }
+            }
+        } else {
+            start_guard.disarm();
+        }
         tracing::info!(
             encoder = %enc_label,
             is_screenshare,
@@ -769,7 +815,18 @@ impl WebRtcVideoSender {
             applied_bitrate_bps,
             applied_height,
             on_stream_ended,
+            #[cfg(target_os = "linux")]
+            _portal_fd_owner: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Retains a ref-counted handle to the Wayland portal PipeWire FD so `pipewiresrc` is
+    /// structurally guaranteed to tear down before the underlying FD closes.
+    #[cfg(target_os = "linux")]
+    pub fn set_portal_fd_owner(&self, fd: Arc<std::os::fd::OwnedFd>) {
+        if let Ok(mut guard) = self._portal_fd_owner.lock() {
+            *guard = Some(fd);
+        }
     }
 
     /// Registers a one-shot callback invoked when an external desktop-shell stop (e.g. GNOME
@@ -811,70 +868,6 @@ impl WebRtcVideoSender {
 
     pub fn codec(&self) -> VideoCodec {
         self.encoder.codec
-    }
-
-    pub fn encoder_name(&self) -> &str {
-        &self.encoder.element_name
-    }
-
-    pub fn is_hardware_encoder(&self) -> bool {
-        self.encoder.is_hardware
-    }
-
-    pub fn encoder_label(&self) -> String {
-        self.encoder.display_label()
-    }
-
-    pub fn set_keyframe_flag(&self, flag: Arc<AtomicBool>) {
-        if let Ok(mut guard) = self.keyframe_flag.lock() {
-            *guard = Some(flag);
-        }
-    }
-
-    pub fn set_quality_controller(&self, q: Arc<AdaptiveVideoQuality>) {
-        if let Ok(mut guard) = self.quality.lock() {
-            *guard = Some(q);
-        }
-    }
-
-    /// Attaches a lock-free SFU subscribed-layer bitmask (driven by LiveKit
-    /// `SubscribedQualityUpdate`) so unsubscribed spatial layers pause at 0% encode CPU.
-    pub fn set_sfu_subscribed_mask(&self, mask: Arc<AtomicU8>) {
-        if let Ok(mut guard) = self.sfu_subscribed_mask.lock() {
-            *guard = Some(mask);
-        }
-    }
-
-    pub fn current_bitrate_bps(&self) -> u32 {
-        self.applied_bitrate_bps.load(Ordering::Relaxed)
-    }
-
-    pub fn force_keyframe(&self) {
-        if self.layer_states.is_empty() {
-            let _ = self.encoder.force_keyframe();
-        } else {
-            for l in &self.layer_states {
-                l.force_kf.store(true, Ordering::Relaxed);
-                let _ = l.encoder.force_keyframe();
-            }
-        }
-    }
-
-    pub fn preview_sink_element(&self) -> Option<&gst::Element> {
-        self.preview_sink.as_ref()
-    }
-
-    pub fn sent_frame_count(&self) -> u64 {
-        self.sent_frames.load(Ordering::Relaxed)
-    }
-}
-
-impl Drop for WebRtcVideoSender {
-    fn drop(&mut self) {
-        for sink in &self.appsinks {
-            sink.set_callbacks(gst_app::AppSinkCallbacks::builder().build());
-        }
-        let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
 

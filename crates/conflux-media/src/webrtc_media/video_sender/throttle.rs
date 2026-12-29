@@ -199,12 +199,11 @@ impl ThrottleInner {
     }
 
     fn take_encode_start(&mut self, pts_ns: Option<u64>) -> Option<Instant> {
-        if let Some(target_pts) = pts_ns
-            && let Some(pos) = self
+        if let Some(target_pts) = pts_ns {
+            let pos = self
                 .encode_starts
                 .iter()
-                .position(|(p, _)| *p == Some(target_pts))
-        {
+                .position(|(p, _)| *p == Some(target_pts))?;
             for _ in 0..pos {
                 self.encode_starts.pop_front();
             }
@@ -253,6 +252,8 @@ impl ThrottleInner {
             };
             let since_step = now.saturating_duration_since(self.last_step_at);
 
+            let bitrate_throttling = self.bitrate_drops_window > 0
+                || self.accumulator_bits > (self.target_bps as f64) * BUCKET_DROP_SECS;
             if self.usage_ema > over_thresh
                 && self.rung_idx > 0
                 && self.frames_since_step >= OVERUSE_MIN_FRAMES
@@ -273,7 +274,8 @@ impl ThrottleInner {
                     last_encode_ms = enc_ms.round() as u32,
                     "Screenshare OveruseFrameDetector stepped down FPS (maintain-resolution)"
                 );
-            } else if self.usage_ema < under_thresh
+            } else if !bitrate_throttling
+                && self.usage_ema < under_thresh
                 && self.rung_idx + 1 < self.ladder.len()
                 && self.frames_since_step >= UNDERUSE_MIN_FRAMES
                 && since_step >= UNDERUSE_HOLD
@@ -609,6 +611,43 @@ mod tests {
         assert_eq!(
             throttle.should_admit_frame(t0 + Duration::from_millis(196)),
             GateDecision::Admit
+        );
+    }
+
+    #[test]
+    fn unmatched_pts_does_not_corrupt_later_frames_and_bitrate_drops_suppress_recovery() {
+        let t0 = Instant::now();
+        let throttle = ScreenshareEncoderThrottle::new_at("vp8enc", false, 10, 1_000_000, t0);
+        throttle.on_encode_start(Some(500), t0);
+        // Output with unknown PTS (e.g. duplicate/out-of-band) must NOT pop PTS 500.
+        throttle.on_frame_encoded(Some(999), t0 + Duration::from_millis(5), 5_000, 1_000_000);
+        {
+            let inner = throttle.inner.lock().unwrap();
+            assert_eq!(inner.encode_starts.len(), 1);
+            assert_eq!(inner.encode_starts[0].0, Some(500));
+        }
+        // Step down FPS via CPU overuse, then trigger bitrate drop: fast encodes must NOT
+        // immediately step FPS back up while bitrate throttling is active.
+        {
+            let mut inner = throttle.inner.lock().unwrap();
+            inner.rung_idx = 1; // stepped down from max rung
+            inner.usage_ema = 0.2;
+            inner.bitrate_drops_window = 2;
+            inner.frames_since_step = 20;
+            inner.last_step_at = t0;
+        }
+        let t_later = t0 + Duration::from_secs(12);
+        throttle.on_encode_start(Some(600), t_later);
+        throttle.on_frame_encoded(
+            Some(600),
+            t_later + Duration::from_millis(5),
+            10_000,
+            1_000_000,
+        );
+        assert_eq!(
+            throttle.inner.lock().unwrap().rung_idx,
+            1,
+            "FPS must not recover upward while bitrate throttling is active"
         );
     }
 }

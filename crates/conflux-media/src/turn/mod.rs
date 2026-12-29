@@ -215,7 +215,16 @@ impl TurnAllocation {
 
     /// Queues an outbound DTLS-SRTP/STUN payload for delivery to `peer` via the TURN relay.
     pub fn send_to_peer(&self, peer: SocketAddr, payload: Vec<u8>) {
-        let _ = self.tx_to_relay.try_send((peer, payload));
+        if self.tx_to_relay.try_send((peer, payload)).is_err() {
+            static DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(100) {
+                warn!(
+                    drops = n,
+                    "TURN tx_to_relay queue full; dropped outbound packet"
+                );
+            }
+        }
     }
 
     /// Tries to allocate a TURN relay on the first reachable server in `servers`.
@@ -327,6 +336,7 @@ impl TurnAllocation {
         let sock = UdpSocket::bind(bind)
             .await
             .map_err(|e| MediaError::Pipeline(format!("TURN-UDP bind failed: {e}")))?;
+        crate::webrtc::enlarge_udp_socket_buffers(&sock);
         sock.connect(server_addr)
             .await
             .map_err(|e| MediaError::Pipeline(format!("TURN-UDP connect failed: {e}")))?;
@@ -379,7 +389,7 @@ impl TurnAllocation {
         let mapped_addr = alloc_res.xor_mapped_addr;
         let lifetime = alloc_res.lifetime.unwrap_or(600).clamp(60, 3600);
 
-        let (tx_to_relay, mut out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
+        let (tx_to_relay, mut out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
         let (in_tx, rx_from_relay) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let password_owned = cfg.credential.clone();
@@ -589,7 +599,7 @@ impl TurnAllocation {
         let mapped_addr = alloc_res.xor_mapped_addr;
         let lifetime = alloc_res.lifetime.unwrap_or(600).clamp(60, 3600);
 
-        let (tx_to_relay, mut out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
+        let (tx_to_relay, mut out_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1024);
         let (in_tx, rx_from_relay) = mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let (stale_nonce_tx, mut stale_nonce_rx) = mpsc::channel::<(Option<String>, String)>(8);

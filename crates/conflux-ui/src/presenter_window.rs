@@ -908,6 +908,7 @@ pub(crate) fn enter_minimal_presenter_mode(
         let Some(pw) = m.presenter_window.clone() else {
             return;
         };
+        m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
         m.main_window_hold_guard = Some(app.hold());
         m.main_window_hidden_for_share = true;
         pw

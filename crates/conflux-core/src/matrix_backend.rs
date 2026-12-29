@@ -176,11 +176,17 @@ impl MeetingProvider for MatrixProvider {
     }
 }
 
+/// LiveKit-authoritative per-user media track state cached across Matrix `/sync` updates so
+/// MSC3401 membership refreshes never clobber live mic/camera/screenshare badges.
+type MatrixLkMediaMap =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, (bool, bool, bool)>>>;
+
 pub struct MatrixBackend {
     client: MatrixClient,
     events_tx: broadcast::Sender<ConferenceEvent>,
     bridge_task: tokio::task::JoinHandle<()>,
     session: Arc<Mutex<Option<Arc<LiveKitSession>>>>,
+    lk_media_state: MatrixLkMediaMap,
     media_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     publish_only: std::sync::atomic::AtomicBool,
 }
@@ -190,6 +196,9 @@ impl MatrixBackend {
         let client = MatrixClient::new().map_err(|e| CoreError::Protocol(e.to_string()))?;
         let mut mrx = client.subscribe();
         let (events_tx, _) = broadcast::channel(256);
+        let lk_media_state: MatrixLkMediaMap =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let lk_media_bg = Arc::clone(&lk_media_state);
         let tx = events_tx.clone();
         let bridge_task = tokio::spawn(async move {
             loop {
@@ -210,13 +219,19 @@ impl MatrixBackend {
                             }
                         }
                         MatrixEvent::ParticipantJoined(p) => {
-                            let _ = tx.send(ConferenceEvent::ParticipantJoined(map_participant(p)));
+                            let _ = tx.send(ConferenceEvent::ParticipantJoined(
+                                map_participant_with_lk(p, &lk_media_bg),
+                            ));
                         }
                         MatrixEvent::ParticipantUpdated(p) => {
-                            let _ =
-                                tx.send(ConferenceEvent::ParticipantUpdated(map_participant(p)));
+                            let _ = tx.send(ConferenceEvent::ParticipantUpdated(
+                                map_participant_with_lk(p, &lk_media_bg),
+                            ));
                         }
                         MatrixEvent::ParticipantLeft { user_id } => {
+                            if let Ok(mut m) = lk_media_bg.lock() {
+                                m.remove(&user_id);
+                            }
                             let _ = tx.send(ConferenceEvent::ParticipantLeft { id: user_id });
                         }
                         MatrixEvent::ChatReceived(m) => {
@@ -271,6 +286,7 @@ impl MatrixBackend {
             events_tx,
             bridge_task,
             session: Arc::new(Mutex::new(None)),
+            lk_media_state,
             media_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
             publish_only: std::sync::atomic::AtomicBool::new(false),
         })
@@ -292,15 +308,53 @@ impl Drop for MatrixBackend {
     }
 }
 
-fn map_participant(p: MatrixParticipant) -> ConferenceParticipant {
+fn extract_lk_media_state(p: &conflux_livekit::LiveKitParticipant) -> (bool, bool, bool) {
+    // Prefer Microphone track over ScreenShareAudio so desktop audio never masks a muted mic.
+    let audio_muted = p
+        .tracks
+        .iter()
+        .find(|t| {
+            t.kind == conflux_livekit::LiveKitTrackKind::Audio
+                && t.source == conflux_livekit::LiveKitTrackSource::Microphone
+        })
+        .or_else(|| {
+            p.tracks.iter().find(|t| {
+                t.kind == conflux_livekit::LiveKitTrackKind::Audio
+                    && t.source != conflux_livekit::LiveKitTrackSource::ScreenShareAudio
+            })
+        })
+        .map(|t| t.muted)
+        .unwrap_or(true);
+    let video_active = p.tracks.iter().any(|t| {
+        t.kind == conflux_livekit::LiveKitTrackKind::Video
+            && t.source == conflux_livekit::LiveKitTrackSource::Camera
+            && !t.muted
+    });
+    let screen_sharing = p
+        .tracks
+        .iter()
+        .any(|t| t.source == conflux_livekit::LiveKitTrackSource::ScreenShare && !t.muted);
+    (audio_muted, video_active, screen_sharing)
+}
+
+fn map_participant_with_lk(
+    p: MatrixParticipant,
+    lk_media_state: &MatrixLkMediaMap,
+) -> ConferenceParticipant {
+    let cached = lk_media_state
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&p.user_id).copied());
+    let (audio_muted, video_active, screen_sharing) =
+        cached.unwrap_or((!p.in_rtc_call, p.in_rtc_call, false));
     ConferenceParticipant {
         id: p.user_id,
         display_name: p.display_name,
         role: ConferenceRole::Attendee,
         in_lobby: false,
-        audio_muted: !p.in_rtc_call,
-        video_active: p.in_rtc_call,
-        screen_sharing: false,
+        audio_muted,
+        video_active,
+        screen_sharing,
         hand_raised: p.hand_raised,
         reaction_emoji: None,
     }
@@ -384,7 +438,10 @@ impl MeetingBackend for MatrixBackend {
         let _ = self
             .events_tx
             .send(ConferenceEvent::StateChanged(ConferenceState::Connected));
-        info!(sfu = %grant.url, "MatrixRTC connected to LiveKit SFU via lk-jwt-service grant");
+        info!(
+            sfu = %crate::protocol::redact_url_secrets(&grant.url),
+            "MatrixRTC connected to LiveKit SFU via lk-jwt-service grant"
+        );
         Ok(())
     }
 
@@ -435,12 +492,15 @@ impl MeetingBackend for MatrixBackend {
             .participants()
             .await
             .into_iter()
-            .map(map_participant)
+            .map(|p| map_participant_with_lk(p, &self.lk_media_state))
             .collect()
     }
 
     async fn leave(&mut self) -> CoreResult<()> {
         self.abort_media_tasks();
+        if let Ok(mut m) = self.lk_media_state.lock() {
+            m.clear();
+        }
         if let Some(sess) = self.session.lock().await.take() {
             sess.close().await;
         }
@@ -467,6 +527,17 @@ impl MeetingBackend for MatrixBackend {
         self.abort_media_tasks();
         let lk_events = session.client.subscribe();
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        // Hydrate LiveKit-authoritative track state for already-present participants before
+        // publishing so Matrix `/sync` updates never clobber initial mute/cam/screen badges.
+        if let Ok(mut cache) = self.lk_media_state.lock() {
+            cache.clear();
+            for p in &session.join_info.other_participants {
+                let uid = normalize_matrix_speaker_key(&p.identity);
+                if !uid.is_empty() {
+                    cache.insert(uid, extract_lk_media_state(p));
+                }
+            }
+        }
         let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
         let _ = session
             .publish_audio_and_video("", cam_w as u32, cam_h as u32, bind_addr)
@@ -475,6 +546,7 @@ impl MeetingBackend for MatrixBackend {
         struct MatrixLiveKitHooks {
             client: MatrixClient,
             session_slot: Arc<Mutex<Option<Arc<LiveKitSession>>>>,
+            lk_media_state: MatrixLkMediaMap,
         }
         #[async_trait]
         impl crate::livekit_session::bridge::LiveKitBridgeHooks for MatrixLiveKitHooks {
@@ -500,20 +572,10 @@ impl MeetingBackend for MatrixBackend {
                 if user_id.is_empty() {
                     return;
                 }
-                let audio_muted = p
-                    .tracks
-                    .iter()
-                    .find(|t| t.kind == conflux_livekit::LiveKitTrackKind::Audio)
-                    .map(|t| t.muted)
-                    .unwrap_or(false);
-                let video_active = p.tracks.iter().any(|t| {
-                    t.kind == conflux_livekit::LiveKitTrackKind::Video
-                        && t.source == conflux_livekit::LiveKitTrackSource::Camera
-                        && !t.muted
-                });
-                let screen_sharing = p.tracks.iter().any(|t| {
-                    t.source == conflux_livekit::LiveKitTrackSource::ScreenShare && !t.muted
-                });
+                let (audio_muted, video_active, screen_sharing) = extract_lk_media_state(p);
+                if let Ok(mut cache) = self.lk_media_state.lock() {
+                    cache.insert(user_id.clone(), (audio_muted, video_active, screen_sharing));
+                }
                 let roster = self.client.participants().await;
                 let existing = roster.into_iter().find(|mp| mp.user_id == user_id);
                 let display_name = existing
@@ -537,6 +599,9 @@ impl MeetingBackend for MatrixBackend {
                     }));
             }
             async fn on_bridge_closed(&self) {
+                if let Ok(mut cache) = self.lk_media_state.lock() {
+                    cache.clear();
+                }
                 *self.session_slot.lock().await = None;
             }
         }
@@ -549,6 +614,7 @@ impl MeetingBackend for MatrixBackend {
                 hooks: MatrixLiveKitHooks {
                     client: self.client.clone(),
                     session_slot: Arc::clone(&self.session),
+                    lk_media_state: Arc::clone(&self.lk_media_state),
                 },
             },
         )

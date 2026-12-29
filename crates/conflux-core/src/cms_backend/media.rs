@@ -268,25 +268,13 @@ pub(super) async fn establish_cms_webrtc_peer(
     .await
     .map_err(|_| CoreError::Media("Timed out waiting for CMS SDP Answer".into()))??;
 
-    let redact_sdp = |s: &str| -> String {
-        s.lines()
-            .map(|l| {
-                if l.trim_start().starts_with("a=ice-pwd:") {
-                    "a=ice-pwd:[REDACTED]"
-                } else {
-                    l
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\r\n")
-    };
     let normalized_answer = normalize_cms_sdp_answer(&answer_sdp);
-    tracing::debug!(offer = %redact_sdp(&offer_sdp), "CMS local SDP offer");
-    tracing::debug!(answer = %redact_sdp(&normalized_answer), "CMS normalized SDP answer");
+    tracing::debug!(offer = %crate::protocol::redact_sdp(&offer_sdp), "CMS local SDP offer");
+    tracing::debug!(answer = %crate::protocol::redact_sdp(&normalized_answer), "CMS normalized SDP answer");
     if let Err(e) = peer.apply_answer(&normalized_answer) {
         tracing::warn!(
             answer_len = normalized_answer.len(),
-            answer_preview = %redact_sdp(&normalized_answer).chars().take(1500).collect::<String>(),
+            answer_preview = %crate::protocol::redact_sdp(&normalized_answer).chars().take(1500).collect::<String>(),
             "CMS WebRTC apply_answer failed"
         );
         return Err(CoreError::Media(format!(

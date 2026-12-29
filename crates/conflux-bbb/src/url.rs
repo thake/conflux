@@ -33,33 +33,10 @@ impl std::fmt::Debug for BbbMeetingUrl {
 }
 
 impl BbbMeetingUrl {
-    /// Returns the meeting URL with any sensitive query parameters (`sessionToken`, `checksum`, `password`, `token`) redacted.
+    /// Returns the meeting URL with any sensitive query parameters, userinfo passwords, and
+    /// fragment secrets redacted via shared `conflux_common::redact_url_secrets`.
     pub fn redacted_url(&self) -> String {
-        let Ok(mut parsed) = Url::parse(&self.raw) else {
-            return self.origin.clone();
-        };
-        let pairs: Vec<(String, String)> = parsed
-            .query_pairs()
-            .map(|(k, v)| {
-                let low = k.to_ascii_lowercase();
-                if matches!(
-                    low.as_str(),
-                    "sessiontoken" | "token" | "access_token" | "checksum" | "password" | "secret"
-                ) {
-                    (k.into_owned(), "[REDACTED]".to_string())
-                } else {
-                    (k.into_owned(), v.into_owned())
-                }
-            })
-            .collect();
-        parsed.set_query(None);
-        if !pairs.is_empty() {
-            let mut qp = parsed.query_pairs_mut();
-            for (k, v) in pairs {
-                qp.append_pair(&k, &v);
-            }
-        }
-        parsed.to_string()
+        conflux_common::redact_url_secrets(&self.raw)
     }
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
@@ -175,6 +152,26 @@ mod tests {
         assert_eq!(
             BbbMeetingUrl::match_score("https://meet.company.com/alice/ABCD1234"),
             0
+        );
+    }
+
+    #[test]
+    fn redacted_url_strips_all_sensitive_params_and_userinfo() {
+        let u = BbbMeetingUrl::parse(
+            "https://alice:topsecret@bbb.example.org/bigbluebutton/api/join?meetingID=demo&password=pw123&passcode=9999&access_code=4321&sessionToken=tok123&checksum=deadbeef#token=fragsecret",
+        )
+        .unwrap();
+        let red = u.redacted_url();
+        assert!(!red.contains("topsecret"), "userinfo leaked: {red}");
+        assert!(!red.contains("pw123"), "password leaked: {red}");
+        assert!(!red.contains("9999"), "passcode leaked: {red}");
+        assert!(!red.contains("4321"), "access_code leaked: {red}");
+        assert!(!red.contains("tok123"), "sessionToken leaked: {red}");
+        assert!(!red.contains("deadbeef"), "checksum leaked: {red}");
+        assert!(!red.contains("fragsecret"), "fragment token leaked: {red}");
+        assert!(
+            red.contains("meetingID=demo"),
+            "non-secret param lost: {red}"
         );
     }
 }

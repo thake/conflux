@@ -12,6 +12,9 @@ pub struct SrtpVideoSender {
     applied_height: Arc<AtomicU32>,
     encoder_name: String,
     is_hardware_encoder: bool,
+    /// Retains the Wayland portal PipeWire FD (if any) until *after* `pipeline` is stopped.
+    #[allow(dead_code)]
+    portal_fd_owner: std::sync::Mutex<Option<Arc<std::os::fd::OwnedFd>>>,
 }
 
 impl SrtpVideoSender {
@@ -751,6 +754,7 @@ impl SrtpVideoSender {
         if with_preview
             && let Ok(gtk_sink) = gst::ElementFactory::make("gtk4paintablesink")
                 .name("srtp-local-preview-sink")
+                .property("enable-last-sample", false)
                 .build()
         {
             let prev_queue = gst::ElementFactory::make("queue")
@@ -792,7 +796,15 @@ impl SrtpVideoSender {
             applied_height,
             encoder_name,
             is_hardware_encoder,
+            portal_fd_owner: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Retains ownership of the portal PipeWire FD until after `SrtpVideoSender` stops and drops.
+    pub fn set_portal_fd_owner(&self, fd: Arc<std::os::fd::OwnedFd>) {
+        if let Ok(mut guard) = self.portal_fd_owner.lock() {
+            *guard = Some(fd);
+        }
     }
 
     pub fn current_encoded_height(&self) -> u32 {

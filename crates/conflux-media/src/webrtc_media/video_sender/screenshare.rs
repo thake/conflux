@@ -28,6 +28,42 @@ pub(super) fn should_emit_pli_keyframe(
     last_pli.is_none_or(|prev| now.saturating_duration_since(prev) >= SCREENSHARE_PLI_COOLDOWN)
 }
 
+/// Attaches a pre-encode PLI/FIR probe onto the encoder's sink pad so keyframe requests arriving
+/// during a static screen (`keepalive-time=1000ms`) fire on the next entering buffer rather than
+/// waiting an extra keepalive interval after `appsink` finishes a P-frame.
+pub(super) fn attach_pre_encode_pli_probe(
+    enc: &BuiltVideoEncoder,
+    is_screenshare: bool,
+    keyframe_flag: std::sync::Arc<
+        std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    >,
+    last_pli_kf: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
+) {
+    let Some(enc_sink_pad) = enc.element.static_pad("sink") else {
+        return;
+    };
+    let enc_weak = enc.downgrade();
+    enc_sink_pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        if let Ok(guard) = keyframe_flag.try_lock()
+            && let Some(ref flag) = *guard
+            && flag.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let now = Instant::now();
+            let can_emit = last_pli_kf
+                .try_lock()
+                .ok()
+                .is_some_and(|g| should_emit_pli_keyframe(is_screenshare, *g, now));
+            if can_emit && flag.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(mut lp) = last_pli_kf.try_lock() {
+                    *lp = Some(now);
+                }
+                let _ = enc_weak.force_keyframe();
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
 /// Builds upstream `capsfilter` caps for `pipewiresrc` screen capture.
 ///
 /// - When `allow_dmabuf` is `true` (VA-API `vapostproc` available and HW accel enabled), prefers
@@ -218,6 +254,85 @@ pub(super) fn link_linear_screenshare_frontend(
         gst::Element::link_many([src, rate, &scale, &conv, &out_filter, q_enc])
     }
     .map_err(|e| MediaError::Pipeline(format!("WebRTC CPU screenshare link failed: {e}")))
+}
+
+impl super::WebRtcVideoSender {
+    pub fn encoder_name(&self) -> &str {
+        &self.encoder.element_name
+    }
+
+    pub fn is_hardware_encoder(&self) -> bool {
+        self.encoder.is_hardware
+    }
+
+    pub fn encoder_label(&self) -> String {
+        self.encoder.display_label()
+    }
+
+    pub fn set_keyframe_flag(&self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        if let Ok(mut guard) = self.keyframe_flag.lock() {
+            *guard = Some(flag);
+        }
+    }
+
+    pub fn set_quality_controller(&self, q: std::sync::Arc<crate::AdaptiveVideoQuality>) {
+        if let Ok(mut guard) = self.quality.lock() {
+            *guard = Some(q);
+        }
+    }
+
+    /// Attaches a lock-free SFU subscribed-layer bitmask (driven by LiveKit
+    /// `SubscribedQualityUpdate`) so unsubscribed spatial layers pause at 0% encode CPU.
+    pub fn set_sfu_subscribed_mask(&self, mask: std::sync::Arc<std::sync::atomic::AtomicU8>) {
+        if let Ok(mut guard) = self.sfu_subscribed_mask.lock() {
+            *guard = Some(mask);
+        }
+    }
+
+    pub fn current_bitrate_bps(&self) -> u32 {
+        self.applied_bitrate_bps
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn force_keyframe(&self) {
+        if self.layer_states.is_empty() {
+            let _ = self.encoder.force_keyframe();
+        } else {
+            for l in &self.layer_states {
+                l.force_kf.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = l.encoder.force_keyframe();
+            }
+        }
+    }
+
+    pub fn preview_sink_element(&self) -> Option<&gst::Element> {
+        self.preview_sink.as_ref()
+    }
+
+    pub fn sent_frame_count(&self) -> u64 {
+        self.sent_frames.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl std::fmt::Debug for super::WebRtcVideoSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebRtcVideoSender")
+            .field("encoder", &self.encoder.element_name)
+            .field("codec", &self.encoder.codec)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for super::WebRtcVideoSender {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.on_stream_ended.lock() {
+            *guard = None;
+        }
+        for sink in &self.appsinks {
+            sink.set_callbacks(gstreamer_app::AppSinkCallbacks::builder().build());
+        }
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
 }
 
 #[cfg(test)]

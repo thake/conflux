@@ -36,16 +36,31 @@ pub(super) async fn handle_graphql_frame(
             let _ = tx.send(Err(BbbError::GraphQl(frame.to_string())));
             return;
         }
-        // If BBB 4.0 `livekitRooms` field was rejected by a BBB 3.0 server, automatically
-        // fall back to BBB 3.0's `user_current { livekit { livekitToken } }` query once.
-        let send_v3_fallback = {
+        // Schema compatibility fallbacks when older BBB 3.0.x rejects newer Hasura fields
+        // (`livekitRooms` on BBB 3.0, or `voice.deafened` on BBB 3.0.0–3.0.5).
+        let (send_v3_fallback, send_user_list_fallback, send_user_current_fallback) = {
             let mut s = shared.write().await;
-            if s.livekit_v4_sub_id.as_deref() == Some(id) && !s.livekit_v3_fallback_sent {
+            let lk = if s.livekit_v4_sub_id.as_deref() == Some(id) && !s.livekit_v3_fallback_sent {
                 s.livekit_v3_fallback_sent = true;
                 true
             } else {
                 false
-            }
+            };
+            let ul = if s.user_list_sub_id.as_deref() == Some(id) && !s.user_list_no_deafened_sent {
+                s.user_list_no_deafened_sent = true;
+                true
+            } else {
+                false
+            };
+            let uc = if s.user_current_state_sub_id.as_deref() == Some(id)
+                && !s.user_current_no_deafened_sent
+            {
+                s.user_current_no_deafened_sent = true;
+                true
+            } else {
+                false
+            };
+            (lk, ul, uc)
         };
         if send_v3_fallback {
             debug!(
@@ -62,6 +77,42 @@ pub(super) async fn handle_graphql_frame(
                 }
             });
             out_frames.push(fallback_msg.to_string());
+        }
+        if send_user_list_fallback {
+            debug!("BBB UserListSubscription rejected; retrying without voice.deafened");
+            let new_id = Uuid::new_v4().to_string();
+            shared.write().await.user_list_sub_id = Some(new_id.clone());
+            out_frames.push(
+                json!({
+                    "id": new_id,
+                    "type": "subscribe",
+                    "payload": {
+                        "operationName": "UserListSubscription",
+                        "query": "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter pinned raiseHand reactionEmoji voice { joined listenOnly muted talking floor } cameras { streamId } } }",
+                        "variables": {},
+                        "extensions": {}
+                    }
+                })
+                .to_string(),
+            );
+        }
+        if send_user_current_fallback {
+            debug!("BBB UserCurrentStateSubscription rejected; retrying without voice.deafened");
+            let new_id = Uuid::new_v4().to_string();
+            shared.write().await.user_current_state_sub_id = Some(new_id.clone());
+            out_frames.push(
+                json!({
+                    "id": new_id,
+                    "type": "subscribe",
+                    "payload": {
+                        "operationName": "UserCurrentStateSubscription",
+                        "query": "subscription UserCurrentStateSubscription { user_current { userId pinned voice { joined listenOnly muted talking floor } } }",
+                        "variables": {},
+                        "extensions": {}
+                    }
+                })
+                .to_string(),
+            );
         }
         return;
     }
@@ -226,6 +277,8 @@ pub(super) async fn handle_graphql_frame(
                 generation,
                 role_update,
                 client_session_uuid,
+                self_priv_event,
+                self_force_muted_event,
             ) = {
                 let mut s = shared.write().await;
                 s.self_user_id = uid;
@@ -234,18 +287,79 @@ pub(super) async fn handle_graphql_frame(
                 {
                     s.self_display_name = Some(name.to_string());
                 }
-                s.is_moderator = role.eq_ignore_ascii_case("MODERATOR")
-                    || u.get("isModerator")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                s.is_presenter = u.get("presenter").and_then(Value::as_bool).unwrap_or(false);
+                if u.get("role").is_some() || u.get("isModerator").is_some() {
+                    s.is_moderator = role.eq_ignore_ascii_case("MODERATOR")
+                        || u.get("isModerator")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                }
+                if let Some(pres) = u.get("presenter").and_then(Value::as_bool) {
+                    s.is_presenter = pres;
+                }
                 let role_tuple = (s.is_moderator, s.is_presenter);
-                let role_update = if s.last_self_role != Some(role_tuple) {
+                let role_update = if (u.get("role").is_some()
+                    || u.get("isModerator").is_some()
+                    || u.get("presenter").is_some())
+                    && s.last_self_role != Some(role_tuple)
+                {
                     s.last_self_role = Some(role_tuple);
                     Some(role_tuple)
                 } else {
                     None
                 };
+                // Drive local `self_voice_joined`, `self_camera_privileged` (`pinned || floor`),
+                // and `SelfForceMuted` directly from `user_current` so rooms with >100 users or
+                // locked BBB 4.0 `hideUserList` rooms never lose self state.
+                let mut self_priv_event = None;
+                let mut self_force_muted_event = None;
+                if u.get("pinned").is_some() || u.get("voice").is_some() {
+                    let voice_joined = u
+                        .pointer("/voice/joined")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    s.self_voice_joined = voice_joined;
+                    if voice_joined {
+                        s.voice_joined_notify.notify_waiters();
+                    }
+                    let pinned = u.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                    let floor = u
+                        .pointer("/voice/floor")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let privileged = pinned || floor;
+                    if s.self_camera_privileged != privileged {
+                        s.self_camera_privileged = privileged;
+                        self_priv_event = Some(BbbEvent::SelfCameraPrivilegeUpdated {
+                            privileged,
+                            pinned,
+                            floor,
+                        });
+                    }
+                    let talking = u
+                        .pointer("/voice/talking")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let audio_muted = if talking || !voice_joined {
+                        false
+                    } else {
+                        u.pointer("/voice/muted")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                            || u.pointer("/voice/deafened")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                            || u.pointer("/voice/listenOnly")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                    };
+                    if let Some(prev_muted) = s.last_self_muted
+                        && !prev_muted
+                        && audio_muted
+                    {
+                        self_force_muted_event = Some(BbbEvent::SelfForceMuted(true));
+                    }
+                    s.last_self_muted = Some(audio_muted);
+                }
                 let sub_now = new_state == BbbState::Connected && !s.in_meeting_subscribed;
                 if sub_now {
                     s.in_meeting_subscribed = true;
@@ -253,9 +367,16 @@ pub(super) async fn handle_graphql_frame(
                     // the lobby are filtered as historical on initial `user_reaction` sync.
                     s.joined_at = Timestamp::now();
                 }
-                let ch = if s.state.as_ref() != Some(&new_state) {
-                    s.state = Some(new_state.clone());
-                    true
+                let ch = if u.get("joined").is_some()
+                    || u.get("currentlyInMeeting").is_some()
+                    || u.get("guestStatus").is_some()
+                {
+                    if s.state.as_ref() != Some(&new_state) {
+                        s.state = Some(new_state.clone());
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
@@ -265,6 +386,8 @@ pub(super) async fn handle_graphql_frame(
                     s.server_version.generation,
                     role_update,
                     s.client_session_uuid.clone(),
+                    self_priv_event,
+                    self_force_muted_event,
                 )
             };
             if let Some((is_moderator, is_presenter)) = role_update {
@@ -272,6 +395,12 @@ pub(super) async fn handle_graphql_frame(
                     is_moderator,
                     is_presenter,
                 });
+            }
+            if let Some(ev) = self_priv_event {
+                let _ = events_tx.send(ev);
+            }
+            if let Some(ev) = self_force_muted_event {
+                let _ = events_tx.send(ev);
             }
             if should_subscribe_in_meeting {
                 // Emit official BBB 3.0/4.0 HTML5 post-join speech options + initial chat last-seen.
@@ -316,6 +445,11 @@ pub(super) async fn handle_graphql_frame(
                     (
                         "UserListSubscription",
                         "subscription UserListSubscription { user(limit: 100, order_by: [{nameSortable: asc}]) { userId name role presenter pinned raiseHand reactionEmoji voice { joined listenOnly deafened muted talking floor } cameras { streamId } } }",
+                        json!({}),
+                    ),
+                    (
+                        "UserCurrentStateSubscription",
+                        "subscription UserCurrentStateSubscription { user_current { userId pinned voice { joined listenOnly deafened muted talking floor } } }",
                         json!({}),
                     ),
                     (
@@ -389,8 +523,18 @@ pub(super) async fn handle_graphql_frame(
                         json!({}),
                     ),
                 ] {
+                    let sub_id = Uuid::new_v4().to_string();
+                    if op_name == "UserListSubscription" {
+                        let mut st = shared.write().await;
+                        st.user_list_sub_id = Some(sub_id.clone());
+                        st.user_list_no_deafened_sent = false;
+                    } else if op_name == "UserCurrentStateSubscription" {
+                        let mut st = shared.write().await;
+                        st.user_current_state_sub_id = Some(sub_id.clone());
+                        st.user_current_no_deafened_sent = false;
+                    }
                     let msg = json!({
-                        "id": Uuid::new_v4().to_string(),
+                        "id": sub_id,
                         "type": "subscribe",
                         "payload": {
                             "operationName": op_name,

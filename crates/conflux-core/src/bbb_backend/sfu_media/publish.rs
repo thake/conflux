@@ -1,4 +1,4 @@
-use super::publish_guard::{SfuAbortGuard, refresh_turn_servers};
+use super::publish_guard::{SfuAbortGuard, parse_sdp_video_bandwidth_bps, refresh_turn_servers};
 use super::*;
 
 pub(super) struct SfuCtrlCtx {
@@ -20,6 +20,7 @@ pub(super) struct SfuCtrlCtx {
     pub(super) keyframe_for_sfu: Arc<std::sync::atomic::AtomicBool>,
     pub(super) screen_keyframe_for_sfu: Arc<std::sync::atomic::AtomicBool>,
     pub(super) quality_for_sfu: Arc<conflux_media::AdaptiveVideoQuality>,
+    pub(super) screen_quality_for_sfu: Arc<conflux_media::AdaptiveVideoQuality>,
     pub(super) ws_sfu_url: String,
     pub(super) token: String,
     pub(super) cookie: Option<String>,
@@ -55,6 +56,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
         keyframe_for_sfu,
         screen_keyframe_for_sfu,
         quality_for_sfu,
+        screen_quality_for_sfu,
         ws_sfu_url,
         token,
         cookie,
@@ -88,6 +90,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
         };
         let mut want_cam = false;
         let mut want_screen = false;
+        let server_interrupted_screen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut audio_ice_disc_since: Option<std::time::Instant> = None;
         let mut cam_ice_disc_since: Option<std::time::Instant> = None;
         let mut screen_ice_disc_since: Option<std::time::Instant> = None;
@@ -610,7 +613,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                     screen_keyframe_flag: Some(Arc::clone(
                                         &screen_keyframe_for_sfu,
                                     )),
-                                    quality: Some(Arc::clone(&quality_for_sfu)),
+                                    quality: Some(Arc::clone(&screen_quality_for_sfu)),
                                     turn_servers: ss_turn_servers.clone(),
                                     ..Default::default()
                                 })
@@ -652,6 +655,14 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                     );
                                     match peer.apply_answer(&normalized_ans) {
                                         Ok(_) => {
+                                            if let Some(sdp_cap_bps) =
+                                                parse_sdp_video_bandwidth_bps(&ans_sdp)
+                                            {
+                                                screen_quality_for_sfu
+                                                    .set_external_cap_bps(sdp_cap_bps);
+                                            }
+                                            server_interrupted_screen
+                                                .store(false, std::sync::atomic::Ordering::Release);
                                             let _ = codec_tx.send(peer.negotiated_video_codec());
                                             let handle = peer.start();
                                             outbound_sinks_tx.send_modify(|s| {
@@ -671,6 +682,8 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                             let ss_cmd_tx = cmd_tx_self.clone();
                                             let ss_events_tx = events_tx_sfu.clone();
                                             let ss_uid = self_uid.clone();
+                                            let ss_interrupted =
+                                                Arc::clone(&server_interrupted_screen);
                                             if let Some(prev) = guard.screen_watch_task.take() {
                                                 prev.abort();
                                             }
@@ -698,6 +711,10 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                                                     | Ok(SfuEvent::PlayStop { .. })
                                                                     | Ok(SfuEvent::Disconnected { .. }) => {
                                                                         warn!("BBB 3.0 SFU outbound screen share interrupted by server");
+                                                                        ss_interrupted.store(
+                                                                            true,
+                                                                            std::sync::atomic::Ordering::Release,
+                                                                        );
                                                                         if let Some(tx) = ss_cmd_tx.upgrade() {
                                                                             let _ = tx
                                                                                 .send(WebRtcMediaCommand::SetScreenShareActive {
@@ -785,10 +802,12 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                             ss_sfu.close();
                             info!("Stopped BBB 3.0 SFU outbound screen share");
                         }
-                        // Clear `local_sharing_screen` AFTER `stop_media`/`close` and only probe
-                        // for a remote share if another user took presenter rights (preventing
-                        // voluntary local stops from subscribing to our own dying GraphQL row).
-                        let check_remote = !bbb_client.is_presenter().await;
+                        // Clear `local_sharing_screen` AFTER `stop_media`/`close` and probe for
+                        // a remote share if the server interrupted our share (preemption before
+                        // GraphQL `SelfRoleUpdated` arrives) OR another user took presenter rights.
+                        let was_interrupted = server_interrupted_screen
+                            .swap(false, std::sync::atomic::Ordering::AcqRel);
+                        let check_remote = was_interrupted || !bbb_client.is_presenter().await;
                         local_sharing_screen.store(false, std::sync::atomic::Ordering::Release);
                         let _ = local_sharing_tx.send(LocalShareSignal::Idle { check_remote });
                     }

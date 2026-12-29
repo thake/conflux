@@ -9,6 +9,7 @@ impl AppContext {
     pub(crate) fn teardown_media(&self) {
         let (popout_to_close, pw_to_hide, should_restore_main, was_auto_fs) = {
             self.webrtc_start_gen.fetch_add(1, Ordering::SeqCst);
+            self.screencast_gen.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut g) = self.webrtc_start_task.lock()
                 && let Some(h) = g.take()
             {
@@ -32,11 +33,15 @@ impl AppContext {
                     if let Some(h) = vsr_slot.lock().await.take() {
                         h.abort();
                     }
-                    *nice_slot.lock().await = None;
+                    let taken_nice = nice_slot.lock().await.take();
+                    if let Some(nice) = taken_nice {
+                        let _ = tokio::task::spawn_blocking(move || drop(nice)).await;
+                    }
                     *offer_slot.lock().await = None;
                 });
             }
             let mut m = self.media.borrow_mut();
+            m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
             m.release_call_inhibit(&self.app);
             m.audio = None;
             m.mic_monitor = None;
@@ -230,6 +235,8 @@ impl AppContext {
             should_unfullscreen,
         ) = {
             let mut m = self.media.borrow_mut();
+            self.screencast_gen.fetch_add(1, Ordering::SeqCst);
+            m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
             let active = m.screencast.is_some()
                 || m.screen_capture.is_some()
                 || m.vbss_video_tx.is_some()
@@ -395,9 +402,14 @@ impl AppContext {
                     // Avoid `window.present()` so focus stays on the shared application.
                     let was_user_fs = self.window.is_fullscreen();
                     let target_geom = target_mon.geometry();
-                    if !was_user_fs {
-                        self.media.borrow_mut().auto_fullscreened_for_share = true;
-                    }
+                    let placement_gen = {
+                        let mut m = self.media.borrow_mut();
+                        m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
+                        if !was_user_fs {
+                            m.auto_fullscreened_for_share = true;
+                        }
+                        m.share_placement_gen
+                    };
                     let hold = self.app.hold();
                     let win_w = self.window.downgrade();
                     let media_w = Rc::downgrade(&self.media);
@@ -407,6 +419,13 @@ impl AppContext {
                             drop(hold);
                             return;
                         };
+                        let still_valid = media_w
+                            .upgrade()
+                            .is_some_and(|m| m.borrow().share_placement_gen == placement_gen);
+                        if !still_valid {
+                            drop(hold);
+                            return;
+                        }
                         if !was_user_fs && win.is_maximized() {
                             win.unmaximize();
                         }
@@ -419,12 +438,27 @@ impl AppContext {
                             glib::timeout_add_local_once(
                                 std::time::Duration::from_millis(200),
                                 move || {
+                                    let still_valid = media_unfs.upgrade().is_some_and(|m| {
+                                        m.borrow().share_placement_gen == placement_gen
+                                    });
+                                    if !still_valid {
+                                        return;
+                                    }
                                     if let Some(w) = win_unfs.upgrade() {
                                         w.unfullscreen();
                                         let win_max = w.downgrade();
+                                        let media_max = media_unfs.clone();
                                         glib::timeout_add_local_once(
                                             std::time::Duration::from_millis(120),
                                             move || {
+                                                let still_valid =
+                                                    media_max.upgrade().is_some_and(|m| {
+                                                        m.borrow().share_placement_gen
+                                                            == placement_gen
+                                                    });
+                                                if !still_valid {
+                                                    return;
+                                                }
                                                 let Some(w2) = win_max.upgrade() else {
                                                     return;
                                                 };
@@ -434,10 +468,19 @@ impl AppContext {
                                                 if w2.is_maximized() {
                                                     w2.unmaximize();
                                                     let win_remax = w2.downgrade();
+                                                    let media_remax = media_max.clone();
                                                     glib::timeout_add_local_once(
                                                         std::time::Duration::from_millis(60),
                                                         move || {
-                                                            if let Some(w3) = win_remax.upgrade()
+                                                            let still_valid = media_remax
+                                                                .upgrade()
+                                                                .is_some_and(|m| {
+                                                                    m.borrow().share_placement_gen
+                                                                        == placement_gen
+                                                                });
+                                                            if still_valid
+                                                                && let Some(w3) =
+                                                                    win_remax.upgrade()
                                                                 && !w3.is_fullscreen()
                                                             {
                                                                 w3.maximize();
@@ -448,10 +491,20 @@ impl AppContext {
                                                     w2.maximize();
                                                 }
                                                 let win_verify = w2.downgrade();
+                                                let media_verify = media_max.clone();
                                                 let min_w = (target_geom.width() * 4) / 5;
                                                 glib::timeout_add_local_once(
                                                     std::time::Duration::from_millis(220),
                                                     move || {
+                                                        let still_valid = media_verify
+                                                            .upgrade()
+                                                            .is_some_and(|m| {
+                                                                m.borrow().share_placement_gen
+                                                                    == placement_gen
+                                                            });
+                                                        if !still_valid {
+                                                            return;
+                                                        }
                                                         let Some(w4) = win_verify.upgrade() else {
                                                             return;
                                                         };
@@ -462,8 +515,18 @@ impl AppContext {
                                                         {
                                                             w4.unmaximize();
                                                             let win_fix = w4.downgrade();
+                                                            let media_fix = media_verify.clone();
                                                             glib::idle_add_local_once(move || {
-                                                                if let Some(w5) = win_fix.upgrade()
+                                                                let still_valid = media_fix
+                                                                    .upgrade()
+                                                                    .is_some_and(|m| {
+                                                                        m.borrow()
+                                                                            .share_placement_gen
+                                                                            == placement_gen
+                                                                    });
+                                                                if still_valid
+                                                                    && let Some(w5) =
+                                                                        win_fix.upgrade()
                                                                     && !w5.is_fullscreen()
                                                                 {
                                                                     w5.maximize();

@@ -168,6 +168,7 @@ pub(super) async fn run_rounds_17_20(
             quality: Arc::new(conflux_media::AdaptiveVideoQuality::new(
                 conflux_media::AdaptiveBitrateConfig::webrtc_camera(),
             )),
+            screen_quality: None,
             sfu_subscribed_simulcast_mask: Arc::new(std::sync::atomic::AtomicU8::new(
                 conflux_media::SIMULCAST_MASK_ALL,
             )),
@@ -232,6 +233,7 @@ pub(super) async fn run_rounds_17_20(
             quality: Arc::new(conflux_media::AdaptiveVideoQuality::new(
                 conflux_media::AdaptiveBitrateConfig::webrtc_camera(),
             )),
+            screen_quality: None,
             sfu_subscribed_simulcast_mask: Arc::new(std::sync::atomic::AtomicU8::new(
                 conflux_media::SIMULCAST_MASK_ALL,
             )),
@@ -471,6 +473,7 @@ pub(super) async fn run_rounds_17_20(
             quality: Arc::new(conflux_media::AdaptiveVideoQuality::new(
                 conflux_media::AdaptiveBitrateConfig::webrtc_camera(),
             )),
+            screen_quality: None,
             sfu_subscribed_simulcast_mask: Arc::new(std::sync::atomic::AtomicU8::new(
                 conflux_media::SIMULCAST_MASK_ALL,
             )),

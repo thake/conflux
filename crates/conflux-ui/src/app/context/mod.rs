@@ -117,6 +117,7 @@ pub(crate) struct AppContext {
     pub(crate) pending_leave_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) webrtc_start_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) webrtc_start_gen: Arc<AtomicU64>,
+    pub(crate) screencast_gen: Arc<AtomicU64>,
     pub(crate) session_gen: Arc<AtomicU64>,
     pub(crate) breakout_gen: Arc<AtomicU64>,
     pub(crate) session_sm: RefCell<SessionMachine>,

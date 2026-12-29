@@ -633,6 +633,10 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
             let fs = b.is_active();
             let auto_share_fs = media_fs.borrow().auto_fullscreened_for_share;
             if fs {
+                if !auto_share_fs {
+                    let mut m = media_fs.borrow_mut();
+                    m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
+                }
                 if !auto_share_fs
                     && let Some(w) = window_fs.upgrade()
                     && !w.is_fullscreen()
@@ -656,7 +660,11 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 );
                 fs_overlay_btn.set_tooltip_text(Some("Exit fullscreen (F11)"));
             } else {
-                media_fs.borrow_mut().auto_fullscreened_for_share = false;
+                {
+                    let mut m = media_fs.borrow_mut();
+                    m.auto_fullscreened_for_share = false;
+                    m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
+                }
                 if let Some(w) = window_fs.upgrade()
                     && w.is_fullscreen()
                 {

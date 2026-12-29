@@ -333,8 +333,9 @@ pub(crate) fn handle_switch_to_breakout_room(
                         ConferenceEvent::StateChanged(ConferenceState::Connected) => {
                             saw_connected = true;
                             if tx_ev
-                                .send(UiMsg::SessionScoped {
+                                .send(UiMsg::BreakoutScoped {
                                     session_gen: expected_br_gen,
+                                    breakout_gen: my_br_op_gen,
                                     msg: Box::new(UiMsg::Conference(
                                         ConferenceEvent::StateChanged(
                                             ConferenceState::Connected,
@@ -351,8 +352,9 @@ pub(crate) fn handle_switch_to_breakout_room(
                             if saw_connected =>
                         {
                             let _ = tx_ev
-                                .send(UiMsg::SessionScoped {
+                                .send(UiMsg::BreakoutScoped {
                                     session_gen: expected_br_gen,
+                                    breakout_gen: my_br_op_gen,
                                     msg: Box::new(UiMsg::ReturnToMainRoom),
                                 })
                                 .await;
@@ -363,8 +365,9 @@ pub(crate) fn handle_switch_to_breakout_room(
                             | ConferenceState::Denied { reason },
                         ) => {
                             let _ = tx_ev
-                                .send(UiMsg::SessionScoped {
+                                .send(UiMsg::BreakoutScoped {
                                     session_gen: expected_br_gen,
+                                    breakout_gen: my_br_op_gen,
                                     msg: Box::new(UiMsg::ActionErrorToast(
                                         format!(
                                             "Breakout room ended: {reason}"
@@ -373,8 +376,9 @@ pub(crate) fn handle_switch_to_breakout_room(
                                 })
                                 .await;
                             let _ = tx_ev
-                                .send(UiMsg::SessionScoped {
+                                .send(UiMsg::BreakoutScoped {
                                     session_gen: expected_br_gen,
+                                    breakout_gen: my_br_op_gen,
                                     msg: Box::new(UiMsg::ReturnToMainRoom),
                                 })
                                 .await;
@@ -391,8 +395,9 @@ pub(crate) fn handle_switch_to_breakout_room(
                         | ConferenceEvent::CapabilitiesChanged(_) => {}
                         other => {
                             if tx_ev
-                                .send(UiMsg::SessionScoped {
+                                .send(UiMsg::BreakoutScoped {
                                     session_gen: expected_br_gen,
+                                    breakout_gen: my_br_op_gen,
                                     msg: Box::new(UiMsg::Conference(other)),
                                 })
                                 .await

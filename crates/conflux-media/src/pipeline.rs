@@ -78,6 +78,14 @@ impl<'a> PipelineStartGuard<'a> {
         }
         self.pipeline = None;
     }
+
+    /// Disarms RAII teardown on return while keeping `startup_complete` `false` until the caller
+    /// observes the first live frame (preventing pre-frame-1 PipeWire/VA negotiation errors from
+    /// being misclassified as external desktop-shell stops).
+    pub fn disarm_deferred(mut self) -> Option<Arc<AtomicBool>> {
+        self.pipeline = None;
+        self.startup_complete.take()
+    }
 }
 
 impl Drop for PipelineStartGuard<'_> {

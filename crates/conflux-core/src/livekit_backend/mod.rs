@@ -123,10 +123,17 @@ impl Drop for LiveKitBackend {
 }
 
 fn map_lk_participant(p: &LiveKitParticipant) -> ConferenceParticipant {
+    // Prefer Microphone over ScreenShareAudio so desktop audio never masks a muted microphone.
     let audio_muted = p
         .tracks
         .iter()
-        .find(|t| t.kind == LiveKitTrackKind::Audio)
+        .find(|t| t.kind == LiveKitTrackKind::Audio && t.source == LiveKitTrackSource::Microphone)
+        .or_else(|| {
+            p.tracks.iter().find(|t| {
+                t.kind == LiveKitTrackKind::Audio
+                    && t.source != LiveKitTrackSource::ScreenShareAudio
+            })
+        })
         .map(|t| t.muted)
         .unwrap_or(true);
     let video_active = p.tracks.iter().any(|t| {

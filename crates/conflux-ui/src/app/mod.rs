@@ -313,6 +313,7 @@ pub fn build_ui(
         pending_leave_task: Arc::new(std::sync::Mutex::new(None)),
         webrtc_start_task: Arc::new(std::sync::Mutex::new(None)),
         webrtc_start_gen: Arc::new(AtomicU64::new(0)),
+        screencast_gen: Arc::new(AtomicU64::new(0)),
         session_gen: Arc::new(AtomicU64::new(0)),
         breakout_gen: Arc::new(AtomicU64::new(0)),
         session_sm: RefCell::new(SessionMachine::new()),
@@ -363,18 +364,61 @@ pub fn build_ui(
     {
         let ctx = Rc::clone(&ctx);
         glib::spawn_future_local(async move {
-            while let Ok(raw_msg) = ui_rx.recv().await {
-                let msg = match raw_msg {
-                    UiMsg::SessionScoped { session_gen, msg } => {
-                        if session_gen != ctx.session_gen.load(Ordering::SeqCst) {
-                            continue;
+            while let Ok(mut raw_msg) = ui_rx.recv().await {
+                let mut drop_stale = false;
+                let msg = loop {
+                    match raw_msg {
+                        UiMsg::SessionScoped { session_gen, msg } => {
+                            if session_gen != ctx.session_gen.load(Ordering::SeqCst) {
+                                drop_stale = true;
+                                break UiMsg::SessionScoped { session_gen, msg };
+                            }
+                            raw_msg = *msg;
                         }
-                        *msg
+                        UiMsg::MediaScoped {
+                            session_gen,
+                            webrtc_gen,
+                            msg,
+                        } => {
+                            if session_gen != ctx.session_gen.load(Ordering::SeqCst)
+                                || webrtc_gen != ctx.webrtc_start_gen.load(Ordering::SeqCst)
+                            {
+                                drop_stale = true;
+                                break UiMsg::MediaScoped {
+                                    session_gen,
+                                    webrtc_gen,
+                                    msg,
+                                };
+                            }
+                            raw_msg = *msg;
+                        }
+                        UiMsg::BreakoutScoped {
+                            session_gen,
+                            breakout_gen,
+                            msg,
+                        } => {
+                            if session_gen != ctx.session_gen.load(Ordering::SeqCst)
+                                || breakout_gen != ctx.breakout_gen.load(Ordering::SeqCst)
+                            {
+                                drop_stale = true;
+                                break UiMsg::BreakoutScoped {
+                                    session_gen,
+                                    breakout_gen,
+                                    msg,
+                                };
+                            }
+                            raw_msg = *msg;
+                        }
+                        other => break other,
                     }
-                    other => other,
                 };
+                if drop_stale {
+                    continue;
+                }
                 match msg {
-                    UiMsg::SessionScoped { .. } => {}
+                    UiMsg::SessionScoped { .. }
+                    | UiMsg::MediaScoped { .. }
+                    | UiMsg::BreakoutScoped { .. } => {}
                     UiMsg::Quit => {
                         ctx.device_hotplug_watcher.borrow_mut().take();
                         ctx.teardown_media();
@@ -498,8 +542,10 @@ pub fn build_ui(
                     UiMsg::ReturnToMainRoom => {
                         breakouts::handle_return_to_main_room(&ctx);
                     }
-                    UiMsg::ScreenCastEndedExternally => {
-                        if ctx.stack.visible_child_name().as_deref() == Some("meeting") {
+                    UiMsg::ScreenCastEndedExternally(sc_gen) => {
+                        if ctx.stack.visible_child_name().as_deref() == Some("meeting")
+                            && sc_gen == ctx.screencast_gen.load(Ordering::SeqCst)
+                        {
                             let _ = ctx.stop_local_screen_share();
                         }
                     }
@@ -517,7 +563,8 @@ pub fn build_ui(
                     | UiMsg::RdpScreenStopped
                     | UiMsg::SrtpAudioReady { .. }
                     | UiMsg::SrtpVideoReady { .. }
-                    | UiMsg::ScreenCastReady(_)) => {
+                    | UiMsg::ScreenCastReady(_)
+                    | UiMsg::ScreenShareCodecRestarted { .. }) => {
                         media_bridge::handle_media_msg(&ctx, m);
                     }
                     UiMsg::ChatSendFailed { text, error } => {

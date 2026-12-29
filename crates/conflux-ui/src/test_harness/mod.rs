@@ -246,6 +246,7 @@ pub(crate) struct TestHarnessHandles {
     pub(crate) video_codec_dropdown: gtk4::DropDown,
     pub(crate) video_picture: gtk4::Picture,
     pub(crate) wb_draw_toggle_btn: gtk4::ToggleButton,
+    pub(crate) screencast_gen: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) webrtc_start_gen: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) whiteboard_draw_bar: gtk4::Box,
     pub(crate) window: gtk4::ApplicationWindow,

@@ -126,7 +126,7 @@ pub fn effective_video_codec_policy_override() -> Option<WebRtcVideoCodecPolicy>
 /// screen-share keyframes (~100–250 KB) never overflow Linux's default 212 KiB UDP socket buffer
 /// and trigger loopback/LAN packet drops + RTCP PLI storms.
 #[cfg(unix)]
-fn enlarge_udp_socket_buffers(socket: &UdpSocket) {
+pub(crate) fn enlarge_udp_socket_buffers(socket: &UdpSocket) {
     use std::os::fd::AsRawFd;
     let fd = socket.as_raw_fd();
     let buf_bytes: libc::c_int = 2 * 1024 * 1024;
@@ -153,7 +153,7 @@ fn enlarge_udp_socket_buffers(socket: &UdpSocket) {
 }
 
 #[cfg(not(unix))]
-fn enlarge_udp_socket_buffers(_socket: &UdpSocket) {}
+pub(crate) fn enlarge_udp_socket_buffers(_socket: &UdpSocket) {}
 
 impl WebRtcPeer {
     /// Creates an offering WebRTC peer and generates its initial SDP offer.
@@ -168,7 +168,9 @@ impl WebRtcPeer {
         let local_ip = discover_local_ip(cfg.bind_addr);
         let local_addr = SocketAddr::new(local_ip, raw_local.port());
 
-        let bwe_enabled = cfg.enable_bwe && cfg.video && cfg.direction != WebRtcDirection::RecvOnly;
+        let bwe_enabled = cfg.enable_bwe
+            && (cfg.video || cfg.screen_video)
+            && cfg.direction != WebRtcDirection::RecvOnly;
         let quality = cfg.quality.unwrap_or_else(|| {
             Arc::new(AdaptiveVideoQuality::new(
                 AdaptiveBitrateConfig::webrtc_camera(),

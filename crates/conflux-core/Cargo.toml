@@ -15,6 +15,7 @@ protocol-jitsi = ["dep:conflux-jitsi"]
 protocol-matrix = ["dep:conflux-matrix", "dep:conflux-livekit"]
 
 [dependencies]
+conflux-common.workspace = true
 conflux-sfb = { workspace = true, optional = true }
 conflux-bbb = { workspace = true, optional = true }
 conflux-livekit = { workspace = true, optional = true }

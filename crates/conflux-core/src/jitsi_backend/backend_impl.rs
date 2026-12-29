@@ -692,6 +692,7 @@ impl MeetingBackend for JitsiBackend {
                 keyframe_requested,
                 screen_keyframe_requested,
                 quality,
+                screen_quality: None,
                 negotiated_video_codec: codec_rx,
                 negotiated_simulcast_rids: sim_rx,
                 sfu_subscribed_simulcast_mask,

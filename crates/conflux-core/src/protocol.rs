@@ -591,6 +591,9 @@ pub struct ConferenceMediaBridge {
     pub screen_keyframe_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Shared adaptive outbound video quality controller driven by `str0m` BWE (TWCC / REMB).
     pub quality: std::sync::Arc<conflux_media::AdaptiveVideoQuality>,
+    /// Optional dedicated adaptive quality controller for outbound screen share (e.g. BBB 3.0 SFU
+    /// where webcam `cameraQualityThresholds` caps must NOT throttle concurrent screenshare).
+    pub screen_quality: Option<std::sync::Arc<conflux_media::AdaptiveVideoQuality>>,
     /// Live SDP-negotiated outbound video codec (`H.264` when GPU HW encode + server agree, else `VP8`/`VP9`).
     pub negotiated_video_codec: tokio::sync::watch::Receiver<conflux_media::VideoCodec>,
     /// Live SDP-negotiated outbound simulcast send RIDs (e.g. `["q", "h", "f"]` on LiveKit / BBB 4.0; empty on single-stream backends).
@@ -770,103 +773,7 @@ impl ProtocolRegistry {
     }
 }
 
-/// Returns `true` if a query/fragment parameter name may carry a secret or auth token.
-pub fn is_sensitive_url_key(key: &str) -> bool {
-    let low = key.trim().to_ascii_lowercase();
-    let tail = low.rsplit('.').next().unwrap_or(low.as_str());
-    matches!(
-        tail,
-        "token"
-            | "access_token"
-            | "authtoken"
-            | "auth_token"
-            | "sessiontoken"
-            | "session_token"
-            | "jwt"
-            | "secret"
-            | "passcode"
-            | "access_code"
-            | "accesscode"
-            | "access-code"
-            | "password"
-            | "room_password"
-            | "meeting_passcode"
-            | "meeting_password"
-            | "pwd"
-            | "pin"
-            | "checksum"
-            | "key"
-            | "e2ee"
-            | "e2ee_key"
-            | "passphrase"
-            | "apikey"
-            | "api_key"
-            | "signature"
-            | "sig"
-    )
-}
-
-fn redact_fragment_secrets(frag: &str) -> String {
-    let (prefix, qs) = if let Some((p, q)) = frag.split_once('?') {
-        (Some(p), q)
-    } else if frag.contains('=') {
-        (None, frag)
-    } else {
-        return frag.to_string();
-    };
-    let parts: Vec<String> = qs
-        .split('&')
-        .map(|pair| {
-            if let Some((k, _)) = pair.split_once('=')
-                && is_sensitive_url_key(k)
-            {
-                return format!("{k}=[REDACTED]");
-            }
-            pair.to_string()
-        })
-        .collect();
-    match prefix {
-        Some(p) => format!("{p}?{}", parts.join("&")),
-        None => parts.join("&"),
-    }
-}
-
-/// Redacts sensitive query parameters, URL userinfo passwords, and fragment secrets from any
-/// meeting URL before storing in probe reports, diagnostics, logs, or errors.
-pub fn redact_url_secrets(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let Ok(mut parsed) = url::Url::parse(trimmed) else {
-        return trimmed
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(trimmed)
-            .to_string();
-    };
-    if parsed.password().is_some() {
-        let _ = parsed.set_password(Some("[REDACTED]"));
-    }
-    let pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .map(|(k, v)| {
-            if is_sensitive_url_key(&k) {
-                (k.into_owned(), "[REDACTED]".to_string())
-            } else {
-                (k.into_owned(), v.into_owned())
-            }
-        })
-        .collect();
-    parsed.set_query(None);
-    if !pairs.is_empty() {
-        let mut qp = parsed.query_pairs_mut();
-        for (k, v) in pairs {
-            qp.append_pair(&k, &v);
-        }
-    }
-    if let Some(frag) = parsed.fragment().map(redact_fragment_secrets) {
-        parsed.set_fragment(Some(&frag));
-    }
-    parsed.to_string()
-}
+pub use conflux_common::{is_sensitive_url_key, redact_url_secrets};
 
 /// Redacts SDES-SRTP master keys (`a=crypto:`), ICE passwords (`a=ice-pwd:`), and DTLS
 /// passphrases from an SDP blob before writing it to logs or CLI diagnostics.

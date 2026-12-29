@@ -54,6 +54,104 @@ pub fn redact_url_query(raw_url: &str) -> &str {
     without_query.split('#').next().unwrap_or(without_query)
 }
 
+/// Returns `true` if a query/fragment parameter name may carry a secret or auth token.
+pub fn is_sensitive_url_key(key: &str) -> bool {
+    let low = key.trim().to_ascii_lowercase();
+    let tail = low.rsplit('.').next().unwrap_or(low.as_str());
+    matches!(
+        tail,
+        "token"
+            | "access_token"
+            | "authtoken"
+            | "auth_token"
+            | "sessiontoken"
+            | "session_token"
+            | "jwt"
+            | "secret"
+            | "passcode"
+            | "access_code"
+            | "accesscode"
+            | "access-code"
+            | "password"
+            | "room_password"
+            | "meeting_passcode"
+            | "meeting_password"
+            | "pwd"
+            | "pin"
+            | "checksum"
+            | "key"
+            | "e2ee"
+            | "e2ee_key"
+            | "passphrase"
+            | "apikey"
+            | "api_key"
+            | "signature"
+            | "sig"
+    )
+}
+
+fn redact_fragment_secrets(frag: &str) -> String {
+    let (prefix, qs) = if let Some((p, q)) = frag.split_once('?') {
+        (Some(p), q)
+    } else if frag.contains('=') {
+        (None, frag)
+    } else {
+        return frag.to_string();
+    };
+    let parts: Vec<String> = qs
+        .split('&')
+        .map(|pair| {
+            if let Some((k, _)) = pair.split_once('=')
+                && is_sensitive_url_key(k)
+            {
+                return format!("{k}=[REDACTED]");
+            }
+            pair.to_string()
+        })
+        .collect();
+    match prefix {
+        Some(p) => format!("{p}?{}", parts.join("&")),
+        None => parts.join("&"),
+    }
+}
+
+/// Redacts sensitive query parameters, URL userinfo passwords, and fragment secrets from any
+/// meeting URL before storing in probe reports, diagnostics, logs, or errors.
+pub fn redact_url_secrets(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(trimmed)
+            .to_string();
+    };
+    if parsed.password().is_some() {
+        let _ = parsed.set_password(Some("[REDACTED]"));
+    }
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            if is_sensitive_url_key(&k) {
+                (k.into_owned(), "[REDACTED]".to_string())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    parsed.set_query(None);
+    if !pairs.is_empty() {
+        let mut qp = parsed.query_pairs_mut();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    if let Some(frag) = parsed.fragment().map(redact_fragment_secrets) {
+        parsed.set_fragment(Some(&frag));
+    }
+    parsed.to_string()
+}
+
 /// Returns `true` if `host` refers to a loopback address (`localhost`, `127.0.0.0/8`, `::1`,
 /// or IPv4-mapped loopback `::ffff:127.0.0.0/104`).
 pub fn is_loopback_host(host: &str) -> bool {

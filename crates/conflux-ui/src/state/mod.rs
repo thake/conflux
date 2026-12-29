@@ -49,7 +49,11 @@ pub(crate) enum UiMsg {
         video_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
     },
     ScreenCastReady(Result<ScreenCastSession, String>),
-    ScreenCastEndedExternally,
+    ScreenCastEndedExternally(u64),
+    ScreenShareCodecRestarted {
+        screencast_gen: u64,
+        result: Result<WebRtcVideoSender, String>,
+    },
     GalleryStreamAdded(RemoteVideoStream),
     GalleryStreamAnnounced {
         ssrc: u32,
@@ -113,6 +117,16 @@ pub(crate) enum UiMsg {
     },
     SessionScoped {
         session_gen: u64,
+        msg: Box<UiMsg>,
+    },
+    MediaScoped {
+        session_gen: u64,
+        webrtc_gen: u64,
+        msg: Box<UiMsg>,
+    },
+    BreakoutScoped {
+        session_gen: u64,
+        breakout_gen: u64,
         msg: Box<UiMsg>,
     },
     Quit,
@@ -215,7 +229,6 @@ pub(crate) struct MediaState {
     pub(crate) local_srtp_key: SrtpKeyMaterial,
     pub(crate) local_video_srtp_key: SrtpKeyMaterial,
     pub(crate) video: Option<VideoPipeline>,
-    pub(crate) screencast: Option<ScreenCastSession>,
     pub(crate) screen_capture: Option<ScreenCaptureSource>,
     pub(crate) fake_screen_sharing: bool,
     pub(crate) selected_mic: Option<String>,
@@ -229,6 +242,9 @@ pub(crate) struct MediaState {
     pub(crate) first_unread_chat_row: Option<gtk4::glib::WeakRef<gtk4::Widget>>,
     /// True when `apply_share_started_window_mode` moved Conflux fullscreen onto a 2nd monitor.
     pub(crate) auto_fullscreened_for_share: bool,
+    /// Monotonic generation cancelling stale 2nd-monitor maximize/unfullscreen callbacks whenever
+    /// sharing restarts, stops, enters minimal mode, or the user toggles fullscreen manually.
+    pub(crate) share_placement_gen: u64,
     pub(crate) active_speaker_name: Option<String>,
     /// Most-recently-active speakers (MRU front, bounded) so Minimal Presenter Mode keeps recent
     /// speakers visible even between speech bursts.
@@ -272,6 +288,9 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_mic: Option<WebRtcMicSender>,
     pub(crate) webrtc_video_tx: Option<WebRtcVideoSender>,
     pub(crate) webrtc_screen_tx: Option<WebRtcVideoSender>,
+    /// Declared AFTER `screen_capture`, `vbss_video_tx`, and `webrtc_screen_tx` so even default
+    /// struct drop tears down every PipeWire GStreamer pipeline BEFORE closing the portal FD.
+    pub(crate) screencast: Option<ScreenCastSession>,
     pub(crate) webrtc_screen_audio_mode: conflux_core::ScreenAudioMode,
     pub(crate) webrtc_screenshare_fps: u32,
     pub(crate) webrtc_screen_audio_tx: Option<WebRtcScreenAudioSender>,
@@ -427,7 +446,6 @@ impl MediaState {
             local_srtp_key: SrtpKeyMaterial::generate(),
             local_video_srtp_key: SrtpKeyMaterial::generate(),
             video: None,
-            screencast: None,
             screen_capture: None,
             fake_screen_sharing: false,
             selected_mic: None,
@@ -439,6 +457,7 @@ impl MediaState {
             unread_chat_count: 0,
             first_unread_chat_row: None,
             auto_fullscreened_for_share: false,
+            share_placement_gen: 0,
             active_speaker_name: None,
             recent_speakers: std::collections::VecDeque::new(),
             main_window_hidden_for_share: false,
@@ -476,6 +495,7 @@ impl MediaState {
             webrtc_mic: None,
             webrtc_video_tx: None,
             webrtc_screen_tx: None,
+            screencast: None,
             webrtc_screen_audio_mode: conflux_core::ScreenAudioMode::DedicatedTrack,
             webrtc_screenshare_fps: 15,
             webrtc_screen_audio_tx: None,
@@ -645,13 +665,18 @@ impl MediaState {
     ) -> bool {
         let webrtc_tx = self.webrtc_screen_tx.take();
         let screen_cap = self.screen_capture.take();
+        let vbss_tx = self.vbss_video_tx.take();
         let screencast = self.screencast.take();
         self.webrtc_screen_quality = None;
-        let had_any = webrtc_tx.is_some() || screen_cap.is_some() || screencast.is_some();
+        let had_any = webrtc_tx.is_some()
+            || screen_cap.is_some()
+            || vbss_tx.is_some()
+            || screencast.is_some();
         if had_any {
             rt.spawn_blocking(move || {
                 drop(webrtc_tx);
                 drop(screen_cap);
+                drop(vbss_tx);
                 drop(screencast);
             });
         }

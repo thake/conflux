@@ -92,6 +92,7 @@ pub struct BbbBackend {
     events_tx: broadcast::Sender<ConferenceEvent>,
     bridge_task: tokio::task::JoinHandle<()>,
     media_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    media_cmd_tx: Arc<std::sync::Mutex<Option<mpsc::Sender<WebRtcMediaCommand>>>>,
 }
 
 /// Active media transport automatically selected for a BigBlueButton 3.0 or 4.0 room.
@@ -143,15 +144,47 @@ impl BbbBackend {
             events_tx,
             bridge_task,
             media_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            media_cmd_tx: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
+    pub(super) fn register_media_cmd_tx(&self, tx: &mpsc::Sender<WebRtcMediaCommand>) {
+        if let Ok(mut slot) = self.media_cmd_tx.lock() {
+            *slot = Some(tx.clone());
+        }
+    }
+
     fn abort_media_tasks(&self) {
+        if let Ok(mut slot) = self.media_cmd_tx.lock() {
+            *slot = None;
+        }
         if let Ok(mut tasks) = self.media_tasks.lock() {
             for t in tasks.drain(..) {
                 t.abort();
             }
         }
+    }
+
+    /// Sends `WebRtcMediaCommand::Close` to the active media controller and waits briefly for
+    /// graceful `stop_media` + `camera_broadcast_stop` cleanup before force-aborting stragglers.
+    async fn stop_media_gracefully(&self) {
+        let tx = self.media_cmd_tx.lock().ok().and_then(|mut s| s.take());
+        if let Some(tx) = tx {
+            let _ = tx.try_send(WebRtcMediaCommand::Close);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(150);
+            while tokio::time::Instant::now() < deadline {
+                let all_done = self
+                    .media_tasks
+                    .lock()
+                    .map(|tasks| tasks.iter().all(|t| t.is_finished()))
+                    .unwrap_or(true);
+                if all_done {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        }
+        self.abort_media_tasks();
     }
 
     pub fn inner(&self) -> &BbbClient {
@@ -800,7 +833,7 @@ impl MeetingBackend for BbbBackend {
     }
 
     async fn leave(&mut self) -> CoreResult<()> {
-        self.abort_media_tasks();
+        self.stop_media_gracefully().await;
         self.client
             .leave()
             .await
@@ -888,7 +921,7 @@ impl MeetingBackend for BbbBackend {
         &self,
         mode: WebRtcMediaMode,
     ) -> CoreResult<WebRtcBridgeStatus> {
-        self.abort_media_tasks();
+        self.stop_media_gracefully().await;
         let bind_addr =
             std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
         if self.client.livekit_connection_info().await.is_ok() {

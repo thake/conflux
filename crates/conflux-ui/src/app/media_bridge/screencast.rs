@@ -61,6 +61,10 @@ pub(super) fn handle_screencast_ready(
         drop(sc);
         return;
     }
+    let sc_gen = ctx
+        .screencast_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
     // Watch xdg-desktop-portal `Session.Closed` (e.g., GNOME top-bar orange "Stop" button),
     // which can halt PipeWire frames without emitting a GStreamer EOS.
     if let Some(portal_closed_rx) = sc.take_closed_receiver() {
@@ -71,7 +75,7 @@ pub(super) fn handle_screencast_ready(
                 let _ = end_tx
                     .send(UiMsg::SessionScoped {
                         session_gen: end_gen,
-                        msg: Box::new(UiMsg::ScreenCastEndedExternally),
+                        msg: Box::new(UiMsg::ScreenCastEndedExternally(sc_gen)),
                     })
                     .await;
             }
@@ -111,18 +115,21 @@ pub(super) fn handle_screencast_ready(
             webrtc_screen_fps,
         ) {
             Ok(vtx) => {
+                vtx.set_portal_fd_owner(sc.owned_fd());
                 let end_tx = tx_for_media.clone();
                 let end_gen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
                 vtx.set_on_stream_ended(move || {
                     let _ = end_tx.try_send(UiMsg::SessionScoped {
                         session_gen: end_gen,
-                        msg: Box::new(UiMsg::ScreenCastEndedExternally),
+                        msg: Box::new(UiMsg::ScreenCastEndedExternally(sc_gen)),
                     });
                 });
-                let screen_quality = Arc::new(conflux_media::AdaptiveVideoQuality::new(
-                    conflux_media::AdaptiveBitrateConfig::webrtc_screenshare(),
-                ));
                 let mut m = media.borrow_mut();
+                let screen_quality = m.webrtc_screen_quality.clone().unwrap_or_else(|| {
+                    Arc::new(conflux_media::AdaptiveVideoQuality::new(
+                        conflux_media::AdaptiveBitrateConfig::webrtc_screenshare(),
+                    ))
+                });
                 if let Some(kf) = m
                     .webrtc_screen_keyframe_flag
                     .as_ref()
@@ -205,12 +212,13 @@ pub(super) fn handle_screencast_ready(
     let sc = sc_opt.expect("screencast preserved for RDP");
     match ScreenCaptureSource::new_pipewire(fd, node_id, share_w, share_h) {
         Ok((cap, frame_rx)) => {
+            cap.set_portal_fd_owner(sc.owned_fd());
             let end_tx = tx_for_media.clone();
             let end_gen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
             cap.set_on_stream_ended(move || {
                 let _ = end_tx.try_send(UiMsg::SessionScoped {
                     session_gen: end_gen,
-                    msg: Box::new(UiMsg::ScreenCastEndedExternally),
+                    msg: Box::new(UiMsg::ScreenCastEndedExternally(sc_gen)),
                 });
             });
             let cleared_rdp = {

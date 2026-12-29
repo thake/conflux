@@ -109,17 +109,27 @@ pub(crate) fn try_start_fake_vbss_share(ctx: &Rc<AppContext>) -> bool {
     true
 }
 
-/// Drops all active VbSS pipelines/tasks and moves any `NiceIceSession` drop onto the Tokio
-/// runtime so the GTK4 main loop is never blocked waiting on libnice's GLib mainloop thread.
+/// Drops all active VbSS pipelines/tasks and moves `NiceIceSession` + GStreamer pipeline drops
+/// onto a Tokio blocking worker thread so neither the GTK4 main loop nor Tokio workers ever block
+/// waiting on GStreamer `set_state(Null)` or libnice's GLib mainloop thread.
 pub(crate) fn clear_vbss_state(m: &mut MediaState, rt: &tokio::runtime::Runtime) {
-    m.vbss_video_tx = None;
-    m.vbss_video_rx = None;
+    let old_tx = m.vbss_video_tx.take();
+    let old_rx = m.vbss_video_rx.take();
     if let Some(h) = m.vbss_vsr_task.take() {
         h.abort();
     }
     let old_slot = std::mem::replace(&mut m.vbss_slot, Arc::new(tokio::sync::Mutex::new(None)));
+    if old_tx.is_some() || old_rx.is_some() {
+        rt.spawn_blocking(move || {
+            drop(old_tx);
+            drop(old_rx);
+        });
+    }
     rt.spawn(async move {
-        *old_slot.lock().await = None;
+        let taken = old_slot.lock().await.take();
+        if let Some(slot) = taken {
+            let _ = tokio::task::spawn_blocking(move || drop(slot)).await;
+        }
     });
 }
 
@@ -610,14 +620,18 @@ pub(crate) fn handle_vbss_media_ready(
                     local_ssrc,
                 )
             } else if let Some(ref sc) = m.screencast {
-                SrtpVideoSender::new_pipewire_node_with_preview_and_ssrc(
+                let res = SrtpVideoSender::new_pipewire_node_with_preview_and_ssrc(
                     sc.raw_fd(),
                     sc.node_id,
                     &cfg,
                     u32::from(payload_type),
                     false,
                     Some(local_ssrc),
-                )
+                );
+                if let Ok(ref tx) = res {
+                    tx.set_portal_fd_owner(sc.owned_fd());
+                }
+                res
             } else {
                 unreachable!("checked above")
             };
