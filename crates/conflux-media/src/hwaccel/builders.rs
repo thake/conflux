@@ -85,15 +85,18 @@ pub(super) fn has_prop(elem: &gst::Element, name: &str) -> bool {
     elem.find_property(name).is_some()
 }
 
-/// Applies content- and resolution-aware software libvpx tuning (`cpu-used`, `threads`,
-/// `static-threshold`) without affecting hardware encoders or non-VPX codecs.
+/// Applies content- and resolution-aware software libvpx tuning matching Chromium/libwebrtc
+/// (`libvpx_vp8_encoder.cc`) and GStreamer real-time WebRTC best practices, without affecting
+/// hardware encoders or non-VPX codecs.
 ///
-/// - **Screenshare (`is_screenshare == true`):** `cpu-used = 8`, `static-threshold = 100`
-///   (GStreamer's recommended screen/window-sharing threshold skipping unchanged desktop
-///   macroblocks), `threads = min(cpus, 4)`.
-/// - **Webcam / simulcast layers:** `cpu-used = 6`, `static-threshold = 1` (preserves subtle
-///   facial motion & BWE probe density), `threads = 1` below 480p or `min(cpus, 2)` at HD
-///   (prevents 3-layer SW simulcast from oversubscribing 12–16 threads).
+/// - **Screenshare (`is_screenshare == true`):** `cpu-used = 12`, `static-threshold = 100`
+///   (skips unchanged desktop macroblocks), `token-partitions = "4"` (enables parallel entropy
+///   coding across `threads = min(cpus, 4)`), `noise-sensitivity = 0` (preserves crisp text),
+///   `end-usage = "cbr"`, `lag-in-frames = 0`, and `keyframe-max-dist = 300` (long GOP relying
+///   on RTCP PLI/FIR instead of forcing periodic 1440p keyframes every 1.5 s).
+/// - **Webcam / simulcast layers:** `cpu-used = 6`, `static-threshold = 1`, `end-usage = "cbr"`,
+///   `lag-in-frames = 0`, `threads = 1` / `token-partitions = "2"` below 480p or `min(cpus, 2)` /
+///   `token-partitions = "4"` at HD.
 pub fn tune_vpx_encoder(built: &BuiltVideoEncoder, is_screenshare: bool, height: i32) {
     if built.is_hardware || !matches!(built.element_name.as_str(), "vp8enc" | "vp9enc") {
         return;
@@ -102,12 +105,12 @@ pub fn tune_vpx_encoder(built: &BuiltVideoEncoder, is_screenshare: bool, height:
         .map(|n| n.get() as i32)
         .unwrap_or(2)
         .max(1);
-    let (cpu_used, static_threshold, threads) = if is_screenshare {
-        (12i32, 100i32, cpus.min(4))
+    let (cpu_used, static_threshold, threads, token_partitions) = if is_screenshare {
+        (12i32, 100i32, cpus.min(4), "4")
     } else if height < 480 {
-        (6i32, 1i32, 1i32)
+        (6i32, 1i32, 1i32, "2")
     } else {
-        (6i32, 1i32, cpus.min(2))
+        (6i32, 1i32, cpus.min(2), "4")
     };
     if has_prop(&built.element, "cpu-used") {
         built.element.set_property("cpu-used", cpu_used);
@@ -119,6 +122,25 @@ pub fn tune_vpx_encoder(built: &BuiltVideoEncoder, is_screenshare: bool, height:
     }
     if has_prop(&built.element, "threads") {
         built.element.set_property("threads", threads);
+    }
+    if has_prop(&built.element, "token-partitions") {
+        built
+            .element
+            .set_property_from_str("token-partitions", token_partitions);
+    }
+    if has_prop(&built.element, "end-usage") {
+        built.element.set_property_from_str("end-usage", "cbr");
+    }
+    if has_prop(&built.element, "lag-in-frames") {
+        built.element.set_property("lag-in-frames", 0i32);
+    }
+    if is_screenshare {
+        if has_prop(&built.element, "noise-sensitivity") {
+            built.element.set_property("noise-sensitivity", 0i32);
+        }
+        if has_prop(&built.element, "keyframe-max-dist") {
+            built.element.set_property("keyframe-max-dist", 300i32);
+        }
     }
 }
 
@@ -136,6 +158,9 @@ mod vpx_tune_tests {
         tune_vpx_encoder(&enc, true, 1440);
         assert_eq!(enc.element.property::<i32>("cpu-used"), 12);
         assert_eq!(enc.element.property::<i32>("static-threshold"), 100);
+        assert_eq!(enc.element.property::<i32>("noise-sensitivity"), 0);
+        assert_eq!(enc.element.property::<i32>("keyframe-max-dist"), 300);
+        assert_eq!(enc.element.property::<i32>("lag-in-frames"), 0);
         let ss_threads = enc.element.property::<i32>("threads");
         assert!((1..=4).contains(&ss_threads));
 
@@ -549,6 +574,7 @@ mod tests {
             vp9_dec: Some("vavp9dec".into()),
             av1_enc: Some("vaav1enc".into()),
             av1_dec: Some("vaav1dec".into()),
+            va_postproc: true,
         };
         assert_eq!(
             full_caps.summary_label(),

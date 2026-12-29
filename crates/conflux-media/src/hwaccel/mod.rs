@@ -95,6 +95,9 @@ pub struct HwAccelCapabilities {
     pub vp9_dec: Option<String>,
     pub av1_enc: Option<String>,
     pub av1_dec: Option<String>,
+    /// True when GStreamer VA-API `vapostproc` passed a live 1-frame GPU scale/CSC smoke test
+    /// (enables zero-copy PipeWire `memory:DMABuf` capture and GPU scaling/BGRA->I420/NV12).
+    pub va_postproc: bool,
 }
 
 impl HwAccelCapabilities {
@@ -339,6 +342,7 @@ static EMPTY_HW_CAPS: HwAccelCapabilities = HwAccelCapabilities {
     vp9_dec: None,
     av1_enc: None,
     av1_dec: None,
+    va_postproc: false,
 };
 
 fn env_disables_hw_accel() -> bool {

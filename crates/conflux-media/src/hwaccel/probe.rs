@@ -99,8 +99,81 @@ pub(super) fn run_live_hardware_probe() -> HwAccelCapabilities {
             break;
         }
     }
+    caps.va_postproc = probe_va_postproc();
 
     caps
+}
+
+/// Runs a tiny 1-frame pipeline (`videotestsrc -> BGRA -> vapostproc -> I420 -> fakesink`)
+/// to verify VA-API GPU color conversion & scaling works on this machine before enabling
+/// PipeWire DMA-BUF + `vapostproc` screenshare acceleration.
+fn probe_va_postproc() -> bool {
+    if gst::ElementFactory::find("vapostproc").is_none() {
+        return false;
+    }
+    let pipe = gst::Pipeline::new();
+    let Ok(src) = gst::ElementFactory::make("videotestsrc")
+        .property("num-buffers", 1i32)
+        .build()
+    else {
+        return false;
+    };
+    let in_caps = gst::Caps::builder("video/x-raw")
+        .field("format", "BGRA")
+        .field("width", 320i32)
+        .field("height", 180i32)
+        .build();
+    let Ok(in_cf) = gst::ElementFactory::make("capsfilter")
+        .property("caps", &in_caps)
+        .build()
+    else {
+        return false;
+    };
+    let Ok(vpp) = gst::ElementFactory::make("vapostproc").build() else {
+        return false;
+    };
+    let out_caps = gst::Caps::builder("video/x-raw")
+        .field("format", "I420")
+        .field("width", 320i32)
+        .field("height", 180i32)
+        .build();
+    let Ok(out_cf) = gst::ElementFactory::make("capsfilter")
+        .property("caps", &out_caps)
+        .build()
+    else {
+        return false;
+    };
+    let Ok(sink) = gst::ElementFactory::make("fakesink")
+        .property("sync", false)
+        .build()
+    else {
+        return false;
+    };
+    if pipe.add_many([&src, &in_cf, &vpp, &out_cf, &sink]).is_err()
+        || gst::Element::link_many([&src, &in_cf, &vpp, &out_cf, &sink]).is_err()
+    {
+        return false;
+    }
+    if pipe.set_state(gst::State::Playing).is_err() {
+        let _ = pipe.set_state(gst::State::Null);
+        return false;
+    }
+    let ok = pipe.bus().is_some_and(|bus| {
+        let mut got_eos = false;
+        while let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(800)) {
+            match msg.view() {
+                gst::MessageView::Eos(_) => {
+                    got_eos = true;
+                    break;
+                }
+                gst::MessageView::Error(_) => break,
+                _ => {}
+            }
+        }
+        got_eos
+    });
+    let _ = pipe.set_state(gst::State::Null);
+    ok
 }
 
 /// Runs a tiny 1-frame pipeline (`videotestsrc -> videoconvert -> enc -> fakesink`)

@@ -4,7 +4,9 @@ use super::*;
 /// first decoded frame before resizing a `0×0` loading `<video>` element) never deadlock on
 /// camera `OFF → ON`, while upper layers (`"h"` and `"f"`, ~95% of encode CPU & bitrate) pause
 /// cleanly at 0% encode CPU whenever unsubscribed.
+mod screenshare;
 mod simulcast;
+pub use screenshare::build_pipewire_screen_caps;
 use simulcast::SimulcastLayerState;
 pub use simulcast::{SimulcastLayerSpec, is_simulcast_env_disabled, sfu_mask_allows_layer};
 
@@ -243,57 +245,74 @@ impl WebRtcVideoSender {
         } else {
             1
         };
-        let conv_in = gst::ElementFactory::make("videoconvert")
-            .property("n-threads", csc_threads)
-            .build()
-            .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
-        let scale = gst::ElementFactory::make("videoscale")
-            .build()
-            .map_err(|_| MediaError::MissingElement("videoscale".into()))?;
-        // Cap both webcam and PipeWire screen share with a `drop-only` `videorate` BEFORE scaling
-        // & color conversion. For PipeWire Wayland screencasts, we intentionally preserve variable
-        // damage-driven `0/1` fps (with `keepalive-time=1000` giving 1 fps on static slides and up
-        // to `fps` during motion) rather than duplicating static 1440p frames into CPU `vp8enc`.
         let max_fps = fps.clamp(5, 30);
         let rate = gst::ElementFactory::make("videorate")
             .property("drop-only", true)
             .property("max-rate", max_fps)
             .build()
             .map_err(|_| MediaError::MissingElement("videorate".into()))?;
-        let mut rgba_caps_builder = gst::Caps::builder("video/x-raw")
-            .field("width", width)
-            .field("height", height);
         let has_effect = effect.is_some();
-        // Negotiate compact native I420 when background effects are attached (2.67x smaller than
-        // RGBA -> eliminates both CPU videoconvert stages on capture & encode and cuts GPU upload/
-        // readback bandwidth by 2.67x!).
-        if has_effect {
-            rgba_caps_builder = rgba_caps_builder.field("format", "I420");
-        }
-        let rgba_caps = rgba_caps_builder.build();
-        let rgba_filter = gst::ElementFactory::make("capsfilter")
-            .property("caps", &rgba_caps)
-            .build()
-            .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
-        if let Some(eff) = effect {
-            crate::effects::attach_rgba_effect_probe(&rgba_filter, eff);
-        }
+        // Single-chain fast path for outbound screen shares (no simulcast, no preview sink, no
+        // background effect): collapses the unused `tee` + duplicate `videoconvert` into a direct
+        // linear pipeline and enables zero-copy PipeWire `memory:DMABuf` -> GPU `vapostproc`
+        // scaling & color conversion when VA-API hardware acceleration is available.
+        let use_linear_screenshare = is_screenshare && !use_simulcast && !has_effect;
+        let use_va_postproc = use_linear_screenshare
+            && allow_hw
+            && !hwaccel::is_hw_accel_force_disabled()
+            && hwaccel::probe_capabilities().va_postproc;
 
-        let tee = gst::ElementFactory::make("tee")
-            .build()
-            .map_err(|_| MediaError::MissingElement("tee".into()))?;
+        let mut scale_for_dynamic_res: Option<gst::Element> = None;
+        let mut rgba_filter_for_dynamic_res: Option<gst::Element> = None;
+        let mut tee_opt: Option<gst::Element> = None;
 
-        // For PipeWire Wayland screencasts, negotiate `max-framerate` directly upstream with
-        // GNOME Shell / KWin via a `capsfilter` right after `pipewiresrc` so the compositor itself
-        // caps capture rate to the protocol's native screenshare FPS instead of doing 60 Hz readbacks!
-        if is_pipewire_screen {
-            let pw_caps = build_pipewire_screen_caps(max_fps);
-            let pw_filter = gst::ElementFactory::make("capsfilter")
-                .property("caps", &pw_caps)
+        if !use_linear_screenshare {
+            let conv_in = gst::ElementFactory::make("videoconvert")
+                .property("n-threads", csc_threads)
+                .build()
+                .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
+            let scale = gst::ElementFactory::make("videoscale")
+                .build()
+                .map_err(|_| MediaError::MissingElement("videoscale".into()))?;
+            let mut rgba_caps_builder = gst::Caps::builder("video/x-raw")
+                .field("width", width)
+                .field("height", height);
+            // Negotiate compact native I420 when background effects are attached (2.67x smaller
+            // than RGBA -> eliminates both CPU videoconvert stages on capture & encode and cuts
+            // GPU upload/readback bandwidth by 2.67x!).
+            if has_effect {
+                rgba_caps_builder = rgba_caps_builder.field("format", "I420");
+            }
+            let rgba_caps = rgba_caps_builder.build();
+            let rgba_filter = gst::ElementFactory::make("capsfilter")
+                .property("caps", &rgba_caps)
                 .build()
                 .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
-            pipeline
-                .add_many([
+            if let Some(eff) = effect {
+                crate::effects::attach_rgba_effect_probe(&rgba_filter, eff);
+            }
+            let tee = gst::ElementFactory::make("tee")
+                .build()
+                .map_err(|_| MediaError::MissingElement("tee".into()))?;
+
+            if is_pipewire_screen {
+                let pw_caps = build_pipewire_screen_caps(max_fps, false);
+                let pw_filter = gst::ElementFactory::make("capsfilter")
+                    .property("caps", &pw_caps)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+                pipeline
+                    .add_many([
+                        &src,
+                        &pw_filter,
+                        &rate,
+                        &scale,
+                        &conv_in,
+                        &rgba_filter,
+                        &tee,
+                    ])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                gst::Element::link_many([
                     &src,
                     &pw_filter,
                     &rate,
@@ -302,23 +321,18 @@ impl WebRtcVideoSender {
                     &rgba_filter,
                     &tee,
                 ])
-                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-            gst::Element::link_many([
-                &src,
-                &pw_filter,
-                &rate,
-                &scale,
-                &conv_in,
-                &rgba_filter,
-                &tee,
-            ])
-        } else {
-            pipeline
-                .add_many([&src, &conv_in, &scale, &rate, &rgba_filter, &tee])
-                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-            gst::Element::link_many([&src, &rate, &scale, &conv_in, &rgba_filter, &tee])
+            } else {
+                pipeline
+                    .add_many([&src, &conv_in, &scale, &rate, &rgba_filter, &tee])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                gst::Element::link_many([&src, &rate, &scale, &conv_in, &rgba_filter, &tee])
+            }
+            .map_err(|e| MediaError::Pipeline(format!("WebRTC video input link failed: {e}")))?;
+
+            scale_for_dynamic_res = Some(scale);
+            rgba_filter_for_dynamic_res = Some(rgba_filter);
+            tee_opt = Some(tee);
         }
-        .map_err(|e| MediaError::Pipeline(format!("WebRTC video input link failed: {e}")))?;
 
         let sent_frames = Arc::new(AtomicU64::new(0));
         let keyframe_flag: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
@@ -335,6 +349,7 @@ impl WebRtcVideoSender {
         // horizontally for physical webcam sources while keeping outbound video un-mirrored).
         let preview_sink = if !is_pipewire_screen
             && !is_screenshare
+            && let Some(ref tee) = tee_opt
             && let Ok(gtk_sink) = gst::ElementFactory::make("gtk4paintablesink")
                 .property("sync", false)
                 .build()
@@ -350,14 +365,14 @@ impl WebRtcVideoSender {
                     .build()
             {
                 let _ = pipeline.add_many([&q_prev, &conv_prev, &flip, &gtk_sink]);
-                if gst::Element::link_many([&tee, &q_prev, &conv_prev, &flip, &gtk_sink]).is_ok() {
+                if gst::Element::link_many([tee, &q_prev, &conv_prev, &flip, &gtk_sink]).is_ok() {
                     Some(gtk_sink)
                 } else {
                     None
                 }
             } else {
                 let _ = pipeline.add_many([&q_prev, &conv_prev, &gtk_sink]);
-                if gst::Element::link_many([&tee, &q_prev, &conv_prev, &gtk_sink]).is_ok() {
+                if gst::Element::link_many([tee, &q_prev, &conv_prev, &gtk_sink]).is_ok() {
                     Some(gtk_sink)
                 } else {
                     None
@@ -373,9 +388,10 @@ impl WebRtcVideoSender {
         let primary_encoder: BuiltVideoEncoder;
 
         if use_simulcast {
+            let tee = tee_opt.as_ref().expect("simulcast path creates tee");
             primary_encoder = simulcast::build_simulcast_branches(
                 &pipeline,
-                &tee,
+                tee,
                 simulcast_specs,
                 codec,
                 allow_hw,
@@ -398,20 +414,9 @@ impl WebRtcVideoSender {
                 .property("max-size-buffers", 2u32)
                 .build()
                 .map_err(|_| MediaError::MissingElement("queue".into()))?;
-            let conv_enc = gst::ElementFactory::make("videoconvert")
-                .property("n-threads", csc_threads)
-                .build()
-                .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
             let built_enc =
                 hwaccel::build_video_encoder(codec, initial_bitrate_bps, fps.max(15), allow_hw)?;
             hwaccel::tune_vpx_encoder(&built_enc, is_screenshare, height);
-            let enc_fmt_caps = gst::Caps::builder("video/x-raw")
-                .field("format", built_enc.input_format)
-                .build();
-            let enc_fmt_filter = gst::ElementFactory::make("capsfilter")
-                .property("caps", &enc_fmt_caps)
-                .build()
-                .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
             let h264_out_stage = if codec == VideoCodec::H264 {
                 let h264_caps = gst::Caps::builder("video/x-h264")
                     .field("profile", "constrained-baseline")
@@ -447,46 +452,102 @@ impl WebRtcVideoSender {
                 .downcast::<gst_app::AppSink>()
                 .map_err(|_| MediaError::Pipeline("video tx sink is not AppSink".into()))?;
 
-            pipeline
-                .add_many([
+            if use_linear_screenshare {
+                screenshare::link_linear_screenshare_frontend(
+                    &pipeline,
+                    &src,
+                    &rate,
                     &q_enc,
-                    &conv_enc,
-                    &enc_fmt_filter,
-                    &built_enc.element,
-                    appsink.upcast_ref(),
-                ])
-                .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-
-            if let Some((ref h264_cf, ref h264_parse, ref out_cf)) = h264_out_stage {
+                    is_pipewire_screen,
+                    use_va_postproc,
+                    max_fps,
+                    width,
+                    height,
+                    csc_threads,
+                    &built_enc,
+                )?;
                 pipeline
-                    .add_many([h264_cf, h264_parse, out_cf])
+                    .add_many([&built_enc.element, appsink.upcast_ref()])
                     .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-                gst::Element::link_many([
-                    &tee,
-                    &q_enc,
-                    &conv_enc,
-                    &enc_fmt_filter,
-                    &built_enc.element,
-                    h264_cf,
-                    h264_parse,
-                    out_cf,
-                    appsink.upcast_ref(),
-                ])
-                .map_err(|e| {
-                    MediaError::Pipeline(format!("WebRTC H.264 branch link failed: {e}"))
-                })?;
+                if let Some((ref h264_cf, ref h264_parse, ref out_cf)) = h264_out_stage {
+                    pipeline
+                        .add_many([h264_cf, h264_parse, out_cf])
+                        .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                    gst::Element::link_many([
+                        &q_enc,
+                        &built_enc.element,
+                        h264_cf,
+                        h264_parse,
+                        out_cf,
+                        appsink.upcast_ref(),
+                    ])
+                    .map_err(|e| {
+                        MediaError::Pipeline(format!(
+                            "WebRTC linear H.264 screenshare link failed: {e}"
+                        ))
+                    })?;
+                } else {
+                    gst::Element::link_many([&q_enc, &built_enc.element, appsink.upcast_ref()])
+                        .map_err(|e| {
+                            MediaError::Pipeline(format!(
+                                "WebRTC linear screenshare link failed: {e}"
+                            ))
+                        })?;
+                }
             } else {
-                gst::Element::link_many([
-                    &tee,
-                    &q_enc,
-                    &conv_enc,
-                    &enc_fmt_filter,
-                    &built_enc.element,
-                    appsink.upcast_ref(),
-                ])
-                .map_err(|e| {
-                    MediaError::Pipeline(format!("WebRTC video branch link failed: {e}"))
-                })?;
+                let tee = tee_opt.as_ref().expect("non-linear path creates tee");
+                let conv_enc = gst::ElementFactory::make("videoconvert")
+                    .property("n-threads", csc_threads)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
+                let enc_fmt_caps = gst::Caps::builder("video/x-raw")
+                    .field("format", built_enc.input_format)
+                    .build();
+                let enc_fmt_filter = gst::ElementFactory::make("capsfilter")
+                    .property("caps", &enc_fmt_caps)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
+                pipeline
+                    .add_many([
+                        &q_enc,
+                        &conv_enc,
+                        &enc_fmt_filter,
+                        &built_enc.element,
+                        appsink.upcast_ref(),
+                    ])
+                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+
+                if let Some((ref h264_cf, ref h264_parse, ref out_cf)) = h264_out_stage {
+                    pipeline
+                        .add_many([h264_cf, h264_parse, out_cf])
+                        .map_err(|e| MediaError::Pipeline(e.to_string()))?;
+                    gst::Element::link_many([
+                        tee,
+                        &q_enc,
+                        &conv_enc,
+                        &enc_fmt_filter,
+                        &built_enc.element,
+                        h264_cf,
+                        h264_parse,
+                        out_cf,
+                        appsink.upcast_ref(),
+                    ])
+                    .map_err(|e| {
+                        MediaError::Pipeline(format!("WebRTC H.264 branch link failed: {e}"))
+                    })?;
+                } else {
+                    gst::Element::link_many([
+                        tee,
+                        &q_enc,
+                        &conv_enc,
+                        &enc_fmt_filter,
+                        &built_enc.element,
+                        appsink.upcast_ref(),
+                    ])
+                    .map_err(|e| {
+                        MediaError::Pipeline(format!("WebRTC video branch link failed: {e}"))
+                    })?;
+                }
             }
 
             let sent_cb = Arc::clone(&sent_frames);
@@ -504,6 +565,10 @@ impl WebRtcVideoSender {
             if !is_pipewire_screen
                 && !is_screenshare
                 && enc_cb.supports_in_place_resolution_scaling()
+                && let (Some(scale), Some(rgba_filter)) = (
+                    scale_for_dynamic_res.as_ref(),
+                    rgba_filter_for_dynamic_res.as_ref(),
+                )
                 && let Some(scale_sink) = scale.static_pad("sink")
             {
                 let q_res = Arc::clone(&quality);
@@ -548,6 +613,8 @@ impl WebRtcVideoSender {
             primary_encoder = built_enc;
             appsinks.push(appsink.clone());
 
+            let last_pli_kf: std::sync::Mutex<Option<std::time::Instant>> =
+                std::sync::Mutex::new(None);
             appsink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |sink| {
@@ -597,15 +664,25 @@ impl WebRtcVideoSender {
                         }
                         if let Ok(guard) = keyframe_cb.try_lock()
                             && let Some(ref flag) = *guard
-                            && flag.swap(false, Ordering::Relaxed)
+                            && flag.load(Ordering::Relaxed)
                         {
-                            let sent = enc_cb.force_keyframe();
-                            tracing::info!(
-                                sent,
-                                encoder = %enc_cb.element_name,
-                                frame_num = n,
-                                "WebRtcVideoSender forced keyframe (PLI/FIR)"
-                            );
+                            let now = std::time::Instant::now();
+                            let can_emit = last_pli_kf.try_lock().ok().is_some_and(|g| {
+                                screenshare::should_emit_pli_keyframe(is_screenshare, *g, now)
+                            });
+                            if can_emit && flag.swap(false, Ordering::Relaxed) {
+                                if let Ok(mut lp) = last_pli_kf.try_lock() {
+                                    *lp = Some(now);
+                                }
+                                let sent = enc_cb.force_keyframe();
+                                tracing::info!(
+                                    sent,
+                                    encoder = %enc_cb.element_name,
+                                    frame_num = n,
+                                    is_screenshare,
+                                    "WebRtcVideoSender forced keyframe (PLI/FIR)"
+                                );
+                            }
                         }
                         let rtp_pts_90k = monotonic_video_pts_90k();
                         if outbound_tx
@@ -786,81 +863,5 @@ impl WebRtcVideoSender {
         gst::glib::WeakRef<gst::Element>,
     ) {
         (self.pipeline.downgrade(), self.encoder.element.downgrade())
-    }
-}
-
-/// Builds upstream `capsfilter` caps for `pipewiresrc` screen capture.
-///
-/// Structure 1 requests variable damage-driven framing (`framerate=0/1`) with an **exact**
-/// `max-framerate={max_fps}/1` so `gst_caps_fixate()` negotiates exact `{max_fps}/1` with
-/// GNOME Shell / KWin instead of fixating a `[1/1, max_fps/1]` range down to its minimum `1/1`.
-/// Range & fixed-rate structures are appended only as lower-priority fallbacks for compositors
-/// advertising a lower maximum refresh rate or fixed-rate streams.
-pub fn build_pipewire_screen_caps(max_fps: i32) -> gst::Caps {
-    let clamped = max_fps.clamp(1, 60);
-    let max_frac = gst::Fraction::new(clamped, 1);
-    let one_frac = gst::Fraction::new(1, 1);
-    let zero_frac = gst::Fraction::new(0, 1);
-
-    let var_exact = gst::Structure::builder("video/x-raw")
-        .field("framerate", zero_frac)
-        .field("max-framerate", max_frac)
-        .build();
-    let var_range = gst::Structure::builder("video/x-raw")
-        .field("framerate", zero_frac)
-        .field("max-framerate", gst::FractionRange::new(one_frac, max_frac))
-        .build();
-    let fixed_exact = gst::Structure::builder("video/x-raw")
-        .field("framerate", max_frac)
-        .build();
-    let fixed_range = gst::Structure::builder("video/x-raw")
-        .field("framerate", gst::FractionRange::new(one_frac, max_frac))
-        .build();
-
-    let mut caps = gst::Caps::new_empty();
-    {
-        let caps_mut = caps.make_mut();
-        caps_mut.append_structure(var_exact);
-        caps_mut.append_structure(var_range);
-        caps_mut.append_structure(fixed_exact);
-        caps_mut.append_structure(fixed_range);
-    }
-    caps
-}
-
-#[cfg(test)]
-mod pipewire_caps_tests {
-    use super::*;
-
-    #[test]
-    fn pipewire_screen_caps_fixate_to_exact_protocol_fps_not_1fps() {
-        let _ = gst::init();
-        let gnome_shell_caps = gst::Caps::builder("video/x-raw")
-            .field("format", "BGRA")
-            .field("width", 2560i32)
-            .field("height", 1440i32)
-            .field("framerate", gst::Fraction::new(0, 1))
-            .field(
-                "max-framerate",
-                gst::FractionRange::new(gst::Fraction::new(1, 1), gst::Fraction::new(60, 1)),
-            )
-            .build();
-
-        for target_fps in [5, 10, 15, 30] {
-            let pw_caps = build_pipewire_screen_caps(target_fps);
-            let mut intersected = gnome_shell_caps.intersect(&pw_caps);
-            intersected.fixate();
-            let s = intersected.structure(0).expect("fixated structure");
-            assert_eq!(
-                s.get::<gst::Fraction>("framerate").unwrap(),
-                gst::Fraction::new(0, 1),
-                "must preserve damage-driven 0/1 framerate for {target_fps} fps"
-            );
-            assert_eq!(
-                s.get::<gst::Fraction>("max-framerate").unwrap(),
-                gst::Fraction::new(target_fps, 1),
-                "max-framerate must fixate to exact {target_fps}/1, NOT 1/1"
-            );
-        }
     }
 }
