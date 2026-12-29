@@ -404,6 +404,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                         if let Some(old_tx) = m.webrtc_screen_tx.take() {
                             ctx.rt.spawn_blocking(move || drop(old_tx));
                         }
+                        let screen_fps = m.webrtc_screenshare_fps.clamp(5, 30) as i32;
                         match WebRtcVideoSender::start_with_codec(
                             src,
                             outbound_tx,
@@ -413,7 +414,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                             None,
                             sw,
                             sh,
-                            10,
+                            screen_fps,
                         ) {
                             Ok(stx) => {
                                 if is_pw {

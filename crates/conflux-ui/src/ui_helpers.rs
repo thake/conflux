@@ -25,6 +25,15 @@ pub(crate) fn should_suppress_for_focus(
     only_when_unfocused && (main_active || any_auxiliary_window_active)
 }
 
+/// Pure-core screen-share privacy guard: suppresses desktop notification popups while the local
+/// user is sharing their screen (even when Conflux is visible on a second monitor without focus).
+pub(crate) fn effective_desktop_notification_enabled(
+    desktop_enabled: bool,
+    is_local_screen_sharing: bool,
+) -> bool {
+    desktop_enabled && !is_local_screen_sharing
+}
+
 /// Returns `true` when ANY visible Conflux window (main window, Settings dialog, Save Room
 /// dialog, Presenter Companion, pop-out screen, or child modal) currently holds focus.
 pub(crate) fn is_any_app_window_active(app: &Application, main_window: &ApplicationWindow) -> bool {
@@ -37,7 +46,8 @@ pub(crate) fn is_any_app_window_active(app: &Application, main_window: &Applicat
 }
 
 /// Dispatches a configurable sound chime and/or Freedesktop desktop notification according
-/// to the user's [`crate::config::NotificationSettings`] and current window focus state.
+/// to the user's [`crate::config::NotificationSettings`], active screen-share privacy state,
+/// and current window focus state.
 pub(crate) fn dispatch_notification(
     app: &Application,
     window: &ApplicationWindow,
@@ -47,12 +57,13 @@ pub(crate) fn dispatch_notification(
     title: &str,
     body: &str,
 ) {
-    let (persist, spk, cfg) = {
+    let (persist, spk, cfg, is_sharing) = {
         let m = media.borrow();
         (
             m.persist_settings,
             m.selected_speaker.clone(),
             m.settings.notifications.clone(),
+            m.is_local_screen_sharing(),
         )
     };
     let event_enabled = match cue {
@@ -70,16 +81,17 @@ pub(crate) fn dispatch_notification(
     if cfg.only_when_unfocused && is_any_app_window_active(app, window) {
         return;
     }
+    let desktop_allowed = effective_desktop_notification_enabled(cfg.desktop_enabled, is_sharing);
     // Always record into `notification_test_log` (capped at 64 entries) so headless GTK4 E2E
-    // tests can verify per-event notification & focus-guard filtering without OS popups!
+    // tests can verify per-event notification, focus-guard, and screen-share filtering!
     {
         let mut m = media.borrow_mut();
         if m.notification_test_log.len() >= 64 {
             m.notification_test_log.remove(0);
         }
         m.notification_test_log.push(format!(
-            "{notif_id}:sound={}:desktop={}",
-            cfg.sound_enabled, cfg.desktop_enabled
+            "{notif_id}:sound={}:desktop={desktop_allowed}",
+            cfg.sound_enabled
         ));
     }
     if !persist {
@@ -88,7 +100,7 @@ pub(crate) fn dispatch_notification(
     if cfg.sound_enabled {
         play_sound_cue(spk.as_deref(), cue);
     }
-    if cfg.desktop_enabled {
+    if desktop_allowed {
         let notif = gio::Notification::new(title);
         if !body.is_empty() {
             notif.set_body(Some(body));

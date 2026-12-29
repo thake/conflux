@@ -404,6 +404,7 @@ pub(super) async fn run_rounds_10_16(
             negotiated_video_codec,
             negotiated_simulcast_rids,
             screen_audio_mode: conflux_core::ScreenAudioMode::DedicatedTrack,
+            screenshare_fps: 15,
             e2ee: None,
         };
         let cur_ws_gen = webrtc_start_gen_u.load(std::sync::atomic::Ordering::SeqCst);
@@ -523,6 +524,7 @@ pub(super) async fn run_rounds_10_16(
             negotiated_video_codec,
             negotiated_simulcast_rids,
             screen_audio_mode: conflux_core::ScreenAudioMode::DedicatedTrack,
+            screenshare_fps: 15,
             e2ee: Some(cryptor),
         };
         let cur_ws_gen = webrtc_start_gen_u.load(std::sync::atomic::Ordering::SeqCst);
@@ -579,6 +581,7 @@ pub(super) async fn run_rounds_10_16(
             negotiated_video_codec: negotiated_video_codec2,
             negotiated_simulcast_rids: negotiated_simulcast_rids2,
             screen_audio_mode: conflux_core::ScreenAudioMode::DedicatedTrack,
+            screenshare_fps: 15,
             e2ee: Some(conflux_media::e2ee::FrameCryptor::from_passphrase(
                 "r15-secret",
                 b"conflux-test-salt",

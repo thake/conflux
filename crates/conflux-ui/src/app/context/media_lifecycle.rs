@@ -383,10 +383,18 @@ impl AppContext {
                     // `fullscreen_on_monitor`. Briefly unmapping the toplevel (while holding the
                     // GApplication so GTK does not quit) resets Mutter's old monitor-1
                     // `saved_rect`, so the freshly mapped toplevel anchors natively on
-                    // `target_mon` and transitions cleanly from fullscreen into **maximized**
-                    // (keeping titlebar & desktop top panel visible, NOT stuck in fullscreen).
+                    // `target_mon`.
+                    //
+                    // Critical Mutter/GNOME Wayland ordering: NEVER call `maximize()` before
+                    // `unfullscreen()` while entering fullscreen — Mutter drops the pending
+                    // maximize on `unset_fullscreen` and restores the old unmaximized rect
+                    // (~half of the 2nd monitor) while GTK still thinks `is_maximized() == true`.
+                    // Instead: map fullscreen on `target_mon` -> `unfullscreen()` first -> wait
+                    // for Mutter to settle on `target_mon` -> cleanly toggle `maximize()` so the
+                    // window fills 100% of `target_mon`'s work area without staying fullscreen.
                     // Avoid `window.present()` so focus stays on the shared application.
                     let was_user_fs = self.window.is_fullscreen();
+                    let target_geom = target_mon.geometry();
                     if !was_user_fs {
                         self.media.borrow_mut().auto_fullscreened_for_share = true;
                     }
@@ -399,31 +407,80 @@ impl AppContext {
                             drop(hold);
                             return;
                         };
-                        win.fullscreen_on_monitor(&target_mon);
-                        if !was_user_fs {
-                            win.maximize();
+                        if !was_user_fs && win.is_maximized() {
+                            win.unmaximize();
                         }
+                        win.fullscreen_on_monitor(&target_mon);
                         win.set_visible(true);
                         drop(hold);
                         if !was_user_fs {
                             let win_unfs = win.downgrade();
                             let media_unfs = media_w.clone();
                             glib::timeout_add_local_once(
-                                std::time::Duration::from_millis(180),
+                                std::time::Duration::from_millis(200),
                                 move || {
                                     if let Some(w) = win_unfs.upgrade() {
-                                        w.maximize();
                                         w.unfullscreen();
-                                        let win_chk = w.downgrade();
+                                        let win_max = w.downgrade();
                                         glib::timeout_add_local_once(
                                             std::time::Duration::from_millis(120),
                                             move || {
-                                                if let Some(w2) = win_chk.upgrade()
-                                                    && !w2.is_maximized()
-                                                    && !w2.is_fullscreen()
-                                                {
+                                                let Some(w2) = win_max.upgrade() else {
+                                                    return;
+                                                };
+                                                if w2.is_fullscreen() {
+                                                    w2.unfullscreen();
+                                                }
+                                                if w2.is_maximized() {
+                                                    w2.unmaximize();
+                                                    let win_remax = w2.downgrade();
+                                                    glib::timeout_add_local_once(
+                                                        std::time::Duration::from_millis(60),
+                                                        move || {
+                                                            if let Some(w3) = win_remax.upgrade()
+                                                                && !w3.is_fullscreen()
+                                                            {
+                                                                w3.maximize();
+                                                            }
+                                                        },
+                                                    );
+                                                } else {
                                                     w2.maximize();
                                                 }
+                                                let win_verify = w2.downgrade();
+                                                let min_w = (target_geom.width() * 4) / 5;
+                                                glib::timeout_add_local_once(
+                                                    std::time::Duration::from_millis(220),
+                                                    move || {
+                                                        let Some(w4) = win_verify.upgrade() else {
+                                                            return;
+                                                        };
+                                                        if !w4.is_fullscreen()
+                                                            && (!w4.is_maximized()
+                                                                || (min_w > 0
+                                                                    && w4.width() < min_w))
+                                                        {
+                                                            w4.unmaximize();
+                                                            let win_fix = w4.downgrade();
+                                                            glib::idle_add_local_once(move || {
+                                                                if let Some(w5) = win_fix.upgrade()
+                                                                    && !w5.is_fullscreen()
+                                                                {
+                                                                    w5.maximize();
+                                                                }
+                                                            });
+                                                        }
+                                                        tracing::info!(
+                                                            width = w4.width(),
+                                                            height = w4.height(),
+                                                            target_w = target_geom.width(),
+                                                            target_h = target_geom.height(),
+                                                            maximized = w4.is_maximized(),
+                                                            fullscreen = w4.is_fullscreen(),
+                                                            "Settled 2nd-monitor maximized placement after screen share start"
+                                                        );
+                                                    },
+                                                );
                                             },
                                         );
                                     }

@@ -696,6 +696,8 @@ impl MeetingBackend for JitsiBackend {
                 negotiated_simulcast_rids: sim_rx,
                 sfu_subscribed_simulcast_mask,
                 screen_audio_mode: ScreenAudioMode::MixIntoMainAudio,
+                // Official Jitsi Meet `config.js`: `desktopSharingFrameRate: { min: 5, max: 5 }`.
+                screenshare_fps: 5,
                 e2ee,
             },
         ))

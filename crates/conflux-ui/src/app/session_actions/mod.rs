@@ -138,6 +138,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 if std::env::var("CONFLUX_FAKE_MEDIA").is_ok() {
                     let mut m = media.borrow_mut();
                     if let Some(outbound_tx) = m.webrtc_outbound_tx.clone() {
+                        let screen_fps = m.webrtc_screenshare_fps.clamp(5, 30) as i32;
                         if let Ok(vtx) = WebRtcVideoSender::start_with_codec(
                             VideoSource::TestPattern,
                             outbound_tx,
@@ -147,7 +148,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                             None,
                             1280,
                             720,
-                            15,
+                            screen_fps,
                         ) {
                             if let Some(kf) = m
                                 .webrtc_screen_keyframe_flag

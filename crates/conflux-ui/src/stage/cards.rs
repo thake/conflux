@@ -184,7 +184,7 @@ pub(super) fn make_compact_audio_chip(
         .css_classes(["audio-chip-name"])
         .build();
     chip.append(&avatar);
-    if is_muted {
+    if is_muted && !is_speaking {
         chip.append(
             &gtk4::Image::builder()
                 .icon_name("microphone-disabled-symbolic")
@@ -236,7 +236,7 @@ pub(super) fn make_avatar_tile(
         .build();
     center.append(&badge);
 
-    let pill = crate::stage::tile::make_name_pill(name, is_muted, 6, Some(24));
+    let pill = crate::stage::tile::make_name_pill(name, is_muted && !is_speaking, 6, Some(24));
 
     let card = Overlay::builder()
         .hexpand(true)

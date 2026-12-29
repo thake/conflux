@@ -465,21 +465,32 @@ pub(super) async fn handle_graphql_frame(
             } else {
                 BbbRole::Viewer
             };
-            let audio_muted = u
-                .pointer("/voice/muted")
-                .and_then(Value::as_bool)
-                .unwrap_or_else(|| {
-                    !u.pointer("/voice/joined")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                        || u.pointer("/voice/listenOnly")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                });
             let talking = u
                 .pointer("/voice/talking")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let voice_joined = u
+                .pointer("/voice/joined")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            // Match official BBB 3.0/4.0 HTML5 behavior:
+            // - Actively talking overrides any stale muted flag.
+            // - Participants who have NOT joined voice (`voice == null` / `joined == false`, e.g.
+            //   webcam-only participants) do not have a muted microphone icon.
+            // - Voice-joined participants show muted when `muted`, `deafened`, or `listenOnly`.
+            let audio_muted = if talking || !voice_joined {
+                false
+            } else {
+                u.pointer("/voice/muted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || u.pointer("/voice/deafened")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    || u.pointer("/voice/listenOnly")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+            };
             let video_active = u
                 .get("cameras")
                 .and_then(Value::as_array)

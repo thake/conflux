@@ -22,6 +22,11 @@ impl LiveKitBridgeHooks for BbbLiveKitHooks {
         &self.screen_stream_name
     }
 
+    fn screenshare_fps(&self) -> u32 {
+        // Official BBB 4.0 `settings.yml`: `public.media.livekit.screenshare.constraints.video.frameRate` (`ideal: 15, max: 15`).
+        15
+    }
+
     async fn on_mic_muted(&self, muted: bool) {
         // Wait briefly for BBB Akka to process `UserJoinedVoiceConf` before sending
         // `userSetMuted`, preventing dropped startup unmutes.

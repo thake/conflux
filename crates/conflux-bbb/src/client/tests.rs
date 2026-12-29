@@ -722,3 +722,90 @@ async fn create_breakout_rooms_maps_zero_duration_to_protocol_maximum_for_v3_and
         let _ = client.leave().await;
     }
 }
+
+#[tokio::test]
+async fn bbb_voice_mute_distinguishes_no_audio_muted_and_talking() {
+    let (events_tx, mut events_rx) = broadcast::channel(64);
+    let shared = Arc::new(RwLock::new(SharedBbbState::default()));
+    let pending: PendingMutations = Arc::new(Mutex::new(HashMap::new()));
+    let http = reqwest::Client::new();
+    let origin = "https://bbb.example.org";
+    let mut out = Vec::new();
+    let frame = json!({
+        "id": "sub-voice",
+        "type": "next",
+        "payload": {
+            "data": {
+                "user": [
+                    {
+                        "userId": "u_cam_only",
+                        "name": "Cam Only Bot",
+                        "role": "VIEWER",
+                        "presenter": false,
+                        "raiseHand": false,
+                        "reactionEmoji": "none",
+                        "voice": null,
+                        "cameras": [{ "streamId": "cam-1" }]
+                    },
+                    {
+                        "userId": "u_muted",
+                        "name": "Muted Speaker",
+                        "role": "VIEWER",
+                        "presenter": false,
+                        "raiseHand": false,
+                        "reactionEmoji": "none",
+                        "voice": { "joined": true, "listenOnly": false, "deafened": false, "muted": true, "talking": false },
+                        "cameras": []
+                    },
+                    {
+                        "userId": "u_talking",
+                        "name": "Echo Bot",
+                        "role": "VIEWER",
+                        "presenter": false,
+                        "raiseHand": false,
+                        "reactionEmoji": "none",
+                        "voice": { "joined": true, "listenOnly": false, "deafened": false, "muted": true, "talking": true },
+                        "cameras": []
+                    },
+                    {
+                        "userId": "u_live",
+                        "name": "Live Mic",
+                        "role": "VIEWER",
+                        "presenter": false,
+                        "raiseHand": false,
+                        "reactionEmoji": "none",
+                        "voice": { "joined": true, "listenOnly": false, "deafened": false, "muted": false, "talking": false },
+                        "cameras": []
+                    }
+                ]
+            }
+        }
+    });
+    handle_graphql_frame(
+        &frame, &events_tx, &shared, &pending, &http, origin, &mut out,
+    )
+    .await;
+
+    let mut by_id = HashMap::new();
+    while let Ok(ev) = events_rx.try_recv() {
+        if let BbbEvent::ParticipantJoined(p) = ev {
+            by_id.insert(p.id.clone(), p);
+        }
+    }
+    assert!(
+        !by_id["u_cam_only"].audio_muted,
+        "webcam-only user with voice=null must NOT show a muted mic icon"
+    );
+    assert!(
+        by_id["u_muted"].audio_muted,
+        "voice-joined muted user must show muted"
+    );
+    assert!(
+        !by_id["u_talking"].audio_muted,
+        "actively talking user must override any stale muted flag"
+    );
+    assert!(
+        !by_id["u_live"].audio_muted,
+        "voice-joined unmuted user must not show muted"
+    );
+}

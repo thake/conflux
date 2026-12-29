@@ -254,7 +254,7 @@ impl WebRtcVideoSender {
         // & color conversion. For PipeWire Wayland screencasts, we intentionally preserve variable
         // damage-driven `0/1` fps (with `keepalive-time=1000` giving 1 fps on static slides and up
         // to `fps` during motion) rather than duplicating static 1440p frames into CPU `vp8enc`.
-        let max_fps = fps.max(5);
+        let max_fps = fps.clamp(5, 30);
         let rate = gst::ElementFactory::make("videorate")
             .property("drop-only", true)
             .property("max-rate", max_fps)
@@ -285,28 +285,9 @@ impl WebRtcVideoSender {
 
         // For PipeWire Wayland screencasts, negotiate `max-framerate` directly upstream with
         // GNOME Shell / KWin via a `capsfilter` right after `pipewiresrc` so the compositor itself
-        // stops performing 60 Hz 2560x1440 GPU->CPU readbacks on every cursor move / keystroke!
+        // caps capture rate to the protocol's native screenshare FPS instead of doing 60 Hz readbacks!
         if is_pipewire_screen {
-            let max_frac = gst::Fraction::new(max_fps, 1);
-            let var_struct = gst::Structure::builder("video/x-raw")
-                .field("framerate", gst::Fraction::new(0, 1))
-                .field(
-                    "max-framerate",
-                    gst::FractionRange::new(gst::Fraction::new(1, 1), max_frac),
-                )
-                .build();
-            let fixed_struct = gst::Structure::builder("video/x-raw")
-                .field(
-                    "framerate",
-                    gst::FractionRange::new(gst::Fraction::new(1, 1), max_frac),
-                )
-                .build();
-            let mut pw_caps = gst::Caps::new_empty();
-            {
-                let caps_mut = pw_caps.make_mut();
-                caps_mut.append_structure(var_struct);
-                caps_mut.append_structure(fixed_struct);
-            }
+            let pw_caps = build_pipewire_screen_caps(max_fps);
             let pw_filter = gst::ElementFactory::make("capsfilter")
                 .property("caps", &pw_caps)
                 .build()
@@ -805,5 +786,81 @@ impl WebRtcVideoSender {
         gst::glib::WeakRef<gst::Element>,
     ) {
         (self.pipeline.downgrade(), self.encoder.element.downgrade())
+    }
+}
+
+/// Builds upstream `capsfilter` caps for `pipewiresrc` screen capture.
+///
+/// Structure 1 requests variable damage-driven framing (`framerate=0/1`) with an **exact**
+/// `max-framerate={max_fps}/1` so `gst_caps_fixate()` negotiates exact `{max_fps}/1` with
+/// GNOME Shell / KWin instead of fixating a `[1/1, max_fps/1]` range down to its minimum `1/1`.
+/// Range & fixed-rate structures are appended only as lower-priority fallbacks for compositors
+/// advertising a lower maximum refresh rate or fixed-rate streams.
+pub fn build_pipewire_screen_caps(max_fps: i32) -> gst::Caps {
+    let clamped = max_fps.clamp(1, 60);
+    let max_frac = gst::Fraction::new(clamped, 1);
+    let one_frac = gst::Fraction::new(1, 1);
+    let zero_frac = gst::Fraction::new(0, 1);
+
+    let var_exact = gst::Structure::builder("video/x-raw")
+        .field("framerate", zero_frac)
+        .field("max-framerate", max_frac)
+        .build();
+    let var_range = gst::Structure::builder("video/x-raw")
+        .field("framerate", zero_frac)
+        .field("max-framerate", gst::FractionRange::new(one_frac, max_frac))
+        .build();
+    let fixed_exact = gst::Structure::builder("video/x-raw")
+        .field("framerate", max_frac)
+        .build();
+    let fixed_range = gst::Structure::builder("video/x-raw")
+        .field("framerate", gst::FractionRange::new(one_frac, max_frac))
+        .build();
+
+    let mut caps = gst::Caps::new_empty();
+    {
+        let caps_mut = caps.make_mut();
+        caps_mut.append_structure(var_exact);
+        caps_mut.append_structure(var_range);
+        caps_mut.append_structure(fixed_exact);
+        caps_mut.append_structure(fixed_range);
+    }
+    caps
+}
+
+#[cfg(test)]
+mod pipewire_caps_tests {
+    use super::*;
+
+    #[test]
+    fn pipewire_screen_caps_fixate_to_exact_protocol_fps_not_1fps() {
+        let _ = gst::init();
+        let gnome_shell_caps = gst::Caps::builder("video/x-raw")
+            .field("format", "BGRA")
+            .field("width", 2560i32)
+            .field("height", 1440i32)
+            .field("framerate", gst::Fraction::new(0, 1))
+            .field(
+                "max-framerate",
+                gst::FractionRange::new(gst::Fraction::new(1, 1), gst::Fraction::new(60, 1)),
+            )
+            .build();
+
+        for target_fps in [5, 10, 15, 30] {
+            let pw_caps = build_pipewire_screen_caps(target_fps);
+            let mut intersected = gnome_shell_caps.intersect(&pw_caps);
+            intersected.fixate();
+            let s = intersected.structure(0).expect("fixated structure");
+            assert_eq!(
+                s.get::<gst::Fraction>("framerate").unwrap(),
+                gst::Fraction::new(0, 1),
+                "must preserve damage-driven 0/1 framerate for {target_fps} fps"
+            );
+            assert_eq!(
+                s.get::<gst::Fraction>("max-framerate").unwrap(),
+                gst::Fraction::new(target_fps, 1),
+                "max-framerate must fixate to exact {target_fps}/1, NOT 1/1"
+            );
+        }
     }
 }

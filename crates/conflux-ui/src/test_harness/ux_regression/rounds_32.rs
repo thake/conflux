@@ -361,6 +361,7 @@ pub(super) async fn run_rounds_32(
         let demo_tex =
             crate::snapshot_demo::make_demo_video_texture(320, 180, [40, 60, 90], [180, 200, 220]);
         h.local_preview_picture.set_paintable(Some(&demo_tex));
+        h.local_preview_frame.set_visible(true);
         h.gallery_mode_btn.set_active(true);
         h.enlarge_self_check.set_active(false);
         tick().await;
@@ -399,8 +400,11 @@ pub(super) async fn run_rounds_32(
         let floating_fallback_in_focus = h.local_preview_frame.get_visible();
         h.enlarge_self_check.set_active(false);
         h.strip_left_btn.set_active(true);
+        tick().await;
+        let restored_floating_after_shrink = h.local_preview_frame.get_visible();
         h.local_preview_picture
             .set_paintable(None::<&gtk4::gdk::Paintable>);
+        h.local_preview_frame.set_visible(false);
         tick().await;
         let screen_stays_pinned = {
             const SS_SSRC: u32 = 0x5353_0001;
@@ -507,6 +511,7 @@ pub(super) async fn run_rounds_32(
             || !docked_in_strip_left
             || big_req != (368, 207)
             || !floating_fallback_in_focus
+            || !restored_floating_after_shrink
             || !is_strip_left
             || !screen_stays_pinned
             || !named_ss_preserved
@@ -517,7 +522,7 @@ pub(super) async fn run_rounds_32(
             || !reset_ok
         {
             failures.push(format!(
-                "R32.4: Enlarge/StripLeft/Mute/Red Stop Share failed (small={small_req:?}, fl_small={floating_shown_small}, docked_gal={docked_in_gallery}, docked_sl={docked_in_strip_left}, big={big_req:?}, fl_focus={floating_fallback_in_focus}, strip_left={is_strip_left}, screen_stays_pinned={screen_stays_pinned}, named_ss_preserved={named_ss_preserved}, mute_shown={mute_badge_shown}, mute_cleared={mute_badge_cleared}, stop_red={stop_is_red}, stop_tip={stop_tip:?}, reset_ok={reset_ok})"
+                "R32.4: Enlarge/StripLeft/Mute/Red Stop Share failed (small={small_req:?}, fl_small={floating_shown_small}, docked_gal={docked_in_gallery}, docked_sl={docked_in_strip_left}, big={big_req:?}, fl_focus={floating_fallback_in_focus}, restored_fl={restored_floating_after_shrink}, strip_left={is_strip_left}, screen_stays_pinned={screen_stays_pinned}, named_ss_preserved={named_ss_preserved}, mute_shown={mute_badge_shown}, mute_cleared={mute_badge_cleared}, stop_red={stop_is_red}, stop_tip={stop_tip:?}, reset_ok={reset_ok})"
             ));
         }
         h.leave_btn.emit_clicked();
@@ -575,6 +580,117 @@ pub(super) async fn run_rounds_32(
                     "R32.5[{name}]: dock visibility mismatch (chat={chat_ok}, share={share_ok}, hand={hand_ok}, react={react_ok}, polls={polls_ok}, breakouts={br_ok})"
                 ));
             }
+        }
+        h.leave_btn.emit_clicked();
+        tick().await;
+    }
+
+    // R32.6: Desktop notifications suppressed while local screen sharing + speaking overrides
+    // stale mute icon on remote tile.
+    if should_run("R32.6") {
+        *ran_cases += 1;
+        h.window.present();
+        h.stack.set_visible_child_name("meeting");
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::StateChanged(
+                ConferenceState::Connected,
+            )))
+            .await;
+        tick().await;
+
+        {
+            let mut m = h.media.borrow_mut();
+            m.settings.notifications.desktop_enabled = true;
+            m.settings.notifications.sound_enabled = true;
+            m.settings.notifications.on_chat = true;
+            m.settings.notifications.only_when_unfocused = false;
+            m.notification_test_log.clear();
+            m.fake_screen_sharing = true;
+        }
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::ChatReceived(
+                conflux_core::ConferenceChatMessage {
+                    id: "r32-share-chat-1".into(),
+                    sender_id: "u-peer".into(),
+                    sender_name: "Alice".into(),
+                    text: "ping while sharing".into(),
+                    timestamp: jiff::Timestamp::now(),
+                    is_self: false,
+                    recipient_id: None,
+                    recipient_name: None,
+                },
+            )))
+            .await;
+        tick().await;
+        let suppressed_while_sharing = h
+            .media
+            .borrow()
+            .notification_test_log
+            .iter()
+            .any(|e| e.contains("conflux-chat") && e.contains("desktop=false"));
+
+        {
+            let mut m = h.media.borrow_mut();
+            m.fake_screen_sharing = false;
+            m.notification_test_log.clear();
+        }
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::ChatReceived(
+                conflux_core::ConferenceChatMessage {
+                    id: "r32-share-chat-2".into(),
+                    sender_id: "u-peer".into(),
+                    sender_name: "Alice".into(),
+                    text: "ping after stop share".into(),
+                    timestamp: jiff::Timestamp::now(),
+                    is_self: false,
+                    recipient_id: None,
+                    recipient_name: None,
+                },
+            )))
+            .await;
+        tick().await;
+        let resumed_after_stop = h
+            .media
+            .borrow()
+            .notification_test_log
+            .iter()
+            .any(|e| e.contains("conflux-chat") && e.contains("desktop=true"));
+
+        // Speaking overrides stale muted badge on remote tile
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::ParticipantJoined(
+                conflux_core::ConferenceParticipant {
+                    id: "u-spk-override".into(),
+                    display_name: "Echo Speaker".into(),
+                    role: conflux_core::ConferenceRole::Attendee,
+                    in_lobby: false,
+                    audio_muted: true,
+                    video_active: false,
+                    screen_sharing: false,
+                    hand_raised: false,
+                    reaction_emoji: None,
+                },
+            )))
+            .await;
+        tick().await;
+        let muted_before_speaking =
+            count_widgets_with_css_class(h.stage_container.upcast_ref(), "tile-mute-icon") >= 1;
+        let _ = ui_tx
+            .send(UiMsg::WebRtcSpeakers(vec!["Echo Speaker".into()]))
+            .await;
+        tick().await;
+        let hidden_while_speaking =
+            count_widgets_with_css_class(h.stage_container.upcast_ref(), "tile-mute-icon") == 0;
+
+        if !suppressed_while_sharing
+            || !resumed_after_stop
+            || !muted_before_speaking
+            || !hidden_while_speaking
+        {
+            failures.push(format!(
+                "R32.6: Share notification suppression / speaking mute override failed (suppressed={suppressed_while_sharing}, resumed={resumed_after_stop}, muted_before={muted_before_speaking}, hidden_while_speaking={hidden_while_speaking}, log={:?})",
+                h.media.borrow().notification_test_log
+            ));
         }
         h.leave_btn.emit_clicked();
         tick().await;

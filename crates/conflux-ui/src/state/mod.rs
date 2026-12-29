@@ -15,6 +15,7 @@ use tracing::{error, info};
 
 mod device_switch;
 mod pinning;
+mod roster;
 mod types;
 #[cfg(any(debug_assertions, feature = "test-harness"))]
 pub(crate) use device_switch::hot_switch_audio_devices;
@@ -272,6 +273,7 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_video_tx: Option<WebRtcVideoSender>,
     pub(crate) webrtc_screen_tx: Option<WebRtcVideoSender>,
     pub(crate) webrtc_screen_audio_mode: conflux_core::ScreenAudioMode,
+    pub(crate) webrtc_screenshare_fps: u32,
     pub(crate) webrtc_screen_audio_tx: Option<WebRtcScreenAudioSender>,
     pub(crate) screen_audio_capture: Option<ScreenAudioCapture>,
     pub(crate) screen_audio_active: bool,
@@ -475,6 +477,7 @@ impl MediaState {
             webrtc_video_tx: None,
             webrtc_screen_tx: None,
             webrtc_screen_audio_mode: conflux_core::ScreenAudioMode::DedicatedTrack,
+            webrtc_screenshare_fps: 15,
             webrtc_screen_audio_tx: None,
             screen_audio_capture: None,
             screen_audio_active: false,
@@ -793,151 +796,6 @@ impl MediaState {
             self.recent_speakers.pop_back();
         }
         true
-    }
-
-    pub(crate) fn raised_hand_display_names(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        for id in &self.raised_hands {
-            if let Some((name, _, _)) = self.participant_meta.get(id) {
-                names.push(name.clone());
-            } else if let Some((_, name)) =
-                self.roster_participants.iter().find(|(pid, _)| pid == id)
-            {
-                names.push(name.clone());
-            }
-        }
-        names
-    }
-
-    pub(crate) fn muted_display_names(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        for id in &self.muted_participants {
-            if let Some((name, _, _)) = self.participant_meta.get(id) {
-                names.push(name.clone());
-            } else if let Some((_, name)) =
-                self.roster_participants.iter().find(|(pid, _)| pid == id)
-            {
-                names.push(name.clone());
-            }
-        }
-        names
-    }
-
-    /// Records a live reaction emoji for a participant (auto-expiring after 10 seconds so
-    /// transient event-only protocols like Jitsi/Element Call never leave stale badges behind).
-    pub(crate) fn set_active_reaction(
-        &mut self,
-        participant_id: &str,
-        display_name: &str,
-        emoji: &str,
-        from_roster: bool,
-    ) {
-        let trimmed = emoji.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
-            self.clear_active_reaction(participant_id, display_name);
-            return;
-        }
-        let key = if !participant_id.trim().is_empty() {
-            participant_id.to_string()
-        } else {
-            format!("name:{}", display_name.trim().to_ascii_lowercase())
-        };
-        let expires_at = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        self.active_reactions.insert(
-            key,
-            (
-                display_name.trim().to_string(),
-                trimmed.to_string(),
-                expires_at,
-                from_roster,
-            ),
-        );
-    }
-
-    pub(crate) fn clear_active_reaction(
-        &mut self,
-        participant_id: &str,
-        display_name: &str,
-    ) -> bool {
-        let mut removed = false;
-        if !participant_id.trim().is_empty() {
-            removed |= self.active_reactions.remove(participant_id).is_some();
-        }
-        if !display_name.trim().is_empty() {
-            let name_key = format!("name:{}", display_name.trim().to_ascii_lowercase());
-            removed |= self.active_reactions.remove(&name_key).is_some();
-        }
-        removed
-    }
-
-    /// Clears a participant's reaction only if it was synced from roster state (`from_roster == true`),
-    /// avoiding premature clearing on protocols where `ParticipantUpdated` carries `reaction_emoji: None`.
-    pub(crate) fn clear_roster_reaction_if_present(&mut self, participant_id: &str) -> bool {
-        if self
-            .active_reactions
-            .get(participant_id)
-            .is_some_and(|(_, _, _, from_roster)| *from_roster)
-        {
-            self.active_reactions.remove(participant_id).is_some()
-        } else {
-            false
-        }
-    }
-
-    /// Removes expired reaction badges and returns `true` if any badge was cleared.
-    pub(crate) fn prune_expired_reactions(&mut self, now: std::time::Instant) -> bool {
-        let before = self.active_reactions.len();
-        self.active_reactions
-            .retain(|_, (_, _, expires_at, _)| now < *expires_at);
-        self.active_reactions.len() != before
-    }
-
-    /// Returns a lowercased `display_name -> emoji` map of currently active non-expired reactions.
-    pub(crate) fn active_reaction_map(&self) -> HashMap<String, String> {
-        let now = std::time::Instant::now();
-        let mut map = HashMap::new();
-        for (id, (stored_name, emoji, expires_at, _)) in &self.active_reactions {
-            if now >= *expires_at {
-                continue;
-            }
-            let resolved_name = self
-                .participant_meta
-                .get(id)
-                .map(|(n, _, _)| n.as_str())
-                .or_else(|| {
-                    self.roster_participants
-                        .iter()
-                        .find(|(pid, _)| pid == id)
-                        .map(|(_, n)| n.as_str())
-                })
-                .unwrap_or(stored_name.as_str());
-            let k = resolved_name.trim().to_ascii_lowercase();
-            if !k.is_empty() {
-                map.insert(k, emoji.clone());
-            }
-        }
-        map
-    }
-
-    /// Returns the active non-expired reaction emoji for the local user (self-view PiP), if any.
-    pub(crate) fn self_reaction_emoji(&self, local_name: &str) -> Option<String> {
-        let now = std::time::Instant::now();
-        if let Some(ref sid) = self.self_participant_id
-            && let Some((_, emoji, exp, _)) = self.active_reactions.get(sid)
-            && now < *exp
-        {
-            return Some(emoji.clone());
-        }
-        let target = local_name.trim();
-        if target.is_empty() {
-            return None;
-        }
-        for (name, emoji, exp, _) in self.active_reactions.values() {
-            if now < *exp && name.eq_ignore_ascii_case(target) {
-                return Some(emoji.clone());
-            }
-        }
-        None
     }
 }
 

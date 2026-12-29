@@ -241,3 +241,45 @@ fn pin_rotation_never_evicts_screenshare_until_explicitly_unpinned() {
     m.toggle_pin_tile(9000);
     assert_eq!(m.pinned_ssrcs, vec![9003, 9004, 9005]);
 }
+
+#[test]
+fn muted_display_names_ignores_stale_duplicate_when_active_peer_is_unmuted() {
+    let mut m = super::MediaState::new_headless();
+    m.participant_meta.insert(
+        "old-ghost".into(),
+        ("Echo Bot".into(), "Attendee · Muted".into(), false),
+    );
+    m.participant_meta.insert(
+        "live-id".into(),
+        ("Echo Bot".into(), "Attendee".into(), false),
+    );
+    m.participant_meta.insert(
+        "bob-id".into(),
+        ("Bob".into(), "Attendee · Muted".into(), false),
+    );
+    m.muted_participants.insert("old-ghost".into());
+    m.muted_participants.insert("bob-id".into());
+
+    let muted = m.muted_display_names();
+    assert!(
+        !muted.iter().any(|n| n == "Echo Bot"),
+        "active unmuted Echo Bot must not be poisoned by stale muted duplicate ID"
+    );
+    assert!(
+        muted.iter().any(|n| n == "Bob"),
+        "genuinely muted participant must still be reported"
+    );
+}
+
+#[test]
+fn desktop_notifications_suppressed_while_local_screen_sharing() {
+    assert!(!crate::ui_helpers::effective_desktop_notification_enabled(
+        true, true
+    ));
+    assert!(crate::ui_helpers::effective_desktop_notification_enabled(
+        true, false
+    ));
+    assert!(!crate::ui_helpers::effective_desktop_notification_enabled(
+        false, false
+    ));
+}

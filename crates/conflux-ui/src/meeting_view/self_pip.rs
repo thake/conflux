@@ -186,13 +186,33 @@ pub(crate) fn build_self_pip(
 }
 
 /// Extracts the live local camera `gdk::Paintable` attached to the floating self-view PiP.
+///
+/// Unwraps GTK4's implicit `gtk4::Viewport` inserted by `ScrolledWindow::set_child` around
+/// non-`Scrollable` children like `Picture`.
 pub(crate) fn local_preview_paintable(local_preview_frame: &Overlay) -> Option<gdk::Paintable> {
-    local_preview_frame
+    let sw = local_preview_frame
         .child()
-        .and_downcast::<ScrolledWindow>()
-        .and_then(|sw| sw.child())
+        .and_downcast::<ScrolledWindow>()?;
+    let inner = sw.child()?;
+    if let Ok(pic) = inner.clone().downcast::<Picture>() {
+        return pic.paintable();
+    }
+    inner
+        .downcast::<gtk4::Viewport>()
+        .ok()
+        .and_then(|vp| vp.child())
         .and_downcast::<Picture>()
         .and_then(|pic| pic.paintable())
+}
+
+/// Updates the `Picture` inside an already-docked enlarged self-view tile (if present) when the
+/// local camera paintable is hot-switched mid-call (device switch, codec/resolution renegotiation).
+pub(crate) fn sync_docked_self_paintable(media: &MediaState, paintable: Option<&gdk::Paintable>) {
+    if let Some(tile) = media.docked_self_tile.as_ref().and_then(|w| w.upgrade())
+        && let Some(pic) = tile.child().and_downcast::<Picture>()
+    {
+        pic.set_paintable(paintable);
+    }
 }
 
 /// Builds a full-fledged stage tile for the local user's camera when **Enlarge Self-View** is

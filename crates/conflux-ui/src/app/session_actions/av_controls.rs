@@ -157,6 +157,8 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
         let nice_ice = Arc::clone(&nice_ice);
         let rt = Arc::clone(&rt);
         let video_picture = video_picture.clone();
+        let stage_container_cam = ctx.meeting.stage_container.clone();
+        let layout_btn_cam = ctx.header.layout_btn.clone();
         let local_preview_picture = local_preview_picture.clone();
         let local_preview_frame = local_preview_frame.clone();
         let cam_btn_clone = cam_btn.clone();
@@ -183,6 +185,17 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                 );
                 if let Some(ref pw) = m.presenter_window {
                     pw.sync_control_states(&m);
+                }
+                let need_stage_sync = m.settings.enlarge_self_view || m.docked_self_tile.is_some();
+                drop(m);
+                if need_stage_sync {
+                    rebuild_stage(
+                        &stage_container_cam,
+                        &video_picture,
+                        &local_preview_frame,
+                        &media,
+                        &layout_btn_cam,
+                    );
                 }
                 return;
             }
@@ -240,6 +253,17 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                         );
                         if let Some(ref pw) = m.presenter_window {
                             pw.sync_control_states(&m);
+                        }
+                        let need_stage_sync = m.settings.enlarge_self_view;
+                        drop(m);
+                        if need_stage_sync {
+                            rebuild_stage(
+                                &stage_container_cam,
+                                &video_picture,
+                                &local_preview_frame,
+                                &media,
+                                &layout_btn_cam,
+                            );
                         }
                         return;
                     }
@@ -301,6 +325,17 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                             }
                         });
                     }
+                }
+                let need_stage_sync = m.settings.enlarge_self_view || m.docked_self_tile.is_some();
+                drop(m);
+                if need_stage_sync {
+                    rebuild_stage(
+                        &stage_container_cam,
+                        &video_picture,
+                        &local_preview_frame,
+                        &media,
+                        &layout_btn_cam,
+                    );
                 }
                 return;
             }
@@ -371,6 +406,17 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                                     });
                                 }
                             }
+                            let need_stage_sync = m.settings.enlarge_self_view;
+                            drop(m);
+                            if need_stage_sync {
+                                rebuild_stage(
+                                    &stage_container_cam,
+                                    &video_picture,
+                                    &local_preview_frame,
+                                    &media,
+                                    &layout_btn_cam,
+                                );
+                            }
                             return;
                         }
                     }
@@ -398,6 +444,17 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                             "Camera",
                             DockStyle::Normal,
                         );
+                        let need_stage_sync = m.settings.enlarge_self_view;
+                        drop(m);
+                        if need_stage_sync {
+                            rebuild_stage(
+                                &stage_container_cam,
+                                &video_picture,
+                                &local_preview_frame,
+                                &media,
+                                &layout_btn_cam,
+                            );
+                        }
                     }
                 }
                 Err(e) => error!(error = %e, "Failed to initialize webcam pipeline"),

@@ -473,6 +473,7 @@ impl MeetingBackend for MatrixBackend {
             .await?;
 
         struct MatrixLiveKitHooks {
+            client: MatrixClient,
             session_slot: Arc<Mutex<Option<Arc<LiveKitSession>>>>,
         }
         #[async_trait]
@@ -483,8 +484,57 @@ impl MeetingBackend for MatrixBackend {
             fn normalize_speaker_key(&self, raw: String) -> String {
                 normalize_matrix_speaker_key(&raw)
             }
+            fn screenshare_fps(&self) -> u32 {
+                // Official Element Call (`src/livekit/options.ts`): `ScreenSharePresets.h1080fps30.encoding`.
+                30
+            }
             fn disconnect_is_fatal(&self) -> bool {
                 true
+            }
+            async fn on_remote_participant_updated(
+                &self,
+                p: &conflux_livekit::LiveKitParticipant,
+                events_tx: &broadcast::Sender<ConferenceEvent>,
+            ) {
+                let user_id = normalize_matrix_speaker_key(&p.identity);
+                if user_id.is_empty() {
+                    return;
+                }
+                let audio_muted = p
+                    .tracks
+                    .iter()
+                    .find(|t| t.kind == conflux_livekit::LiveKitTrackKind::Audio)
+                    .map(|t| t.muted)
+                    .unwrap_or(false);
+                let video_active = p.tracks.iter().any(|t| {
+                    t.kind == conflux_livekit::LiveKitTrackKind::Video
+                        && t.source == conflux_livekit::LiveKitTrackSource::Camera
+                        && !t.muted
+                });
+                let screen_sharing = p.tracks.iter().any(|t| {
+                    t.source == conflux_livekit::LiveKitTrackSource::ScreenShare && !t.muted
+                });
+                let roster = self.client.participants().await;
+                let existing = roster.into_iter().find(|mp| mp.user_id == user_id);
+                let display_name = existing
+                    .as_ref()
+                    .map(|mp| mp.display_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| (!p.name.trim().is_empty()).then(|| p.name.clone()))
+                    .unwrap_or_else(|| user_id.clone());
+                let hand_raised = existing.as_ref().is_some_and(|mp| mp.hand_raised);
+                let _ =
+                    events_tx.send(ConferenceEvent::ParticipantUpdated(ConferenceParticipant {
+                        id: user_id,
+                        display_name,
+                        role: ConferenceRole::Attendee,
+                        in_lobby: false,
+                        audio_muted,
+                        video_active,
+                        screen_sharing,
+                        hand_raised,
+                        reaction_emoji: None,
+                    }));
             }
             async fn on_bridge_closed(&self) {
                 *self.session_slot.lock().await = None;
@@ -497,6 +547,7 @@ impl MeetingBackend for MatrixBackend {
                 lk_events,
                 events_tx: self.events_tx.clone(),
                 hooks: MatrixLiveKitHooks {
+                    client: self.client.clone(),
                     session_slot: Arc::clone(&self.session),
                 },
             },

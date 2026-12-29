@@ -54,6 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
+    let rt_for_activate = Arc::clone(&rt);
 
     #[cfg(any(debug_assertions, feature = "test-harness"))]
     let (
@@ -159,7 +160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         conflux_ui::app::build_ui(
             application,
-            Arc::clone(&rt),
+            Arc::clone(&rt_for_activate),
             initial_url.clone(),
             self_test,
             media_e2e_test,
@@ -171,5 +172,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Pass empty args to GTK since we handle the optional meeting URL ourselves
     gtk_app.run_with_args::<&str>(&[]);
+    drop(gtk_app);
+    // Bound Tokio blocking-pool shutdown so a slow PipeWire/GStreamer teardown on window close
+    // can never leave the process hanging after the main window exits.
+    if let Ok(runtime) = Arc::try_unwrap(rt) {
+        runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    }
     Ok(())
 }

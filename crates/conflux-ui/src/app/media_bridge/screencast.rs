@@ -62,9 +62,13 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
     let fd = sc.raw_fd();
     let (share_w, share_h) = (sc.width, sc.height);
     let (sc_is_monitor, sc_pos, sc_size) = (sc.is_monitor, sc.position, sc.portal_size);
-    let (webrtc_outbound, webrtc_codec) = {
+    let (webrtc_outbound, webrtc_codec, webrtc_screen_fps) = {
         let m = media.borrow();
-        (m.webrtc_outbound_tx.clone(), m.webrtc_video_codec)
+        (
+            m.webrtc_outbound_tx.clone(),
+            m.webrtc_video_codec,
+            m.webrtc_screenshare_fps.clamp(5, 30) as i32,
+        )
     };
     if let Some(outbound_tx) = webrtc_outbound {
         // Use the un-clamped Wayland portal dimensions (`portal_size`, e.g. 2560x1440) when
@@ -85,7 +89,7 @@ pub(super) fn handle_screencast_ready(ctx: &Rc<AppContext>, sc: conflux_media::S
             None,
             enc_w,
             enc_h,
-            10,
+            webrtc_screen_fps,
         ) {
             Ok(vtx) => {
                 let end_tx = tx_for_media.clone();

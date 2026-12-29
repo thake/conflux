@@ -444,6 +444,7 @@ pub(super) fn handle_webrtc_media_ready(
         m.webrtc_quality = Some(bridge.quality);
         m.webrtc_sfu_subscribed_mask = Some(bridge.sfu_subscribed_simulcast_mask);
         m.webrtc_screen_audio_mode = bridge.screen_audio_mode;
+        m.webrtc_screenshare_fps = bridge.screenshare_fps.clamp(5, 30);
         m.webrtc_e2ee = bridge.e2ee.clone();
         m.webrtc_video_codec = initial_codec;
         m.webrtc_simulcast_rids = initial_sim_rids;

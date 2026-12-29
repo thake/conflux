@@ -408,6 +408,8 @@ impl MeetingBackend for CmsBackend {
                 negotiated_simulcast_rids,
                 sfu_subscribed_simulcast_mask,
                 screen_audio_mode: ScreenAudioMode::MixIntoMainAudio,
+                // Cisco Meeting Server Web Bridge 3 content-sharing target (15 fps balanced clarity/motion).
+                screenshare_fps: 15,
                 e2ee: None,
             },
         ))

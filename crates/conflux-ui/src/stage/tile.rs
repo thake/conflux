@@ -69,7 +69,12 @@ pub(super) fn build_remote_video_tile(
         .content_fit(ContentFit::Contain)
         .build();
     let pill_margin = if strip_size.is_some() { 4 } else { 6 };
-    let pill = make_name_pill(&t.label, is_muted && !is_screenshare, pill_margin, None);
+    let pill = make_name_pill(
+        &t.label,
+        is_muted && !is_speaking && !is_screenshare,
+        pill_margin,
+        None,
+    );
     let pin_badge = Label::builder()
         .label(if is_pinned { "Pinned" } else { "Pin" })
         .halign(gtk4::Align::End)

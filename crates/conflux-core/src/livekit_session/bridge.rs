@@ -59,6 +59,20 @@ pub(crate) trait LiveKitBridgeHooks: Send + Sync + 'static {
     /// Invoked right before publishing a local screenshare track (e.g. BBB 4.0 auto-presenter).
     async fn before_screenshare_start(&self) {}
 
+    /// Protocol-native screen-share capture/encode FPS matching the official client default.
+    fn screenshare_fps(&self) -> u32 {
+        15
+    }
+
+    /// Invoked when a remote LiveKit participant's metadata or track mute state updates
+    /// (used by MatrixRTC to mirror LiveKit mic mute/unmute into the Matrix roster).
+    async fn on_remote_participant_updated(
+        &self,
+        _participant: &conflux_livekit::LiveKitParticipant,
+        _events_tx: &broadcast::Sender<ConferenceEvent>,
+    ) {
+    }
+
     /// Invoked when the bridge exits via `Close` or channel drop.
     async fn on_bridge_closed(&self) {}
 }
@@ -175,6 +189,11 @@ pub(crate) async fn spawn_livekit_media_bridge<H: LiveKitBridgeHooks>(
                             presenter_id: String::new(),
                         });
                     }
+                }
+                LiveKitEvent::ParticipantUpdated(p) => {
+                    ev_hooks
+                        .on_remote_participant_updated(&p, &ev_events_tx)
+                        .await;
                 }
                 LiveKitEvent::Reconnecting { attempt } if ev_hooks.forward_lifecycle_events() => {
                     let _ = ev_events_tx.send(ConferenceEvent::Error(format!(
@@ -404,6 +423,7 @@ pub(crate) async fn spawn_livekit_media_bridge<H: LiveKitBridgeHooks>(
         session.close().await;
     });
 
+    let screenshare_fps = hooks.screenshare_fps();
     let bridge = ConferenceMediaBridge {
         outbound_tx,
         inbound_rx,
@@ -416,6 +436,7 @@ pub(crate) async fn spawn_livekit_media_bridge<H: LiveKitBridgeHooks>(
         negotiated_simulcast_rids,
         sfu_subscribed_simulcast_mask,
         screen_audio_mode: ScreenAudioMode::DedicatedTrack,
+        screenshare_fps,
         e2ee,
     };
     Ok((bridge, vec![events_task, ctrl_task]))

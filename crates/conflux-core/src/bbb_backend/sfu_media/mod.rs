@@ -638,6 +638,8 @@ impl BbbBackend {
             negotiated_simulcast_rids,
             sfu_subscribed_simulcast_mask,
             screen_audio_mode: ScreenAudioMode::DedicatedTrack,
+            // Official BBB 3.0 `settings.yml`: `public.kurento.screenshare.constraints.video.frameRate` (`ideal: 5, max: 10`).
+            screenshare_fps: 10,
             e2ee: None,
         })
     }

@@ -172,6 +172,7 @@ pub(crate) fn hot_switch_camera_device(
                 if let Some(sink) = vtx.preview_sink_element() {
                     let paintable = sink.property::<gdk::Paintable>("paintable");
                     local_preview_picture.set_paintable(Some(&paintable));
+                    crate::meeting_view::sync_docked_self_paintable(m, Some(&paintable));
                     local_preview_frame.set_visible(m.should_show_floating_self_pip());
                 }
                 info!(camera = ?m.selected_camera, "Hot-switched live WebRTC webcam mid-call");
@@ -181,6 +182,7 @@ pub(crate) fn hot_switch_camera_device(
             Err(e) => {
                 error!(error = %e, "Failed to restart WebRTC webcam on newly selected camera");
                 local_preview_picture.set_paintable(None::<&gdk::Paintable>);
+                crate::meeting_view::sync_docked_self_paintable(m, None);
                 local_preview_frame.set_visible(false);
                 if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
                     let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetCameraActive {
@@ -222,6 +224,7 @@ pub(crate) fn hot_switch_camera_device(
             if let Some(sink) = tx.preview_sink_element() {
                 let paintable = sink.property::<gdk::Paintable>("paintable");
                 local_preview_picture.set_paintable(Some(&paintable));
+                crate::meeting_view::sync_docked_self_paintable(m, Some(&paintable));
                 local_preview_frame.set_visible(m.should_show_floating_self_pip());
             }
             if let Some(ref q) = m.srtp_video_quality {
@@ -230,6 +233,7 @@ pub(crate) fn hot_switch_camera_device(
             if let Err(e) = tx.start() {
                 error!(error = %e, "Failed to restart SRTP webcam on new camera");
                 local_preview_picture.set_paintable(None::<&gdk::Paintable>);
+                crate::meeting_view::sync_docked_self_paintable(m, None);
                 local_preview_frame.set_visible(false);
                 false
             } else {

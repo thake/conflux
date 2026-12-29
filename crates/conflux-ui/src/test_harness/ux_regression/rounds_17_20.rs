@@ -174,6 +174,7 @@ pub(super) async fn run_rounds_17_20(
             negotiated_video_codec,
             negotiated_simulcast_rids,
             screen_audio_mode: conflux_core::ScreenAudioMode::DedicatedTrack,
+            screenshare_fps: 15,
             e2ee: None,
         };
         let cur_ws_gen = webrtc_start_gen_u.load(std::sync::atomic::Ordering::SeqCst);
@@ -237,6 +238,7 @@ pub(super) async fn run_rounds_17_20(
             negotiated_video_codec,
             negotiated_simulcast_rids,
             screen_audio_mode: conflux_core::ScreenAudioMode::DedicatedTrack,
+            screenshare_fps: 15,
             e2ee: None,
         };
         let cur_ws_gen = webrtc_start_gen_u.load(std::sync::atomic::Ordering::SeqCst);
@@ -475,6 +477,7 @@ pub(super) async fn run_rounds_17_20(
             negotiated_video_codec,
             negotiated_simulcast_rids,
             screen_audio_mode: conflux_core::ScreenAudioMode::DedicatedTrack,
+            screenshare_fps: 15,
             e2ee: None,
         };
         let _ = ui_tx_u

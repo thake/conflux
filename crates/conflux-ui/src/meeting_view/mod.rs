@@ -12,6 +12,7 @@ mod self_pip;
 pub(crate) use drawer::configure_unlimited_duration_spin;
 pub(crate) use self_pip::{
     build_docked_self_tile, local_preview_paintable, set_docked_self_speaking,
+    sync_docked_self_paintable,
 };
 
 pub(crate) struct MeetingView {
