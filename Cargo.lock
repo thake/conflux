@@ -1006,6 +1006,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "tract-gpu",
  "tract-onnx",
  "tract-wgpu",
  "uuid",

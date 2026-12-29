@@ -18,26 +18,30 @@ const PRESET_STUDIO_JPG: &[u8] = include_bytes!("../../assets/backgrounds/warm_s
 
 mod filters;
 mod gpu;
+mod rvm_download;
 mod segmenter;
 #[cfg(test)]
 mod tests;
 mod video_bg;
 
 use filters::*;
-use gpu::{GpuEffectEngine, GpuFrameRequest};
+use gpu::{GpuEffectEngine, GpuZeroCopyRequest};
 use segmenter::{
-    BALANCED_H, BALANCED_W, FAST_H, FAST_W, LoadedBinarySegModel, RVM_H, RVM_W, RvmSession,
+    BALANCED_H, BALANCED_W, FAST_H, FAST_W, GpuInferenceOutput, LoadedBinarySegModel, RVM_H, RVM_W,
+    RvmSession,
 };
 use video_bg::{VideoBackgroundPlayer, render_animated_aurora_rgba, render_animated_studio_rgba};
 
 pub use filters::{
     MAX_BACKGROUND_IMAGE_BYTES, load_background_thumbnail_rgba, validate_background_image,
 };
-pub use segmenter::{
+pub use rvm_download::{
     RVM_MODEL_EXPECTED_BYTES, RVM_MODEL_LICENSE_URL, RVM_MODEL_SHA256, RVM_MODEL_URL,
-    SegmentationQuality, SharedSegmentationQuality, delete_rvm_model, download_rvm_model,
-    is_rvm_model_installed, model_cache_dir, new_shared_segmentation_quality, rvm_model_path,
+    delete_rvm_model, download_rvm_model, is_rvm_model_installed, model_cache_dir, rvm_model_path,
     sha256_file_hex,
+};
+pub use segmenter::{
+    SegmentationQuality, SharedSegmentationQuality, new_shared_segmentation_quality,
 };
 pub use video_bg::{
     MAX_BACKGROUND_VIDEO_BYTES, load_background_video_thumbnail_rgba, validate_background_video,
@@ -381,6 +385,73 @@ impl BackgroundProcessor {
         }
     }
 
+    fn run_gpu_segmentation(
+        &mut self,
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        requested: SegmentationQuality,
+        need_decontam_fg: bool,
+    ) -> Option<GpuInferenceOutput> {
+        let gpu_engine = self.gpu_engine.as_mut()?;
+        match requested {
+            SegmentationQuality::UltraRvm => {
+                if self.last_active_quality != Some(SegmentationQuality::UltraRvm) {
+                    self.rvm_session.reset_states();
+                    gpu_engine.reset_ema();
+                }
+                if let Some(out) =
+                    self.rvm_session
+                        .infer_gpu(gpu_engine, rgba, width, height, need_decontam_fg)
+                {
+                    self.last_active_quality = Some(SegmentationQuality::UltraRvm);
+                    self.last_inference_used_gpu = true;
+                    return Some(out);
+                }
+                if self.balanced_model.is_none() {
+                    self.balanced_model = LoadedBinarySegModel::shared_balanced();
+                }
+                let out = self
+                    .balanced_model
+                    .as_ref()?
+                    .infer_gpu(gpu_engine, rgba, width, height)?;
+                self.last_active_quality = Some(SegmentationQuality::Balanced);
+                self.last_inference_used_gpu = true;
+                Some(out)
+            }
+            SegmentationQuality::Balanced => {
+                if self.last_active_quality != Some(SegmentationQuality::Balanced) {
+                    gpu_engine.reset_ema();
+                }
+                if self.balanced_model.is_none() {
+                    self.balanced_model = LoadedBinarySegModel::shared_balanced();
+                }
+                let out = self
+                    .balanced_model
+                    .as_ref()?
+                    .infer_gpu(gpu_engine, rgba, width, height)?;
+                self.last_active_quality = Some(SegmentationQuality::Balanced);
+                self.last_inference_used_gpu = true;
+                Some(out)
+            }
+            SegmentationQuality::Fast => {
+                if self.last_active_quality != Some(SegmentationQuality::Fast) {
+                    gpu_engine.reset_ema();
+                }
+                if self.fast_model.is_none() {
+                    self.fast_model = LoadedBinarySegModel::shared_fast();
+                }
+                let out = self
+                    .fast_model
+                    .as_ref()?
+                    .infer_gpu(gpu_engine, rgba, width, height)?;
+                self.last_active_quality = Some(SegmentationQuality::Fast);
+                self.last_inference_used_gpu = true;
+                Some(out)
+            }
+        }
+    }
+
     fn run_segmentation(
         &mut self,
         rgba: &[u8],
@@ -486,42 +557,14 @@ impl BackgroundProcessor {
             effect,
             BackgroundEffect::SoftBlur | BackgroundEffect::StrongBlur
         );
-        let requested_quality = self
-            .quality_override
-            .unwrap_or_else(global_segmentation_quality);
-        let Some((mask_w, mask_h, is_rvm)) =
-            self.run_segmentation(rgba, width, height, requested_quality, !is_blur)
-        else {
-            return;
-        };
-
-        // Motion-adaptive temporal EMA for binary MediaPipe models (RVM already carries
-        // 4 internal ConvGRU recurrent states across frames, so skip extra pixel EMA for RVM).
-        if !is_rvm {
-            if self.prev_mask.len() == self.curr_mask.len() {
-                for (c, p) in self.curr_mask.iter_mut().zip(self.prev_mask.iter_mut()) {
-                    let delta = (*c - *p).abs();
-                    let w_curr = if delta > 0.35 {
-                        0.92
-                    } else if delta > 0.15 {
-                        0.75
-                    } else {
-                        0.55
-                    };
-                    let smoothed = *c * w_curr + *p * (1.0 - w_curr);
-                    *c = smoothed;
-                    *p = smoothed;
-                }
-            } else {
-                self.prev_mask = self.curr_mask.clone();
-            }
-        }
-
         let blur_radius_opt = match effect {
             BackgroundEffect::StrongBlur => Some(((18 * width) / 640).clamp(8, 30)),
             BackgroundEffect::SoftBlur => Some(((9 * width) / 640).clamp(4, 16)),
             _ => None,
         };
+        let requested_quality = self
+            .quality_override
+            .unwrap_or_else(global_segmentation_quality);
 
         // Resolve static/animated/video replacement background if needed
         let has_replacement_bg = match effect {
@@ -564,7 +607,13 @@ impl BackgroundProcessor {
             }
         };
 
-        // Try wgpu/Vulkan GPU compute path first when HW accel is enabled!
+        if !is_blur && !has_replacement_bg {
+            return;
+        }
+
+        // Unified zero-readback Vulkan GPU path (shared tract-wgpu + effects wgpu::Device):
+        // 1 RGBA upload -> GPU ingest -> tract-wgpu FP16 (TapedRunnable) -> GPU EMA + refine +
+        // half-res masked blur + composite -> 1 RGBA readback!
         if crate::hwaccel::is_hw_accel_enabled() {
             if !self.gpu_probed {
                 self.gpu_engine = GpuEffectEngine::try_new();
@@ -573,13 +622,15 @@ impl BackgroundProcessor {
         } else if self.gpu_engine.is_some() {
             self.gpu_engine = None;
             self.gpu_probed = false;
+            self.last_inference_used_gpu = false;
         }
 
-        if let Some(ref mut gpu) = self.gpu_engine {
+        if self.gpu_engine.is_some()
+            && let Some(gpu_out) =
+                self.run_gpu_segmentation(rgba, width, height, requested_quality, !is_blur)
+        {
             let replacement_slice: Option<&[u8]> = if is_blur {
                 None
-            } else if !has_replacement_bg {
-                return;
             } else if matches!(
                 effect,
                 BackgroundEffect::Preset(
@@ -592,23 +643,22 @@ impl BackgroundProcessor {
             };
 
             let (lo, hi) = if is_blur { (0.14, 0.86) } else { (0.20, 0.84) };
-            let refine_radius = if is_rvm {
+            let refine_radius = if gpu_out.is_rvm {
                 0u32
             } else {
                 let base_r = if is_blur { 6usize } else { 4usize };
                 ((base_r * width) / 640).clamp(2, 8) as u32
             };
-            let req = GpuFrameRequest {
+            let req = GpuZeroCopyRequest {
                 width,
                 height,
-                mask_w,
-                mask_h,
-                coarse_mask: &self.curr_mask,
-                decontam_fg_rgba: if is_rvm {
-                    self.rvm_session.decontam_fg_rgba()
-                } else {
-                    None
-                },
+                mask_w: gpu_out.mask_w,
+                mask_h: gpu_out.mask_h,
+                raw_mask_buf: &gpu_out.mask_buf,
+                raw_fgr_buf: gpu_out.fgr_buf.as_ref(),
+                raw_is_f16: gpu_out.is_f16,
+                raw_is_two_ch: gpu_out.is_two_ch,
+                apply_ema: !gpu_out.is_rvm,
                 refine_radius,
                 lo,
                 hi,
@@ -622,12 +672,41 @@ impl BackgroundProcessor {
             } else {
                 None
             };
-            if gpu.process_frame(rgba, &req, mask_capture) {
+            if let Some(ref mut gpu) = self.gpu_engine
+                && gpu.process_gpu_outputs(rgba, &req, mask_capture)
+            {
                 return;
             }
         }
 
         // --- CPU fallback path (when --no-hw-accel is active or no Vulkan GPU is available) ---
+        let Some((mask_w, mask_h, is_rvm)) =
+            self.run_segmentation(rgba, width, height, requested_quality, !is_blur)
+        else {
+            return;
+        };
+
+        // Motion-adaptive temporal EMA for binary MediaPipe models (RVM already carries
+        // 4 internal ConvGRU recurrent states across frames, so skip extra pixel EMA for RVM).
+        if !is_rvm {
+            if self.prev_mask.len() == self.curr_mask.len() {
+                for (c, p) in self.curr_mask.iter_mut().zip(self.prev_mask.iter_mut()) {
+                    let delta = (*c - *p).abs();
+                    let w_curr = if delta > 0.35 {
+                        0.92
+                    } else if delta > 0.15 {
+                        0.75
+                    } else {
+                        0.55
+                    };
+                    let smoothed = *c * w_curr + *p * (1.0 - w_curr);
+                    *c = smoothed;
+                    *p = smoothed;
+                }
+            } else {
+                self.prev_mask = self.curr_mask.clone();
+            }
+        }
         let px_count = width * height;
         self.full_mask.resize(px_count, 0.0);
         self.guide_luma.resize(px_count, 0.0);

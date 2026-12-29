@@ -1,16 +1,36 @@
-//! `wgpu` / Vulkan GPU compute engine for webcam virtual background post-processing:
-//! chroma-aware RGB Joint Bilateral mask refinement, halo-free mask-weighted Gaussian blur,
-//! and alpha compositing (with optional RVM foreground color decontamination).
+//! Unified `wgpu` / Vulkan GPU compute engine sharing `tract-wgpu`'s single `wgpu::Device` &
+//! `wgpu::Queue` for zero-readback webcam virtual background processing:
+//! 1. GPU-direct RGBA8 -> NCHW/NHWC F16/F32 downsample directly into `tract-wgpu`'s input tensor.
+//! 2. Zero-readback unpack + motion-adaptive EMA directly from `tract-wgpu`'s output VRAM buffer.
+//! 3. Chroma-aware full-RGB Joint Bilateral mask edge refinement.
+//! 4. Half-resolution halo-free mask-weighted Gaussian blur (8x fewer GPU taps at 720p/1080p).
+//! 5. Full-resolution alpha compositing with zero-readback RVM foreground color decontamination.
 //!
 //! Strictly respects [`crate::hwaccel::is_hw_accel_enabled`] (`--no-hw-accel` / Settings toggle):
-//! when hardware acceleration is disabled or no Vulkan GPU is available, returns `None` so
-//! [`super::BackgroundProcessor`] seamlessly falls back to the optimized CPU path.
+//! when hardware acceleration is disabled or no hardware Vulkan GPU is available, returns `None`
+//! so [`super::BackgroundProcessor`] seamlessly falls back to the CPU path.
 
 use bytemuck::{Pod, Zeroable};
 use std::sync::{Arc, OnceLock};
 use tracing::{info, warn};
+use tract_gpu::tensor::DeviceTensor;
+use tract_onnx::prelude::{DatumType, Tensor};
 
+const INGEST_WGSL: &str = include_str!("ingest.wgsl");
 const SHADER_WGSL: &str = include_str!("shaders.wgsl");
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct IngestParams {
+    width: u32,
+    height: u32,
+    mask_w: u32,
+    mask_h: u32,
+    flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -26,15 +46,23 @@ struct GpuParams {
     lo: f32,
     hi: f32,
     sigma_color: f32,
-    _pad: f32,
+    blur_w: u32,
+    blur_h: u32,
+    flags: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
-/// Process-wide shared Vulkan compute device & compiled pipelines.
+/// Process-wide unified Vulkan compute context sharing `tract-wgpu`'s `wgpu::Device` & `Queue`.
 struct SharedGpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_name: String,
-    bind_group_layout: wgpu::BindGroupLayout,
+    ingest_bgl: wgpu::BindGroupLayout,
+    ingest_pipeline: wgpu::ComputePipeline,
+    post_bgl0: wgpu::BindGroupLayout,
+    post_bgl1: wgpu::BindGroupLayout,
+    ema_pipeline: wgpu::ComputePipeline,
     refine_pipeline: wgpu::ComputePipeline,
     blur_h_pipeline: wgpu::ComputePipeline,
     blur_v_pipeline: wgpu::ComputePipeline,
@@ -53,12 +81,12 @@ impl SharedGpuContext {
                 Ok(ctx) => {
                     info!(
                         adapter = %ctx.adapter_name,
-                        "Initialized wgpu/Vulkan compute backend for virtual background effects"
+                        "Initialized unified Vulkan compute backend (shared tract-wgpu + effects shaders)"
                     );
                     Some(Arc::new(ctx))
                 }
                 Err(e) => {
-                    warn!(error = %e, "wgpu/Vulkan compute unavailable for effects; using CPU fallback");
+                    warn!(error = %e, "Vulkan compute unavailable for effects; using CPU fallback");
                     None
                 }
             })
@@ -66,6 +94,7 @@ impl SharedGpuContext {
     }
 
     fn init() -> Result<Self, String> {
+        // 1. Probe Vulkan adapter first to reject CPU software renderers (e.g. llvmpipe in CI).
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(desc);
@@ -85,19 +114,18 @@ impl SharedGpuContext {
             ));
         }
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
+        drop(adapter);
+        drop(instance);
 
-        let (device, queue) = pollster_block(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("conflux-effects-vulkan"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("request_device failed: {e}"))?;
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("conflux-effects-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
-        });
+        // 2. Share tract-wgpu's single Vulkan Device & Queue so model input ingest, neural-net
+        //    inference, and blur/compositing all execute in one unified VRAM address space!
+        //    (Note: TRACT_WGPU_LAUNCH_TAPE is intentionally left at default false on native Linux
+        //    because TapedRunnable::copy_outputs() performs per-output buffer copies + queue flushes
+        //    that slow down 6-output RVM by ~7 ms/frame.)
+        let tract_ctx = tract_wgpu::try_wgpu_context()
+            .map_err(|e| format!("tract-wgpu context init failed: {e}"))?;
+        let device = tract_ctx.device().clone();
+        let queue = tract_ctx.queue().clone();
 
         let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
             binding,
@@ -111,31 +139,65 @@ impl SharedGpuContext {
         };
         let storage_ro = wgpu::BufferBindingType::Storage { read_only: true };
         let storage_rw = wgpu::BufferBindingType::Storage { read_only: false };
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("conflux-effects-bgl"),
+
+        // Ingest pipeline (only 2 storage buffers: src_rgba RO + model_input RW)
+        let ingest_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("conflux-effects-ingest-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(INGEST_WGSL.into()),
+        });
+        let ingest_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("conflux-ingest-bgl"),
             entries: &[
                 entry(0, wgpu::BufferBindingType::Uniform),
                 entry(1, storage_ro),
-                entry(2, storage_ro),
+                entry(2, storage_rw),
+            ],
+        });
+        let ingest_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("conflux-ingest-pl"),
+            bind_group_layouts: &[Some(&ingest_bgl)],
+            immediate_size: 0,
+        });
+        let ingest_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ingest_rgba"),
+            layout: Some(&ingest_pl),
+            module: &ingest_shader,
+            entry_point: Some("ingest_rgba"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        // Post-processing pipelines (6 + 2 = 8 storage buffers, within WebGPU base limit)
+        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("conflux-effects-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
+        });
+        let post_bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("conflux-effects-bgl0"),
+            entries: &[
+                entry(0, wgpu::BufferBindingType::Uniform),
+                entry(1, storage_ro),
+                entry(2, storage_rw),
                 entry(3, storage_rw),
                 entry(4, storage_rw),
                 entry(5, storage_rw),
                 entry(6, storage_rw),
-                entry(7, storage_ro),
             ],
         });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let post_bgl1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("conflux-effects-bgl1"),
+            entries: &[entry(0, storage_ro), entry(1, storage_ro)],
+        });
+        let post_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("conflux-effects-pl"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+            bind_group_layouts: &[Some(&post_bgl0), Some(&post_bgl1)],
             immediate_size: 0,
         });
-
-        let make_pipeline = |entry_point: &str| {
+        let make_post = |entry_point: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry_point),
-                layout: Some(&pipeline_layout),
-                module: &shader,
+                layout: Some(&post_pl),
+                module: &post_shader,
                 entry_point: Some(entry_point),
                 compilation_options: Default::default(),
                 cache: None,
@@ -143,14 +205,18 @@ impl SharedGpuContext {
         };
 
         Ok(Self {
-            refine_pipeline: make_pipeline("refine_mask"),
-            blur_h_pipeline: make_pipeline("masked_blur_h"),
-            blur_v_pipeline: make_pipeline("masked_blur_v"),
-            composite_pipeline: make_pipeline("composite"),
+            ema_pipeline: make_post("ema_mask"),
+            refine_pipeline: make_post("refine_mask"),
+            blur_h_pipeline: make_post("masked_blur_h"),
+            blur_v_pipeline: make_post("masked_blur_v"),
+            composite_pipeline: make_post("composite"),
+            ingest_bgl,
+            ingest_pipeline,
+            post_bgl0,
+            post_bgl1,
             device,
             queue,
             adapter_name,
-            bind_group_layout,
         })
     }
 }
@@ -181,17 +247,20 @@ struct GpuBuffers {
     mask_w: usize,
     mask_h: usize,
     last_bg_version: Option<u64>,
+    ema_primed: bool,
+    ingest_params_buf: wgpu::Buffer,
     params_buf: wgpu::Buffer,
     src_buf: wgpu::Buffer,
-    coarse_mask_buf: wgpu::Buffer,
+    _coarse_mask_buf: wgpu::Buffer,
     refined_mask_buf: wgpu::Buffer,
     _blur_tmp_buf: wgpu::Buffer,
     bg_buf: wgpu::Buffer,
     out_buf: wgpu::Buffer,
-    decontam_buf: wgpu::Buffer,
+    dummy_buf: wgpu::Buffer,
     readback_buf: wgpu::Buffer,
     mask_readback_buf: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    post_bg0: wgpu::BindGroup,
+    ingest_cache: Option<(bool, bool, DeviceTensor, wgpu::BindGroup)>,
 }
 
 /// Per-pipeline Vulkan compute processor holding cached frame-sized GPU buffers.
@@ -200,14 +269,17 @@ pub(super) struct GpuEffectEngine {
     bufs: Option<GpuBuffers>,
 }
 
-/// Parameters for one GPU post-processing frame pass.
-pub(super) struct GpuFrameRequest<'a> {
+/// Parameters for one zero-readback GPU post-processing frame pass.
+pub(super) struct GpuZeroCopyRequest<'a> {
     pub(super) width: usize,
     pub(super) height: usize,
     pub(super) mask_w: usize,
     pub(super) mask_h: usize,
-    pub(super) coarse_mask: &'a [f32],
-    pub(super) decontam_fg_rgba: Option<&'a [u8]>,
+    pub(super) raw_mask_buf: &'a wgpu::Buffer,
+    pub(super) raw_fgr_buf: Option<&'a wgpu::Buffer>,
+    pub(super) raw_is_f16: bool,
+    pub(super) raw_is_two_ch: bool,
+    pub(super) apply_ema: bool,
     pub(super) refine_radius: u32,
     pub(super) lo: f32,
     pub(super) hi: f32,
@@ -218,7 +290,7 @@ pub(super) struct GpuFrameRequest<'a> {
 }
 
 impl GpuEffectEngine {
-    /// Tries to bind the shared Vulkan GPU compute backend. Returns `None` when
+    /// Tries to bind the shared unified Vulkan GPU compute backend. Returns `None` when
     /// `--no-hw-accel` is set or no hardware Vulkan adapter is available.
     pub(super) fn try_new() -> Option<Self> {
         SharedGpuContext::get().map(|ctx| Self { ctx, bufs: None })
@@ -233,6 +305,12 @@ impl GpuEffectEngine {
         self.bufs = None;
     }
 
+    pub(super) fn reset_ema(&mut self) {
+        if let Some(ref mut b) = self.bufs {
+            b.ema_primed = false;
+        }
+    }
+
     fn ensure_buffers(&mut self, width: usize, height: usize, mask_w: usize, mask_h: usize) {
         let needs = self.bufs.as_ref().is_none_or(|b| {
             b.width != width || b.height != height || b.mask_w != mask_w || b.mask_h != mask_h
@@ -243,7 +321,9 @@ impl GpuEffectEngine {
         let dev = &self.ctx.device;
         let frame_bytes = (width * height * 4).max(16) as u64;
         let mask_bytes = (mask_w * mask_h * 4).max(16) as u64;
-        let blur_tmp_bytes = (width * height * 16).max(16) as u64;
+        let blur_w = width.div_ceil(2);
+        let blur_h = height.div_ceil(2);
+        let blur_tmp_bytes = (blur_w * blur_h * 16).max(16) as u64;
 
         let mk = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             dev.create_buffer(&wgpu::BufferDescriptor {
@@ -254,6 +334,11 @@ impl GpuEffectEngine {
             })
         };
 
+        let ingest_params_buf = mk(
+            "ingest_params",
+            std::mem::size_of::<IngestParams>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
         let params_buf = mk(
             "params",
             std::mem::size_of::<GpuParams>() as u64,
@@ -264,17 +349,13 @@ impl GpuEffectEngine {
             frame_bytes,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
-        let coarse_mask_buf = mk(
-            "coarse_mask",
-            mask_bytes,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        );
+        let coarse_mask_buf = mk("coarse_mask", mask_bytes, wgpu::BufferUsages::STORAGE);
         let refined_mask_buf = mk(
             "refined_mask",
             frame_bytes,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         );
-        let blur_tmp_buf = mk("blur_tmp", blur_tmp_bytes, wgpu::BufferUsages::STORAGE);
+        let blur_tmp_buf = mk("blur_tmp_half", blur_tmp_bytes, wgpu::BufferUsages::STORAGE);
         let bg_buf = mk(
             "bg_rgba",
             frame_bytes,
@@ -285,11 +366,7 @@ impl GpuEffectEngine {
             frame_bytes,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         );
-        let decontam_buf = mk(
-            "decontam_fg",
-            mask_bytes,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        );
+        let dummy_buf = mk("dummy_ro", 16, wgpu::BufferUsages::STORAGE);
         let readback_buf = mk(
             "readback_rgba",
             frame_bytes,
@@ -301,9 +378,9 @@ impl GpuEffectEngine {
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         );
 
-        let bind_group = dev.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("conflux-effects-bg"),
-            layout: &self.ctx.bind_group_layout,
+        let post_bg0 = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("conflux-effects-bg0"),
+            layout: &self.ctx.post_bgl0,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -333,10 +410,6 @@ impl GpuEffectEngine {
                     binding: 6,
                     resource: out_buf.as_entire_binding(),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: decontam_buf.as_entire_binding(),
-                },
             ],
         });
 
@@ -346,30 +419,140 @@ impl GpuEffectEngine {
             mask_w,
             mask_h,
             last_bg_version: None,
+            ema_primed: false,
+            ingest_params_buf,
             params_buf,
             src_buf,
-            coarse_mask_buf,
+            _coarse_mask_buf: coarse_mask_buf,
             refined_mask_buf,
             _blur_tmp_buf: blur_tmp_buf,
             bg_buf,
             out_buf,
-            decontam_buf,
+            dummy_buf,
             readback_buf,
             mask_readback_buf,
-            bind_group,
+            post_bg0,
+            ingest_cache: None,
         });
     }
 
-    /// Executes mask edge refinement + optional GPU mask-weighted blur + compositing on Vulkan,
-    /// writing the processed RGBA frame in place. Optionally writes the refined mask for tests.
-    pub(super) fn process_frame(
+    /// Uploads the incoming RGBA frame **once** into `src_buf` and runs a lightweight WGSL
+    /// compute shader that downsamples + normalizes it directly into a GPU-resident `tract-wgpu`
+    /// `LazyHostStorage` input tensor (zero CPU downsample or `Vec<f16>` allocation!).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn upload_and_ingest_tensor(
+        &mut self,
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        mask_w: usize,
+        mask_h: usize,
+        is_nchw: bool,
+        is_f16: bool,
+    ) -> Option<Tensor> {
+        let frame_bytes = width * height * 4;
+        if rgba.len() < frame_bytes || mask_w == 0 || !mask_w.is_multiple_of(2) || mask_h == 0 {
+            return None;
+        }
+        self.ensure_buffers(width, height, mask_w, mask_h);
+        let bufs = self.bufs.as_mut()?;
+
+        let cache_hit = bufs
+            .ingest_cache
+            .as_ref()
+            .is_some_and(|(nchw, f16, _, _)| *nchw == is_nchw && *f16 == is_f16);
+        if !cache_hit {
+            let dt = if is_f16 {
+                DatumType::F16
+            } else {
+                DatumType::F32
+            };
+            let shape: [usize; 4] = if is_nchw {
+                [1, 3, mask_h, mask_w]
+            } else {
+                [1, mask_h, mask_w, 3]
+            };
+            let dev_tensor = DeviceTensor::uninitialized_dt(dt, &shape).ok()?;
+            let wgpu_buf = dev_tensor
+                .device_buffer()
+                .downcast_ref::<tract_wgpu::WgpuBuffer>()?;
+            let ingest_bg = self
+                .ctx
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("conflux-ingest-bg"),
+                    layout: &self.ctx.ingest_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: bufs.ingest_params_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: bufs.src_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu_buf.inner.as_entire_binding(),
+                        },
+                    ],
+                });
+            bufs.ingest_cache = Some((is_nchw, is_f16, dev_tensor, ingest_bg));
+        }
+
+        let (_, _, dev_tensor, ingest_bg) = bufs.ingest_cache.as_ref()?;
+        let flags = u32::from(is_f16) | (u32::from(is_nchw) << 4);
+        let ip = IngestParams {
+            width: width as u32,
+            height: height as u32,
+            mask_w: mask_w as u32,
+            mask_h: mask_h as u32,
+            flags,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let q = &self.ctx.queue;
+        q.write_buffer(&bufs.src_buf, 0, &rgba[..frame_bytes]);
+        q.write_buffer(&bufs.ingest_params_buf, 0, bytemuck::bytes_of(&ip));
+
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("conflux-ingest-enc"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("conflux-ingest-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.ctx.ingest_pipeline);
+            pass.set_bind_group(0, ingest_bg, &[]);
+            pass.dispatch_workgroups(
+                ((mask_w / 2) as u32).div_ceil(16),
+                (mask_h as u32).div_ceil(16),
+                1,
+            );
+        }
+        q.submit(Some(enc.finish()));
+
+        // Hand the GPU-resident DeviceTensor directly to tract-wgpu (DeviceSync::ToDevice takes
+        // it immediately with zero copies and zero intermediate queue.synchronize() stalls!).
+        Some(dev_tensor.clone().into_tensor())
+    }
+
+    /// Runs zero-readback GPU post-processing directly over `tract-wgpu`'s VRAM output buffers
+    /// (`raw_mask_buf` + optional `raw_fgr_buf`), writing the final processed frame into `rgba`
+    /// with a single GPU->CPU readback.
+    pub(super) fn process_gpu_outputs(
         &mut self,
         rgba: &mut [u8],
-        req: &GpuFrameRequest<'_>,
+        req: &GpuZeroCopyRequest<'_>,
         mut mask_out: Option<&mut Vec<f32>>,
     ) -> bool {
         let frame_bytes = req.width * req.height * 4;
-        if rgba.len() < frame_bytes || req.coarse_mask.len() < req.mask_w * req.mask_h {
+        if rgba.len() < frame_bytes {
             return false;
         }
         self.ensure_buffers(req.width, req.height, req.mask_w, req.mask_h);
@@ -377,32 +560,36 @@ impl GpuEffectEngine {
             return false;
         };
 
-        let has_decontam = req
-            .decontam_fg_rgba
-            .is_some_and(|d| d.len() >= req.mask_w * req.mask_h * 4);
+        let blur_w = req.width.div_ceil(2) as u32;
+        let blur_h = req.height.div_ceil(2) as u32;
+        let half_blur_r = req.blur_radius.map_or(0, |r| r.div_ceil(2).max(2));
+        let has_prev = bufs.ema_primed;
+        let flags = u32::from(req.raw_is_f16)
+            | (u32::from(req.raw_is_two_ch) << 1)
+            | (u32::from(req.apply_ema) << 2)
+            | (u32::from(has_prev) << 3);
+
         let params = GpuParams {
             width: req.width as u32,
             height: req.height as u32,
             mask_w: req.mask_w as u32,
             mask_h: req.mask_h as u32,
             radius: req.refine_radius,
-            blur_radius: req.blur_radius.unwrap_or(0),
+            blur_radius: half_blur_r,
             is_blur: u32::from(req.blur_radius.is_some()),
-            has_decontam_fg: u32::from(has_decontam),
+            has_decontam_fg: u32::from(req.raw_fgr_buf.is_some()),
             lo: req.lo,
             hi: req.hi,
             sigma_color: req.sigma_color,
-            _pad: 0.0,
+            blur_w,
+            blur_h,
+            flags,
+            _pad0: 0,
+            _pad1: 0,
         };
 
         let q = &self.ctx.queue;
         q.write_buffer(&bufs.params_buf, 0, bytemuck::bytes_of(&params));
-        q.write_buffer(&bufs.src_buf, 0, &rgba[..frame_bytes]);
-        q.write_buffer(
-            &bufs.coarse_mask_buf,
-            0,
-            bytemuck::cast_slice(&req.coarse_mask[..req.mask_w * req.mask_h]),
-        );
         if let Some(bg) = req.replacement_bg_rgba
             && bg.len() >= frame_bytes
             && bufs.last_bg_version != Some(req.bg_version)
@@ -410,15 +597,38 @@ impl GpuEffectEngine {
             q.write_buffer(&bufs.bg_buf, 0, &bg[..frame_bytes]);
             bufs.last_bg_version = Some(req.bg_version);
         } else if req.blur_radius.is_some() {
-            // Blur pass overwrites bg_buf on GPU, so invalidate static BG cache.
+            // Half-res blur pass overwrites bg_buf[0..blur_w*blur_h] on GPU.
             bufs.last_bg_version = None;
         }
-        if has_decontam && let Some(dfg) = req.decontam_fg_rgba {
-            q.write_buffer(&bufs.decontam_buf, 0, &dfg[..req.mask_w * req.mask_h * 4]);
-        }
 
+        let post_bg1 = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("conflux-effects-bg1"),
+                layout: &self.ctx.post_bgl1,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: req.raw_mask_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: req
+                            .raw_fgr_buf
+                            .unwrap_or(&bufs.dummy_buf)
+                            .as_entire_binding(),
+                    },
+                ],
+            });
+
+        let mask_wg_x = (req.mask_w as u32).div_ceil(16);
+        let mask_wg_y = (req.mask_h as u32).div_ceil(16);
         let wg_x = (req.width as u32).div_ceil(16);
         let wg_y = (req.height as u32).div_ceil(16);
+        let blur_wg_x = blur_w.div_ceil(16);
+        let blur_wg_y = blur_h.div_ceil(16);
+
         let mut encoder = self
             .ctx
             .device
@@ -430,15 +640,20 @@ impl GpuEffectEngine {
                 label: Some("conflux-effects-pass"),
                 timestamp_writes: None,
             });
-            pass.set_bind_group(0, &bufs.bind_group, &[]);
+            pass.set_bind_group(0, &bufs.post_bg0, &[]);
+            pass.set_bind_group(1, &post_bg1, &[]);
+
+            pass.set_pipeline(&self.ctx.ema_pipeline);
+            pass.dispatch_workgroups(mask_wg_x, mask_wg_y, 1);
+
             pass.set_pipeline(&self.ctx.refine_pipeline);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
 
             if req.blur_radius.is_some() {
                 pass.set_pipeline(&self.ctx.blur_h_pipeline);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                pass.dispatch_workgroups(blur_wg_x, blur_wg_y, 1);
                 pass.set_pipeline(&self.ctx.blur_v_pipeline);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                pass.dispatch_workgroups(blur_wg_x, blur_wg_y, 1);
             }
 
             pass.set_pipeline(&self.ctx.composite_pipeline);
@@ -456,8 +671,8 @@ impl GpuEffectEngine {
             );
         }
         q.submit(Some(encoder.finish()));
+        bufs.ema_primed = req.apply_ema;
 
-        // Map & copy back processed RGBA frame
         let slice = bufs.readback_buf.slice(..frame_bytes as u64);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
