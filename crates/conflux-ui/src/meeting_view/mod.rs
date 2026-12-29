@@ -117,7 +117,6 @@ impl MeetingView {
             .resize_end_child(false)
             .shrink_start_child(true)
             .shrink_end_child(true)
-            .position(820)
             .build();
 
         // Dynamic dark stage container rebuilt according to selected LayoutMode
@@ -442,6 +441,81 @@ impl MeetingView {
 
         let drawer = drawer::build_sidebar_drawer();
         paned.set_end_child(Some(&drawer.sidebar));
+        // Keep the sidebar drawer compact (~340 px, max 38% of window width) whenever opened
+        // across any monitor resolution or after maximizing/resizing while the drawer was hidden,
+        // instead of leaving a stale fixed pixel split that makes Chat wider than the stage.
+        {
+            const DEFAULT_SIDEBAR_WIDTH: i32 = 340;
+            const MIN_SIDEBAR_WIDTH: i32 = 280;
+            const MAX_SIDEBAR_WIDTH: i32 = 520;
+            let desired_w = std::rc::Rc::new(std::cell::Cell::new(DEFAULT_SIDEBAR_WIDTH));
+            let applying = std::rc::Rc::new(std::cell::Cell::new(false));
+            let apply_sidebar_width = {
+                let desired_w = std::rc::Rc::clone(&desired_w);
+                let applying = std::rc::Rc::clone(&applying);
+                move |p: &Paned| {
+                    let total_w = p.width();
+                    if total_w <= 400 {
+                        return;
+                    }
+                    let max_w = (total_w * 38 / 100).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                    let target_w = desired_w.get().clamp(MIN_SIDEBAR_WIDTH, max_w);
+                    let target_pos = (total_w - target_w).max(320);
+                    applying.set(true);
+                    p.set_position(target_pos);
+                    applying.set(false);
+                }
+            };
+            {
+                let paned_w = paned.downgrade();
+                let apply_c = apply_sidebar_width.clone();
+                drawer
+                    .sidebar
+                    .connect_notify_local(Some("visible"), move |sb, _| {
+                        if !sb.is_visible() {
+                            return;
+                        }
+                        if let Some(p) = paned_w.upgrade() {
+                            apply_c(&p);
+                            let paned_idle = p.downgrade();
+                            let apply_idle = apply_c.clone();
+                            let sb_idle = sb.downgrade();
+                            gtk4::glib::idle_add_local_once(move || {
+                                if let (Some(p), Some(s)) =
+                                    (paned_idle.upgrade(), sb_idle.upgrade())
+                                    && s.is_visible()
+                                {
+                                    apply_idle(&p);
+                                }
+                            });
+                        }
+                    });
+            }
+            {
+                let sb_w = drawer.sidebar.downgrade();
+                let desired_w = std::rc::Rc::clone(&desired_w);
+                let applying = std::rc::Rc::clone(&applying);
+                paned.connect_position_notify(move |p| {
+                    if applying.get() {
+                        return;
+                    }
+                    let Some(sb) = sb_w.upgrade() else {
+                        return;
+                    };
+                    if !sb.is_visible() {
+                        return;
+                    }
+                    let total_w = p.width();
+                    if total_w <= 400 {
+                        return;
+                    }
+                    let w = total_w - p.position();
+                    if (MIN_SIDEBAR_WIDTH..=MAX_SIDEBAR_WIDTH).contains(&w) {
+                        desired_w.set(w);
+                    }
+                });
+            }
+        }
         let sidebar = drawer.sidebar;
         let sidebar_stack = drawer.sidebar_stack;
         let sidebar_title = drawer.sidebar_title;

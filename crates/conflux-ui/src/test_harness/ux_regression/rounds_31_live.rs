@@ -800,4 +800,27 @@ pub(super) async fn run_rounds_31_live(
             ));
         }
     }
+
+    // R31.8: Opening the Chat sidebar drawer must keep a compact proportion (~340px) relative to
+    // the stage instead of inheriting a stale fixed pixel split that makes Chat huge.
+    if should_run("R31.8") {
+        *ran_cases += 1;
+        h.window.present();
+        h.stack.set_visible_child_name("meeting");
+        h.show_sidebar_check.set_active(false);
+        tick().await;
+        h.sidebar_dock_btn.emit_clicked();
+        glib::timeout_future(std::time::Duration::from_millis(80)).await;
+        tick().await;
+        let sb_w = h.sidebar.width();
+        let stage_w = h.stage_container.width();
+        let win_w = h.window.width();
+        if !h.sidebar.is_visible() || sb_w <= 0 || sb_w > 420 || stage_w < sb_w * 2 {
+            failures.push(format!(
+                "R31.8: Chat sidebar opened too large relative to stage (win_w={win_w}, stage_w={stage_w}, sidebar_w={sb_w})"
+            ));
+        }
+        h.show_sidebar_check.set_active(false);
+        tick().await;
+    }
 }

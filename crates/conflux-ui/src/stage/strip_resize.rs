@@ -321,7 +321,10 @@ fn schedule_strip_settle(ctx: &StripSettleCtx, delay_ms: u64) {
                 m.horizontal_strip_height,
                 m.right_strip_width,
             );
-            new_cap != m.last_stage_page_capacity
+            // Also rebuild when multi-tile spotlight aspect ratio crosses the optimal column
+            // threshold (e.g., 2 pinned 16:9 streams flipping between 2x1 and 1x2).
+            let multi_spotlight = m.pinned_ssrcs.len() + usize::from(rdp_inline) >= 2;
+            new_cap != m.last_stage_page_capacity || multi_spotlight
         };
         if needs_rebuild {
             rebuild_stage(&stage_c, &screen_p, &pip_c, &media_c, &layout_b);

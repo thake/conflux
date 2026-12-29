@@ -64,12 +64,13 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .margin_bottom(6)
         .margin_start(4)
         .margin_end(8)
-        .width_request(320)
+        .width_request(280)
         .css_classes(["sidebar-drawer"])
         .build();
 
     let sidebar_stack = Stack::builder()
         .transition_type(StackTransitionType::Crossfade)
+        .hhomogeneous(false)
         .vexpand(true)
         .build();
     let sidebar_header = GtkBox::builder()

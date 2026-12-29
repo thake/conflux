@@ -78,15 +78,15 @@
   "polls.waiting_hint": "Inicia una encuesta o espera al presentador.",
   "view.menu": "Vista",
   "view.gallery": "Vista: Galería",
-  "view.speaker": "Vista: Ponente",
+  "view.speaker": "Vista: Tira inferior",
   "view.top_strip": "Vista: Tira superior",
   "view.side_by_side": "Vista: Tira derecha",
-  "view.focus": "Vista: Enfoque",
+  "view.focus": "Vista: Sin tira",
   "view.opt_gallery": "Galería (Cuadrícula)",
-  "view.opt_speaker": "Ponente (Escenario + Tira)",
+  "view.opt_speaker": "Tira inferior",
   "view.opt_top_strip": "Tira superior",
   "view.opt_side_by_side": "Tira derecha",
-  "view.opt_focus": "Enfoque (Pantalla completa)",
+  "view.opt_focus": "Sin tira",
   "view.hide_self": "Ocultar vista propia",
   "view.hide_non_video": "Ocultar participantes sin vídeo",
   "view.hide_whiteboard": "Ocultar pizarra",
@@ -357,5 +357,7 @@
   "settings.rvm_delete": "Eliminar modelo",
   "settings.rvm_downloading": "Descargando RVM MobileNetV3…",
   "settings.rvm_progress": "Descargando RVM… {pct}%",
-  "settings.rvm_download_failed": "Error de descarga: {err}"
+  "settings.rvm_download_failed": "Error de descarga: {err}",
+  "settings.pinned_layout": "Vista preferida al fijar",
+  "settings.pinned_layout_tooltip": "Elige qué diseño se abre automáticamente al fijar un participante o pantalla compartida desde la Galería"
 }

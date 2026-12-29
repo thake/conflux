@@ -173,22 +173,53 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                             m.layout_mode,
                             LayoutMode::Speaker | LayoutMode::TopStrip | LayoutMode::SideBySide
                         );
-                        if is_strip_mode && !drag_active {
+                        if !drag_active {
                             let sw = stage_vp.width().max(0) as u32;
                             let sh = stage_vp.height().max(0) as u32;
                             let rdp_inline = m.rdp_active
                                 && m.popout_window.is_none()
                                 && !(m.stage_is_whiteboard && m.hide_whiteboard);
-                            let new_cap = crate::stage::page_size_for_mode_and_strip(
-                                m.layout_mode,
-                                rdp_inline,
-                                sw,
-                                sh,
-                                m.settings.max_videos_per_page as usize,
-                                m.horizontal_strip_height,
-                                m.right_strip_width,
-                            );
-                            sw > 0 && sh > 0 && new_cap != m.last_stage_page_capacity
+                            let cap_changed = if is_strip_mode {
+                                let new_cap = crate::stage::page_size_for_mode_and_strip(
+                                    m.layout_mode,
+                                    rdp_inline,
+                                    sw,
+                                    sh,
+                                    m.settings.max_videos_per_page as usize,
+                                    m.horizontal_strip_height,
+                                    m.right_strip_width,
+                                );
+                                sw > 0 && sh > 0 && new_cap != m.last_stage_page_capacity
+                            } else {
+                                false
+                            };
+                            let grid_changed = if sw > 0 && sh > 0 && m.last_stage_grid_cols > 0 {
+                                let grid_count = if m.layout_mode == LayoutMode::Gallery {
+                                    m.remote_tiles.len().min(m.last_stage_page_capacity.max(1))
+                                        + usize::from(rdp_inline)
+                                } else {
+                                    m.pinned_ssrcs.len() + usize::from(rdp_inline)
+                                };
+                                if grid_count >= 2 {
+                                    let has_strip = is_strip_mode
+                                        && m.remote_tiles.len() > m.pinned_ssrcs.len();
+                                    let (aw, ah) = crate::stage::spotlight_available_size(
+                                        m.layout_mode,
+                                        sw as i32,
+                                        sh as i32,
+                                        has_strip,
+                                        m.horizontal_strip_height,
+                                        m.right_strip_width,
+                                    );
+                                    crate::stage::optimal_grid_columns(grid_count, aw, ah)
+                                        != m.last_stage_grid_cols
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            cap_changed || grid_changed
                         } else {
                             false
                         }

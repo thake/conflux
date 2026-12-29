@@ -103,6 +103,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     let prejoin_picture = ctx.prejoin.prejoin_picture.clone();
     let prejoin_placeholder = ctx.prejoin.prejoin_placeholder.clone();
     let share_start_mode_dropdown = ctx.settings.share_start_mode_dropdown.clone();
+    let pinned_layout_dropdown = ctx.settings.pinned_layout_dropdown.clone();
     let presenter_dock_btn = ctx.meeting.presenter_dock_btn.clone();
     let settings_br_duration_spin = ctx.settings.settings_br_duration_spin.clone();
     let settings_br_rooms_spin = ctx.settings.settings_br_rooms_spin.clone();
@@ -190,6 +191,22 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
         );
         crate::theme::apply_window_appearance(pw.window(), window.has_css_class("conflux-dark"));
         media.borrow_mut().presenter_window = Some(pw);
+    }
+    {
+        let media_pl = Rc::clone(&media);
+        pinned_layout_dropdown.connect_selected_notify(move |dd| {
+            let key = match dd.selected() {
+                1 => "top_strip",
+                2 => "side_by_side",
+                3 => "focus",
+                _ => "speaker",
+            };
+            let mut m = media_pl.borrow_mut();
+            m.settings.pinned_layout = key.to_string();
+            if m.persist_settings {
+                m.settings.save();
+            }
+        });
     }
     {
         let media_pc = Rc::clone(&media);

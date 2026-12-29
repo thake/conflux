@@ -44,7 +44,8 @@ pub(crate) fn vertical_strip_tile_size(strip_w: i32) -> (i32, i32) {
     (tile_w, tile_h)
 }
 
-/// Computes the balanced column count for `count` video tiles in Gallery mode (1×1 up to 5×5).
+/// Computes the fallback balanced column count for `count` video tiles when pixel dimensions
+/// are not yet measured (`1×1` up to `5×5`).
 pub(crate) fn gallery_grid_columns(count: usize) -> usize {
     match count {
         0 | 1 => 1,
@@ -52,6 +53,78 @@ pub(crate) fn gallery_grid_columns(count: usize) -> usize {
         5..=9 => 3,
         10..=16 => 4,
         _ => 5,
+    }
+}
+
+/// Computes the optimal column count for `count` 16:9 video tiles inside an `(avail_w, avail_h)`
+/// pixel rectangle by maximizing rendered 16:9 video area per tile (with `gallery_grid_columns`
+/// fallback when unmeasured). For 2 streams, this automatically uses 2 columns side-by-side when
+/// the spotlight is wider than 16:9 and stacks 1 column × 2 rows when narrower (e.g., Strip Right
+/// or open Chat sidebar).
+pub(crate) fn optimal_grid_columns(count: usize, avail_w: i32, avail_h: i32) -> usize {
+    if count <= 1 {
+        return 1;
+    }
+    if avail_w <= 60 || avail_h <= 60 {
+        return gallery_grid_columns(count);
+    }
+    const GAP: i32 = 6;
+    const ASPECT: f64 = 16.0 / 9.0;
+    let mut best_cols = 1usize;
+    let mut best_area = -1.0f64;
+    let mut best_empty = usize::MAX;
+    for cols in 1..=count {
+        let rows = count.div_ceil(cols);
+        let cell_w = ((avail_w - GAP * (cols as i32 - 1)).max(1)) as f64 / cols as f64;
+        let cell_h = ((avail_h - GAP * (rows as i32 - 1)).max(1)) as f64 / rows as f64;
+        let vid_w = cell_w.min(cell_h * ASPECT);
+        let vid_h = vid_w / ASPECT;
+        let area = vid_w * vid_h;
+        let empty = rows * cols - count;
+        let clearly_better = area > best_area * 1.01;
+        let near_tie_cleaner = (area - best_area).abs() <= best_area.max(1.0) * 0.01
+            && (empty < best_empty || (empty == best_empty && cols > best_cols));
+        if clearly_better || near_tie_cleaner {
+            best_area = area;
+            best_empty = empty;
+            best_cols = cols;
+        }
+    }
+    best_cols
+}
+
+/// Returns the approximate `(width, height)` available for the spotlight grid in `mode` given
+/// overall stage pixel dimensions and current filmstrip size.
+pub(crate) fn spotlight_available_size(
+    mode: LayoutMode,
+    stage_w: i32,
+    stage_h: i32,
+    has_strip: bool,
+    horizontal_strip_h: i32,
+    right_strip_w: i32,
+) -> (i32, i32) {
+    if stage_w <= 0 || stage_h <= 0 {
+        return (0, 0);
+    }
+    let inner_w = (stage_w - 12).max(1);
+    let inner_h = (stage_h - 12).max(1);
+    match mode {
+        LayoutMode::Speaker | LayoutMode::TopStrip if has_strip => {
+            let strip = horizontal_strip_h.clamp(
+                MIN_HORIZONTAL_STRIP_HEIGHT,
+                MAX_HORIZONTAL_STRIP_HEIGHT
+                    .min((inner_h * 55 / 100).max(MIN_HORIZONTAL_STRIP_HEIGHT)),
+            );
+            (inner_w, (inner_h - strip - 10).max(1))
+        }
+        LayoutMode::SideBySide if has_strip => {
+            let strip = right_strip_w.clamp(
+                MIN_RIGHT_STRIP_WIDTH,
+                MAX_RIGHT_STRIP_WIDTH.min((inner_w * 55 / 100).max(MIN_RIGHT_STRIP_WIDTH)),
+            );
+            ((inner_w - strip - 10).max(1), inner_h)
+        }
+        _ => (inner_w, inner_h),
     }
 }
 
@@ -322,5 +395,22 @@ mod tests {
         );
         assert!(large_r_cap < default_r_cap);
         assert!(large_r_cap >= 1);
+    }
+
+    #[test]
+    fn optimal_grid_columns_maximizes_16_9_video_area_for_pinned_and_gallery() {
+        // 2 pinned 16:9 streams: wide spotlight (W/H > 16:9) -> 2 columns side-by-side
+        assert_eq!(optimal_grid_columns(2, 1600, 600), 2);
+        // 2 pinned 16:9 streams: narrow/tall spotlight (e.g. Strip Right or open Chat) -> 1 col x 2 rows
+        assert_eq!(optimal_grid_columns(2, 900, 720), 1);
+        assert_eq!(optimal_grid_columns(2, 1280, 960), 1);
+        // 3 pinned 16:9 streams on wide spotlight -> 3x1 (zero wasted quadrant)
+        assert_eq!(optimal_grid_columns(3, 1600, 550), 3);
+        // 4 and 9 streams on standard 16:9 -> 2x2 and 3x3
+        assert_eq!(optimal_grid_columns(4, 1280, 720), 2);
+        assert_eq!(optimal_grid_columns(9, 1280, 720), 3);
+        // Unmeasured dimensions fall back cleanly
+        assert_eq!(optimal_grid_columns(2, 0, 0), 2);
+        assert_eq!(optimal_grid_columns(9, 0, 0), 3);
     }
 }

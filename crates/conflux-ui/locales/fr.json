@@ -78,15 +78,15 @@
   "polls.waiting_hint": "Lancez un sondage ou attendez le présentateur.",
   "view.menu": "Affichage",
   "view.gallery": "Vue : Galerie",
-  "view.speaker": "Vue : Intervenant",
+  "view.speaker": "Vue : Bandeau bas",
   "view.top_strip": "Vue : Bandeau haut",
   "view.side_by_side": "Vue : Bandeau droit",
-  "view.focus": "Vue : Focus",
+  "view.focus": "Vue : Sans bandeau",
   "view.opt_gallery": "Galerie (Grille)",
-  "view.opt_speaker": "Intervenant (Scène + Bandeau)",
+  "view.opt_speaker": "Bandeau bas",
   "view.opt_top_strip": "Bandeau haut",
   "view.opt_side_by_side": "Bandeau droit",
-  "view.opt_focus": "Focus (Plein cadre)",
+  "view.opt_focus": "Sans bandeau",
   "view.hide_self": "Masquer l'aperçu de soi",
   "view.hide_non_video": "Masquer les participants sans vidéo",
   "view.hide_whiteboard": "Masquer le tableau blanc",
@@ -357,5 +357,7 @@
   "settings.rvm_delete": "Supprimer le modèle",
   "settings.rvm_downloading": "Téléchargement de RVM MobileNetV3…",
   "settings.rvm_progress": "Téléchargement de RVM… {pct}%",
-  "settings.rvm_download_failed": "Échec du téléchargement : {err}"
+  "settings.rvm_download_failed": "Échec du téléchargement : {err}",
+  "settings.pinned_layout": "Vue préférée lors de l'épinglage",
+  "settings.pinned_layout_tooltip": "Choisit la disposition activée automatiquement lorsqu'un participant ou un partage d'écran est épinglé depuis la Galerie"
 }

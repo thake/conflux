@@ -537,7 +537,7 @@ pub(crate) fn handle_vbss_media_ready(
                         return;
                     }
                     ctx.meeting.video_picture.set_paintable(Some(&paintable));
-                    let popped_out = {
+                    let switched_layout = {
                         let mut m = ctx.media.borrow_mut();
                         if let Some(prev) = m.vbss_vsr_task.replace_or_clear(vsr_task) {
                             prev.abort();
@@ -545,19 +545,18 @@ pub(crate) fn handle_vbss_media_ready(
                         m.vbss_video_rx = Some(rx);
                         m.rdp_active = true;
                         m.stage_is_whiteboard = false;
-                        if !m.screen_popped_out {
-                            let prev_layout = m.layout_mode;
-                            if prev_layout != LayoutMode::SideBySide {
-                                m.layout_before_auto_screenshare.get_or_insert(prev_layout);
-                            }
-                            m.layout_mode = LayoutMode::SideBySide;
+                        if !m.screen_popped_out && m.layout_mode == LayoutMode::Gallery {
+                            let target = m.settings.pinned_layout_mode();
+                            m.layout_before_auto_screenshare
+                                .get_or_insert(LayoutMode::Gallery);
+                            m.layout_mode = target;
+                            Some(target)
+                        } else {
+                            None
                         }
-                        m.screen_popped_out
                     };
-                    if !popped_out {
-                        ctx.programmatic_layout.set(true);
-                        ctx.header.side_by_side_btn.set_active(true);
-                        ctx.programmatic_layout.set(false);
+                    if let Some(target_layout) = switched_layout {
+                        ctx.sync_layout_radio(target_layout);
                     }
                     ctx.header
                         .status_pill

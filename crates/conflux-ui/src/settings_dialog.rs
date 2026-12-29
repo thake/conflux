@@ -16,6 +16,9 @@ use gtk4::{
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+#[path = "settings_dialog_pages.rs"]
+mod pages;
+
 pub(crate) struct SettingsDialog {
     pub(crate) window: Window,
     pub(crate) stack: Stack,
@@ -56,6 +59,7 @@ pub(crate) struct SettingsDialog {
     pub(crate) test_video_btn: Button,
     pub(crate) test_video_preview: gtk4::Picture,
     pub(crate) share_start_mode_dropdown: DropDown,
+    pub(crate) pinned_layout_dropdown: DropDown,
     pub(crate) share_screen_audio_check: CheckButton,
     pub(crate) simulcast_check: CheckButton,
     pub(crate) max_videos_per_page_spin: SpinButton,
@@ -567,6 +571,26 @@ impl SettingsDialog {
             .css_classes(["video-tile"])
             .build();
 
+        let pinned_layout_lbl = Label::builder()
+            .label(tr("settings.pinned_layout"))
+            .xalign(0.0)
+            .build();
+        let pinned_opts = [
+            tr("view.opt_speaker"),
+            tr("view.opt_top_strip"),
+            tr("view.opt_side_by_side"),
+            tr("view.opt_focus"),
+        ];
+        let pinned_refs: Vec<&str> = pinned_opts.iter().map(String::as_str).collect();
+        let pinned_layout_dropdown = DropDown::from_strings(&pinned_refs);
+        pinned_layout_dropdown.set_selected(match loaded_settings.pinned_layout.as_str() {
+            "top_strip" => 1,
+            "side_by_side" => 2,
+            "focus" => 3,
+            _ => 0,
+        });
+        pinned_layout_dropdown.set_tooltip_text(Some(&tr("settings.pinned_layout_tooltip")));
+
         video_page.append(&cam_res_lbl);
         video_page.append(&cam_res_dropdown);
         video_page.append(&video_codec_lbl);
@@ -575,6 +599,8 @@ impl SettingsDialog {
         video_page.append(&hw_accel_hint);
         video_page.append(&simulcast_check);
         video_page.append(&max_videos_row);
+        video_page.append(&pinned_layout_lbl);
+        video_page.append(&pinned_layout_dropdown);
         video_page.append(&test_video_btn);
         video_page.append(&test_video_preview);
 
@@ -722,84 +748,23 @@ impl SettingsDialog {
         bg_page.append(&bg_adv.seg_box);
         bg_page.append(&bg_rules.root);
 
-        // ============================================================
-        // 5. Shortcuts Page
-        // ============================================================
-        let shortcuts_page = make_page_container();
-        shortcuts_page.append(&make_section_heading(&tr("shortcuts.heading")));
-        let shortcuts_hint = Label::builder()
-            .label(tr("shortcuts.hint"))
-            .wrap(true)
-            .xalign(0.0)
-            .css_classes(["dim-label", "chat-time"])
-            .build();
-        shortcuts_page.append(&shortcuts_hint);
-        let mut shortcut_buttons: Vec<(ShortcutAction, Button)> = Vec::new();
-        for action in ShortcutAction::ALL {
-            let row = GtkBox::new(Orientation::Horizontal, 10);
-            let lbl = Label::builder()
-                .label(tr(action.i18n_key()))
-                .xalign(0.0)
-                .hexpand(true)
-                .build();
-            let cur = action.get(&loaded_settings.shortcuts);
-            let btn_text = if cur.is_empty() {
-                tr("shortcuts.disabled")
-            } else {
-                cur.to_string()
-            };
-            let btn = Button::builder()
-                .label(&btn_text)
-                .width_request(140)
-                .build();
-            row.append(&lbl);
-            row.append(&btn);
-            shortcuts_page.append(&row);
-            shortcut_buttons.push((action, btn));
-        }
-        let shortcuts_reset_btn = Button::with_label(&tr("shortcuts.reset"));
-        shortcuts_page.append(&Separator::new(Orientation::Horizontal));
-        shortcuts_page.append(&shortcuts_reset_btn);
+        // 5 & 6. Shortcuts + Notifications Pages
+        let shortcuts_w = pages::build_shortcuts_page(loaded_settings);
+        let shortcuts_page = shortcuts_w.page;
+        let shortcut_buttons = shortcuts_w.shortcut_buttons;
+        let shortcuts_reset_btn = shortcuts_w.shortcuts_reset_btn;
 
-        // ============================================================
-        // 6. Notifications Page
-        // ============================================================
-        let notifications_page = make_page_container();
-        notifications_page.append(&make_section_heading(&tr("notifications.heading")));
-        let notif_sound_check = CheckButton::with_label(&tr("notifications.sound_enabled"));
-        notif_sound_check.set_active(loaded_settings.notifications.sound_enabled);
-        let notif_desktop_check = CheckButton::with_label(&tr("notifications.desktop_enabled"));
-        notif_desktop_check.set_active(loaded_settings.notifications.desktop_enabled);
-        let notif_unfocused_check = CheckButton::with_label(&tr("notifications.only_unfocused"));
-        notif_unfocused_check.set_active(loaded_settings.notifications.only_when_unfocused);
-        let notif_events_lbl = Label::builder()
-            .label(tr("notifications.events_heading"))
-            .xalign(0.0)
-            .css_classes(["heading"])
-            .build();
-        let notif_chat_check = CheckButton::with_label(&tr("notifications.on_chat"));
-        notif_chat_check.set_active(loaded_settings.notifications.on_chat);
-        let notif_join_check = CheckButton::with_label(&tr("notifications.on_join_leave"));
-        notif_join_check.set_active(loaded_settings.notifications.on_participant_join_leave);
-        let notif_hand_check = CheckButton::with_label(&tr("notifications.on_hand_raised"));
-        notif_hand_check.set_active(loaded_settings.notifications.on_hand_raised);
-        let notif_lobby_check = CheckButton::with_label(&tr("notifications.on_lobby"));
-        notif_lobby_check.set_active(loaded_settings.notifications.on_lobby_event);
-        let notif_conn_check = CheckButton::with_label(&tr("notifications.on_connection"));
-        notif_conn_check.set_active(loaded_settings.notifications.on_connection_change);
-        let notif_test_btn = Button::with_label(&tr("notifications.test_sound"));
-        notifications_page.append(&notif_sound_check);
-        notifications_page.append(&notif_desktop_check);
-        notifications_page.append(&notif_unfocused_check);
-        notifications_page.append(&Separator::new(Orientation::Horizontal));
-        notifications_page.append(&notif_events_lbl);
-        notifications_page.append(&notif_chat_check);
-        notifications_page.append(&notif_join_check);
-        notifications_page.append(&notif_hand_check);
-        notifications_page.append(&notif_lobby_check);
-        notifications_page.append(&notif_conn_check);
-        notifications_page.append(&Separator::new(Orientation::Horizontal));
-        notifications_page.append(&notif_test_btn);
+        let notif_w = pages::build_notifications_page(loaded_settings);
+        let notifications_page = notif_w.page;
+        let notif_sound_check = notif_w.notif_sound_check;
+        let notif_desktop_check = notif_w.notif_desktop_check;
+        let notif_unfocused_check = notif_w.notif_unfocused_check;
+        let notif_chat_check = notif_w.notif_chat_check;
+        let notif_join_check = notif_w.notif_join_check;
+        let notif_hand_check = notif_w.notif_hand_check;
+        let notif_lobby_check = notif_w.notif_lobby_check;
+        let notif_conn_check = notif_w.notif_conn_check;
+        let notif_test_btn = notif_w.notif_test_btn;
 
         // ============================================================
         // 7. Meeting Links & Help Page (Per-Product Guide)
@@ -906,6 +871,7 @@ impl SettingsDialog {
             test_video_btn,
             test_video_preview,
             share_start_mode_dropdown,
+            pinned_layout_dropdown,
             share_screen_audio_check,
             simulcast_check,
             max_videos_per_page_spin,

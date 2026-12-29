@@ -134,14 +134,18 @@ fn auto_pin_screenshare_switches_to_speaker_pins_share_and_restores_gallery_on_s
         .upcast(),
     };
 
-    // 1. Gallery -> auto-switches to Speaker with screenshare pinned, then restores Gallery on stop.
+    // 1. Gallery -> auto-switches to configured pinned_layout (default Strip Bottom / Speaker)
+    //    with screenshare pinned, then restores Gallery on stop.
     let mut m = super::MediaState::new_headless();
     m.layout_mode = super::LayoutMode::Gallery;
     m.remote_tiles = vec![
         mk_tile(9001, "Alice"),
         mk_tile(9000, "Echo Bot (Screen Share)"),
     ];
-    assert!(m.auto_pin_screenshare_tile(9000));
+    assert_eq!(
+        m.auto_pin_screenshare_tile(9000),
+        Some(super::LayoutMode::Speaker)
+    );
     assert_eq!(m.layout_mode, super::LayoutMode::Speaker);
     assert_eq!(m.pinned_ssrcs, vec![9000]);
     assert_eq!(
@@ -151,7 +155,7 @@ fn auto_pin_screenshare_switches_to_speaker_pins_share_and_restores_gallery_on_s
 
     // Concurrent second screen share preserves first screen-share pin and does not restore early.
     m.remote_tiles.push(mk_tile(9002, "Bob (Screen Share)"));
-    assert!(!m.auto_pin_screenshare_tile(9002));
+    assert_eq!(m.auto_pin_screenshare_tile(9002), None);
     assert_eq!(m.pinned_ssrcs, vec![9000, 9002]);
     m.remote_tiles.retain(|t| t.ssrc != 9000);
     m.pinned_ssrcs.retain(|&s| s != 9000);
@@ -168,11 +172,26 @@ fn auto_pin_screenshare_switches_to_speaker_pins_share_and_restores_gallery_on_s
     assert_eq!(m.layout_mode, super::LayoutMode::Gallery);
     assert_eq!(m.layout_before_auto_screenshare, None);
 
+    // Custom preferred pinned view (Strip Right / SideBySide) is respected when promoting Gallery.
+    m.settings.pinned_layout = "side_by_side".to_string();
+    m.remote_tiles.push(mk_tile(9003, "Carol (Screen Share)"));
+    assert_eq!(
+        m.auto_pin_screenshare_tile(9003),
+        Some(super::LayoutMode::SideBySide)
+    );
+    assert_eq!(m.layout_mode, super::LayoutMode::SideBySide);
+    m.remote_tiles.retain(|t| t.ssrc != 9003);
+    m.pinned_ssrcs.retain(|&s| s != 9003);
+    assert_eq!(
+        m.maybe_restore_layout_after_screenshare(),
+        Some(super::LayoutMode::Gallery)
+    );
+
     // 2. Existing camera pin in TopStrip yields to incoming screen share while keeping TopStrip.
     m.layout_mode = super::LayoutMode::TopStrip;
     m.pinned_ssrcs = vec![9001];
     m.remote_tiles.push(mk_tile(9000, "Alice (Screen Share)"));
-    assert!(!m.auto_pin_screenshare_tile(9000));
+    assert_eq!(m.auto_pin_screenshare_tile(9000), None);
     assert_eq!(m.layout_mode, super::LayoutMode::TopStrip);
     assert_eq!(m.pinned_ssrcs, vec![9000]);
     assert_eq!(m.layout_before_auto_screenshare, None);

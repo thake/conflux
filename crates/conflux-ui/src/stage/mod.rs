@@ -17,7 +17,8 @@ pub(crate) use cards::{detach_picture, make_status_badges, sync_popout_window};
 use cards::{make_avatar_tile, make_compact_audio_chip, make_screen_card, position_self_pip};
 use layout::{StageTileInput, compute_stage_plan_for_strip};
 pub(crate) use paging::{
-    DEFAULT_HORIZONTAL_STRIP_HEIGHT, DEFAULT_RIGHT_STRIP_WIDTH, page_size_for_mode_and_strip,
+    DEFAULT_HORIZONTAL_STRIP_HEIGHT, DEFAULT_RIGHT_STRIP_WIDTH, optimal_grid_columns,
+    page_size_for_mode_and_strip, spotlight_available_size,
 };
 use paging::{
     GALLERY_AVATAR_PAGE_SIZE, MIN_HORIZONTAL_STRIP_HEIGHT, MIN_RIGHT_STRIP_WIDTH, build_pager_bar,
@@ -291,7 +292,7 @@ pub(crate) fn rebuild_stage(
                         }
                         m.pinned_ssrcs.push(ssrc);
                         if m.layout_mode == LayoutMode::Gallery {
-                            m.layout_mode = LayoutMode::Speaker;
+                            m.layout_mode = m.settings.pinned_layout_mode();
                             m.stage_page = 0;
                         }
                     }
@@ -349,8 +350,18 @@ pub(crate) fn rebuild_stage(
                 let t = &tiles[idx];
                 spot_items.push(make_tile(t, pinned.contains(&t.ssrc), None).upcast());
             }
-            let cols = paging::gallery_grid_columns(spot_items.len()) as i32;
-            return Some(build_uniform_grid(spot_items, cols).upcast());
+            let has_strip = !plan.visible_strip_indices.is_empty() || !audio_only_names.is_empty();
+            let (spot_w, spot_h) = paging::spotlight_available_size(
+                mode,
+                stage_w as i32,
+                stage_h as i32,
+                has_strip,
+                horizontal_strip_h,
+                right_strip_w,
+            );
+            let cols = paging::optimal_grid_columns(spot_items.len(), spot_w, spot_h);
+            media.borrow_mut().last_stage_grid_cols = cols;
+            return Some(build_uniform_grid(spot_items, cols as i32).upcast());
         }
         None
     };
@@ -524,8 +535,17 @@ pub(crate) fn rebuild_stage(
                     };
                     vbox.append(&build_uniform_grid(items, cols));
                 } else {
-                    let cols = paging::gallery_grid_columns(video_items.len()) as i32;
-                    vbox.append(&build_uniform_grid(video_items, cols));
+                    let (gal_w, gal_h) = paging::spotlight_available_size(
+                        LayoutMode::Gallery,
+                        stage_w as i32,
+                        stage_h as i32,
+                        false,
+                        horizontal_strip_h,
+                        right_strip_w,
+                    );
+                    let cols = paging::optimal_grid_columns(video_items.len(), gal_w, gal_h);
+                    media.borrow_mut().last_stage_grid_cols = cols;
+                    vbox.append(&build_uniform_grid(video_items, cols as i32));
                     if !audio_only_names.is_empty() {
                         const MAX_VISIBLE_CHIPS: usize = 5;
                         let chip_row = GtkBox::builder()

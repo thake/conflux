@@ -78,15 +78,15 @@
   "polls.waiting_hint": "Inicie uma enquete ou aguarde o apresentador.",
   "view.menu": "Visualização",
   "view.gallery": "Vista: Galeria",
-  "view.speaker": "Vista: Orador",
+  "view.speaker": "Vista: Faixa inferior",
   "view.top_strip": "Vista: Faixa superior",
   "view.side_by_side": "Vista: Faixa à direita",
-  "view.focus": "Vista: Foco",
+  "view.focus": "Vista: Sem faixa",
   "view.opt_gallery": "Galeria (Grade)",
-  "view.opt_speaker": "Orador (Palco + Faixa)",
+  "view.opt_speaker": "Faixa inferior",
   "view.opt_top_strip": "Faixa superior",
   "view.opt_side_by_side": "Faixa à direita",
-  "view.opt_focus": "Foco (Tela inteira)",
+  "view.opt_focus": "Sem faixa",
   "view.hide_self": "Ocultar visualização própria",
   "view.hide_non_video": "Ocultar participantes sem vídeo",
   "view.hide_whiteboard": "Ocultar quadro branco",
@@ -357,5 +357,7 @@
   "settings.rvm_delete": "Eliminar modelo",
   "settings.rvm_downloading": "A transferir RVM MobileNetV3…",
   "settings.rvm_progress": "A transferir RVM… {pct}%",
-  "settings.rvm_download_failed": "Falha na transferência: {err}"
+  "settings.rvm_download_failed": "Falha na transferência: {err}",
+  "settings.pinned_layout": "Visualização preferida ao fixar",
+  "settings.pinned_layout_tooltip": "Escolha qual layout abre automaticamente quando um participante ou tela compartilhada é fixado a partir da Galeria"
 }

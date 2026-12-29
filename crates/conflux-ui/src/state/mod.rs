@@ -266,6 +266,7 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_simulcast_rids: Vec<String>,
     pub(crate) last_viewport_reports: HashMap<String, (u32, u32, bool, u32)>,
     pub(crate) last_stage_page_capacity: usize,
+    pub(crate) last_stage_grid_cols: usize,
     /// User-resized horizontal filmstrip height in Speaker (bottom) and Top Strip modes.
     pub(crate) horizontal_strip_height: i32,
     /// User-resized vertical filmstrip width in Strip Right (Side-by-Side) mode.
@@ -452,6 +453,7 @@ impl MediaState {
             webrtc_simulcast_rids: Vec::new(),
             last_viewport_reports: HashMap::new(),
             last_stage_page_capacity: 0,
+            last_stage_grid_cols: 0,
             horizontal_strip_height: crate::stage::DEFAULT_HORIZONTAL_STRIP_HEIGHT,
             right_strip_width: crate::stage::DEFAULT_RIGHT_STRIP_WIDTH,
             stage_pointer_pressed: false,
@@ -857,11 +859,12 @@ impl MediaState {
     }
 
     /// Automatically pins a newly arrived remote screen-share tile and promotes `Gallery` ->
-    /// `Speaker` so any remote screen share opens large in spotlight without manual clicking.
+    /// `self.settings.pinned_layout_mode()` so any remote screen share opens large in spotlight
+    /// without manual clicking.
     ///
-    /// Returns `true` when `layout_mode` switched from `Gallery` to `Speaker` so callers can
+    /// Returns `Some(target_mode)` when `layout_mode` switched from `Gallery` so callers can
     /// programmatically sync the View menu radio button without overwriting `default_layout`.
-    pub(crate) fn auto_pin_screenshare_tile(&mut self, ssrc: u32) -> bool {
+    pub(crate) fn auto_pin_screenshare_tile(&mut self, ssrc: u32) -> Option<LayoutMode> {
         // Yield non-screenshare camera pins to the incoming screen share while preserving
         // any concurrent remote screen-share pins in multi-sharer rooms.
         let active_screen_ssrcs: std::collections::HashSet<u32> = self
@@ -880,12 +883,13 @@ impl MediaState {
         }
         self.stage_page = 0;
         if self.layout_mode == LayoutMode::Gallery {
+            let target = self.settings.pinned_layout_mode();
             self.layout_before_auto_screenshare
                 .get_or_insert(LayoutMode::Gallery);
-            self.layout_mode = LayoutMode::Speaker;
-            true
+            self.layout_mode = target;
+            Some(target)
         } else {
-            false
+            None
         }
     }
 

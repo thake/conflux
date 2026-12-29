@@ -71,11 +71,9 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
     let mic_btn_for_media = ctx.meeting.mic_btn.clone();
     let msis_for_media = Arc::clone(&ctx.active_video_msis);
     let popout_check_for_loop = ctx.header.popout_screen_check.clone();
-    let prog_layout_for_loop = Rc::clone(&ctx.programmatic_layout);
     let reaction_gen_for_loop = Rc::clone(&ctx.reaction_toast_gen);
     let reaction_toast_for_loop = ctx.meeting.reaction_toast_label.clone();
     let rt_for_media = Arc::clone(&ctx.rt);
-    let side_by_side_for_loop = ctx.header.side_by_side_btn.clone();
     let slot_labels_for_media = Arc::clone(&ctx.slot_labels);
     let stack = ctx.stack.clone();
     let stage_container = ctx.meeting.stage_container.clone();
@@ -94,7 +92,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             let (added, switched_to_speaker) = {
                 let mut m = media.borrow_mut();
                 if m.remote_tiles.iter().any(|t| t.ssrc == stream.ssrc) {
-                    (false, false)
+                    (false, None)
                 } else {
                     let tile_idx = m.remote_tiles.len() + 1;
                     let label = slot_labels_for_media
@@ -120,13 +118,13 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     let switched = if is_share {
                         m.auto_pin_screenshare_tile(stream.ssrc)
                     } else {
-                        false
+                        None
                     };
                     (true, switched)
                 }
             };
-            if switched_to_speaker {
-                ctx.sync_layout_radio(LayoutMode::Speaker);
+            if let Some(target_layout) = switched_to_speaker {
+                ctx.sync_layout_radio(target_layout);
             }
             if added {
                 rebuild_stage(
@@ -162,7 +160,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     let switched = if !was_share && is_now_share {
                         m.auto_pin_screenshare_tile(target_ssrc)
                     } else {
-                        false
+                        None
                     };
                     (changed, switched)
                 } else {
@@ -178,13 +176,13 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     let switched = if is_share {
                         m.auto_pin_screenshare_tile(ssrc)
                     } else {
-                        false
+                        None
                     };
                     (true, switched)
                 }
             };
-            if switched_to_speaker {
-                ctx.sync_layout_radio(LayoutMode::Speaker);
+            if let Some(target_layout) = switched_to_speaker {
+                ctx.sync_layout_radio(target_layout);
             }
             if added {
                 rebuild_stage(
@@ -218,7 +216,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     let switched = if !was_share && is_now_share {
                         m.auto_pin_screenshare_tile(target_ssrc)
                     } else {
-                        false
+                        None
                     };
                     (true, switched)
                 } else {
@@ -233,13 +231,13 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     let switched = if is_share {
                         m.auto_pin_screenshare_tile(stream.ssrc)
                     } else {
-                        false
+                        None
                     };
                     (true, switched)
                 }
             };
-            if switched_to_speaker {
-                ctx.sync_layout_radio(LayoutMode::Speaker);
+            if let Some(target_layout) = switched_to_speaker {
+                ctx.sync_layout_radio(target_layout);
             }
             if changed {
                 rebuild_stage(
@@ -507,29 +505,29 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                 stride,
             );
             video_picture.set_paintable(Some(&tex));
-            let (became_active, popped_out) = {
+            let (became_active, switched_layout) = {
                 let mut m = media.borrow_mut();
                 m.rdp_resolution = Some((frame.width, frame.height));
                 if !m.rdp_active {
                     m.rdp_active = true;
                     m.stage_is_whiteboard = false;
-                    if !m.screen_popped_out {
-                        let prev_layout = m.layout_mode;
-                        if prev_layout != LayoutMode::SideBySide {
-                            m.layout_before_auto_screenshare.get_or_insert(prev_layout);
-                        }
-                        m.layout_mode = LayoutMode::SideBySide;
-                    }
-                    (true, m.screen_popped_out)
+                    let switched = if !m.screen_popped_out && m.layout_mode == LayoutMode::Gallery {
+                        let target = m.settings.pinned_layout_mode();
+                        m.layout_before_auto_screenshare
+                            .get_or_insert(LayoutMode::Gallery);
+                        m.layout_mode = target;
+                        Some(target)
+                    } else {
+                        None
+                    };
+                    (true, switched)
                 } else {
-                    (false, m.screen_popped_out)
+                    (false, None)
                 }
             };
             if became_active {
-                if !popped_out {
-                    prog_layout_for_loop.set(true);
-                    side_by_side_for_loop.set_active(true);
-                    prog_layout_for_loop.set(false);
+                if let Some(target_layout) = switched_layout {
+                    ctx.sync_layout_radio(target_layout);
                 }
                 status_pill.set_tooltip_text(Some("Viewing remote screen share"));
                 sync_popout_window(

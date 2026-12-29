@@ -78,15 +78,15 @@
   "polls.waiting_hint": "Starten Sie eine Umfrage oder warten Sie auf die Moderation.",
   "view.menu": "Ansicht",
   "view.gallery": "Ansicht: Galerie",
-  "view.speaker": "Ansicht: Sprecher",
+  "view.speaker": "Ansicht: Leiste unten",
   "view.top_strip": "Ansicht: Leiste oben",
   "view.side_by_side": "Ansicht: Leiste rechts",
-  "view.focus": "Ansicht: Fokus",
+  "view.focus": "Ansicht: Keine Leiste",
   "view.opt_gallery": "Galerie (Raster)",
-  "view.opt_speaker": "Sprecher (Bühne + Leiste)",
+  "view.opt_speaker": "Leiste unten",
   "view.opt_top_strip": "Leiste oben",
   "view.opt_side_by_side": "Leiste rechts",
-  "view.opt_focus": "Fokus (Vollbühne)",
+  "view.opt_focus": "Keine Leiste",
   "view.hide_self": "Eigenansicht ausblenden",
   "view.hide_non_video": "Teilnehmende ohne Video ausblenden",
   "view.hide_whiteboard": "Whiteboard ausblenden",
@@ -357,5 +357,7 @@
   "settings.rvm_delete": "Modell löschen",
   "settings.rvm_downloading": "Lade RVM MobileNetV3 herunter…",
   "settings.rvm_progress": "Lade RVM… {pct}%",
-  "settings.rvm_download_failed": "Download fehlgeschlagen: {err}"
+  "settings.rvm_download_failed": "Download fehlgeschlagen: {err}",
+  "settings.pinned_layout": "Bevorzugte Ansicht beim Anheften",
+  "settings.pinned_layout_tooltip": "Wählt das Bühnenlayout, das automatisch aktiviert wird, wenn ein Stream oder geteilter Bildschirm aus der Galerie angeheftet wird"
 }
