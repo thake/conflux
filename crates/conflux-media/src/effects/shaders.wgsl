@@ -132,9 +132,13 @@ fn sample_coarse_mask(x: u32, y: u32) -> f32 {
     return clamp(mix(top, bot, wy), 0.0, 1.0);
 }
 
-// Pass 1: Chroma-aware full-RGB Joint Bilateral Upsampling + smoothstep matte shaping.
+// Pass 1a: Separable horizontal chroma-aware RGB Joint Bilateral upsampling.
+// - Fast path for pre-refined continuous alpha mattes (RVM, radius == 0): bilinearly upscales
+//   directly into refined_mask (caller skips Pass 1b completely!).
+// - For binary models (radius > 0): runs 1D horizontal Joint Bilateral into temporary `out_rgba`
+//   (bitcast f32, unused until Pass 3), cutting 720p memory reads by >6x vs 2D 9x9!
 @compute @workgroup_size(16, 16)
-fn refine_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn refine_mask_h(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
     let y = gid.y;
     if (x >= params.width || y >= params.height) {
@@ -143,8 +147,6 @@ fn refine_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = y * params.width + x;
     let r = i32(params.radius);
 
-    // Fast path for pre-refined continuous alpha mattes (RVM MobileNetV3):
-    // bilinearly upscale directly without altering RVM's fine hair matte.
     if (r == 0) {
         refined_mask[idx] = sample_coarse_mask(x, y);
         return;
@@ -155,24 +157,59 @@ fn refine_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sigma_s = max(f32(r) * 0.6, 1.0);
     let inv_2_sigma_s2 = 1.0 / (2.0 * sigma_s * sigma_s);
 
-    let step = select(1, 2, r > 4);
+    let step = select(1, 2, r > 6);
     var sum_m = 0.0;
     var sum_w = 0.0;
     let max_x = i32(params.width) - 1;
+    let row = y * params.width;
+
+    for (var dx = -r; dx <= r; dx = dx + step) {
+        let sx = u32(clamp(i32(x) + dx, 0, max_x));
+        let s_rgb = unpack_rgba(src_rgba[row + sx]);
+        let diff = s_rgb - center_rgb;
+        let color_d2 = dot(diff, diff);
+        let spatial_d2 = f32(dx * dx);
+        let w = exp(-color_d2 * inv_2_sigma_c2 - spatial_d2 * inv_2_sigma_s2);
+        sum_m = sum_m + sample_coarse_mask(sx, y) * w;
+        sum_w = sum_w + w;
+    }
+
+    let m = clamp(sum_m / max(sum_w, 1e-5), 0.0, 1.0);
+    out_rgba[idx] = bitcast<u32>(m);
+}
+
+// Pass 1b: Separable vertical chroma-aware RGB Joint Bilateral + smoothstep matte shaping.
+// Only dispatched when params.radius > 0 (Fast / Balanced).
+@compute @workgroup_size(16, 16)
+fn refine_mask_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x;
+    let y = gid.y;
+    if (x >= params.width || y >= params.height) {
+        return;
+    }
+    let idx = y * params.width + x;
+    let r = i32(params.radius);
+
+    let center_rgb = unpack_rgba(src_rgba[idx]);
+    let inv_2_sigma_c2 = 1.0 / (2.0 * params.sigma_color * params.sigma_color);
+    let sigma_s = max(f32(r) * 0.6, 1.0);
+    let inv_2_sigma_s2 = 1.0 / (2.0 * sigma_s * sigma_s);
+
+    let step = select(1, 2, r > 6);
+    var sum_m = 0.0;
+    var sum_w = 0.0;
     let max_y = i32(params.height) - 1;
 
     for (var dy = -r; dy <= r; dy = dy + step) {
         let sy = u32(clamp(i32(y) + dy, 0, max_y));
-        for (var dx = -r; dx <= r; dx = dx + step) {
-            let sx = u32(clamp(i32(x) + dx, 0, max_x));
-            let s_rgb = unpack_rgba(src_rgba[sy * params.width + sx]);
-            let diff = s_rgb - center_rgb;
-            let color_d2 = dot(diff, diff);
-            let spatial_d2 = f32(dx * dx + dy * dy);
-            let w = exp(-color_d2 * inv_2_sigma_c2 - spatial_d2 * inv_2_sigma_s2);
-            sum_m = sum_m + sample_coarse_mask(sx, sy) * w;
-            sum_w = sum_w + w;
-        }
+        let s_idx = sy * params.width + x;
+        let s_rgb = unpack_rgba(src_rgba[s_idx]);
+        let diff = s_rgb - center_rgb;
+        let color_d2 = dot(diff, diff);
+        let spatial_d2 = f32(dy * dy);
+        let w = exp(-color_d2 * inv_2_sigma_c2 - spatial_d2 * inv_2_sigma_s2);
+        sum_m = sum_m + bitcast<f32>(out_rgba[s_idx]) * w;
+        sum_w = sum_w + w;
     }
 
     let m = clamp(sum_m / max(sum_w, 1e-5), 0.0, 1.0);

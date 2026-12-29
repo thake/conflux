@@ -63,7 +63,8 @@ struct SharedGpuContext {
     post_bgl0: wgpu::BindGroupLayout,
     post_bgl1: wgpu::BindGroupLayout,
     ema_pipeline: wgpu::ComputePipeline,
-    refine_pipeline: wgpu::ComputePipeline,
+    refine_h_pipeline: wgpu::ComputePipeline,
+    refine_v_pipeline: wgpu::ComputePipeline,
     blur_h_pipeline: wgpu::ComputePipeline,
     blur_v_pipeline: wgpu::ComputePipeline,
     composite_pipeline: wgpu::ComputePipeline,
@@ -206,7 +207,8 @@ impl SharedGpuContext {
 
         Ok(Self {
             ema_pipeline: make_post("ema_mask"),
-            refine_pipeline: make_post("refine_mask"),
+            refine_h_pipeline: make_post("refine_mask_h"),
+            refine_v_pipeline: make_post("refine_mask_v"),
             blur_h_pipeline: make_post("masked_blur_h"),
             blur_v_pipeline: make_post("masked_blur_v"),
             composite_pipeline: make_post("composite"),
@@ -267,6 +269,7 @@ struct GpuBuffers {
 pub(super) struct GpuEffectEngine {
     ctx: Arc<SharedGpuContext>,
     bufs: Option<GpuBuffers>,
+    frames_processed: u64,
 }
 
 /// Parameters for one zero-readback GPU post-processing frame pass.
@@ -293,7 +296,11 @@ impl GpuEffectEngine {
     /// Tries to bind the shared unified Vulkan GPU compute backend. Returns `None` when
     /// `--no-hw-accel` is set or no hardware Vulkan adapter is available.
     pub(super) fn try_new() -> Option<Self> {
-        SharedGpuContext::get().map(|ctx| Self { ctx, bufs: None })
+        SharedGpuContext::get().map(|ctx| Self {
+            ctx,
+            bufs: None,
+            frames_processed: 0,
+        })
     }
 
     /// Human-readable active Vulkan adapter name (for Settings / Diagnostics HUD).
@@ -646,8 +653,12 @@ impl GpuEffectEngine {
             pass.set_pipeline(&self.ctx.ema_pipeline);
             pass.dispatch_workgroups(mask_wg_x, mask_wg_y, 1);
 
-            pass.set_pipeline(&self.ctx.refine_pipeline);
+            pass.set_pipeline(&self.ctx.refine_h_pipeline);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
+            if req.refine_radius > 0 {
+                pass.set_pipeline(&self.ctx.refine_v_pipeline);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
 
             if req.blur_radius.is_some() {
                 pass.set_pipeline(&self.ctx.blur_h_pipeline);
@@ -687,6 +698,12 @@ impl GpuEffectEngine {
             mrx
         });
         let _ = self.ctx.device.poll(wgpu::PollType::wait_indefinitely());
+        // Periodically trim tract-wgpu's bind-group cache while the GPU queue is already idle
+        // (zero wait cost, prevents unbounded bind-group growth when DeviceSync::ToHost is bypassed).
+        self.frames_processed = self.frames_processed.wrapping_add(1);
+        if self.frames_processed.is_multiple_of(64) {
+            let _ = tract_wgpu::with_wgpu_queue(|q| q.flush());
+        }
         let ok = rx.recv().ok().and_then(Result::ok).is_some();
         let mut copied_ok = false;
         if ok && let Ok(mapped) = slice.get_mapped_range() {

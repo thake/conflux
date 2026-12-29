@@ -12,11 +12,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use tracing::{info, warn};
-use tract_gpu::tensor::LazyHostStorage;
+use tract_gpu::sync::{DeviceSync, DeviceSyncKind};
+use tract_gpu::tensor::{DeviceTensor, DeviceTensorExt, LazyHostStorage};
 use tract_onnx::prelude::*;
-use tract_onnx::tract_core::runtime::runtime_for_name;
-use tract_onnx::tract_core::transform::get_transform;
+use tract_onnx::tract_core::transform::{ModelTransform, get_transform};
 use tract_onnx::tract_hir::infer::Factoid;
+use tract_wgpu::{WgpuTransform, WgpuTurnHandler};
 
 use super::gpu::GpuEffectEngine;
 use super::rvm_download::rvm_model_path;
@@ -71,7 +72,7 @@ pub fn new_shared_segmentation_quality(initial: SegmentationQuality) -> SharedSe
 
 /// Compiled `tract-wgpu` GPU plan along with precision metadata.
 struct GpuPlan {
-    plan: Arc<dyn Runnable>,
+    plan: Arc<TypedRunnableModel>,
     is_f16: bool,
     /// For RVM: whether input 5 (`downsample_ratio`) expects `f16` (vs `f32`).
     dr_is_f16: bool,
@@ -91,13 +92,50 @@ pub(super) struct GpuInferenceOutput {
     pub(super) fgr_buf: Option<wgpu::Buffer>,
 }
 
-fn extract_wgpu_buffer(tv: &TValue) -> Option<wgpu::Buffer> {
-    let lazy = tv.storage_as::<LazyHostStorage>()?;
-    let dev = lazy.device()?;
+fn extract_device_tensor(tv: &TValue) -> Option<&DeviceTensor> {
+    tv.as_device_tensor()
+        .or_else(|| tv.storage_as::<LazyHostStorage>().and_then(|l| l.device()))
+}
+
+fn extract_wgpu_buffer(tv: &TValue) -> Option<(wgpu::Buffer, DatumType, usize)> {
+    let dev = extract_device_tensor(tv)?;
     let wgpu_buf = dev
         .device_buffer()
         .downcast_ref::<tract_wgpu::WgpuBuffer>()?;
-    Some(wgpu_buf.inner.clone())
+    Some((wgpu_buf.inner.clone(), dev.datum_type(), dev.len()))
+}
+
+/// Builds a `tract-wgpu` plan directly via [`WgpuTransform`] and strips trailing
+/// `DeviceSync(ToHost)` output nodes so `plan.run()` returns owned GPU [`DeviceTensor`]s
+/// directly without per-output `queue.synchronize()` stalls (eliminates 6 GPU stalls/frame on RVM!).
+fn build_sync_free_wgpu_plan(mut model: TypedModel) -> TractResult<Arc<TypedRunnableModel>> {
+    WgpuTransform.transform(&mut model)?;
+    model = model.into_optimized()?;
+    for i in 0..model.outputs.len() {
+        let out_node = model.outputs[i].node;
+        let replacement = {
+            let node = model.node(out_node);
+            if let Some(sync) = node.op_as::<DeviceSync>()
+                && sync.kind == DeviceSyncKind::ToHost
+                && !node.inputs.is_empty()
+            {
+                Some(node.inputs[0])
+            } else {
+                None
+            }
+        };
+        if let Some(prev) = replacement {
+            model.outputs[i] = prev;
+        }
+    }
+    let options = RunOptions {
+        skip_order_opt_ram: true,
+        ..Default::default()
+    };
+    let mut runnable = TypedSimplePlan::build(model, &options)?;
+    let handler = WgpuTurnHandler::for_plan(&runnable, None)?;
+    runnable = runnable.with_turn_handler(handler);
+    Ok(Arc::new(runnable))
 }
 
 /// Checks whether hardware Vulkan GPU inference should be used on the current frame.
@@ -107,14 +145,12 @@ fn gpu_inference_allowed() -> bool {
         && super::gpu::GpuEffectEngine::active_adapter_name().is_some()
 }
 
-/// Compiles a `TypedModel` into a `tract-wgpu` Vulkan GPU runnable plan, preferring FP16
-/// (`into_decluttered()` + `f32-to-f16`) whenever the adapter supports `shader-f16` (~5–10× faster).
+/// Compiles a `TypedModel` into a sync-free `tract-wgpu` Vulkan GPU runnable plan, preferring FP16
+/// (`into_decluttered()` + `f32-to-f16`) whenever the adapter supports `shader-f16`.
 fn try_prepare_wgpu_plan(typed: &TypedModel, label: &str) -> Option<GpuPlan> {
     if !gpu_inference_allowed() {
         return None;
     }
-    // Calling try_wgpu_context also ensures the `tract-wgpu` crate is linked and its
-    // `inventory`-registered `"wgpu"` runtime is available.
     let ctx = match tract_wgpu::try_wgpu_context() {
         Ok(c) => c,
         Err(e) => {
@@ -122,7 +158,6 @@ fn try_prepare_wgpu_plan(typed: &TypedModel, label: &str) -> Option<GpuPlan> {
             return None;
         }
     };
-    let rt = runtime_for_name("wgpu").ok().flatten()?;
 
     if ctx.shader_f16()
         && let Ok(mut decluttered) = typed.clone().into_decluttered()
@@ -134,15 +169,15 @@ fn try_prepare_wgpu_plan(typed: &TypedModel, label: &str) -> Option<GpuPlan> {
                 .input_fact(5)
                 .ok()
                 .is_some_and(|f| f.datum_type == f16::datum_type());
-        match rt.prepare(decluttered) {
+        match build_sync_free_wgpu_plan(decluttered) {
             Ok(plan) => {
                 info!(
                     label,
                     precision = "f16",
-                    "Compiled segmentation model for Vulkan GPU (tract-wgpu)"
+                    "Compiled sync-free segmentation model for Vulkan GPU (tract-wgpu)"
                 );
                 return Some(GpuPlan {
-                    plan: Arc::from(plan),
+                    plan,
                     is_f16: true,
                     dr_is_f16,
                 });
@@ -153,15 +188,15 @@ fn try_prepare_wgpu_plan(typed: &TypedModel, label: &str) -> Option<GpuPlan> {
         }
     }
 
-    match rt.prepare(typed.clone()) {
+    match build_sync_free_wgpu_plan(typed.clone()) {
         Ok(plan) => {
             info!(
                 label,
                 precision = "f32",
-                "Compiled segmentation model for Vulkan GPU (tract-wgpu)"
+                "Compiled sync-free segmentation model for Vulkan GPU (tract-wgpu)"
             );
             Some(GpuPlan {
-                plan: Arc::from(plan),
+                plan,
                 is_f16: false,
                 dr_is_f16: false,
             })
@@ -338,11 +373,15 @@ impl LoadedBinarySegModel {
             gpu.is_f16,
         )?;
         let mut outputs = gpu.plan.run(tvec!(src_tensor.into())).ok()?;
+        let _ = tract_wgpu::with_wgpu_queue(|q| {
+            q.submit_before_copy();
+            Ok(())
+        });
         let mask_tv = outputs.drain(..).next()?;
-        let mask_buf = extract_wgpu_buffer(&mask_tv)?;
+        let (mask_buf, mask_dt, mask_len) = extract_wgpu_buffer(&mask_tv)?;
         let plane = self.model_w * self.model_h;
-        let is_f16 = mask_tv.datum_type() == f16::datum_type();
-        let is_two_ch = mask_tv.len() == plane * 2;
+        let is_f16 = mask_dt == f16::datum_type();
+        let is_two_ch = mask_len == plane * 2;
         Some(GpuInferenceOutput {
             mask_w: self.model_w,
             mask_h: self.model_h,
@@ -677,6 +716,10 @@ impl RvmSession {
                 dr.into(),
             ))
             .ok()?;
+        let _ = tract_wgpu::with_wgpu_queue(|q| {
+            q.submit_before_copy();
+            Ok(())
+        });
         if outputs.len() < 6 {
             return None;
         }
@@ -687,10 +730,10 @@ impl RvmSession {
         let pha_tv = outputs.pop().unwrap();
         let fgr_tv = outputs.pop().unwrap();
 
-        let mask_buf = extract_wgpu_buffer(&pha_tv)?;
-        let is_f16 = pha_tv.datum_type() == f16::datum_type();
+        let (mask_buf, mask_dt, _) = extract_wgpu_buffer(&pha_tv)?;
+        let is_f16 = mask_dt == f16::datum_type();
         let (fgr_tv_opt, fgr_buf) = if need_decontam_fg {
-            let b = extract_wgpu_buffer(&fgr_tv);
+            let b = extract_wgpu_buffer(&fgr_tv).map(|(buf, _, _)| buf);
             (b.as_ref().map(|_| fgr_tv), b)
         } else {
             (None, None)
