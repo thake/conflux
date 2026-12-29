@@ -6,9 +6,12 @@
 //!   mask-weighted Gaussian blur, and compositing — with automatic CPU fallback when
 //!   `--no-hw-accel` is enabled or no Vulkan GPU is present.
 
+#[cfg(test)]
 use gstreamer as gst;
+#[cfg(test)]
 use gstreamer::prelude::*;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::{Arc, Mutex};
 use tracing::warn;
 
@@ -18,6 +21,7 @@ const PRESET_STUDIO_JPG: &[u8] = include_bytes!("../../assets/backgrounds/warm_s
 mod async_seg;
 mod filters;
 mod gpu;
+mod probe;
 mod rvm_download;
 mod segmenter;
 #[cfg(test)]
@@ -34,6 +38,7 @@ use video_bg::{VideoBackgroundPlayer, render_animated_aurora_rgba, render_animat
 pub use filters::{
     MAX_BACKGROUND_IMAGE_BYTES, load_background_thumbnail_rgba, validate_background_image,
 };
+pub use probe::attach_rgba_effect_probe;
 pub use rvm_download::{
     RVM_MODEL_EXPECTED_BYTES, RVM_MODEL_LICENSE_URL, RVM_MODEL_SHA256, RVM_MODEL_URL,
     delete_rvm_model, download_rvm_model, is_rvm_model_installed, model_cache_dir, rvm_model_path,
@@ -54,68 +59,6 @@ pub use video_bg::{
 /// or `None` when running on the CPU fallback (e.g. `--no-hw-accel` or no Vulkan GPU).
 pub fn active_effects_gpu_adapter_name() -> Option<String> {
     GpuEffectEngine::active_adapter_name()
-}
-
-/// Attaches an in-place `RGBA` pad probe onto `capsfilter`'s `"src"` pad that applies
-/// the live [`SharedBackgroundEffect`] to every frame. When `BackgroundEffect::Off`,
-/// the probe returns immediately with zero allocations or copies.
-pub fn attach_rgba_effect_probe(capsfilter: &gst::Element, effect: SharedBackgroundEffect) {
-    let Some(pad) = capsfilter.static_pad("src") else {
-        return;
-    };
-    let processor = Arc::new(Mutex::new(BackgroundProcessor::new()));
-    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-        let current = match effect.read() {
-            Ok(g) => {
-                if matches!(&*g, BackgroundEffect::Off) {
-                    if let Ok(mut proc) = processor.try_lock()
-                        && proc.has_allocated_buffers()
-                    {
-                        proc.release_buffers();
-                    }
-                    return gst::PadProbeReturn::Ok;
-                }
-                g.clone()
-            }
-            Err(_) => return gst::PadProbeReturn::Ok,
-        };
-        let Some(caps) = pad.current_caps() else {
-            return gst::PadProbeReturn::Ok;
-        };
-        let Some(s) = caps.structure(0) else {
-            return gst::PadProbeReturn::Ok;
-        };
-        let (Ok(w), Ok(h)) = (s.get::<i32>("width"), s.get::<i32>("height")) else {
-            return gst::PadProbeReturn::Ok;
-        };
-        if w <= 0 || h <= 0 {
-            return gst::PadProbeReturn::Ok;
-        }
-        let is_i420 = s.get::<&str>("format").ok() == Some("I420");
-        if let Some(gst::PadProbeData::Buffer(buf)) = &mut info.data {
-            let writable = buf.make_mut();
-            if let Ok(mut map) = writable.map_writable()
-                && let Ok(mut proc) = processor.lock()
-            {
-                if is_i420 {
-                    proc.process_i420_in_place(
-                        map.as_mut_slice(),
-                        w as usize,
-                        h as usize,
-                        &current,
-                    );
-                } else {
-                    proc.process_rgba_in_place(
-                        map.as_mut_slice(),
-                        w as usize,
-                        h as usize,
-                        &current,
-                    );
-                }
-            }
-        }
-        gst::PadProbeReturn::Ok
-    });
 }
 
 #[derive(PartialEq, Eq)]

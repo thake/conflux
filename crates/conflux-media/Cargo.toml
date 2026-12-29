@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 gstreamer = "0.23"
 gstreamer-app = "0.23"
+gstreamer-video = "0.23"
 thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true

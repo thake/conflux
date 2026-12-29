@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 /// Minimum interval between RTCP PLI/FIR forced keyframes on outbound screen shares (RFC 4585).
 /// Prevents viewer-join bursts or transient loss from forcing back-to-back full 1440p I-frames
 /// into CPU `vp8enc`.
-pub(super) const SCREENSHARE_PLI_COOLDOWN: Duration = Duration::from_millis(1000);
+pub(super) const SCREENSHARE_PLI_COOLDOWN: Duration = Duration::from_millis(2500);
 
 /// Returns `true` if a pending PLI/FIR keyframe request should be dispatched right now.
 ///
@@ -317,12 +317,12 @@ mod tests {
         assert!(!should_emit_pli_keyframe(
             true,
             Some(t0),
-            t0 + Duration::from_millis(999)
+            t0 + Duration::from_millis(2499)
         ));
         assert!(should_emit_pli_keyframe(
             true,
             Some(t0),
-            t0 + Duration::from_millis(1000)
+            t0 + Duration::from_millis(2500)
         ));
         // Webcam streams never throttle PLI
         assert!(should_emit_pli_keyframe(
