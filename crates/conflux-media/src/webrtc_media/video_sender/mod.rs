@@ -6,9 +6,11 @@ use super::*;
 /// cleanly at 0% encode CPU whenever unsubscribed.
 mod screenshare;
 mod simulcast;
+mod throttle;
 pub use screenshare::build_pipewire_screen_caps;
 use simulcast::SimulcastLayerState;
 pub use simulcast::{SimulcastLayerSpec, is_simulcast_env_disabled, sfu_mask_allows_layer};
+use throttle::ScreenshareEncoderThrottle;
 
 /// Live webcam / screen-capture -> optional MediaPipe background effect -> multi-branch `tee`:
 /// 1) `gtk4paintablesink` for local PiP preview, and
@@ -566,6 +568,18 @@ impl WebRtcVideoSender {
             let rate_cb = rate.downgrade();
             let base_fps = fps;
             let frame_ms = (1000 / fps.max(1)) as u32;
+            let screen_throttle = if is_screenshare {
+                let t = ScreenshareEncoderThrottle::new(
+                    built_enc.element_name.clone(),
+                    built_enc.is_hardware,
+                    max_fps,
+                    initial_bitrate_bps,
+                );
+                t.attach_probes(&rate, &built_enc.element, Arc::clone(&keyframe_flag));
+                Some(t)
+            } else {
+                None
+            };
 
             // Install dynamic resolution scaling synchronously on `videoscale`'s sink pad
             // (same streaming thread as capture!) so caps renegotiation NEVER races with
@@ -630,6 +644,15 @@ impl WebRtcVideoSender {
                         let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
                         let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
                         let bytes = map.as_slice();
+                        if let Some(ref throttle) = screen_throttle {
+                            let pts_ns = buf.pts().map(|p| p.nseconds());
+                            throttle.on_frame_encoded(
+                                pts_ns,
+                                std::time::Instant::now(),
+                                bytes.len(),
+                                applied_br_cb.load(Ordering::Relaxed),
+                            );
+                        }
                         let n = sent_cb.fetch_add(1, Ordering::Relaxed) + 1;
                         if n == 1 {
                             tracing::info!(
