@@ -1,15 +1,15 @@
 # Canonical Conflux developer & AI-agent workflows (`make <target>`).
 # Mirrors `justfile` for environments without `just`.
 
-CARGO_BUILD_JOBS ?= 2
+CARGO_BUILD_JOBS ?= 6
 export CARGO_BUILD_JOBS
 FILTER ?=
 PROTO ?= bbb4
 
-.PHONY: help check size-check fmt test-fast test-parity test-core test-ux test-ui test-all fuzz-smoke verify-live install privacy-scan
+.PHONY: help check size-check fmt test-fast test-parity test-core test-ux test-ui test-all fuzz-smoke verify-live install install-ui install-release privacy-scan
 
 help:
-	@echo "Targets: check, size-check, fmt, test-fast, test-parity, test-core, test-ux [FILTER=R22.3], test-ui, test-all, fuzz-smoke, verify-live [PROTO=bbb3|bbb4|jitsi|matrix|livekit], install, privacy-scan"
+	@echo "Targets: check, size-check, fmt, test-fast, test-parity, test-core, test-ux [FILTER=R22.3], test-ui, test-all, fuzz-smoke, verify-live [PROTO=bbb3|bbb4|jitsi|matrix|livekit], install, install-ui, install-release, privacy-scan"
 
 size-check:
 	python3 scripts/check_file_sizes.py
@@ -72,6 +72,22 @@ verify-live:
 	./docker/verify-live.sh "$(PROTO)"
 
 install:
+	cargo build --profile release-fast -p conflux-ui -p conflux-cli
+	mkdir -p ~/.local/bin
+	cp target/release-fast/conflux ~/.local/bin/conflux.new
+	mv -f ~/.local/bin/conflux.new ~/.local/bin/conflux
+	cp target/release-fast/conflux-cli ~/.local/bin/conflux-cli.new
+	mv -f ~/.local/bin/conflux-cli.new ~/.local/bin/conflux-cli
+	ls -lh ~/.local/bin/conflux ~/.local/bin/conflux-cli
+
+install-ui:
+	cargo build --profile release-fast -p conflux-ui
+	mkdir -p ~/.local/bin
+	cp target/release-fast/conflux ~/.local/bin/conflux.new
+	mv -f ~/.local/bin/conflux.new ~/.local/bin/conflux
+	ls -lh ~/.local/bin/conflux
+
+install-release:
 	cargo build --release -p conflux-ui -p conflux-cli
 	mkdir -p ~/.local/bin
 	cp target/release/conflux ~/.local/bin/conflux.new

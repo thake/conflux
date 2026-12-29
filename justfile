@@ -2,7 +2,7 @@
 # Equivalent targets are also provided in `Makefile`.
 
 set export
-CARGO_BUILD_JOBS := env_var_or_default("CARGO_BUILD_JOBS", "2")
+CARGO_BUILD_JOBS := env_var_or_default("CARGO_BUILD_JOBS", "6")
 
 default:
     @just --list
@@ -77,8 +77,26 @@ test-all: check
 verify-live proto="bbb4":
     ./docker/verify-live.sh {{proto}}
 
-# Build release binaries and atomically install to ~/.local/bin/conflux and ~/.local/bin/conflux-cli
+# Build optimized local binaries (`release-fast`, no ThinLTO) and atomically install to ~/.local/bin
 install:
+    cargo build --profile release-fast -p conflux-ui -p conflux-cli
+    mkdir -p ~/.local/bin
+    cp target/release-fast/conflux ~/.local/bin/conflux.new
+    mv -f ~/.local/bin/conflux.new ~/.local/bin/conflux
+    cp target/release-fast/conflux-cli ~/.local/bin/conflux-cli.new
+    mv -f ~/.local/bin/conflux-cli.new ~/.local/bin/conflux-cli
+    ls -lh ~/.local/bin/conflux ~/.local/bin/conflux-cli
+
+# Fast UI-only optimized local install (`release-fast`)
+install-ui:
+    cargo build --profile release-fast -p conflux-ui
+    mkdir -p ~/.local/bin
+    cp target/release-fast/conflux ~/.local/bin/conflux.new
+    mv -f ~/.local/bin/conflux.new ~/.local/bin/conflux
+    ls -lh ~/.local/bin/conflux
+
+# Full ThinLTO release build & atomic install
+install-release:
     cargo build --release -p conflux-ui -p conflux-cli
     mkdir -p ~/.local/bin
     cp target/release/conflux ~/.local/bin/conflux.new

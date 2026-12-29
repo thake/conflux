@@ -84,7 +84,11 @@ semicolon_if_nothing_returned = "warn"
 rest_pat_in_fully_bound_structs = "warn"
 
 # Keep real-time ML inference (DeepFilterNet3, RNNoise, MediaPipe segmentation) fast even in debug/test builds,
+# use line-tables-only debug info for workspace crates (full panic backtraces at a fraction of DWARF cost),
 # and strip heavy DWARF debug info from third-party dependencies so incremental linking stays fast.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 debug = false
 
@@ -103,3 +107,11 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 strip = "symbols"
+
+# Fast incremental optimized build for local `make install` / live testing (~10x-30x faster
+# than ThinLTO `[profile.release]` while preserving `-O3` runtime performance).
+[profile.release-fast]
+inherits = "release"
+lto = "off"
+incremental = true
+codegen-units = 256
