@@ -70,6 +70,11 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 if p.hand_raised {
                     m.raised_hands.insert(p.id.clone());
                 }
+                if p.audio_muted {
+                    m.muted_participants.insert(p.id.clone());
+                } else {
+                    m.muted_participants.remove(&p.id);
+                }
                 if let Some(ref em) = p.reaction_emoji {
                     m.set_active_reaction(&p.id, &p.display_name, em, true);
                 }
@@ -310,13 +315,18 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     unread,
                 );
             }
-            let (newly_raised_hand, hand_changed, reaction_changed) = {
+            let (newly_raised_hand, hand_changed, muted_changed, reaction_changed) = {
                 let mut m = media.borrow_mut();
                 let (nr, hc) = if p.hand_raised {
                     let ins = m.raised_hands.insert(p.id.clone());
                     (ins, ins)
                 } else {
                     (false, m.raised_hands.remove(&p.id))
+                };
+                let mc = if p.audio_muted {
+                    m.muted_participants.insert(p.id.clone())
+                } else {
+                    m.muted_participants.remove(&p.id)
                 };
                 let rc = match p.reaction_emoji.as_deref().map(str::trim) {
                     Some(em) if !em.is_empty() && !em.eq_ignore_ascii_case("none") => {
@@ -329,11 +339,12 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     }
                     _ => m.clear_roster_reaction_if_present(&p.id),
                 };
-                (nr, hc, rc)
+                (nr, hc, mc, rc)
             };
             if roster_changed
                 || speaker_cleared
                 || (hand_changed && !is_self)
+                || (muted_changed && !is_self)
                 || (reaction_changed && !is_self)
             {
                 rebuild_stage(
@@ -400,6 +411,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 m.roster_participants.retain(|(pid, _)| pid != &id);
                 m.participant_meta.remove(&id);
                 m.raised_hands.remove(&id);
+                m.muted_participants.remove(&id);
                 m.clear_active_reaction(&id, name.as_deref().unwrap_or(""));
                 if let Some(ref departing) = name
                     && m.active_speaker_name

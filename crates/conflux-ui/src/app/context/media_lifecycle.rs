@@ -60,6 +60,7 @@ impl AppContext {
             m.stage_page = 0;
             m.last_viewport_reports.clear();
             m.raised_hands.clear();
+            m.muted_participants.clear();
             m.active_reactions.clear();
             m.video = None;
             m.prejoin_video = None;
@@ -387,15 +388,61 @@ impl AppContext {
             }
             ShareStartAction::MoveFullWindowToOtherMonitor => {
                 if let Some(target_mon) = probe.non_shared_monitor {
-                    // On Wayland, `fullscreen_on_monitor` is the compositor-sanctioned way to move
-                    // Conflux onto the non-shared monitor; avoid `window.present()` afterward so
-                    // we do not steal focus back from the shared application on the first monitor.
-                    // Mark `auto_fullscreened_for_share` so `fullscreen_check` keeps the sidebar
-                    // intact and stopping share cleanly restores windowed mode.
-                    if !self.window.is_fullscreen() {
+                    // Wayland (`xdg-shell`) only accepts a target monitor via
+                    // `fullscreen_on_monitor`. Briefly unmapping the toplevel (while holding the
+                    // GApplication so GTK does not quit) resets Mutter's old monitor-1
+                    // `saved_rect`, so the freshly mapped toplevel anchors natively on
+                    // `target_mon` and transitions cleanly from fullscreen into **maximized**
+                    // (keeping titlebar & desktop top panel visible, NOT stuck in fullscreen).
+                    // Avoid `window.present()` so focus stays on the shared application.
+                    let was_user_fs = self.window.is_fullscreen();
+                    if !was_user_fs {
                         self.media.borrow_mut().auto_fullscreened_for_share = true;
                     }
-                    self.window.fullscreen_on_monitor(&target_mon);
+                    let hold = self.app.hold();
+                    let win_w = self.window.downgrade();
+                    let media_w = Rc::downgrade(&self.media);
+                    self.window.set_visible(false);
+                    glib::idle_add_local_once(move || {
+                        let Some(win) = win_w.upgrade() else {
+                            drop(hold);
+                            return;
+                        };
+                        win.fullscreen_on_monitor(&target_mon);
+                        if !was_user_fs {
+                            win.maximize();
+                        }
+                        win.set_visible(true);
+                        drop(hold);
+                        if !was_user_fs {
+                            let win_unfs = win.downgrade();
+                            let media_unfs = media_w.clone();
+                            glib::timeout_add_local_once(
+                                std::time::Duration::from_millis(180),
+                                move || {
+                                    if let Some(w) = win_unfs.upgrade() {
+                                        w.maximize();
+                                        w.unfullscreen();
+                                        let win_chk = w.downgrade();
+                                        glib::timeout_add_local_once(
+                                            std::time::Duration::from_millis(120),
+                                            move || {
+                                                if let Some(w2) = win_chk.upgrade()
+                                                    && !w2.is_maximized()
+                                                    && !w2.is_fullscreen()
+                                                {
+                                                    w2.maximize();
+                                                }
+                                            },
+                                        );
+                                    }
+                                    if let Some(m) = media_unfs.upgrade() {
+                                        m.borrow_mut().auto_fullscreened_for_share = false;
+                                    }
+                                },
+                            );
+                        }
+                    });
                 }
             }
             ShareStartAction::KeepFullWindow => {

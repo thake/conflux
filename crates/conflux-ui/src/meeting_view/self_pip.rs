@@ -1,9 +1,13 @@
 use crate::i18n::tr;
+use crate::state::MediaState;
+use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{
     Box as GtkBox, Button, CheckButton, ContentFit, EventControllerMotion, Label, Orientation,
     Overflow, Overlay, Picture, ScrolledWindow,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub(crate) struct SelfPipWidgets {
     pub(crate) picture: Picture,
@@ -11,6 +15,7 @@ pub(crate) struct SelfPipWidgets {
     pub(crate) clamp: ScrolledWindow,
     pub(crate) hand_badge: Label,
     pub(crate) reaction_badge: Label,
+    pub(crate) mute_badge: gtk4::Image,
 }
 
 pub(crate) fn build_self_pip(
@@ -35,14 +40,23 @@ pub(crate) fn build_self_pip(
         .child(&picture)
         .build();
     clamp.set_cursor_from_name(Some("grab"));
-    let pill = Label::builder()
-        .label("You")
+    let mute_badge = gtk4::Image::builder()
+        .icon_name("microphone-disabled-symbolic")
+        .pixel_size(13)
+        .visible(true)
+        .css_classes(["tile-mute-icon"])
+        .build();
+    let pill = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(5)
         .halign(gtk4::Align::Start)
         .valign(gtk4::Align::End)
         .margin_start(4)
         .margin_bottom(4)
         .css_classes(["name-pill"])
         .build();
+    pill.append(&mute_badge);
+    pill.append(&Label::new(Some("You")));
     let size_btn = Button::builder()
         .icon_name("view-fullscreen-symbolic")
         .tooltip_text(tr("pip.enlarge_tooltip"))
@@ -167,5 +181,198 @@ pub(crate) fn build_self_pip(
         clamp,
         hand_badge,
         reaction_badge,
+        mute_badge,
+    }
+}
+
+/// Extracts the live local camera `gdk::Paintable` attached to the floating self-view PiP.
+pub(crate) fn local_preview_paintable(local_preview_frame: &Overlay) -> Option<gdk::Paintable> {
+    local_preview_frame
+        .child()
+        .and_downcast::<ScrolledWindow>()
+        .and_then(|sw| sw.child())
+        .and_downcast::<Picture>()
+        .and_then(|pic| pic.paintable())
+}
+
+/// Builds a full-fledged stage tile for the local user's camera when **Enlarge Self-View** is
+/// active, docking it into the Gallery grid or filmstrip so it never floats over remote video.
+pub(crate) fn build_docked_self_tile(
+    paintable: &gdk::Paintable,
+    strip_size: Option<(i32, i32)>,
+    media: &Rc<RefCell<MediaState>>,
+) -> Overlay {
+    let (enlarge_w, hide_w, hand_src, rx_src, mute_src, speaking) = {
+        let m = media.borrow();
+        (
+            m.self_enlarge_check.clone(),
+            m.self_hide_check.clone(),
+            m.self_hand_badge.as_ref().and_then(|w| w.upgrade()),
+            m.self_reaction_badge.as_ref().and_then(|w| w.upgrade()),
+            m.self_mute_badge.as_ref().and_then(|w| w.upgrade()),
+            m.self_speaking_active,
+        )
+    };
+    let pic = Picture::builder()
+        .paintable(paintable)
+        .hexpand(true)
+        .vexpand(true)
+        .can_shrink(true)
+        .content_fit(ContentFit::Cover)
+        .build();
+    let pill_margin = if strip_size.is_some() { 4 } else { 6 };
+    let mute_icon = gtk4::Image::builder()
+        .icon_name("microphone-disabled-symbolic")
+        .pixel_size(13)
+        .visible(false)
+        .css_classes(["tile-mute-icon"])
+        .build();
+    if let Some(src) = mute_src {
+        src.bind_property("visible", &mute_icon, "visible")
+            .sync_create()
+            .build();
+    }
+    let pill = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(5)
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::End)
+        .margin_start(pill_margin)
+        .margin_bottom(pill_margin)
+        .css_classes(["name-pill"])
+        .build();
+    pill.append(&mute_icon);
+    pill.append(&Label::new(Some("You")));
+    let badges = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(4)
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::Start)
+        .margin_start(pill_margin)
+        .margin_top(pill_margin)
+        .build();
+    let hand_badge = Label::builder()
+        .label("✋")
+        .visible(false)
+        .css_classes(["hand-badge"])
+        .build();
+    let reaction_badge = Label::builder()
+        .label("")
+        .visible(false)
+        .css_classes(["reaction-badge"])
+        .build();
+    if let Some(src) = hand_src {
+        src.bind_property("visible", &hand_badge, "visible")
+            .sync_create()
+            .build();
+    }
+    if let Some(src) = rx_src {
+        src.bind_property("visible", &reaction_badge, "visible")
+            .sync_create()
+            .build();
+        src.bind_property("label", &reaction_badge, "label")
+            .sync_create()
+            .build();
+    }
+    badges.append(&hand_badge);
+    badges.append(&reaction_badge);
+
+    let shrink_btn = Button::builder()
+        .icon_name("view-restore-symbolic")
+        .tooltip_text(tr("pip.shrink_tooltip"))
+        .focus_on_click(false)
+        .css_classes(["pip-close-btn"])
+        .build();
+    let hide_btn = Button::builder()
+        .icon_name("window-close-symbolic")
+        .tooltip_text("Hide self-view")
+        .focus_on_click(false)
+        .css_classes(["pip-close-btn"])
+        .build();
+    let actions = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(4)
+        .halign(gtk4::Align::End)
+        .valign(gtk4::Align::Start)
+        .margin_end(pill_margin)
+        .margin_top(pill_margin)
+        .visible(false)
+        .build();
+    actions.append(&shrink_btn);
+    actions.append(&hide_btn);
+
+    let mut classes = vec!["video-tile"];
+    if speaking {
+        classes.push("video-tile-speaking");
+    }
+    let card = Overlay::builder()
+        .name("self-docked-tile")
+        .hexpand(strip_size.is_none())
+        .vexpand(strip_size.is_none())
+        .overflow(Overflow::Hidden)
+        .css_classes(classes)
+        .build();
+    if let Some((w, h)) = strip_size {
+        card.set_width_request(w);
+        card.set_height_request(h);
+    }
+    card.set_child(Some(&pic));
+    card.add_overlay(&pill);
+    card.set_measure_overlay(&pill, false);
+    card.add_overlay(&badges);
+    card.set_measure_overlay(&badges, false);
+    card.add_overlay(&actions);
+    card.set_measure_overlay(&actions, false);
+
+    {
+        let motion = EventControllerMotion::new();
+        let act_in = actions.clone();
+        motion.connect_enter(move |_, _, _| act_in.set_visible(true));
+        let act_out = actions.clone();
+        motion.connect_leave(move |_| act_out.set_visible(false));
+        card.add_controller(motion);
+    }
+    {
+        let en_c = enlarge_w.clone();
+        shrink_btn.connect_clicked(move |_| {
+            if let Some(cb) = en_c.as_ref().and_then(|w| w.upgrade()) {
+                cb.set_active(false);
+            }
+        });
+        let hi_c = hide_w.clone();
+        hide_btn.connect_clicked(move |_| {
+            if let Some(cb) = hi_c.as_ref().and_then(|w| w.upgrade()) {
+                cb.set_active(true);
+            }
+        });
+        let dbl = gtk4::GestureClick::new();
+        let en_d = enlarge_w;
+        dbl.connect_released(move |g, n_press, _, _| {
+            if n_press == 2
+                && let Some(cb) = en_d.as_ref().and_then(|w| w.upgrade())
+            {
+                g.set_state(gtk4::EventSequenceState::Claimed);
+                cb.set_active(false);
+            }
+        });
+        card.add_controller(dbl);
+    }
+    media.borrow_mut().docked_self_tile = Some(card.downgrade());
+    card
+}
+
+/// Syncs the live speaking border on the docked self-view tile (if currently mounted in stage).
+pub(crate) fn set_docked_self_speaking(media: &Rc<RefCell<MediaState>>, speaking: bool) {
+    let tile = {
+        let mut m = media.borrow_mut();
+        m.self_speaking_active = speaking;
+        m.docked_self_tile.as_ref().and_then(|w| w.upgrade())
+    };
+    if let Some(card) = tile {
+        if speaking {
+            card.add_css_class("video-tile-speaking");
+        } else {
+            card.remove_css_class("video-tile-speaking");
+        }
     }
 }

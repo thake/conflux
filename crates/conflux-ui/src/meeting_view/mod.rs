@@ -10,6 +10,9 @@ use gtk4::{
 mod drawer;
 mod self_pip;
 pub(crate) use drawer::configure_unlimited_duration_spin;
+pub(crate) use self_pip::{
+    build_docked_self_tile, local_preview_paintable, set_docked_self_speaking,
+};
 
 pub(crate) struct MeetingView {
     pub(crate) root: GtkBox,
@@ -20,6 +23,7 @@ pub(crate) struct MeetingView {
     pub(crate) local_preview_frame: Overlay,
     pub(crate) local_preview_hand_badge: Label,
     pub(crate) local_preview_reaction_badge: Label,
+    pub(crate) local_preview_mute_badge: gtk4::Image,
     pub(crate) fullscreen_overlay_btn: Button,
     pub(crate) diagnostics_hud: GtkBox,
     pub(crate) diagnostics_hud_body: Label,
@@ -143,6 +147,7 @@ impl MeetingView {
         let local_preview_frame = self_pip.frame;
         let local_preview_hand_badge = self_pip.hand_badge;
         let local_preview_reaction_badge = self_pip.reaction_badge;
+        let local_preview_mute_badge = self_pip.mute_badge;
 
         // Return to Lobby button (placed inside the bottom floating control dock so it never covers video)
         let breakout_active_banner = GtkBox::builder()
@@ -763,6 +768,7 @@ impl MeetingView {
             local_preview_frame,
             local_preview_hand_badge,
             local_preview_reaction_badge,
+            local_preview_mute_badge,
             fullscreen_overlay_btn,
             diagnostics_hud,
             diagnostics_hud_body,

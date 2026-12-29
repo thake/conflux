@@ -220,7 +220,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                         if let Some(sink) = vtx.preview_sink_element() {
                             let paintable = sink.property::<gdk::Paintable>("paintable");
                             local_preview_picture.set_paintable(Some(&paintable));
-                            local_preview_frame.set_visible(!m.hide_self_view);
+                            local_preview_frame.set_visible(m.should_show_floating_self_pip());
                         }
                         m.webrtc_video_tx = Some(vtx);
                         if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
@@ -324,7 +324,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                         if let Some(sink) = tx.preview_sink_element() {
                             let paintable = sink.property::<gdk::Paintable>("paintable");
                             local_preview_picture.set_paintable(Some(&paintable));
-                            local_preview_frame.set_visible(!m.hide_self_view);
+                            local_preview_frame.set_visible(m.should_show_floating_self_pip());
                         }
                         if let Some(ref q) = m.srtp_video_quality {
                             tx.set_quality_controller(Arc::clone(q));
@@ -390,7 +390,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                         local_preview_picture.set_paintable(None::<&gdk::Paintable>);
                         local_preview_frame.set_visible(false);
                     } else {
-                        local_preview_frame.set_visible(!m.hide_self_view);
+                        local_preview_frame.set_visible(m.should_show_floating_self_pip());
                         m.video = Some(vp);
                         set_dock_btn_state(
                             &cam_btn_clone,

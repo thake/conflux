@@ -183,6 +183,13 @@ pub(crate) struct MediaState {
     pub(crate) stage_page: usize,
     pub(crate) pinned_ssrcs: Vec<u32>,
     pub(crate) hide_self_view: bool,
+    pub(crate) self_enlarge_check: Option<gtk4::glib::WeakRef<gtk4::CheckButton>>,
+    pub(crate) self_hide_check: Option<gtk4::glib::WeakRef<gtk4::CheckButton>>,
+    pub(crate) self_hand_badge: Option<gtk4::glib::WeakRef<gtk4::Label>>,
+    pub(crate) self_reaction_badge: Option<gtk4::glib::WeakRef<gtk4::Label>>,
+    pub(crate) self_mute_badge: Option<gtk4::glib::WeakRef<gtk4::Image>>,
+    pub(crate) docked_self_tile: Option<gtk4::glib::WeakRef<gtk4::Overlay>>,
+    pub(crate) self_speaking_active: bool,
     pub(crate) hide_non_video: bool,
     pub(crate) hide_whiteboard: bool,
     pub(crate) screen_popped_out: bool,
@@ -237,6 +244,7 @@ pub(crate) struct MediaState {
     pub(crate) ptt_active: bool,
     pub(crate) typing_users: HashMap<String, std::time::Instant>,
     pub(crate) raised_hands: std::collections::HashSet<String>,
+    pub(crate) muted_participants: std::collections::HashSet<String>,
     /// Active participant reaction badges displayed in the top-left corner of video/avatar tiles.
     /// Keyed by participant ID (or `"name:<lowercased>"` fallback); value is `(display_name, emoji,
     /// expires_at, from_roster)`.
@@ -386,6 +394,13 @@ impl MediaState {
             stage_page: 0,
             pinned_ssrcs: Vec::new(),
             hide_self_view: false,
+            self_enlarge_check: None,
+            self_hide_check: None,
+            self_hand_badge: None,
+            self_reaction_badge: None,
+            self_mute_badge: None,
+            docked_self_tile: None,
+            self_speaking_active: false,
             hide_non_video: false,
             hide_whiteboard: false,
             screen_popped_out: false,
@@ -434,6 +449,7 @@ impl MediaState {
             ptt_active: false,
             typing_users: HashMap::new(),
             raised_hands: std::collections::HashSet::new(),
+            muted_participants: std::collections::HashSet::new(),
             active_reactions: HashMap::new(),
             last_typing_sent: None,
             last_media_detail: "Not connected".into(),
@@ -604,6 +620,18 @@ impl MediaState {
     }
 
     /// Stops any active desktop / system audio capture pipeline and flushes the mixer.
+    pub(crate) fn should_dock_self_view(&self, has_paintable: bool) -> bool {
+        has_paintable
+            && !self.hide_self_view
+            && self.settings.enlarge_self_view
+            && self.layout_mode != LayoutMode::Focus
+    }
+
+    pub(crate) fn should_show_floating_self_pip(&self) -> bool {
+        !self.hide_self_view
+            && !(self.settings.enlarge_self_view && self.layout_mode != LayoutMode::Focus)
+    }
+
     pub(crate) fn stop_screen_audio(&mut self) {
         let was_active = self.screen_audio_active;
         self.webrtc_screen_audio_tx = None;
@@ -747,6 +775,20 @@ impl MediaState {
     pub(crate) fn raised_hand_display_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         for id in &self.raised_hands {
+            if let Some((name, _, _)) = self.participant_meta.get(id) {
+                names.push(name.clone());
+            } else if let Some((_, name)) =
+                self.roster_participants.iter().find(|(pid, _)| pid == id)
+            {
+                names.push(name.clone());
+            }
+        }
+        names
+    }
+
+    pub(crate) fn muted_display_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for id in &self.muted_participants {
             if let Some((name, _, _)) = self.participant_meta.get(id) {
                 names.push(name.clone());
             } else if let Some((_, name)) =

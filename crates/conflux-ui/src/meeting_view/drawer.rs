@@ -368,16 +368,12 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .selection_mode(gtk4::SelectionMode::None)
         .css_classes(["chat-list"])
         .build();
-    let breakout_names_scroll = ScrolledWindow::builder()
-        .max_content_height(160)
-        .propagate_natural_height(true)
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .child(&breakout_names_list)
-        .build();
+    // Embed `breakout_names_list` directly inside the outer `breakouts_scroll` (no tiny 160px
+    // nested scroll cap) so Room Names get full priority and space ahead of attendee assignment.
     let breakout_names_expander = gtk4::Expander::builder()
         .label(tr("breakouts.room_names_heading"))
         .expanded(false)
-        .child(&breakout_names_scroll)
+        .child(&breakout_names_list)
         .build();
     breakout_names_box.append(&breakout_names_expander);
 

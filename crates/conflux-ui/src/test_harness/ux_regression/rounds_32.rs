@@ -17,6 +17,16 @@ fn find_first_menu_button_with_icon(root: &gtk4::Widget, icon: &str) -> Option<g
     None
 }
 
+fn count_widgets_with_css_class(root: &gtk4::Widget, class: &str) -> usize {
+    let mut n = usize::from(root.has_css_class(class) && root.get_visible());
+    let mut c = root.first_child();
+    while let Some(child) = c {
+        n += count_widgets_with_css_class(&child, class);
+        c = child.next_sibling();
+    }
+    n
+}
+
 fn collect_buttons(root: &gtk4::Widget, out: &mut Vec<gtk4::Button>) {
     if let Ok(b) = root.clone().downcast::<gtk4::Button>() {
         out.push(b);
@@ -299,6 +309,12 @@ pub(super) async fn run_rounds_32(
         let sb_w = h.sidebar.width();
         let create_w = h.breakout_create_btn.width();
         let assign_h = h.breakout_assign_list.height();
+        // Expanding Room Names with default 15 rooms must NOT be capped at the old 160px height.
+        h.breakout_names_expander.set_expanded(true);
+        glib::timeout_future(std::time::Duration::from_millis(90)).await;
+        tick().await;
+        let names_h = h.breakout_names_list.height();
+        h.breakout_names_expander.set_expanded(false);
 
         if default_dur_val != 0
             || default_dur_txt != expected_unlimited
@@ -309,9 +325,10 @@ pub(super) async fn run_rounds_32(
             || create_w <= 0
             || create_w > sb_w
             || assign_h < 200
+            || names_h < 350
         {
             failures.push(format!(
-                "R32.3: Breakouts creation panel/Unlimited failed (dur_val={default_dur_val}, dur_txt={default_dur_txt:?}, expected={expected_unlimited:?}, setup={setup_vis}, dur={dur_vis}, create={create_vis}, sb_w={sb_w}, create_w={create_w}, assign_h={assign_h})"
+                "R32.3: Breakouts creation panel/Unlimited failed (dur_val={default_dur_val}, dur_txt={default_dur_txt:?}, expected={expected_unlimited:?}, setup={setup_vis}, dur={dur_vis}, create={create_vis}, sb_w={sb_w}, create_w={create_w}, assign_h={assign_h}, names_h={names_h})"
             ));
         }
         h.leave_btn.emit_clicked();
@@ -338,26 +355,53 @@ pub(super) async fn run_rounds_32(
             .await;
         tick().await;
 
-        // Enlarge Self-View toggle: 184x104 -> 368x207 -> 184x104
+        // Enlarge Self-View: docks as an in-grid / in-strip tile (hiding floating PiP so no
+        // remote participant is covered) in Gallery & StripLeft, falls back to 368x207 floating
+        // PiP in Focus mode, and shrinks back to 184x104 floating PiP when toggled off.
+        let demo_tex =
+            crate::snapshot_demo::make_demo_video_texture(320, 180, [40, 60, 90], [180, 200, 220]);
+        h.local_preview_picture.set_paintable(Some(&demo_tex));
+        h.gallery_mode_btn.set_active(true);
         h.enlarge_self_check.set_active(false);
         tick().await;
         let small_req = (
             h.local_preview_frame.width_request(),
             h.local_preview_frame.height_request(),
         );
+        let floating_shown_small = h.local_preview_frame.get_visible();
         h.enlarge_self_check.set_active(true);
+        tick().await;
+        let docked_in_gallery = h
+            .media
+            .borrow()
+            .docked_self_tile
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .is_some()
+            && !h.local_preview_frame.get_visible();
+        h.strip_left_btn.set_active(true);
+        tick().await;
+        let is_strip_left = h.media.borrow().layout_mode == LayoutMode::StripLeft;
+        let docked_in_strip_left = h
+            .media
+            .borrow()
+            .docked_self_tile
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .is_some()
+            && !h.local_preview_frame.get_visible();
+        h.focus_mode_btn.set_active(true);
         tick().await;
         let big_req = (
             h.local_preview_frame.width_request(),
             h.local_preview_frame.height_request(),
         );
+        let floating_fallback_in_focus = h.local_preview_frame.get_visible();
         h.enlarge_self_check.set_active(false);
-        tick().await;
-
-        // StripLeft mode activation + protected screenshare pin eviction
         h.strip_left_btn.set_active(true);
+        h.local_preview_picture
+            .set_paintable(None::<&gtk4::gdk::Paintable>);
         tick().await;
-        let is_strip_left = h.media.borrow().layout_mode == LayoutMode::StripLeft;
         let screen_stays_pinned = {
             const SS_SSRC: u32 = 0x5353_0001;
             let mut m = h.media.borrow_mut();
@@ -401,6 +445,44 @@ pub(super) async fn run_rounds_32(
         h.media.borrow_mut().remote_tiles.clear();
         h.media.borrow_mut().pinned_ssrcs.clear();
 
+        // Inline red crossed-mic mute badge on remote tiles: shown when muted, hidden when unmuted.
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::ParticipantJoined(
+                conflux_core::ConferenceParticipant {
+                    id: "u-mute-test".into(),
+                    display_name: "Muted Alice".into(),
+                    role: conflux_core::ConferenceRole::Attendee,
+                    in_lobby: false,
+                    audio_muted: true,
+                    video_active: false,
+                    screen_sharing: false,
+                    hand_raised: false,
+                    reaction_emoji: None,
+                },
+            )))
+            .await;
+        tick().await;
+        let mute_badge_shown =
+            count_widgets_with_css_class(h.stage_container.upcast_ref(), "tile-mute-icon") >= 1;
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::ParticipantUpdated(
+                conflux_core::ConferenceParticipant {
+                    id: "u-mute-test".into(),
+                    display_name: "Muted Alice".into(),
+                    role: conflux_core::ConferenceRole::Attendee,
+                    in_lobby: false,
+                    audio_muted: false,
+                    video_active: false,
+                    screen_sharing: false,
+                    hand_raised: false,
+                    reaction_emoji: None,
+                },
+            )))
+            .await;
+        tick().await;
+        let mute_badge_cleared =
+            count_widgets_with_css_class(h.stage_container.upcast_ref(), "tile-mute-icon") == 0;
+
         // Red Stop Share button (DockStyle::Danger + localized dock.stop_share -> dock.share)
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::channel(8);
         h.media.borrow_mut().webrtc_cmd_tx = Some(cmd_tx);
@@ -420,16 +502,22 @@ pub(super) async fn run_rounds_32(
                 .is_some_and(|s| s.as_str() == tr("dock.share"));
 
         if small_req != (184, 104)
+            || !floating_shown_small
+            || !docked_in_gallery
+            || !docked_in_strip_left
             || big_req != (368, 207)
+            || !floating_fallback_in_focus
             || !is_strip_left
             || !screen_stays_pinned
             || !named_ss_preserved
+            || !mute_badge_shown
+            || !mute_badge_cleared
             || !stop_is_red
             || stop_tip != tr("dock.stop_share")
             || !reset_ok
         {
             failures.push(format!(
-                "R32.4: Enlarge/StripLeft/Red Stop Share failed (small={small_req:?}, big={big_req:?}, strip_left={is_strip_left}, screen_stays_pinned={screen_stays_pinned}, named_ss_preserved={named_ss_preserved}, stop_red={stop_is_red}, stop_tip={stop_tip:?}, reset_ok={reset_ok})"
+                "R32.4: Enlarge/StripLeft/Mute/Red Stop Share failed (small={small_req:?}, fl_small={floating_shown_small}, docked_gal={docked_in_gallery}, docked_sl={docked_in_strip_left}, big={big_req:?}, fl_focus={floating_fallback_in_focus}, strip_left={is_strip_left}, screen_stays_pinned={screen_stays_pinned}, named_ss_preserved={named_ss_preserved}, mute_shown={mute_badge_shown}, mute_cleared={mute_badge_cleared}, stop_red={stop_is_red}, stop_tip={stop_tip:?}, reset_ok={reset_ok})"
             ));
         }
         h.leave_btn.emit_clicked();

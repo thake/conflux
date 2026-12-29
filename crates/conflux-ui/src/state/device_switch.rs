@@ -172,7 +172,7 @@ pub(crate) fn hot_switch_camera_device(
                 if let Some(sink) = vtx.preview_sink_element() {
                     let paintable = sink.property::<gdk::Paintable>("paintable");
                     local_preview_picture.set_paintable(Some(&paintable));
-                    local_preview_frame.set_visible(!m.hide_self_view);
+                    local_preview_frame.set_visible(m.should_show_floating_self_pip());
                 }
                 info!(camera = ?m.selected_camera, "Hot-switched live WebRTC webcam mid-call");
                 m.webrtc_video_tx = Some(vtx);
@@ -222,7 +222,7 @@ pub(crate) fn hot_switch_camera_device(
             if let Some(sink) = tx.preview_sink_element() {
                 let paintable = sink.property::<gdk::Paintable>("paintable");
                 local_preview_picture.set_paintable(Some(&paintable));
-                local_preview_frame.set_visible(!m.hide_self_view);
+                local_preview_frame.set_visible(m.should_show_floating_self_pip());
             }
             if let Some(ref q) = m.srtp_video_quality {
                 tx.set_quality_controller(std::sync::Arc::clone(q));

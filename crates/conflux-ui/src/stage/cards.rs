@@ -157,6 +157,7 @@ pub(crate) fn make_status_badges(
 pub(super) fn make_compact_audio_chip(
     name: &str,
     is_speaking: bool,
+    is_muted: bool,
     hand_raised: bool,
     reaction_emoji: Option<&str>,
 ) -> GtkBox {
@@ -183,6 +184,15 @@ pub(super) fn make_compact_audio_chip(
         .css_classes(["audio-chip-name"])
         .build();
     chip.append(&avatar);
+    if is_muted {
+        chip.append(
+            &gtk4::Image::builder()
+                .icon_name("microphone-disabled-symbolic")
+                .pixel_size(13)
+                .css_classes(["tile-mute-icon"])
+                .build(),
+        );
+    }
     chip.append(&lbl);
     if hand_raised {
         chip.append(
@@ -206,6 +216,7 @@ pub(super) fn make_compact_audio_chip(
 pub(super) fn make_avatar_tile(
     name: &str,
     is_speaking: bool,
+    is_muted: bool,
     hand_raised: bool,
     reaction_emoji: Option<&str>,
 ) -> Overlay {
@@ -225,16 +236,7 @@ pub(super) fn make_avatar_tile(
         .build();
     center.append(&badge);
 
-    let pill = Label::builder()
-        .label(name)
-        .halign(gtk4::Align::Start)
-        .valign(gtk4::Align::End)
-        .margin_start(6)
-        .margin_bottom(6)
-        .ellipsize(gtk4::pango::EllipsizeMode::End)
-        .max_width_chars(24)
-        .css_classes(["name-pill"])
-        .build();
+    let pill = crate::stage::tile::make_name_pill(name, is_muted, 6, Some(24));
 
     let card = Overlay::builder()
         .hexpand(true)

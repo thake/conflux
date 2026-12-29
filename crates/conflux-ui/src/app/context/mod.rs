@@ -523,6 +523,7 @@ impl AppContext {
             m.breakout_active_name = None;
             m.breakout_active_deadline = None;
             m.raised_hands.clear();
+            m.muted_participants.clear();
             m.active_reactions.clear();
             m.participant_meta.clear();
             m.self_participant_id = None;

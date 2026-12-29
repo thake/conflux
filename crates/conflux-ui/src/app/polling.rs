@@ -118,6 +118,7 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
         let stack_vp = stack.clone();
         let pip_frame_sp = local_preview_frame.clone();
         let self_rx_badge_sp = ctx.meeting.local_preview_reaction_badge.clone();
+        let self_mute_badge_sp = ctx.meeting.local_preview_mute_badge.clone();
         let name_entry_sp = ctx.prejoin.name_entry.clone();
         let mic_btn_sp = mic_btn.clone();
         let mic_bar_sp = mic_level_bar.clone();
@@ -284,12 +285,17 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                     prejoin_mic_bar_sp.remove_css_class("mic-clipping");
                 }
             }
+            if self_mute_badge_sp.get_visible() != is_muted {
+                self_mute_badge_sp.set_visible(is_muted);
+            }
             let mut prev = was_speaking.borrow_mut();
             if *prev != speaking {
                 *prev = speaking;
-                set_self_pip_speaking(&pip_frame_sp, speaking && !is_muted);
+                let self_speaking = speaking && !is_muted;
+                set_self_pip_speaking(&pip_frame_sp, self_speaking);
+                crate::meeting_view::set_docked_self_speaking(&media_sp, self_speaking);
                 if !ptt_active {
-                    if speaking && !is_muted {
+                    if self_speaking {
                         mic_btn_sp.add_css_class("dock-btn-speaking");
                     } else {
                         mic_btn_sp.remove_css_class("dock-btn-speaking");
@@ -297,6 +303,8 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                 }
             } else if is_muted && !ptt_active && mic_btn_sp.has_css_class("dock-btn-speaking") {
                 mic_btn_sp.remove_css_class("dock-btn-speaking");
+                set_self_pip_speaking(&pip_frame_sp, false);
+                crate::meeting_view::set_docked_self_speaking(&media_sp, false);
             }
             glib::ControlFlow::Continue
         });

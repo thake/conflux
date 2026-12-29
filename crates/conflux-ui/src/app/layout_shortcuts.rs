@@ -182,14 +182,62 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
         });
     }
     {
+        let mut m = media.borrow_mut();
+        m.self_enlarge_check = Some(enlarge_self_check.downgrade());
+        m.self_hide_check = Some(hide_self_check.downgrade());
+        m.self_hand_badge = Some(ctx.meeting.local_preview_hand_badge.downgrade());
+        m.self_reaction_badge = Some(ctx.meeting.local_preview_reaction_badge.downgrade());
+        m.self_mute_badge = Some(ctx.meeting.local_preview_mute_badge.downgrade());
+    }
+    {
         let media = Rc::clone(&media);
+        let stage_c = stage_container.clone();
+        let vid_c = video_picture.clone();
+        let pip_c = local_preview_frame.clone();
+        let lb_c = layout_btn.clone();
         enlarge_self_check.connect_toggled(move |b| {
-            let mut m = media.borrow_mut();
-            m.settings.enlarge_self_view = b.is_active();
-            if m.persist_settings {
-                m.settings.save();
+            {
+                let mut m = media.borrow_mut();
+                m.settings.enlarge_self_view = b.is_active();
+                if m.persist_settings {
+                    m.settings.save();
+                }
             }
+            rebuild_stage(&stage_c, &vid_c, &pip_c, &media, &lb_c);
         });
+    }
+    {
+        // Rebuild the stage whenever the local camera paintable changes while Enlarge Self-View
+        // is docked (or was docked), so starting/stopping/hot-switching the webcam immediately
+        // mounts/removes the in-grid/in-strip self-view tile.
+        let media_p = Rc::clone(&media);
+        let stage_p = stage_container.downgrade();
+        let vid_p = video_picture.downgrade();
+        let pip_p = local_preview_frame.downgrade();
+        let lb_p = layout_btn.downgrade();
+        ctx.meeting
+            .local_preview_picture
+            .connect_notify_local(Some("paintable"), move |_, _| {
+                let (m_c, s_w, v_w, p_w, l_w) = (
+                    Rc::clone(&media_p),
+                    stage_p.clone(),
+                    vid_p.clone(),
+                    pip_p.clone(),
+                    lb_p.clone(),
+                );
+                glib::idle_add_local_once(move || {
+                    let needs_rebuild = {
+                        let m = m_c.borrow();
+                        m.settings.enlarge_self_view || m.docked_self_tile.is_some()
+                    };
+                    if needs_rebuild
+                        && let (Some(s), Some(v), Some(p), Some(l)) =
+                            (s_w.upgrade(), v_w.upgrade(), p_w.upgrade(), l_w.upgrade())
+                    {
+                        rebuild_stage(&s, &v, &p, &m_c, &l);
+                    }
+                });
+            });
     }
     crate::stage::wire_self_pip_drag(
         &ctx.meeting.local_preview_clamp,
@@ -200,18 +248,24 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
     {
         let media = Rc::clone(&media);
         let local_preview_frame = local_preview_frame.clone();
+        let stage_c = stage_container.clone();
+        let vid_c = video_picture.clone();
+        let lb_c = layout_btn.clone();
         hide_self_check.connect_toggled(move |b| {
             let hide = b.is_active();
-            let has_cam = {
+            let (has_cam, show_floating) = {
                 let mut m = media.borrow_mut();
                 m.hide_self_view = hide;
                 m.settings.hide_self_view = hide;
                 if m.persist_settings {
                     m.settings.save();
                 }
-                m.srtp_video_tx.is_some() || m.webrtc_video_tx.is_some() || m.video.is_some()
+                let has_cam =
+                    m.srtp_video_tx.is_some() || m.webrtc_video_tx.is_some() || m.video.is_some();
+                (has_cam, m.should_show_floating_self_pip())
             };
-            local_preview_frame.set_visible(!hide && has_cam);
+            local_preview_frame.set_visible(has_cam && show_floating);
+            rebuild_stage(&stage_c, &vid_c, &local_preview_frame, &media, &lb_c);
         });
     }
     {

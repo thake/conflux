@@ -1,9 +1,6 @@
 use crate::state::{LayoutMode, MediaState, RemoteTileData};
 use gtk4::prelude::*;
-use gtk4::{
-    Box as GtkBox, ContentFit, EventControllerMotion, GestureClick, Grid, Label, MenuButton,
-    Orientation, Overflow, Overlay, Picture, ScrolledWindow,
-};
+use gtk4::{Box as GtkBox, Label, MenuButton, Orientation, Overlay, Picture, ScrolledWindow};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -11,6 +8,7 @@ mod cards;
 mod layout;
 mod paging;
 mod strip_resize;
+mod tile;
 mod viewport;
 
 pub(crate) use cards::{
@@ -27,6 +25,7 @@ use paging::{
     horizontal_strip_tile_size, page_range, vertical_strip_tile_size,
 };
 pub(crate) use strip_resize::is_pointer_button_held;
+use tile::{build_remote_video_tile, build_uniform_grid, empty_placeholder};
 pub(crate) use viewport::sync_remote_video_viewports;
 
 pub(crate) fn rebuild_stage(
@@ -37,6 +36,7 @@ pub(crate) fn rebuild_stage(
     layout_btn: &MenuButton,
 ) {
     media.borrow_mut().strip_drag_pending = false;
+    let self_paintable = crate::meeting_view::local_preview_paintable(local_preview_frame);
     let (
         mode,
         pinned,
@@ -46,6 +46,7 @@ pub(crate) fn rebuild_stage(
         audio_only_names,
         active_speaker,
         raised_names,
+        muted_names,
         active_reactions,
         stage_page,
         popout_open,
@@ -53,8 +54,12 @@ pub(crate) fn rebuild_stage(
         horizontal_strip_h,
         right_strip_w,
         pip_corner,
+        hide_self_view,
+        dock_self,
     ) = {
-        let m = media.borrow();
+        let mut m = media.borrow_mut();
+        m.docked_self_tile = None;
+        let dock_self = m.should_dock_self_view(self_paintable.is_some());
         let rdp_inline = m.rdp_active
             && m.popout_window.is_none()
             && !(m.stage_is_whiteboard && m.hide_whiteboard);
@@ -72,6 +77,7 @@ pub(crate) fn rebuild_stage(
                 .collect()
         };
         let raised_names = m.raised_hand_display_names();
+        let muted_names = m.muted_display_names();
         let active_reactions = m.active_reaction_map();
         (
             m.layout_mode,
@@ -82,6 +88,7 @@ pub(crate) fn rebuild_stage(
             audio_only,
             m.active_speaker_name.clone(),
             raised_names,
+            muted_names,
             active_reactions,
             m.stage_page,
             m.popout_window.is_some(),
@@ -89,8 +96,15 @@ pub(crate) fn rebuild_stage(
             m.horizontal_strip_height,
             m.right_strip_width,
             m.settings.self_pip_corner_override(),
+            m.hide_self_view,
+            dock_self,
         )
     };
+    if dock_self {
+        local_preview_frame.set_visible(false);
+    } else if self_paintable.is_some() {
+        local_preview_frame.set_visible(!hide_self_view);
+    }
     let is_speaking_name = |name: &str| -> bool {
         active_speaker
             .as_deref()
@@ -98,6 +112,8 @@ pub(crate) fn rebuild_stage(
     };
     let is_hand_raised_name =
         |name: &str| -> bool { raised_names.iter().any(|n| n.eq_ignore_ascii_case(name)) };
+    let is_muted_name =
+        |name: &str| -> bool { muted_names.iter().any(|n| n.eq_ignore_ascii_case(name)) };
     let reaction_for_name = |name: &str| -> Option<&str> {
         active_reactions
             .get(&name.trim().to_ascii_lowercase())
@@ -192,117 +208,21 @@ pub(crate) fn rebuild_stage(
 
     let make_tile =
         |t: &RemoteTileData, is_pinned: bool, strip_size: Option<(i32, i32)>| -> Overlay {
-            let is_speaking = is_speaking_name(&t.label);
-            let pic = Picture::builder()
-                .paintable(&t.paintable)
-                .hexpand(true)
-                .vexpand(true)
-                .can_shrink(true)
-                .content_fit(ContentFit::Contain)
-                .build();
-            let pill_margin = if strip_size.is_some() { 4 } else { 6 };
-            let pill = Label::builder()
-                .label(&t.label)
-                .halign(gtk4::Align::Start)
-                .valign(gtk4::Align::End)
-                .margin_start(pill_margin)
-                .margin_bottom(pill_margin)
-                .css_classes(["name-pill"])
-                .build();
-            let pin_badge = Label::builder()
-                .label(if is_pinned { "Pinned" } else { "Pin" })
-                .halign(gtk4::Align::End)
-                .valign(gtk4::Align::End)
-                .margin_end(pill_margin)
-                .margin_bottom(pill_margin)
-                .visible(is_pinned)
-                .css_classes(if is_pinned {
-                    &["pin-badge", "pin-badge-active"][..]
-                } else {
-                    &["pin-badge"][..]
-                })
-                .build();
-
-            let mut tile_classes = vec!["video-tile"];
-            if is_speaking {
-                tile_classes.push("video-tile-speaking");
-            } else if is_pinned {
-                tile_classes.push("video-tile-pinned");
-            }
-            let card = Overlay::builder()
-                .hexpand(strip_size.is_none())
-                .vexpand(strip_size.is_none())
-                .overflow(Overflow::Hidden)
-                .tooltip_text(if is_pinned {
-                    "Click to unpin"
-                } else {
-                    "Click to pin to spotlight"
-                })
-                .css_classes(tile_classes)
-                .build();
-            if let Some((w, h)) = strip_size {
-                card.set_width_request(w);
-                card.set_height_request(h);
-            }
-            card.set_child(Some(&pic));
-            card.add_overlay(&pill);
-            card.set_measure_overlay(&pill, false);
-            card.add_overlay(&pin_badge);
-            card.set_measure_overlay(&pin_badge, false);
-            if !crate::state::is_screen_share_tile(t.ssrc, &t.label)
-                && let Some(badges) = make_status_badges(
-                    is_hand_raised_name(&t.label),
-                    reaction_for_name(&t.label),
-                    strip_size.is_none(),
-                )
-            {
-                card.add_overlay(&badges);
-                card.set_measure_overlay(&badges, false);
-            }
-
-            if !is_pinned {
-                let motion = EventControllerMotion::new();
-                let badge_enter = pin_badge.clone();
-                motion.connect_enter(move |_, _, _| badge_enter.set_visible(true));
-                let badge_leave = pin_badge.clone();
-                motion.connect_leave(move |_| badge_leave.set_visible(false));
-                card.add_controller(motion);
-            }
-
-            let click = GestureClick::new();
-            let ssrc = t.ssrc;
-            let media_w = Rc::downgrade(media);
-            let stage_w = stage_container.downgrade();
-            let screen_w = screen_picture.downgrade();
-            let pip_w = local_preview_frame.downgrade();
-            let layout_w = layout_btn.downgrade();
-            click.connect_released(move |_, _, _, _| {
-                let (Some(media), Some(stage_c), Some(screen_p), Some(pip_c), Some(layout_b)) = (
-                    media_w.upgrade(),
-                    stage_w.upgrade(),
-                    screen_w.upgrade(),
-                    pip_w.upgrade(),
-                    layout_w.upgrade(),
-                ) else {
-                    return;
-                };
-                media.borrow_mut().toggle_pin_tile(ssrc);
-                rebuild_stage(&stage_c, &screen_p, &pip_c, &media, &layout_b);
-            });
-            card.add_controller(click);
-            card
+            build_remote_video_tile(
+                t,
+                is_pinned,
+                is_speaking_name(&t.label),
+                is_muted_name(&t.label),
+                is_hand_raised_name(&t.label),
+                reaction_for_name(&t.label),
+                strip_size,
+                stage_container,
+                screen_picture,
+                local_preview_frame,
+                media,
+                layout_btn,
+            )
         };
-
-    let empty_placeholder = || {
-        Label::builder()
-            .label("Waiting for participant video...")
-            .hexpand(true)
-            .vexpand(true)
-            .halign(gtk4::Align::Center)
-            .valign(gtk4::Align::Center)
-            .css_classes(["stage-placeholder"])
-            .build()
-    };
 
     let make_stage_screen_card = || {
         let stage_label = if stage_is_whiteboard {
@@ -340,7 +260,8 @@ pub(crate) fn rebuild_stage(
                 let t = &tiles[idx];
                 spot_items.push(make_tile(t, pinned.contains(&t.ssrc), None).upcast());
             }
-            let has_strip = !plan.visible_strip_indices.is_empty() || !audio_only_names.is_empty();
+            let has_strip =
+                !plan.visible_strip_indices.is_empty() || !audio_only_names.is_empty() || dock_self;
             let (spot_w, spot_h) = paging::spotlight_available_size(
                 mode,
                 stage_w as i32,
@@ -361,116 +282,127 @@ pub(crate) fn rebuild_stage(
         None
     };
 
-    let build_horizontal_strip =
-        |strip_tile_indices: &[usize], avatars: &[String]| -> Option<(GtkBox, Vec<Overlay>)> {
-            if strip_tile_indices.is_empty() && avatars.is_empty() {
-                return None;
-            }
-            const MAX_STRIP_AVATARS: usize = 6;
-            let has_video_tiles = !strip_tile_indices.is_empty();
-            let (h_tile_w, h_tile_h) = horizontal_strip_tile_size(horizontal_strip_h);
-            let strip = GtkBox::builder()
-                .orientation(Orientation::Horizontal)
-                .spacing(10)
-                .valign(gtk4::Align::Center)
-                .build();
-            let mut tile_widgets = Vec::with_capacity(strip_tile_indices.len());
-            for &idx in strip_tile_indices {
-                let t = &tiles[idx];
-                let card = make_tile(t, pinned.contains(&t.ssrc), Some((h_tile_w, h_tile_h)));
-                strip.append(&card);
-                tile_widgets.push(card);
-            }
-            if has_video_tiles && !avatars.is_empty() {
-                let mut chip_widgets: Vec<gtk4::Widget> = avatars
-                    .iter()
-                    .take(MAX_STRIP_AVATARS)
-                    .map(|name| {
-                        make_compact_audio_chip(
-                            name,
-                            is_speaking_name(name),
-                            is_hand_raised_name(name),
-                            reaction_for_name(name),
-                        )
-                        .upcast()
-                    })
-                    .collect();
-                if avatars.len() > MAX_STRIP_AVATARS {
-                    let extra = avatars.len() - MAX_STRIP_AVATARS;
-                    chip_widgets.push(
-                        Label::builder()
-                            .label(format!("+{extra} others"))
-                            .css_classes(["audio-chip", "audio-chip-name"])
-                            .build()
-                            .upcast(),
-                    );
-                }
-                for pair in chip_widgets.chunks(2) {
-                    let col = GtkBox::builder()
-                        .orientation(Orientation::Vertical)
-                        .spacing(6)
-                        .valign(gtk4::Align::Center)
-                        .build();
-                    for w in pair {
-                        col.append(w);
-                    }
-                    strip.append(&col);
-                }
-            } else {
-                for name in avatars.iter().take(MAX_STRIP_AVATARS) {
-                    let chip = make_compact_audio_chip(
+    let build_horizontal_strip = |strip_tile_indices: &[usize],
+                                  avatars: &[String],
+                                  include_self: bool|
+     -> Option<(GtkBox, Vec<Overlay>)> {
+        let has_video_tiles = !strip_tile_indices.is_empty() || include_self;
+        if !has_video_tiles && avatars.is_empty() {
+            return None;
+        }
+        const MAX_STRIP_AVATARS: usize = 6;
+        let (h_tile_w, h_tile_h) = horizontal_strip_tile_size(horizontal_strip_h);
+        let strip = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(10)
+            .valign(gtk4::Align::Center)
+            .build();
+        let mut tile_widgets =
+            Vec::with_capacity(strip_tile_indices.len() + usize::from(include_self));
+        if include_self && let Some(ref p) = self_paintable {
+            let self_card =
+                crate::meeting_view::build_docked_self_tile(p, Some((h_tile_w, h_tile_h)), media);
+            strip.append(&self_card);
+            tile_widgets.push(self_card);
+        }
+        for &idx in strip_tile_indices {
+            let t = &tiles[idx];
+            let card = make_tile(t, pinned.contains(&t.ssrc), Some((h_tile_w, h_tile_h)));
+            strip.append(&card);
+            tile_widgets.push(card);
+        }
+        if has_video_tiles && !avatars.is_empty() {
+            let mut chip_widgets: Vec<gtk4::Widget> = avatars
+                .iter()
+                .take(MAX_STRIP_AVATARS)
+                .map(|name| {
+                    make_compact_audio_chip(
                         name,
                         is_speaking_name(name),
+                        is_muted_name(name),
                         is_hand_raised_name(name),
                         reaction_for_name(name),
-                    );
-                    chip.set_hexpand(false);
-                    chip.set_vexpand(false);
-                    strip.append(&chip);
-                }
-                if avatars.len() > MAX_STRIP_AVATARS {
-                    let extra = avatars.len() - MAX_STRIP_AVATARS;
-                    strip.append(
-                        &Label::builder()
-                            .label(format!("+{extra} others"))
-                            .css_classes(["audio-chip", "audio-chip-name"])
-                            .build(),
-                    );
-                }
+                    )
+                    .upcast()
+                })
+                .collect();
+            if avatars.len() > MAX_STRIP_AVATARS {
+                let extra = avatars.len() - MAX_STRIP_AVATARS;
+                chip_widgets.push(
+                    Label::builder()
+                        .label(format!("+{extra} others"))
+                        .css_classes(["audio-chip", "audio-chip-name"])
+                        .build()
+                        .upcast(),
+                );
             }
-            let scroller = ScrolledWindow::builder()
-                .hexpand(true)
-                .vexpand(has_video_tiles)
-                .propagate_natural_height(!has_video_tiles)
-                .hscrollbar_policy(gtk4::PolicyType::Automatic)
-                .vscrollbar_policy(if has_video_tiles {
-                    gtk4::PolicyType::External
-                } else {
-                    gtk4::PolicyType::Never
-                })
-                .height_request(if has_video_tiles {
-                    MIN_HORIZONTAL_STRIP_HEIGHT
-                } else {
-                    48
-                })
-                .child(&strip)
-                .build();
-            let row = GtkBox::builder()
-                .orientation(Orientation::Horizontal)
-                .spacing(8)
-                .hexpand(true)
-                .vexpand(has_video_tiles)
-                .valign(if has_video_tiles {
-                    gtk4::Align::Fill
-                } else {
-                    gtk4::Align::Center
-                })
-                .build();
-            row.append(&scroller);
-            Some((row, tile_widgets))
-        };
+            for pair in chip_widgets.chunks(2) {
+                let col = GtkBox::builder()
+                    .orientation(Orientation::Vertical)
+                    .spacing(6)
+                    .valign(gtk4::Align::Center)
+                    .build();
+                for w in pair {
+                    col.append(w);
+                }
+                strip.append(&col);
+            }
+        } else {
+            for name in avatars.iter().take(MAX_STRIP_AVATARS) {
+                let chip = make_compact_audio_chip(
+                    name,
+                    is_speaking_name(name),
+                    is_muted_name(name),
+                    is_hand_raised_name(name),
+                    reaction_for_name(name),
+                );
+                chip.set_hexpand(false);
+                chip.set_vexpand(false);
+                strip.append(&chip);
+            }
+            if avatars.len() > MAX_STRIP_AVATARS {
+                let extra = avatars.len() - MAX_STRIP_AVATARS;
+                strip.append(
+                    &Label::builder()
+                        .label(format!("+{extra} others"))
+                        .css_classes(["audio-chip", "audio-chip-name"])
+                        .build(),
+                );
+            }
+        }
+        let scroller = ScrolledWindow::builder()
+            .hexpand(true)
+            .vexpand(has_video_tiles)
+            .propagate_natural_height(!has_video_tiles)
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(if has_video_tiles {
+                gtk4::PolicyType::External
+            } else {
+                gtk4::PolicyType::Never
+            })
+            .height_request(if has_video_tiles {
+                MIN_HORIZONTAL_STRIP_HEIGHT
+            } else {
+                48
+            })
+            .child(&strip)
+            .build();
+        let row = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(8)
+            .hexpand(true)
+            .vexpand(has_video_tiles)
+            .valign(if has_video_tiles {
+                gtk4::Align::Fill
+            } else {
+                gtk4::Align::Center
+            })
+            .build();
+        row.append(&scroller);
+        Some((row, tile_widgets))
+    };
 
-    let has_anything = rdp_inline || !tiles.is_empty() || !audio_only_names.is_empty();
+    let has_anything = rdp_inline || !tiles.is_empty() || !audio_only_names.is_empty() || dock_self;
     let (stage_is_wb, pip_drag_active) = {
         let mut m = media.borrow_mut();
         m.last_stage_grid_cols = 0;
@@ -517,6 +449,10 @@ pub(crate) fn rebuild_stage(
                     let t = &tiles[idx];
                     video_items.push(make_tile(t, pinned.contains(&t.ssrc), None).upcast());
                 }
+                if dock_self && let Some(ref p) = self_paintable {
+                    video_items
+                        .push(crate::meeting_view::build_docked_self_tile(p, None, media).upcast());
+                }
 
                 let vbox = GtkBox::builder()
                     .orientation(Orientation::Vertical)
@@ -541,6 +477,7 @@ pub(crate) fn rebuild_stage(
                             make_avatar_tile(
                                 name,
                                 is_speaking_name(name),
+                                is_muted_name(name),
                                 is_hand_raised_name(name),
                                 reaction_for_name(name),
                             )
@@ -549,7 +486,7 @@ pub(crate) fn rebuild_stage(
                         .collect();
                     if items.is_empty() {
                         items.push(
-                            make_avatar_tile("Waiting for participants", false, false, None)
+                            make_avatar_tile("Waiting for participants", false, false, false, None)
                                 .upcast(),
                         );
                     }
@@ -588,6 +525,7 @@ pub(crate) fn rebuild_stage(
                             chip_row.append(&make_compact_audio_chip(
                                 name,
                                 is_speaking_name(name),
+                                is_muted_name(name),
                                 is_hand_raised_name(name),
                                 reaction_for_name(name),
                             ));
@@ -625,7 +563,11 @@ pub(crate) fn rebuild_stage(
                 ) = if let Some(w) = build_spotlight_widget() {
                     (
                         Some(w),
-                        build_horizontal_strip(&plan.visible_strip_indices, &audio_only_names),
+                        build_horizontal_strip(
+                            &plan.visible_strip_indices,
+                            &audio_only_names,
+                            dock_self,
+                        ),
                     )
                 } else if !audio_only_names.is_empty() {
                     let spot_idx = audio_only_names
@@ -644,12 +586,18 @@ pub(crate) fn rebuild_stage(
                             make_avatar_tile(
                                 spot_name,
                                 is_speaking_name(spot_name),
+                                is_muted_name(spot_name),
                                 is_hand_raised_name(spot_name),
                                 reaction_for_name(spot_name),
                             )
                             .upcast(),
                         ),
-                        build_horizontal_strip(&[], &rest),
+                        build_horizontal_strip(&[], &rest, dock_self),
+                    )
+                } else if dock_self && let Some(ref p) = self_paintable {
+                    (
+                        Some(crate::meeting_view::build_docked_self_tile(p, None, media).upcast()),
+                        None,
                     )
                 } else {
                     (None, None)
@@ -710,13 +658,19 @@ pub(crate) fn rebuild_stage(
                 place_pip(false, 0, 0);
                 stage_container.append(&empty_placeholder());
             } else {
-                let (main_widget, has_video_strip, remaining_avatars): (
+                let (main_widget, has_video_strip, remaining_avatars, dock_self_in_strip): (
                     gtk4::Widget,
                     bool,
                     Vec<String>,
+                    bool,
                 ) = if let Some(w) = build_spotlight_widget() {
-                    (w, !plan.visible_strip_indices.is_empty(), audio_only_names)
-                } else {
+                    (
+                        w,
+                        !plan.visible_strip_indices.is_empty() || dock_self,
+                        audio_only_names,
+                        dock_self,
+                    )
+                } else if !audio_only_names.is_empty() {
                     let spot_idx = audio_only_names
                         .iter()
                         .position(|n| is_speaking_name(n))
@@ -735,12 +689,28 @@ pub(crate) fn rebuild_stage(
                         make_avatar_tile(
                             &first,
                             is_speaking_name(&first),
+                            is_muted_name(&first),
                             is_hand_raised_name(&first),
                             reaction_for_name(&first),
                         )
                         .upcast(),
-                        false,
+                        dock_self,
                         rest,
+                        dock_self,
+                    )
+                } else if let Some(ref p) = self_paintable {
+                    (
+                        crate::meeting_view::build_docked_self_tile(p, None, media).upcast(),
+                        false,
+                        Vec::new(),
+                        false,
+                    )
+                } else {
+                    (
+                        make_avatar_tile("Participant", false, false, false, None).upcast(),
+                        false,
+                        Vec::new(),
+                        false,
                     )
                 };
 
@@ -761,7 +731,18 @@ pub(crate) fn rebuild_stage(
                         .margin_start(if strip_on_left { 0 } else { 4 })
                         .margin_end(if strip_on_left { 4 } else { 0 })
                         .build();
-                    let mut strip_tiles = Vec::with_capacity(plan.visible_strip_indices.len());
+                    let mut strip_tiles = Vec::with_capacity(
+                        plan.visible_strip_indices.len() + usize::from(dock_self_in_strip),
+                    );
+                    if dock_self_in_strip && let Some(ref p) = self_paintable {
+                        let self_card = crate::meeting_view::build_docked_self_tile(
+                            p,
+                            Some((r_tile_w, r_tile_h)),
+                            media,
+                        );
+                        strip.append(&self_card);
+                        strip_tiles.push(self_card);
+                    }
                     for &idx in &plan.visible_strip_indices {
                         let t = &tiles[idx];
                         let card =
@@ -779,6 +760,7 @@ pub(crate) fn rebuild_stage(
                         let chip = make_compact_audio_chip(
                             name,
                             is_speaking_name(name),
+                            is_muted_name(name),
                             is_hand_raised_name(name),
                             reaction_for_name(name),
                         );
@@ -868,6 +850,7 @@ pub(crate) fn rebuild_stage(
                 vbox.append(&make_avatar_tile(
                     spot_name,
                     is_speaking_name(spot_name),
+                    is_muted_name(spot_name),
                     is_hand_raised_name(spot_name),
                     reaction_for_name(spot_name),
                 ));
@@ -879,19 +862,4 @@ pub(crate) fn rebuild_stage(
     }
     crate::presenter_window::refresh_presenter_window(media);
     sync_remote_video_viewports(stage_container, media);
-}
-
-fn build_uniform_grid(items: Vec<gtk4::Widget>, cols: i32) -> Grid {
-    let grid = Grid::builder()
-        .row_homogeneous(true)
-        .column_homogeneous(true)
-        .row_spacing(6)
-        .column_spacing(6)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    for (idx, widget) in items.into_iter().enumerate() {
-        grid.attach(&widget, (idx as i32) % cols, (idx as i32) / cols, 1, 1);
-    }
-    grid
 }

@@ -406,6 +406,9 @@
             font-size: 12px;
             font-weight: 600;
         }
+        .tile-mute-icon {
+            color: #f87171;
+        }
         .pin-badge {
             background-color: rgba(15, 17, 21, 0.74);
             color: #e4e4e7;
