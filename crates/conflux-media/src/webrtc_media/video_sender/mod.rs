@@ -343,15 +343,7 @@ impl WebRtcVideoSender {
             Arc::new(std::sync::Mutex::new(None));
         let sfu_subscribed_mask: Arc<std::sync::Mutex<Option<Arc<AtomicU8>>>> =
             Arc::new(std::sync::Mutex::new(None));
-        let initial_bitrate_bps: u32 = if is_screenshare {
-            if width > 1920 || height > 1080 {
-                2_500_000
-            } else {
-                1_800_000
-            }
-        } else {
-            550_000
-        };
+        let initial_bitrate_bps: u32 = if is_screenshare { 1_800_000 } else { 550_000 };
         let applied_bitrate_bps = Arc::new(AtomicU32::new(initial_bitrate_bps));
         let applied_height = Arc::new(AtomicU32::new(height.max(90) as u32));
 
@@ -575,7 +567,7 @@ impl WebRtcVideoSender {
                     max_fps,
                     initial_bitrate_bps,
                 );
-                t.attach_probes(&rate, &built_enc.element, Arc::clone(&keyframe_flag));
+                t.attach_probes(&rate, &built_enc.element);
                 Some(t)
             } else {
                 None

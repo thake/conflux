@@ -170,7 +170,7 @@ impl AdaptiveBitrateConfig {
     pub const fn webrtc_screenshare() -> Self {
         Self {
             min_bps: 250_000,
-            start_bps: 2_500_000,
+            start_bps: 1_800_000,
             max_bps: 4_000_000,
             audio_reserve_bps: 64_000,
         }

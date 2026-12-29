@@ -110,7 +110,7 @@ pub fn tune_vpx_encoder(built: &BuiltVideoEncoder, is_screenshare: bool, height:
         .unwrap_or(2)
         .max(1);
     let (cpu_used, static_threshold, threads, token_partitions, overshoot) = if is_screenshare {
-        (8i32, 100i32, cpus.min(4), "4", 50i32)
+        (8i32, 100i32, cpus.min(4), "4", 25i32)
     } else if height < 480 {
         (6i32, 1i32, 1i32, "2", 15i32)
     } else {
@@ -155,7 +155,7 @@ pub fn tune_vpx_encoder(built: &BuiltVideoEncoder, is_screenshare: bool, height:
         for (prop, val) in [
             ("noise-sensitivity", 0i32),
             ("keyframe-max-dist", 300i32),
-            ("max-intra-bitrate", 1200i32),
+            ("max-intra-bitrate", 600i32),
             ("dropframe-threshold", 0i32),
         ] {
             if has_prop(&built.element, prop) {
@@ -182,14 +182,14 @@ mod vpx_tune_tests {
         assert_eq!(enc.element.property::<i32>("noise-sensitivity"), 0);
         assert_eq!(enc.element.property::<i32>("keyframe-max-dist"), 300);
         assert_eq!(enc.element.property::<i32>("lag-in-frames"), 0);
-        assert_eq!(enc.element.property::<i32>("overshoot"), 50);
+        assert_eq!(enc.element.property::<i32>("overshoot"), 25);
         assert_eq!(enc.element.property::<i32>("undershoot"), 100);
         assert_eq!(enc.element.property::<i32>("buffer-initial-size"), 500);
         assert_eq!(enc.element.property::<i32>("buffer-optimal-size"), 600);
         assert_eq!(enc.element.property::<i32>("buffer-size"), 1000);
         assert_eq!(enc.element.property::<i32>("min-quantizer"), 2);
         assert_eq!(enc.element.property::<i32>("max-quantizer"), 56);
-        assert_eq!(enc.element.property::<i32>("max-intra-bitrate"), 1200);
+        assert_eq!(enc.element.property::<i32>("max-intra-bitrate"), 600);
         assert_eq!(enc.element.property::<i32>("dropframe-threshold"), 0);
         let ss_threads = enc.element.property::<i32>("threads");
         assert!((1..=4).contains(&ss_threads));

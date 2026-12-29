@@ -151,12 +151,20 @@ impl WebRtcPeer {
                         }
                     }
                 }
-                // Drain all str0m outputs until next timeout
+                // Drain all str0m outputs until next timeout.
+                // When str0m BWE pacing is disabled (e.g. BBB 3.0 SFU), smooth large video
+                // keyframe bursts (>10 UDP packets) with a 2 ms yield per 10 packets so 100–200 KB
+                // QHD keyframes don't hit the kernel/SFU as a multi-Gbps microburst and drop packets.
+                let mut burst_pkts = 0u32;
                 let timeout = loop {
                     match self.rtc.poll_output() {
                         Ok(Output::Timeout(t)) => break t,
                         Ok(Output::Transmit(t)) => {
                             tx_pkts += 1;
+                            burst_pkts += 1;
+                            if !bwe_enabled && burst_pkts > 10 && burst_pkts.is_multiple_of(10) {
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
                             if tx_pkts <= 20 {
                                 debug!(%local_addr, src = %t.source, dest = %t.destination, bytes = t.contents.len(), first_byte = t.contents.first().copied().unwrap_or(0), "WebRTC UDP TX");
                             }

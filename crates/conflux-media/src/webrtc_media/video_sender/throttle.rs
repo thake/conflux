@@ -152,17 +152,18 @@ impl ThrottleInner {
         }
     }
 
-    fn should_admit_frame(&mut self, now: Instant, keyframe_pending: bool) -> GateDecision {
+    fn should_admit_frame(&mut self, now: Instant) -> GateDecision {
         self.leak_bucket(now);
 
         let since_admitted = self
             .last_admitted_at
             .map(|prev| now.saturating_duration_since(prev));
 
-        // Always admit the very first frame, pending PLI/FIR keyframes, or once the 1 fps floor elapses.
-        let force_admit = since_admitted.is_none()
-            || keyframe_pending
-            || since_admitted.is_some_and(|dt| dt >= MIN_FLOOR_INTERVAL);
+        // Always admit the very first frame or once the 1 fps floor elapses.
+        // Never bypass on `keyframe_flag` (which stays armed across the 2.5 s PLI cooldown and
+        // would otherwise defeat both CPU pacing and the bitrate bucket under packet loss).
+        let force_admit =
+            since_admitted.is_none() || since_admitted.is_some_and(|dt| dt >= MIN_FLOOR_INTERVAL);
 
         if !force_admit && let Some(dt) = since_admitted {
             // 1. CPU OveruseFrameDetector FPS pacing
@@ -364,10 +365,10 @@ impl ScreenshareEncoderThrottle {
         }
     }
 
-    pub(super) fn should_admit_frame(&self, now: Instant, keyframe_pending: bool) -> GateDecision {
+    pub(super) fn should_admit_frame(&self, now: Instant) -> GateDecision {
         self.inner
             .lock()
-            .map(|mut g| g.should_admit_frame(now, keyframe_pending))
+            .map(|mut g| g.should_admit_frame(now))
             .unwrap_or(GateDecision::Admit)
     }
 
@@ -391,24 +392,11 @@ impl ScreenshareEncoderThrottle {
 
     /// Installs the pre-encoder admission gate probe on `rate`'s `src` pad (before `vapostproc` /
     /// `videoscale` / `vp8enc`) and the encode-start timestamp probe on `encoder`'s `sink` pad.
-    pub(super) fn attach_probes(
-        &self,
-        rate: &gst::Element,
-        encoder: &gst::Element,
-        keyframe_flag: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
-    ) {
+    pub(super) fn attach_probes(&self, rate: &gst::Element, encoder: &gst::Element) {
         if let Some(rate_src) = rate.static_pad("src") {
             let throttle_gate = self.clone();
             rate_src.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                let kf_pending = keyframe_flag
-                    .try_lock()
-                    .ok()
-                    .and_then(|g| {
-                        g.as_ref()
-                            .map(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-                    })
-                    .unwrap_or(false);
-                match throttle_gate.should_admit_frame(Instant::now(), kf_pending) {
+                match throttle_gate.should_admit_frame(Instant::now()) {
                     GateDecision::Admit => gst::PadProbeReturn::Ok,
                     GateDecision::DropCpuPacing | GateDecision::DropBitrateBucket => {
                         gst::PadProbeReturn::Drop
@@ -543,45 +531,45 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_frame_dropper_drops_burst_frames_and_honors_floor_and_pli() {
+    fn bitrate_frame_dropper_drops_burst_frames_and_honors_floor() {
         let t0 = Instant::now();
         let target_bps = 1_500_000u32; // 1.5 Mbps (BBB 3.0 cap)
         let throttle = ScreenshareEncoderThrottle::new_at("vp8enc", false, 10, target_bps, t0);
 
         // First frame is always admitted.
-        assert_eq!(throttle.should_admit_frame(t0, false), GateDecision::Admit);
+        assert_eq!(throttle.should_admit_frame(t0), GateDecision::Admit);
         // Simulate a 200 KB keyframe (1.6 Mbits = 1.07 s of 1.5 Mbps budget -> exceeds 0.5 s drop threshold).
         throttle.on_encode_start(Some(0), t0);
         throttle.on_frame_encoded(Some(0), t0 + Duration::from_millis(40), 200_000, target_bps);
 
         // Next frame at +150 ms passes CPU pacing (10 fps = 100 ms), but MUST be dropped by bitrate bucket.
         assert_eq!(
-            throttle.should_admit_frame(t0 + Duration::from_millis(150), false),
+            throttle.should_admit_frame(t0 + Duration::from_millis(150)),
             GateDecision::DropBitrateBucket
         );
 
-        // Pending PLI keyframe ALWAYS bypasses the dropper so new viewers never stall.
+        // 1 fps floor still admits at +1000 ms even while bucket was over threshold.
         assert_eq!(
-            throttle.should_admit_frame(t0 + Duration::from_millis(200), true),
+            throttle.should_admit_frame(t0 + Duration::from_millis(1000)),
             GateDecision::Admit
         );
 
-        // Charge bucket again to ceiling (1.5 s) and verify 1 fps floor still admits at +1000 ms.
-        throttle.on_encode_start(Some(200_000_000), t0 + Duration::from_millis(200));
+        // Charge bucket again to ceiling (1.5 s) and verify 1 fps floor still admits at +2000 ms.
+        throttle.on_encode_start(Some(1_000_000_000), t0 + Duration::from_millis(1000));
         throttle.on_frame_encoded(
-            Some(200_000_000),
-            t0 + Duration::from_millis(240),
+            Some(1_000_000_000),
+            t0 + Duration::from_millis(1040),
             400_000,
             target_bps,
         );
         assert_eq!(
-            throttle.should_admit_frame(t0 + Duration::from_millis(1200), false),
+            throttle.should_admit_frame(t0 + Duration::from_millis(2000)),
             GateDecision::Admit
         );
 
         // Once bucket drains fully (+2000 ms more), normal frames pass cleanly again.
         assert_eq!(
-            throttle.should_admit_frame(t0 + Duration::from_millis(3200), false),
+            throttle.should_admit_frame(t0 + Duration::from_millis(4000)),
             GateDecision::Admit
         );
     }
@@ -611,15 +599,15 @@ mod tests {
         let throttle = ScreenshareEncoderThrottle::new_at("vp8enc", false, 5, 2_500_000, t0);
         assert_eq!(throttle.current_fps(), 5); // 200 ms interval (195 ms with 5 ms slack)
 
-        assert_eq!(throttle.should_admit_frame(t0, false), GateDecision::Admit);
+        assert_eq!(throttle.should_admit_frame(t0), GateDecision::Admit);
         // Frame arriving 100 ms later must be dropped by CPU pacing.
         assert_eq!(
-            throttle.should_admit_frame(t0 + Duration::from_millis(100), false),
+            throttle.should_admit_frame(t0 + Duration::from_millis(100)),
             GateDecision::DropCpuPacing
         );
         // Frame arriving at 196 ms (within 5 ms jitter tolerance of 200 ms) is admitted.
         assert_eq!(
-            throttle.should_admit_frame(t0 + Duration::from_millis(196), false),
+            throttle.should_admit_frame(t0 + Duration::from_millis(196)),
             GateDecision::Admit
         );
     }
