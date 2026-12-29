@@ -528,10 +528,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     super::super::vbss::clear_vbss_state(&mut m, &rt_for_media);
                     m.stop_screen_audio();
                     m.fake_screen_sharing = false;
-                    m.screen_capture = None;
-                    m.screencast = None;
-                    m.webrtc_screen_tx = None;
-                    m.webrtc_screen_quality = None;
+                    m.stop_screenshare_pipelines_async(&rt_for_media);
                     m.rdp_active = false;
                     let unfs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
                     (m.presenter_window.clone(), m.webrtc_cmd_tx.clone(), unfs)

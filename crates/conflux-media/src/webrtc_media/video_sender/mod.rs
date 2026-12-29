@@ -225,7 +225,7 @@ impl WebRtcVideoSender {
                     .property("fd", fd)
                     .property("path", node_id.to_string())
                     .property("do-timestamp", true)
-                    .property("keepalive-time", 200i32)
+                    .property("keepalive-time", 1000i32)
                     .build()
                     .map_err(|_| MediaError::MissingElement("pipewiresrc".into()))?
             }
@@ -236,26 +236,30 @@ impl WebRtcVideoSender {
                 .map_err(|_| MediaError::MissingElement("videotestsrc".into()))?,
         };
 
+        let csc_threads = if is_screenshare {
+            std::thread::available_parallelism()
+                .map(|n| (n.get() as u32).clamp(1, 4))
+                .unwrap_or(2)
+        } else {
+            1
+        };
         let conv_in = gst::ElementFactory::make("videoconvert")
+            .property("n-threads", csc_threads)
             .build()
             .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
         let scale = gst::ElementFactory::make("videoscale")
             .build()
             .map_err(|_| MediaError::MissingElement("videoscale".into()))?;
-        // For PipeWire screen shares (variable 0/1 fps on static Wayland desktops), let videorate
-        // duplicate frames to a steady constant framerate so the encoder continuously produces frames & keyframes.
-        let rate = if is_pipewire_screen {
-            gst::ElementFactory::make("videorate")
-                .property("skip-to-first", true)
-                .build()
-                .map_err(|_| MediaError::MissingElement("videorate".into()))?
-        } else {
-            gst::ElementFactory::make("videorate")
-                .property("drop-only", true)
-                .property("max-rate", fps.max(5))
-                .build()
-                .map_err(|_| MediaError::MissingElement("videorate".into()))?
-        };
+        // Cap both webcam and PipeWire screen share with a `drop-only` `videorate` BEFORE scaling
+        // & color conversion. For PipeWire Wayland screencasts, we intentionally preserve variable
+        // damage-driven `0/1` fps (with `keepalive-time=1000` giving 1 fps on static slides and up
+        // to `fps` during motion) rather than duplicating static 1440p frames into CPU `vp8enc`.
+        let max_fps = fps.max(5);
+        let rate = gst::ElementFactory::make("videorate")
+            .property("drop-only", true)
+            .property("max-rate", max_fps)
+            .build()
+            .map_err(|_| MediaError::MissingElement("videorate".into()))?;
         let mut rgba_caps_builder = gst::Caps::builder("video/x-raw")
             .field("width", width)
             .field("height", height);
@@ -265,10 +269,6 @@ impl WebRtcVideoSender {
         // readback bandwidth by 2.67x!).
         if has_effect {
             rgba_caps_builder = rgba_caps_builder.field("format", "I420");
-        }
-        if is_pipewire_screen {
-            rgba_caps_builder =
-                rgba_caps_builder.field("framerate", gst::Fraction::new(fps.max(5), 1));
         }
         let rgba_caps = rgba_caps_builder.build();
         let rgba_filter = gst::ElementFactory::make("capsfilter")
@@ -283,34 +283,51 @@ impl WebRtcVideoSender {
             .build()
             .map_err(|_| MediaError::MissingElement("tee".into()))?;
 
-        // Webcam (`drop-only=true`): drop excess frames BEFORE scaling/CSC, and scale BEFORE CSC.
-        // PipeWire screenshare (variable 0/1..144 Hz Wayland desktops): place a `drop-only`
-        // `videorate` BEFORE `videoscale`/`videoconvert` so 60–144 Hz monitor refreshes are
-        // dropped before CPU scaling/CSC, and keep the duplicating `videorate` AFTER so static
-        // 0/1 fps desktop frames are duplicated without re-scaling/re-converting every frame.
+        // For PipeWire Wayland screencasts, negotiate `max-framerate` directly upstream with
+        // GNOME Shell / KWin via a `capsfilter` right after `pipewiresrc` so the compositor itself
+        // stops performing 60 Hz 2560x1440 GPU->CPU readbacks on every cursor move / keystroke!
         if is_pipewire_screen {
-            let rate_drop = gst::ElementFactory::make("videorate")
-                .property("drop-only", true)
-                .property("max-rate", fps.max(5))
+            let max_frac = gst::Fraction::new(max_fps, 1);
+            let var_struct = gst::Structure::builder("video/x-raw")
+                .field("framerate", gst::Fraction::new(0, 1))
+                .field(
+                    "max-framerate",
+                    gst::FractionRange::new(gst::Fraction::new(1, 1), max_frac),
+                )
+                .build();
+            let fixed_struct = gst::Structure::builder("video/x-raw")
+                .field(
+                    "framerate",
+                    gst::FractionRange::new(gst::Fraction::new(1, 1), max_frac),
+                )
+                .build();
+            let mut pw_caps = gst::Caps::new_empty();
+            {
+                let caps_mut = pw_caps.make_mut();
+                caps_mut.append_structure(var_struct);
+                caps_mut.append_structure(fixed_struct);
+            }
+            let pw_filter = gst::ElementFactory::make("capsfilter")
+                .property("caps", &pw_caps)
                 .build()
-                .map_err(|_| MediaError::MissingElement("videorate".into()))?;
+                .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
             pipeline
                 .add_many([
                     &src,
-                    &rate_drop,
+                    &pw_filter,
+                    &rate,
                     &scale,
                     &conv_in,
-                    &rate,
                     &rgba_filter,
                     &tee,
                 ])
                 .map_err(|e| MediaError::Pipeline(e.to_string()))?;
             gst::Element::link_many([
                 &src,
-                &rate_drop,
+                &pw_filter,
+                &rate,
                 &scale,
                 &conv_in,
-                &rate,
                 &rgba_filter,
                 &tee,
             ])
@@ -401,6 +418,7 @@ impl WebRtcVideoSender {
                 .build()
                 .map_err(|_| MediaError::MissingElement("queue".into()))?;
             let conv_enc = gst::ElementFactory::make("videoconvert")
+                .property("n-threads", csc_threads)
                 .build()
                 .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
             let built_enc =
@@ -771,10 +789,10 @@ impl WebRtcVideoSender {
 
 impl Drop for WebRtcVideoSender {
     fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
         for sink in &self.appsinks {
             sink.set_callbacks(gst_app::AppSinkCallbacks::builder().build());
         }
+        let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
 

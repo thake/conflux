@@ -401,7 +401,9 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     let mut screen_restart_err: Option<String> = None;
                     if let Some((src, sw, sh)) = restart_src {
                         let is_pw = matches!(src, VideoSource::PipeWireNode { .. });
-                        m.webrtc_screen_tx = None;
+                        if let Some(old_tx) = m.webrtc_screen_tx.take() {
+                            ctx.rt.spawn_blocking(move || drop(old_tx));
+                        }
                         match WebRtcVideoSender::start_with_codec(
                             src,
                             outbound_tx,

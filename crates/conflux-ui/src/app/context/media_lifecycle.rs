@@ -64,8 +64,7 @@ impl AppContext {
             m.active_reactions.clear();
             m.video = None;
             m.prejoin_video = None;
-            m.screencast = None;
-            m.screen_capture = None;
+            m.stop_screenshare_pipelines_async(&self.rt);
             m.rdp_active = false;
             m.stage_is_whiteboard = false;
             m.rdp_resolution = None;
@@ -98,8 +97,6 @@ impl AppContext {
             m.srtp_video_quality = None;
             m.webrtc_mic = None;
             m.webrtc_video_tx = None;
-            m.webrtc_screen_tx = None;
-            m.webrtc_screen_quality = None;
             m.recent_speakers.clear();
             let should_restore = m.take_restore_main_window();
             m.webrtc_simulcast_rids.clear();
@@ -253,23 +250,17 @@ impl AppContext {
                 }
                 crate::app::vbss::clear_vbss_state(&mut m, &self.rt);
                 let was_webrtc = m.webrtc_cmd_tx.is_some();
-                m.stop_screen_audio();
-                if was_webrtc {
-                    m.webrtc_screen_tx = None;
-                    m.webrtc_screen_quality = None;
-                    if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
-                        let _ = cmd_tx.try_send(
-                            conflux_core::WebRtcMediaCommand::SetScreenShareActive {
-                                active: false,
-                                width: 0,
-                                height: 0,
-                                has_audio: false,
-                            },
-                        );
-                    }
+                if was_webrtc && let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                    let _ =
+                        cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+                            active: false,
+                            width: 0,
+                            height: 0,
+                            has_audio: false,
+                        });
                 }
-                m.screen_capture = None;
-                m.screencast = None;
+                m.stop_screen_audio();
+                m.stop_screenshare_pipelines_async(&self.rt);
                 m.fake_screen_sharing = false;
                 let cleared_rdp = if !m.stage_is_whiteboard && m.rdp_active {
                     m.rdp_active = false;

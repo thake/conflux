@@ -632,6 +632,29 @@ impl MediaState {
             && !(self.settings.enlarge_self_view && self.layout_mode != LayoutMode::Focus)
     }
 
+    /// Extracts all active local screen-share GStreamer/PipeWire handles and drops them on a
+    /// Tokio blocking worker thread (tearing down GStreamer pipelines BEFORE closing the
+    /// `ScreenCastSession` PipeWire portal fd) so `pipewiresrc` / `vp8enc` `set_state(Null)`
+    /// can NEVER block or deadlock the GTK4 Wayland main thread.
+    pub(crate) fn stop_screenshare_pipelines_async(
+        &mut self,
+        rt: &tokio::runtime::Runtime,
+    ) -> bool {
+        let webrtc_tx = self.webrtc_screen_tx.take();
+        let screen_cap = self.screen_capture.take();
+        let screencast = self.screencast.take();
+        self.webrtc_screen_quality = None;
+        let had_any = webrtc_tx.is_some() || screen_cap.is_some() || screencast.is_some();
+        if had_any {
+            rt.spawn_blocking(move || {
+                drop(webrtc_tx);
+                drop(screen_cap);
+                drop(screencast);
+            });
+        }
+        had_any
+    }
+
     pub(crate) fn stop_screen_audio(&mut self) {
         let was_active = self.screen_audio_active;
         self.webrtc_screen_audio_tx = None;

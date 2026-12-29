@@ -345,15 +345,13 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 m.video = None;
                 m.prejoin_video = None;
                 m.mic_monitor = None;
-                m.screencast = None;
-                m.screen_capture = None;
+                m.stop_screenshare_pipelines_async(&rt);
                 if let Some(cmd_tx) = m.webrtc_cmd_tx.take() {
                     let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::Close);
                 }
                 m.webrtc_outbound_tx = None;
                 m.webrtc_mic = None;
                 m.webrtc_video_tx = None;
-                m.webrtc_screen_tx = None;
                 m.stop_screen_audio();
                 if let Some(h) = m.webrtc_rx_task.take() {
                     h.abort();

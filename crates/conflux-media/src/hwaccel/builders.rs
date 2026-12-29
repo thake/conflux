@@ -103,7 +103,7 @@ pub fn tune_vpx_encoder(built: &BuiltVideoEncoder, is_screenshare: bool, height:
         .unwrap_or(2)
         .max(1);
     let (cpu_used, static_threshold, threads) = if is_screenshare {
-        (8i32, 100i32, cpus.min(4))
+        (12i32, 100i32, cpus.min(4))
     } else if height < 480 {
         (6i32, 1i32, 1i32)
     } else {
@@ -134,7 +134,7 @@ mod vpx_tune_tests {
             return;
         };
         tune_vpx_encoder(&enc, true, 1440);
-        assert_eq!(enc.element.property::<i32>("cpu-used"), 8);
+        assert_eq!(enc.element.property::<i32>("cpu-used"), 12);
         assert_eq!(enc.element.property::<i32>("static-threshold"), 100);
         let ss_threads = enc.element.property::<i32>("threads");
         assert!((1..=4).contains(&ss_threads));

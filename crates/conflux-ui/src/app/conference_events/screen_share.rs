@@ -24,17 +24,15 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
         let is_local_presenter = presenter_id.is_empty()
             || m.self_participant_id.as_deref() == Some(presenter_id.as_str());
         let stopped_local = if is_local_presenter {
-            let was_rdp_sharing = m.screen_capture.take().is_some();
+            let was_rdp_sharing = m.screen_capture.is_some();
             if was_rdp_sharing && let Some(h) = m.rdp_task.take() {
                 h.abort();
             }
-            let had_sc = m.screencast.take().is_some();
-            let had_tx = m.webrtc_screen_tx.take().is_some();
             let had_vbss = m.vbss_video_tx.is_some();
-            m.webrtc_screen_quality = None;
+            let had_pipes = m.stop_screenshare_pipelines_async(&ctx.rt);
             let had_fake = std::mem::replace(&mut m.fake_screen_sharing, false);
             m.stop_screen_audio();
-            was_rdp_sharing || had_sc || had_tx || had_vbss || had_fake
+            was_rdp_sharing || had_pipes || had_vbss || had_fake
         } else {
             false
         };
