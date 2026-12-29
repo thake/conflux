@@ -6,7 +6,7 @@
 
 use super::paging::{
     DEFAULT_HORIZONTAL_STRIP_HEIGHT, DEFAULT_RIGHT_STRIP_WIDTH, GALLERY_AVATAR_PAGE_SIZE,
-    clamp_page, page_range, page_size_for_mode_and_strip,
+    clamp_page, page_range, page_size_for_mode_and_strip_with_self,
 };
 use crate::state::LayoutMode;
 
@@ -112,7 +112,7 @@ pub(crate) fn compute_stage_plan_for_size(
 /// Computes the deterministic [`StagePlan`] for `mode`, `rdp_inline`, `pinned`, `stage_page`,
 /// `tiles`, `audio_only_count`, live `(stage_w, stage_h)` pixel dimensions, user-dragged strip
 /// sizes, and the configured `max_videos_per_page`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn compute_stage_plan_for_strip(
     mode: LayoutMode,
     rdp_inline: bool,
@@ -126,9 +126,44 @@ pub(crate) fn compute_stage_plan_for_strip(
     horizontal_strip_h: i32,
     right_strip_w: i32,
 ) -> StagePlan {
-    let page_size = page_size_for_mode_and_strip(
+    compute_stage_plan_for_strip_with_self(
         mode,
         rdp_inline,
+        false,
+        pinned,
+        stage_page,
+        tiles,
+        audio_only_count,
+        stage_w,
+        stage_h,
+        max_videos_per_page,
+        horizontal_strip_h,
+        right_strip_w,
+    )
+}
+
+/// Computes the deterministic [`StagePlan`] reserving 1 slot when enlarged self-view is docked
+/// into the Gallery grid or filmstrip (`dock_self == true`) so total visible tiles per page never
+/// exceed `max_videos_per_page`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_stage_plan_for_strip_with_self(
+    mode: LayoutMode,
+    rdp_inline: bool,
+    dock_self: bool,
+    pinned: &[u32],
+    stage_page: usize,
+    tiles: &[StageTileInput],
+    audio_only_count: usize,
+    stage_w: u32,
+    stage_h: u32,
+    max_videos_per_page: usize,
+    horizontal_strip_h: i32,
+    right_strip_w: i32,
+) -> StagePlan {
+    let page_size = page_size_for_mode_and_strip_with_self(
+        mode,
+        rdp_inline,
+        dock_self,
         stage_w,
         stage_h,
         max_videos_per_page,
@@ -366,5 +401,75 @@ mod tests {
             compute_stage_plan_for_size(LayoutMode::Gallery, true, &[], 0, &tiles, 0, 1280, 800, 9);
         assert_eq!(p0.visible_gallery_indices.first().copied(), Some(19));
         assert_eq!(p0.visible_gallery_indices.len(), 8); // 8 video tiles + 1 inline whiteboard = 9
+    }
+
+    #[test]
+    fn gallery_docked_self_reserves_last_slot_on_every_page_respecting_max_videos() {
+        let tiles = make_tiles(19);
+        // max_videos_per_page = 9 with enlarged self-view docked -> 8 remote + 1 self = 9 (never 10!)
+        let p0 = compute_stage_plan_for_strip_with_self(
+            LayoutMode::Gallery,
+            false,
+            true,
+            &[],
+            0,
+            &tiles,
+            0,
+            1920,
+            1080,
+            9,
+            DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+            DEFAULT_RIGHT_STRIP_WIDTH,
+        );
+        let p1 = compute_stage_plan_for_strip_with_self(
+            LayoutMode::Gallery,
+            false,
+            true,
+            &[],
+            1,
+            &tiles,
+            0,
+            1920,
+            1080,
+            9,
+            DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+            DEFAULT_RIGHT_STRIP_WIDTH,
+        );
+        let p2 = compute_stage_plan_for_strip_with_self(
+            LayoutMode::Gallery,
+            false,
+            true,
+            &[],
+            2,
+            &tiles,
+            0,
+            1920,
+            1080,
+            9,
+            DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+            DEFAULT_RIGHT_STRIP_WIDTH,
+        );
+        assert_eq!(p0.total_pages, 3);
+        assert_eq!(p0.visible_gallery_indices.len(), 8);
+        assert_eq!(p1.visible_gallery_indices.len(), 8);
+        assert_eq!(p2.visible_gallery_indices.len(), 3);
+
+        // User setting max_videos_per_page = 16 -> 15 remote + 1 self = 16 on Page 1, 4 + 1 = 5 on Page 2
+        let p0_16 = compute_stage_plan_for_strip_with_self(
+            LayoutMode::Gallery,
+            false,
+            true,
+            &[],
+            0,
+            &tiles,
+            0,
+            1920,
+            1080,
+            16,
+            DEFAULT_HORIZONTAL_STRIP_HEIGHT,
+            DEFAULT_RIGHT_STRIP_WIDTH,
+        );
+        assert_eq!(p0_16.total_pages, 2);
+        assert_eq!(p0_16.visible_gallery_indices.len(), 15);
     }
 }

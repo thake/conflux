@@ -43,13 +43,52 @@ pub(crate) fn compute_remote_tile_viewports(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn compute_remote_tile_viewports_with_strip(
     mode: LayoutMode,
     stage_w: u32,
     stage_h: u32,
     scale_factor: u32,
     rdp_inline: bool,
+    pinned: &[u32],
+    screen_share_ssrc: Option<u32>,
+    active_speaker_ssrc: Option<u32>,
+    main_window_hidden: bool,
+    presenter_strip_indices: &[usize],
+    stage_page: usize,
+    max_videos_per_page: usize,
+    horizontal_strip_h: i32,
+    right_strip_w: i32,
+    tiles: &[(u32, Option<&str>)],
+) -> Vec<(String, u32, u32, bool, u32)> {
+    compute_remote_tile_viewports_with_strip_and_self(
+        mode,
+        stage_w,
+        stage_h,
+        scale_factor,
+        rdp_inline,
+        false,
+        pinned,
+        screen_share_ssrc,
+        active_speaker_ssrc,
+        main_window_hidden,
+        presenter_strip_indices,
+        stage_page,
+        max_videos_per_page,
+        horizontal_strip_h,
+        right_strip_w,
+        tiles,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_remote_tile_viewports_with_strip_and_self(
+    mode: LayoutMode,
+    stage_w: u32,
+    stage_h: u32,
+    scale_factor: u32,
+    rdp_inline: bool,
+    dock_self: bool,
     pinned: &[u32],
     screen_share_ssrc: Option<u32>,
     active_speaker_ssrc: Option<u32>,
@@ -93,9 +132,10 @@ pub(crate) fn compute_remote_tile_viewports_with_strip(
             is_speaking: active_speaker_ssrc == Some(ssrc),
         })
         .collect();
-    let plan = super::layout::compute_stage_plan_for_strip(
+    let plan = super::layout::compute_stage_plan_for_strip_with_self(
         mode,
         rdp_inline,
+        dock_self,
         pinned,
         stage_page,
         &tile_inputs,
@@ -112,7 +152,9 @@ pub(crate) fn compute_remote_tile_viewports_with_strip(
         LayoutMode::Gallery => {
             let visible_set: std::collections::HashSet<usize> =
                 plan.visible_gallery_indices.iter().copied().collect();
-            let visible_count = plan.visible_gallery_indices.len() + usize::from(rdp_inline);
+            let visible_count = plan.visible_gallery_indices.len()
+                + usize::from(rdp_inline)
+                + usize::from(dock_self);
             let cols =
                 super::paging::optimal_grid_columns(visible_count, sw as i32, sh as i32) as u32;
             let rows: u32 = (visible_count as u32).div_ceil(cols).max(1);
@@ -258,12 +300,18 @@ pub(crate) fn sync_remote_video_viewports(
         .iter()
         .map(|t| (t.ssrc, t.mid.as_deref()))
         .collect();
-    let reports = compute_remote_tile_viewports_with_strip(
+    let dock_self = m
+        .docked_self_tile
+        .as_ref()
+        .and_then(|w| w.upgrade())
+        .is_some();
+    let reports = compute_remote_tile_viewports_with_strip_and_self(
         m.layout_mode,
         stage_w,
         stage_h,
         scale,
         rdp_inline,
+        dock_self,
         &m.pinned_ssrcs,
         screen_share_ssrc,
         active_speaker_ssrc,

@@ -186,9 +186,15 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                             && m.popout_window.is_none()
                             && !(m.stage_is_whiteboard && m.hide_whiteboard);
                         let cap_changed = if is_strip_mode {
-                            let new_cap = crate::stage::page_size_for_mode_and_strip(
+                            let dock_self = m
+                                .docked_self_tile
+                                .as_ref()
+                                .and_then(|w| w.upgrade())
+                                .is_some();
+                            let new_cap = crate::stage::page_size_for_mode_and_strip_with_self(
                                 m.layout_mode,
                                 rdp_inline,
+                                dock_self,
                                 sw,
                                 sh,
                                 m.settings.max_videos_per_page as usize,

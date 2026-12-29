@@ -15,10 +15,10 @@ pub(crate) use cards::{
     detach_picture, make_status_badges, position_self_pip, sync_popout_window, wire_self_pip_drag,
 };
 use cards::{make_avatar_tile, make_compact_audio_chip, make_screen_card};
-use layout::{StageTileInput, compute_stage_plan_for_strip};
+use layout::{StageTileInput, compute_stage_plan_for_strip_with_self};
 pub(crate) use paging::{
     DEFAULT_HORIZONTAL_STRIP_HEIGHT, DEFAULT_RIGHT_STRIP_WIDTH, optimal_grid_columns,
-    page_size_for_mode_and_strip, spotlight_available_size,
+    page_size_for_mode_and_strip_with_self, spotlight_available_size,
 };
 use paging::{
     GALLERY_AVATAR_PAGE_SIZE, MIN_HORIZONTAL_STRIP_HEIGHT, MIN_RIGHT_STRIP_WIDTH, build_pager_bar,
@@ -131,18 +131,20 @@ pub(crate) fn rebuild_stage(
         .collect();
     let stage_w = stage_container.width().max(0) as u32;
     let stage_h = stage_container.height().max(0) as u32;
-    let strip_cap = page_size_for_mode_and_strip(
+    let strip_cap = page_size_for_mode_and_strip_with_self(
         mode,
         rdp_inline,
+        dock_self,
         stage_w,
         stage_h,
         max_videos_per_page,
         horizontal_strip_h,
         right_strip_w,
     );
-    let plan = compute_stage_plan_for_strip(
+    let plan = compute_stage_plan_for_strip_with_self(
         mode,
         rdp_inline,
+        dock_self,
         &pinned,
         stage_page,
         &tile_inputs,
@@ -299,17 +301,17 @@ pub(crate) fn rebuild_stage(
             .build();
         let mut tile_widgets =
             Vec::with_capacity(strip_tile_indices.len() + usize::from(include_self));
-        if include_self && let Some(ref p) = self_paintable {
-            let self_card =
-                crate::meeting_view::build_docked_self_tile(p, Some((h_tile_w, h_tile_h)), media);
-            strip.append(&self_card);
-            tile_widgets.push(self_card);
-        }
         for &idx in strip_tile_indices {
             let t = &tiles[idx];
             let card = make_tile(t, pinned.contains(&t.ssrc), Some((h_tile_w, h_tile_h)));
             strip.append(&card);
             tile_widgets.push(card);
+        }
+        if include_self && let Some(ref p) = self_paintable {
+            let self_card =
+                crate::meeting_view::build_docked_self_tile(p, Some((h_tile_w, h_tile_h)), media);
+            strip.append(&self_card);
+            tile_widgets.push(self_card);
         }
         if has_video_tiles && !avatars.is_empty() {
             let mut chip_widgets: Vec<gtk4::Widget> = avatars
@@ -734,6 +736,13 @@ pub(crate) fn rebuild_stage(
                     let mut strip_tiles = Vec::with_capacity(
                         plan.visible_strip_indices.len() + usize::from(dock_self_in_strip),
                     );
+                    for &idx in &plan.visible_strip_indices {
+                        let t = &tiles[idx];
+                        let card =
+                            make_tile(t, pinned.contains(&t.ssrc), Some((r_tile_w, r_tile_h)));
+                        strip.append(&card);
+                        strip_tiles.push(card);
+                    }
                     if dock_self_in_strip && let Some(ref p) = self_paintable {
                         let self_card = crate::meeting_view::build_docked_self_tile(
                             p,
@@ -742,13 +751,6 @@ pub(crate) fn rebuild_stage(
                         );
                         strip.append(&self_card);
                         strip_tiles.push(self_card);
-                    }
-                    for &idx in &plan.visible_strip_indices {
-                        let t = &tiles[idx];
-                        let card =
-                            make_tile(t, pinned.contains(&t.ssrc), Some((r_tile_w, r_tile_h)));
-                        strip.append(&card);
-                        strip_tiles.push(card);
                     }
                     const MAX_SIDEBYSIDE_AVATARS: usize = 12;
                     let show_count = if remaining_avatars.len() > MAX_SIDEBYSIDE_AVATARS {

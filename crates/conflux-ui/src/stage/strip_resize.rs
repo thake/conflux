@@ -9,7 +9,7 @@
 use super::cards::position_self_pip;
 use super::paging::{
     MAX_HORIZONTAL_STRIP_HEIGHT, MAX_RIGHT_STRIP_WIDTH, MIN_HORIZONTAL_STRIP_HEIGHT,
-    MIN_RIGHT_STRIP_WIDTH, horizontal_strip_tile_size, page_size_for_mode_and_strip,
+    MIN_RIGHT_STRIP_WIDTH, horizontal_strip_tile_size, page_size_for_mode_and_strip_with_self,
     vertical_strip_tile_size,
 };
 use super::{rebuild_stage, sync_remote_video_viewports};
@@ -375,9 +375,15 @@ fn schedule_strip_settle(ctx: &StripSettleCtx, delay_ms: u64) {
             let rdp_inline = m.rdp_active
                 && m.popout_window.is_none()
                 && !(m.stage_is_whiteboard && m.hide_whiteboard);
-            let new_cap = page_size_for_mode_and_strip(
+            let dock_self = m
+                .docked_self_tile
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .is_some();
+            let new_cap = page_size_for_mode_and_strip_with_self(
                 m.layout_mode,
                 rdp_inline,
+                dock_self,
                 sw,
                 sh,
                 m.settings.max_videos_per_page as usize,
