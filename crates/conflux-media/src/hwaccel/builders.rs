@@ -90,16 +90,17 @@ pub(super) fn has_prop(elem: &gst::Element, name: &str) -> bool {
 /// hardware encoders or non-VPX codecs.
 ///
 /// - **All real-time WebRTC VPX streams:** `end-usage = "cbr"`, `lag-in-frames = 0`,
-///   `undershoot = 100`, `overshoot = 15`, `buffer-initial-size = 500`,
-///   `buffer-optimal-size = 600`, `buffer-size = 1000`, `min-quantizer = 2`,
-///   `max-quantizer = 56`.
-/// - **Screenshare (`is_screenshare == true`):** `cpu-used = 12`, `static-threshold = 100`
-///   (skips unchanged desktop macroblocks), `token-partitions = "4"` (parallel entropy coding
-///   across `threads = min(cpus, 4)`), `noise-sensitivity = 0` (crisp UI/text edges),
-///   `keyframe-max-dist = 300` (long GOP relying on RTCP PLI/FIR), `max-intra-bitrate = 300`,
-///   and `dropframe-threshold = 25` (smooths sudden full-screen scroll spikes).
-/// - **Webcam / simulcast layers:** `cpu-used = 6`, `static-threshold = 1`, `threads = 1` /
-///   `token-partitions = "2"` below 480p or `min(cpus, 2)` / `token-partitions = "4"` at HD.
+///   `undershoot = 100`, `buffer-initial-size = 500`, `buffer-optimal-size = 600`,
+///   `buffer-size = 1000`, `min-quantizer = 2`, `max-quantizer = 56`.
+/// - **Screenshare (`is_screenshare == true`):** `cpu-used = 6` (preserves fine 4×4 intra/inter
+///   modes for crisp desktop/terminal text), `static-threshold = 100` (skips unchanged desktop
+///   macroblocks), `token-partitions = "4"` (parallel entropy coding across `threads = min(cpus, 4)`),
+///   `noise-sensitivity = 0` (crisp UI/text edges), `keyframe-max-dist = 300` (long GOP relying
+///   on RTCP PLI/FIR), `overshoot = 100`, `max-intra-bitrate = 0` (uncapped high-res keyframes),
+///   and `dropframe-threshold = 0` (no forced frame drops during window switches).
+/// - **Webcam / simulcast layers:** `cpu-used = 6`, `static-threshold = 1`, `overshoot = 15`,
+///   `threads = 1` / `token-partitions = "2"` below 480p or `min(cpus, 2)` /
+///   `token-partitions = "4"` at HD.
 pub fn tune_vpx_encoder(built: &BuiltVideoEncoder, is_screenshare: bool, height: i32) {
     if built.is_hardware || !matches!(built.element_name.as_str(), "vp8enc" | "vp9enc") {
         return;
@@ -108,12 +109,12 @@ pub fn tune_vpx_encoder(built: &BuiltVideoEncoder, is_screenshare: bool, height:
         .map(|n| n.get() as i32)
         .unwrap_or(2)
         .max(1);
-    let (cpu_used, static_threshold, threads, token_partitions) = if is_screenshare {
-        (12i32, 100i32, cpus.min(4), "4")
+    let (cpu_used, static_threshold, threads, token_partitions, overshoot) = if is_screenshare {
+        (6i32, 100i32, cpus.min(4), "4", 100i32)
     } else if height < 480 {
-        (6i32, 1i32, 1i32, "2")
+        (6i32, 1i32, 1i32, "2", 15i32)
     } else {
-        (6i32, 1i32, cpus.min(2), "4")
+        (6i32, 1i32, cpus.min(2), "4", 15i32)
     };
     if has_prop(&built.element, "cpu-used") {
         built.element.set_property("cpu-used", cpu_used);
@@ -139,7 +140,7 @@ pub fn tune_vpx_encoder(built: &BuiltVideoEncoder, is_screenshare: bool, height:
     }
     for (prop, val) in [
         ("undershoot", 100i32),
-        ("overshoot", 15i32),
+        ("overshoot", overshoot),
         ("buffer-initial-size", 500i32),
         ("buffer-optimal-size", 600i32),
         ("buffer-size", 1000i32),
@@ -154,8 +155,8 @@ pub fn tune_vpx_encoder(built: &BuiltVideoEncoder, is_screenshare: bool, height:
         for (prop, val) in [
             ("noise-sensitivity", 0i32),
             ("keyframe-max-dist", 300i32),
-            ("max-intra-bitrate", 300i32),
-            ("dropframe-threshold", 25i32),
+            ("max-intra-bitrate", 0i32),
+            ("dropframe-threshold", 0i32),
         ] {
             if has_prop(&built.element, prop) {
                 built.element.set_property(prop, val);
@@ -171,36 +172,38 @@ mod vpx_tune_tests {
     #[test]
     fn tune_vpx_encoder_distinguishes_screenshare_sd_and_hd_webcams() {
         let _ = gst::init();
-        let Ok(enc) = make_configured_encoder("vp8enc", VideoCodec::Vp8, 1_500_000, 30, false)
+        let Ok(enc) = make_configured_encoder("vp8enc", VideoCodec::Vp8, 2_500_000, 30, false)
         else {
             return;
         };
         tune_vpx_encoder(&enc, true, 1440);
-        assert_eq!(enc.element.property::<i32>("cpu-used"), 12);
+        assert_eq!(enc.element.property::<i32>("cpu-used"), 6);
         assert_eq!(enc.element.property::<i32>("static-threshold"), 100);
         assert_eq!(enc.element.property::<i32>("noise-sensitivity"), 0);
         assert_eq!(enc.element.property::<i32>("keyframe-max-dist"), 300);
         assert_eq!(enc.element.property::<i32>("lag-in-frames"), 0);
-        assert_eq!(enc.element.property::<i32>("overshoot"), 15);
+        assert_eq!(enc.element.property::<i32>("overshoot"), 100);
         assert_eq!(enc.element.property::<i32>("undershoot"), 100);
         assert_eq!(enc.element.property::<i32>("buffer-initial-size"), 500);
         assert_eq!(enc.element.property::<i32>("buffer-optimal-size"), 600);
         assert_eq!(enc.element.property::<i32>("buffer-size"), 1000);
         assert_eq!(enc.element.property::<i32>("min-quantizer"), 2);
         assert_eq!(enc.element.property::<i32>("max-quantizer"), 56);
-        assert_eq!(enc.element.property::<i32>("max-intra-bitrate"), 300);
-        assert_eq!(enc.element.property::<i32>("dropframe-threshold"), 25);
+        assert_eq!(enc.element.property::<i32>("max-intra-bitrate"), 0);
+        assert_eq!(enc.element.property::<i32>("dropframe-threshold"), 0);
         let ss_threads = enc.element.property::<i32>("threads");
         assert!((1..=4).contains(&ss_threads));
 
         tune_vpx_encoder(&enc, false, 360);
         assert_eq!(enc.element.property::<i32>("cpu-used"), 6);
         assert_eq!(enc.element.property::<i32>("static-threshold"), 1);
+        assert_eq!(enc.element.property::<i32>("overshoot"), 15);
         assert_eq!(enc.element.property::<i32>("threads"), 1);
 
         tune_vpx_encoder(&enc, false, 720);
         assert_eq!(enc.element.property::<i32>("cpu-used"), 6);
         assert_eq!(enc.element.property::<i32>("static-threshold"), 1);
+        assert_eq!(enc.element.property::<i32>("overshoot"), 15);
         let hd_threads = enc.element.property::<i32>("threads");
         assert!((1..=2).contains(&hd_threads));
     }

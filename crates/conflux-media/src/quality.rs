@@ -164,11 +164,13 @@ impl AdaptiveBitrateConfig {
         }
     }
 
-    /// Default bounds for WebRTC screen share streams up to 1080p Full HD.
+    /// Default bounds for WebRTC screen share streams up to QHD (`2560×1600`).
+    /// Starts at `2.5 Mbps` for crisp text on 1440p+ monitors while damage-driven capture and
+    /// `static-threshold=100` keep static slides down around 100–200 kbps.
     pub const fn webrtc_screenshare() -> Self {
         Self {
-            min_bps: 200_000,
-            start_bps: 1_500_000,
+            min_bps: 250_000,
+            start_bps: 2_500_000,
             max_bps: 4_000_000,
             audio_reserve_bps: 64_000,
         }
