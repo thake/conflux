@@ -9,8 +9,7 @@
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use tracing::warn;
 
 const PRESET_OFFICE_JPG: &[u8] = include_bytes!("../../assets/backgrounds/modern_office.jpg");
@@ -22,6 +21,7 @@ mod rvm_download;
 mod segmenter;
 #[cfg(test)]
 mod tests;
+mod types;
 mod video_bg;
 
 use filters::*;
@@ -43,109 +43,18 @@ pub use rvm_download::{
 pub use segmenter::{
     SegmentationQuality, SharedSegmentationQuality, new_shared_segmentation_quality,
 };
+pub use types::{
+    BackgroundEffect, BackgroundPreset, SharedBackgroundEffect, global_segmentation_quality,
+    new_shared_background_effect, set_global_segmentation_quality,
+};
 pub use video_bg::{
     MAX_BACKGROUND_VIDEO_BYTES, load_background_video_thumbnail_rgba, validate_background_video,
 };
-
-static GLOBAL_SEG_QUALITY: AtomicU8 = AtomicU8::new(1); // 0=Fast, 1=Balanced, 2=UltraRvm
-
-/// Updates the process-wide default [`SegmentationQuality`] used by all live camera pipelines.
-pub fn set_global_segmentation_quality(quality: SegmentationQuality) {
-    let code = match quality {
-        SegmentationQuality::Fast => 0,
-        SegmentationQuality::Balanced => 1,
-        SegmentationQuality::UltraRvm => 2,
-    };
-    GLOBAL_SEG_QUALITY.store(code, Ordering::Relaxed);
-}
-
-/// Returns the active process-wide [`SegmentationQuality`].
-pub fn global_segmentation_quality() -> SegmentationQuality {
-    match GLOBAL_SEG_QUALITY.load(Ordering::Relaxed) {
-        0 => SegmentationQuality::Fast,
-        2 => SegmentationQuality::UltraRvm,
-        _ => SegmentationQuality::Balanced,
-    }
-}
 
 /// Returns the active Vulkan GPU adapter name used for virtual background post-processing,
 /// or `None` when running on the CPU fallback (e.g. `--no-hw-accel` or no Vulkan GPU).
 pub fn active_effects_gpu_adapter_name() -> Option<String> {
     GpuEffectEngine::active_adapter_name()
-}
-
-/// Built-in static and animated virtual background presets bundled with `conflux-media`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackgroundPreset {
-    ModernOffice,
-    WarmStudio,
-    MinimalGradient,
-    AnimatedAurora,
-    AnimatedStudio,
-}
-
-/// Selected webcam background effect.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum BackgroundEffect {
-    #[default]
-    Off,
-    SoftBlur,
-    StrongBlur,
-    Preset(BackgroundPreset),
-    Image(PathBuf),
-    Video(PathBuf),
-}
-
-impl BackgroundEffect {
-    pub fn as_key(&self) -> String {
-        match self {
-            BackgroundEffect::Off => "off".into(),
-            BackgroundEffect::SoftBlur => "blur_soft".into(),
-            BackgroundEffect::StrongBlur => "blur_strong".into(),
-            BackgroundEffect::Preset(BackgroundPreset::ModernOffice) => "preset:office".into(),
-            BackgroundEffect::Preset(BackgroundPreset::WarmStudio) => "preset:studio".into(),
-            BackgroundEffect::Preset(BackgroundPreset::MinimalGradient) => "preset:gradient".into(),
-            BackgroundEffect::Preset(BackgroundPreset::AnimatedAurora) => "preset:aurora".into(),
-            BackgroundEffect::Preset(BackgroundPreset::AnimatedStudio) => {
-                "preset:studio_motion".into()
-            }
-            BackgroundEffect::Image(p) => format!("image:{}", p.display()),
-            BackgroundEffect::Video(p) => format!("video:{}", p.display()),
-        }
-    }
-
-    pub fn from_key(key: &str) -> Self {
-        if let Some(rest) = key.strip_prefix("image:") {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                return BackgroundEffect::Image(PathBuf::from(trimmed));
-            }
-        }
-        if let Some(rest) = key.strip_prefix("video:") {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                return BackgroundEffect::Video(PathBuf::from(trimmed));
-            }
-        }
-        match key {
-            "blur_soft" => BackgroundEffect::SoftBlur,
-            "blur_strong" => BackgroundEffect::StrongBlur,
-            "preset:office" => BackgroundEffect::Preset(BackgroundPreset::ModernOffice),
-            "preset:studio" => BackgroundEffect::Preset(BackgroundPreset::WarmStudio),
-            "preset:gradient" => BackgroundEffect::Preset(BackgroundPreset::MinimalGradient),
-            "preset:aurora" => BackgroundEffect::Preset(BackgroundPreset::AnimatedAurora),
-            "preset:studio_motion" => BackgroundEffect::Preset(BackgroundPreset::AnimatedStudio),
-            _ => BackgroundEffect::Off,
-        }
-    }
-}
-
-/// Thread-safe handle shared between the GTK4 UI and live GStreamer camera pipelines
-/// so background effects can be toggled instantaneously mid-call without restarting the camera.
-pub type SharedBackgroundEffect = Arc<RwLock<BackgroundEffect>>;
-
-pub fn new_shared_background_effect(initial: BackgroundEffect) -> SharedBackgroundEffect {
-    Arc::new(RwLock::new(initial))
 }
 
 /// Attaches an in-place `RGBA` pad probe onto `capsfilter`'s `"src"` pad that applies
@@ -183,12 +92,27 @@ pub fn attach_rgba_effect_probe(capsfilter: &gst::Element, effect: SharedBackgro
         if w <= 0 || h <= 0 {
             return gst::PadProbeReturn::Ok;
         }
+        let is_i420 = s.get::<&str>("format").ok() == Some("I420");
         if let Some(gst::PadProbeData::Buffer(buf)) = &mut info.data {
             let writable = buf.make_mut();
             if let Ok(mut map) = writable.map_writable()
                 && let Ok(mut proc) = processor.lock()
             {
-                proc.process_rgba_in_place(map.as_mut_slice(), w as usize, h as usize, &current);
+                if is_i420 {
+                    proc.process_i420_in_place(
+                        map.as_mut_slice(),
+                        w as usize,
+                        h as usize,
+                        &current,
+                    );
+                } else {
+                    proc.process_rgba_in_place(
+                        map.as_mut_slice(),
+                        w as usize,
+                        h as usize,
+                        &current,
+                    );
+                }
             }
         }
         gst::PadProbeReturn::Ok
@@ -230,6 +154,7 @@ pub struct BackgroundProcessor {
     guided_scratch: GuidedScratch,
     work_buf: Vec<u8>,
     tmp_buf: Vec<u8>,
+    i420_cpu_rgba: Vec<u8>,
     anim_bg_buf: Vec<u8>,
     blur_accum: Vec<f32>,
     blur_tmp: Vec<f32>,
@@ -280,6 +205,7 @@ impl BackgroundProcessor {
             guided_scratch: GuidedScratch::default(),
             work_buf: Vec::new(),
             tmp_buf: Vec::new(),
+            i420_cpu_rgba: Vec::new(),
             anim_bg_buf: Vec::new(),
             blur_accum: Vec::new(),
             blur_tmp: Vec::new(),
@@ -369,6 +295,7 @@ impl BackgroundProcessor {
         self.guided_scratch = GuidedScratch::default();
         self.work_buf = Vec::new();
         self.tmp_buf = Vec::new();
+        self.i420_cpu_rgba = Vec::new();
         self.anim_bg_buf = Vec::new();
         self.blur_accum = Vec::new();
         self.blur_tmp = Vec::new();
@@ -385,13 +312,15 @@ impl BackgroundProcessor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_gpu_segmentation(
         &mut self,
-        rgba: &[u8],
+        frame: &[u8],
         width: usize,
         height: usize,
         requested: SegmentationQuality,
         need_decontam_fg: bool,
+        is_i420: bool,
     ) -> Option<GpuInferenceOutput> {
         let gpu_engine = self.gpu_engine.as_mut()?;
         match requested {
@@ -400,10 +329,14 @@ impl BackgroundProcessor {
                     self.rvm_session.reset_states();
                     gpu_engine.reset_ema();
                 }
-                if let Some(out) =
-                    self.rvm_session
-                        .infer_gpu(gpu_engine, rgba, width, height, need_decontam_fg)
-                {
+                if let Some(out) = self.rvm_session.infer_gpu(
+                    gpu_engine,
+                    frame,
+                    width,
+                    height,
+                    need_decontam_fg,
+                    is_i420,
+                ) {
                     self.last_active_quality = Some(SegmentationQuality::UltraRvm);
                     self.last_inference_used_gpu = true;
                     return Some(out);
@@ -414,7 +347,7 @@ impl BackgroundProcessor {
                 let out = self
                     .balanced_model
                     .as_ref()?
-                    .infer_gpu(gpu_engine, rgba, width, height)?;
+                    .infer_gpu(gpu_engine, frame, width, height, is_i420)?;
                 self.last_active_quality = Some(SegmentationQuality::Balanced);
                 self.last_inference_used_gpu = true;
                 Some(out)
@@ -429,7 +362,7 @@ impl BackgroundProcessor {
                 let out = self
                     .balanced_model
                     .as_ref()?
-                    .infer_gpu(gpu_engine, rgba, width, height)?;
+                    .infer_gpu(gpu_engine, frame, width, height, is_i420)?;
                 self.last_active_quality = Some(SegmentationQuality::Balanced);
                 self.last_inference_used_gpu = true;
                 Some(out)
@@ -444,7 +377,7 @@ impl BackgroundProcessor {
                 let out = self
                     .fast_model
                     .as_ref()?
-                    .infer_gpu(gpu_engine, rgba, width, height)?;
+                    .infer_gpu(gpu_engine, frame, width, height, is_i420)?;
                 self.last_active_quality = Some(SegmentationQuality::Fast);
                 self.last_inference_used_gpu = true;
                 Some(out)
@@ -530,11 +463,13 @@ impl BackgroundProcessor {
         res
     }
 
-    /// Processes a mutable `RGBA` frame (`width × height × 4`) in place according to `effect`.
-    /// Releases scratch buffers and returns immediately when `effect == BackgroundEffect::Off`.
-    pub fn process_rgba_in_place(
+    /// Processes a mutable tight-packed `I420` frame (`width × height × 3 / 2`) in place.
+    /// On Vulkan GPU (`width % 8 == 0 && height % 2 == 0`), uploads & reads back compact I420
+    /// directly (2.67× less RAM bandwidth and zero CPU `videoconvert`!); falls back cleanly to CPU
+    /// BT.601 conversion when `--no-hw-accel` is active or dimensions are non-multiple-of-8.
+    pub fn process_i420_in_place(
         &mut self,
-        rgba: &mut [u8],
+        i420: &mut [u8],
         width: usize,
         height: usize,
         effect: &BackgroundEffect,
@@ -545,14 +480,46 @@ impl BackgroundProcessor {
             }
             return;
         }
-        if rgba.len() < width * height * 4 {
+        let expected = (width * height * 3) / 2;
+        if i420.len() < expected || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return;
         }
-        // Stop background video decoder immediately if user switched away from a Video effect
+        if width.is_multiple_of(8) && self.try_process_gpu_frame(i420, width, height, effect, true)
+        {
+            return;
+        }
+        // CPU fallback (or odd width): convert I420 -> RGBA -> process -> I420
+        let mut rgba = std::mem::take(&mut self.i420_cpu_rgba);
+        i420_to_rgba_cpu(i420, width, height, &mut rgba);
+        self.process_rgba_in_place(&mut rgba, width, height, effect);
+        rgba_to_i420_cpu(&rgba, width, height, i420);
+        self.i420_cpu_rgba = rgba;
+    }
+
+    fn try_process_gpu_frame(
+        &mut self,
+        frame: &mut [u8],
+        width: usize,
+        height: usize,
+        effect: &BackgroundEffect,
+        is_i420: bool,
+    ) -> bool {
         if !matches!(effect, BackgroundEffect::Video(_)) && self.video_player.is_some() {
             self.video_player = None;
         }
-
+        if crate::hwaccel::is_hw_accel_enabled() {
+            if !self.gpu_probed {
+                self.gpu_engine = GpuEffectEngine::try_new();
+                self.gpu_probed = true;
+            }
+        } else if self.gpu_engine.is_some() {
+            self.gpu_engine = None;
+            self.gpu_probed = false;
+            self.last_inference_used_gpu = false;
+        }
+        if self.gpu_engine.is_none() {
+            return false;
+        }
         let is_blur = matches!(
             effect,
             BackgroundEffect::SoftBlur | BackgroundEffect::StrongBlur
@@ -562,12 +529,73 @@ impl BackgroundProcessor {
             BackgroundEffect::SoftBlur => Some(((9 * width) / 640).clamp(4, 16)),
             _ => None,
         };
+        let has_replacement_bg = self.prepare_replacement_bg(effect, width, height);
+        if !is_blur && !has_replacement_bg {
+            return true;
+        }
         let requested_quality = self
             .quality_override
             .unwrap_or_else(global_segmentation_quality);
+        let Some(gpu_out) =
+            self.run_gpu_segmentation(frame, width, height, requested_quality, !is_blur, is_i420)
+        else {
+            return false;
+        };
+        let replacement_slice: Option<&[u8]> = if is_blur {
+            None
+        } else if matches!(
+            effect,
+            BackgroundEffect::Preset(
+                BackgroundPreset::AnimatedAurora | BackgroundPreset::AnimatedStudio
+            ) | BackgroundEffect::Video(_)
+        ) {
+            Some(&self.anim_bg_buf)
+        } else {
+            self.cached_bg.as_ref().map(|c| c.rgba.as_slice())
+        };
+        let (lo, hi) = if is_blur { (0.14, 0.86) } else { (0.20, 0.84) };
+        let refine_radius = if gpu_out.is_rvm {
+            0u32
+        } else {
+            let base_r = if is_blur { 6usize } else { 4usize };
+            ((base_r * width) / 640).clamp(2, 8) as u32
+        };
+        let req = GpuZeroCopyRequest {
+            width,
+            height,
+            mask_w: gpu_out.mask_w,
+            mask_h: gpu_out.mask_h,
+            raw_mask_buf: &gpu_out.mask_buf,
+            raw_fgr_buf: gpu_out.fgr_buf.as_ref(),
+            raw_is_f16: gpu_out.is_f16,
+            raw_is_two_ch: gpu_out.is_two_ch,
+            apply_ema: !gpu_out.is_rvm,
+            refine_radius,
+            lo,
+            hi,
+            sigma_color: if is_blur { 0.14 } else { 0.10 },
+            blur_radius: blur_radius_opt.map(|r| r as u32),
+            replacement_bg_rgba: replacement_slice,
+            bg_version: self.bg_version,
+            is_i420,
+        };
+        let mask_capture = if cfg!(test) && !is_i420 {
+            Some(&mut self.full_mask)
+        } else {
+            None
+        };
+        self.gpu_engine
+            .as_mut()
+            .is_some_and(|gpu| gpu.process_gpu_outputs(frame, &req, mask_capture))
+    }
 
-        // Resolve static/animated/video replacement background if needed
-        let has_replacement_bg = match effect {
+    fn prepare_replacement_bg(
+        &mut self,
+        effect: &BackgroundEffect,
+        width: usize,
+        height: usize,
+    ) -> bool {
+        match effect {
             BackgroundEffect::Preset(BackgroundPreset::AnimatedAurora) => {
                 let t = self.start_instant.elapsed().as_secs_f32();
                 render_animated_aurora_rgba(&mut self.anim_bg_buf, width, height, t);
@@ -605,81 +633,50 @@ impl BackgroundProcessor {
             BackgroundEffect::SoftBlur | BackgroundEffect::StrongBlur | BackgroundEffect::Off => {
                 false
             }
-        };
+        }
+    }
 
+    /// Processes a mutable `RGBA` frame (`width × height × 4`) in place according to `effect`.
+    /// Releases scratch buffers and returns immediately when `effect == BackgroundEffect::Off`.
+    pub fn process_rgba_in_place(
+        &mut self,
+        rgba: &mut [u8],
+        width: usize,
+        height: usize,
+        effect: &BackgroundEffect,
+    ) {
+        if matches!(effect, BackgroundEffect::Off) || width == 0 || height == 0 {
+            if self.has_allocated_buffers() {
+                self.release_buffers();
+            }
+            return;
+        }
+        if rgba.len() < width * height * 4 {
+            return;
+        }
+        if self.try_process_gpu_frame(rgba, width, height, effect, false) {
+            return;
+        }
+        // --- CPU fallback path (when --no-hw-accel is active or no Vulkan GPU is available) ---
+        if !matches!(effect, BackgroundEffect::Video(_)) && self.video_player.is_some() {
+            self.video_player = None;
+        }
+        let is_blur = matches!(
+            effect,
+            BackgroundEffect::SoftBlur | BackgroundEffect::StrongBlur
+        );
+        let blur_radius_opt = match effect {
+            BackgroundEffect::StrongBlur => Some(((18 * width) / 640).clamp(8, 30)),
+            BackgroundEffect::SoftBlur => Some(((9 * width) / 640).clamp(4, 16)),
+            _ => None,
+        };
+        let has_replacement_bg = self.prepare_replacement_bg(effect, width, height);
         if !is_blur && !has_replacement_bg {
             return;
         }
-
-        // Unified zero-readback Vulkan GPU path (shared tract-wgpu + effects wgpu::Device):
-        // 1 RGBA upload -> GPU ingest -> tract-wgpu FP16 (TapedRunnable) -> GPU EMA + refine +
-        // half-res masked blur + composite -> 1 RGBA readback!
-        if crate::hwaccel::is_hw_accel_enabled() {
-            if !self.gpu_probed {
-                self.gpu_engine = GpuEffectEngine::try_new();
-                self.gpu_probed = true;
-            }
-        } else if self.gpu_engine.is_some() {
-            self.gpu_engine = None;
-            self.gpu_probed = false;
-            self.last_inference_used_gpu = false;
-        }
-
-        if self.gpu_engine.is_some()
-            && let Some(gpu_out) =
-                self.run_gpu_segmentation(rgba, width, height, requested_quality, !is_blur)
-        {
-            let replacement_slice: Option<&[u8]> = if is_blur {
-                None
-            } else if matches!(
-                effect,
-                BackgroundEffect::Preset(
-                    BackgroundPreset::AnimatedAurora | BackgroundPreset::AnimatedStudio
-                ) | BackgroundEffect::Video(_)
-            ) {
-                Some(&self.anim_bg_buf)
-            } else {
-                self.cached_bg.as_ref().map(|c| c.rgba.as_slice())
-            };
-
-            let (lo, hi) = if is_blur { (0.14, 0.86) } else { (0.20, 0.84) };
-            let refine_radius = if gpu_out.is_rvm {
-                0u32
-            } else {
-                let base_r = if is_blur { 6usize } else { 4usize };
-                ((base_r * width) / 640).clamp(2, 8) as u32
-            };
-            let req = GpuZeroCopyRequest {
-                width,
-                height,
-                mask_w: gpu_out.mask_w,
-                mask_h: gpu_out.mask_h,
-                raw_mask_buf: &gpu_out.mask_buf,
-                raw_fgr_buf: gpu_out.fgr_buf.as_ref(),
-                raw_is_f16: gpu_out.is_f16,
-                raw_is_two_ch: gpu_out.is_two_ch,
-                apply_ema: !gpu_out.is_rvm,
-                refine_radius,
-                lo,
-                hi,
-                sigma_color: if is_blur { 0.14 } else { 0.10 },
-                blur_radius: blur_radius_opt.map(|r| r as u32),
-                replacement_bg_rgba: replacement_slice,
-                bg_version: self.bg_version,
-            };
-            let mask_capture = if cfg!(test) {
-                Some(&mut self.full_mask)
-            } else {
-                None
-            };
-            if let Some(ref mut gpu) = self.gpu_engine
-                && gpu.process_gpu_outputs(rgba, &req, mask_capture)
-            {
-                return;
-            }
-        }
-
-        // --- CPU fallback path (when --no-hw-accel is active or no Vulkan GPU is available) ---
+        let requested_quality = self
+            .quality_override
+            .unwrap_or_else(global_segmentation_quality);
         let Some((mask_w, mask_h, is_rvm)) =
             self.run_segmentation(rgba, width, height, requested_quality, !is_blur)
         else {

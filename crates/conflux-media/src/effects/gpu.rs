@@ -18,6 +18,16 @@ use tract_onnx::prelude::{DatumType, Tensor};
 
 const INGEST_WGSL: &str = include_str!("ingest.wgsl");
 const SHADER_WGSL: &str = include_str!("shaders.wgsl");
+const YUV_WGSL: &str = include_str!("yuv.wgsl");
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct YuvParams {
+    width: u32,
+    height: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -60,6 +70,10 @@ struct SharedGpuContext {
     adapter_name: String,
     ingest_bgl: wgpu::BindGroupLayout,
     ingest_pipeline: wgpu::ComputePipeline,
+    yuv_bgl: wgpu::BindGroupLayout,
+    i420_to_rgba_pipeline: wgpu::ComputePipeline,
+    rgba_to_i420_y_pipeline: wgpu::ComputePipeline,
+    rgba_to_i420_uv_pipeline: wgpu::ComputePipeline,
     post_bgl0: wgpu::BindGroupLayout,
     post_bgl1: wgpu::BindGroupLayout,
     ema_pipeline: wgpu::ComputePipeline,
@@ -168,6 +182,35 @@ impl SharedGpuContext {
             cache: None,
         });
 
+        // GPU-native BT.601 I420 <-> RGBA8 pipelines (only 2 storage buffers)
+        let yuv_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("conflux-effects-yuv-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(YUV_WGSL.into()),
+        });
+        let yuv_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("conflux-yuv-bgl"),
+            entries: &[
+                entry(0, wgpu::BufferBindingType::Uniform),
+                entry(1, storage_ro),
+                entry(2, storage_rw),
+            ],
+        });
+        let yuv_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("conflux-yuv-pl"),
+            bind_group_layouts: &[Some(&yuv_bgl)],
+            immediate_size: 0,
+        });
+        let make_yuv = |entry_point: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry_point),
+                layout: Some(&yuv_pl),
+                module: &yuv_shader,
+                entry_point: Some(entry_point),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+
         // Post-processing pipelines (6 + 2 = 8 storage buffers, within WebGPU base limit)
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("conflux-effects-wgsl"),
@@ -214,6 +257,10 @@ impl SharedGpuContext {
             composite_pipeline: make_post("composite"),
             ingest_bgl,
             ingest_pipeline,
+            yuv_bgl,
+            i420_to_rgba_pipeline: make_yuv("i420_to_rgba"),
+            rgba_to_i420_y_pipeline: make_yuv("rgba_to_i420_y"),
+            rgba_to_i420_uv_pipeline: make_yuv("rgba_to_i420_uv"),
             post_bgl0,
             post_bgl1,
             device,
@@ -251,8 +298,10 @@ struct GpuBuffers {
     last_bg_version: Option<u64>,
     ema_primed: bool,
     ingest_params_buf: wgpu::Buffer,
+    _yuv_params_buf: wgpu::Buffer,
     params_buf: wgpu::Buffer,
     src_buf: wgpu::Buffer,
+    i420_buf: wgpu::Buffer,
     _coarse_mask_buf: wgpu::Buffer,
     refined_mask_buf: wgpu::Buffer,
     _blur_tmp_buf: wgpu::Buffer,
@@ -260,8 +309,11 @@ struct GpuBuffers {
     out_buf: wgpu::Buffer,
     dummy_buf: wgpu::Buffer,
     readback_buf: wgpu::Buffer,
+    i420_readback_buf: wgpu::Buffer,
     mask_readback_buf: wgpu::Buffer,
     post_bg0: wgpu::BindGroup,
+    i420_in_bg: wgpu::BindGroup,
+    i420_out_bg: wgpu::BindGroup,
     ingest_cache: Option<(bool, bool, DeviceTensor, wgpu::BindGroup)>,
 }
 
@@ -290,6 +342,7 @@ pub(super) struct GpuZeroCopyRequest<'a> {
     pub(super) blur_radius: Option<u32>,
     pub(super) replacement_bg_rgba: Option<&'a [u8]>,
     pub(super) bg_version: u64,
+    pub(super) is_i420: bool,
 }
 
 impl GpuEffectEngine {
@@ -327,6 +380,7 @@ impl GpuEffectEngine {
         }
         let dev = &self.ctx.device;
         let frame_bytes = (width * height * 4).max(16) as u64;
+        let i420_bytes = ((width * height * 3) / 2).max(16) as u64;
         let mask_bytes = (mask_w * mask_h * 4).max(16) as u64;
         let blur_w = width.div_ceil(2);
         let blur_h = height.div_ceil(2);
@@ -346,6 +400,11 @@ impl GpuEffectEngine {
             std::mem::size_of::<IngestParams>() as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
+        let yuv_params_buf = mk(
+            "yuv_params",
+            std::mem::size_of::<YuvParams>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
         let params_buf = mk(
             "params",
             std::mem::size_of::<GpuParams>() as u64,
@@ -355,6 +414,13 @@ impl GpuEffectEngine {
             "src_rgba",
             frame_bytes,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let i420_buf = mk(
+            "i420_io",
+            i420_bytes,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         );
         let coarse_mask_buf = mk("coarse_mask", mask_bytes, wgpu::BufferUsages::STORAGE);
         let refined_mask_buf = mk(
@@ -379,11 +445,63 @@ impl GpuEffectEngine {
             frame_bytes,
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         );
+        let i420_readback_buf = mk(
+            "readback_i420",
+            i420_bytes,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
         let mask_readback_buf = mk(
             "readback_mask",
             frame_bytes,
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         );
+
+        let yuv_params = YuvParams {
+            width: width as u32,
+            height: height as u32,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        self.ctx
+            .queue
+            .write_buffer(&yuv_params_buf, 0, bytemuck::bytes_of(&yuv_params));
+
+        let i420_in_bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("conflux-i420-in-bg"),
+            layout: &self.ctx.yuv_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: yuv_params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: i420_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: src_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let i420_out_bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("conflux-i420-out-bg"),
+            layout: &self.ctx.yuv_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: yuv_params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: out_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: i420_buf.as_entire_binding(),
+                },
+            ],
+        });
 
         let post_bg0 = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("conflux-effects-bg0"),
@@ -428,8 +546,10 @@ impl GpuEffectEngine {
             last_bg_version: None,
             ema_primed: false,
             ingest_params_buf,
+            _yuv_params_buf: yuv_params_buf,
             params_buf,
             src_buf,
+            i420_buf,
             _coarse_mask_buf: coarse_mask_buf,
             refined_mask_buf,
             _blur_tmp_buf: blur_tmp_buf,
@@ -437,28 +557,43 @@ impl GpuEffectEngine {
             out_buf,
             dummy_buf,
             readback_buf,
+            i420_readback_buf,
             mask_readback_buf,
             post_bg0,
+            i420_in_bg,
+            i420_out_bg,
             ingest_cache: None,
         });
     }
 
-    /// Uploads the incoming RGBA frame **once** into `src_buf` and runs a lightweight WGSL
-    /// compute shader that downsamples + normalizes it directly into a GPU-resident `tract-wgpu`
-    /// `LazyHostStorage` input tensor (zero CPU downsample or `Vec<f16>` allocation!).
+    /// Uploads the incoming frame (`RGBA8` or compact `I420` — 2.67× smaller!) **once** and runs
+    /// lightweight WGSL compute passes (optional `i420_to_rgba` + `ingest_rgba`) directly into a
+    /// cached GPU-resident `tract-wgpu` `DeviceTensor` (zero CPU downsample or `Vec<f16>` alloc!).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn upload_and_ingest_tensor(
         &mut self,
-        rgba: &[u8],
+        frame_bytes_in: &[u8],
         width: usize,
         height: usize,
         mask_w: usize,
         mask_h: usize,
         is_nchw: bool,
         is_f16: bool,
+        is_i420: bool,
     ) -> Option<Tensor> {
-        let frame_bytes = width * height * 4;
-        if rgba.len() < frame_bytes || mask_w == 0 || !mask_w.is_multiple_of(2) || mask_h == 0 {
+        let required_bytes = if is_i420 {
+            if !width.is_multiple_of(8) || !height.is_multiple_of(2) {
+                return None;
+            }
+            (width * height * 3) / 2
+        } else {
+            width * height * 4
+        };
+        if frame_bytes_in.len() < required_bytes
+            || mask_w == 0
+            || !mask_w.is_multiple_of(2)
+            || mask_h == 0
+        {
             return None;
         }
         self.ensure_buffers(width, height, mask_w, mask_h);
@@ -520,7 +655,11 @@ impl GpuEffectEngine {
             _pad2: 0,
         };
         let q = &self.ctx.queue;
-        q.write_buffer(&bufs.src_buf, 0, &rgba[..frame_bytes]);
+        if is_i420 {
+            q.write_buffer(&bufs.i420_buf, 0, &frame_bytes_in[..required_bytes]);
+        } else {
+            q.write_buffer(&bufs.src_buf, 0, &frame_bytes_in[..required_bytes]);
+        }
         q.write_buffer(&bufs.ingest_params_buf, 0, bytemuck::bytes_of(&ip));
 
         let mut enc = self
@@ -534,6 +673,15 @@ impl GpuEffectEngine {
                 label: Some("conflux-ingest-pass"),
                 timestamp_writes: None,
             });
+            if is_i420 {
+                pass.set_pipeline(&self.ctx.i420_to_rgba_pipeline);
+                pass.set_bind_group(0, &bufs.i420_in_bg, &[]);
+                pass.dispatch_workgroups(
+                    (width as u32).div_ceil(16),
+                    (height as u32).div_ceil(16),
+                    1,
+                );
+            }
             pass.set_pipeline(&self.ctx.ingest_pipeline);
             pass.set_bind_group(0, ingest_bg, &[]);
             pass.dispatch_workgroups(
@@ -550,16 +698,24 @@ impl GpuEffectEngine {
     }
 
     /// Runs zero-readback GPU post-processing directly over `tract-wgpu`'s VRAM output buffers
-    /// (`raw_mask_buf` + optional `raw_fgr_buf`), writing the final processed frame into `rgba`
-    /// with a single GPU->CPU readback.
+    /// (`raw_mask_buf` + optional `raw_fgr_buf`), writing the final processed frame into `out_frame`
+    /// (`RGBA8` or compact `I420`) with a single GPU->CPU readback.
     pub(super) fn process_gpu_outputs(
         &mut self,
-        rgba: &mut [u8],
+        out_frame: &mut [u8],
         req: &GpuZeroCopyRequest<'_>,
         mut mask_out: Option<&mut Vec<f32>>,
     ) -> bool {
         let frame_bytes = req.width * req.height * 4;
-        if rgba.len() < frame_bytes {
+        let out_bytes = if req.is_i420 {
+            if !req.width.is_multiple_of(8) || !req.height.is_multiple_of(2) {
+                return false;
+            }
+            (req.width * req.height * 3) / 2
+        } else {
+            frame_bytes
+        };
+        if out_frame.len() < out_bytes {
             return false;
         }
         self.ensure_buffers(req.width, req.height, req.mask_w, req.mask_h);
@@ -571,10 +727,15 @@ impl GpuEffectEngine {
         let blur_h = req.height.div_ceil(2) as u32;
         let half_blur_r = req.blur_radius.map_or(0, |r| r.div_ceil(2).max(2));
         let has_prev = bufs.ema_primed;
+        // RVM direct-mask fusion: when EMA and bilateral refinement are both off (and no test mask
+        // readback is requested), blur & composite read `raw_model_mask` directly via bilinear F16/F32
+        // sampling, skipping both `ema_mask` and `refine_mask_h` passes completely!
+        let is_rvm_direct = !req.apply_ema && req.refine_radius == 0 && mask_out.is_none();
         let flags = u32::from(req.raw_is_f16)
             | (u32::from(req.raw_is_two_ch) << 1)
             | (u32::from(req.apply_ema) << 2)
-            | (u32::from(has_prev) << 3);
+            | (u32::from(has_prev) << 3)
+            | (u32::from(is_rvm_direct) << 5);
 
         let params = GpuParams {
             width: req.width as u32,
@@ -604,7 +765,6 @@ impl GpuEffectEngine {
             q.write_buffer(&bufs.bg_buf, 0, &bg[..frame_bytes]);
             bufs.last_bg_version = Some(req.bg_version);
         } else if req.blur_radius.is_some() {
-            // Half-res blur pass overwrites bg_buf[0..blur_w*blur_h] on GPU.
             bufs.last_bg_version = None;
         }
 
@@ -650,14 +810,16 @@ impl GpuEffectEngine {
             pass.set_bind_group(0, &bufs.post_bg0, &[]);
             pass.set_bind_group(1, &post_bg1, &[]);
 
-            pass.set_pipeline(&self.ctx.ema_pipeline);
-            pass.dispatch_workgroups(mask_wg_x, mask_wg_y, 1);
+            if !is_rvm_direct {
+                pass.set_pipeline(&self.ctx.ema_pipeline);
+                pass.dispatch_workgroups(mask_wg_x, mask_wg_y, 1);
 
-            pass.set_pipeline(&self.ctx.refine_h_pipeline);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-            if req.refine_radius > 0 {
-                pass.set_pipeline(&self.ctx.refine_v_pipeline);
+                pass.set_pipeline(&self.ctx.refine_h_pipeline);
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
+                if req.refine_radius > 0 {
+                    pass.set_pipeline(&self.ctx.refine_v_pipeline);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
             }
 
             if req.blur_radius.is_some() {
@@ -669,9 +831,39 @@ impl GpuEffectEngine {
 
             pass.set_pipeline(&self.ctx.composite_pipeline);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
+
+            if req.is_i420 {
+                pass.set_bind_group(0, &bufs.i420_out_bg, &[]);
+                pass.set_pipeline(&self.ctx.rgba_to_i420_y_pipeline);
+                pass.dispatch_workgroups(((req.width / 4) as u32).div_ceil(16), wg_y, 1);
+                pass.set_pipeline(&self.ctx.rgba_to_i420_uv_pipeline);
+                pass.dispatch_workgroups(
+                    ((req.width / 8) as u32).div_ceil(16),
+                    ((req.height / 2) as u32).div_ceil(16),
+                    1,
+                );
+            }
         }
 
-        encoder.copy_buffer_to_buffer(&bufs.out_buf, 0, &bufs.readback_buf, 0, frame_bytes as u64);
+        let target_readback = if req.is_i420 {
+            encoder.copy_buffer_to_buffer(
+                &bufs.i420_buf,
+                0,
+                &bufs.i420_readback_buf,
+                0,
+                out_bytes as u64,
+            );
+            &bufs.i420_readback_buf
+        } else {
+            encoder.copy_buffer_to_buffer(
+                &bufs.out_buf,
+                0,
+                &bufs.readback_buf,
+                0,
+                out_bytes as u64,
+            );
+            &bufs.readback_buf
+        };
         if mask_out.is_some() {
             encoder.copy_buffer_to_buffer(
                 &bufs.refined_mask_buf,
@@ -684,7 +876,7 @@ impl GpuEffectEngine {
         q.submit(Some(encoder.finish()));
         bufs.ema_primed = req.apply_ema;
 
-        let slice = bufs.readback_buf.slice(..frame_bytes as u64);
+        let slice = target_readback.slice(..out_bytes as u64);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -707,10 +899,10 @@ impl GpuEffectEngine {
         let ok = rx.recv().ok().and_then(Result::ok).is_some();
         let mut copied_ok = false;
         if ok && let Ok(mapped) = slice.get_mapped_range() {
-            rgba[..frame_bytes].copy_from_slice(&mapped);
+            out_frame[..out_bytes].copy_from_slice(&mapped);
             copied_ok = true;
         }
-        bufs.readback_buf.unmap();
+        target_readback.unmap();
 
         if let (Some(mout), Some(mrx)) = (mask_out.as_mut(), mask_rx) {
             if mrx.recv().ok().and_then(Result::ok).is_some()

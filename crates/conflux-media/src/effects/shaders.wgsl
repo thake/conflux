@@ -21,7 +21,8 @@ struct Params {
     blur_w: u32,
     blur_h: u32,
     /// Bit 0: raw mask/fgr (or ingest) is F16 (else F32); Bit 1: raw mask is 2-ch [bg, fg];
-    /// Bit 2: apply temporal EMA; Bit 3: EMA has valid prev frame; Bit 4: ingest is NCHW (else NHWC).
+    /// Bit 2: apply temporal EMA; Bit 3: EMA has valid prev frame; Bit 4: ingest is NCHW (else NHWC);
+    /// Bit 5: RVM direct-mask mode (sample raw_model_mask directly in blur/composite, skipping ema & refine).
     flags: u32,
     _pad0: u32,
     _pad1: u32,
@@ -71,6 +72,29 @@ fn read_raw_fgr(elem_idx: u32, is_f16: bool) -> f32 {
         return select(pair.x, pair.y, (elem_idx & 1u) != 0u);
     }
     return bitcast<f32>(raw_decontam_fg[elem_idx]);
+}
+
+fn sample_raw_mask_bilinear(x: u32, y: u32, is_f16: bool) -> f32 {
+    let fx = (f32(x) + 0.5) * (f32(params.mask_w) / f32(params.width)) - 0.5;
+    let fy = (f32(y) + 0.5) * (f32(params.mask_h) / f32(params.height)) - 0.5;
+    let x0 = u32(clamp(floor(fx), 0.0, f32(params.mask_w - 1u)));
+    let y0 = u32(clamp(floor(fy), 0.0, f32(params.mask_h - 1u)));
+    let x1 = min(x0 + 1u, params.mask_w - 1u);
+    let y1 = min(y0 + 1u, params.mask_h - 1u);
+    let wx = clamp(fx - f32(x0), 0.0, 1.0);
+    let wy = clamp(fy - f32(y0), 0.0, 1.0);
+    let m00 = clamp(read_raw_mask(y0 * params.mask_w + x0, is_f16), 0.0, 1.0);
+    let m10 = clamp(read_raw_mask(y0 * params.mask_w + x1, is_f16), 0.0, 1.0);
+    let m01 = clamp(read_raw_mask(y1 * params.mask_w + x0, is_f16), 0.0, 1.0);
+    let m11 = clamp(read_raw_mask(y1 * params.mask_w + x1, is_f16), 0.0, 1.0);
+    return clamp(mix(mix(m00, m10, wx), mix(m01, m11, wx), wy), 0.0, 1.0);
+}
+
+fn get_alpha(x: u32, y: u32) -> f32 {
+    if ((params.flags & 32u) != 0u) {
+        return sample_raw_mask_bilinear(x, y, (params.flags & 1u) != 0u);
+    }
+    return refined_mask[y * params.width + x];
 }
 
 // Pass 0b: Unpack tract-wgpu's GPU-resident output mask (F16 or F32, 1-ch or 2-ch) into coarse_mask
@@ -239,7 +263,7 @@ fn masked_blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var dx = -r; dx <= r; dx = dx + 1) {
         let sx = u32(clamp((i32(hx) + dx) * 2, 0, max_x));
         let idx = row + sx;
-        let bg_w = clamp(1.0 - refined_mask[idx], 0.005, 1.0);
+        let bg_w = clamp(1.0 - get_alpha(sx, sy), 0.005, 1.0);
         let gauss_w = exp(-f32(dx * dx) * inv_2s2);
         let w = bg_w * gauss_w;
         acc = acc + unpack_rgba(src_rgba[idx]) * w;
@@ -301,7 +325,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let idx = y * params.width + x;
-    let alpha = refined_mask[idx];
+    let alpha = get_alpha(x, y);
     if (alpha >= 0.999 && params.has_decontam_fg == 0u) {
         out_rgba[idx] = src_rgba[idx];
         return;

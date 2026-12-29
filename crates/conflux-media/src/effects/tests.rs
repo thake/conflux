@@ -475,6 +475,88 @@ fn wgpu_vulkan_gpu_and_cpu_fallback_both_produce_clean_blur_and_vbg() {
 }
 
 #[test]
+fn i420_gpu_and_cpu_paths_match_color_and_apply_blur_and_vbg() {
+    let portrait_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../conflux-ui/assets/demo/anna.jpg");
+    let img = image::open(&portrait_path)
+        .expect("demo portrait anna.jpg should exist")
+        .resize_exact(320, 180, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let orig_rgba = img.into_raw();
+    let mut orig_i420 = vec![0u8; (w * h * 3) / 2];
+    rgba_to_i420_cpu(&orig_rgba, w, h, &mut orig_i420);
+
+    // 1. Verify BT.601 roundtrip preserves foreground colors cleanly
+    let mut rt_rgba = Vec::new();
+    i420_to_rgba_cpu(&orig_i420, w, h, &mut rt_rgba);
+    let mean_rt_diff: f64 = orig_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rt_rgba.as_chunks::<4>().0.iter())
+        .map(|(a, b)| {
+            f64::from(a[0].abs_diff(b[0]))
+                + f64::from(a[1].abs_diff(b[1]))
+                + f64::from(a[2].abs_diff(b[2]))
+        })
+        .sum::<f64>()
+        / ((w * h * 3) as f64);
+    assert!(
+        mean_rt_diff < 5.0,
+        "I420 roundtrip should preserve colors (mean diff={mean_rt_diff:.2})"
+    );
+
+    // 2. GPU I420 blur & VBG should modify background while preserving center subject
+    crate::hwaccel::set_hw_accel_enabled(true);
+    let mut proc_gpu = BackgroundProcessor::new();
+    proc_gpu.set_segmentation_quality(SegmentationQuality::Balanced);
+    let mut vbg_i420 = orig_i420.clone();
+    proc_gpu.process_i420_in_place(
+        &mut vbg_i420,
+        w,
+        h,
+        &BackgroundEffect::Preset(BackgroundPreset::MinimalGradient),
+    );
+    assert_ne!(vbg_i420, orig_i420);
+    let mut vbg_rgba = Vec::new();
+    i420_to_rgba_cpu(&vbg_i420, w, h, &mut vbg_rgba);
+    // Corner background should change significantly while center portrait stays close to original
+    let mut bg_diff = 0u64;
+    let mut fg_diff = 0u64;
+    for y in 0..40 {
+        for x in 0..40 {
+            let i = (y * w + x) * 4;
+            bg_diff += u64::from(vbg_rgba[i].abs_diff(rt_rgba[i]))
+                + u64::from(vbg_rgba[i + 1].abs_diff(rt_rgba[i + 1]))
+                + u64::from(vbg_rgba[i + 2].abs_diff(rt_rgba[i + 2]));
+        }
+    }
+    for y in 70..110 {
+        for x in 140..180 {
+            let i = (y * w + x) * 4;
+            fg_diff += u64::from(vbg_rgba[i].abs_diff(rt_rgba[i]))
+                + u64::from(vbg_rgba[i + 1].abs_diff(rt_rgba[i + 1]))
+                + u64::from(vbg_rgba[i + 2].abs_diff(rt_rgba[i + 2]));
+        }
+    }
+    let bg_mean = bg_diff as f64 / (40.0 * 40.0 * 3.0);
+    let fg_mean = fg_diff as f64 / (40.0 * 40.0 * 3.0);
+    assert!(
+        bg_mean > 40.0 && fg_mean < 12.0,
+        "GPU I420 VBG should replace corner ({bg_mean:.2}) and keep center intact ({fg_mean:.2})"
+    );
+
+    // 3. CPU fallback (--no-hw-accel) on I420 must also work cleanly
+    crate::hwaccel::set_hw_accel_enabled(false);
+    let mut blur_cpu_i420 = orig_i420.clone();
+    proc_gpu.process_i420_in_place(&mut blur_cpu_i420, w, h, &BackgroundEffect::StrongBlur);
+    assert!(!proc_gpu.is_using_gpu());
+    assert_ne!(blur_cpu_i420, orig_i420);
+    crate::hwaccel::set_hw_accel_enabled(true);
+}
+
+#[test]
 fn animated_presets_vary_over_time_and_custom_video_validates_cleanly() {
     let (w, h) = (160usize, 90usize);
     let mut a0 = Vec::new();

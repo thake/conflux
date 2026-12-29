@@ -258,11 +258,12 @@ impl WebRtcVideoSender {
         let mut rgba_caps_builder = gst::Caps::builder("video/x-raw")
             .field("width", width)
             .field("height", height);
-        let has_rgba_effect = effect.is_some();
-        // Only force RGBA when the background-effects pad probe is attached; otherwise let
-        // GStreamer negotiate native YUV (NV12/I420) directly to the encoder.
-        if has_rgba_effect {
-            rgba_caps_builder = rgba_caps_builder.field("format", "RGBA");
+        let has_effect = effect.is_some();
+        // Negotiate compact native I420 when background effects are attached (2.67x smaller than
+        // RGBA -> eliminates both CPU videoconvert stages on capture & encode and cuts GPU upload/
+        // readback bandwidth by 2.67x!).
+        if has_effect {
+            rgba_caps_builder = rgba_caps_builder.field("format", "I420");
         }
         if is_pipewire_screen {
             rgba_caps_builder =
@@ -498,8 +499,8 @@ impl WebRtcVideoSender {
                             let mut cb = gst::Caps::builder("video/x-raw")
                                 .field("width", target_w)
                                 .field("height", target_h);
-                            if has_rgba_effect {
-                                cb = cb.field("format", "RGBA");
+                            if has_effect {
+                                cb = cb.field("format", "I420");
                             }
                             cf.set_property("caps", cb.build());
                             applied_h_res.store(target_h as u32, Ordering::Relaxed);

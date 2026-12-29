@@ -571,3 +571,88 @@ pub(super) fn box_blur_rgba(
         }
     }
 }
+
+/// CPU fallback BT.601 limited-range tight-packed I420 -> RGBA8 conversion.
+pub(super) fn i420_to_rgba_cpu(i420: &[u8], width: usize, height: usize, rgba_out: &mut Vec<u8>) {
+    let y_plane = width * height;
+    let half_w = width / 2;
+    let uv_plane = half_w * (height / 2);
+    if i420.len() < y_plane + 2 * uv_plane {
+        return;
+    }
+    rgba_out.resize(y_plane * 4, 255);
+    let u_src = &i420[y_plane..y_plane + uv_plane];
+    let v_src = &i420[y_plane + uv_plane..y_plane + 2 * uv_plane];
+    for y in 0..height {
+        let y_row = y * width;
+        let uv_row = (y / 2) * half_w;
+        for x in 0..width {
+            let yv = (f32::from(i420[y_row + x]) - 16.0) * (1.0 / 219.0);
+            let uv_idx = uv_row + (x / 2);
+            let uv = (f32::from(u_src[uv_idx]) - 128.0) * (1.0 / 224.0);
+            let vv = (f32::from(v_src[uv_idx]) - 128.0) * (1.0 / 224.0);
+            let c = (y_row + x) * 4;
+            rgba_out[c] = ((yv + 1.402 * vv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            rgba_out[c + 1] =
+                ((yv - 0.344_136 * uv - 0.714_136 * vv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            rgba_out[c + 2] = ((yv + 1.772 * uv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            rgba_out[c + 3] = 255;
+        }
+    }
+}
+
+/// CPU fallback BT.601 limited-range RGBA8 -> tight-packed I420 conversion.
+pub(super) fn rgba_to_i420_cpu(rgba: &[u8], width: usize, height: usize, i420_out: &mut [u8]) {
+    let y_plane = width * height;
+    let half_w = width / 2;
+    let half_h = height / 2;
+    let uv_plane = half_w * half_h;
+    if rgba.len() < y_plane * 4 || i420_out.len() < y_plane + 2 * uv_plane {
+        return;
+    }
+    let (y_dst, uv_rest) = i420_out.split_at_mut(y_plane);
+    let (u_dst, v_rest) = uv_rest.split_at_mut(uv_plane);
+    let v_dst = &mut v_rest[..uv_plane];
+
+    for (i, y_out) in y_dst.iter_mut().enumerate().take(y_plane) {
+        let c = i * 4;
+        let r = f32::from(rgba[c]) * (1.0 / 255.0);
+        let g = f32::from(rgba[c + 1]) * (1.0 / 255.0);
+        let b = f32::from(rgba[c + 2]) * (1.0 / 255.0);
+        *y_out =
+            (16.0 + 219.0 * (0.299 * r + 0.587 * g + 0.114 * b) + 0.5).clamp(16.0, 235.0) as u8;
+    }
+    for cy in 0..half_h {
+        let r0 = (cy * 2) * width;
+        let r1 = (cy * 2 + 1) * width;
+        let uv_row = cy * half_w;
+        for cx in 0..half_w {
+            let x = cx * 2;
+            let p00 = (r0 + x) * 4;
+            let p10 = (r0 + x + 1) * 4;
+            let p01 = (r1 + x) * 4;
+            let p11 = (r1 + x + 1) * 4;
+            let inv = 1.0 / (4.0 * 255.0);
+            let r = (f32::from(rgba[p00])
+                + f32::from(rgba[p10])
+                + f32::from(rgba[p01])
+                + f32::from(rgba[p11]))
+                * inv;
+            let g = (f32::from(rgba[p00 + 1])
+                + f32::from(rgba[p10 + 1])
+                + f32::from(rgba[p01 + 1])
+                + f32::from(rgba[p11 + 1]))
+                * inv;
+            let b = (f32::from(rgba[p00 + 2])
+                + f32::from(rgba[p10 + 2])
+                + f32::from(rgba[p01 + 2])
+                + f32::from(rgba[p11 + 2]))
+                * inv;
+            let idx = uv_row + cx;
+            u_dst[idx] = (128.0 + 224.0 * (-0.168_736 * r - 0.331_264 * g + 0.5 * b) + 0.5)
+                .clamp(16.0, 240.0) as u8;
+            v_dst[idx] = (128.0 + 224.0 * (0.5 * r - 0.418_688 * g - 0.081_312 * b) + 0.5)
+                .clamp(16.0, 240.0) as u8;
+        }
+    }
+}

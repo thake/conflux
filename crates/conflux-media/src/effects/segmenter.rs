@@ -353,24 +353,26 @@ impl LoadedBinarySegModel {
             .as_ref()
     }
 
-    /// Zero-readback GPU inference path: uploads `rgba` via `gpu_engine`, runs `tract-wgpu`,
-    /// and returns the VRAM output buffer directly without reading back to CPU.
+    /// Zero-readback GPU inference path: uploads `frame` (`RGBA8` or `I420`) via `gpu_engine`,
+    /// runs `tract-wgpu`, and returns the VRAM output buffer directly without reading back to CPU.
     pub(super) fn infer_gpu(
         &self,
         gpu_engine: &mut GpuEffectEngine,
-        rgba: &[u8],
+        frame: &[u8],
         width: usize,
         height: usize,
+        is_i420: bool,
     ) -> Option<GpuInferenceOutput> {
         let gpu = self.ensure_gpu_plan()?;
         let src_tensor = gpu_engine.upload_and_ingest_tensor(
-            rgba,
+            frame,
             width,
             height,
             self.model_w,
             self.model_h,
             self.is_nchw,
             gpu.is_f16,
+            is_i420,
         )?;
         let mut outputs = gpu.plan.run(tvec!(src_tensor.into())).ok()?;
         let _ = tract_wgpu::with_wgpu_queue(|q| {
@@ -679,16 +681,17 @@ impl RvmSession {
         }
     }
 
-    /// Zero-readback GPU RVM inference: ingests `rgba` directly on GPU, runs `tract-wgpu`
-    /// (keeping `r1..r4` resident in VRAM via `LazyHostStorage`), and returns VRAM buffers for
+    /// Zero-readback GPU RVM inference: ingests `frame` (`RGBA8` or `I420`) directly on GPU,
+    /// runs `tract-wgpu` (keeping `r1..r4` resident in VRAM), and returns VRAM buffers for
     /// `pha` and optional `fgr` without any GPU->CPU readback.
     pub(super) fn infer_gpu(
         &mut self,
         gpu_engine: &mut GpuEffectEngine,
-        rgba: &[u8],
+        frame: &[u8],
         width: usize,
         height: usize,
         need_decontam_fg: bool,
+        is_i420: bool,
     ) -> Option<GpuInferenceOutput> {
         if self.model.is_none() {
             self.model = LoadedRvmModel::shared();
@@ -698,8 +701,9 @@ impl RvmSession {
         if self.state_is_f16 != gpu.is_f16 {
             self.reset_states_for_dtype(gpu.is_f16);
         }
-        let src_tensor = gpu_engine
-            .upload_and_ingest_tensor(rgba, width, height, RVM_W, RVM_H, true, gpu.is_f16)?;
+        let src_tensor = gpu_engine.upload_and_ingest_tensor(
+            frame, width, height, RVM_W, RVM_H, true, gpu.is_f16, is_i420,
+        )?;
         let dr = if gpu.dr_is_f16 {
             self.dr_f16.clone()
         } else {

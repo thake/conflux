@@ -285,18 +285,18 @@ impl SrtpVideoSender {
             .build()
             .map_err(|_| MediaError::MissingElement("videorate".into()))?;
         let effect_stage = if let Some(eff) = effect {
-            let rgba_caps = gst::Caps::builder("video/x-raw")
-                .field("format", "RGBA")
+            let i420_caps = gst::Caps::builder("video/x-raw")
+                .field("format", "I420")
                 .field("width", width)
                 .field("height", height)
                 .build();
-            let rgba_filter = gst::ElementFactory::make("capsfilter")
-                .property("caps", &rgba_caps)
+            let i420_filter = gst::ElementFactory::make("capsfilter")
+                .property("caps", &i420_caps)
                 .build()
                 .map_err(|_| MediaError::MissingElement("capsfilter".into()))?;
-            crate::effects::attach_rgba_effect_probe(&rgba_filter, eff);
+            crate::effects::attach_rgba_effect_probe(&i420_filter, eff);
             let post_conv = make("videoconvert")?;
-            Some((rgba_filter, post_conv))
+            Some((i420_filter, post_conv))
         } else {
             None
         };
