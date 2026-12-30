@@ -115,6 +115,50 @@ fn catalogs() -> &'static [HashMap<String, String>; 8] {
     })
 }
 
+fn detect_language_from_env(
+    conflux_lang: Option<&str>,
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    lang: Option<&str>,
+    language: Option<&str>,
+) -> Language {
+    fn non_empty(v: Option<&str>) -> Option<&str> {
+        let s = v?.trim();
+        (!s.is_empty()).then_some(s)
+    }
+    if let Some(val) = non_empty(conflux_lang)
+        && let Some(parsed) = Language::from_code(val)
+    {
+        return parsed;
+    }
+    let posix_locale = non_empty(lc_all)
+        .or_else(|| non_empty(lc_messages))
+        .or_else(|| non_empty(lang));
+    if let Some(loc) = posix_locale {
+        let base = loc.split('.').next().unwrap_or(loc).trim();
+        if base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
+            return Language::En;
+        }
+    }
+    if let Some(lang_list) = non_empty(language) {
+        for entry in lang_list.split(':') {
+            let trimmed = entry.trim();
+            if trimmed.eq_ignore_ascii_case("C") || trimmed.eq_ignore_ascii_case("POSIX") {
+                return Language::En;
+            }
+            if let Some(parsed) = Language::from_code(trimmed) {
+                return parsed;
+            }
+        }
+    }
+    if let Some(loc) = posix_locale
+        && let Some(parsed) = Language::from_code(loc)
+    {
+        return parsed;
+    }
+    Language::En
+}
+
 /// Detects the preferred language following POSIX & GNU gettext precedence:
 /// 1. `CONFLUX_LANG` explicit override
 /// 2. Effective POSIX locale (`LC_ALL` -> `LC_MESSAGES` -> `LANG`): if `C` or `POSIX`, return `En`
@@ -125,37 +169,13 @@ pub fn detect_system_language() -> Language {
         let s = std::env::var_os(key)?.to_string_lossy().trim().to_string();
         (!s.is_empty()).then_some(s)
     };
-    if let Some(val) = env_lossy("CONFLUX_LANG")
-        && let Some(lang) = Language::from_code(&val)
-    {
-        return lang;
-    }
-    let posix_locale = env_lossy("LC_ALL")
-        .or_else(|| env_lossy("LC_MESSAGES"))
-        .or_else(|| env_lossy("LANG"));
-    if let Some(ref loc) = posix_locale {
-        let base = loc.split('.').next().unwrap_or(loc).trim();
-        if base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
-            return Language::En;
-        }
-    }
-    if let Some(lang_list) = env_lossy("LANGUAGE") {
-        for entry in lang_list.split(':') {
-            let trimmed = entry.trim();
-            if trimmed.eq_ignore_ascii_case("C") || trimmed.eq_ignore_ascii_case("POSIX") {
-                return Language::En;
-            }
-            if let Some(lang) = Language::from_code(trimmed) {
-                return lang;
-            }
-        }
-    }
-    if let Some(ref loc) = posix_locale
-        && let Some(lang) = Language::from_code(loc)
-    {
-        return lang;
-    }
-    Language::En
+    detect_language_from_env(
+        env_lossy("CONFLUX_LANG").as_deref(),
+        env_lossy("LC_ALL").as_deref(),
+        env_lossy("LC_MESSAGES").as_deref(),
+        env_lossy("LANG").as_deref(),
+        env_lossy("LANGUAGE").as_deref(),
+    )
 }
 
 /// Resolves a `UserSettings.language` setting (`"auto"` or ISO 639-1 code) without mutating
@@ -292,6 +312,44 @@ mod tests {
         assert_eq!(Language::from_code("pl_PL.UTF-8"), Some(Language::Pl));
         assert_eq!(Language::from_code("C"), None);
         assert_eq!(Language::from_code("POSIX"), None);
+    }
+
+    #[test]
+    fn posix_and_gnu_language_precedence_rules_are_respected() {
+        // Explicit CONFLUX_LANG overrides everything (including LC_ALL=C and LANGUAGE)
+        assert_eq!(
+            detect_language_from_env(Some("fr"), Some("C"), None, Some("de_DE"), Some("es:it")),
+            Language::Fr
+        );
+        // POSIX LC_ALL=C / POSIX forces English even when GNU LANGUAGE is set
+        assert_eq!(
+            detect_language_from_env(None, Some("C.UTF-8"), None, Some("de_DE"), Some("de:fr")),
+            Language::En
+        );
+        assert_eq!(
+            detect_language_from_env(None, Some("POSIX"), None, Some("de_DE"), Some("de:fr")),
+            Language::En
+        );
+        // GNU LANGUAGE list skips unsupported locales (uk) and selects first supported (de)
+        assert_eq!(
+            detect_language_from_env(None, None, None, Some("en_US.UTF-8"), Some("uk:de:fr")),
+            Language::De
+        );
+        // GNU LANGUAGE stops at C/POSIX before later fallbacks
+        assert_eq!(
+            detect_language_from_env(None, None, None, Some("de_DE.UTF-8"), Some("uk:C:fr")),
+            Language::En
+        );
+        // LC_MESSAGES beats LANG when LANGUAGE is unset
+        assert_eq!(
+            detect_language_from_env(None, None, Some("es_ES.UTF-8"), Some("fr_FR.UTF-8"), None),
+            Language::Es
+        );
+        // Falls back to English when nothing matches
+        assert_eq!(
+            detect_language_from_env(None, None, None, Some("ja_JP.UTF-8"), Some("ko:zh")),
+            Language::En
+        );
     }
 
     #[test]

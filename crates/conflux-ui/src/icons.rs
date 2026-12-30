@@ -352,3 +352,69 @@ pub(crate) fn set_menu_button_portable_icon(btn: &MenuButton, icon_name: &str) {
         btn.set_icon_name(icon_name);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_UI_SYMBOLIC_ICONS: &[&str] = &[
+        "audio-input-microphone-symbolic",
+        "audio-volume-high-symbolic",
+        "audio-volume-muted-symbolic",
+        "bookmark-new-symbolic",
+        "call-stop-symbolic",
+        "camera-disabled-symbolic",
+        "camera-web-symbolic",
+        "chat-message-new-symbolic",
+        "conflux-hand-symbolic",
+        "document-edit-symbolic",
+        "document-open-recent-symbolic",
+        "document-open-symbolic",
+        "document-send-symbolic",
+        "edit-clear-symbolic",
+        "edit-copy-symbolic",
+        "face-smile-symbolic",
+        "folder-open-symbolic",
+        "go-down-symbolic",
+        "go-next-symbolic",
+        "go-previous-symbolic",
+        "go-up-symbolic",
+        "help-about-symbolic",
+        "image-x-generic-symbolic",
+        "mail-send-symbolic",
+        "media-playback-stop-symbolic",
+        "microphone-disabled-symbolic",
+        "preferences-desktop-appearance-symbolic",
+        "preferences-desktop-keyboard-shortcuts-symbolic",
+        "preferences-system-notifications-symbolic",
+        "preferences-system-symbolic",
+        "screen-shared-symbolic",
+        "system-users-symbolic",
+        "user-trash-symbolic",
+        "view-fullscreen-symbolic",
+        "view-grid-symbolic",
+        "view-list-symbolic",
+        "view-more-symbolic",
+        "view-restore-symbolic",
+        "window-close-symbolic",
+    ];
+
+    #[test]
+    fn every_ui_symbolic_icon_has_valid_recolorable_svg_fallback() {
+        for &name in ALL_UI_SYMBOLIC_ICONS {
+            let Some((key, svg)) = fallback_svg_entry(name) else {
+                panic!("Missing bundled SVG fallback in icons.rs for '{name}'");
+            };
+            assert!(!key.is_empty(), "empty cache key for '{name}'");
+            assert!(
+                svg.starts_with("<svg ") && svg.ends_with("</svg>"),
+                "invalid SVG wrapper for '{name}'"
+            );
+            assert!(
+                svg.contains("CURRENT_COLOR"),
+                "SVG fallback for '{name}' must use CURRENT_COLOR for CSS theme recoloring"
+            );
+        }
+        assert!(fallback_svg_entry("nonexistent-custom-icon-symbolic").is_none());
+    }
+}

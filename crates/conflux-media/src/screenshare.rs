@@ -464,4 +464,25 @@ mod tests {
         assert_eq!(compute_share_dimensions(Some((1280, 720))), (1280, 720));
         assert_eq!(compute_share_dimensions(Some((900, 1200))), (808, 1080));
     }
+
+    #[test]
+    fn x11_crop_bounds_computes_inclusive_rect_and_gates_on_is_x11() {
+        let Some(mut sess) =
+            ScreenCastSession::synthetic_monitor_for_test(1920, 1080, Some((1920, 0)))
+        else {
+            return;
+        };
+        // Wayland portal session must not apply X11 crop bounds
+        assert!(!sess.is_x11);
+        assert_eq!(sess.x11_crop_bounds(), None);
+
+        // X11 fallback session computes inclusive `(startx, starty, endx, endy)`
+        sess.is_x11 = true;
+        sess.portal_size = Some((2560, 1440));
+        assert_eq!(sess.x11_crop_bounds(), Some((1920, 0, 4479, 1439)));
+
+        // Non-positive dimensions return None instead of underflowing
+        sess.portal_size = Some((0, 1080));
+        assert_eq!(sess.x11_crop_bounds(), None);
+    }
 }

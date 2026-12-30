@@ -225,6 +225,26 @@ mod vpx_tune_tests {
         let hd_threads = enc.element.property::<i32>("threads");
         assert!((1..=2).contains(&hd_threads));
     }
+
+    #[test]
+    fn software_encoder_and_decoder_builders_succeed_and_prop_helper_is_type_safe() {
+        let _ = gst::init();
+        // Software VP8 encode/decode must always work with hardware acceleration disabled
+        if gst::ElementFactory::find("vp8enc").is_some() {
+            let enc = build_video_encoder(VideoCodec::Vp8, 1_000_000, 30, false)
+                .expect("software VP8 encoder must build when hw_accel=false");
+            assert!(!enc.is_hardware);
+            // `set_prop_u32_or_i32` handles i32 properties (`cpu-used`) and ignores missing props
+            set_prop_u32_or_i32(&enc.element, "cpu-used", 5);
+            set_prop_u32_or_i32(&enc.element, "nonexistent-prop-xyz", 1);
+            assert_eq!(enc.element.property::<i32>("cpu-used"), 5);
+        }
+        if gst::ElementFactory::find("vp8dec").is_some() {
+            let dec = build_video_decoder(VideoCodec::Vp8, false)
+                .expect("software VP8 decoder must build when hw_accel=false");
+            assert!(!dec.is_hardware);
+        }
+    }
 }
 
 pub(super) fn set_prop_u32_or_i32(elem: &gst::Element, prop: &str, val: u32) {

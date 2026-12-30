@@ -736,6 +736,8 @@ async fn jitsi_xmpp_ws_drop_after_join_auto_reconnects_and_prunes_ghost_roster()
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let pre_bind_ping_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pre_bind_ping_bg = std::sync::Arc::clone(&pre_bind_ping_seen);
 
     let srv = tokio::spawn(async move {
         if let Ok((mut http_sock, _)) = listener.accept().await {
@@ -771,7 +773,11 @@ async fn jitsi_xmpp_ws_drop_after_join_auto_reconnects_and_prunes_ghost_roster()
                 return;
             };
             let mut authed = false;
+            let mut bound = false;
             while let Some(Ok(WsMsg::Text(txt))) = ws.next().await {
+                if txt.contains("urn:xmpp:ping") && !bound {
+                    pre_bind_ping_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 if txt.contains("<open ") {
                     let _ = ws
                         .send(WsMsg::Text(
@@ -792,6 +798,7 @@ async fn jitsi_xmpp_ws_drop_after_join_auto_reconnects_and_prunes_ghost_roster()
                         ))
                         .await;
                 } else if txt.contains("<bind ") {
+                    bound = true;
                     let _ = ws
                         .send(WsMsg::Text(
                             "<iq id='bind-1' type='result' xmlns='jabber:client'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><jid>aaaa1111-0000-0000-0000-000000000000@meet.jitsi/r1</jid></bind></iq>".into(),
@@ -860,6 +867,10 @@ async fn jitsi_xmpp_ws_drop_after_join_auto_reconnects_and_prunes_ghost_roster()
     assert_eq!(
         connected_count, 2,
         "expected automatic reconnect to emit second JitsiState::Connected"
+    );
+    assert!(
+        !pre_bind_ping_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "Jitsi XMPP must never send <iq><ping/></iq> before SASL auth + resource bind"
     );
 
     let _ = client.leave().await;

@@ -101,10 +101,33 @@ pub fn reconcile_device_selection(
 
 fn extract_target(d: &gstreamer::Device) -> Option<String> {
     let props = d.properties()?;
+    let alsa_template_dev = if props
+        .get::<String>("device.api")
+        .ok()
+        .is_some_and(|a| a.eq_ignore_ascii_case("alsa"))
+        && let Ok(el) = d.create_element(None)
+        && el.find_property("device").is_some()
+    {
+        el.property::<Option<String>>("device")
+    } else {
+        None
+    };
+    extract_target_from_props(
+        &d.device_class(),
+        props.as_ref(),
+        alsa_template_dev.as_deref(),
+    )
+}
+
+fn extract_target_from_props(
+    device_class: &str,
+    props: &gstreamer::StructureRef,
+    alsa_template_dev: Option<&str>,
+) -> Option<String> {
     // For Linux video cameras, prefer the direct V4L2 device path (e.g. `/dev/video4`) over
     // PipeWire's numeric `object.serial`: targeted `pipewiresrc` can fail caps negotiation with
     // `-22 (Invalid argument)` on DMABuf-first USB webcams when downstream requests scaled RGBA/I420.
-    if d.device_class().contains("Video/Source") {
+    if device_class.contains("Video/Source") {
         if let Ok(path) = props.get::<String>("api.v4l2.path")
             && path.starts_with("/dev/video")
         {
@@ -149,20 +172,13 @@ fn extract_target(d: &gstreamer::Device) -> Option<String> {
     // `alsa.card` and `alsa.id` (PCM stream name) in device properties, NOT `alsa.device`, so
     // non-zero PCMs (e.g. HDMI `hw:0,8`, headset `hw:1,1`) must be read from the NULL-state
     // template element's `device` property (never opens hardware) and rewritten `hw:` -> `plughw:`.
-    let is_alsa_api = props
-        .get::<String>("device.api")
-        .ok()
-        .is_some_and(|a| a.eq_ignore_ascii_case("alsa"));
-    if is_alsa_api
-        && let Ok(el) = d.create_element(None)
-        && el.find_property("device").is_some()
-        && let Some(raw_dev) = el.property::<Option<String>>("device")
+    if let Some(raw_dev) = alsa_template_dev
         && !raw_dev.is_empty()
     {
         let normalized = if let Some(rest) = raw_dev.strip_prefix("hw:") {
             format!("plughw:{rest}")
         } else {
-            raw_dev
+            raw_dev.to_string()
         };
         return Some(format!("alsa:{normalized}"));
     }
@@ -233,6 +249,18 @@ fn extract_target(d: &gstreamer::Device) -> Option<String> {
     None
 }
 
+fn is_pulse_monitor_props(props: &gstreamer::StructureRef, display_name: &str) -> bool {
+    props
+        .get::<String>("device.class")
+        .ok()
+        .is_some_and(|c| c.eq_ignore_ascii_case("monitor"))
+        || props
+            .get::<String>("internal-name")
+            .ok()
+            .is_some_and(|n| n.ends_with(".monitor"))
+        || display_name.to_ascii_lowercase().contains("monitor of ")
+}
+
 /// Discovers a PulseAudio monitor audio source (`*.monitor` or `device.class == "monitor"`)
 /// for desktop/system audio capture when PipeWire is unavailable. Never returns a microphone.
 pub(crate) fn find_pulse_monitor_source() -> Option<String> {
@@ -271,17 +299,7 @@ pub(crate) fn find_pulse_monitor_source() -> Option<String> {
         let Some(props) = d.properties() else {
             continue;
         };
-        let is_monitor = props
-            .get::<String>("device.class")
-            .ok()
-            .is_some_and(|c| c.eq_ignore_ascii_case("monitor"))
-            || props
-                .get::<String>("internal-name")
-                .ok()
-                .is_some_and(|n| n.ends_with(".monitor"))
-            || d.display_name()
-                .to_ascii_lowercase()
-                .contains("monitor of ");
+        let is_monitor = is_pulse_monitor_props(props.as_ref(), &d.display_name());
         if !is_monitor {
             continue;
         }
@@ -556,5 +574,93 @@ mod tests {
         let def = reconcile_device_selection(&remaining, None);
         assert_eq!(def.selected_index, 0);
         assert!(!def.fell_back_to_default);
+    }
+
+    #[test]
+    fn extract_target_normalizes_alsa_plughw_pulse_pipewire_and_v4l2() {
+        let _ = gstreamer::init();
+        // ALSA template element `hw:0,8` -> `alsa:plughw:0,8`
+        let alsa_props = gstreamer::Structure::builder("props")
+            .field("device.api", "alsa")
+            .build();
+        assert_eq!(
+            extract_target_from_props("Audio/Sink", &alsa_props, Some("hw:0,8")).as_deref(),
+            Some("alsa:plughw:0,8")
+        );
+        // ALSA card_id + device index fallback
+        let alsa_card_props = gstreamer::Structure::builder("props")
+            .field("alsa.card_id", "PCH")
+            .field("alsa.device", 1i32)
+            .build();
+        assert_eq!(
+            extract_target_from_props("Audio/Source", &alsa_card_props, None).as_deref(),
+            Some("alsa:plughw:CARD=PCH,DEV=1")
+        );
+        // Never leak raw `/dev/snd/pcmC0D0p`
+        let raw_snd_props = gstreamer::Structure::builder("props")
+            .field("device.path", "/dev/snd/pcmC0D0p")
+            .build();
+        assert_eq!(
+            extract_target_from_props("Audio/Sink", &raw_snd_props, None),
+            None
+        );
+        // PulseAudio internal-name prefixing
+        let pa_props = gstreamer::Structure::builder("props")
+            .field("internal-name", "alsa_input.usb-headset.mono")
+            .build();
+        assert_eq!(
+            extract_target_from_props("Audio/Source", &pa_props, None).as_deref(),
+            Some("pulse:alsa_input.usb-headset.mono")
+        );
+        // PipeWire prefers stable `node.name` over ephemeral `object.serial`
+        let pw_props = gstreamer::Structure::builder("props")
+            .field("node.name", "alsa_input.pci-0000_00_1f.3")
+            .field("object.serial", 12345u64)
+            .build();
+        assert_eq!(
+            extract_target_from_props("Audio/Source", &pw_props, None).as_deref(),
+            Some("alsa_input.pci-0000_00_1f.3")
+        );
+        // Video/Source prefers direct V4L2 path over PipeWire node name
+        let cam_props = gstreamer::Structure::builder("props")
+            .field("api.v4l2.path", "/dev/video4")
+            .field("node.name", "v4l2_input.pci")
+            .build();
+        assert_eq!(
+            extract_target_from_props("Video/Source", &cam_props, None).as_deref(),
+            Some("/dev/video4")
+        );
+    }
+
+    #[test]
+    fn pulse_monitor_classifier_never_matches_microphones() {
+        let _ = gstreamer::init();
+        let mic = gstreamer::Structure::builder("props")
+            .field("device.class", "sound")
+            .field("internal-name", "alsa_input.pci-0000.analog-stereo")
+            .build();
+        assert!(!is_pulse_monitor_props(
+            &mic,
+            "Built-in Audio Analog Stereo"
+        ));
+
+        let mon_suffix = gstreamer::Structure::builder("props")
+            .field(
+                "internal-name",
+                "alsa_output.pci-0000.analog-stereo.monitor",
+            )
+            .build();
+        assert!(is_pulse_monitor_props(&mon_suffix, "Built-in Audio"));
+
+        let mon_class = gstreamer::Structure::builder("props")
+            .field("device.class", "monitor")
+            .build();
+        assert!(is_pulse_monitor_props(&mon_class, "HDMI Output"));
+
+        let mon_name = gstreamer::Structure::builder("props").build();
+        assert!(is_pulse_monitor_props(
+            &mon_name,
+            "Monitor of Built-in Audio Analog Stereo"
+        ));
     }
 }

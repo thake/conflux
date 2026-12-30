@@ -624,4 +624,128 @@ mod tests {
         assert!(is_no_proxy_match("fd12:3456::1", 443, "fd00::/8"));
         assert!(!is_no_proxy_match("2001:db8::1", 443, "fd00::/8"));
     }
+
+    #[cfg(feature = "net-proxy")]
+    #[tokio::test]
+    async fn http_connect_tunnel_sends_basic_auth_and_rejects_407() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // Connection 1: expect Basic auth and return 200 Connection Established
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(
+                req.starts_with("CONNECT meet.example.org:443 HTTP/1.1\r\n"),
+                "unexpected CONNECT request: {req}"
+            );
+            // "alice:p@ss" -> base64 "YWxpY2U6cEBzcw=="
+            assert!(
+                req.contains("Proxy-Authorization: Basic YWxpY2U6cEBzcw==\r\n"),
+                "missing or wrong Basic auth header: {req}"
+            );
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut payload = [0u8; 4];
+            sock.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"ping");
+            sock.write_all(b"pong").await.unwrap();
+
+            // Connection 2: IPv6 target authority bracketed + HTTP 407 rejection
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let n2 = sock2.read(&mut buf).await.unwrap();
+            let req2 = String::from_utf8_lossy(&buf[..n2]).to_string();
+            assert!(
+                req2.starts_with("CONNECT [2001:db8::1]:8443 HTTP/1.1\r\n"),
+                "IPv6 target must be bracketed: {req2}"
+            );
+            sock2
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let proxy_url = url::Url::parse(&format!("http://alice:p%40ss@{addr}")).unwrap();
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        perform_http_connect(&mut s, &proxy_url, "meet.example.org", 443)
+            .await
+            .expect("HTTP CONNECT 200 should succeed");
+        s.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        s.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        let err = perform_http_connect(&mut s2, &proxy_url, "2001:db8::1", 8443)
+            .await
+            .expect_err("HTTP 407 must reject tunnel");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        srv.await.unwrap();
+    }
+
+    #[cfg(feature = "net-proxy")]
+    #[tokio::test]
+    async fn socks5_connect_handshake_handles_auth_and_domain_tunnel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 4];
+            sock.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x02, 0x00, 0x02]);
+            // Select username/password auth (0x02)
+            sock.write_all(&[0x05, 0x02]).await.unwrap();
+
+            let mut hdr = [0u8; 2];
+            sock.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0], 0x01);
+            let mut user = vec![0u8; usize::from(hdr[1])];
+            sock.read_exact(&mut user).await.unwrap();
+            let mut plen = [0u8; 1];
+            sock.read_exact(&mut plen).await.unwrap();
+            let mut pass = vec![0u8; usize::from(plen[0])];
+            sock.read_exact(&mut pass).await.unwrap();
+            assert_eq!(user, b"bob");
+            assert_eq!(pass, b"s3cr:t");
+            sock.write_all(&[0x01, 0x00]).await.unwrap();
+
+            // Read CONNECT domain request (ATYP=0x03)
+            let mut req_hdr = [0u8; 5];
+            sock.read_exact(&mut req_hdr).await.unwrap();
+            assert_eq!(&req_hdr[..4], &[0x05, 0x01, 0x00, 0x03]);
+            let mut host = vec![0u8; usize::from(req_hdr[4])];
+            sock.read_exact(&mut host).await.unwrap();
+            let mut port_b = [0u8; 2];
+            sock.read_exact(&mut port_b).await.unwrap();
+            assert_eq!(host, b"rtc.example.net");
+            assert_eq!(u16::from_be_bytes(port_b), 443);
+
+            // Success reply with IPv4 BND.ADDR 0.0.0.0:0
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut msg = [0u8; 5];
+            sock.read_exact(&mut msg).await.unwrap();
+            assert_eq!(&msg, b"hello");
+            sock.write_all(b"world").await.unwrap();
+        });
+
+        let proxy_url = url::Url::parse(&format!("socks5h://bob:s3cr%3At@{addr}")).unwrap();
+        let mut s = connect_via_socks5(&proxy_url, "rtc.example.net", 443)
+            .await
+            .expect("SOCKS5h handshake should succeed");
+        s.write_all(b"hello").await.unwrap();
+        let mut resp = [0u8; 5];
+        s.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"world");
+        srv.await.unwrap();
+    }
 }

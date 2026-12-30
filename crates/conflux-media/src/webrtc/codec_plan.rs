@@ -439,6 +439,33 @@ mod tests {
     }
 
     #[test]
+    fn configure_rtc_codecs_omits_av1_when_unavailable_and_falls_back_to_vp9() {
+        assert_eq!(
+            initial_codec_for_policy(WebRtcVideoCodecPolicy::PreferAv1, false, true),
+            VideoCodec::Vp9
+        );
+        assert_eq!(
+            initial_codec_for_policy(WebRtcVideoCodecPolicy::PreferAv1, true, true),
+            VideoCodec::Av1
+        );
+        let mut cfg = configure_rtc_codecs(
+            RtcConfig::new(),
+            WebRtcVideoCodecPolicy::PreferAv1,
+            false,
+            true,
+            true,
+        );
+        let codecs: Vec<str0m::format::Codec> = cfg
+            .codec_config()
+            .params()
+            .iter()
+            .map(|p| p.spec().codec)
+            .collect();
+        assert!(!codecs.contains(&str0m::format::Codec::Av1));
+        assert_eq!(codecs.get(1), Some(&str0m::format::Codec::Vp9));
+    }
+
+    #[test]
     fn video_codec_setting_keys_roundtrip_all_dropdown_policies() {
         for policy in WebRtcVideoCodecPolicy::ALL_SETTING_POLICIES {
             let key = policy.as_setting_key();

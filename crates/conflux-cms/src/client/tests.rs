@@ -428,3 +428,56 @@ fn cms_security_invariants_https_enforcement_event_debug_redaction_and_cookie_de
     merge_set_cookies(&mut jar, &h2);
     assert_eq!(format_cookie_header(&jar).as_deref(), Some("CMSINITIAL=v2"));
 }
+
+#[tokio::test]
+async fn cms_http_error_sanitization_strips_secret_query_and_enforces_body_cap() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Force a transport error on a URL containing sensitive passcode/JWT query params
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unused_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let secret_url = format!(
+        "http://127.0.0.1:{unused_port}/api/join?passcode=SUPER_SECRET_PIN_999&jwt=eyJ_SECRET_TOKEN"
+    );
+    let http = reqwest::Client::new();
+    let err = http
+        .get(&secret_url)
+        .send()
+        .await
+        .map_err(|e| CmsError::Http(format!("CMS request failed: {}", e.without_url())))
+        .expect_err("connecting to closed port must fail");
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("SUPER_SECRET_PIN_999") && !msg.contains("eyJ_SECRET_TOKEN"),
+        "CMS HTTP error must strip query secrets via without_url(), got: {msg}"
+    );
+
+    // 2. Verify read_cms_text_limited rejects oversized HTTP responses
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req = [0u8; 512];
+        let _ = sock.read(&mut req).await;
+        let body = "x".repeat(256);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+    let resp = http
+        .get(format!("http://127.0.0.1:{port}/api/test"))
+        .send()
+        .await
+        .unwrap();
+    let cap_err = read_cms_text_limited(resp, 64)
+        .await
+        .expect_err("oversized CMS body must fail");
+    assert!(cap_err.to_string().contains("64-byte safety limit"));
+    srv.await.unwrap();
+}

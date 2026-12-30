@@ -385,4 +385,29 @@ mod tests {
             "R3.8: KP_Enter formatted as 'Enter' must match matches_key_only for PTT release"
         );
     }
+
+    #[test]
+    fn non_latin_keycode_guard_never_hijacks_dual_latin_layouts() {
+        assert!(is_ascii_latin_alnum(gdk::Key::a));
+        assert!(is_ascii_latin_alnum(gdk::Key::Q));
+        assert!(is_ascii_latin_alnum(gdk::Key::_5));
+        assert!(!is_ascii_latin_alnum(gdk::Key::Cyrillic_de));
+        assert!(!is_ascii_latin_alnum(gdk::Key::Greek_delta));
+        assert!(!is_ascii_latin_alnum(gdk::Key::space));
+
+        // Dual-layout AZERTY/QWERTY guard: Ctrl+A must NEVER cross-group match Ctrl+Q
+        assert!(!matches_binding_with_keycode(
+            "Ctrl+Q",
+            gdk::Key::a,
+            24,
+            gdk::ModifierType::CONTROL_MASK,
+        ));
+        // Wrong modifier must also never match even with valid keycode
+        assert!(!matches_binding_with_keycode(
+            "Ctrl+D",
+            gdk::Key::Cyrillic_de,
+            40,
+            gdk::ModifierType::ALT_MASK,
+        ));
+    }
 }

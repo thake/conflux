@@ -1,12 +1,14 @@
 use crate::i18n::tr;
-use crate::presenter_strip::{make_presenter_audio_chip, select_presenter_strip_page};
-use crate::state::{MediaState, RemoteTileData};
-use crate::theme::{avatar_color_class, initials_for};
+use crate::presenter_strip::{
+    make_presenter_audio_chip, make_presenter_avatar_card, make_presenter_video_card,
+    select_presenter_strip_page,
+};
+use crate::state::MediaState;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    ApplicationWindow, Box as GtkBox, Button, ContentFit, Label, Orientation, Overflow, Overlay,
-    Picture, PolicyType, ScrolledWindow, Separator, Window, WindowHandle,
+    ApplicationWindow, Box as GtkBox, Button, Label, Orientation, PolicyType, ScrolledWindow,
+    Separator, Window, WindowHandle,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -535,6 +537,14 @@ impl PresenterWindow {
         self.speaker_only.get()
     }
 
+    #[cfg(any(debug_assertions, feature = "test-harness"))]
+    pub(crate) fn status_notice_state(&self) -> (Option<String>, Option<String>) {
+        (
+            self.window.title().map(Into::into),
+            self.title_lbl.tooltip_text().map(Into::into),
+        )
+    }
+
     pub(crate) fn set_speaker_only(&self, speaker_only: bool, m: &MediaState) {
         self.speaker_only.set(speaker_only);
         self.mode_btn.set_label(&tr(if speaker_only {
@@ -542,12 +552,8 @@ impl PresenterWindow {
         } else {
             "presenter.mode_strip"
         }));
-        let (pw, ph) = crate::desktop_env::clamp_window_size_to_monitor(
-            268,
-            if speaker_only { 264 } else { 628 },
-            220,
-            220,
-        );
+        let target_h = if speaker_only { 264 } else { 628 };
+        let (pw, ph) = crate::desktop_env::clamp_window_size_to_monitor(268, target_h, 220, 220);
         self.window.set_default_size(pw, ph);
         self.refresh(m);
     }
@@ -763,90 +769,6 @@ impl PresenterWindow {
 
         self.rendered_tile_count.set(count);
     }
-}
-
-fn make_presenter_video_card(
-    tile: &RemoteTileData,
-    is_speaking: bool,
-    is_muted: bool,
-    hand_raised: bool,
-    reaction_emoji: Option<&str>,
-    speaker_only: bool,
-) -> Overlay {
-    let pic = Picture::for_paintable(&tile.paintable);
-    pic.set_can_shrink(true);
-    pic.set_content_fit(ContentFit::Cover);
-    pic.set_hexpand(true);
-    pic.set_vexpand(speaker_only);
-    pic.set_size_request(236, if speaker_only { 132 } else { 116 });
-
-    let pill =
-        crate::stage::tile::make_name_pill(&tile.label, is_muted && !is_speaking, 4, Some(20));
-
-    let card = Overlay::builder()
-        .hexpand(true)
-        .vexpand(speaker_only)
-        .overflow(Overflow::Hidden)
-        .css_classes(if is_speaking {
-            &["video-tile", "video-tile-speaking"][..]
-        } else {
-            &["video-tile"][..]
-        })
-        .build();
-    card.set_child(Some(&pic));
-    card.add_overlay(&pill);
-    card.set_measure_overlay(&pill, false);
-    if let Some(badges) = crate::stage::make_status_badges(hand_raised, reaction_emoji, false) {
-        card.add_overlay(&badges);
-        card.set_measure_overlay(&badges, false);
-    }
-    card
-}
-
-fn make_presenter_avatar_card(
-    name: &str,
-    is_speaking: bool,
-    is_muted: bool,
-    hand_raised: bool,
-    reaction_emoji: Option<&str>,
-) -> Overlay {
-    let center = GtkBox::builder()
-        .orientation(Orientation::Vertical)
-        .halign(gtk4::Align::Fill)
-        .valign(gtk4::Align::Fill)
-        .height_request(118)
-        .width_request(236)
-        .hexpand(true)
-        .build();
-    let avatar = Label::builder()
-        .label(initials_for(name))
-        .halign(gtk4::Align::Center)
-        .valign(gtk4::Align::Center)
-        .hexpand(true)
-        .vexpand(true)
-        .css_classes(["avatar-circle", avatar_color_class(name)])
-        .build();
-    center.append(&avatar);
-
-    let pill = crate::stage::tile::make_name_pill(name, is_muted && !is_speaking, 4, Some(24));
-
-    let card = Overlay::builder()
-        .hexpand(true)
-        .overflow(Overflow::Hidden)
-        .css_classes(if is_speaking {
-            &["video-tile", "video-tile-speaking"][..]
-        } else {
-            &["video-tile"][..]
-        })
-        .build();
-    card.set_child(Some(&center));
-    card.add_overlay(&pill);
-    card.set_measure_overlay(&pill, false);
-    if let Some(badges) = crate::stage::make_status_badges(hand_raised, reaction_emoji, false) {
-        card.add_overlay(&badges);
-        card.set_measure_overlay(&badges, false);
-    }
-    card
 }
 
 /// Convenience helper for hiding/refreshing any active presenter window on the main thread.

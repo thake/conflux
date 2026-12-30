@@ -64,6 +64,28 @@ pub(crate) fn monitor_fractional_scale(m: &gdk::Monitor) -> f64 {
     f64::from(m.scale_factor().max(1))
 }
 
+fn clamp_window_size_for_workarea(
+    preferred_w: i32,
+    preferred_h: i32,
+    min_w: i32,
+    min_h: i32,
+    mon_w: i32,
+    mon_h: i32,
+) -> (i32, i32) {
+    if mon_w <= 0 || mon_h <= 0 {
+        return (preferred_w, preferred_h);
+    }
+    // Leave room for desktop panels/docks (~90% width, ~86% height), never exceeding the
+    // monitor's logical work area even on 1366×768@150% or 1920×1080@200% screens.
+    let max_w = (((mon_w as f64) * 0.90).round() as i32).max(320);
+    let max_h = (((mon_h as f64) * 0.86).round() as i32).max(240);
+    let eff_min_w = min_w.min(max_w);
+    let eff_min_h = min_h.min(max_h);
+    let w = preferred_w.min(max_w).max(eff_min_w);
+    let h = preferred_h.min(max_h).max(eff_min_h);
+    (w, h)
+}
+
 /// Clamps preferred initial window dimensions `(preferred_w, preferred_h)` to fit comfortably
 /// (~88%) inside the primary monitor's logical work area, preventing clipping on 1366×768 or
 /// 125%–150% fractional-scaled laptop screens.
@@ -84,18 +106,14 @@ pub(crate) fn clamp_window_size_to_monitor(
         return (preferred_w, preferred_h);
     };
     let geom = mon.geometry();
-    if geom.width() <= 0 || geom.height() <= 0 {
-        return (preferred_w, preferred_h);
-    }
-    // Leave room for desktop panels/docks (~90% width, ~86% height), never exceeding the
-    // monitor's logical work area even on 1366×768@150% or 1920×1080@200% screens.
-    let max_w = (((geom.width() as f64) * 0.90).round() as i32).max(320);
-    let max_h = (((geom.height() as f64) * 0.86).round() as i32).max(240);
-    let eff_min_w = min_w.min(max_w);
-    let eff_min_h = min_h.min(max_h);
-    let w = preferred_w.min(max_w).max(eff_min_w);
-    let h = preferred_h.min(max_h).max(eff_min_h);
-    (w, h)
+    clamp_window_size_for_workarea(
+        preferred_w,
+        preferred_h,
+        min_w,
+        min_h,
+        geom.width(),
+        geom.height(),
+    )
 }
 
 /// Exports a Freedesktop portal parent window identifier (`"x11:<hex_xid>"` on X11 or
@@ -476,5 +494,33 @@ impl PortableInhibitor {
             );
         }
         self.active = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_window_size_fits_small_laptop_and_fractional_hidpi_monitors() {
+        // Full HD monitor keeps default 1200x760 untouched
+        assert_eq!(
+            clamp_window_size_for_workarea(1200, 760, 640, 480, 1920, 1080),
+            (1200, 760)
+        );
+        // 1366x768 laptop clamps height to 86% (660px) so top/bottom panels don't clip controls
+        assert_eq!(
+            clamp_window_size_for_workarea(1200, 760, 640, 480, 1366, 768),
+            (1200, 660)
+        );
+        // 1366x768 @ 150% (~910x512 logical): clamps cleanly even if min_h exceeds work area
+        let (w, h) = clamp_window_size_for_workarea(740, 620, 520, 500, 910, 512);
+        assert!(w <= 819 && h <= 440, "got ({w}, {h}) for 910x512 logical");
+        assert!(w >= 520 && h >= 240);
+        // Invalid monitor dims fall back to preferred
+        assert_eq!(
+            clamp_window_size_for_workarea(740, 620, 520, 400, 0, 0),
+            (740, 620)
+        );
     }
 }

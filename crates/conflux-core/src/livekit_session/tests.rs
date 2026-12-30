@@ -344,3 +344,73 @@ async fn livekit_simulcast_publish_aligns_sdp_and_add_track_codec_with_hw_plan()
     session.close().await;
     server.shutdown();
 }
+
+#[tokio::test]
+async fn livekit_subscribe_only_bridge_survives_demotion_and_midcall_can_publish_promotion() {
+    use crate::livekit_session::bridge::{
+        LiveKitBridgeConfig, LiveKitBridgeHooks, spawn_livekit_media_bridge,
+    };
+    use conflux_livekit::{LiveKitMockConfig, start_livekit_mock_server};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    struct NoopHooks;
+    #[async_trait::async_trait]
+    impl LiveKitBridgeHooks for NoopHooks {
+        fn label(&self) -> &'static str {
+            "LiveKitTest"
+        }
+    }
+
+    let server =
+        start_livekit_mock_server("127.0.0.1:0".parse().unwrap(), LiveKitMockConfig::default())
+            .await
+            .expect("start LiveKit mock server");
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let session = Arc::new(
+        LiveKitSession::connect(
+            &server.ws_url(),
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsay1zdWItb25seSJ9.sig",
+            bind_addr,
+        )
+        .await
+        .expect("connect LiveKitSession"),
+    );
+
+    // Simulate pre-media demotion to subscribe-only (`can_publish_now() == false`):
+    // `spawn_livekit_media_bridge` must succeed using the permanent `outbound_bridge_tx()` channel
+    // instead of failing with "publisher outbound_tx missing".
+    session.set_can_publish(false);
+    assert!(!session.can_publish_now());
+    assert!(session.publisher_outbound_tx().await.is_none());
+
+    let (ev_tx, _ev_rx) = tokio::sync::broadcast::channel(16);
+    let lk_events = session.client.subscribe();
+    let (_bridge, handles) = spawn_livekit_media_bridge(LiveKitBridgeConfig {
+        session: Arc::clone(&session),
+        lk_events,
+        events_tx: ev_tx,
+        hooks: NoopHooks,
+    })
+    .await
+    .expect("subscribe-only LiveKit bridge must initialize cleanly via can_publish_now()");
+
+    // Simulate mid-call promotion (`can_publish: false -> true`) and publish audio+video
+    session.set_can_publish(true);
+    assert!(session.can_publish_now());
+    session
+        .publish_audio_and_video("", 640, 360, bind_addr)
+        .await
+        .expect("promoted LiveKit session must publish audio and video");
+    assert!(
+        session.publisher_outbound_tx().await.is_some(),
+        "publisher outbound_tx must be active after mid-call can_publish promotion"
+    );
+
+    for h in handles {
+        h.abort();
+    }
+    session.close().await;
+    server.shutdown();
+}

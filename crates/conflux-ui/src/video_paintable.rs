@@ -648,8 +648,11 @@ mod tests {
             @implements gdk::Paintable;
     }
 
+    static GLIB_MAIN_CTX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn coalesced_paintable_flushes_first_frame_then_batches_burst_at_30hz() {
+        let _ctx_guard = GLIB_MAIN_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mock: MockPaintable = glib::Object::new();
         mock.imp().w.set(640);
         mock.imp().h.set(360);
@@ -698,5 +701,64 @@ mod tests {
         drop(wrapped2);
         drop(wrapped);
         mock.invalidate_contents();
+    }
+
+    #[test]
+    fn frame_clock_stall_watchdog_flushes_pending_paintable_when_ticks_stall() {
+        let _ctx_guard = GLIB_MAIN_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mock: MockPaintable = glib::Object::new();
+        let wrapped = CoalescedPaintable::new(mock.clone().upcast());
+        // Flush first frame so subsequent invalidations go through the scheduler.
+        mock.invalidate_contents();
+
+        let flushes = Rc::new(Cell::new(0u32));
+        let flushes_cb = Rc::clone(&flushes);
+        wrapped.connect_invalidate_contents(move |_| {
+            flushes_cb.set(flushes_cb.get() + 1);
+        });
+
+        // Simulate an occluded Wayland toplevel where FrameClock is `fc_updating = true`
+        // and NOT marked suspended, yet the compositor stops delivering frame ticks.
+        let wd_gen = VIDEO_SCHEDULER.with(|cell| {
+            let mut sched = cell.borrow_mut();
+            sched.pending.clear();
+            sched.fc_updating = true;
+            sched.fc_suspended = false;
+            sched.fc_stalled = false;
+            sched.fc_watchdog_armed = false;
+            sched.timer_armed = true;
+            wrapped.imp().dirty_contents.set(true);
+            sched.pending.push(wrapped.downgrade());
+            next_watchdog_gen(&mut sched).expect("watchdog gen should arm")
+        });
+        arm_frame_clock_watchdog(wd_gen);
+
+        let ctx = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+        while flushes.get() == 0 && std::time::Instant::now() < deadline {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let stalled = VIDEO_SCHEDULER.with(|cell| {
+            let mut sched = cell.borrow_mut();
+            let s = sched.fc_stalled;
+            // Reset thread-local scheduler cleanly for subsequent tests.
+            sched.fc_updating = false;
+            sched.fc_stalled = false;
+            sched.fc_watchdog_armed = false;
+            sched.timer_armed = false;
+            sched.pending.clear();
+            s
+        });
+        assert!(
+            stalled,
+            "stall watchdog must transition fc_stalled=true after 85 ms without FrameClock ticks"
+        );
+        assert_eq!(
+            flushes.get(),
+            1,
+            "stall watchdog must flush pending paintable so Pop-Out/Presenter windows never freeze"
+        );
     }
 }

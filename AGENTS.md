@@ -52,6 +52,10 @@ Conflux is a native Linux GTK4 + Rust multi-protocol video conferencing client s
   - **Desktop & multi-monitor respect:** Honor explicit user `ShareStartMode::FullWindow` (never force Minimal Mode on KDE/X11/tiling WMs), keep `CoalescedPaintable`'s FrameClock stall watchdog active for occluded windows, and wire standard `Ctrl+Q` (`app.quit`) cleanly through `window.close()`.
 
 ## Workflow & Alignment Rules
+- **TDD for every bug fix:** Whenever a bug is found (by the user, a live test, or a code/UX audit), fix it using strict Test-Driven Development:
+  1. Write a failing regression test that reproduces the bug first (or tests the pure-logic boundary if the failure depends on external hardware/DE/WAN state, and explicitly note the external gap).
+  2. Run that test and confirm it fails for the expected reason before changing production code.
+  3. Implement the fix and confirm the new test + full verification gate pass.
 - **Default grilling before non-trivial new features:** Before implementing a new user-facing feature (new UX flow, layout mode, shortcut, notification/default behavior change, or multi-monitor behavior), ask 2–4 concise, targeted clarifying questions up front (defaults, edge cases, protocol/DE differences) via `ask_question` before writing code — unless the user explicitly asks to decide autonomously or runs a self-contained `/goal` loop.
 - **Fast iteration, full gate before commit:** During active iteration, use `make check` + targeted single-crate tests or `make test-ux FILTER=...` for ~20–40 s feedback; before committing any round or milestone, always run the full verification suite (`make check`, `make privacy-scan`, `make test-core`, and `make test-ui`).
 
