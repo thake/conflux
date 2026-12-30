@@ -119,6 +119,8 @@ pub(crate) fn handle_devices_changed(ctx: &AppContext, snapshot: DeviceSnapshot)
                 && m.webrtc_mic.is_none()
                 && m.srtp_audio.is_none()
             {
+                m.ptt_active = false;
+                m.sync_webrtc_server_mic_mute();
                 m.stop_screen_audio_async(&ctx.rt);
                 set_dock_btn_state(
                     &ctx.meeting.mic_btn,
@@ -137,7 +139,24 @@ pub(crate) fn handle_devices_changed(ctx: &AppContext, snapshot: DeviceSnapshot)
 
         if spk_res.fell_back_to_default {
             m.selected_speaker = None;
-            let _ = hot_switch_audio_devices_selective(&mut m, false, true);
+            if !hot_switch_audio_devices_selective(&mut m, false, true)
+                && m.webrtc_mic.is_none()
+                && m.srtp_audio.is_none()
+            {
+                m.ptt_active = false;
+                m.sync_webrtc_server_mic_mute();
+                m.stop_screen_audio_async(&ctx.rt);
+                set_dock_btn_state(
+                    &ctx.meeting.mic_btn,
+                    "microphone-disabled-symbolic",
+                    &tr("dock.muted"),
+                    DockStyle::Danger,
+                );
+                if let Some(ref pw) = m.presenter_window {
+                    pw.sync_control_states(&m);
+                }
+                fallback_messages.push(tr("media.mic_switch_failed"));
+            }
             fallback_messages.push(tr("devices.speaker_unplugged"));
         }
 

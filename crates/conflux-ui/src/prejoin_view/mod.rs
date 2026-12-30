@@ -578,6 +578,59 @@ pub(crate) fn clear_join_status(lbl: &Label) {
     lbl.set_visible(false);
 }
 
+/// Computes a normalized room identity key for passcode/E2EE field lifecycle.
+/// Preserves room-identifying query parameters (e.g. CMS `?id=`, BBB `?meetingID=`,
+/// SfB `lync15:confjoin?url=`) while stripping fragments and auth/passcode query parameters
+/// so editing whitespace or appending a passcode stays on the same room, whereas switching
+/// to a different room ID clears any stale passcode/E2EE secret.
+pub(crate) fn meeting_room_identity_key(raw_url: &str) -> String {
+    let without_frag = raw_url.trim().split('#').next().unwrap_or("").trim();
+    let (base, query_opt) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
+    };
+    let norm_base = base.trim_end_matches('/').to_ascii_lowercase();
+    let Some(query) = query_opt else {
+        return norm_base;
+    };
+    let mut kept: Vec<String> = query
+        .split('&')
+        .filter_map(|pair| {
+            let p = pair.trim();
+            if p.is_empty() {
+                return None;
+            }
+            let key = p
+                .split('=')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(
+                key.as_str(),
+                "passcode"
+                    | "password"
+                    | "access_code"
+                    | "accesscode"
+                    | "secret"
+                    | "pin"
+                    | "pwd"
+                    | "key"
+                    | "e2ee"
+            ) {
+                return None;
+            }
+            Some(p.to_ascii_lowercase())
+        })
+        .collect();
+    if kept.is_empty() {
+        norm_base
+    } else {
+        kept.sort();
+        format!("{norm_base}?{}", kept.join("&"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +703,34 @@ mod tests {
         assert_eq!(
             extract_url_e2ee_secret("https://meet.jit.si/standup#e2ee=true"),
             None
+        );
+    }
+
+    #[test]
+    fn meeting_room_identity_key_distinguishes_query_rooms_but_ignores_passcode_and_fragment() {
+        let cms_a = meeting_room_identity_key("https://cms.example.com/invited.sf?id=10091500");
+        let cms_a_pw = meeting_room_identity_key(
+            "https://cms.example.com/invited.sf?id=10091500&passcode=9850559056",
+        );
+        let cms_b = meeting_room_identity_key("https://cms.example.com/invited.sf?id=20099999");
+        assert_eq!(cms_a, cms_a_pw);
+        assert_ne!(cms_a, cms_b);
+
+        let bbb_a =
+            meeting_room_identity_key("https://bbb.example.com/bigbluebutton/api/join?meetingID=A");
+        let bbb_b =
+            meeting_room_identity_key("https://bbb.example.com/bigbluebutton/api/join?meetingID=B");
+        assert_ne!(bbb_a, bbb_b);
+
+        let sfb_a =
+            meeting_room_identity_key("lync15:confjoin?url=https%3A%2F%2Fa.example.com%2F1");
+        let sfb_b =
+            meeting_room_identity_key("lync15:confjoin?url=https%3A%2F%2Fb.example.com%2F2");
+        assert_ne!(sfb_a, sfb_b);
+
+        assert_eq!(
+            meeting_room_identity_key("https://meet.jit.si/standup"),
+            meeting_room_identity_key("https://meet.jit.si/standup/#e2ee=secret")
         );
     }
 }

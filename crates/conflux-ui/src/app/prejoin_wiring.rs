@@ -13,8 +13,8 @@ use crate::config::{
 use crate::i18n::{tr, tr_fmt};
 use crate::prejoin_view::{
     PassphraseMode, RoomListAction, append_passcode_to_url, detect_url_passphrase_mode,
-    error_requests_passcode, extract_url_e2ee_secret, normalize_meeting_url,
-    refresh_recent_meetings_popover, refresh_rooms_list,
+    error_requests_passcode, extract_url_e2ee_secret, meeting_room_identity_key,
+    normalize_meeting_url, refresh_recent_meetings_popover, refresh_rooms_list,
 };
 use crate::presentation::{clear_slide_pixbuf_cache, render_presentation_slide_texture};
 use crate::shortcuts::{
@@ -455,13 +455,7 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
         let probe_gen_u = Arc::clone(&ctx.probe_gen);
         let apply_url_passphrase_detection = move |raw_url: &str| {
             let normalized = normalize_meeting_url(raw_url);
-            let room_key = normalized
-                .trim()
-                .split(['?', '#'])
-                .next()
-                .unwrap_or("")
-                .trim_end_matches('/')
-                .to_ascii_lowercase();
+            let room_key = meeting_room_identity_key(&normalized);
             let prev_room_key =
                 std::mem::replace(&mut *last_room_key.borrow_mut(), room_key.clone());
             let detected = detect_url_passphrase_mode(&normalized);

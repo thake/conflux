@@ -85,6 +85,7 @@ pub(crate) fn handle_conference_event(ctx: &Rc<AppContext>, ev: ConferenceEvent)
                 ConferenceEvent::ParticipantJoined(_)
                     | ConferenceEvent::ParticipantUpdated(_)
                     | ConferenceEvent::ParticipantLeft { .. }
+                    | ConferenceEvent::SelfParticipantId(_)
             );
             participants_media::handle_participants_media(ctx, other);
             if is_roster_ev && ctx.can_breakout_control.get() {

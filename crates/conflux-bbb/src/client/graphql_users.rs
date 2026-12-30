@@ -282,6 +282,7 @@ pub(super) async fn handle_graphql_frame(
                 client_session_uuid,
                 self_priv_event,
                 self_force_muted_event,
+                demoted_guest_leaves,
             ) = {
                 let mut s = shared.write().await;
                 let self_uid_event = if let Some(uid) = uid {
@@ -296,11 +297,23 @@ pub(super) async fn handle_graphql_frame(
                 {
                     s.self_display_name = Some(name.to_string());
                 }
+                let mut demoted_guest_leaves = Vec::new();
                 if u.get("role").is_some() || u.get("isModerator").is_some() {
+                    let was_moderator = s.is_moderator;
                     s.is_moderator = role.eq_ignore_ascii_case("MODERATOR")
                         || u.get("isModerator")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
+                    if was_moderator && !s.is_moderator {
+                        s.guest_sub_sent = false;
+                        let drained: Vec<String> =
+                            s.lobby_guests.drain().map(|(gid, _)| gid).collect();
+                        for gid in drained {
+                            if !s.participants.contains_key(&gid) {
+                                demoted_guest_leaves.push(gid);
+                            }
+                        }
+                    }
                 }
                 if let Some(pres) = u.get("presenter").and_then(Value::as_bool) {
                     s.is_presenter = pres;
@@ -412,10 +425,14 @@ pub(super) async fn handle_graphql_frame(
                     s.client_session_uuid.clone(),
                     self_priv_event,
                     self_force_muted_event,
+                    demoted_guest_leaves,
                 )
             };
             if let Some(ev) = self_uid_event {
                 let _ = events_tx.send(ev);
+            }
+            for id in demoted_guest_leaves {
+                let _ = events_tx.send(BbbEvent::ParticipantLeft { id });
             }
             if let Some((is_moderator, is_presenter)) = role_update {
                 let _ = events_tx.send(BbbEvent::SelfRoleUpdated {

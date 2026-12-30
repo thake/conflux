@@ -264,7 +264,8 @@ impl Drop for CmsBackend {
 
 fn map_cms_error(e: CmsError) -> CoreError {
     match e {
-        CmsError::Unauthorized(m) | CmsError::Forbidden(m) => CoreError::Auth(m),
+        CmsError::Unauthorized(_) => CoreError::Auth(format!("CMS 401: {e}")),
+        CmsError::Forbidden(m) => CoreError::Auth(m),
         other => CoreError::Protocol(other.to_string()),
     }
 }

@@ -811,18 +811,26 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     {
         let media = Rc::clone(&media);
         let suppress = Rc::clone(&suppress_device_sync);
+        let c = Rc::clone(ctx);
         speaker_dropdown.connect_selected_notify(move |dd| {
             if suppress.get() {
                 return;
             }
             let idx = dd.selected() as usize;
-            let mut m = media.borrow_mut();
-            m.selected_speaker = speaker_targets.borrow().get(idx).cloned().flatten();
-            m.settings.selected_speaker = m.selected_speaker.clone();
-            if m.persist_settings {
-                m.settings.save();
+            let mic_lost = {
+                let mut m = media.borrow_mut();
+                m.selected_speaker = speaker_targets.borrow().get(idx).cloned().flatten();
+                m.settings.selected_speaker = m.selected_speaker.clone();
+                if m.persist_settings {
+                    m.settings.save();
+                }
+                !hot_switch_audio_devices_selective(&mut m, false, true)
+                    && m.webrtc_mic.is_none()
+                    && m.srtp_audio.is_none()
+            };
+            if mic_lost {
+                notify_mic_switch_failed(&c);
             }
-            let _ = hot_switch_audio_devices_selective(&mut m, false, true);
         });
     }
     {
@@ -907,6 +915,8 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
 fn notify_mic_switch_failed(ctx: &AppContext) {
     {
         let mut m = ctx.media.borrow_mut();
+        m.ptt_active = false;
+        m.sync_webrtc_server_mic_mute();
         m.stop_screen_audio_async(&ctx.rt);
         if let Some(ref pw) = m.presenter_window {
             pw.sync_control_states(&m);

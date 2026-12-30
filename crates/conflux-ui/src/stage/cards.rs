@@ -573,7 +573,7 @@ pub(super) fn make_screen_card(
                 zoom_bar_z.set_visible(true);
             } else {
                 screen_z.set_size_request(-1, -1);
-                zoom_reset_z.set_label("Fit");
+                zoom_reset_z.set_label(&tr("stage.zoom_fit"));
                 zoom_bar_z.set_visible(false);
             }
         });

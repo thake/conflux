@@ -480,6 +480,14 @@ impl PresenterWindow {
         self.chat_btn.set_visible(visible);
     }
 
+    pub(crate) fn set_audio_visible(&self, visible: bool) {
+        self.mic_btn.set_visible(visible);
+    }
+
+    pub(crate) fn set_video_visible(&self, visible: bool) {
+        self.cam_btn.set_visible(visible);
+    }
+
     pub(crate) fn is_visible(&self) -> bool {
         self.window.is_visible()
     }

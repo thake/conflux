@@ -129,13 +129,28 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                 ctx.sync_layout_radio(target_layout);
             }
             if added {
-                rebuild_stage(
-                    &stage_container,
-                    &video_picture,
-                    &local_preview_for_loop,
-                    &media,
-                    &layout_btn_for_loop,
-                );
+                let has_popout = {
+                    let m = media.borrow();
+                    m.popout_window.is_some() || m.screen_popped_out
+                };
+                if has_popout {
+                    sync_popout_window(
+                        &stage_container,
+                        &video_picture,
+                        &local_preview_for_loop,
+                        &media,
+                        &layout_btn_for_loop,
+                        &popout_check_for_loop,
+                    );
+                } else {
+                    rebuild_stage(
+                        &stage_container,
+                        &video_picture,
+                        &local_preview_for_loop,
+                        &media,
+                        &layout_btn_for_loop,
+                    );
+                }
                 ctx.sync_whiteboard_toolbar_visibility();
             }
         }
@@ -188,13 +203,28 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                 ctx.sync_layout_radio(target_layout);
             }
             if added {
-                rebuild_stage(
-                    &stage_container,
-                    &video_picture,
-                    &local_preview_for_loop,
-                    &media,
-                    &layout_btn_for_loop,
-                );
+                let has_popout = {
+                    let m = media.borrow();
+                    m.popout_window.is_some() || m.screen_popped_out
+                };
+                if has_popout {
+                    sync_popout_window(
+                        &stage_container,
+                        &video_picture,
+                        &local_preview_for_loop,
+                        &media,
+                        &layout_btn_for_loop,
+                        &popout_check_for_loop,
+                    );
+                } else {
+                    rebuild_stage(
+                        &stage_container,
+                        &video_picture,
+                        &local_preview_for_loop,
+                        &media,
+                        &layout_btn_for_loop,
+                    );
+                }
                 ctx.sync_whiteboard_toolbar_visibility();
             }
         }
@@ -405,7 +435,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                 set_dock_btn_state(
                     &cam_btn_for_media,
                     "camera-disabled-symbolic",
-                    "Camera",
+                    &tr("dock.camera"),
                     DockStyle::Danger,
                 );
                 if let Some(ref pw) = m.presenter_window {
@@ -697,7 +727,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             let mut m = media.borrow_mut();
             m.audio_endpoint = Some((local_rx_port, remote_tx_port, remote_key));
             m.local_audio_ssrc = Some(local_ssrc);
-            let join_muted = m.prejoin_join_muted;
+            let join_muted = m.prejoin_join_muted || !ctx.can_audio.get();
             let cfg = SrtpEndpointConfig {
                 local_bind_port: local_rx_port,
                 remote_host: "127.0.0.1".into(),
@@ -795,7 +825,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                         error!(error = %e, "Multi-stream SRTP video receiver init failed");
                     }
                 }
-                m.prejoin_cam_wanted && m.srtp_video_tx.is_none()
+                m.prejoin_cam_wanted && ctx.can_video.get() && m.srtp_video_tx.is_none()
             };
             if want_cam {
                 cam_btn_for_media.emit_clicked();

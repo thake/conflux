@@ -58,7 +58,11 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
         let active_backend_mic = Arc::clone(&active_backend);
         let sfb_mic = Arc::clone(&sfb_client_slot);
         let tx_mic_err = ui_tx.clone();
+        let can_audio_mic = Rc::clone(&ctx.can_audio);
         mic_btn.connect_clicked(move |_| {
+            if !can_audio_mic.get() {
+                return;
+            }
             let mut m = media.borrow_mut();
             m.ptt_active = false;
             if let Some(wmic) = m.webrtc_mic.as_ref() {
@@ -167,7 +171,11 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
         let cam_btn_clone = cam_btn.clone();
         let active_backend_cam = Arc::clone(&active_backend);
         let tx_cam_err = ui_tx.clone();
+        let can_video_cam = Rc::clone(&ctx.can_video);
         cam_btn.connect_clicked(move |_| {
+            if !can_video_cam.get() {
+                return;
+            }
             let mut m = media.borrow_mut();
             if let Some(old_vtx) = m.webrtc_video_tx.take() {
                 rt.spawn_blocking(move || drop(old_vtx));

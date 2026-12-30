@@ -324,30 +324,68 @@ impl AppContext {
         self.can_video.set(caps.video);
         self.meeting.mic_btn.set_visible(caps.audio);
         self.meeting.cam_btn.set_visible(caps.video);
+        if let Some(ref pw) = self.media.borrow().presenter_window {
+            pw.set_audio_visible(caps.audio);
+            pw.set_video_visible(caps.video);
+        }
         if !caps.audio {
-            let mut m = self.media.borrow_mut();
-            m.ptt_active = false;
-            if let Some(wmic) = m.webrtc_mic.as_ref() {
-                wmic.set_muted(true);
+            {
+                let mut m = self.media.borrow_mut();
+                m.ptt_active = false;
+                if let Some(wmic) = m.webrtc_mic.as_ref() {
+                    wmic.set_muted(true);
+                }
+                if let Some(srtp) = m.srtp_audio.as_mut() {
+                    srtp.set_muted(true);
+                }
+                m.webrtc_mic_wanted_muted = true;
+                m.sync_webrtc_server_mic_mute();
+                m.stop_screen_audio_async(&self.rt);
+                if let Some(ref pw) = m.presenter_window {
+                    pw.sync_control_states(&m);
+                }
             }
-            if let Some(srtp) = m.srtp_audio.as_mut() {
-                srtp.set_muted(true);
-            }
-            m.webrtc_mic_wanted_muted = true;
+            set_dock_btn_state(
+                &self.meeting.mic_btn,
+                "microphone-disabled-symbolic",
+                &tr("dock.muted"),
+                DockStyle::Danger,
+            );
         }
         if !caps.video {
             let old_cam = {
                 let mut m = self.media.borrow_mut();
                 m.prejoin_cam_wanted = false;
-                (m.webrtc_video_tx.take(), m.srtp_video_tx.take())
+                let wtx = m.webrtc_video_tx.take();
+                if wtx.is_some()
+                    && let Some(ref cmd_tx) = m.webrtc_cmd_tx
+                {
+                    let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetCameraActive {
+                        active: false,
+                        width: 640,
+                        height: 480,
+                    });
+                }
+                let stx = m.srtp_video_tx.take();
+                let vid = m.video.take();
+                if let Some(ref pw) = m.presenter_window {
+                    pw.sync_control_states(&m);
+                }
+                (wtx, stx, vid)
             };
-            if old_cam.0.is_some() || old_cam.1.is_some() {
+            if old_cam.0.is_some() || old_cam.1.is_some() || old_cam.2.is_some() {
                 self.rt.spawn_blocking(move || drop(old_cam));
                 self.meeting
                     .local_preview_picture
                     .set_paintable(None::<&gdk::Paintable>);
                 self.meeting.local_preview_frame.set_visible(false);
             }
+            set_dock_btn_state(
+                &self.meeting.cam_btn,
+                "camera-disabled-symbolic",
+                &tr("dock.camera"),
+                DockStyle::Danger,
+            );
         }
         self.can_screenshare.set(caps.screenshare);
         if !caps.screenshare {
@@ -523,6 +561,10 @@ impl AppContext {
         self.can_video.set(true);
         self.meeting.mic_btn.set_visible(true);
         self.meeting.cam_btn.set_visible(true);
+        if let Some(ref pw) = self.media.borrow().presenter_window {
+            pw.set_audio_visible(true);
+            pw.set_video_visible(true);
+        }
         self.meeting.pres_more_upload_btn.set_visible(false);
         self.meeting.participants_search.set_text("");
         self.meeting.chat_buffer.set_text("");

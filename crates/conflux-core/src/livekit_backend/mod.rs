@@ -32,8 +32,8 @@ pub fn livekit_capabilities_for_permissions(
         video: can_publish,
         screenshare: can_publish,
         share_screen_audio: can_publish,
-        chat: can_publish_data,
-        private_chat: can_publish_data,
+        chat: can_publish && can_publish_data,
+        private_chat: can_publish && can_publish_data,
         typing_indicator: false,
         breakout_rooms: false,
         breakout_control: false,
@@ -541,8 +541,17 @@ impl MeetingBackend for LiveKitBackend {
                                                 v.get("emoji").and_then(serde_json::Value::as_str)
                                             && !emoji.trim().is_empty()
                                         {
+                                            let participant_id = {
+                                                let s2i = sid_to_ident_bg.lock().await;
+                                                s2i.iter()
+                                                    .find_map(|(sid, ident)| {
+                                                        (ident == &sender_identity)
+                                                            .then(|| sid.clone())
+                                                    })
+                                                    .unwrap_or(sender_identity)
+                                            };
                                             let _ = tx.send(ConferenceEvent::ReactionReceived {
-                                                participant_id: sender_identity,
+                                                participant_id,
                                                 participant_name: sender_name,
                                                 emoji: emoji.trim().to_string(),
                                             });
@@ -671,8 +680,13 @@ impl MeetingBackend for LiveKitBackend {
             .send_user_data("lk.reaction", payload, Vec::new())
             .await?;
         let self_name = self.resolved_local_display_name(&session);
+        let self_id = if !session.join_info.local_sid.is_empty() {
+            session.join_info.local_sid.clone()
+        } else {
+            session.join_info.local_identity.clone()
+        };
         let _ = self.events_tx.send(ConferenceEvent::ReactionReceived {
-            participant_id: session.join_info.local_identity.clone(),
+            participant_id: self_id,
             participant_name: self_name,
             emoji: trimmed.to_string(),
         });

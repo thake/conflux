@@ -389,7 +389,10 @@ pub(crate) async fn spawn_livekit_media_bridge<H: LiveKitBridgeHooks>(
                 maybe_reconn = reconnected_rx.recv(), if !health_closed => {
                     match maybe_reconn {
                         Some(full_rejoin) => {
-                            if full_rejoin || session.publisher_needs_recovery_after_ws_reconnect().await {
+                            if session.join_info.can_publish
+                                && (full_rejoin
+                                    || session.publisher_needs_recovery_after_ws_reconnect().await)
+                            {
                                 let _ = ctrl_events_tx.send(ConferenceEvent::Error(format!(
                                     "Connection dropped — reconnecting {label} media…"
                                 )));

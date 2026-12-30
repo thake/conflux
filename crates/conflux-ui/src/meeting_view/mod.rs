@@ -209,7 +209,7 @@ impl MeetingView {
         // Top-right stage overlay: Fullscreen toggle (always accessible on the stage)
         let fullscreen_overlay_btn = make_dock_button(
             "view-fullscreen-symbolic",
-            "Fullscreen",
+            &tr("dock.fullscreen"),
             &tr("dock.fullscreen_tooltip"),
             DockStyle::Normal,
         );
@@ -217,7 +217,7 @@ impl MeetingView {
         crate::theme::set_dock_btn_state(
             &fullscreen_overlay_btn,
             "view-fullscreen-symbolic",
-            "Fullscreen",
+            &tr("dock.fullscreen"),
             DockStyle::Normal,
         );
         fullscreen_overlay_btn.set_tooltip_text(Some(&tr("dock.fullscreen_tooltip")));

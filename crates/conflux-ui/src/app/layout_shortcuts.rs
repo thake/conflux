@@ -845,7 +845,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                     set_dock_btn_state(
                         &mic_btn_key,
                         "audio-input-microphone-symbolic",
-                        "Mic (PTT)",
+                        &format!("{} (PTT)", tr("dock.mic")),
                         DockStyle::Speaking,
                     );
                     return glib::Propagation::Stop;
@@ -861,7 +861,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                     set_dock_btn_state(
                         &mic_btn_key,
                         "audio-input-microphone-symbolic",
-                        "Mic (PTT)",
+                        &format!("{} (PTT)", tr("dock.mic")),
                         DockStyle::Speaking,
                     );
                     return glib::Propagation::Stop;

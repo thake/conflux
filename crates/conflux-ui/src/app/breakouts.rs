@@ -72,6 +72,7 @@ pub(crate) fn handle_switch_to_breakout_room(
             "Blocked unsafe breakout room join URL"
         );
         ctx.show_toast(&reason, 5);
+        super::conference_events::collaboration::sync_breakout_room_button_states(ctx);
         return;
     }
     let active_backend_for_loop = Arc::clone(&ctx.active_backend);

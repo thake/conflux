@@ -28,7 +28,11 @@ pub(crate) fn hot_switch_audio_devices_selective(
     // 2. WebRTC / LiveKit mic hot-switch (also re-binds `webrtcdsp` to the fresh
     //    `webrtcechoprobe` when the speaker pipeline is rebuilt on `switch_speaker`, preserving
     //    synchronized AEC3 clock & base_time across device switches!)
-    if (switch_mic || switch_speaker) && m.webrtc_outbound_tx.is_some() {
+    if (switch_mic || switch_speaker)
+        && m.webrtc_outbound_tx
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed())
+    {
         let was_muted = if let Some(old_mic) = m.webrtc_mic.take() {
             let mu = old_mic.is_muted();
             drop(old_mic);

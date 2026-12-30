@@ -148,10 +148,16 @@ impl MediaState {
         if let Some((_, em, _, _)) = self.active_reactions.get(&name_key) {
             return Some(em.as_str());
         }
-        self.active_reactions
-            .values()
-            .find(|(n, _, _, _)| n.eq_ignore_ascii_case(display_name.trim()))
-            .map(|(_, em, _, _)| em.as_str())
+        // Only fall back to scanning ID-keyed reactions by display name when we have no
+        // participant ID to match against (prevents cross-participant bleed on duplicate names).
+        if participant_id.is_empty() {
+            return self
+                .active_reactions
+                .values()
+                .find(|(n, _, _, _)| n.eq_ignore_ascii_case(display_name.trim()))
+                .map(|(_, em, _, _)| em.as_str());
+        }
+        None
     }
 
     pub(crate) fn clear_active_reaction(
@@ -222,11 +228,22 @@ impl MediaState {
     /// Returns the active non-expired reaction emoji for the local user (self-view PiP), if any.
     pub(crate) fn self_reaction_emoji(&self, local_name: &str) -> Option<String> {
         let now = std::time::Instant::now();
-        if let Some(ref sid) = self.self_participant_id
-            && let Some((_, emoji, exp, _)) = self.active_reactions.get(sid)
-            && now < *exp
-        {
-            return Some(emoji.clone());
+        if let Some(ref sid) = self.self_participant_id {
+            if let Some((_, emoji, exp, _)) = self.active_reactions.get(sid)
+                && now < *exp
+            {
+                return Some(emoji.clone());
+            }
+            let target = local_name.trim();
+            if !target.is_empty() {
+                let name_key = format!("name:{}", target.to_ascii_lowercase());
+                if let Some((_, emoji, exp, _)) = self.active_reactions.get(&name_key)
+                    && now < *exp
+                {
+                    return Some(emoji.clone());
+                }
+            }
+            return None;
         }
         let target = local_name.trim();
         if target.is_empty() {
