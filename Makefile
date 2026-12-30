@@ -9,11 +9,12 @@ BINDIR ?= $(HOME)/.local/bin
 FILTER ?=
 PROTO ?= bbb4
 PROFILE_SECS ?= 10
+MATRIX_PROFILE ?= all
 
-.PHONY: help check size-check fmt test-fast test-parity test-core test-ux test-ui test-all fuzz-smoke verify-live profile-live install install-ui install-release privacy-scan
+.PHONY: help check size-check fmt test-fast test-parity test-core test-ux test-ui test-all test-matrix fuzz-smoke verify-live profile-live install install-ui install-release privacy-scan
 
 help:
-	@echo "Targets: check, size-check, fmt, test-fast, test-parity, test-core, test-ux [FILTER=R22.3], test-ui, test-all, fuzz-smoke, verify-live [PROTO=bbb3|bbb4|jitsi|matrix|livekit], profile-live [PROFILE_SECS=10], install, install-ui, install-release, privacy-scan"
+	@echo "Targets: check, size-check, fmt, test-fast, test-parity, test-core, test-ux [FILTER=R22.3], test-ui, test-all, test-matrix [MATRIX_PROFILE=all|sway|kwin|x11-hicolor|minimal-nogpu-vp8], fuzz-smoke, verify-live [PROTO=bbb3|bbb4|jitsi|matrix|livekit], profile-live [PROFILE_SECS=10], install, install-ui, install-release, privacy-scan"
 
 size-check:
 	python3 scripts/check_file_sizes.py
@@ -74,6 +75,9 @@ test-all: check
 
 verify-live:
 	./docker/verify-live.sh "$(PROTO)"
+
+test-matrix:
+	./docker/headless-matrix/run.sh "$(MATRIX_PROFILE)"
 
 profile-live:
 	python3 scripts/profile_live.py "$(PROFILE_SECS)"
