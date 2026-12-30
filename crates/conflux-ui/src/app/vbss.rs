@@ -40,7 +40,7 @@ pub(crate) fn try_start_vbss_screencast(
         if let Some(h) = m.rdp_task.take() {
             h.abort();
         }
-        clear_vbss_state(&mut m, &ctx.rt, &ctx.vbss_gen);
+        clear_vbss_state(&mut m, &ctx.rt, &ctx.sfb_media.vbss_gen);
         let was_rdp = m.rdp_active;
         m.rdp_active = false;
         if was_rdp {
@@ -159,12 +159,8 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
         if let Some(h) = m.rdp_task.take() {
             h.abort();
         }
-        if let Ok(mut g) = ctx.as_init_task.lock()
-            && let Some(h) = g.take()
-        {
-            h.abort();
-        }
-        clear_vbss_state(&mut m, &ctx.rt, &ctx.vbss_gen);
+        ctx.sfb_media.abort_as_init_task();
+        clear_vbss_state(&mut m, &ctx.rt, &ctx.sfb_media.vbss_gen);
         let should_restore = m.take_restore_main_window();
         let should_unfs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
         let restored = m.maybe_restore_layout_after_screenshare();
@@ -202,7 +198,7 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
         &crate::i18n::tr("dock.share"),
         DockStyle::Normal,
     );
-    let offer_slot = Arc::clone(&ctx.app_sharing_offer);
+    let offer_slot = Arc::clone(&ctx.sfb_media.app_sharing_offer);
     ctx.rt.spawn(async move {
         *offer_slot.lock().await = None;
     });
@@ -244,12 +240,8 @@ pub(crate) fn handle_screen_share_failed(ctx: &Rc<AppContext>, reason: &str) {
         if let Some(h) = m.rdp_task.take() {
             h.abort();
         }
-        if let Ok(mut g) = ctx.as_init_task.lock()
-            && let Some(h) = g.take()
-        {
-            h.abort();
-        }
-        clear_vbss_state(&mut m, &ctx.rt, &ctx.vbss_gen);
+        ctx.sfb_media.abort_as_init_task();
+        clear_vbss_state(&mut m, &ctx.rt, &ctx.sfb_media.vbss_gen);
         (
             m.presenter_window.clone(),
             m.webrtc_cmd_tx.clone(),
@@ -283,7 +275,7 @@ pub(crate) fn handle_screen_share_failed(ctx: &Rc<AppContext>, reason: &str) {
         &crate::i18n::tr("dock.share"),
         DockStyle::Normal,
     );
-    let offer_slot = Arc::clone(&ctx.app_sharing_offer);
+    let offer_slot = Arc::clone(&ctx.sfb_media.app_sharing_offer);
     ctx.rt.spawn(async move {
         *offer_slot.lock().await = None;
     });
@@ -325,7 +317,7 @@ pub(crate) fn spawn_sfb_screen_viewer(
     presenter_id: String,
     remote_takeover: bool,
 ) {
-    let offer_slot = Arc::clone(&ctx.app_sharing_offer);
+    let offer_slot = Arc::clone(&ctx.sfb_media.app_sharing_offer);
     let vbss_slot = Arc::clone(&ctx.media.borrow().vbss_slot);
     ctx.rt.spawn(async move {
         if sfb_c.read().await.vbss_enabled().await {
@@ -396,8 +388,8 @@ pub(crate) fn spawn_sfb_screen_sharer(
     rdp_source: Option<(tokio::sync::mpsc::Receiver<RdpFrame>, u16, u16)>,
     stop_prior_first: bool,
 ) {
-    let offer_slot = Arc::clone(&ctx.app_sharing_offer);
-    let rx_slot = Arc::clone(&ctx.sharer_frame_rx);
+    let offer_slot = Arc::clone(&ctx.sfb_media.app_sharing_offer);
+    let rx_slot = Arc::clone(&ctx.sfb_media.sharer_frame_rx);
     let vbss_slot = Arc::clone(&ctx.media.borrow().vbss_slot);
     let tx = ctx.ui_tx.clone();
     let session_gen = ctx.session_gen.load(Ordering::SeqCst);
@@ -479,11 +471,7 @@ pub(crate) fn spawn_sfb_screen_sharer(
             }
         }
     });
-    if let Ok(mut g) = ctx.as_init_task.lock()
-        && let Some(prev) = g.replace(task)
-    {
-        prev.abort();
-    }
+    ctx.sfb_media.replace_as_init_task(task);
 }
 
 /// Activates the `libnice` VbSS RTP/RTCP bridge when `RTCASMCU` answers with `m=video`.
@@ -491,7 +479,7 @@ pub(crate) fn spawn_vbss_answer_activation(ctx: &Rc<AppContext>, sdp_answer: Str
     let vbss_slot = Arc::clone(&ctx.media.borrow().vbss_slot);
     let tx = ctx.ui_tx.clone();
     let session_gen = ctx.session_gen.load(Ordering::SeqCst);
-    let vbss_gen = ctx.vbss_gen.load(Ordering::SeqCst);
+    let vbss_gen = ctx.sfb_media.current_vbss_gen();
     ctx.rt.spawn(async move {
         let mut guard = vbss_slot.lock().await;
         let Some(slot) = guard.as_mut() else {
@@ -546,7 +534,7 @@ pub(crate) fn handle_vbss_media_ready(
     vsr_task: Option<tokio::task::JoinHandle<()>>,
     video_quality: Option<Arc<AdaptiveVideoQuality>>,
 ) {
-    if vbss_gen != ctx.vbss_gen.load(Ordering::SeqCst)
+    if vbss_gen != ctx.sfb_media.current_vbss_gen()
         || ctx.stack.visible_child_name().as_deref() != Some("meeting")
     {
         if let Some(h) = vsr_task {

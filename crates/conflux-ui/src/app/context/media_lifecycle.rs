@@ -12,64 +12,25 @@ impl AppContext {
             let expected_wgen = self.webrtc_start_gen.fetch_add(1, Ordering::SeqCst) + 1;
             self.screencast_gen.fetch_add(1, Ordering::SeqCst);
             self.portal_session_gen.fetch_add(1, Ordering::SeqCst);
-            self.vbss_gen.fetch_add(1, Ordering::SeqCst);
+            self.sfb_media.bump_vbss_gen();
             self.screencast_request_in_flight.set(None);
             if let Ok(mut g) = self.webrtc_start_task.lock()
                 && let Some(h) = g.take()
             {
                 h.abort();
             }
-            if let Ok(mut g) = self.av_neg_task.lock()
-                && let Some(h) = g.take()
-            {
-                h.abort();
-            }
-            if let Ok(mut g) = self.av_act_task.lock()
-                && let Some(h) = g.take()
-            {
-                h.abort();
-            }
-            if let Ok(mut g) = self.as_init_task.lock()
-                && let Some(h) = g.take()
-            {
-                h.abort();
-            }
+            self.sfb_media.abort_sync_tasks();
             {
                 let sgen_ref = Arc::clone(&self.session_gen);
                 let wgen_ref = Arc::clone(&self.webrtc_start_gen);
-                let vsr_slot = Arc::clone(&self.vsr_task);
-                let nice_slot = Arc::clone(&self.nice_ice);
-                let offer_slot = Arc::clone(&self.app_sharing_offer);
+                let sfb_media = Arc::clone(&self.sfb_media);
                 self.rt.spawn(async move {
-                    let still_owner = || {
-                        sgen_ref.load(Ordering::SeqCst) == expected_sgen
-                            && wgen_ref.load(Ordering::SeqCst) == expected_wgen
-                    };
-                    {
-                        let mut g = vsr_slot.lock().await;
-                        if !still_owner() {
-                            return;
-                        }
-                        if let Some(h) = g.take() {
-                            h.abort();
-                        }
-                    }
-                    let taken_nice = {
-                        let mut g = nice_slot.lock().await;
-                        if !still_owner() {
-                            return;
-                        }
-                        g.take()
-                    };
-                    if let Some(nice) = taken_nice {
-                        let _ = tokio::task::spawn_blocking(move || drop(nice)).await;
-                    }
-                    {
-                        let mut g = offer_slot.lock().await;
-                        if still_owner() {
-                            *g = None;
-                        }
-                    }
+                    let _ = sfb_media
+                        .teardown_media_if_owner(|| {
+                            sgen_ref.load(Ordering::SeqCst) == expected_sgen
+                                && wgen_ref.load(Ordering::SeqCst) == expected_wgen
+                        })
+                        .await;
                 });
             }
             let mut m = self.media.borrow_mut();
@@ -81,8 +42,8 @@ impl AppContext {
             m.local_audio_ssrc = None;
             m.local_video_ssrc = None;
             m.sdp_version = 0;
-            m.local_srtp_key = SrtpKeyMaterial::generate();
-            m.local_video_srtp_key = SrtpKeyMaterial::generate();
+            m.local_srtp_key = conflux_sfb::SrtpKeyMaterial::generate();
+            m.local_video_srtp_key = conflux_sfb::SrtpKeyMaterial::generate();
             m.stop_screenshare_pipelines_async(&self.rt);
             // Structurally reset ALL ephemeral per-meeting state (roster, pending swaps, polls,
             // remote tiles, pins, unread chat, whiteboard/RDP flags, typing, reactions, timers).
@@ -120,7 +81,7 @@ impl AppContext {
             if let Some(h) = m.rdp_task.take() {
                 h.abort();
             }
-            super::super::vbss::clear_vbss_state(&mut m, &self.rt, &self.vbss_gen);
+            super::super::vbss::clear_vbss_state(&mut m, &self.rt, &self.sfb_media.vbss_gen);
             (
                 m.popout_window.take(),
                 m.presenter_window.clone(),
@@ -250,12 +211,8 @@ impl AppContext {
                 if let Some(h) = m.rdp_task.take() {
                     h.abort();
                 }
-                if let Ok(mut g) = self.as_init_task.lock()
-                    && let Some(h) = g.take()
-                {
-                    h.abort();
-                }
-                crate::app::vbss::clear_vbss_state(&mut m, &self.rt, &self.vbss_gen);
+                self.sfb_media.abort_as_init_task();
+                crate::app::vbss::clear_vbss_state(&mut m, &self.rt, &self.sfb_media.vbss_gen);
                 let was_webrtc = m.webrtc_cmd_tx.is_some();
                 if was_webrtc && let Some(ref cmd_tx) = m.webrtc_cmd_tx {
                     let _ =
@@ -332,7 +289,7 @@ impl AppContext {
             .status_pill
             .set_tooltip_text(Some("Connected to meeting"));
         if !was_webrtc && let Some(client) = self.active_sfb_client() {
-            let offer_slot = Arc::clone(&self.app_sharing_offer);
+            let offer_slot = Arc::clone(&self.sfb_media.app_sharing_offer);
             self.rt.spawn(async move {
                 *offer_slot.lock().await = None;
                 if let Err(e) = client.read().await.stop_application_sharing().await {

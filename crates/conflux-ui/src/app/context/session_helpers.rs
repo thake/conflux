@@ -163,16 +163,9 @@ pub(crate) async fn abort_and_clear_session_slots(
     gen_ref: &AtomicU64,
     expected_gen: u64,
     in_br_slot: &AtomicBool,
-    av_neg_slot: &std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    av_act_slot: &std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    as_init_slot: &std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    sfb_media: &conflux_core::SfbMediaSession,
     br_task_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     main_task_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    vsr_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    nice_slot: &tokio::sync::Mutex<Option<NiceIceSession>>,
-    offer_slot: &tokio::sync::Mutex<Option<conflux_sfb::AppSharingOffer>>,
-    msis_slot: &tokio::sync::Mutex<HashMap<u32, String>>,
-    labels_slot: &tokio::sync::Mutex<HashMap<u32, String>>,
     br_slot: &tokio::sync::Mutex<Option<Arc<dyn BreakoutController>>>,
     polls_slot: &tokio::sync::Mutex<Option<Arc<dyn PollController>>>,
 ) -> bool {
@@ -181,30 +174,6 @@ pub(crate) async fn abort_and_clear_session_slots(
         return false;
     }
     in_br_slot.store(false, Ordering::SeqCst);
-    if let Ok(mut g) = av_neg_slot.lock() {
-        if !still_owner() {
-            return false;
-        }
-        if let Some(h) = g.take() {
-            h.abort();
-        }
-    }
-    if let Ok(mut g) = av_act_slot.lock() {
-        if !still_owner() {
-            return false;
-        }
-        if let Some(h) = g.take() {
-            h.abort();
-        }
-    }
-    if let Ok(mut g) = as_init_slot.lock() {
-        if !still_owner() {
-            return false;
-        }
-        if let Some(h) = g.take() {
-            h.abort();
-        }
-    }
     {
         let mut g = br_task_slot.lock().await;
         if !still_owner() {
@@ -223,47 +192,8 @@ pub(crate) async fn abort_and_clear_session_slots(
             h.abort();
         }
     }
-    {
-        let mut g = vsr_slot.lock().await;
-        if !still_owner() {
-            return false;
-        }
-        if let Some(h) = g.take() {
-            h.abort();
-        }
-    }
-    {
-        let taken_nice = {
-            let mut g = nice_slot.lock().await;
-            if !still_owner() {
-                return false;
-            }
-            g.take()
-        };
-        if let Some(nice) = taken_nice {
-            let _ = tokio::task::spawn_blocking(move || drop(nice)).await;
-        }
-    }
-    {
-        let mut g = offer_slot.lock().await;
-        if !still_owner() {
-            return false;
-        }
-        *g = None;
-    }
-    {
-        let mut g = msis_slot.lock().await;
-        if !still_owner() {
-            return false;
-        }
-        g.clear();
-    }
-    {
-        let mut g = labels_slot.lock().await;
-        if !still_owner() {
-            return false;
-        }
-        g.clear();
+    if !sfb_media.cleanup_session_if_owner(still_owner).await {
+        return false;
     }
     {
         let mut g = br_slot.lock().await;
@@ -389,7 +319,6 @@ mod r18_tests {
             validate_breakout_join_url(None, "http://169.254.169.254/latest/meta-data/").is_err()
         );
     }
-    use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -446,16 +375,9 @@ mod r18_tests {
     async fn r21_3_cleanup_session_on_exit_must_not_abort_newer_session_slots() {
         let session_gen = Arc::new(AtomicU64::new(1));
         let in_br = Arc::new(AtomicBool::new(false));
-        let av_neg = Arc::new(std::sync::Mutex::new(None));
-        let av_act = Arc::new(std::sync::Mutex::new(None));
-        let as_init = Arc::new(std::sync::Mutex::new(None));
+        let sfb_media = Arc::new(conflux_core::SfbMediaSession::new());
         let br_task = Arc::new(tokio::sync::Mutex::new(None));
         let main_task = Arc::new(tokio::sync::Mutex::new(None));
-        let vsr_task = Arc::new(tokio::sync::Mutex::new(None));
-        let nice_slot = Arc::new(tokio::sync::Mutex::new(None));
-        let offer_slot = Arc::new(tokio::sync::Mutex::new(None));
-        let msis_slot = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let labels_slot = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let br_slot = Arc::new(tokio::sync::Mutex::new(None));
         let polls_slot = Arc::new(tokio::sync::Mutex::new(None));
 
@@ -463,22 +385,14 @@ mod r18_tests {
         let cleanup_fut = tokio::spawn({
             let gen_c = Arc::clone(&session_gen);
             let in_br_c = Arc::clone(&in_br);
-            let av_c = Arc::clone(&av_neg);
-            let av_act_c = Arc::clone(&av_act);
-            let as_c = Arc::clone(&as_init);
+            let sfb_c = Arc::clone(&sfb_media);
             let br_t_c = Arc::clone(&br_task);
             let main_t_c = Arc::clone(&main_task);
-            let vsr_c = Arc::clone(&vsr_task);
-            let nice_c = Arc::clone(&nice_slot);
-            let offer_c = Arc::clone(&offer_slot);
-            let msis_c = Arc::clone(&msis_slot);
-            let labels_c = Arc::clone(&labels_slot);
             let br_s_c = Arc::clone(&br_slot);
             let polls_c = Arc::clone(&polls_slot);
             async move {
                 abort_and_clear_session_slots(
-                    &gen_c, 1, &in_br_c, &av_c, &av_act_c, &as_c, &br_t_c, &main_t_c, &vsr_c,
-                    &nice_c, &offer_c, &msis_c, &labels_c, &br_s_c, &polls_c,
+                    &gen_c, 1, &in_br_c, &sfb_c, &br_t_c, &main_t_c, &br_s_c, &polls_c,
                 )
                 .await
             }

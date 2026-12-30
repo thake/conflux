@@ -595,13 +595,7 @@ impl PresenterWindow {
     }
 
     pub(crate) fn sync_control_states(&self, m: &MediaState) {
-        let mic_muted = if let Some(ref w) = m.webrtc_mic {
-            w.is_muted()
-        } else if let Some(ref a) = m.srtp_audio {
-            a.is_muted()
-        } else {
-            true
-        };
+        let mic_muted = m.is_mic_muted();
         crate::icons::set_button_portable_icon(
             &self.mic_btn,
             if mic_muted {
@@ -616,7 +610,7 @@ impl PresenterWindow {
             self.mic_btn.remove_css_class("dock-btn-danger");
         }
 
-        let cam_on = m.webrtc_video_tx.is_some() || m.srtp_video_tx.is_some() || m.video.is_some();
+        let cam_on = m.is_camera_active();
         crate::icons::set_button_portable_icon(
             &self.cam_btn,
             if cam_on {

@@ -263,35 +263,8 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
             }
             let (speaking, is_muted, ptt_active, level, is_clipping) = {
                 let m = media_sp.borrow();
-                let (s, mu, call_lv, call_clip) = if let Some(a) = m.srtp_audio.as_ref() {
-                    (
-                        a.is_local_speaking(),
-                        a.is_muted(),
-                        a.local_mic_level(),
-                        !a.is_muted() && a.dsp_stats().is_clipping_recently(3_000),
-                    )
-                } else if let Some(w) = m.webrtc_mic.as_ref() {
-                    (
-                        w.is_local_speaking(),
-                        w.is_muted(),
-                        w.local_mic_level(),
-                        !w.is_muted() && w.dsp_stats().is_clipping_recently(3_000),
-                    )
-                } else {
-                    (false, true, 0.0, false)
-                };
-                // Prefer active MicLevelMonitor when user explicitly clicks "Test Microphone"
-                // while muted in a call so the test meter responds instead of staying flat at 0%.
-                let (lv, clip) = if let Some(mon) = m.mic_monitor.as_ref() {
-                    if mu || call_lv <= 0.0 {
-                        (mon.level(), mon.is_clipping_recently(3_000))
-                    } else {
-                        (call_lv, call_clip)
-                    }
-                } else {
-                    (call_lv, call_clip)
-                };
-                (s, mu, m.ptt_active, lv, clip)
+                let t = m.local_mic_telemetry();
+                (t.speaking, t.muted, m.ptt_active, t.level, t.clipping)
             };
             if mic_bar_sp.is_mapped() {
                 mic_bar_sp.set_fraction(level);
@@ -484,31 +457,7 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
             }
             if stats_conn_t.is_mapped() {
                 stats_conn_t.set_text(&format!("Status: {}", m.last_media_detail));
-                if let Some(a) = m.srtp_audio.as_ref() {
-                    let clip_note = if a.dsp_stats().is_clipping_recently(3_000) {
-                        " · ⚠ Clipping (soft-limited)"
-                    } else {
-                        ""
-                    };
-                    stats_audio_t.set_text(&format!(
-                        "Audio: G.722 · {} frames rx · AEC/NS: {}{clip_note}",
-                        a.rx_decoded_frames(),
-                        if a.aec_enabled() { "On" } else { "Off" }
-                    ));
-                } else if let Some(w) = m.webrtc_mic.as_ref() {
-                    let clip_note = if !w.is_muted() && w.dsp_stats().is_clipping_recently(3_000) {
-                        " · ⚠ Clipping (soft-limited)"
-                    } else {
-                        ""
-                    };
-                    stats_audio_t.set_text(&format!(
-                        "Audio: WebRTC Opus · {} pkts tx{}{clip_note}",
-                        w.sent_packet_count(),
-                        if w.is_muted() { " (muted)" } else { "" }
-                    ));
-                } else {
-                    stats_audio_t.set_text("Audio: Idle");
-                }
+                stats_audio_t.set_text(&m.audio_stats_summary());
                 let ssrcs: Vec<String> =
                     m.remote_tiles.iter().map(|t| t.ssrc.to_string()).collect();
                 let tx_codec_str = m

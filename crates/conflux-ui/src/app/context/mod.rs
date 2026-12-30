@@ -16,8 +16,8 @@ use crate::state::{LayoutMode, MediaState, UiMsg};
 use crate::test_harness::TestHarnessHandles;
 use crate::theme::{AppearanceMode, DockStyle, StatusKind, set_dock_btn_state, set_header_status};
 use crate::ui_helpers::{ChatRecipientList, attach_moderator_menu, sync_chat_recipient_dropdown};
-use conflux_core::{BreakoutController, MeetingBackend, PollController};
-use conflux_sfb::{AppSharingOffer, MeetingClient, NiceIceSession, SrtpKeyMaterial};
+use conflux_core::{BreakoutController, MeetingBackend, PollController, SfbMediaSession};
+use conflux_sfb::MeetingClient;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -27,23 +27,12 @@ use gtk4::{
     MenuButton, Orientation, Popover, Separator, Stack,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Mutex;
 
 pub(crate) type BreakoutCapsSnapshot = (bool, bool, bool, bool, bool);
-
-pub(crate) type SharerFrameSlot = Arc<
-    Mutex<
-        Option<(
-            tokio::sync::mpsc::Receiver<conflux_media::RdpFrame>,
-            u16,
-            u16,
-        )>,
-    >,
->;
 
 mod header;
 mod media_lifecycle;
@@ -115,21 +104,12 @@ pub(crate) struct AppContext {
     pub(crate) wb_color_idx: Rc<Cell<usize>>,
     pub(crate) reaction_toast_gen: Rc<Cell<u64>>,
     pub(crate) probe_gen: Arc<AtomicU64>,
-    pub(crate) nice_ice: Arc<Mutex<Option<NiceIceSession>>>,
-    pub(crate) app_sharing_offer: Arc<Mutex<Option<AppSharingOffer>>>,
-    pub(crate) sharer_frame_rx: SharerFrameSlot,
-    pub(crate) active_video_msis: Arc<Mutex<HashMap<u32, String>>>,
-    pub(crate) slot_labels: Arc<Mutex<HashMap<u32, String>>>,
-    pub(crate) vsr_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    pub(crate) av_neg_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    pub(crate) av_act_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    pub(crate) as_init_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    pub(crate) sfb_media: Arc<SfbMediaSession>,
     pub(crate) pending_leave_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) webrtc_start_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) webrtc_start_gen: Arc<AtomicU64>,
     pub(crate) screencast_gen: Arc<AtomicU64>,
     pub(crate) portal_session_gen: Arc<AtomicU64>,
-    pub(crate) vbss_gen: Arc<AtomicU64>,
     pub(crate) screencast_request_in_flight: Rc<Cell<Option<(u64, u64)>>>,
     pub(crate) session_gen: Arc<AtomicU64>,
     pub(crate) breakout_gen: Arc<AtomicU64>,
@@ -764,29 +744,15 @@ impl AppContext {
         let main_task_slot = Arc::clone(&self.main_event_task);
         self.in_breakout_mode.store(false, Ordering::SeqCst);
         let in_br_slot = Arc::clone(&self.in_breakout_mode);
-        let nice_slot = Arc::clone(&self.nice_ice);
-        let offer_slot = Arc::clone(&self.app_sharing_offer);
-        let vsr_slot = Arc::clone(&self.vsr_task);
-        let av_neg_slot = Arc::clone(&self.av_neg_task);
-        let av_act_slot = Arc::clone(&self.av_act_task);
-        let as_init_slot = Arc::clone(&self.as_init_task);
-        let msis_slot = Arc::clone(&self.active_video_msis);
-        let labels_slot = Arc::clone(&self.slot_labels);
+        let sfb_media = Arc::clone(&self.sfb_media);
         let cleanup_handle = self.rt.spawn(async move {
             if !abort_and_clear_session_slots(
                 &gen_ref,
                 expected_gen,
                 &in_br_slot,
-                &av_neg_slot,
-                &av_act_slot,
-                &as_init_slot,
+                &sfb_media,
                 &br_task_slot,
                 &main_task_slot,
-                &vsr_slot,
-                &nice_slot,
-                &offer_slot,
-                &msis_slot,
-                &labels_slot,
                 &br_slot,
                 &polls_slot,
             )
@@ -855,57 +821,17 @@ impl AppContext {
         let br_task_slot = Arc::clone(&self.breakout_event_task);
         let breakouts_slot = Arc::clone(&self.active_breakouts);
         let polls_slot = Arc::clone(&self.active_polls);
-        let msis = Arc::clone(&self.active_video_msis);
-        let nice_slot = Arc::clone(&self.nice_ice);
-        let offer_slot = Arc::clone(&self.app_sharing_offer);
-        let labels_slot = Arc::clone(&self.slot_labels);
-        let vsr_slot = Arc::clone(&self.vsr_task);
-        let av_neg_slot = Arc::clone(&self.av_neg_task);
-        let av_act_slot = Arc::clone(&self.av_act_task);
-        let as_init_slot = Arc::clone(&self.as_init_task);
-        if let Ok(mut g) = av_neg_slot.lock()
-            && let Some(h) = g.take()
-        {
-            h.abort();
-        }
-        if let Ok(mut g) = av_act_slot.lock()
-            && let Some(h) = g.take()
-        {
-            h.abort();
-        }
-        if let Ok(mut g) = as_init_slot.lock()
-            && let Some(h) = g.take()
-        {
-            h.abort();
-        }
+        let sfb_media = Arc::clone(&self.sfb_media);
+        sfb_media.abort_sync_tasks();
         let leave_handle = self.rt.spawn(async move {
             in_br_slot.store(false, Ordering::SeqCst);
-            if let Ok(mut g) = av_neg_slot.lock()
-                && let Some(h) = g.take()
-            {
-                h.abort();
-            }
-            if let Ok(mut g) = av_act_slot.lock()
-                && let Some(h) = g.take()
-            {
-                h.abort();
-            }
             if let Some(h) = br_task_slot.lock().await.take() {
                 h.abort();
             }
             if let Some(h) = main_task_slot.lock().await.take() {
                 h.abort();
             }
-            if let Some(h) = vsr_slot.lock().await.take() {
-                h.abort();
-            }
-            let taken_nice = nice_slot.lock().await.take();
-            if let Some(nice) = taken_nice {
-                let _ = tokio::task::spawn_blocking(move || drop(nice)).await;
-            }
-            *offer_slot.lock().await = None;
-            labels_slot.lock().await.clear();
-            msis.lock().await.clear();
+            sfb_media.shutdown_on_exit().await;
             *breakouts_slot.lock().await = None;
             *polls_slot.lock().await = None;
             if let Some(mut b) = backend_slot.lock().await.take() {

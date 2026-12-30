@@ -371,7 +371,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                     ctx.webrtc_start_gen
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let c = Arc::clone(&sfb_c);
-                    let nice_slot = Arc::clone(&ctx.nice_ice);
+                    let nice_slot = Arc::clone(&ctx.sfb_media.nice_ice);
                     let tx = tx_for_media.clone();
                     let (local_key_b64, local_vkey_b64) = {
                         let m = media.borrow();
@@ -380,7 +380,6 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                             m.local_video_srtp_key.to_sdp_inline_base64(),
                         )
                     };
-                    let av_neg_slot = Arc::clone(&ctx.av_neg_task);
                     let mras_session_gen =
                         session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
                     let handle = rt_for_media.spawn(async move {
@@ -419,11 +418,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                             Err(e) => error!(error = %e, "GTK4 A/V negotiation failed"),
                         }
                     });
-                    if let Ok(mut guard) = av_neg_slot.lock()
-                        && let Some(prev) = guard.replace(handle)
-                    {
-                        prev.abort();
-                    }
+                    ctx.sfb_media.replace_av_neg_task(handle);
                 }
                 let should_start_as = {
                     let mut m = media.borrow_mut();
@@ -436,7 +431,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                 };
                 if should_start_as {
                     let c = Arc::clone(&sfb_c);
-                    let offer_slot = Arc::clone(&ctx.app_sharing_offer);
+                    let offer_slot = Arc::clone(&ctx.sfb_media.app_sharing_offer);
                     let handle = rt_for_media.spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                         if c.read().await.vbss_enabled().await {
@@ -454,11 +449,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                             }
                         }
                     });
-                    if let Ok(mut g) = ctx.as_init_task.lock()
-                        && let Some(prev) = g.replace(handle)
-                    {
-                        prev.abort();
-                    }
+                    ctx.sfb_media.replace_as_init_task(handle);
                 }
             }
         }

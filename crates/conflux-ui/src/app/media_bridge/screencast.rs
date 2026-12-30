@@ -28,7 +28,7 @@ pub(super) fn handle_screencast_ready(
     mut sc: conflux_media::ScreenCastSession,
 ) {
     let active_backend_for_loop = Arc::clone(&ctx.active_backend);
-    let as_offer_for_media = Arc::clone(&ctx.app_sharing_offer);
+    let as_offer_for_media = Arc::clone(&ctx.sfb_media.app_sharing_offer);
     let cam_btn_for_media = ctx.meeting.cam_btn.clone();
     let e2ee_badge_for_loop = ctx.header.e2ee_badge.clone();
     let layout_btn_for_loop = ctx.header.layout_btn.clone();
@@ -36,7 +36,6 @@ pub(super) fn handle_screencast_ready(
     let local_preview_pic_for_loop = ctx.meeting.local_preview_picture.clone();
     let media = Rc::clone(&ctx.media);
     let mic_btn_for_media = ctx.meeting.mic_btn.clone();
-    let msis_for_media = Arc::clone(&ctx.active_video_msis);
     let popout_check_for_loop = ctx.header.popout_screen_check.clone();
     let presenter_dock_for_loop = ctx.meeting.presenter_dock_btn.clone();
     let prog_layout_for_loop = Rc::clone(&ctx.programmatic_layout);
@@ -45,9 +44,8 @@ pub(super) fn handle_screencast_ready(
     let rt_for_media = Arc::clone(&ctx.rt);
     let session_gen_for_loop = Arc::clone(&ctx.session_gen);
     let share_btn_for_loop = ctx.meeting.share_btn.clone();
-    let sharer_rx_for_media = Arc::clone(&ctx.sharer_frame_rx);
+    let sharer_rx_for_media = Arc::clone(&ctx.sfb_media.sharer_frame_rx);
     let side_by_side_for_loop = ctx.header.side_by_side_btn.clone();
-    let slot_labels_for_media = Arc::clone(&ctx.slot_labels);
     let stack = ctx.stack.clone();
     let stage_container = ctx.meeting.stage_container.clone();
     let status_badge = ctx.header.status_badge.clone();
@@ -351,11 +349,7 @@ pub(super) fn handle_screencast_ready(
                     }
                 }
             });
-            if let Ok(mut g) = ctx.as_init_task.lock()
-                && let Some(prev) = g.replace(task)
-            {
-                prev.abort();
-            }
+            ctx.sfb_media.replace_as_init_task(task);
         }
         Err(e) => {
             error!(error = %e, "PipeWire RGBA screen capture init failed");

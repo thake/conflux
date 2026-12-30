@@ -15,6 +15,7 @@ use tracing::{error, info};
 
 mod active_meeting;
 mod device_switch;
+mod media_controls;
 mod pinning;
 mod roster;
 mod types;

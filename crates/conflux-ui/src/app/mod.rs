@@ -39,7 +39,6 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{Application, ApplicationWindow, HeaderBar, Stack, StackTransitionType};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -385,21 +384,12 @@ pub fn build_ui(
         wb_color_idx: Rc::new(Cell::new(0)),
         reaction_toast_gen: Rc::new(Cell::new(0)),
         probe_gen: Arc::new(AtomicU64::new(0)),
-        nice_ice: Arc::new(Mutex::new(None)),
-        app_sharing_offer: Arc::new(Mutex::new(None)),
-        sharer_frame_rx: Arc::new(Mutex::new(None)),
-        active_video_msis: Arc::new(Mutex::new(HashMap::new())),
-        slot_labels: Arc::new(Mutex::new(HashMap::new())),
-        vsr_task: Arc::new(Mutex::new(None)),
-        av_neg_task: Arc::new(std::sync::Mutex::new(None)),
-        av_act_task: Arc::new(std::sync::Mutex::new(None)),
-        as_init_task: Arc::new(std::sync::Mutex::new(None)),
+        sfb_media: Arc::new(conflux_core::SfbMediaSession::new()),
         pending_leave_task: Arc::new(std::sync::Mutex::new(None)),
         webrtc_start_task: Arc::new(std::sync::Mutex::new(None)),
         webrtc_start_gen: Arc::new(AtomicU64::new(0)),
         screencast_gen: Arc::new(AtomicU64::new(0)),
         portal_session_gen: Arc::new(AtomicU64::new(0)),
-        vbss_gen: Arc::new(AtomicU64::new(0)),
         screencast_request_in_flight: Rc::new(Cell::new(None)),
         session_gen: Arc::new(AtomicU64::new(0)),
         breakout_gen: Arc::new(AtomicU64::new(0)),

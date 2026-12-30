@@ -7,9 +7,6 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
     let active_passphrase_mode = Rc::clone(&ctx.active_passphrase_mode);
     let active_polls = Arc::clone(&ctx.active_polls);
     let app = ctx.app.clone();
-    let app_sharing_offer = Arc::clone(&ctx.app_sharing_offer);
-    let as_init_task = Arc::clone(&ctx.as_init_task);
-    let av_neg_task = Arc::clone(&ctx.av_neg_task);
     let breakout_event_task = Arc::clone(&ctx.breakout_event_task);
     let cam_btn = ctx.meeting.cam_btn.clone();
     let sfb_client_slot = Arc::clone(&ctx.sfb_client);
@@ -25,7 +22,6 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
     let mic_btn = ctx.meeting.mic_btn.clone();
     let mic_level_bar = ctx.settings.mic_level_bar.clone();
     let name_entry = ctx.prejoin.name_entry.clone();
-    let nice_ice = Arc::clone(&ctx.nice_ice);
     let parked_main_backend = Arc::clone(&ctx.parked_main_backend);
     let pending_leave_task = Arc::clone(&ctx.pending_leave_task);
     let prejoin_mic_bar = ctx.prejoin.prejoin_mic_bar.clone();
@@ -40,7 +36,6 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
     let session_gen = Arc::clone(&ctx.session_gen);
     let settings_window = ctx.settings.window.clone();
     let share_btn = ctx.meeting.share_btn.clone();
-    let sharer_frame_rx = Arc::clone(&ctx.sharer_frame_rx);
     let speaker_btn = ctx.meeting.speaker_btn.clone();
     let status_pill = ctx.header.status_pill.clone();
     let test_mic_btn = ctx.settings.test_mic_btn.clone();
@@ -49,7 +44,6 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
     let ui_tx = ctx.ui_tx.clone();
     let url_entry = ctx.prejoin.url_entry.clone();
     let video_picture = ctx.meeting.video_picture.clone();
-    let vsr_task = Arc::clone(&ctx.vsr_task);
     let window = ctx.window.clone();
 
     {
@@ -111,8 +105,7 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
         let in_br_join = Arc::clone(&in_breakout_mode);
         let breakouts_slot = Arc::clone(&active_breakouts);
         let polls_slot = Arc::clone(&active_polls);
-        let av_neg_join = Arc::clone(&av_neg_task);
-        let as_init_join = Arc::clone(&as_init_task);
+        let sfb_media_join = Arc::clone(&ctx.sfb_media);
         let pending_leave_join = Arc::clone(&pending_leave_task);
         let session_gen_join = Arc::clone(&session_gen);
         let rt = Arc::clone(&rt);
@@ -263,23 +256,13 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
             let in_br_flag = Arc::clone(&in_br_join);
             let breakouts_slot = Arc::clone(&breakouts_slot);
             let polls_slot = Arc::clone(&polls_slot);
-            let av_neg_slot = Arc::clone(&av_neg_join);
-            let as_init_slot = Arc::clone(&as_init_join);
+            let sfb_media_slot = Arc::clone(&sfb_media_join);
             let pending_leave_slot = Arc::clone(&pending_leave_join);
             let gen_join_ref = Arc::clone(&session_gen_join);
             let tx = tx.clone();
             rt.spawn(async move {
                 // Serialize any in-flight leave() before starting a new join() so Leave never races & kills Meeting #2!
-                if let Ok(mut g) = av_neg_slot.lock()
-                    && let Some(h) = g.take()
-                {
-                    h.abort();
-                }
-                if let Ok(mut g) = as_init_slot.lock()
-                    && let Some(h) = g.take()
-                {
-                    h.abort();
-                }
+                sfb_media_slot.abort_sync_tasks();
                 let pending_leave = pending_leave_slot.lock().ok().and_then(|mut g| g.take());
                 if let Some(leave_h) = pending_leave {
                     let _ = leave_h.await;

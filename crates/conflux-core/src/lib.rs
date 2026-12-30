@@ -41,6 +41,8 @@ pub mod protocol;
 pub mod resilience;
 #[cfg(feature = "protocol-sfb")]
 pub mod sfb_backend;
+#[cfg(feature = "protocol-sfb")]
+pub mod sfb_media_session;
 
 pub use command::MeetingCommand;
 pub use protocol::{
@@ -71,6 +73,9 @@ pub fn default_registry() -> ProtocolRegistry {
     reg.register(Box::new(matrix_backend::MatrixProvider));
     reg
 }
+
+#[cfg(feature = "protocol-sfb")]
+pub use sfb_media_session::{SfbMediaSession, SharerFrameSlot};
 
 #[cfg(feature = "protocol-sfb")]
 mod sfb_media_bridge {

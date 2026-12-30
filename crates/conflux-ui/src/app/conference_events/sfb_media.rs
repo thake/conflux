@@ -11,13 +11,13 @@ pub(super) fn handle_audio_video_negotiated(ctx: &Rc<AppContext>, sdp_answer: St
         info!("Ignoring mid-call renegotiation SDP answer (active SRTP bridges preserved)");
         return;
     }
-    let nice_slot = Arc::clone(&ctx.nice_ice);
+    let nice_slot = Arc::clone(&ctx.sfb_media.nice_ice);
     let tx = ctx.ui_tx.clone();
     let fallback_port = ctx.media.borrow().local_audio_port;
     let local_vkey_raw = ctx.media.borrow().local_video_srtp_key.raw;
-    let msis_for_av = Arc::clone(&ctx.active_video_msis);
-    let slot_labels_for_av = Arc::clone(&ctx.slot_labels);
-    let vsr_slot = Arc::clone(&ctx.vsr_task);
+    let msis_for_av = Arc::clone(&ctx.sfb_media.active_video_msis);
+    let slot_labels_for_av = Arc::clone(&ctx.sfb_media.slot_labels);
+    let vsr_slot = Arc::clone(&ctx.sfb_media.vsr_task);
     let srtp_gen = ctx.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     let media_gen = ctx
         .webrtc_start_gen
@@ -70,11 +70,7 @@ pub(super) fn handle_audio_video_negotiated(ctx: &Rc<AppContext>, sdp_answer: St
             }
         }
     });
-    if let Ok(mut g) = ctx.av_act_task.lock()
-        && let Some(prev) = g.replace(act_handle)
-    {
-        prev.abort();
-    }
+    ctx.sfb_media.replace_av_act_task(act_handle);
 }
 
 pub(super) fn handle_application_sharing_negotiated(ctx: &Rc<AppContext>, sdp_answer: String) {
@@ -97,8 +93,8 @@ pub(super) fn handle_application_sharing_negotiated(ctx: &Rc<AppContext>, sdp_an
     let Some(sfb_c) = ctx.active_sfb_client() else {
         return;
     };
-    let offer_slot = Arc::clone(&ctx.app_sharing_offer);
-    let rx_slot = Arc::clone(&ctx.sharer_frame_rx);
+    let offer_slot = Arc::clone(&ctx.sfb_media.app_sharing_offer);
+    let rx_slot = Arc::clone(&ctx.sfb_media.sharer_frame_rx);
     let tx = ctx.ui_tx.clone();
     let rdp_session_gen = ctx.session_gen.load(std::sync::atomic::Ordering::SeqCst);
     let handle = ctx.rt.spawn(async move {

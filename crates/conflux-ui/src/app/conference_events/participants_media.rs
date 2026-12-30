@@ -841,7 +841,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 if tiles_changed {
                     ctx.rebuild_stage();
                 }
-                let msis = Arc::clone(&ctx.active_video_msis);
+                let msis = Arc::clone(&ctx.sfb_media.active_video_msis);
                 rt_for_media.spawn(async move {
                     let mut guard = msis.lock().await;
                     if active {

@@ -66,12 +66,8 @@ pub(super) fn handle_screen_share_started(
             if let Some(h) = m.rdp_task.take() {
                 h.abort();
             }
-            if let Ok(mut g) = ctx.as_init_task.lock()
-                && let Some(h) = g.take()
-            {
-                h.abort();
-            }
-            super::super::vbss::clear_vbss_state(&mut m, &rt, &ctx.vbss_gen);
+            ctx.sfb_media.abort_as_init_task();
+            super::super::vbss::clear_vbss_state(&mut m, &rt, &ctx.sfb_media.vbss_gen);
             m.stop_screen_audio_async(&rt);
             m.fake_screen_sharing = false;
             m.stop_screenshare_pipelines_async(&rt);

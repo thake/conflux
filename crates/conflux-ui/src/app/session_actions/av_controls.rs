@@ -7,9 +7,6 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
     let active_passphrase_mode = Rc::clone(&ctx.active_passphrase_mode);
     let active_polls = Arc::clone(&ctx.active_polls);
     let app = ctx.app.clone();
-    let app_sharing_offer = Arc::clone(&ctx.app_sharing_offer);
-    let as_init_task = Arc::clone(&ctx.as_init_task);
-    let av_neg_task = Arc::clone(&ctx.av_neg_task);
     let breakout_event_task = Arc::clone(&ctx.breakout_event_task);
     let cam_btn = ctx.meeting.cam_btn.clone();
     let sfb_client_slot = Arc::clone(&ctx.sfb_client);
@@ -25,7 +22,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
     let mic_btn = ctx.meeting.mic_btn.clone();
     let mic_level_bar = ctx.settings.mic_level_bar.clone();
     let name_entry = ctx.prejoin.name_entry.clone();
-    let nice_ice = Arc::clone(&ctx.nice_ice);
+    let nice_ice = Arc::clone(&ctx.sfb_media.nice_ice);
     let parked_main_backend = Arc::clone(&ctx.parked_main_backend);
     let pending_leave_task = Arc::clone(&ctx.pending_leave_task);
     let prejoin_mic_bar = ctx.prejoin.prejoin_mic_bar.clone();
@@ -40,7 +37,6 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
     let session_gen = Arc::clone(&ctx.session_gen);
     let settings_window = ctx.settings.window.clone();
     let share_btn = ctx.meeting.share_btn.clone();
-    let sharer_frame_rx = Arc::clone(&ctx.sharer_frame_rx);
     let speaker_btn = ctx.meeting.speaker_btn.clone();
     let status_pill = ctx.header.status_pill.clone();
     let test_mic_btn = ctx.settings.test_mic_btn.clone();
@@ -49,7 +45,6 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
     let ui_tx = ctx.ui_tx.clone();
     let url_entry = ctx.prejoin.url_entry.clone();
     let video_picture = ctx.meeting.video_picture.clone();
-    let vsr_task = Arc::clone(&ctx.vsr_task);
     let window = ctx.window.clone();
 
     {

@@ -916,13 +916,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 let mut m = media_rel.borrow_mut();
                 if m.ptt_active {
                     m.ptt_active = false;
-                    if let Some(wmic) = m.webrtc_mic.as_ref() {
-                        wmic.set_muted(true);
-                        m.sync_webrtc_server_mic_mute();
-                    }
-                    if let Some(srtp) = m.srtp_audio.as_mut() {
-                        srtp.set_muted(true);
-                    }
+                    m.set_active_mic_muted_for_ptt(true);
                     if let Some(ref pw) = m.presenter_window {
                         pw.sync_control_states(&m);
                     }

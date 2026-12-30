@@ -69,12 +69,11 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
     let local_preview_pic_for_loop = ctx.meeting.local_preview_picture.clone();
     let media = Rc::clone(&ctx.media);
     let mic_btn_for_media = ctx.meeting.mic_btn.clone();
-    let msis_for_media = Arc::clone(&ctx.active_video_msis);
+    let sfb_media = Arc::clone(&ctx.sfb_media);
     let popout_check_for_loop = ctx.header.popout_screen_check.clone();
     let reaction_gen_for_loop = Rc::clone(&ctx.reaction_toast_gen);
     let reaction_toast_for_loop = ctx.meeting.reaction_toast_label.clone();
     let rt_for_media = Arc::clone(&ctx.rt);
-    let slot_labels_for_media = Arc::clone(&ctx.slot_labels);
     let stack = ctx.stack.clone();
     let stage_container = ctx.meeting.stage_container.clone();
     let status_badge = ctx.header.status_badge.clone();
@@ -95,16 +94,8 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     (false, None)
                 } else {
                     let tile_idx = m.remote_tiles.len() + 1;
-                    let label = slot_labels_for_media
-                        .try_lock()
-                        .ok()
-                        .and_then(|g| g.get(&stream.ssrc).cloned())
-                        .or_else(|| {
-                            msis_for_media
-                                .try_lock()
-                                .ok()
-                                .and_then(|g| g.get(&stream.ssrc).cloned())
-                        })
+                    let label = sfb_media
+                        .resolve_stream_label(stream.ssrc)
                         .unwrap_or_else(|| format!("Participant {tile_idx}"));
                     let paintable = crate::video_paintable::coalesce_video_paintable(
                         stream.sink.property::<gdk::Paintable>("paintable"),

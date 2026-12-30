@@ -69,9 +69,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
     let active_passphrase_mode = Rc::clone(&ctx.active_passphrase_mode);
     let active_polls = Arc::clone(&ctx.active_polls);
     let app = ctx.app.clone();
-    let app_sharing_offer = Arc::clone(&ctx.app_sharing_offer);
-    let as_init_task = Arc::clone(&ctx.as_init_task);
-    let av_neg_task = Arc::clone(&ctx.av_neg_task);
+    let sfb_media = Arc::clone(&ctx.sfb_media);
     let breakout_event_task = Arc::clone(&ctx.breakout_event_task);
     let cam_btn = ctx.meeting.cam_btn.clone();
     let sfb_client_slot = Arc::clone(&ctx.sfb_client);
@@ -87,7 +85,6 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
     let mic_btn = ctx.meeting.mic_btn.clone();
     let mic_level_bar = ctx.settings.mic_level_bar.clone();
     let name_entry = ctx.prejoin.name_entry.clone();
-    let nice_ice = Arc::clone(&ctx.nice_ice);
     let parked_main_backend = Arc::clone(&ctx.parked_main_backend);
     let pending_leave_task = Arc::clone(&ctx.pending_leave_task);
     let prejoin_mic_bar = ctx.prejoin.prejoin_mic_bar.clone();
@@ -102,7 +99,6 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
     let session_gen = Arc::clone(&ctx.session_gen);
     let settings_window = ctx.settings.window.clone();
     let share_btn = ctx.meeting.share_btn.clone();
-    let sharer_frame_rx = Arc::clone(&ctx.sharer_frame_rx);
     let speaker_btn = ctx.meeting.speaker_btn.clone();
     let status_pill = ctx.header.status_pill.clone();
     let test_mic_btn = ctx.settings.test_mic_btn.clone();
@@ -111,7 +107,6 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
     let ui_tx = ctx.ui_tx.clone();
     let url_entry = ctx.prejoin.url_entry.clone();
     let video_picture = ctx.meeting.video_picture.clone();
-    let vsr_task = Arc::clone(&ctx.vsr_task);
     let window = ctx.window.clone();
 
     {
@@ -120,10 +115,10 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
         let sc_gen_share = Arc::clone(&session_gen);
         let media = Rc::clone(&media);
         let sfb_share = Arc::clone(&sfb_client_slot);
-        let offer_slot = Arc::clone(&app_sharing_offer);
+        let offer_slot = Arc::clone(&sfb_media.app_sharing_offer);
         let share_btn_clone = share_btn.clone();
         let presenter_dock_share = presenter_dock_btn.clone();
-        let sharer_rx_share = Arc::clone(&sharer_frame_rx);
+        let sharer_rx_share = Arc::clone(&sfb_media.sharer_frame_rx);
         let status_pill_share = status_pill.clone();
         let active_backend_share = Arc::clone(&active_backend);
         let ctx_share = Rc::clone(ctx);
@@ -335,10 +330,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
         let parked_slot = Arc::clone(&parked_main_backend);
         let main_task_close = Arc::clone(&main_event_task);
         let br_task_close = Arc::clone(&breakout_event_task);
-        let vsr_task_close = Arc::clone(&vsr_task);
-        let av_neg_close = Arc::clone(&av_neg_task);
-        let as_init_close = Arc::clone(&as_init_task);
-        let nice_close = Arc::clone(&nice_ice);
+        let sfb_media_close = Arc::clone(&sfb_media);
         let webrtc_start_gen_close = Arc::clone(&ctx.webrtc_start_gen);
         let webrtc_start_task_close = Arc::clone(&ctx.webrtc_start_task);
         let stage_close = ctx.meeting.stage_container.clone();
@@ -391,7 +383,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 if let Some(h) = m.rdp_task.take() {
                     h.abort();
                 }
-                crate::app::vbss::clear_vbss_state(&mut m, &rt, &ctx_close.vbss_gen);
+                crate::app::vbss::clear_vbss_state(&mut m, &rt, &sfb_media_close.vbss_gen);
                 (m.popout_window.take(), m.presenter_window.take())
             };
             if let Some(pw) = pw_to_destroy {
@@ -405,21 +397,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 w.set_child(None::<&gtk4::Widget>);
                 w.destroy();
             }
-            if let Ok(mut g) = av_neg_close.lock()
-                && let Some(h) = g.take()
-            {
-                h.abort();
-            }
-            if let Ok(mut g) = ctx_close.av_act_task.lock()
-                && let Some(h) = g.take()
-            {
-                h.abort();
-            }
-            if let Ok(mut g) = as_init_close.lock()
-                && let Some(h) = g.take()
-            {
-                h.abort();
-            }
+            sfb_media_close.abort_sync_tasks();
             if let Ok(mut g) = sfb_close.lock() {
                 *g = None;
             }
@@ -427,8 +405,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
             let p = Arc::clone(&parked_slot);
             let mt = Arc::clone(&main_task_close);
             let bt = Arc::clone(&br_task_close);
-            let vt = Arc::clone(&vsr_task_close);
-            let ni = Arc::clone(&nice_close);
+            let sfb_m = Arc::clone(&sfb_media_close);
             rt.block_on(async move {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async move {
                     if let Some(h) = mt.lock().await.take() {
@@ -437,13 +414,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                     if let Some(h) = bt.lock().await.take() {
                         h.abort();
                     }
-                    if let Some(h) = vt.lock().await.take() {
-                        h.abort();
-                    }
-                    let taken_nice = ni.lock().await.take();
-                    if let Some(nice) = taken_nice {
-                        let _ = tokio::task::spawn_blocking(move || drop(nice)).await;
-                    }
+                    sfb_m.shutdown_on_exit().await;
                     if let Some(mut backend) = b.lock().await.take() {
                         let _ = backend.leave().await;
                     }
