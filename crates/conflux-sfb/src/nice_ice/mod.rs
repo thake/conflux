@@ -360,17 +360,23 @@ impl NiceIceSession {
         let mut resolved_relays: Vec<ResolvedRelay> = Vec::new();
         if let Some(tok) = mras {
             for r in &tok.relays {
-                let target = format!("{}:{}", r.host_name, r.tcp_port.unwrap_or(443));
-                if let Ok(mut addrs) = tokio::net::lookup_host(&target).await
-                    && let Some(v4) = addrs.find(|a| a.is_ipv4())
-                {
-                    resolved_relays.push((
-                        v4.ip().to_string(),
-                        r.udp_port,
-                        r.tcp_port,
-                        tok.username.clone(),
-                        tok.password.clone(),
-                    ));
+                let port = r.tcp_port.unwrap_or(443);
+                if let Ok(addrs) = tokio::net::lookup_host((r.host_name.as_str(), port)).await {
+                    let addrs: Vec<SocketAddr> = addrs.collect();
+                    if let Some(chosen) = addrs
+                        .iter()
+                        .copied()
+                        .find(SocketAddr::is_ipv4)
+                        .or_else(|| addrs.into_iter().next())
+                    {
+                        resolved_relays.push((
+                            chosen.ip().to_string(),
+                            r.udp_port,
+                            r.tcp_port,
+                            tok.username.clone(),
+                            tok.password.clone(),
+                        ));
+                    }
                 }
             }
         }

@@ -107,31 +107,57 @@ pub(super) async fn accept_jingle_offer(
         ?content_summary,
         "Translating Jitsi Jingle offer to Unified Plan SDP (TWCC BWE + Simulcast)"
     );
-    // Resolve STUN servers from Jitsi `/config.js` so NATted users gather `typ srflx` candidates
+    // Resolve STUN servers from Jitsi `/config.js` + XEP-0215 `extdisco:2` (IPv4 & IPv6)
     let mut stun_addrs: Vec<SocketAddr> = Vec::new();
     for raw in ctx.client.stun_urls().await {
-        let host_port = raw
+        let no_query = raw.split('?').next().unwrap_or(&raw).trim();
+        let host_port = no_query
             .trim_start_matches("stuns:")
             .trim_start_matches("stun:")
             .trim_start_matches("//");
-        let target = if host_port.contains(':') {
-            host_port.to_string()
+        let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+            if let Some((h, tail)) = rest.split_once(']') {
+                let p = tail
+                    .strip_prefix(':')
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(3478);
+                (h, p)
+            } else {
+                (host_port, 3478)
+            }
+        } else if host_port.matches(':').count() == 1 {
+            if let Some((h, p_str)) = host_port.rsplit_once(':')
+                && let Ok(p) = p_str.parse::<u16>()
+            {
+                (h, p)
+            } else {
+                (host_port, 3478)
+            }
         } else {
-            format!("{host_port}:3478")
+            (host_port, 3478)
         };
         if let Ok(Ok(addrs)) = tokio::time::timeout(
             std::time::Duration::from_millis(800),
-            tokio::net::lookup_host(&target),
+            tokio::net::lookup_host((host, port)),
         )
         .await
         {
             for a in addrs {
-                if a.is_ipv4() && !stun_addrs.contains(&a) {
+                if !stun_addrs.contains(&a) {
                     stun_addrs.push(a);
                 }
             }
         }
     }
+    let turn_servers: Vec<conflux_media::TurnServerConfig> = ctx
+        .client
+        .turn_servers()
+        .await
+        .into_iter()
+        .filter_map(|(url, user, pass)| {
+            conflux_media::TurnServerConfig::parse_ice_url(&url, &user, &pass)
+        })
+        .collect();
     let (peer, answer_sdp) = WebRtcPeer::accept_offer_with_ice_and_e2ee(
         &offer_sdp,
         ctx.bind_addr,
@@ -139,7 +165,7 @@ pub(super) async fn accept_jingle_offer(
         Some(Arc::clone(&ctx.quality)),
         Some(Arc::clone(&ctx.sfu_subscribed_mask)),
         &stun_addrs,
-        &[],
+        &turn_servers,
         ctx.e2ee.clone(),
     )
     .await

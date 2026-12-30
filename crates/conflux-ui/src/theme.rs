@@ -44,8 +44,6 @@ fn initial_gtk_prefer_dark() -> bool {
     })
 }
 
-static CACHED_SYSTEM_DARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
 fn detect_system_dark() -> bool {
     let gtk_init_dark = initial_gtk_prefer_dark();
     if let Ok(theme) = std::env::var("GTK_THEME") {
@@ -57,24 +55,10 @@ fn detect_system_dark() -> bool {
             return false;
         }
     }
-    // Cache desktop color-scheme detection once per process so switching pages back to
-    // Pre-Join/Lobby never spawns a blocking `gsettings` subprocess on the GTK main thread.
-    *CACHED_SYSTEM_DARK.get_or_init(|| {
-        if let Ok(out) = std::process::Command::new("gsettings")
-            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-            .output()
-            && out.status.success()
-        {
-            let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-            if s.contains("prefer-dark") {
-                return true;
-            }
-            if s.contains("prefer-light") || s.contains("default") {
-                return false;
-            }
-        }
-        gtk_init_dark
-    })
+    // Prefer the Freedesktop standard `org.freedesktop.portal.Settings` color-scheme
+    // (works across GNOME, KDE Plasma, Sway, Hyprland, XFCE, Cinnamon with live updates
+    // and zero blocking subprocesses), falling back to GTK's initial dark-theme preference.
+    crate::desktop_env::cached_portal_dark().unwrap_or(gtk_init_dark)
 }
 
 /// Applies `.conflux-dark` or `.conflux-light` CSS class to a single top-level window.
@@ -158,21 +142,11 @@ pub(crate) fn set_self_pip_speaking(pip: &Overlay, speaking: bool) {
 }
 
 /// Crisp 24x24 white raised-hand symbolic SVG icon (Adwaita has no hand-raise icon).
+#[cfg(test)]
 pub(crate) const HAND_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#f4f4f5" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-4 0v4"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V5a2 2 0 0 0-4 0v9"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-5.9-2.4L3.3 16a2 2 0 0 1 2.8-2.8L6 13.5"/></svg>"##;
 
 pub(crate) fn make_icon_image(icon_name: &str) -> Image {
-    if icon_name == "conflux-hand-symbolic" {
-        thread_local! {
-            static HAND_TEX: Option<gdk::Texture> =
-                gdk::Texture::from_bytes(&gtk4::glib::Bytes::from_static(HAND_ICON_SVG)).ok();
-        }
-        if let Some(tex) = HAND_TEX.with(|t| t.clone()) {
-            let img = Image::from_paintable(Some(&tex));
-            img.set_pixel_size(18);
-            return img;
-        }
-    }
-    Image::from_icon_name(icon_name)
+    crate::icons::make_portable_icon_image(icon_name)
 }
 
 pub(crate) fn set_dock_btn_state(btn: &Button, icon_name: &str, label: &str, style: DockStyle) {
@@ -279,7 +253,9 @@ pub(crate) fn initials_for(name: &str) -> String {
     let mut chars = String::new();
     for part in name.split_whitespace().take(2) {
         if let Some(c) = part.chars().next() {
-            chars.push(c.to_ascii_uppercase());
+            for up in c.to_uppercase() {
+                chars.push(up);
+            }
         }
     }
     if chars.is_empty() {

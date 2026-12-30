@@ -297,9 +297,15 @@ impl NiceIceSession {
             }
         }
 
+        let primary_local = conflux_common::discover_primary_ipv4().map(|ip| ip.to_string());
         let preferred_host_ip = udp_relays
             .first()
             .map(|r| r.4.clone())
+            .or_else(|| {
+                primary_local
+                    .as_ref()
+                    .and_then(|p| udp_hosts.iter().find(|h| h.2 == *p).map(|h| h.2.clone()))
+            })
             .or_else(|| udp_hosts.first().map(|h| h.2.clone()))
             .unwrap_or_else(|| "127.0.0.1".into());
         let host_rtp = udp_hosts
@@ -319,10 +325,13 @@ impl NiceIceSession {
             .map(|h| h.3.clone())
             .unwrap_or_else(|| "50005".into());
 
+        // Emit standard RFC 5245 / [MS-ICE2] host candidates for the preferred NIC first,
+        // followed by additional non-loopback local NICs (e.g. VPN / secondary LAN) so multi-NIC
+        // hosts connect cleanly without requiring `CONFLUX_SFB_LOCAL_IP`.
         let mut cand_lines: Vec<String> = Vec::new();
+        let mut seen_host_ips: Vec<String> = Vec::new();
         if let Some((_, _prio, ip, port)) = host_rtp {
-            // Emit standard RFC 5245 / [MS-ICE2] host priority (type_pref=126) instead of libnice's
-            // non-standard type_pref=120 (2015366143).
+            seen_host_ips.push(ip.clone());
             cand_lines.push(format!(
                 "a=candidate:1 1 UDP 2130706431 {ip} {port} typ host"
             ));
@@ -331,6 +340,26 @@ impl NiceIceSession {
             cand_lines.push(format!(
                 "a=candidate:1 2 UDP 2130705918 {ip} {port} typ host"
             ));
+        }
+        let mut foundation: u32 = 10;
+        for (comp, _prio, ip, port) in &udp_hosts {
+            if seen_host_ips.contains(ip) {
+                continue;
+            }
+            if *comp == 1 {
+                seen_host_ips.push(ip.clone());
+                let prio_rtp = 2130706431u32.saturating_sub(foundation * 256);
+                cand_lines.push(format!(
+                    "a=candidate:{foundation} 1 UDP {prio_rtp} {ip} {port} typ host"
+                ));
+                if let Some((_, _, _, rtcp_p)) = udp_hosts.iter().find(|h| h.0 == 2 && h.2 == *ip) {
+                    let prio_rtcp = prio_rtp.saturating_sub(513);
+                    cand_lines.push(format!(
+                        "a=candidate:{foundation} 2 UDP {prio_rtcp} {ip} {rtcp_p} typ host"
+                    ));
+                }
+                foundation += 1;
+            }
         }
         for (comp, prio, ip, port, raddr, rport) in &udp_relays {
             cand_lines.push(format!(

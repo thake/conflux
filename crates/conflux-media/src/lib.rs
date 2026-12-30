@@ -80,7 +80,10 @@ pub use quality::{
 pub use rdp_sharer::{ScreenCaptureSource, spawn_rdp_sharer};
 pub use rdp_viewer::{RdpFrame, build_sfb_rdp_config, spawn_rdp_viewer};
 pub use screen_audio::{ScreenAudioCapture, ScreenAudioMixer};
-pub use screenshare::{ScreenCastSession, compute_share_dimensions, request_wayland_screencast};
+pub use screenshare::{
+    ScreenCastSession, compute_share_dimensions, request_wayland_screencast,
+    request_wayland_screencast_with_parent,
+};
 pub use srtp_transport::{
     MS_RTP_VSR_SOURCE_ANY, MultiStreamVideoReceiver, RemoteVideoStream, SrtpAudioTransport,
     SrtpEndpointConfig, SrtpRtcpBridge, SrtpVideoReceiver, SrtpVideoSender, build_ms_rtp_vsr_rtcp,
@@ -98,7 +101,7 @@ pub use webrtc_media::{
     WebRtcVideoDecoderTile, WebRtcVideoSender, is_simulcast_env_disabled, sfu_mask_allows_layer,
 };
 
-/// Summary of required and optional GStreamer runtime plugins for Skype for Business media.
+/// Summary of required and optional GStreamer runtime plugins for WebRTC, GTK4, and SfB media.
 #[derive(Debug, Clone, Default)]
 pub struct PluginDiagnostics {
     pub missing_required: Vec<&'static str>,
@@ -106,39 +109,54 @@ pub struct PluginDiagnostics {
 }
 
 impl PluginDiagnostics {
-    /// Returns a human-readable warning banner if any required GStreamer plugins are missing.
+    /// Returns a human-readable warning banner if any core GStreamer plugins are missing.
     pub fn warning_banner(&self) -> Option<String> {
         if self.missing_required.is_empty() {
             return None;
         }
         Some(format!(
-            "Missing GStreamer plugins: {} (install gstreamer1.0-plugins-bad / -libav / -gtk4)",
+            "Missing GStreamer plugins: {} (install GStreamer base/good/bad and GTK4 paintable plugins for your distribution)",
             self.missing_required.join(", ")
         ))
     }
 }
 
-/// Checks whether the GStreamer elements needed for SRTP audio/video and GTK4 rendering
-/// are installed on this machine. Call after [`init`].
+/// Checks whether the GStreamer elements needed for WebRTC audio/video, GTK4 rendering,
+/// and optional Skype for Business SRTP/G.722 media are installed on this machine.
+/// Call after [`init`].
 pub fn check_runtime_plugins() -> PluginDiagnostics {
     let mut diag = PluginDiagnostics::default();
-    let required = [
-        "srtpenc",
-        "srtpdec",
-        "avenc_g722",
-        "avdec_g722",
-        "avdec_h264",
+    let core_required = [
+        "opusenc",
+        "opusdec",
+        "opusparse",
+        "vp8enc",
+        "vp8dec",
+        "videoconvert",
+        "videoscale",
+        "videorate",
         "gtk4paintablesink",
     ];
-    for name in required {
+    for name in core_required {
         if gstreamer::ElementFactory::find(name).is_none() {
             diag.missing_required.push(name);
         }
     }
+    if gstreamer::ElementFactory::find("avdec_h264").is_none()
+        && gstreamer::ElementFactory::find("openh264dec").is_none()
+    {
+        diag.missing_optional.push("avdec_h264|openh264dec");
+    }
     if gstreamer::ElementFactory::find("openh264enc").is_none()
         && gstreamer::ElementFactory::find("x264enc").is_none()
     {
-        diag.missing_required.push("openh264enc|x264enc");
+        diag.missing_optional.push("openh264enc|x264enc");
+    }
+    // Optional Skype for Business SRTP/G.722 elements (not required on Fedora/openSUSE for WebRTC)
+    for name in ["srtpenc", "srtpdec", "avenc_g722", "avdec_g722"] {
+        if gstreamer::ElementFactory::find(name).is_none() {
+            diag.missing_optional.push(name);
+        }
     }
     for &name in platform::optional_platform_plugins() {
         if gstreamer::ElementFactory::find(name).is_none() {

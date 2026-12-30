@@ -52,7 +52,9 @@ pub(super) fn normalize_bbb_resource_url(raw: &str, origin: &str) -> String {
         && h != bh
         && !h.contains('.')
         && h != "localhost"
-        && h.parse::<std::net::IpAddr>().is_err()
+        && h.trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_err()
     {
         let pq = match parsed.query() {
             Some(q) => format!("{}?{q}", parsed.path()),
@@ -109,9 +111,13 @@ pub(super) async fn connect_graphql_ws(
     let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
     ws_cfg.max_message_size = Some(4 * 1024 * 1024);
     ws_cfg.max_frame_size = Some(1024 * 1024);
-    let (ws_stream, _) = tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false)
-        .await
-        .map_err(|e| BbbError::WebSocket(format!("GraphQL WS connect failed: {e}")))?;
+    let (ws_stream, _) = conflux_common::proxy::connect_ws_with_proxy(
+        req,
+        Some(ws_cfg),
+        conflux_common::proxy::DEFAULT_CONNECT_TIMEOUT,
+    )
+    .await
+    .map_err(|e| BbbError::WebSocket(format!("GraphQL WS connect failed: {e}")))?;
     let (mut ws_sink, mut ws_source) = ws_stream.split();
 
     let init_msg = json!({

@@ -346,7 +346,9 @@ class Anonymizer:
 
 class WiretapAddon:
     def __init__(self) -> None:
-        out_path = os.environ.get("WIRETAP_OUT", "/tmp/wiretap_trace.jsonl")
+        import tempfile
+        default_out = os.path.join(tempfile.gettempdir(), "wiretap_trace.jsonl")
+        out_path = os.environ.get("WIRETAP_OUT", default_out)
         redacts = [x for x in os.environ.get("WIRETAP_REDACT", "").split(",") if x]
         self.only_hosts = {
             h.strip().lower()

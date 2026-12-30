@@ -129,10 +129,12 @@ pub(crate) fn sync_popout_window(
                 screen_picture.set_size_request(-1, -1);
                 screen_picture.clone()
             };
+            let (pop_w, pop_h) =
+                crate::desktop_env::clamp_window_size_to_monitor(1024, 640, 640, 400);
             let pop = Window::builder()
                 .title(&pop_title)
-                .default_width(1024)
-                .default_height(640)
+                .default_width(pop_w)
+                .default_height(pop_h)
                 .child(&pop_pic)
                 .build();
             let use_dark = stage_container

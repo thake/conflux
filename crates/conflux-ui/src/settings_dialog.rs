@@ -9,7 +9,7 @@ use crate::theme::AppearanceMode;
 use conflux_media::{BackgroundEffect, BackgroundPreset, NoiseSuppressionMode};
 use gtk4::prelude::*;
 use gtk4::{
-    Box as GtkBox, Button, CheckButton, DropDown, HeaderBar, Image, Label, ListBox, ListBoxRow,
+    Box as GtkBox, Button, CheckButton, DropDown, HeaderBar, Label, ListBox, ListBoxRow,
     Orientation, ProgressBar, ScrolledWindow, SelectionMode, Separator, SpinButton, Stack,
     StackTransitionType, StringList, Window,
 };
@@ -124,7 +124,7 @@ fn make_sidebar_row(page_id: &str, icon_name: &str, title: &str) -> ListBoxRow {
         .margin_start(10)
         .margin_end(10)
         .build();
-    let icon = Image::from_icon_name(icon_name);
+    let icon = crate::theme::make_icon_image(icon_name);
     icon.set_pixel_size(16);
     let lbl = Label::builder()
         .label(title)
@@ -145,12 +145,13 @@ fn make_sidebar_row(page_id: &str, icon_name: &str, title: &str) -> ListBoxRow {
 
 impl SettingsDialog {
     pub(crate) fn new(parent: &impl IsA<Window>, loaded_settings: &UserSettings) -> Self {
+        let (dlg_w, dlg_h) = crate::desktop_env::clamp_window_size_to_monitor(740, 580, 620, 460);
         let window = Window::builder()
             .title(format!("{} — Conflux", tr("settings.title")))
             .transient_for(parent)
             .destroy_with_parent(true)
-            .default_width(740)
-            .default_height(580)
+            .default_width(dlg_w)
+            .default_height(dlg_h)
             .resizable(true)
             .hide_on_close(true)
             .build();

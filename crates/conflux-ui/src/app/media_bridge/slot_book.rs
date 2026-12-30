@@ -10,6 +10,22 @@ use std::time::{Duration, Instant};
 
 pub(super) const SCREENSHARE_PRIMARY_SSRC: u32 = 0x5353_0001;
 pub(super) const MAX_VIDEO_DECODER_TILES: usize = 16;
+
+/// Scales maximum concurrent remote video decoder pipelines to host CPU count so 2–4 core
+/// laptops without hardware decode don't oversubscribe CPU, while workstations keep 16 tiles.
+pub(super) fn max_video_decoder_tiles() -> usize {
+    if conflux_media::is_hw_accel_enabled() && conflux_media::probe_capabilities().any_available() {
+        return MAX_VIDEO_DECODER_TILES;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    match cpus {
+        0..=2 => 6,
+        3..=4 => 9,
+        _ => MAX_VIDEO_DECODER_TILES,
+    }
+}
 pub(super) const IDLE_VIDEO_TTL: Duration = Duration::from_secs(90);
 pub(super) const DECODER_EVICT_IDLE_GRACE: Duration = Duration::from_secs(2);
 pub(super) const DECODER_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);

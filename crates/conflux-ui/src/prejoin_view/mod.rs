@@ -62,7 +62,7 @@ impl PreJoinView {
             .orientation(Orientation::Vertical)
             .spacing(10)
             .valign(gtk4::Align::Center)
-            .width_request(430)
+            .width_request(360)
             .build();
         let prejoin_picture = Picture::builder()
             .hexpand(true)
@@ -93,12 +93,12 @@ impl PreJoinView {
         prejoin_placeholder.append(&prejoin_hint);
 
         let prejoin_canvas = GtkBox::builder()
-            .width_request(430)
-            .height_request(242)
+            .width_request(360)
+            .height_request(204)
             .build();
         let prejoin_overlay = Overlay::builder()
-            .width_request(430)
-            .height_request(242)
+            .width_request(360)
+            .height_request(204)
             .halign(gtk4::Align::Center)
             .valign(gtk4::Align::Center)
             .overflow(Overflow::Hidden)
@@ -262,7 +262,8 @@ impl PreJoinView {
             .orientation(Orientation::Vertical)
             .spacing(6)
             .valign(gtk4::Align::Center)
-            .width_request(510)
+            .width_request(420)
+            .hexpand(true)
             .css_classes(["join-card"])
             .build();
 

@@ -29,7 +29,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -276,42 +276,62 @@ impl TurnAllocation {
 
     /// Allocates a TURN relay against a single [`TurnServerConfig`] (UDP, TCP, or TLS).
     pub async fn allocate(cfg: &TurnServerConfig) -> Result<Self> {
-        let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((cfg.host.as_str(), cfg.port))
-            .await
-            .map_err(|e| {
-                MediaError::Pipeline(format!(
-                    "TURN DNS lookup '{}:{}' failed: {e}",
-                    cfg.host, cfg.port
-                ))
-            })?
-            .collect();
-        // Prefer IPv4 when dual-stacked, but seamlessly support IPv6-only / NAT64 TURN servers.
-        let server_addr = addrs
-            .iter()
-            .copied()
-            .find(SocketAddr::is_ipv4)
-            .or_else(|| addrs.drain(..).next())
-            .ok_or_else(|| {
-                MediaError::Pipeline(format!(
-                    "TURN host '{}:{}' resolved to no socket addresses",
-                    cfg.host, cfg.port
-                ))
-            })?;
-
         match cfg.transport {
-            TurnTransport::Udp => Self::allocate_udp(cfg, server_addr).await,
+            TurnTransport::Udp => {
+                let mut addrs: Vec<SocketAddr> =
+                    tokio::net::lookup_host((cfg.host.as_str(), cfg.port))
+                        .await
+                        .map_err(|e| {
+                            MediaError::Pipeline(format!(
+                                "TURN DNS lookup '{}:{}' failed: {e}",
+                                cfg.host, cfg.port
+                            ))
+                        })?
+                        .collect();
+                // Prefer IPv4 when dual-stacked, but seamlessly support IPv6-only / NAT64 TURN servers.
+                let server_addr = addrs
+                    .iter()
+                    .copied()
+                    .find(SocketAddr::is_ipv4)
+                    .or_else(|| addrs.drain(..).next())
+                    .ok_or_else(|| {
+                        MediaError::Pipeline(format!(
+                            "TURN host '{}:{}' resolved to no socket addresses",
+                            cfg.host, cfg.port
+                        ))
+                    })?;
+                Self::allocate_udp(cfg, server_addr).await
+            }
             TurnTransport::Tcp => {
-                let stream = TcpStream::connect(server_addr).await.map_err(|e| {
-                    MediaError::Pipeline(format!("TURN-TCP connect {server_addr} failed: {e}"))
+                let stream = conflux_common::proxy::connect_tcp_with_proxy(
+                    "turn",
+                    &cfg.host,
+                    cfg.port,
+                    conflux_common::proxy::DEFAULT_CONNECT_TIMEOUT,
+                )
+                .await
+                .map_err(|e| {
+                    MediaError::Pipeline(format!(
+                        "TURN-TCP connect {}:{} failed: {e}",
+                        cfg.host, cfg.port
+                    ))
                 })?;
-                let _ = stream.set_nodelay(true);
                 Self::allocate_stream(cfg, TurnTransport::Tcp, stream).await
             }
             TurnTransport::Tls => {
-                let tcp = TcpStream::connect(server_addr).await.map_err(|e| {
-                    MediaError::Pipeline(format!("TURN-TLS connect {server_addr} failed: {e}"))
+                let tcp = conflux_common::proxy::connect_tcp_with_proxy(
+                    "turns",
+                    &cfg.host,
+                    cfg.port,
+                    conflux_common::proxy::DEFAULT_CONNECT_TIMEOUT,
+                )
+                .await
+                .map_err(|e| {
+                    MediaError::Pipeline(format!(
+                        "TURN-TLS connect {}:{} failed: {e}",
+                        cfg.host, cfg.port
+                    ))
                 })?;
-                let _ = tcp.set_nodelay(true);
                 let tls_cfg = build_tls_client_config();
                 let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
                 let server_name = rustls::pki_types::ServerName::try_from(cfg.host.clone())

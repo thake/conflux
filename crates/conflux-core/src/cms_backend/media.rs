@@ -102,10 +102,10 @@ pub(super) async fn establish_cms_webrtc_peer(
             "CMS advertised TURN/STUN server"
         );
         if let Some(port) = ts.udp_port {
-            let target = format!("{}:{port}", ts.address);
-            if let Ok(addrs) = tokio::net::lookup_host(&target).await {
+            let clean_host = ts.address.trim().trim_matches(['[', ']']);
+            if let Ok(addrs) = tokio::net::lookup_host((clean_host, port)).await {
                 for a in addrs {
-                    if a.is_ipv4() && !stun_servers.contains(&a) {
+                    if !stun_servers.contains(&a) {
                         stun_servers.push(a);
                     }
                 }

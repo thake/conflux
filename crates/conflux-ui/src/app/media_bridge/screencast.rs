@@ -108,9 +108,14 @@ pub(super) fn handle_screencast_ready(
             _ => (u32::from(share_w), u32::from(share_h)),
         };
         let (enc_w, enc_h) = scale_screenshare_dimensions(raw_w, raw_h);
+        let screen_src = if sc.is_x11 {
+            VideoSource::X11Screen
+        } else {
+            VideoSource::PipeWireNode { fd, node_id }
+        };
         // Keep any active webcam running concurrently alongside the screen share
         match WebRtcVideoSender::start_with_codec(
-            VideoSource::PipeWireNode { fd, node_id },
+            screen_src,
             outbound_tx,
             conflux_media::webrtc::WebRtcMediaKind::ScreenVideo,
             webrtc_codec,
@@ -217,7 +222,12 @@ pub(super) fn handle_screencast_ready(
         return;
     }
     let sc = sc_opt.expect("screencast preserved for RDP");
-    match ScreenCaptureSource::new_pipewire(fd, node_id, share_w, share_h) {
+    let cap_res = if sc.is_x11 {
+        ScreenCaptureSource::new_x11(share_w, share_h)
+    } else {
+        ScreenCaptureSource::new_pipewire(fd, node_id, share_w, share_h)
+    };
+    match cap_res {
         Ok((cap, frame_rx)) => {
             cap.set_portal_fd_owner(sc.owned_fd());
             let end_tx = tx_for_media.clone();

@@ -65,6 +65,19 @@ impl ScreenCaptureSource {
         Self::from_launch(&launch, width, height, true)
     }
 
+    /// Starts capturing RGBA frames from X11 (`ximagesrc`) when Wayland portal ScreenCast is
+    /// unavailable (XFCE, MATE, Cinnamon, i3/X11).
+    pub fn new_x11(width: u16, height: u16) -> Result<(Self, mpsc::Receiver<RdpFrame>)> {
+        let launch = format!(
+            "ximagesrc use-damage=true show-pointer=true do-timestamp=true \
+             ! videorate drop-only=true ! video/x-raw,framerate=10/1 \
+             ! videoconvert ! videoscale \
+             ! video/x-raw,format=RGBA,width={width},height={height} \
+             ! appsink name=sink max-buffers=2 drop=true sync=false"
+        );
+        Self::from_launch(&launch, width, height, false)
+    }
+
     /// Starts capturing synthetic RGBA test frames (e.g. `"smpte"` or `"ball"`) for
     /// headless CLI testing without a Wayland portal picker.
     pub fn new_test_pattern(

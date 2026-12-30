@@ -166,7 +166,7 @@ impl WebRtcPeer {
                             }
                             if let Some(t) = burst_pacer.enqueue_or_pass(bwe_enabled, t) {
                                 outbound::send_transmit_pkt(
-                                    &self.socket,
+                                    &self.sockets,
                                     self.turn_relay.as_ref(),
                                     dead_turn_relayed_addr,
                                     local_addr,
@@ -467,7 +467,7 @@ impl WebRtcPeer {
                         let sent_count = batch.len();
                         for t in batch {
                             outbound::send_transmit_pkt(
-                                &self.socket,
+                                &self.sockets,
                                 self.turn_relay.as_ref(),
                                 dead_turn_relayed_addr,
                                 local_addr,
@@ -548,24 +548,24 @@ impl WebRtcPeer {
                             }
                         }
                     }
-                    res = self.socket.recv_from(&mut buf) => {
+                    res = self.sockets.recv_from(&mut buf) => {
                         match res {
-                            Ok((n, source)) => {
+                            Ok((n, source, dest_local)) => {
                                 rx_pkts += 1;
                                 let elapsed = (started_at.elapsed().as_millis() as u64).max(1);
                                 last_rx_elapsed_ms_bg.store(elapsed, Ordering::Relaxed);
                                 if rx_pkts <= 20 {
-                                    debug!(%local_addr, %source, bytes = n, first_byte = buf.first().copied().unwrap_or(0), "WebRTC UDP RX");
+                                    debug!(%dest_local, %source, bytes = n, first_byte = buf.first().copied().unwrap_or(0), "WebRTC UDP RX");
                                 }
                                 if let Ok(recv) = Receive::new(
                                     str0m::net::Protocol::Udp,
                                     source,
-                                    local_addr,
+                                    dest_local,
                                     &buf[..n],
                                 ) && let Err(e) =
                                     self.rtc.handle_input(Input::Receive(Instant::now(), recv))
                                 {
-                                    warn!(%local_addr, %source, error = %e, "WebRTC handle_input(Receive) error");
+                                    warn!(%dest_local, %source, error = %e, "WebRTC handle_input(Receive) error");
                                 }
                             }
                             Err(e) => {
@@ -797,7 +797,7 @@ impl WebRtcPeer {
                                     match self.rtc.poll_output() {
                                         Ok(Output::Transmit(t)) => {
                                             outbound::send_transmit_pkt(
-                                                &self.socket,
+                                                &self.sockets,
                                                 self.turn_relay.as_ref(),
                                                 dead_turn_relayed_addr,
                                                 local_addr,

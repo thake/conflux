@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+conflux-common.workspace = true
 conflux-sfb.workspace = true
 conflux-media.workspace = true
 conflux-core.workspace = true

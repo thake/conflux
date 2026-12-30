@@ -1,8 +1,10 @@
 # Canonical Conflux developer & AI-agent workflows (`make <target>`).
 # Mirrors `justfile` for environments without `just`.
 
-CARGO_BUILD_JOBS ?= 6
+CARGO_BUILD_JOBS ?= 2
 export CARGO_BUILD_JOBS
+CARGO_TARGET_DIR ?= target
+BINDIR ?= $(HOME)/.local/bin
 FILTER ?=
 PROTO ?= bbb4
 
@@ -73,28 +75,28 @@ verify-live:
 
 install:
 	cargo build --profile release-fast -p conflux-ui -p conflux-cli
-	mkdir -p ~/.local/bin
-	cp target/release-fast/conflux ~/.local/bin/conflux.new
-	mv -f ~/.local/bin/conflux.new ~/.local/bin/conflux
-	cp target/release-fast/conflux-cli ~/.local/bin/conflux-cli.new
-	mv -f ~/.local/bin/conflux-cli.new ~/.local/bin/conflux-cli
-	ls -lh ~/.local/bin/conflux ~/.local/bin/conflux-cli
+	mkdir -p "$(BINDIR)"
+	cp "$(CARGO_TARGET_DIR)/release-fast/conflux" "$(BINDIR)/conflux.new"
+	mv -f "$(BINDIR)/conflux.new" "$(BINDIR)/conflux"
+	cp "$(CARGO_TARGET_DIR)/release-fast/conflux-cli" "$(BINDIR)/conflux-cli.new"
+	mv -f "$(BINDIR)/conflux-cli.new" "$(BINDIR)/conflux-cli"
+	ls -lh "$(BINDIR)/conflux" "$(BINDIR)/conflux-cli"
 
 install-ui:
 	cargo build --profile release-fast -p conflux-ui
-	mkdir -p ~/.local/bin
-	cp target/release-fast/conflux ~/.local/bin/conflux.new
-	mv -f ~/.local/bin/conflux.new ~/.local/bin/conflux
-	ls -lh ~/.local/bin/conflux
+	mkdir -p "$(BINDIR)"
+	cp "$(CARGO_TARGET_DIR)/release-fast/conflux" "$(BINDIR)/conflux.new"
+	mv -f "$(BINDIR)/conflux.new" "$(BINDIR)/conflux"
+	ls -lh "$(BINDIR)/conflux"
 
 install-release:
 	cargo build --release -p conflux-ui -p conflux-cli
-	mkdir -p ~/.local/bin
-	cp target/release/conflux ~/.local/bin/conflux.new
-	mv -f ~/.local/bin/conflux.new ~/.local/bin/conflux
-	cp target/release/conflux-cli ~/.local/bin/conflux-cli.new
-	mv -f ~/.local/bin/conflux-cli.new ~/.local/bin/conflux-cli
-	ls -lh ~/.local/bin/conflux ~/.local/bin/conflux-cli
+	mkdir -p "$(BINDIR)"
+	cp "$(CARGO_TARGET_DIR)/release/conflux" "$(BINDIR)/conflux.new"
+	mv -f "$(BINDIR)/conflux.new" "$(BINDIR)/conflux"
+	cp "$(CARGO_TARGET_DIR)/release/conflux-cli" "$(BINDIR)/conflux-cli.new"
+	mv -f "$(BINDIR)/conflux-cli.new" "$(BINDIR)/conflux-cli"
+	ls -lh "$(BINDIR)/conflux" "$(BINDIR)/conflux-cli"
 
 privacy-scan:
 	python3 scripts/privacy_scan.py

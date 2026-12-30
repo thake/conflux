@@ -717,10 +717,20 @@ fn resolve_sound_theme_file(candidates: &[&str]) -> Option<std::path::PathBuf> {
             base_dirs.push(p);
         }
     }
-    // Prefer modern open-source desktop themes (`Yaru`, `ocean`, `freedesktop`, `gnome`).
-    let themes = ["Yaru", "ocean", "freedesktop", "gnome"];
+    // Prefer the active desktop/user sound theme if configured, then Freedesktop & cross-DE fallbacks.
+    let mut themes: Vec<String> = Vec::with_capacity(6);
+    if let Ok(env_theme) = std::env::var("CONFLUX_SOUND_THEME")
+        && !env_theme.trim().is_empty()
+    {
+        themes.push(env_theme.trim().to_string());
+    }
+    for t in ["freedesktop", "ocean", "oxygen", "Yaru", "gnome"] {
+        if !themes.iter().any(|x| x == t) {
+            themes.push(t.to_string());
+        }
+    }
     let exts = ["oga", "ogg", "wav"];
-    for theme in themes {
+    for theme in &themes {
         for dir in &base_dirs {
             let stereo = dir.join(theme).join("stereo");
             if !stereo.is_dir() {

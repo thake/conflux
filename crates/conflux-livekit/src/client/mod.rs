@@ -171,10 +171,13 @@ impl LiveKitClient {
         let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
         ws_cfg.max_message_size = Some(4 * 1024 * 1024);
         ws_cfg.max_frame_size = Some(1024 * 1024);
-        let (ws_stream, _) =
-            tokio_tungstenite::connect_async_with_config(ws_req, Some(ws_cfg), false)
-                .await
-                .map_err(|e| LiveKitError::WebSocket(format!("LiveKit WS connect failed: {e}")))?;
+        let (ws_stream, _) = conflux_common::proxy::connect_ws_with_proxy(
+            ws_req,
+            Some(ws_cfg),
+            conflux_common::proxy::DEFAULT_CONNECT_TIMEOUT,
+        )
+        .await
+        .map_err(|e| LiveKitError::WebSocket(format!("LiveKit WS connect failed: {e}")))?;
         let (mut ws_sink, mut ws_source) = ws_stream.split();
 
         let (events_tx, events_rx) = broadcast::channel(256);
@@ -417,10 +420,10 @@ impl LiveKitClient {
                                 let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
                                 ws_cfg.max_message_size = Some(4 * 1024 * 1024);
                                 ws_cfg.max_frame_size = Some(1024 * 1024);
-                                tokio_tungstenite::connect_async_with_config(
+                                conflux_common::proxy::connect_ws_with_proxy(
                                     req,
                                     Some(ws_cfg),
-                                    false,
+                                    conflux_common::proxy::DEFAULT_CONNECT_TIMEOUT,
                                 )
                                 .await
                                 .ok()
@@ -435,10 +438,10 @@ impl LiveKitClient {
                                     let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
                                     ws_cfg.max_message_size = Some(4 * 1024 * 1024);
                                     ws_cfg.max_frame_size = Some(1024 * 1024);
-                                    tokio_tungstenite::connect_async_with_config(
+                                    conflux_common::proxy::connect_ws_with_proxy(
                                         req,
                                         Some(ws_cfg),
-                                        false,
+                                        conflux_common::proxy::DEFAULT_CONNECT_TIMEOUT,
                                     )
                                     .await
                                 }

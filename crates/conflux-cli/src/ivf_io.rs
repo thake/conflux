@@ -141,8 +141,18 @@ pub fn generate_demo_clips(
         }
     }
 
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2);
+    let chunk_size = (cpus / 2).clamp(1, 8);
+    let has_gradients = Command::new("ffmpeg")
+        .args(["-hide_banner", "-filters"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(" gradients "))
+        .unwrap_or(false);
+
     let mut generated = Vec::with_capacity(jobs.len());
-    for chunk in jobs.chunks(3) {
+    for chunk in jobs.chunks(chunk_size) {
         let mut results: Vec<Result<PathBuf, IvfError>> = std::thread::scope(|s| {
             let handles: Vec<_> = chunk
                 .iter()
@@ -167,12 +177,13 @@ pub fn generate_demo_clips(
                                 format!("smptehdbars=size={w}x{h}:rate={fps}"),
                                 Some(format!("hue=H=2*PI*t/10+{i}")),
                             ),
-                            _ => (
+                            _ if has_gradients => (
                                 format!(
                                     "gradients=size={w}x{h}:rate={fps}:speed=0.04:c0=#1e1b4b:c1=#7c3aed:c2=#ec4899:c3=#f59e0b"
                                 ),
                                 None,
                             ),
+                            _ => (format!("testsrc2=size={w}x{h}:rate={fps}"), None),
                         };
 
                         let mut cmd = Command::new("ffmpeg");

@@ -344,19 +344,27 @@ pub async fn allocate_turn_udp(
     username: &str,
     password: &str,
 ) -> Result<TurnAllocation> {
-    let server_addr = tokio::net::lookup_host(server_host_port)
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(server_host_port)
         .await
         .map_err(|e| {
             SfbError::MediaNegotiation(format!("DNS lookup {server_host_port} failed: {e}"))
         })?
-        .find(|a| a.is_ipv4())
+        .collect();
+    let server_addr = addrs
+        .iter()
+        .copied()
+        .find(SocketAddr::is_ipv4)
+        .or_else(|| addrs.into_iter().next())
         .ok_or_else(|| {
-            SfbError::MediaNegotiation(format!(
-                "no IPv4 address for TURN server {server_host_port}"
-            ))
+            SfbError::MediaNegotiation(format!("no IP address for TURN server {server_host_port}"))
         })?;
 
-    let socket = UdpSocket::bind("0.0.0.0:0")
+    let bind_addr = if server_addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = UdpSocket::bind(bind_addr)
         .await
         .map_err(|e| SfbError::MediaNegotiation(format!("UDP bind failed: {e}")))?;
 
@@ -520,22 +528,32 @@ pub async fn allocate_turn_pseudo_tls(
     username: &str,
     password: &str,
 ) -> Result<TurnAllocation> {
-    let server_addr = tokio::net::lookup_host(server_host_port)
-        .await
-        .map_err(|e| {
-            SfbError::MediaNegotiation(format!("DNS lookup {server_host_port} failed: {e}"))
-        })?
-        .find(|a| a.is_ipv4())
-        .ok_or_else(|| {
-            SfbError::MediaNegotiation(format!("no IPv4 address for {server_host_port}"))
-        })?;
-
-    let mut tcp = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(server_addr))
-        .await
-        .map_err(|_| {
-            SfbError::MediaNegotiation(format!("TCP connect timeout to {server_host_port}"))
-        })?
-        .map_err(|e| SfbError::MediaNegotiation(format!("TCP connect failed: {e}")))?;
+    let (host, port) = if let Some(rest) = server_host_port.strip_prefix('[') {
+        if let Some((h, tail)) = rest.split_once(']') {
+            let p = tail
+                .strip_prefix(':')
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(443);
+            (h, p)
+        } else {
+            (server_host_port, 443)
+        }
+    } else if let Some((h, p_str)) = server_host_port.rsplit_once(':')
+        && let Ok(p) = p_str.parse::<u16>()
+    {
+        (h, p)
+    } else {
+        (server_host_port, 443)
+    };
+    let mut tcp =
+        conflux_common::proxy::connect_tcp_with_proxy("turns", host, port, Duration::from_secs(5))
+            .await
+            .map_err(|e| {
+                SfbError::MediaNegotiation(format!("TCP connect to {server_host_port} failed: {e}"))
+            })?;
+    let server_addr = tcp.peer_addr().unwrap_or_else(|_| {
+        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port)
+    });
 
     // 1. Send [MS-TURN] Pseudo-TLS ClientHello (cipher 0x0018) and consume ServerHello+ServerHelloDone
     let client_hello = build_pseudo_tls_client_hello();

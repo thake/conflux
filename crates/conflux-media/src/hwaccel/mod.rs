@@ -84,6 +84,10 @@ pub enum BitrateControl {
     BpsI32(&'static str),
     /// Unsigned 32-bit `bitrate` property in bps (e.g. `openh264enc`).
     BpsU32(&'static str),
+    /// V4L2-M2M `extra-controls` structure (`controls,video_bitrate=<bps>`) used by `v4l2h264enc`.
+    V4l2ExtraControls,
+    /// Encoder does not expose a mutable live bitrate property.
+    None,
 }
 
 /// Hardware video acceleration capabilities verified on this machine at runtime.
@@ -260,17 +264,33 @@ fn apply_encoder_bitrate(
     };
     match bitrate_ctrl {
         BitrateControl::KbpsU32(prop) => {
-            let kbps = (effective_bps / 1000).clamp(64, 12_000);
-            element.set_property(prop, kbps);
+            if has_prop(element, prop) {
+                let kbps = (effective_bps / 1000).clamp(64, 12_000);
+                builders::set_prop_u32_or_i32(element, prop, kbps);
+            }
         }
         BitrateControl::BpsI32(prop) => {
-            let clamped = effective_bps.clamp(64_000, 12_000_000) as i32;
-            element.set_property(prop, clamped);
+            if has_prop(element, prop) {
+                let clamped = effective_bps.clamp(64_000, 12_000_000);
+                builders::set_prop_u32_or_i32(element, prop, clamped);
+            }
         }
         BitrateControl::BpsU32(prop) => {
-            let clamped = effective_bps.clamp(64_000, 12_000_000);
-            element.set_property(prop, clamped);
+            if has_prop(element, prop) {
+                let clamped = effective_bps.clamp(64_000, 12_000_000);
+                builders::set_prop_u32_or_i32(element, prop, clamped);
+            }
         }
+        BitrateControl::V4l2ExtraControls => {
+            if has_prop(element, "extra-controls") {
+                let clamped = effective_bps.clamp(64_000, 12_000_000) as i32;
+                let ctrl = gst::Structure::builder("controls")
+                    .field("video_bitrate", clamped)
+                    .build();
+                element.set_property("extra-controls", ctrl);
+            }
+        }
+        BitrateControl::None => {}
     }
 }
 
@@ -306,12 +326,12 @@ impl WeakVideoEncoder {
     /// Returns `true` when this encoder supports live in-place mid-stream resolution changes
     /// via upstream `videoscale ! capsfilter` renegotiation.
     ///
-    /// Software encoders (`x264enc`, `vp8enc`, `vp9enc`, `openh264enc`, `svtav1enc`) and non-VA
-    /// encoders support in-place resolution changes cleanly. GStreamer's `va*enc` (`vah264enc`,
-    /// `vavp8enc`, `vavp9enc`) fails `gst_va_buffer_importer_import` (`dinfo->width <= sinfo->width`)
-    /// when input resolution shrinks in-place without destroying the VA surface pool.
+    /// Software encoders (`x264enc`, `vp8enc`, `vp9enc`, `openh264enc`, `svtav1enc`) support
+    /// in-place resolution changes cleanly. Hardware encoders (`va*`, `v4l2*`, `qsv*`, `nv*`)
+    /// frequently reject in-place surface-pool shrinks (`GST_FLOW_NOT_NEGOTIATED` or VA import
+    /// assertions), so hardware encoders adapt bitrate/QP dynamically instead.
     pub fn supports_in_place_resolution_scaling(&self) -> bool {
-        !self.element_name.starts_with("va")
+        !self.is_hardware
     }
 }
 

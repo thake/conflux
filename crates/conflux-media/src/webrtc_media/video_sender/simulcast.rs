@@ -104,6 +104,27 @@ impl SimulcastLayerSpec {
             },
         ]
     }
+
+    /// Adapts a webcam simulcast ladder to host CPU count and hardware-encode availability so
+    /// 2–4 core CPU-only laptops or single-session ARM64 V4L2-M2M encoders are never oversubscribed.
+    pub fn adapt_for_host_hardware(mut layers: Vec<Self>, hw_multi_session: bool) -> Vec<Self> {
+        if hw_multi_session || layers.len() <= 1 {
+            return layers;
+        }
+        let cpus = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(2);
+        if cpus <= 2 {
+            // 1–2 core CPU-only machine: keep single top layer only (no parallel encoders)
+            if let Some(top) = layers.pop() {
+                return vec![top];
+            }
+        } else if cpus <= 4 && layers.len() >= 3 {
+            // 3–4 core CPU-only machine: drop middle `h` layer -> 2 encoders (`q` + `f`)
+            layers.retain(|l| l.rid != "h");
+        }
+        layers
+    }
 }
 
 /// Returns `true` when `CONFLUX_SIMULCAST=0` explicitly disables multi-layer simulcast encoding.

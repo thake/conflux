@@ -826,12 +826,7 @@ impl MeetingClient {
 }
 
 fn detect_local_ipv4() -> Option<String> {
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    match sock.local_addr().ok()? {
-        std::net::SocketAddr::V4(v4) => Some(v4.ip().to_string()),
-        std::net::SocketAddr::V6(_) => None,
-    }
+    conflux_common::discover_primary_ipv4().map(|ip| ip.to_string())
 }
 
 fn random_ice_token(len: usize) -> String {

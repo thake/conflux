@@ -414,17 +414,18 @@ impl BbbClient {
     }
 
     /// Queries BigBlueButton's `/bigbluebutton/api/stuns?sessionToken=...` endpoint to obtain
-    /// server-configured STUN and TURN (UDP/TCP/TLS) relay credentials for corporate firewall traversal.
-    pub async fn fetch_turn_servers(&self) -> Vec<(String, String, String)> {
+    /// server-configured STUN URLs and TURN `(url, username, password)` relay credentials for
+    /// NAT and corporate firewall traversal.
+    pub async fn fetch_ice_servers(&self) -> (Vec<String>, Vec<(String, String, String)>) {
         let (ws_sfu_url, token) = {
             let s = self.shared.read().await;
             match (&s.ws_sfu_url, &s.session_token) {
                 (Some(u), Some(t)) => (u.clone(), t.clone()),
-                _ => return Vec::new(),
+                _ => return (Vec::new(), Vec::new()),
             }
         };
         let Some(origin) = conflux_common::derive_http_origin(&ws_sfu_url) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let stuns_url = format!("{origin}/bigbluebutton/api/stuns?sessionToken={token}");
         let html5_referer = format!("{origin}/html5client/");
@@ -440,15 +441,29 @@ impl BbbClient {
         )
         .await
         else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         if !resp.status().is_success() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let Ok(val) = resp.json::<Value>().await else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        let mut out = Vec::new();
+        let mut stuns = Vec::new();
+        if let Some(arr) = val.get("stunServers").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(url) = item.get("url").and_then(Value::as_str)
+                    && !url.trim().is_empty()
+                {
+                    stuns.push(url.trim().to_string());
+                } else if let Some(url) = item.as_str()
+                    && !url.trim().is_empty()
+                {
+                    stuns.push(url.trim().to_string());
+                }
+            }
+        }
+        let mut turns = Vec::new();
         if let Some(arr) = val.get("turnServers").and_then(Value::as_array) {
             for item in arr {
                 let url = item.get("url").and_then(Value::as_str).unwrap_or("");
@@ -459,11 +474,16 @@ impl BbbClient {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if !url.is_empty() && !user.is_empty() && !pass.is_empty() {
-                    out.push((url.to_string(), user.to_string(), pass.to_string()));
+                    turns.push((url.to_string(), user.to_string(), pass.to_string()));
                 }
             }
         }
-        out
+        (stuns, turns)
+    }
+
+    /// Fetches BBB's STUN/TURN servers and returns only the TURN `(url, username, password)` tuples.
+    pub async fn fetch_turn_servers(&self) -> Vec<(String, String, String)> {
+        self.fetch_ice_servers().await.1
     }
 
     /// Returns the detected BigBlueButton server version (3.0, 4.0+, etc.).

@@ -509,10 +509,19 @@ impl WebRtcAudioPlayer {
             .map_err(|_| MediaError::Pipeline("audio rx src is not AppSrc".into()))?;
         crate::pipeline::configure_live_appsrc(&src, 32, 64 * 1024);
         if aec_clock.is_some() {
-            // Advertise a 40ms live playback latency budget so `sync=true` on PipeWire does not
-            // classify decoded Opus frames as late while still giving `webrtcechoprobe` exact
-            // clock-aligned render timestamps.
-            src.set_latency(gst::ClockTime::from_mseconds(40), gst::ClockTime::NONE);
+            // Advertise an 80 ms default live playback latency budget (overridable via
+            // `CONFLUX_AUDIO_LATENCY_MS`) so `sync=true` accommodates PipeWire, PulseAudio, ALSA,
+            // VM virtual audio, and Bluetooth headsets without dropping late speech frames while
+            // still giving `webrtcechoprobe` accurate clock-aligned render timestamps.
+            let latency_ms = std::env::var("CONFLUX_AUDIO_LATENCY_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|v| v.clamp(20, 300))
+                .unwrap_or(80);
+            src.set_latency(
+                gst::ClockTime::from_mseconds(latency_ms),
+                gst::ClockTime::NONE,
+            );
         }
         let parse = gst::ElementFactory::make("opusparse")
             .build()

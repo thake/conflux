@@ -1,88 +1,5 @@
 use super::*;
 
-fn discover_local_ip(bind_addr: SocketAddr) -> IpAddr {
-    if !bind_addr.ip().is_unspecified() {
-        return bind_addr.ip();
-    }
-    if let Ok(s) = StdUdpSocket::bind("0.0.0.0:0")
-        && s.connect("8.8.8.8:80").is_ok()
-        && let Ok(local) = s.local_addr()
-    {
-        return local.ip();
-    }
-    IpAddr::V4(Ipv4Addr::LOCALHOST)
-}
-
-/// Sends an RFC 5389 STUN Binding Request from `socket` to each STUN/TURN server address
-/// until a `XOR-MAPPED-ADDRESS` (or `MAPPED-ADDRESS`) public IPv4/IPv6 socket address is returned.
-async fn gather_srflx_candidate(
-    socket: &UdpSocket,
-    stun_servers: &[SocketAddr],
-) -> Option<SocketAddr> {
-    const MAGIC_COOKIE: u32 = 0x2112_A442;
-    if stun_servers.is_empty() {
-        return None;
-    }
-    let txn_id = crate::turn::gen_txn_id(0);
-
-    let mut req = [0u8; 20];
-    req[0..2].copy_from_slice(&0x0001_u16.to_be_bytes()); // Binding Request
-    req[2..4].copy_from_slice(&0x0000_u16.to_be_bytes()); // Length = 0
-    req[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
-    req[8..20].copy_from_slice(&txn_id);
-
-    for &srv in stun_servers {
-        let _ = socket.send_to(&req, srv).await;
-    }
-
-    let mut buf = [0u8; 512];
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1200);
-    while tokio::time::Instant::now() < deadline {
-        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let Ok(Ok((n, _from))) = tokio::time::timeout(remain, socket.recv_from(&mut buf)).await
-        else {
-            break;
-        };
-        if n < 20 {
-            continue;
-        }
-        let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
-        let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-        if msg_type != 0x0101 || cookie != MAGIC_COOKIE || buf[8..20] != txn_id {
-            continue;
-        }
-        let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-        let end = (20 + msg_len).min(n);
-        let mut pos = 20;
-        let mut mapped_fallback = None;
-        while pos + 4 <= end {
-            let attr_type = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
-            let attr_len = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
-            pos += 4;
-            if pos + attr_len > end {
-                break;
-            }
-            let val = &buf[pos..pos + attr_len];
-            // 0x0020 = XOR-MAPPED-ADDRESS, 0x0001 = MAPPED-ADDRESS
-            if attr_type == 0x0020 && attr_len >= 8 && val[1] == 0x01 {
-                let xport = u16::from_be_bytes([val[2], val[3]]) ^ ((MAGIC_COOKIE >> 16) as u16);
-                let xip = u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ MAGIC_COOKIE;
-                return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(xip)), xport));
-            } else if attr_type == 0x0001 && attr_len >= 8 && val[1] == 0x01 {
-                let port = u16::from_be_bytes([val[2], val[3]]);
-                let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
-                mapped_fallback = Some(SocketAddr::new(IpAddr::V4(ip), port));
-            }
-            // Attributes are padded to 4-byte boundaries.
-            pos += (attr_len + 3) & !3;
-        }
-        if mapped_fallback.is_some() {
-            return mapped_fallback;
-        }
-    }
-    None
-}
-
 static USER_VIDEO_CODEC_POLICY: AtomicU8 = AtomicU8::new(0);
 
 /// Sets the process-wide user video codec preference configured via Settings UI
@@ -158,15 +75,8 @@ pub(crate) fn enlarge_udp_socket_buffers(_socket: &UdpSocket) {}
 impl WebRtcPeer {
     /// Creates an offering WebRTC peer and generates its initial SDP offer.
     pub async fn new_offerer(cfg: WebRtcSessionConfig) -> Result<(Self, String)> {
-        let socket = UdpSocket::bind(cfg.bind_addr)
-            .await
-            .map_err(|e| MediaError::Pipeline(format!("WebRTC UDP bind failed: {e}")))?;
-        enlarge_udp_socket_buffers(&socket);
-        let raw_local = socket
-            .local_addr()
-            .map_err(|e| MediaError::Pipeline(format!("WebRTC local_addr failed: {e}")))?;
-        let local_ip = discover_local_ip(cfg.bind_addr);
-        let local_addr = SocketAddr::new(local_ip, raw_local.port());
+        let sockets = sockets::WebRtcSockets::bind(cfg.bind_addr).await?;
+        let local_addr = sockets.primary_addr();
 
         let sends_video = (cfg.video && cfg.direction != WebRtcDirection::RecvOnly)
             || (cfg.screen_video
@@ -205,22 +115,10 @@ impl WebRtcPeer {
         let initial_codec = codec_plan::initial_codec_for_policy(effective_policy, av1_ok);
         builder = codec_plan::configure_rtc_codecs(builder, effective_policy, av1_ok, false);
         let mut rtc = builder.build(Instant::now());
-        let cand = Candidate::host(local_addr, "udp")
-            .map_err(|e| MediaError::Pipeline(format!("WebRTC host candidate failed: {e}")))?;
-        rtc.add_local_candidate(cand);
-        let mut gathered_srflx = false;
-        if let Some(srflx_addr) = gather_srflx_candidate(&socket, &cfg.stun_servers).await
-            && srflx_addr != local_addr
-            && let Ok(srflx) = Candidate::server_reflexive(srflx_addr, local_addr, "udp")
-        {
-            info!(
-                %srflx_addr,
-                %local_addr,
-                "Gathered STUN server-reflexive (srflx) ICE candidate"
-            );
-            rtc.add_local_candidate(srflx);
-            gathered_srflx = true;
-        }
+        sockets.register_host_candidates(&mut rtc)?;
+        let gathered_srflx = sockets
+            .gather_srflx_candidates(&cfg.stun_servers, &mut rtc)
+            .await;
         let turn_relay = if !cfg.turn_servers.is_empty() {
             let alloc = TurnAllocation::allocate_first(&cfg.turn_servers).await;
             if let Some(ref a) = alloc {
@@ -318,7 +216,7 @@ impl WebRtcPeer {
         Ok((
             Self {
                 rtc,
-                socket,
+                sockets,
                 local_addr,
                 turn_relay,
                 pending_offer: Some(pending),
@@ -445,15 +343,8 @@ impl WebRtcPeer {
         allow_non_sha256_dtls_fallback: bool,
         requested_codec_policy: WebRtcVideoCodecPolicy,
     ) -> Result<(Self, String)> {
-        let socket = UdpSocket::bind(bind_addr)
-            .await
-            .map_err(|e| MediaError::Pipeline(format!("WebRTC UDP bind failed: {e}")))?;
-        enlarge_udp_socket_buffers(&socket);
-        let raw_local = socket
-            .local_addr()
-            .map_err(|e| MediaError::Pipeline(format!("WebRTC local_addr failed: {e}")))?;
-        let local_ip = discover_local_ip(bind_addr);
-        let local_addr = SocketAddr::new(local_ip, raw_local.port());
+        let sockets = sockets::WebRtcSockets::bind(bind_addr).await?;
+        let local_addr = sockets.primary_addr();
 
         let quality = quality.unwrap_or_else(|| {
             Arc::new(AdaptiveVideoQuality::new(
@@ -498,22 +389,10 @@ impl WebRtcPeer {
             }
         }
         let mut rtc = builder.build(Instant::now());
-        let cand = Candidate::host(local_addr, "udp")
-            .map_err(|e| MediaError::Pipeline(format!("WebRTC host candidate failed: {e}")))?;
-        rtc.add_local_candidate(cand);
-
-        if !stun_servers.is_empty()
-            && let Some(srflx_addr) = gather_srflx_candidate(&socket, stun_servers).await
-            && srflx_addr != local_addr
-            && let Ok(srflx) = Candidate::server_reflexive(srflx_addr, local_addr, "udp")
-        {
-            info!(
-                %srflx_addr,
-                %local_addr,
-                "Gathered answering-peer STUN server-reflexive (srflx) ICE candidate"
-            );
-            rtc.add_local_candidate(srflx);
-        }
+        sockets.register_host_candidates(&mut rtc)?;
+        let _ = sockets
+            .gather_srflx_candidates(stun_servers, &mut rtc)
+            .await;
 
         let mut turn_relay: Option<TurnAllocation> = None;
         if let Some(alloc) = TurnAllocation::allocate_first(turn_servers).await {
@@ -582,7 +461,7 @@ impl WebRtcPeer {
         let (negotiated_simulcast_tx, _) = tokio::sync::watch::channel(initial_simulcast_rids);
         let mut peer = Self {
             rtc,
-            socket,
+            sockets,
             local_addr,
             turn_relay,
             pending_offer: None,

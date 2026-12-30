@@ -75,7 +75,15 @@ impl WebRtcVideoDecoderTile {
             .parser_name
             .and_then(|p| gst::ElementFactory::make(p).build().ok());
         let dec = built_dec.element;
+        let conv_threads = if is_screenshare {
+            std::thread::available_parallelism()
+                .map(|n| (n.get() as u32).clamp(1, 2))
+                .unwrap_or(1)
+        } else {
+            1
+        };
         let conv = gst::ElementFactory::make("videoconvert")
+            .property("n-threads", conv_threads)
             .build()
             .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
         let sink = gst::ElementFactory::make("gtk4paintablesink")

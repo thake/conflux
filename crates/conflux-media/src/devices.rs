@@ -103,8 +103,7 @@ fn extract_target(d: &gstreamer::Device) -> Option<String> {
     let props = d.properties()?;
     // For Linux video cameras, prefer the direct V4L2 device path (e.g. `/dev/video4`) over
     // PipeWire's numeric `object.serial`: targeted `pipewiresrc` can fail caps negotiation with
-    // `-22 (Invalid argument)` on DMABuf-first USB webcams (e.g. Logitech MX Brio) when downstream
-    // requests scaled RGBA/I420.
+    // `-22 (Invalid argument)` on DMABuf-first USB webcams when downstream requests scaled RGBA/I420.
     if d.device_class().contains("Video/Source") {
         if let Ok(path) = props.get::<String>("api.v4l2.path")
             && path.starts_with("/dev/video")
@@ -123,6 +122,36 @@ fn extract_target(d: &gstreamer::Device) -> Option<String> {
             return Some(path);
         }
     }
+    // Prefer stable PipeWire `node.name` ahead of ephemeral numeric `object.serial` (which changes
+    // across reboots / PipeWire restarts / USB replugs).
+    if let Ok(name) = props.get::<String>("node.name")
+        && !name.is_empty()
+    {
+        return Some(name);
+    }
+    // PulseAudio provider targets (`pulsesrc` / `pulsesink` `device=<name>`)
+    if let Ok(internal) = props.get::<String>("internal-name")
+        && !internal.is_empty()
+    {
+        return Some(format!("pulse:{internal}"));
+    }
+    if let Ok(pa_name) = props.get::<String>("device.name")
+        && !pa_name.is_empty()
+    {
+        return Some(format!("pulse:{pa_name}"));
+    }
+    // ALSA provider targets (`alsasrc` / `alsasink` `device=<id>`)
+    if let Ok(alsa_dev) = props.get::<String>("alsa.id")
+        && !alsa_dev.is_empty()
+    {
+        return Some(format!("alsa:{alsa_dev}"));
+    }
+    if let Ok(path) = props.get::<String>("device.path")
+        && !path.is_empty()
+    {
+        return Some(path);
+    }
+    // Last resort: numeric `object.serial`
     if let Ok(serial) = props.get::<u64>("object.serial") {
         return Some(serial.to_string());
     }
@@ -137,17 +166,47 @@ fn extract_target(d: &gstreamer::Device) -> Option<String> {
     {
         return Some(serial);
     }
-    if let Ok(name) = props.get::<String>("node.name")
-        && !name.is_empty()
-    {
-        return Some(name);
-    }
-    if let Ok(path) = props.get::<String>("device.path")
-        && !path.is_empty()
-    {
-        return Some(path);
-    }
     None
+}
+
+/// Discovers a PulseAudio monitor audio source (`*.monitor` or `device.class == "monitor"`)
+/// for desktop/system audio capture when PipeWire is unavailable. Never returns a microphone.
+pub(crate) fn find_pulse_monitor_source() -> Option<String> {
+    let _ = gstreamer::init();
+    let monitor = gstreamer::DeviceMonitor::new();
+    let _ = monitor.start();
+    let found = monitor.devices().into_iter().find_map(|d| {
+        if !d.device_class().contains("Audio/Source") {
+            return None;
+        }
+        let props = d.properties()?;
+        let is_monitor = props
+            .get::<String>("device.class")
+            .ok()
+            .is_some_and(|c| c.eq_ignore_ascii_case("monitor"))
+            || props
+                .get::<String>("internal-name")
+                .ok()
+                .is_some_and(|n| n.ends_with(".monitor"))
+            || d.display_name()
+                .to_ascii_lowercase()
+                .contains("monitor of ");
+        if !is_monitor {
+            return None;
+        }
+        props
+            .get::<String>("internal-name")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                props
+                    .get::<String>("node.name")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
+    });
+    monitor.stop();
+    found
 }
 
 fn is_ir_only_camera(d: &gstreamer::Device) -> bool {
@@ -169,7 +228,7 @@ fn is_ir_only_camera(d: &gstreamer::Device) -> bool {
 }
 
 fn map_gst_devices(monitor: &gstreamer::DeviceMonitor) -> Vec<MediaDeviceInfo> {
-    monitor
+    let mut devices: Vec<MediaDeviceInfo> = monitor
         .devices()
         .into_iter()
         .filter(|d| !is_ir_only_camera(d))
@@ -178,7 +237,33 @@ fn map_gst_devices(monitor: &gstreamer::DeviceMonitor) -> Vec<MediaDeviceInfo> {
             device_class: d.device_class().to_string(),
             target_object: extract_target(&d),
         })
-        .collect()
+        .collect();
+    // Disambiguate duplicate display names within the same device class (e.g. multiple HDMI
+    // sinks or identical USB webcams) so Settings dropdown labels are always distinguishable.
+    let mut name_counts: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    for d in &devices {
+        *name_counts
+            .entry((d.device_class.clone(), d.display_name.clone()))
+            .or_insert(0) += 1;
+    }
+    let mut seen_idx: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    for d in &mut devices {
+        let key = (d.device_class.clone(), d.display_name.clone());
+        if name_counts.get(&key).copied().unwrap_or(0) > 1 {
+            let n = seen_idx.entry(key).or_insert(0);
+            *n += 1;
+            let suffix = d
+                .target_object
+                .as_deref()
+                .filter(|t| t.starts_with("/dev/video"))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("#{n}"));
+            d.display_name = format!("{} ({suffix})", d.display_name);
+        }
+    }
+    devices
 }
 
 /// Enumerates audio/video devices visible to GStreamer / PipeWire on Linux.

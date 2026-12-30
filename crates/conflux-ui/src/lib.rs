@@ -22,8 +22,10 @@
 pub mod app;
 pub(crate) mod chat;
 pub(crate) mod config;
+pub(crate) mod desktop_env;
 pub(crate) mod help_page;
 pub(crate) mod i18n;
+pub(crate) mod icons;
 pub(crate) mod meeting_view;
 #[cfg(any(debug_assertions, feature = "test-harness"))]
 pub mod memory_safety_tests;
@@ -45,6 +47,12 @@ pub(crate) mod test_harness;
 pub(crate) mod theme;
 pub(crate) mod ui_helpers;
 pub(crate) mod video_paintable;
+
+/// Returns the persisted `hardware_acceleration` user setting so `main.rs` can configure
+/// `GSK_RENDERER=cairo` before GTK4 initializes when hardware acceleration is disabled.
+pub fn saved_hardware_acceleration_enabled() -> bool {
+    config::UserSettings::load().hardware_acceleration
+}
 
 /// Sets the `--ux-filter` substring without mutating process environment variables.
 #[cfg(any(debug_assertions, feature = "test-harness"))]

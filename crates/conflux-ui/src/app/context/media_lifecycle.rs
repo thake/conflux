@@ -412,6 +412,20 @@ impl AppContext {
                 );
             }
             ShareStartAction::MoveFullWindowToOtherMonitor => {
+                // Only run the unmap + `fullscreen_on_monitor` + `unfullscreen` + `maximize`
+                // workaround on GNOME/Mutter Wayland (where `xdg-shell` lacks cross-monitor window
+                // placement). On tiling WMs (Sway/Hyprland/i3) or non-Mutter compositors (KWin,
+                // XFCE, Cinnamon, MATE), avoid fullscreen flashing and fighting the WM: switch
+                // cleanly to Minimal Presenter Mode instead.
+                if !crate::desktop_env::is_gnome_wayland() || crate::desktop_env::is_tiling_wm() {
+                    crate::presenter_window::enter_minimal_presenter_mode(
+                        &self.media,
+                        &self.app,
+                        &self.window,
+                        true,
+                    );
+                    return;
+                }
                 if let Some(target_mon) = probe.non_shared_monitor {
                     // Wayland (`xdg-shell`) only accepts a target monitor via
                     // `fullscreen_on_monitor`. Briefly unmapping the toplevel (while holding the
@@ -799,10 +813,12 @@ fn probe_monitor_placement(
         let (sw, sh) = shared_size.unwrap_or((1, 1));
         monitors.iter().find(|m| {
             let g = m.geometry();
-            let sf = m.scale_factor().max(1);
+            // Use GTK 4.12 fractional `monitor.scale()` (`f64`) so 125%/150%/175% HiDPI monitors
+            // match accurately instead of rounding up to integer `2`.
+            let sf = crate::desktop_env::monitor_fractional_scale(m);
             let origin_in_mon =
                 px >= g.x() && px < g.x() + g.width() && py >= g.y() && py < g.y() + g.height();
-            let size_fits_log = sw <= g.width() && sh <= g.height();
+            let size_fits_log = sw <= g.width() + 2 && sh <= g.height() + 2;
             let cx_log = px + sw / 2;
             let cy_log = py + sh / 2;
             let in_log = size_fits_log
@@ -811,10 +827,10 @@ fn probe_monitor_placement(
                 && cx_log < g.x() + g.width()
                 && cy_log >= g.y()
                 && cy_log < g.y() + g.height();
-            let cx_phys = px + (sw / sf) / 2;
-            let cy_phys = py + (sh / sf) / 2;
-            let in_phys = sf > 1
-                && (sw > g.width() || sh > g.height())
+            let cx_phys = px + ((sw as f64) / sf / 2.0).round() as i32;
+            let cy_phys = py + ((sh as f64) / sf / 2.0).round() as i32;
+            let in_phys = sf > 1.01
+                && (sw > g.width() + 2 || sh > g.height() + 2)
                 && origin_in_mon
                 && cx_phys >= g.x()
                 && cx_phys < g.x() + g.width()
@@ -825,16 +841,25 @@ fn probe_monitor_placement(
     });
     let shared_mon = match_by_pos.or_else(|| {
         let (sw, sh) = shared_size?;
-        let height_slack = if is_monitor { 0 } else { 140 };
+        let slack = if is_monitor { 2 } else { 140 };
         let matches: Vec<&gdk::Monitor> = monitors
             .iter()
             .filter(|m| {
                 let g = m.geometry();
-                let sf = m.scale_factor().max(1);
-                (g.width() == sw && sh <= g.height() && g.height() - sh <= height_slack)
-                    || (g.width() * sf == sw
-                        && sh <= g.height() * sf
-                        && g.height() * sf - sh <= height_slack * sf)
+                let sf = crate::desktop_env::monitor_fractional_scale(m);
+                let phys_w = ((g.width() as f64) * sf).round() as i32;
+                let phys_h = ((g.height() as f64) * sf).round() as i32;
+                let phys_slack = ((slack as f64) * sf).round() as i32;
+                // Allow both horizontal (left/right dock) and vertical (top/bottom panel) slack
+                let log_match = sw <= g.width() + 2
+                    && sh <= g.height() + 2
+                    && (g.width() - sw).abs() <= slack
+                    && (g.height() - sh).abs() <= slack;
+                let phys_match = sw <= phys_w + 2
+                    && sh <= phys_h + 2
+                    && (phys_w - sw).abs() <= phys_slack
+                    && (phys_h - sh).abs() <= phys_slack;
+                log_match || phys_match
             })
             .collect();
         if matches.len() == 1 {

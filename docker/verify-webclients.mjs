@@ -68,9 +68,21 @@ class CdpClient {
   }
 }
 
+function findChromeBinary() {
+  if (process.env.CHROME_BIN) return process.env.CHROME_BIN;
+  const dirs = (process.env.PATH || "/usr/bin:/usr/local/bin").split(path.delimiter);
+  for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
+    for (const dir of dirs) {
+      const full = path.join(dir, name);
+      try { fs.accessSync(full, fs.constants.X_OK); return full; } catch {}
+    }
+  }
+  return "google-chrome";
+}
+
 async function launchChrome() {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "conflux-bbb-chrome-"));
-  const proc = spawn("/usr/bin/google-chrome", [
+  const proc = spawn(findChromeBinary(), [
     "--headless=new",
     "--no-sandbox",
     "--disable-gpu",

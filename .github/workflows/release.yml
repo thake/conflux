@@ -14,9 +14,15 @@ env:
 
 jobs:
   build-artifacts:
-    runs-on: ubuntu-24.04
-    container:
-      image: buildpack-deps:trixie
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -24,8 +30,8 @@ jobs:
 
       - name: Install build & packaging dependencies
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
             pkg-config \
             libssl-dev \
             libgtk-4-dev \
@@ -37,6 +43,7 @@ jobs:
             gstreamer1.0-plugins-bad \
             gstreamer1.0-libav \
             gstreamer1.0-gtk4 \
+            gstreamer1.0-pipewire \
             desktop-file-utils
 
       - name: Install Rust toolchain
@@ -68,7 +75,7 @@ jobs:
           cp target/debian/*.deb dist/
 
           VERSION="${GITHUB_REF_NAME:-dev}"
-          STAGE="conflux-${VERSION}-linux-x86_64"
+          STAGE="conflux-${VERSION}-linux-${{ matrix.arch }}"
           mkdir -p "dist/${STAGE}/share/applications" "dist/${STAGE}/share/icons/hicolor/scalable/apps"
           install -m 755 target/release/conflux "dist/${STAGE}/conflux"
           install -m 755 target/release/conflux-cli "dist/${STAGE}/conflux-cli"
@@ -78,18 +85,18 @@ jobs:
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           rm -rf "dist/${STAGE}"
 
-          (cd dist && sha256sum *.deb *.tar.gz > SHA256SUMS.txt)
+          (cd dist && sha256sum *.deb *.tar.gz > "SHA256SUMS-${{ matrix.arch }}.txt")
           ls -lh dist/
-          cat dist/SHA256SUMS.txt
+          cat "dist/SHA256SUMS-${{ matrix.arch }}.txt"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: conflux-release-linux-x86_64
+          name: conflux-release-linux-${{ matrix.arch }}
           path: |
             dist/*.deb
             dist/*.tar.gz
-            dist/SHA256SUMS.txt
+            dist/SHA256SUMS-*.txt
           if-no-files-found: error
 
   publish-release:
@@ -102,8 +109,13 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: conflux-release-linux-x86_64
+          pattern: conflux-release-linux-*
+          merge-multiple: true
           path: release-artifacts
+
+      - name: Merge SHA256SUMS
+        run: |
+          cat release-artifacts/SHA256SUMS-*.txt > release-artifacts/SHA256SUMS.txt
 
       - name: Upload .deb, tarball, and checksums to GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2

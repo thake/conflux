@@ -201,9 +201,13 @@ impl BbbSfuClient {
         let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
         ws_cfg.max_message_size = Some(4 * 1024 * 1024);
         ws_cfg.max_frame_size = Some(1024 * 1024);
-        let (ws_stream, _) = tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false)
-            .await
-            .map_err(|e| BbbError::WebSocket(format!("bbb-webrtc-sfu connect failed: {e}")))?;
+        let (ws_stream, _) = conflux_common::proxy::connect_ws_with_proxy(
+            req,
+            Some(ws_cfg),
+            conflux_common::proxy::DEFAULT_CONNECT_TIMEOUT,
+        )
+        .await
+        .map_err(|e| BbbError::WebSocket(format!("bbb-webrtc-sfu connect failed: {e}")))?;
         let (mut ws_sink, mut ws_source) = ws_stream.split();
 
         let (ws_tx, mut ws_rx) = mpsc::channel::<SfuWsOutgoing>(64);

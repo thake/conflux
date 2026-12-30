@@ -104,6 +104,8 @@ pub struct LiveKitSession {
     negotiated_simulcast_tx: tokio::sync::watch::Sender<Vec<String>>,
     sfu_subscribed_mask: Arc<AtomicU8>,
     e2ee: Option<conflux_media::SharedFrameCryptor>,
+    extra_stun_urls: Vec<String>,
+    extra_turn_servers: Vec<conflux_media::TurnServerConfig>,
     outbound_pump: ResilientOutboundPump,
     last_publish_params: Arc<Mutex<Option<PublishVideoParams>>>,
     last_screen_params: Arc<Mutex<Option<(String, u32, u32)>>>,
@@ -125,6 +127,20 @@ impl LiveKitSession {
         token: &str,
         bind_addr: SocketAddr,
         mode: LiveKitSubscribeMode,
+    ) -> CoreResult<Self> {
+        Self::connect_with_mode_and_ice(ws_url, token, bind_addr, mode, Vec::new(), Vec::new())
+            .await
+    }
+
+    /// Connects to a LiveKit RTC endpoint with explicit extra STUN URLs and TURN relay configs
+    /// (e.g. BBB 4.0 `/bigbluebutton/api/stuns` fallback servers merged with LiveKit `JoinResponse`).
+    pub async fn connect_with_mode_and_ice(
+        ws_url: &str,
+        token: &str,
+        bind_addr: SocketAddr,
+        mode: LiveKitSubscribeMode,
+        extra_stun_urls: Vec<String>,
+        extra_turn_servers: Vec<conflux_media::TurnServerConfig>,
     ) -> CoreResult<Self> {
         let (lk_client, join_info, mut rx) =
             LiveKitClient::connect_with_options(ws_url, token, mode.auto_subscribe())
@@ -172,7 +188,7 @@ impl LiveKitSession {
         let label_version = Arc::new(AtomicU64::new(0));
         let cam_sid_bg = Arc::clone(&cam_track_sid);
         let sfu_mask_bg = Arc::clone(&sfu_subscribed_mask);
-        let sub_turn_servers: Vec<conflux_media::TurnServerConfig> = join_info
+        let mut sub_turn_servers: Vec<conflux_media::TurnServerConfig> = join_info
             .ice_servers
             .iter()
             .flat_map(|s| {
@@ -181,6 +197,19 @@ impl LiveKitSession {
                 })
             })
             .collect();
+        sub_turn_servers.extend(extra_turn_servers.iter().cloned());
+        let mut sub_stun_urls: Vec<String> = join_info
+            .ice_servers
+            .iter()
+            .flat_map(|s| s.urls.iter())
+            .filter(|u| {
+                let low = u.trim().to_ascii_lowercase();
+                low.starts_with("stun:") || low.starts_with("stuns:")
+            })
+            .cloned()
+            .collect();
+        sub_stun_urls.extend(extra_stun_urls.iter().cloned());
+        let sub_stun_servers = resolve_stun_urls(&sub_stun_urls).await;
         let local_sid_bg = join_info.local_sid.clone();
         let local_identity_bg = join_info.local_identity.clone();
         let signal_task = tokio::spawn(async move {
@@ -316,7 +345,7 @@ impl LiveKitSession {
                                 false,
                                 None,
                                 None,
-                                &[],
+                                &sub_stun_servers,
                                 &sub_turn_servers,
                                 e2ee_sub.clone(),
                             )
@@ -591,6 +620,8 @@ impl LiveKitSession {
             negotiated_simulcast_tx,
             sfu_subscribed_mask,
             e2ee,
+            extra_stun_urls,
+            extra_turn_servers,
             outbound_pump,
             last_publish_params: Arc::new(Mutex::new(None)),
             last_screen_params: Arc::new(Mutex::new(None)),
@@ -618,6 +649,54 @@ impl Drop for LiveKitSession {
             h.abort();
         }
     }
+}
+
+pub(super) async fn resolve_stun_urls(urls: &[String]) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for raw in urls {
+        let no_query = raw.split('?').next().unwrap_or(raw).trim();
+        let host_port = no_query
+            .trim_start_matches("stuns:")
+            .trim_start_matches("stun:")
+            .trim_start_matches("//");
+        if host_port.is_empty() {
+            continue;
+        }
+        let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+            if let Some((h, tail)) = rest.split_once(']') {
+                let p = tail
+                    .strip_prefix(':')
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(3478);
+                (h, p)
+            } else {
+                (host_port, 3478)
+            }
+        } else if host_port.matches(':').count() == 1 {
+            if let Some((h, p_str)) = host_port.rsplit_once(':')
+                && let Ok(p) = p_str.parse::<u16>()
+            {
+                (h, p)
+            } else {
+                (host_port, 3478)
+            }
+        } else {
+            (host_port, 3478)
+        };
+        if let Ok(Ok(addrs)) = tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        {
+            for a in addrs {
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn build_track_settings(

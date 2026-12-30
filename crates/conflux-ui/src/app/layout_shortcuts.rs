@@ -692,7 +692,8 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
         let pip_key = local_preview_frame.clone();
         let layout_btn_key = layout_btn.clone();
         let ui_tx_key = ctx.ui_tx.clone();
-        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+        key_ctrl.connect_key_pressed(move |_, key, keycode, mods| {
+            let hit = |b: &str| crate::shortcuts::matches_binding_with_keycode(b, key, keycode, mods);
             let shortcuts = media_key.borrow().settings.shortcuts.clone();
             let typing = window_key
                 .upgrade()
@@ -719,9 +720,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                     | gdk::Key::F11
                     | gdk::Key::F12
             );
-            if (!typing || has_mod || is_fn_key)
-                && matches_binding(&shortcuts.toggle_fullscreen, key, mods)
-            {
+            if (!typing || has_mod || is_fn_key) && hit(&shortcuts.toggle_fullscreen) {
                 if stack_key.visible_child_name().as_deref() == Some("meeting")
                     || fullscreen_check_key.is_active()
                 {
@@ -739,45 +738,43 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
             }
             // Skip unmodified character shortcuts while typing inside a chat or text entry
             if !typing || has_mod || is_fn_key {
-                if matches_binding(&shortcuts.toggle_mic, key, mods) {
+                if hit(&shortcuts.toggle_mic) {
                     if mic_btn_key.property::<bool>("visible") {
                         mic_btn_key.emit_clicked();
                     }
                     return glib::Propagation::Stop;
                 }
-                if matches_binding(&shortcuts.toggle_camera, key, mods) {
+                if hit(&shortcuts.toggle_camera) {
                     if cam_btn_key.property::<bool>("visible") {
                         cam_btn_key.emit_clicked();
                     }
                     return glib::Propagation::Stop;
                 }
-                if matches_binding(&shortcuts.toggle_screen_share, key, mods) {
+                if hit(&shortcuts.toggle_screen_share) {
                     if share_btn_key.property::<bool>("visible") {
                         share_btn_key.emit_clicked();
                     }
                     return glib::Propagation::Stop;
                 }
-                if matches_binding(&shortcuts.toggle_raise_hand, key, mods)
-                    && raise_hand_key.property::<bool>("visible")
-                {
+                if hit(&shortcuts.toggle_raise_hand) && raise_hand_key.property::<bool>("visible") {
                     raise_hand_key.emit_clicked();
                     return glib::Propagation::Stop;
                 }
-                if matches_binding(&shortcuts.toggle_chat, key, mods) {
+                if hit(&shortcuts.toggle_chat) {
                     if chat_btn_key.property::<bool>("visible") {
                         chat_btn_key.emit_clicked();
                     }
                     return glib::Propagation::Stop;
                 }
-                if matches_binding(&shortcuts.toggle_people, key, mods) {
+                if hit(&shortcuts.toggle_people) {
                     people_btn_key.emit_clicked();
                     return glib::Propagation::Stop;
                 }
-                if matches_binding(&shortcuts.leave_meeting, key, mods) {
+                if hit(&shortcuts.leave_meeting) {
                     leave_btn_key.emit_clicked();
                     return glib::Propagation::Stop;
                 }
-                if matches_binding("Ctrl+Shift+I", key, mods) {
+                if hit("Ctrl+Shift+I") {
                     diag_hud_chk_key.set_active(!diag_hud_chk_key.is_active());
                     return glib::Propagation::Stop;
                 }
@@ -787,7 +784,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 let zoom_delta: Option<Option<f64>> = match key {
                     gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => Some(Some(0.25)),
                     gdk::Key::minus | gdk::Key::KP_Subtract => Some(Some(-0.25)),
-                    gdk::Key::_0 | gdk::Key::KP_0 => Some(None),
+                    gdk::Key::_0 | gdk::Key::KP_0 | gdk::Key::agrave => Some(None),
                     _ => None,
                 };
                 if let Some(delta) = zoom_delta {

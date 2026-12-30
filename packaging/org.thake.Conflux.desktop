@@ -2,12 +2,12 @@
 Type=Application
 Name=Conflux
 GenericName=Video Conferencing Client
-Comment=Native multi-protocol video conferencing client (Skype for Business, BigBlueButton, LiveKit)
+Comment=Native multi-protocol video conferencing client (BigBlueButton, Jitsi Meet, MatrixRTC, LiveKit, Cisco Meeting Server, Skype for Business)
 Exec=conflux %u
 Icon=org.thake.Conflux
 Terminal=false
-Categories=Network;VideoConference;
-Keywords=conflux;meeting;conference;video;lync;sfb;bbb;bigbluebutton;livekit;
-MimeType=x-scheme-handler/lync15;x-scheme-handler/sfb;x-scheme-handler/livekit;
+Categories=Network;Chat;InstantMessaging;
+Keywords=conflux;meeting;conference;video;lync;sfb;bbb;bigbluebutton;livekit;jitsi;matrix;element;cms;cisco;
+MimeType=x-scheme-handler/lync15;x-scheme-handler/sfb;x-scheme-handler/livekit;x-scheme-handler/jitsi;x-scheme-handler/matrix;x-scheme-handler/cms;
 StartupNotify=true
 StartupWMClass=org.thake.Conflux

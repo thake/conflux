@@ -453,7 +453,14 @@ pub(super) fn encode_plain_address(addr: SocketAddr) -> Vec<u8> {
             out.extend_from_slice(&v4.ip().octets());
             out
         }
-        SocketAddr::V6(_) => Vec::new(),
+        SocketAddr::V6(v6) => {
+            let mut out = Vec::with_capacity(20);
+            out.push(0);
+            out.push(0x02);
+            out.extend_from_slice(&v6.port().to_be_bytes());
+            out.extend_from_slice(&v6.ip().octets());
+            out
+        }
     }
 }
 

@@ -81,12 +81,27 @@ pub fn build_ui(
         ),
     );
 
+    let (win_w, win_h) = crate::desktop_env::clamp_window_size_to_monitor(1180, 740, 760, 540);
     let window = ApplicationWindow::builder()
         .application(app)
         .title(tr("app.title"))
-        .default_width(1180)
-        .default_height(740)
+        .default_width(win_w)
+        .default_height(win_h)
         .build();
+    crate::video_paintable::bind_window_frame_clock(&window);
+
+    // Register desktop actions (`app.present` for notification click-to-focus, `app.open-url`
+    // for single-instance URI handler links clicked while Conflux is already open).
+    if app.lookup_action("present").is_none() {
+        let present_act = gtk4::gio::SimpleAction::new("present", None);
+        let win_p = window.downgrade();
+        present_act.connect_activate(move |_, _| {
+            if let Some(w) = win_p.upgrade() {
+                w.present();
+            }
+        });
+        app.add_action(&present_act);
+    }
 
     let header_bar = HeaderBar::new();
     header_bar.add_css_class("compact-header");
@@ -208,6 +223,59 @@ pub fn build_ui(
         let dlg_t = save_room.window.clone();
         let app_mode = Rc::clone(&active_appearance);
         let media_app_vis = Rc::downgrade(&media);
+        let stack_portal = stack.downgrade();
+        let main_w_p = main_w.downgrade();
+        let sw_p = sw_t.downgrade();
+        let dlg_p = dlg_t.downgrade();
+        let app_mode_p = Rc::clone(&active_appearance);
+        let media_p = Rc::downgrade(&media);
+        crate::desktop_env::start_portal_color_scheme_watcher(move |_| {
+            let Some(mw) = main_w_p.upgrade() else {
+                return;
+            };
+            let in_meeting = stack_portal
+                .upgrade()
+                .and_then(|s| s.visible_child_name())
+                .as_deref()
+                == Some("meeting");
+            let mut extra: Vec<gtk4::Window> = Vec::new();
+            if let Some(sw) = sw_p.upgrade() {
+                extra.push(sw);
+            }
+            if let Some(dlg) = dlg_p.upgrade() {
+                extra.push(dlg);
+            }
+            if let Some(m_rc) = media_p.upgrade() {
+                let m = m_rc.borrow();
+                if let Some(ref w) = m.popout_window {
+                    extra.push(w.clone());
+                }
+                if let Some(ref pw) = m.presenter_window {
+                    extra.push(pw.window().clone());
+                }
+            }
+            let mut wins: Vec<&gtk4::Window> = vec![&mw];
+            wins.extend(extra.iter());
+            apply_appearance(*app_mode_p.borrow(), in_meeting, &wins);
+        });
+        // Single-instance URI activation (`app.open-url`): populate Pre-Join URL entry & focus.
+        if app.lookup_action("open-url").is_none() {
+            let open_act = gtk4::gio::SimpleAction::new("open-url", Some(glib::VariantTy::STRING));
+            let url_entry_w = prejoin.url_entry.downgrade();
+            let win_u = window.downgrade();
+            open_act.connect_activate(move |_, param| {
+                if let Some(url) = param.and_then(|v| v.str())
+                    && !url.trim().is_empty()
+                    && let Some(entry) = url_entry_w.upgrade()
+                {
+                    entry.set_text(url.trim());
+                }
+                if let Some(w) = win_u.upgrade() {
+                    w.present();
+                }
+            });
+            app.add_action(&open_act);
+        }
         stack.connect_visible_child_name_notify(move |s| {
             let in_meeting = s.visible_child_name().as_deref() == Some("meeting");
             let mut extra: Vec<gtk4::Window> = Vec::new();

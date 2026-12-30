@@ -105,6 +105,8 @@ pub(crate) fn dispatch_notification(
         if !body.is_empty() {
             notif.set_body(Some(body));
         }
+        notif.set_icon(&gio::ThemedIcon::new("org.thake.Conflux"));
+        notif.set_default_action("app.present");
         app.send_notification(Some(notif_id), &notif);
     }
 }

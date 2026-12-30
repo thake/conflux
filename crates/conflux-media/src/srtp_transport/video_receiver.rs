@@ -66,10 +66,21 @@ impl SrtpVideoReceiver {
             Some(caps_for_key.to_value())
         });
         let depay = make("rtph264depay")?;
-        let built_dec = crate::hwaccel::build_video_decoder(
+        let built_dec = match crate::hwaccel::build_video_decoder(
             crate::hwaccel::VideoCodec::H264,
             crate::hwaccel::is_hw_accel_enabled(),
-        )?;
+        ) {
+            Ok(d) => d,
+            Err(hw_err) if crate::hwaccel::is_hw_accel_enabled() => {
+                tracing::warn!(
+                    error = %hw_err,
+                    "SrtpVideoReceiver HW H.264 decoder failed; falling back to CPU software decoder"
+                );
+                crate::hwaccel::build_video_decoder(crate::hwaccel::VideoCodec::H264, false)?
+            }
+            Err(e) => return Err(e),
+        };
+        crate::hwaccel::tune_software_video_decoder(&built_dec, false);
         let decoder_name = built_dec.element_name.clone();
         let is_hardware_decoder = built_dec.is_hardware;
         let dec_label = built_dec.display_label();

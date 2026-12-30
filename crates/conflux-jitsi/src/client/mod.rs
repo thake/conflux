@@ -211,6 +211,7 @@ struct SharedJitsiState {
     accepted_jingle_sid: Option<String>,
     pending_source_adds: Vec<JingleStanza>,
     stun_urls: Vec<String>,
+    turn_servers: Vec<(String, String, String)>,
     lobby_room_jid: Option<String>,
     lobby_real_jids: HashMap<String, String>,
     active_poll: Option<JitsiPoll>,
@@ -368,6 +369,11 @@ impl JitsiClient {
         self.shared.read().await.stun_urls.clone()
     }
 
+    /// Returns TURN `(url, username, password)` tuples discovered via XEP-0215 `extdisco:2`.
+    pub async fn turn_servers(&self) -> Vec<(String, String, String)> {
+        self.shared.read().await.turn_servers.clone()
+    }
+
     pub async fn active_poll(&self) -> Option<JitsiPoll> {
         self.shared.read().await.active_poll.clone()
     }
@@ -413,8 +419,12 @@ impl JitsiClient {
             let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
             ws_cfg.max_message_size = Some(4 * 1024 * 1024);
             ws_cfg.max_frame_size = Some(1024 * 1024);
-            let Ok((ws_stream, _)) =
-                tokio_tungstenite::connect_async_with_config(ws_req, Some(ws_cfg), false).await
+            let Ok((ws_stream, _)) = conflux_common::proxy::connect_ws_with_proxy(
+                ws_req,
+                Some(ws_cfg),
+                conflux_common::proxy::DEFAULT_CONNECT_TIMEOUT,
+            )
+            .await
             else {
                 tracing::warn!(ws_url = %safe_url, "Failed to connect Jitsi Colibri WebSocket");
                 return;
@@ -585,6 +595,73 @@ pub(super) fn check_self_muc_unavailable(root: roxmltree::Node<'_, '_>) -> Optio
             && matches!(n.attribute("code"), Some("307" | "301" | "321" | "322"))
     });
     kicked.then_some(SelfMucExit::Kicked)
+}
+
+async fn apply_extdisco_services(
+    root: roxmltree::Node<'_, '_>,
+    shared: &Arc<RwLock<SharedJitsiState>>,
+) {
+    let mut new_stuns = Vec::new();
+    let mut new_turns = Vec::new();
+    for node in root
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "service")
+    {
+        let stype = node.attribute("type").unwrap_or("");
+        let Some(host) = node.attribute("host").filter(|h| !h.trim().is_empty()) else {
+            continue;
+        };
+        let port = node.attribute("port").unwrap_or(match stype {
+            "turns" | "stuns" => "5349",
+            _ => "3478",
+        });
+        let host_fmt = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        let transport = node.attribute("transport").unwrap_or("");
+        match stype {
+            "stun" | "stuns" => {
+                let url = format!("{stype}:{host_fmt}:{port}");
+                if !new_stuns.contains(&url) {
+                    new_stuns.push(url);
+                }
+            }
+            "turn" | "turns" => {
+                let user = node.attribute("username").unwrap_or("");
+                let pass = node.attribute("password").unwrap_or("");
+                if !user.is_empty() && !pass.is_empty() {
+                    let suffix = if transport.eq_ignore_ascii_case("tcp") {
+                        "?transport=tcp"
+                    } else if transport.eq_ignore_ascii_case("udp") {
+                        "?transport=udp"
+                    } else {
+                        ""
+                    };
+                    new_turns.push((
+                        format!("{stype}:{host_fmt}:{port}{suffix}"),
+                        user.to_string(),
+                        pass.to_string(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !new_stuns.is_empty() || !new_turns.is_empty() {
+        let mut s = shared.write().await;
+        for u in new_stuns {
+            if !s.stun_urls.contains(&u) {
+                s.stun_urls.push(u);
+            }
+        }
+        for t in new_turns {
+            if !s.turn_servers.contains(&t) {
+                s.turn_servers.push(t);
+            }
+        }
+    }
 }
 
 pub(super) fn emit_self_muc_exit(

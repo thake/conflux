@@ -115,14 +115,45 @@ fn catalogs() -> &'static [HashMap<String, String>; 8] {
     })
 }
 
-/// Detects the preferred language from POSIX environment variables (`CONFLUX_LANG` -> `LC_ALL` -> `LC_MESSAGES` -> `LANG`).
+/// Detects the preferred language following POSIX & GNU gettext precedence:
+/// 1. `CONFLUX_LANG` explicit override
+/// 2. Effective POSIX locale (`LC_ALL` -> `LC_MESSAGES` -> `LANG`): if `C` or `POSIX`, return `En`
+/// 3. Colon-separated GNU `LANGUAGE` preference list (e.g. `de:fr:en` on KDE/Ubuntu/Debian)
+/// 4. Effective POSIX locale, falling back to `Language::En`.
 pub fn detect_system_language() -> Language {
-    for var in ["CONFLUX_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(var)
-            && let Some(lang) = Language::from_code(&val)
-        {
-            return lang;
+    let env_lossy = |key: &str| -> Option<String> {
+        let s = std::env::var_os(key)?.to_string_lossy().trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    if let Some(val) = env_lossy("CONFLUX_LANG")
+        && let Some(lang) = Language::from_code(&val)
+    {
+        return lang;
+    }
+    let posix_locale = env_lossy("LC_ALL")
+        .or_else(|| env_lossy("LC_MESSAGES"))
+        .or_else(|| env_lossy("LANG"));
+    if let Some(ref loc) = posix_locale {
+        let base = loc.split('.').next().unwrap_or(loc).trim();
+        if base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
+            return Language::En;
         }
+    }
+    if let Some(lang_list) = env_lossy("LANGUAGE") {
+        for entry in lang_list.split(':') {
+            let trimmed = entry.trim();
+            if trimmed.eq_ignore_ascii_case("C") || trimmed.eq_ignore_ascii_case("POSIX") {
+                return Language::En;
+            }
+            if let Some(lang) = Language::from_code(trimmed) {
+                return lang;
+            }
+        }
+    }
+    if let Some(ref loc) = posix_locale
+        && let Some(lang) = Language::from_code(loc)
+    {
+        return lang;
     }
     Language::En
 }

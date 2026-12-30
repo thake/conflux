@@ -49,13 +49,38 @@ impl LiveKitSession {
             .await
             .map_err(|e| CoreError::Media(e.to_string()))?;
 
+        let (hw_auto_codec, av1_ok, hw_multi_session) = tokio::task::spawn_blocking(|| {
+            let caps = conflux_media::probe_capabilities();
+            let hw_enc = caps
+                .h264_enc
+                .as_deref()
+                .or(caps.vp8_enc.as_deref())
+                .or(caps.vp9_enc.as_deref())
+                .or(caps.av1_enc.as_deref());
+            // V4L2-M2M ARM64 hardware encoders often cap at 1–2 concurrent sessions; keep CPU
+            // scaling for those while allowing full 3-layer simulcast on multi-session VA/NVENC/QSV.
+            let multi =
+                conflux_media::is_hw_accel_enabled() && hw_enc.is_some_and(|n| !n.contains("v4l2"));
+            (
+                conflux_media::preferred_auto_video_codec(),
+                conflux_media::has_av1_support(),
+                multi,
+            )
+        })
+        .await
+        .unwrap_or((conflux_media::VideoCodec::Vp8, false, false));
+
         let want_simulcast = video_source == LiveKitTrackSource::Camera
             && !conflux_media::is_simulcast_env_disabled();
         let lk_sim_layers: Vec<LiveKitSimulcastLayer> = if want_simulcast {
-            conflux_media::SimulcastLayerSpec::default_webcam_layers(
+            let base_layers = conflux_media::SimulcastLayerSpec::default_webcam_layers(
                 width.max(320) as i32,
                 height.max(240) as i32,
                 20,
+            );
+            conflux_media::SimulcastLayerSpec::adapt_for_host_hardware(
+                base_layers,
+                hw_multi_session,
             )
             .into_iter()
             .map(|s| LiveKitSimulcastLayer {
@@ -69,15 +94,6 @@ impl LiveKitSession {
             Vec::new()
         };
         let simulcast_rids: Vec<String> = lk_sim_layers.iter().map(|l| l.rid.clone()).collect();
-
-        let (hw_auto_codec, av1_ok) = tokio::task::spawn_blocking(|| {
-            (
-                conflux_media::preferred_auto_video_codec(),
-                conflux_media::has_av1_support(),
-            )
-        })
-        .await
-        .unwrap_or((conflux_media::VideoCodec::Vp8, false));
         let (sim_policy, sim_codec_name) = conflux_media::livekit_simulcast_codec_plan(
             conflux_media::effective_video_codec_policy_override(),
             hw_auto_codec,
@@ -99,7 +115,7 @@ impl LiveKitSession {
             .await
             .map_err(|e| CoreError::Media(e.to_string()))?;
 
-        let turn_servers: Vec<conflux_media::TurnServerConfig> = self
+        let mut turn_servers: Vec<conflux_media::TurnServerConfig> = self
             .join_info
             .ice_servers
             .iter()
@@ -109,6 +125,20 @@ impl LiveKitSession {
                 })
             })
             .collect();
+        turn_servers.extend(self.extra_turn_servers.iter().cloned());
+        let mut stun_urls: Vec<String> = self
+            .join_info
+            .ice_servers
+            .iter()
+            .flat_map(|s| s.urls.iter())
+            .filter(|u| {
+                let low = u.trim().to_ascii_lowercase();
+                low.starts_with("stun:") || low.starts_with("stuns:")
+            })
+            .cloned()
+            .collect();
+        stun_urls.extend(self.extra_stun_urls.iter().cloned());
+        let stun_servers = super::resolve_stun_urls(&stun_urls).await;
 
         let (mut peer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
             audio: true,
@@ -138,7 +168,7 @@ impl LiveKitSession {
             extended_vp8_descriptor: true,
             quality: Some(Arc::clone(&self.quality)),
             sfu_subscribed_mask: Some(Arc::clone(&self.sfu_subscribed_mask)),
-            stun_servers: Vec::new(),
+            stun_servers,
             turn_servers,
             data_channels: vec!["_reliable".to_string()],
             e2ee: self.e2ee.clone(),

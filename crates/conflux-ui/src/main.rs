@@ -42,8 +42,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    if args.iter().any(|a| a == "--no-hw-accel") {
+    let cli_no_hw = args.iter().any(|a| a == "--no-hw-accel");
+    if cli_no_hw {
         conflux_media::force_disable_hw_accel();
+    }
+    // Honor `--no-hw-accel` (and saved `hardware_acceleration = false`) for GTK4 GSK rendering
+    // too so older Intel/Nouveau/broken-Vulkan GPUs and VMs fall back cleanly to Cairo unless
+    // the user explicitly configured `GSK_RENDERER`.
+    if std::env::var_os("GSK_RENDERER").is_none()
+        && (cli_no_hw || !conflux_ui::saved_hardware_acceleration_enabled())
+    {
+        // SAFETY: Called once at process startup before spawning any worker threads or initializing GTK.
+        unsafe {
+            std::env::set_var("GSK_RENDERER", "cairo");
+        }
     }
 
     conflux_media::init()?;
@@ -53,11 +65,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = conflux_media::hwaccel::probe_capabilities();
     });
 
-    // Cap Tokio worker pool to 4 threads (sufficient for WebRTC/signaling async I/O without
-    // spawning 16+ idle worker threads across all logical CPUs on multi-core laptops).
+    // Scale Tokio worker threads to host CPU count (clamped 2..=6, overridable via
+    // `CONFLUX_TOKIO_WORKERS`) so 2-core laptops are not oversubscribed and 16+ core workstations
+    // don't spawn unnecessary idle async workers.
+    let default_workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 6))
+        .unwrap_or(2);
+    let worker_threads = std::env::var("CONFLUX_TOKIO_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(default_workers);
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(worker_threads)
             .enable_all()
             .build()?,
     );
@@ -136,17 +157,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let mut app_builder = Application::builder().application_id("org.thake.Conflux");
-    if self_test
+    let is_test_mode = self_test
         || media_e2e_test
         || bbb_e2e_test
         || memory_safety_test
         || ux_regression_test
-        || snapshot_dir.is_some()
-    {
+        || snapshot_dir.is_some();
+    let mut app_builder = Application::builder().application_id("org.thake.Conflux");
+    if is_test_mode {
         app_builder = app_builder.flags(gtk4::gio::ApplicationFlags::NON_UNIQUE);
+    } else {
+        app_builder = app_builder.flags(gtk4::gio::ApplicationFlags::HANDLES_COMMAND_LINE);
     }
     let gtk_app = app_builder.build();
+
+    if !is_test_mode {
+        let rt_for_cl = Arc::clone(&rt_for_activate);
+        gtk_app.connect_command_line(move |application, cmdline| {
+            let cli_args: Vec<String> = cmdline
+                .arguments()
+                .into_iter()
+                .skip(1)
+                .filter_map(|os| os.into_string().ok())
+                .collect();
+            let mut url_arg: Option<String> = None;
+            let mut after_dd = false;
+            for a in &cli_args {
+                if after_dd {
+                    url_arg = Some(a.clone());
+                    break;
+                }
+                if a == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !a.starts_with('-') {
+                    url_arg = Some(a.clone());
+                    break;
+                }
+            }
+            if let Some(win) = application.active_window() {
+                if let Some(url) = url_arg {
+                    application.activate_action("open-url", Some(&url.to_variant()));
+                }
+                win.present();
+            } else {
+                conflux_ui::app::build_ui(
+                    application,
+                    Arc::clone(&rt_for_cl),
+                    url_arg,
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                );
+            }
+            0
+        });
+    }
 
     gtk_app.connect_activate(move |application| {
         #[cfg(any(debug_assertions, feature = "test-harness"))]
@@ -177,8 +246,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     });
 
-    // Pass empty args to GTK since we handle the optional meeting URL ourselves
-    gtk_app.run_with_args::<&str>(&[]);
+    if is_test_mode {
+        gtk_app.run_with_args::<&str>(&[]);
+    } else {
+        // Forward CLI args through GTK single-instance command-line handling so clicking
+        // `sfb://`, `lync15://`, `livekit://`, `jitsi://`, `matrix://`, or `cms://` links
+        // while Conflux is already open routes the URL to the active window!
+        gtk_app.run();
+    }
     drop(gtk_app);
     // Bound Tokio blocking-pool shutdown so a slow PipeWire/GStreamer teardown on window close
     // can never leave the process hanging after the main window exits.

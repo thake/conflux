@@ -294,7 +294,18 @@ impl UserSettings {
                 return;
             }
         };
-        let tmp_path = path.with_extension("json.tmp");
+        let tmp_name = format!(
+            ".settings.{}.{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_path = path
+            .parent()
+            .map(|p| p.join(&tmp_name))
+            .unwrap_or_else(|| path.with_extension("json.tmp"));
         #[cfg(unix)]
         let write_res = (|| -> std::io::Result<()> {
             use std::io::Write;

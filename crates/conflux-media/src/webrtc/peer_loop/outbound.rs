@@ -663,7 +663,7 @@ pub(super) fn detect_secondary_screen_video_mid(
 }
 
 pub(super) async fn send_transmit_pkt(
-    socket: &UdpSocket,
+    sockets: &super::sockets::WebRtcSockets,
     turn_relay: Option<&TurnAllocation>,
     dead_turn_relayed_addr: Option<SocketAddr>,
     local_addr: SocketAddr,
@@ -677,7 +677,7 @@ pub(super) async fn send_transmit_pkt(
     } else if dead_turn_relayed_addr == Some(t.source) {
         // TURN TCP/TLS allocation died; drop packets sourced from its stale relayed address
         // rather than sending them out via the local UDP host socket.
-    } else if let Err(e) = socket.send_to(&t.contents, t.destination).await
+    } else if let Err(e) = sockets.send_to(t.source, t.destination, &t.contents).await
         && !*send_err_logged
     {
         *send_err_logged = true;

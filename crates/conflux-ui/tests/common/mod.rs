@@ -145,7 +145,10 @@ impl HeadlessDisplay {
                 c
             }
         };
-        cmd.env("XDG_CONFIG_HOME", &self.temp_config_dir);
+        cmd.env("XDG_CONFIG_HOME", self.temp_config_dir.join("config"));
+        cmd.env("XDG_CACHE_HOME", self.temp_config_dir.join("cache"));
+        cmd.env("XDG_DATA_HOME", self.temp_config_dir.join("data"));
+        cmd.env("XDG_STATE_HOME", self.temp_config_dir.join("state"));
         if std::env::var_os("CONFLUX_LANG").is_none() {
             cmd.env("CONFLUX_LANG", "en");
         }
@@ -184,18 +187,44 @@ impl Drop for HeadlessDisplay {
     }
 }
 
-pub fn find_dbus_run_session() -> Option<&'static str> {
-    ["/usr/bin/dbus-run-session", "dbus-run-session"]
-        .into_iter()
-        .find(|&bin| Path::new(bin).exists() || command_exists(bin))
+/// Pure-Rust PATH search (no `which` subprocess, works on minimal Arch/Alpine/NixOS/Fedora).
+pub fn find_in_path(name: &str) -> Option<PathBuf> {
+    let candidate = Path::new(name);
+    if candidate.is_absolute() && is_executable_file(candidate) {
+        return Some(candidate.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let full = dir.join(name);
+        if is_executable_file(&full) {
+            return Some(full);
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub fn find_dbus_run_session() -> Option<String> {
+    find_in_path("dbus-run-session").map(|p| p.to_string_lossy().into_owned())
 }
 
 pub fn command_exists(name: &str) -> bool {
-    Command::new("which")
-        .arg(name)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    find_in_path(name).is_some()
 }

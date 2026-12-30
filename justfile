@@ -2,7 +2,9 @@
 # Equivalent targets are also provided in `Makefile`.
 
 set export
-CARGO_BUILD_JOBS := env_var_or_default("CARGO_BUILD_JOBS", "6")
+CARGO_BUILD_JOBS := env_var_or_default("CARGO_BUILD_JOBS", "2")
+TARGET_DIR := env_var_or_default("CARGO_TARGET_DIR", "target")
+BINDIR := env_var_or_default("BINDIR", env_var("HOME") + "/.local/bin")
 
 default:
     @just --list
@@ -77,33 +79,33 @@ test-all: check
 verify-live proto="bbb4":
     ./docker/verify-live.sh {{proto}}
 
-# Build optimized local binaries (`release-fast`, no ThinLTO) and atomically install to ~/.local/bin
+# Build optimized local binaries (`release-fast`, no ThinLTO) and atomically install to BINDIR
 install:
     cargo build --profile release-fast -p conflux-ui -p conflux-cli
-    mkdir -p ~/.local/bin
-    cp target/release-fast/conflux ~/.local/bin/conflux.new
-    mv -f ~/.local/bin/conflux.new ~/.local/bin/conflux
-    cp target/release-fast/conflux-cli ~/.local/bin/conflux-cli.new
-    mv -f ~/.local/bin/conflux-cli.new ~/.local/bin/conflux-cli
-    ls -lh ~/.local/bin/conflux ~/.local/bin/conflux-cli
+    mkdir -p "{{BINDIR}}"
+    cp "{{TARGET_DIR}}/release-fast/conflux" "{{BINDIR}}/conflux.new"
+    mv -f "{{BINDIR}}/conflux.new" "{{BINDIR}}/conflux"
+    cp "{{TARGET_DIR}}/release-fast/conflux-cli" "{{BINDIR}}/conflux-cli.new"
+    mv -f "{{BINDIR}}/conflux-cli.new" "{{BINDIR}}/conflux-cli"
+    ls -lh "{{BINDIR}}/conflux" "{{BINDIR}}/conflux-cli"
 
 # Fast UI-only optimized local install (`release-fast`)
 install-ui:
     cargo build --profile release-fast -p conflux-ui
-    mkdir -p ~/.local/bin
-    cp target/release-fast/conflux ~/.local/bin/conflux.new
-    mv -f ~/.local/bin/conflux.new ~/.local/bin/conflux
-    ls -lh ~/.local/bin/conflux
+    mkdir -p "{{BINDIR}}"
+    cp "{{TARGET_DIR}}/release-fast/conflux" "{{BINDIR}}/conflux.new"
+    mv -f "{{BINDIR}}/conflux.new" "{{BINDIR}}/conflux"
+    ls -lh "{{BINDIR}}/conflux"
 
 # Full ThinLTO release build & atomic install
 install-release:
     cargo build --release -p conflux-ui -p conflux-cli
-    mkdir -p ~/.local/bin
-    cp target/release/conflux ~/.local/bin/conflux.new
-    mv -f ~/.local/bin/conflux.new ~/.local/bin/conflux
-    cp target/release/conflux-cli ~/.local/bin/conflux-cli.new
-    mv -f ~/.local/bin/conflux-cli.new ~/.local/bin/conflux-cli
-    ls -lh ~/.local/bin/conflux ~/.local/bin/conflux-cli
+    mkdir -p "{{BINDIR}}"
+    cp "{{TARGET_DIR}}/release/conflux" "{{BINDIR}}/conflux.new"
+    mv -f "{{BINDIR}}/conflux.new" "{{BINDIR}}/conflux"
+    cp "{{TARGET_DIR}}/release/conflux-cli" "{{BINDIR}}/conflux-cli.new"
+    mv -f "{{BINDIR}}/conflux-cli.new" "{{BINDIR}}/conflux-cli"
+    ls -lh "{{BINDIR}}/conflux" "{{BINDIR}}/conflux-cli"
 
 # Scan repository files for forbidden local-recorder symbols, accidental secrets, and optional external blocklist
 privacy-scan:

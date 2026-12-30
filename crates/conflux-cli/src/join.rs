@@ -164,31 +164,28 @@ pub(crate) async fn run_join(
                         if let (Some(remote_key), Some(r_ufrag), Some(r_pwd)) =
                             (parsed.remote_srtp_key, parsed.ice_ufrag, parsed.ice_pwd)
                         {
-                            // Pick three distinct free ephemeral local UDP ports simultaneously
-                            // so audio, video RTP, and video RTCP udpsrc never collide.
-                            let _a_sock = std::net::UdpSocket::bind("127.0.0.1:0").ok();
-                            let _v_sock = std::net::UdpSocket::bind("127.0.0.1:0").ok();
-                            let _vrtcp_sock = std::net::UdpSocket::bind("127.0.0.1:0").ok();
-                            let gst_rx_port = _a_sock
-                                .as_ref()
-                                .and_then(|s| s.local_addr().ok())
-                                .map(|a| a.port())
-                                .unwrap_or(54320);
-                            let prealloc_v_rx_port = _v_sock
-                                .as_ref()
-                                .and_then(|s| s.local_addr().ok())
-                                .map(|a| a.port())
-                                .unwrap_or(54322);
-                            let prealloc_vrtcp_rx_port = _vrtcp_sock
-                                .as_ref()
-                                .and_then(|s| s.local_addr().ok())
-                                .map(|a| a.port())
-                                .unwrap_or(54324);
+                            // Allocate three distinct ephemeral local UDP ports cleanly (no hardcoded fallbacks).
+                            let alloc_port = || -> Option<(std::net::UdpSocket, u16)> {
+                                let s = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+                                let p = s.local_addr().ok()?.port();
+                                Some((s, p))
+                            };
+                            let (
+                                Some((_a_sock, gst_rx_port)),
+                                Some((_v_sock, prealloc_v_rx_port)),
+                                Some((_vrtcp_sock, prealloc_vrtcp_rx_port)),
+                            ) = (alloc_port(), alloc_port(), alloc_port())
+                            else {
+                                eprintln!("[av]    Failed to bind ephemeral local UDP ports");
+                                continue;
+                            };
                             drop(_a_sock);
                             drop(_v_sock);
                             drop(_vrtcp_sock);
-                            let gst_rx_addr: SocketAddr =
-                                format!("127.0.0.1:{gst_rx_port}").parse().unwrap();
+                            let gst_rx_addr = SocketAddr::new(
+                                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                                gst_rx_port,
+                            );
 
                             // 0. Preferred: libnice OC2007R2 ICE + Pseudo-TLS TCP 443 / UDP 3478 Edge relay!
                             if let Some(mut nice) = nice_ev.lock().await.take() {
@@ -529,16 +526,23 @@ pub(crate) async fn run_join(
 
                             // 1. Fallback: pure-Rust [MS-TURN] TCP 443 Edge relay tunnel!
                             // TCP-allocated relay MUST connect to the remote MCU's `tcp-pass` candidate!
-                            let tcp_target_str = tcp_pass
+                            let remote_tcp_addr = tcp_pass
                                 .as_ref()
-                                .map(|(h, p)| format!("{h}:{p}"))
-                                .unwrap_or_else(|| {
-                                    format!("{}:{}", parsed.remote_ip, parsed.remote_port)
+                                .and_then(|(h, p)| {
+                                    h.parse::<std::net::IpAddr>()
+                                        .ok()
+                                        .map(|ip| SocketAddr::new(ip, *p))
+                                })
+                                .or_else(|| {
+                                    parsed
+                                        .remote_ip
+                                        .parse::<std::net::IpAddr>()
+                                        .ok()
+                                        .map(|ip| SocketAddr::new(ip, parsed.remote_port))
                                 });
-                            if let (Some(alloc), Ok(remote_peer)) = (
-                                turn_ev.lock().await.take(),
-                                tcp_target_str.parse::<SocketAddr>(),
-                            ) {
+                            if let (Some(alloc), Some(remote_peer)) =
+                                (turn_ev.lock().await.take(), remote_tcp_addr)
+                            {
                                 println!(
                                     "[av]    Activating [MS-TURN] TCP 443 tunnel ({} -> {remote_peer})...",
                                     alloc.relayed_addr
@@ -609,9 +613,8 @@ pub(crate) async fn run_join(
 
                             // 2. Fallback: ICE-TCP `tcp-pass` or direct UDP
                             let bridge_res = if let Some((tcp_ip, tcp_port)) = tcp_pass {
-                                if let Ok(tcp_peer) =
-                                    format!("{tcp_ip}:{tcp_port}").parse::<SocketAddr>()
-                                {
+                                if let Ok(ip) = tcp_ip.parse::<std::net::IpAddr>() {
+                                    let tcp_peer = SocketAddr::new(ip, tcp_port);
                                     println!("[av]    Trying ICE-TCP tcp-pass relay {tcp_peer}...");
                                     spawn_ice_tcp_srtp_bridge(
                                         tcp_peer,
@@ -639,11 +642,11 @@ pub(crate) async fn run_join(
                                     println!(
                                         "[av]    ICE-TCP unavailable ({tcp_err}), falling back to UDP..."
                                     );
-                                    if let (Ok(remote_peer), Some(udp_sock)) = (
-                                        format!("{}:{}", parsed.remote_ip, parsed.remote_port)
-                                            .parse::<SocketAddr>(),
+                                    if let (Ok(ip), Some(udp_sock)) = (
+                                        parsed.remote_ip.parse::<std::net::IpAddr>(),
                                         udp_ev.lock().await.take(),
                                     ) {
+                                        let remote_peer = SocketAddr::new(ip, parsed.remote_port);
                                         spawn_ice_srtp_bridge(
                                             udp_sock,
                                             remote_peer,

@@ -853,6 +853,7 @@ name = "conflux-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "conflux-common",
  "conflux-core",
  "conflux-media",
  "conflux-sfb",
@@ -889,6 +890,10 @@ dependencies = [
 name = "conflux-common"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
  "url",
 ]
 
@@ -987,7 +992,9 @@ dependencies = [
  "async-trait",
  "bytemuck",
  "bytes",
+ "conflux-common",
  "deep-filter-rt",
+ "directories",
  "futures-util",
  "gstreamer",
  "gstreamer-app",
@@ -1003,6 +1010,7 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "sha1 0.10.7",
  "str0m",
@@ -1014,7 +1022,7 @@ dependencies = [
  "tract-onnx",
  "tract-wgpu",
  "uuid",
- "webpki-roots",
+ "webpki-roots 1.0.12",
  "wgpu",
  "zeroize",
 ]
@@ -1032,6 +1040,7 @@ dependencies = [
  "hmac 0.12.1",
  "jiff",
  "md-5 0.10.6",
+ "pkg-config",
  "rand 0.9.5",
  "regex",
  "reqwest 0.12.28",
@@ -1083,6 +1092,7 @@ dependencies = [
  "gtk4",
  "jiff",
  "linkify",
+ "pangocairo",
  "serde",
  "serde_json",
  "tokio",
@@ -2694,7 +2704,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -3251,7 +3261,6 @@ dependencies = [
  "ironrdp-svc",
  "ironrdp-tokio",
  "rand 0.9.5",
- "rayon",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -4245,6 +4254,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "pangocairo"
+version = "0.20.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "58890dc451db9964ac2d8874f903a4370a4b3932aa5281ff0c8d9810937ad84f"
+dependencies = [
+ "cairo-rs",
+ "glib",
+ "libc",
+ "pango",
+ "pangocairo-sys",
+]
+
+[[package]]
+name = "pangocairo-sys"
+version = "0.20.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9952903f88aa93e2927e7bca2d1ebae64fc26545a9280b4ce6bddeda26b5c42"
+dependencies = [
+ "cairo-sys-rs",
+ "glib-sys",
+ "libc",
+ "pango-sys",
+ "system-deps",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5070,7 +5105,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "webpki-roots",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -6086,6 +6121,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tungstenite 0.26.2",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -6813,6 +6849,15 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "0.26.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+dependencies = [
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

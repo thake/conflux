@@ -67,9 +67,13 @@ impl JitsiClient {
         let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
         ws_cfg.max_message_size = Some(4 * 1024 * 1024);
         ws_cfg.max_frame_size = Some(1024 * 1024);
-        let (ws_stream, _) = tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false)
-            .await
-            .map_err(|e| JitsiError::WebSocket(format!("connect {safe_ws}: {e}")))?;
+        let (ws_stream, _) = conflux_common::proxy::connect_ws_with_proxy(
+            req,
+            Some(ws_cfg),
+            conflux_common::proxy::DEFAULT_CONNECT_TIMEOUT,
+        )
+        .await
+        .map_err(|e| JitsiError::WebSocket(format!("connect {safe_ws}: {e}")))?;
 
         info!(ws = %safe_ws, room = %room_jid, nick = %local_nick, "Connected to Jitsi XMPP WebSocket");
 
@@ -212,6 +216,11 @@ impl JitsiClient {
                                         }
                                     }
                                     bound = true;
+                                    let extdisco_iq = format!(
+                                        "<iq id='extdisco-1' to='{}' type='get' xmlns='jabber:client'><services xmlns='urn:xmpp:extdisco:2'/></iq>",
+                                        xml_escape_attr(&domain)
+                                    );
+                                    let _ = ws_tx_bg.send(extdisco_iq).await;
                                     // Send Jicofo conference allocation IQ first (matching lib-jitsi-meet);
                                     // MUC presence is sent once Jicofo replies `<iq id='conf-1' type='result'>`.
                                     let rjid = shared.read().await.room_jid.clone();
@@ -225,6 +234,10 @@ impl JitsiClient {
                                     continue;
                                 }
 
+                                if iq_type == "result" && iq_id == "extdisco-1" {
+                                    apply_extdisco_services(root, &shared).await;
+                                    continue;
+                                }
                                 // 1a. Jicofo confirmed conference allocation -> join XEP-0045 MUC now
                                 if iq_type == "result" && iq_id == "conf-1" && !joined_muc {
                                     let (rjid, dname, lnick, room_pw, am, vm, hr) = {

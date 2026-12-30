@@ -3,11 +3,22 @@ set -euo pipefail
 
 APP_ID="org.thake.Conflux"
 BIN_NAME="conflux"
-BIN_DIR="${HOME}/.local/bin"
-APPS_DIR="${HOME}/.local/share/applications"
-ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
+BIN_DIR="${BIN_DIR:-${HOME}/.local/bin}"
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+APPS_DIR="${DATA_HOME}/applications"
+ICON_DIR="${DATA_HOME}/icons/hicolor/scalable/apps"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+
+SCHEMES=(
+    "x-scheme-handler/lync15"
+    "x-scheme-handler/sfb"
+    "x-scheme-handler/livekit"
+    "x-scheme-handler/jitsi"
+    "x-scheme-handler/matrix"
+    "x-scheme-handler/cms"
+)
 
 if [[ "${1:-}" == "--uninstall" ]]; then
     rm -f "${BIN_DIR}/${BIN_NAME}" \
@@ -22,25 +33,39 @@ echo "Building release binary (${BIN_NAME})..."
 cargo build --release -p conflux-ui --manifest-path "${REPO_ROOT}/Cargo.toml"
 
 mkdir -p "${BIN_DIR}" "${APPS_DIR}" "${ICON_DIR}"
-install -m 755 "${REPO_ROOT}/target/release/${BIN_NAME}" "${BIN_DIR}/${BIN_NAME}"
+install -m 755 "${TARGET_DIR}/release/${BIN_NAME}" "${BIN_DIR}/${BIN_NAME}"
 install -m 644 "${SCRIPT_DIR}/${APP_ID}.svg" "${ICON_DIR}/${APP_ID}.svg"
-sed "s|^Exec=${BIN_NAME} %u|Exec=${BIN_DIR}/${BIN_NAME} %u|" \
-    "${SCRIPT_DIR}/${APP_ID}.desktop" > "${APPS_DIR}/${APP_ID}.desktop"
+
+# Safely rewrite Exec= without fragile sed delimiter interpolation (handles spaces, &, | in paths).
+BIN_PATH="${BIN_DIR}/${BIN_NAME}"
+ESCAPED_BIN_PATH="${BIN_PATH//\\/\\\\}"
+ESCAPED_BIN_PATH="${ESCAPED_BIN_PATH//\"/\\\"}"
+ESCAPED_BIN_PATH="${ESCAPED_BIN_PATH//\$/\\\$}"
+ESCAPED_BIN_PATH="${ESCAPED_BIN_PATH//\`/\\\`}"
+{
+    while IFS= read -r line; do
+        if [[ "${line}" == "Exec=${BIN_NAME} %u" ]]; then
+            printf 'Exec="%s" %%u\n' "${ESCAPED_BIN_PATH}"
+        else
+            printf '%s\n' "${line}"
+        fi
+    done < "${SCRIPT_DIR}/${APP_ID}.desktop"
+} > "${APPS_DIR}/${APP_ID}.desktop"
 
 if command -v xdg-mime >/dev/null 2>&1; then
-    xdg-mime default "${APP_ID}.desktop" x-scheme-handler/lync15
-    xdg-mime default "${APP_ID}.desktop" x-scheme-handler/sfb
-    xdg-mime default "${APP_ID}.desktop" x-scheme-handler/livekit
+    for scheme in "${SCHEMES[@]}"; do
+        xdg-mime default "${APP_ID}.desktop" "${scheme}"
+    done
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "${APPS_DIR}" || true
 fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-    gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" 2>/dev/null || true
+    gtk-update-icon-cache -f -t "${DATA_HOME}/icons/hicolor" 2>/dev/null || true
 fi
 
 echo "Installed ${APP_ID}:"
 echo "  Binary:  ${BIN_DIR}/${BIN_NAME}"
 echo "  Desktop: ${APPS_DIR}/${APP_ID}.desktop"
 echo "  Icon:    ${ICON_DIR}/${APP_ID}.svg"
-echo "  Handlers registered: lync15://, sfb://, and livekit://"
+echo "  Handlers registered: lync15://, sfb://, livekit://, jitsi://, matrix://, and cms://"

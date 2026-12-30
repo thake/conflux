@@ -224,17 +224,63 @@ pub fn encode_xor_address(addr: SocketAddr) -> Vec<u8> {
             out.extend_from_slice(&xip.to_be_bytes());
             out
         }
-        SocketAddr::V6(_) => Vec::new(),
+        SocketAddr::V6(v6) => encode_xor_address_v6(v6, STUN_MAGIC_COOKIE, &[0u8; 12]),
+    }
+}
+
+pub fn encode_xor_address_v6(
+    v6: std::net::SocketAddrV6,
+    xor_cookie: u32,
+    txn_id: &[u8; 12],
+) -> Vec<u8> {
+    let xport = v6.port() ^ ((xor_cookie >> 16) as u16);
+    let mut mask = [0u8; 16];
+    mask[0..4].copy_from_slice(&xor_cookie.to_be_bytes());
+    mask[4..16].copy_from_slice(txn_id);
+    let mut out = Vec::with_capacity(20);
+    out.push(0);
+    out.push(0x02);
+    out.extend_from_slice(&xport.to_be_bytes());
+    let octets = v6.ip().octets();
+    for i in 0..16 {
+        out.push(octets[i] ^ mask[i]);
+    }
+    out
+}
+
+pub fn decode_xor_address_with_cookie_and_tid(
+    val: &[u8],
+    xor_cookie: u32,
+    txn_id: &[u8; 12],
+) -> Option<SocketAddr> {
+    if val.len() < 8 {
+        return None;
+    }
+    let xport = u16::from_be_bytes([val[2], val[3]]) ^ ((xor_cookie >> 16) as u16);
+    match val[1] {
+        0x01 => {
+            let xip = u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ xor_cookie;
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(xip)), xport))
+        }
+        0x02 if val.len() >= 20 => {
+            let mut mask = [0u8; 16];
+            mask[0..4].copy_from_slice(&xor_cookie.to_be_bytes());
+            mask[4..16].copy_from_slice(txn_id);
+            let mut ip_bytes = [0u8; 16];
+            for i in 0..16 {
+                ip_bytes[i] = val[4 + i] ^ mask[i];
+            }
+            Some(SocketAddr::new(
+                IpAddr::V6(std::net::Ipv6Addr::from(ip_bytes)),
+                xport,
+            ))
+        }
+        _ => None,
     }
 }
 
 pub fn decode_xor_address_with_cookie(val: &[u8], xor_cookie: u32) -> Option<SocketAddr> {
-    if val.len() < 8 || val[1] != 0x01 {
-        return None;
-    }
-    let xport = u16::from_be_bytes([val[2], val[3]]) ^ ((xor_cookie >> 16) as u16);
-    let xip = u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ xor_cookie;
-    Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(xip)), xport))
+    decode_xor_address_with_cookie_and_tid(val, xor_cookie, &[0u8; 12])
 }
 
 pub fn decode_xor_address(val: &[u8]) -> Option<SocketAddr> {
@@ -242,10 +288,23 @@ pub fn decode_xor_address(val: &[u8]) -> Option<SocketAddr> {
 }
 
 pub fn decode_plain_address(val: &[u8]) -> Option<SocketAddr> {
-    if val.len() < 8 || val[1] != 0x01 {
+    if val.len() < 8 {
         return None;
     }
     let port = u16::from_be_bytes([val[2], val[3]]);
-    let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
-    Some(SocketAddr::new(IpAddr::V4(ip), port))
+    match val[1] {
+        0x01 => {
+            let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
+            Some(SocketAddr::new(IpAddr::V4(ip), port))
+        }
+        0x02 if val.len() >= 20 => {
+            let mut ip_bytes = [0u8; 16];
+            ip_bytes.copy_from_slice(&val[4..20]);
+            Some(SocketAddr::new(
+                IpAddr::V6(std::net::Ipv6Addr::from(ip_bytes)),
+                port,
+            ))
+        }
+        _ => None,
+    }
 }

@@ -171,6 +171,29 @@ impl SrtpVideoSender {
         with_preview: bool,
         ssrc_override: Option<u32>,
     ) -> Result<Self> {
+        Self::new_pipewire_node_with_preview_and_size(
+            fd,
+            node_id,
+            cfg,
+            payload_type,
+            with_preview,
+            ssrc_override,
+            1920,
+            1080,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_pipewire_node_with_preview_and_size(
+        fd: i32,
+        node_id: u32,
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        with_preview: bool,
+        ssrc_override: Option<u32>,
+        width: i32,
+        height: i32,
+    ) -> Result<Self> {
         let src = gst::ElementFactory::make("pipewiresrc")
             .property("fd", fd)
             .property("path", node_id.to_string())
@@ -186,8 +209,8 @@ impl SrtpVideoSender {
             false,
             None,
             ssrc_override,
-            1920,
-            1080,
+            width.clamp(320, 1920),
+            height.clamp(240, 1080),
             15,
             1_800_000,
         )
@@ -304,12 +327,27 @@ impl SrtpVideoSender {
         } else {
             None
         };
-        let built_enc = crate::hwaccel::build_video_encoder(
+        let built_enc = match crate::hwaccel::build_video_encoder(
             crate::hwaccel::VideoCodec::H264,
             initial_bitrate_bps,
             fps.max(15),
             crate::hwaccel::is_hw_accel_enabled(),
-        )?;
+        ) {
+            Ok(enc) => enc,
+            Err(hw_err) if crate::hwaccel::is_hw_accel_enabled() => {
+                tracing::warn!(
+                    error = %hw_err,
+                    "SrtpVideoSender HW H.264 encoder failed; falling back to CPU software encoder"
+                );
+                crate::hwaccel::build_video_encoder(
+                    crate::hwaccel::VideoCodec::H264,
+                    initial_bitrate_bps,
+                    fps.max(15),
+                    false,
+                )?
+            }
+            Err(e) => return Err(e),
+        };
         let encoder_name = built_enc.element_name.clone();
         let is_hardware_encoder = built_enc.is_hardware;
         let enc = built_enc.element.clone();

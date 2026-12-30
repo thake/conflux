@@ -12,6 +12,7 @@ use gtk4::gdk::prelude::GdkCairoContextExt;
 use gtk4::gdk_pixbuf;
 use gtk4::gdk_pixbuf::prelude::PixbufLoaderExt;
 use gtk4::glib;
+use gtk4::prelude::*;
 use std::cell::RefCell;
 
 struct CachedSlidePixbuf {
@@ -120,9 +121,16 @@ fn decode_slide_pixbuf(bytes: &[u8], target_w: i32, target_h: i32) -> Option<gdk
 }
 
 pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Option<gdk::Texture> {
-    let w = 1280i32;
-    let h = 720i32;
-    let header_h = 46i32;
+    let display_scale = gdk::Display::default()
+        .and_then(|d| d.monitors().item(0))
+        .and_then(|o| o.downcast::<gdk::Monitor>().ok())
+        .map(|m| crate::desktop_env::monitor_fractional_scale(&m).clamp(1.0, 2.0))
+        .unwrap_or(1.0);
+    // Keep 1280x720 logical coordinates while rendering up to 1920x1080 on HiDPI displays.
+    let render_scale: f64 = if display_scale > 1.25 { 1.5 } else { 1.0 };
+    let w = (1280.0 * render_scale).round() as i32;
+    let h = (720.0 * render_scale).round() as i32;
+    let header_h = (46.0 * render_scale).round() as i32;
     let content_h = h - header_h;
     let stride = cairo::Format::ARgb32.stride_for_width(w as u32).ok()? as usize;
     let buf = vec![0u8; stride * (h as usize)];
@@ -186,18 +194,21 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
         let _ = cr.fill();
 
         cr.set_source_rgb(0.95, 0.97, 1.0);
-        cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-        cr.set_font_size(18.0);
         let header = format!(
             "{}  ·  Slide {} / {}",
             slide.presentation_name, slide.page_num, slide.total_pages
         );
-        let tx = cr
-            .text_extents(&header)
-            .map(|ext| ((w as f64 - ext.width()) * 0.5).max(160.0))
-            .unwrap_or(180.0);
-        cr.move_to(tx, 29.0);
-        let _ = cr.show_text(&header);
+        // Use PangoCairo for full Unicode / CJK / RTL / Emoji shaping & fontconfig fallback.
+        let header_layout = pangocairo::functions::create_layout(&cr);
+        let mut header_font = gtk4::pango::FontDescription::from_string("Sans Bold");
+        header_font.set_absolute_size(18.0 * render_scale * f64::from(gtk4::pango::SCALE));
+        header_layout.set_font_description(Some(&header_font));
+        header_layout.set_text(&header);
+        let (lw, lh) = header_layout.pixel_size();
+        let tx = ((w as f64 - f64::from(lw)) * 0.5).max(16.0 * render_scale);
+        let ty = ((header_h as f64 - f64::from(lh)) * 0.5).max(4.0);
+        cr.move_to(tx, ty);
+        pangocairo::functions::show_layout(&cr, &header_layout);
 
         for shape in &slide.annotations {
             if !shape.color.r.is_finite()
@@ -284,13 +295,16 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
                     if !x.is_finite() || !y.is_finite() {
                         continue;
                     }
-                    cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-                    cr.set_font_size(24.0);
+                    let layout = pangocairo::functions::create_layout(&cr);
+                    let mut font = gtk4::pango::FontDescription::from_string("Sans Bold");
+                    font.set_absolute_size(24.0 * render_scale * f64::from(gtk4::pango::SCALE));
+                    layout.set_font_description(Some(&font));
+                    layout.set_text(text);
                     cr.move_to(
                         area_x + x.clamp(-2.0, 3.0) * area_w,
-                        area_y + y.clamp(-2.0, 3.0) * area_h + 22.0,
+                        area_y + y.clamp(-2.0, 3.0) * area_h,
                     );
-                    let _ = cr.show_text(text);
+                    pangocairo::functions::show_layout(&cr, &layout);
                 }
             }
         }

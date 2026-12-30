@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-conflux-common.workspace = true
+conflux-common = { workspace = true, features = ["net-proxy"] }
 tokio.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -29,6 +29,9 @@ ctr = "0.9"
 data-url = "0.3"
 zeroize.workspace = true
 subtle.workspace = true
+
+[build-dependencies]
+pkg-config = "0.3"
 
 [lints]
 workspace = true

@@ -1,4 +1,4 @@
-use super::slot_book::{IDLE_VIDEO_TTL, MAX_VIDEO_DECODER_TILES, RemoteVideoSlotBook};
+use super::slot_book::{IDLE_VIDEO_TTL, RemoteVideoSlotBook, max_video_decoder_tiles};
 use super::*;
 use conflux_media::webrtc::{WebRtcInboundPayload, WebRtcMediaKind};
 
@@ -664,7 +664,7 @@ pub(super) fn handle_webrtc_media_ready(
                                 continue;
                             }
                             if owned.video_tiles.len() + starting_video_mids.len()
-                                >= MAX_VIDEO_DECODER_TILES
+                                >= max_video_decoder_tiles()
                             {
                                 if let Some(mid_ev) = RemoteVideoSlotBook::choose_eviction_candidate(
                                     owned

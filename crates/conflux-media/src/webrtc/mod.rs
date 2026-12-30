@@ -12,7 +12,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -520,7 +520,7 @@ pub enum WebRtcMediaKind {
 
 pub struct WebRtcPeer {
     rtc: Rtc,
-    socket: UdpSocket,
+    sockets: sockets::WebRtcSockets,
     local_addr: SocketAddr,
     turn_relay: Option<TurnAllocation>,
     pending_offer: Option<SdpPendingOffer>,
@@ -872,6 +872,7 @@ impl Drop for WebRtcHandle {
 mod codec_plan;
 mod peer;
 mod peer_loop;
+mod sockets;
 mod synthetic;
 #[cfg(test)]
 mod tests;

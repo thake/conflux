@@ -395,9 +395,15 @@ impl MeetingView {
                     if total_w <= 400 {
                         return;
                     }
-                    let max_w = (total_w * 33 / 100).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
-                    let target_w = desired_w.get().clamp(MIN_SIDEBAR_WIDTH, max_w);
-                    let target_pos = (total_w - target_w).max(320);
+                    let min_sb = if total_w < 800 {
+                        220
+                    } else {
+                        MIN_SIDEBAR_WIDTH
+                    };
+                    let min_stage = if total_w < 800 { 240 } else { 320 };
+                    let max_w = (total_w * 38 / 100).clamp(min_sb, MAX_SIDEBAR_WIDTH);
+                    let target_w = desired_w.get().clamp(min_sb, max_w);
+                    let target_pos = (total_w - target_w).max(min_stage);
                     applying.set(true);
                     p.set_position(target_pos);
                     applying.set(false);

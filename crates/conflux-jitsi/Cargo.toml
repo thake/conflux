@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-conflux-common.workspace = true
+conflux-common = { workspace = true, features = ["ws-proxy"] }
 tokio.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -18,7 +18,7 @@ tracing.workspace = true
 uuid.workspace = true
 jiff.workspace = true
 roxmltree = "0.20"
-tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite.workspace = true
 futures-util = "0.3"
 
 [dev-dependencies]

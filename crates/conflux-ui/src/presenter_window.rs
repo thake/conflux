@@ -44,10 +44,11 @@ impl PresenterWindow {
         main_share_btn: Button,
         on_open_chat: impl Fn() + 'static,
     ) -> Rc<Self> {
+        let (pw_w, pw_h) = crate::desktop_env::clamp_window_size_to_monitor(268, 628, 240, 420);
         let window = Window::builder()
             .title(tr("presenter.window_title"))
-            .default_width(268)
-            .default_height(628)
+            .default_width(pw_w)
+            .default_height(pw_h)
             .resizable(true)
             .hide_on_close(true)
             .css_classes(["presenter-window"])
@@ -105,11 +106,24 @@ impl PresenterWindow {
                 }
             });
         }
+        let close_on_left = gtk4::Settings::default()
+            .and_then(|s| s.gtk_decoration_layout())
+            .is_some_and(|layout| {
+                layout
+                    .split(':')
+                    .next()
+                    .is_some_and(|left| left.contains("close"))
+            });
+        if close_on_left {
+            title_bar.append(&close_btn);
+        }
         title_bar.append(&live_dot);
         title_bar.append(&title_lbl);
         title_bar.append(&full_window_btn);
         title_bar.append(&mode_btn);
-        title_bar.append(&close_btn);
+        if !close_on_left {
+            title_bar.append(&close_btn);
+        }
 
         let title_handle = WindowHandle::builder()
             .child(&title_bar)

@@ -109,36 +109,35 @@ impl SharedGpuContext {
     }
 
     fn init() -> Result<Self, String> {
-        // 1. Probe Vulkan adapter first to reject CPU software renderers (e.g. llvmpipe in CI).
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::VULKAN;
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| format!("no Vulkan adapter: {e}"))?;
-
-        let info = adapter.get_info();
+        // 1. Initialize tract-wgpu's unified GPU context first so probe and runtime share the
+        //    EXACT same adapter (eliminating hybrid iGPU/dGPU adapter mismatch). Reject software
+        //    CPU adapters (e.g. llvmpipe in headless CI) where CPU fallback is faster.
+        let tract_ctx = tract_wgpu::try_wgpu_context()
+            .map_err(|e| format!("tract-wgpu context init failed: {e}"))?;
+        let probe_backend = |backends: wgpu::Backends| {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = backends;
+            let instance = wgpu::Instance::new(desc);
+            pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            }))
+            .ok()
+            .map(|a| a.get_info())
+        };
+        let info = probe_backend(wgpu::Backends::VULKAN)
+            .or_else(|| probe_backend(wgpu::Backends::GL))
+            .ok_or_else(|| "no GPU compute adapter (Vulkan or GLES)".to_string())?;
         if info.device_type == wgpu::DeviceType::Cpu {
             return Err(format!(
-                "refusing software Vulkan adapter '{}' (CPU fallback is faster)",
+                "refusing software GPU adapter '{}' (CPU fallback is faster)",
                 info.name
             ));
         }
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
-        drop(adapter);
-        drop(instance);
 
-        // 2. Share tract-wgpu's single Vulkan Device & Queue so model input ingest, neural-net
-        //    inference, and blur/compositing all execute in one unified VRAM address space!
-        //    (Note: TRACT_WGPU_LAUNCH_TAPE is intentionally left at default false on native Linux
-        //    because TapedRunnable::copy_outputs() performs per-output buffer copies + queue flushes
-        //    that slow down 6-output RVM by ~7 ms/frame.)
-        let tract_ctx = tract_wgpu::try_wgpu_context()
-            .map_err(|e| format!("tract-wgpu context init failed: {e}"))?;
         let device = tract_ctx.device().clone();
         let queue = tract_ctx.queue().clone();
 
@@ -890,17 +889,32 @@ impl GpuEffectEngine {
             });
             mrx
         });
-        let _ = self.ctx.device.poll(wgpu::PollType::wait_indefinitely());
-        let ok = rx.recv().ok().and_then(Result::ok).is_some();
+        let poll_res = self.ctx.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_millis(500)),
+        });
+        let ok = poll_res.is_ok()
+            && rx
+                .recv_timeout(std::time::Duration::from_millis(500))
+                .ok()
+                .and_then(Result::ok)
+                .is_some();
         let mut copied_ok = false;
         if ok && let Ok(mapped) = slice.get_mapped_range() {
             out_frame[..out_bytes].copy_from_slice(&mapped);
             copied_ok = true;
+        } else if !ok {
+            warn!("GPU effects readback timed out or device lost; falling back to CPU frame");
         }
         target_readback.unmap();
 
         if let (Some(mout), Some(mrx)) = (mask_out.as_mut(), mask_rx) {
-            if mrx.recv().ok().and_then(Result::ok).is_some()
+            if ok
+                && mrx
+                    .recv_timeout(std::time::Duration::from_millis(200))
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some()
                 && let Ok(mapped) = bufs
                     .mask_readback_buf
                     .slice(..frame_bytes as u64)

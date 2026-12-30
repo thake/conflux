@@ -284,7 +284,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 .set(Some((sc_session_gen, sc_webrtc_gen)));
             let tx = tx.clone();
             rt.spawn(async move {
-                let res = request_wayland_screencast()
+                let res = conflux_media::request_wayland_screencast_with_parent(None)
                     .await
                     .map_err(|e| e.to_string());
                 let _ = tx

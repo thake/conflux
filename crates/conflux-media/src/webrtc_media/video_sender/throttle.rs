@@ -26,11 +26,21 @@ const USAGE_EMA_ALPHA: f64 = 0.20;
 /// Neutral midpoint EMA value at startup and immediately after stepping up/down.
 const USAGE_EMA_NEUTRAL: f64 = 0.40;
 
-/// Software encoder (`vp8enc`/`vp9enc`/`x264enc`) overuse/underuse duty-cycle thresholds.
-/// Keeping multi-threaded software `vp8enc` <= 55% duty cycle leaves >= 45% idle headroom between
-/// frames for the desktop compositor, input responsiveness, and CPU boost clocks.
-const SW_OVERUSE_THRESHOLD: f64 = 0.55;
-const SW_UNDERUSE_THRESHOLD: f64 = 0.28;
+/// Software encoder (`vp8enc`/`vp9enc`/`x264enc`) overuse/underuse duty-cycle thresholds scaled
+/// to host CPU core count: stricter on 2–4 core laptops so audio DSP/compositor keep headroom,
+/// slightly more relaxed on 12+ core workstations where 4 encoder threads are a smaller share.
+fn sw_overuse_thresholds() -> (f64, f64) {
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    let over = match cpus {
+        0..=2 => 0.45,
+        3..=4 => 0.50,
+        5..=11 => 0.55,
+        _ => 0.65,
+    };
+    (over, over * 0.50)
+}
 
 /// Hardware encoder (`vah264enc`/`vavp9enc`) thresholds — GPU silicon does not starve CPU cores.
 const HW_OVERUSE_THRESHOLD: f64 = 0.85;
@@ -248,7 +258,7 @@ impl ThrottleInner {
             let (over_thresh, under_thresh) = if self.is_hardware {
                 (HW_OVERUSE_THRESHOLD, HW_UNDERUSE_THRESHOLD)
             } else {
-                (SW_OVERUSE_THRESHOLD, SW_UNDERUSE_THRESHOLD)
+                sw_overuse_thresholds()
             };
             let since_step = now.saturating_duration_since(self.last_step_at);
 

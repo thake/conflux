@@ -39,6 +39,8 @@ pub struct ScreenCastSession {
     pub position: Option<(i32, i32)>,
     /// Unscaled monitor/window logical size `(w, h)` reported by `xdg-desktop-portal` when available.
     pub portal_size: Option<(i32, i32)>,
+    /// `true` when capturing via Linux X11 `ximagesrc` fallback instead of Wayland PipeWire portal.
+    pub is_x11: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -110,6 +112,7 @@ impl ScreenCastSession {
                 is_monitor,
                 position,
                 portal_size: Some((i32::from(width), i32::from(height))),
+                is_x11: false,
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -122,6 +125,7 @@ impl ScreenCastSession {
                 is_monitor,
                 position,
                 portal_size: Some((i32::from(width), i32::from(height))),
+                is_x11: false,
             })
         }
     }
@@ -149,22 +153,71 @@ pub fn compute_share_dimensions(source: Option<(i32, i32)>) -> (u16, u16) {
 /// - **macOS / Windows:** Returns a native 1280x720 desktop capture handle for `avfvideosrc` / `d3d11screencapturesrc`.
 #[cfg(target_os = "linux")]
 pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
-    let proxy = Screencast::new()
-        .await
-        .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
+    request_wayland_screencast_with_parent(None).await
+}
 
-    let session = proxy
-        .create_session(Default::default())
-        .await
-        .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
+/// Opens a Linux ScreenCast session via `xdg-desktop-portal` (attaching to `parent_window_id`
+/// when supplied, e.g. `"wayland:<handle>"` or `"x11:<xid>"` for modal focus on KDE/wlroots),
+/// dynamically intersecting portal-advertised `available_source_types()` and
+/// `available_cursor_modes()`, and falling back to X11 `ximagesrc` on X11 sessions where
+/// `org.freedesktop.portal.ScreenCast` is unavailable.
+#[cfg(target_os = "linux")]
+pub async fn request_wayland_screencast_with_parent(
+    parent_window_id: Option<String>,
+) -> Result<ScreenCastSession> {
+    let proxy = match Screencast::new().await {
+        Ok(p) => p,
+        Err(portal_err) => {
+            if let Some(x11_sess) = try_x11_screencast_fallback(&portal_err.to_string()) {
+                return Ok(x11_sess);
+            }
+            return Err(MediaError::ScreenCast(portal_err.to_string()));
+        }
+    };
+
+    let session = match proxy.create_session(Default::default()).await {
+        Ok(s) => s,
+        Err(portal_err) => {
+            if let Some(x11_sess) = try_x11_screencast_fallback(&portal_err.to_string()) {
+                return Ok(x11_sess);
+            }
+            return Err(MediaError::ScreenCast(portal_err.to_string()));
+        }
+    };
+
+    let desired_sources = SourceType::MONITOR | SourceType::WINDOW;
+    let sources = match proxy.available_source_types().await {
+        Ok(avail) if !(avail & desired_sources).is_empty() => avail & desired_sources,
+        Ok(avail) if !avail.is_empty() => avail,
+        _ => SourceType::MONITOR,
+    };
+    let cursor_mode = match proxy.available_cursor_modes().await {
+        Ok(avail) if avail.contains(CursorMode::EMBEDDED) => CursorMode::EMBEDDED,
+        Ok(avail) if avail.contains(CursorMode::METADATA) => CursorMode::METADATA,
+        Ok(avail) if avail.contains(CursorMode::HIDDEN) => CursorMode::HIDDEN,
+        _ => CursorMode::EMBEDDED,
+    };
+    let parent_ident: Option<ashpd::WindowIdentifier> = parent_window_id.as_deref().and_then(|s| {
+        if let Some(hex) = s.strip_prefix("x11:") {
+            let xid = std::os::raw::c_ulong::from_str_radix(hex.trim_start_matches("0x"), 16)
+                .ok()
+                .or_else(|| hex.parse::<std::os::raw::c_ulong>().ok())?;
+            Some(ashpd::WindowIdentifier::from_xid(xid))
+        } else if let Some(handle) = s.strip_prefix("wayland:") {
+            (!handle.is_empty())
+                .then(|| ashpd::WindowIdentifier::from_xdg_foreign_exported(handle.to_string()))
+        } else {
+            None
+        }
+    });
 
     let acquire = async {
         proxy
             .select_sources(
                 &session,
                 SelectSourcesOptions::default()
-                    .set_cursor_mode(CursorMode::EMBEDDED)
-                    .set_sources(SourceType::MONITOR | SourceType::WINDOW)
+                    .set_cursor_mode(cursor_mode)
+                    .set_sources(sources)
                     .set_multiple(false)
                     .set_persist_mode(PersistMode::DoNot),
             )
@@ -172,7 +225,7 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
             .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
 
         let response = proxy
-            .start(&session, None, Default::default())
+            .start(&session, parent_ident.as_ref(), Default::default())
             .await
             .map_err(|e| MediaError::ScreenCast(e.to_string()))?
             .response()
@@ -269,6 +322,40 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
         is_monitor,
         position,
         portal_size,
+        is_x11: false,
+    })
+}
+
+/// Fallback screen capture for X11 desktops/WMs (XFCE, MATE, Cinnamon, i3, LXQt) that do not run
+/// `xdg-desktop-portal` + PipeWire ScreenCast.
+#[cfg(target_os = "linux")]
+fn try_x11_screencast_fallback(portal_err: &str) -> Option<ScreenCastSession> {
+    let is_x11 = std::env::var("XDG_SESSION_TYPE")
+        .ok()
+        .is_some_and(|s| s.eq_ignore_ascii_case("x11"))
+        || (std::env::var("WAYLAND_DISPLAY").is_err() && std::env::var("DISPLAY").is_ok());
+    if !is_x11 || gstreamer::ElementFactory::find("ximagesrc").is_none() {
+        return None;
+    }
+    let file = std::fs::File::open("/dev/null").ok()?;
+    let (width, height) = compute_share_dimensions(None);
+    warn!(
+        portal_err,
+        width,
+        height,
+        "xdg-desktop-portal ScreenCast unavailable on X11; falling back to GStreamer ximagesrc"
+    );
+    Some(ScreenCastSession {
+        pipewire_fd: Arc::new(OwnedFd::from(file)),
+        portal_stop_tx: None,
+        portal_closed_rx: None,
+        node_id: 0,
+        width,
+        height,
+        is_monitor: true,
+        position: None,
+        portal_size: Some((i32::from(width), i32::from(height))),
+        is_x11: true,
     })
 }
 

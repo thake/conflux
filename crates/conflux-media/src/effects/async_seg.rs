@@ -723,6 +723,8 @@ pub(super) struct AsyncSegmenter {
     used_gpu: bool,
     cached_gpu_spec: Option<(SegmentationQuality, GpuInputSpec)>,
     next_frame_id: u64,
+    last_submit_at: Option<Instant>,
+    frame_interval_ms_ema: f64,
     cpu_worker: Option<CpuAsyncSegmenter>,
 }
 
@@ -733,8 +735,26 @@ impl AsyncSegmenter {
             used_gpu: false,
             cached_gpu_spec: None,
             next_frame_id: 0,
+            last_submit_at: None,
+            frame_interval_ms_ema: 33.3,
             cpu_worker: None,
         }
+    }
+
+    fn adaptive_deadline(&mut self, base_deadline: Duration) -> Duration {
+        let now = Instant::now();
+        if let Some(prev) = self.last_submit_at.replace(now) {
+            let dt_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+            if (10.0..=250.0).contains(&dt_ms) {
+                self.frame_interval_ms_ema = self.frame_interval_ms_ema * 0.8 + dt_ms * 0.2;
+            }
+        }
+        // Adapt deadline to actual camera FPS (e.g. 15–20 fps webcams get up to 45 ms instead of
+        // prematurely reusing stale masks at a hardcoded 30 fps 20 ms cutoff).
+        let dyn_ms = (self.frame_interval_ms_ema * 0.65)
+            .clamp(12.0, 45.0)
+            .round() as u64;
+        Duration::from_millis(dyn_ms.max(base_deadline.as_millis() as u64).min(45))
     }
 
     /// Resolves `(effective_quality, mask_w, mask_h, is_nchw, is_f16)` on the GPU actor thread
@@ -794,6 +814,7 @@ impl AsyncSegmenter {
     ) -> Option<(Arc<GpuInferenceOutput>, bool)> {
         self.used_gpu = true;
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
+        let eff_deadline = self.adaptive_deadline(deadline);
         GpuSegActor::get().submit_and_wait(
             self.session_id,
             self.next_frame_id,
@@ -801,7 +822,7 @@ impl AsyncSegmenter {
             src_tensor,
             quality,
             need_decontam_fg,
-            deadline,
+            eff_deadline,
         )
     }
 
@@ -817,6 +838,7 @@ impl AsyncSegmenter {
         deadline: Duration,
     ) -> Option<(Arc<CpuSegResult>, bool)> {
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
+        let eff_deadline = self.adaptive_deadline(deadline);
         let worker = self.cpu_worker.get_or_insert_with(CpuAsyncSegmenter::spawn);
         worker.submit_and_wait(
             self.next_frame_id,
@@ -825,7 +847,7 @@ impl AsyncSegmenter {
             height,
             quality,
             need_decontam_fg,
-            deadline,
+            eff_deadline,
         )
     }
 }

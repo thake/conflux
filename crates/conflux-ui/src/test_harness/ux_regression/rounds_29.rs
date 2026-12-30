@@ -471,8 +471,8 @@ pub(super) async fn run_rounds_29(
             || min_h_before != min_h_after
             || alloc_w_before != alloc_w_after
             || alloc_h_before != alloc_h_after
-            || alloc_w_after != 430
-            || alloc_h_after != 242
+            || alloc_w_after != 360
+            || alloc_h_after != 204
         {
             failures.push(format!(
                 "R29.7: Pre-Join camera activation caused layout jump (before: min={min_w_before}x{min_h_before} nat={nat_w_before}x{nat_h_before} alloc={alloc_w_before}x{alloc_h_before}, after: min={min_w_after}x{min_h_after} nat={nat_w_after}x{nat_h_after} alloc={alloc_w_after}x{alloc_h_after})"

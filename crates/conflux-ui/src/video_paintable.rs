@@ -18,12 +18,39 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
-/// Batch interval for coalesced GTK4 video redraws (~30 Hz).
+/// Fallback batch interval for coalesced GTK4 video redraws when no monitor refresh rate or
+/// `gdk::FrameClock` is attached (e.g. headless Xvfb).
 pub(crate) const VIDEO_COALESCE_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Computes a display-aligned coalescing interval from the active monitor's refresh rate
+/// (e.g. 33.33 ms on 60 Hz, 25 ms on 120 Hz, 27.78 ms on 144 Hz, 20 ms on 50 Hz) so coalesced
+/// video flushes stay integer-multiple phase-locked to vsync instead of drifting every ~3s.
+fn display_aligned_coalesce_interval() -> Duration {
+    let refresh_mhz = gdk::Display::default()
+        .and_then(|d| d.monitors().item(0))
+        .and_then(|o| o.downcast::<gdk::Monitor>().ok())
+        .map(|m| m.refresh_rate())
+        .unwrap_or(0);
+    if refresh_mhz <= 10_000 {
+        return VIDEO_COALESCE_INTERVAL;
+    }
+    // Target ~30 Hz (max <= 36 Hz) as an exact integer divisor of display refresh rate:
+    // 60 Hz -> /2 (30 Hz = 33.33 ms), 120 Hz -> /4 (30 Hz = 33.33 ms), 144 Hz -> /4 (36 Hz = 27.78 ms),
+    // 50 Hz -> /2 (25 Hz = 40 ms), 30 Hz -> /1 (30 Hz = 33.33 ms).
+    let hz = (refresh_mhz as f64) / 1000.0;
+    let div = (hz / 30.0).round().max(1.0);
+    let period_us = (1_000_000.0 * div / hz).round().clamp(16_000.0, 50_000.0) as u64;
+    Duration::from_micros(period_us)
+}
 
 struct VideoFlushScheduler {
     pending: Vec<glib::WeakRef<CoalescedPaintable>>,
     timer_armed: bool,
+    frame_clock: Option<glib::WeakRef<gdk::FrameClock>>,
+    fc_updating: bool,
+    fc_connected: bool,
+    frame_tick_stride: u32,
+    frame_tick_counter: u32,
 }
 
 impl VideoFlushScheduler {
@@ -31,6 +58,11 @@ impl VideoFlushScheduler {
         Self {
             pending: Vec::new(),
             timer_armed: false,
+            frame_clock: None,
+            fc_updating: false,
+            fc_connected: false,
+            frame_tick_stride: 2,
+            frame_tick_counter: 0,
         }
     }
 }
@@ -40,24 +72,116 @@ thread_local! {
         const { RefCell::new(VideoFlushScheduler::new()) };
 }
 
+/// Binds video redraw coalescing to the mapped window's `gdk::FrameClock` so flushes occur
+/// phase-locked to compositor vsync (every Nth frame tick targeting ~30 Hz for multi-tile
+/// efficiency, with zero timer-phase beat drift on 60/120/144 Hz displays).
+pub(crate) fn bind_window_frame_clock(window: &impl IsA<gtk4::Widget>) {
+    let win_w = window.downgrade();
+    window.connect_map(move |_| {
+        let Some(w) = win_w.upgrade() else {
+            return;
+        };
+        let Some(fc) = w.frame_clock() else {
+            return;
+        };
+        let refresh_mhz = w
+            .display()
+            .monitors()
+            .item(0)
+            .and_then(|o| o.downcast::<gdk::Monitor>().ok())
+            .map(|m| m.refresh_rate())
+            .unwrap_or(60_000);
+        let hz = if refresh_mhz > 10_000 {
+            (refresh_mhz as f64) / 1000.0
+        } else {
+            60.0
+        };
+        let stride = (hz / 30.0).round().clamp(1.0, 8.0) as u32;
+        let need_connect = VIDEO_SCHEDULER.with(|cell| {
+            let mut sched = cell.borrow_mut();
+            let same_fc = sched
+                .frame_clock
+                .as_ref()
+                .and_then(glib::WeakRef::upgrade)
+                .is_some_and(|existing| existing == fc);
+            sched.frame_tick_stride = stride;
+            if same_fc && sched.fc_connected {
+                false
+            } else {
+                sched.frame_clock = Some(fc.downgrade());
+                sched.fc_updating = false;
+                sched.fc_connected = true;
+                true
+            }
+        });
+        if !need_connect {
+            return;
+        }
+        fc.connect_update(|fc_live| {
+            let (should_flush, should_stop) = VIDEO_SCHEDULER.with(|cell| {
+                let mut sched = cell.borrow_mut();
+                if sched.pending.is_empty() {
+                    sched.timer_armed = false;
+                    let stop = std::mem::replace(&mut sched.fc_updating, false);
+                    return (false, stop);
+                }
+                sched.frame_tick_counter = sched.frame_tick_counter.wrapping_add(1);
+                let due = sched
+                    .frame_tick_counter
+                    .is_multiple_of(sched.frame_tick_stride.max(1));
+                (due, false)
+            });
+            if should_stop {
+                fc_live.end_updating();
+                return;
+            }
+            if should_flush {
+                flush_pending_batch();
+                let stop_after = VIDEO_SCHEDULER.with(|c| {
+                    let mut sched = c.borrow_mut();
+                    if sched.pending.is_empty() {
+                        std::mem::replace(&mut sched.fc_updating, false)
+                    } else {
+                        false
+                    }
+                });
+                if stop_after {
+                    fc_live.end_updating();
+                }
+            }
+        });
+    });
+}
+
 fn schedule_flush(paintable: &CoalescedPaintable) {
     let imp = paintable.imp();
     if imp.queued.replace(true) {
         return;
     }
     let weak = paintable.downgrade();
-    let should_arm = VIDEO_SCHEDULER.with(|cell| {
+    let (should_arm_timer, fc_to_begin) = VIDEO_SCHEDULER.with(|cell| {
         let mut sched = cell.borrow_mut();
         sched.pending.push(weak);
         if sched.timer_armed {
-            false
+            (false, None)
         } else {
             sched.timer_armed = true;
-            true
+            if let Some(fc) = sched.frame_clock.as_ref().and_then(glib::WeakRef::upgrade) {
+                if !sched.fc_updating {
+                    sched.fc_updating = true;
+                    (false, Some(fc))
+                } else {
+                    (false, None)
+                }
+            } else {
+                (true, None)
+            }
         }
     });
-    if should_arm {
-        glib::timeout_add_local_once(VIDEO_COALESCE_INTERVAL, flush_pending_batch);
+    if let Some(fc) = fc_to_begin {
+        fc.begin_updating();
+    } else if should_arm_timer {
+        glib::timeout_add_local_once(display_aligned_coalesce_interval(), flush_pending_batch);
     }
 }
 

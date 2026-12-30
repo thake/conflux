@@ -2,8 +2,11 @@ use super::*;
 
 pub(super) const H264_HW_ENCODERS: &[&str] = &[
     "vah264enc",
+    "nvautogpuh264enc",
+    "nvcudah264enc",
     "nvh264enc",
     "vaapih264enc",
+    "nvv4l2h264enc",
     "v4l2h264enc",
     "vtenc_h264_hw",
     "vtenc_h264",
@@ -13,9 +16,11 @@ pub(super) const H264_HW_ENCODERS: &[&str] = &[
 
 pub(super) const H264_HW_DECODERS: &[&str] = &[
     "vah264dec",
+    "nvautogpuh264dec",
     "nvh264dec",
     "nvh264sldec",
     "vaapih264dec",
+    "nvv4l2decoder",
     "v4l2h264dec",
     "vtdec_hw",
     "vtdec",
@@ -23,7 +28,7 @@ pub(super) const H264_HW_DECODERS: &[&str] = &[
     "qsvh264dec",
 ];
 
-pub(super) const VP8_HW_ENCODERS: &[&str] = &["vavp8enc", "vaapivp8enc", "nvvp8enc"];
+pub(super) const VP8_HW_ENCODERS: &[&str] = &["vavp8enc", "vaapivp8enc"];
 pub(super) const VP8_HW_DECODERS: &[&str] = &[
     "vavp8dec",
     "nvvp8dec",
@@ -33,7 +38,7 @@ pub(super) const VP8_HW_DECODERS: &[&str] = &[
     "d3d11vp8dec",
 ];
 
-pub(super) const VP9_HW_ENCODERS: &[&str] = &["vavp9enc", "vaapivp9enc", "qsvvp9enc", "nvvp9enc"];
+pub(super) const VP9_HW_ENCODERS: &[&str] = &["vavp9enc", "vaapivp9enc", "qsvvp9enc"];
 pub(super) const VP9_HW_DECODERS: &[&str] = &[
     "vavp9dec",
     "nvvp9dec",
@@ -44,9 +49,21 @@ pub(super) const VP9_HW_DECODERS: &[&str] = &[
     "qsvvp9dec",
 ];
 
-pub(super) const AV1_HW_ENCODERS: &[&str] =
-    &["vaav1enc", "nvav1enc", "qsvav1enc", "vtenc_av1", "mfav1enc"];
-pub(super) const AV1_HW_DECODERS: &[&str] = &["vaav1dec", "nvav1dec", "d3d11av1dec", "qsvav1dec"];
+pub(super) const AV1_HW_ENCODERS: &[&str] = &[
+    "vaav1enc",
+    "nvcudaav1enc",
+    "nvav1enc",
+    "qsvav1enc",
+    "vtenc_av1",
+    "mfav1enc",
+];
+pub(super) const AV1_HW_DECODERS: &[&str] = &[
+    "vaav1dec",
+    "nvautogpuav1dec",
+    "nvav1dec",
+    "d3d11av1dec",
+    "qsvav1dec",
+];
 
 pub(super) fn run_live_hardware_probe() -> HwAccelCapabilities {
     let mut caps = HwAccelCapabilities::default();
@@ -215,10 +232,13 @@ pub(super) fn probe_encoder_element(name: &str, codec: VideoCodec) -> bool {
     };
 
     let out_cf = if codec == VideoCodec::H264 {
-        let h264_caps = gst::Caps::builder("video/x-h264")
-            .field("profile", "constrained-baseline")
-            .field("stream-format", "byte-stream")
-            .build();
+        let mut h264_caps_b =
+            gst::Caps::builder("video/x-h264").field("stream-format", "byte-stream");
+        // V4L2-M2M ARM64 drivers often expose `baseline`/`main` rather than `constrained-baseline`.
+        if !name.contains("v4l2") {
+            h264_caps_b = h264_caps_b.field("profile", "constrained-baseline");
+        }
+        let h264_caps = h264_caps_b.build();
         gst::ElementFactory::make("capsfilter")
             .property("caps", &h264_caps)
             .build()

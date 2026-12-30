@@ -33,6 +33,9 @@ pub(super) async fn sync_once_inner(
     let resp = http
         .get(&url)
         .bearer_auth(&token)
+        .timeout(std::time::Duration::from_millis(
+            timeout_ms.saturating_add(15_000),
+        ))
         .send()
         .await?
         .error_for_status()?;

@@ -456,15 +456,15 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                             _ => (u32::from(sc.width), u32::from(sc.height)),
                         };
                         let (enc_w, enc_h) = screencast::scale_screenshare_dimensions(raw_w, raw_h);
-                        (
+                        let src = if sc.is_x11 {
+                            VideoSource::X11Screen
+                        } else {
                             VideoSource::PipeWireNode {
                                 fd: sc.raw_fd(),
                                 node_id: sc.node_id,
-                            },
-                            enc_w,
-                            enc_h,
-                            Some(sc.owned_fd()),
-                        )
+                            }
+                        };
+                        (src, enc_w, enc_h, Some(sc.owned_fd()))
                     })
                 };
                 if let Some((src, sw, sh, owned_fd)) = restart_src {

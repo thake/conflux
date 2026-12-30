@@ -8,10 +8,7 @@ COMPOSE_FILE="$SCRIPT_DIR/jitsi/docker-compose.yml"
 JITSI_PORT="${JITSI_PORT:-8444}"
 
 if [[ -z "${JITSI_ICE_IP:-}" ]]; then
-    JITSI_ICE_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
-    if [[ -z "$JITSI_ICE_IP" ]]; then
-        JITSI_ICE_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-    fi
+    JITSI_ICE_IP="$(ip -o -4 addr show scope global 2>/dev/null | awk '$2 !~ /^(docker|br-|virbr|veth|lo)/ {split($4,a,"/"); print a[1]; exit}' || true)"
     JITSI_ICE_IP="${JITSI_ICE_IP:-127.0.0.1}"
 fi
 export JITSI_ICE_IP

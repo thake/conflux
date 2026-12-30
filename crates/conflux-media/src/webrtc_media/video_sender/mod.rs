@@ -234,6 +234,21 @@ impl WebRtcVideoSender {
                     .build()
                     .map_err(|_| MediaError::MissingElement("pipewiresrc".into()))?
             }
+            VideoSource::X11Screen => {
+                tracing::info!(
+                    width,
+                    height,
+                    fps,
+                    codec = codec.as_str(),
+                    "WebRtcVideoSender starting X11 ximagesrc screen share"
+                );
+                gst::ElementFactory::make("ximagesrc")
+                    .property("use-damage", true)
+                    .property("show-pointer", true)
+                    .property("do-timestamp", true)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("ximagesrc".into()))?
+            }
             VideoSource::TestPattern => gst::ElementFactory::make("videotestsrc")
                 .property("is-live", true)
                 .property_from_str("pattern", "ball")
@@ -766,7 +781,14 @@ impl WebRtcVideoSender {
             .set_state(gst::State::Playing)
             .map_err(|e| MediaError::Pipeline(format!("WebRTC video sender start failed: {e}")))?;
 
-        // Check immediately for any synchronous startup bus error (e.g. v4l2src EBUSY)
+        // Wait briefly for hardware/PipeWire pipelines to complete async caps/DMA-BUF negotiation
+        // (e.g. `pipewiresrc` -> `vapostproc` / `vah264enc`) so driver-specific modifier failures
+        // trigger an automatic retry with `allow_hw = false` instead of stalling screensharing.
+        if allow_hw && (is_pipewire_screen || primary_encoder.is_hardware) {
+            let _ = pipeline.state(Some(gst::ClockTime::from_mseconds(450)));
+        }
+
+        // Check for any startup / caps-negotiation bus error (e.g. v4l2src EBUSY, DMA-BUF mismatch)
         if let Some(bus) = pipeline.bus() {
             while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
                 if let gst::MessageView::Error(e) = msg.view() {

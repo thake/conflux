@@ -12,11 +12,30 @@ BBB3_SECRET="${BBB3_SECRET:-conflux-bbb3-test-secret-0123456789abcdef}"
 BBB4_SECRET="${BBB4_SECRET:-conflux-bbb4-test-secret-0123456789abcdef}"
 # Chrome/libwebrtc refuses remote 127.0.0.1 ICE candidates against LAN local candidates;
 # auto-detect primary non-loopback IPv4 so WebRTC ICE succeeds in all browsers and Rust clients.
-if [[ -z "${BBB_ICE_IP:-}" ]]; then
-    BBB_ICE_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)"
-    if [[ -z "$BBB_ICE_IP" ]]; then
-        BBB_ICE_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+detect_lan_ipv4() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - <<'PY' 2>/dev/null || true
+import os, socket, subprocess, re
+# Try local interface enumeration first without requiring internet reachability
+try:
+    out = subprocess.check_output(["ip", "-o", "-4", "addr", "show", "scope", "global"], text=True, stderr=subprocess.DEVNULL)
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 4:
+            iface = parts[1]
+            ip = parts[3].split("/")[0]
+            if not iface.startswith(("docker", "br-", "virbr", "veth", "lo")):
+                print(ip)
+                raise SystemExit(0)
+except Exception:
+    pass
+PY
+        return
     fi
+    ip -o -4 addr show scope global 2>/dev/null | awk '$2 !~ /^(docker|br-|virbr|veth|lo)/ {split($4,a,"/"); print a[1]; exit}' || true
+}
+if [[ -z "${BBB_ICE_IP:-}" ]]; then
+    BBB_ICE_IP="$(detect_lan_ipv4 | head -n 1 || true)"
     BBB_ICE_IP="${BBB_ICE_IP:-127.0.0.1}"
 fi
 export BBB_ICE_IP
@@ -51,7 +70,7 @@ ensure_certs() {
     echo "[bbb-ctl] Generating local test CA and TLS certificate in $CERTS_DIR ..."
 
     local lan_ip=""
-    lan_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    lan_ip="$(detect_lan_ipv4 | head -n 1 || true)"
 
     local san="DNS:localhost,IP:127.0.0.1"
     if [[ -n "$lan_ip" && "$lan_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

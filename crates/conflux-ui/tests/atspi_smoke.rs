@@ -117,15 +117,20 @@ def main():
     env = os.environ.copy()
     env["GTK_A11Y"] = "atspi"
 
-    # Start isolated AT-SPI bus launcher inside this dbus-run-session
-    launcher_bin = None
-    for cand in (
-        "/usr/libexec/at-spi-bus-launcher",
-        "/usr/lib/at-spi2-core/at-spi-bus-launcher",
-    ):
-        if os.path.exists(cand):
-            launcher_bin = cand
-            break
+    # Start isolated AT-SPI bus launcher inside this dbus-run-session (Debian, Ubuntu, Fedora, Arch, NixOS)
+    import shutil
+    launcher_bin = os.environ.get("AT_SPI_BUS_LAUNCHER")
+    if not launcher_bin or not os.path.exists(launcher_bin):
+        launcher_bin = shutil.which("at-spi-bus-launcher")
+    if not launcher_bin:
+        for cand in (
+            "/usr/libexec/at-spi-bus-launcher",
+            "/usr/lib/at-spi2-core/at-spi-bus-launcher",
+            "/usr/lib/at-spi-bus-launcher",
+        ):
+            if os.path.exists(cand):
+                launcher_bin = cand
+                break
     if launcher_bin is None:
         raise RuntimeError("at-spi-bus-launcher not found")
 

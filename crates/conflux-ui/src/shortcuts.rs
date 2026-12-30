@@ -213,6 +213,36 @@ pub fn matches_binding(binding_str: &str, key: gdk::Key, mods: gdk::ModifierType
     actual_mods == expected.mods && actual_key == expected.key
 }
 
+/// Matches a GTK key event `(key, keycode, mods)` against a configured binding string, falling
+/// back to the hardware `keycode`'s group-0 (Latin) keysym via `gdk::Display::map_keycode()`
+/// when the active XKB layout is non-Latin (Cyrillic, Greek, Arabic, Hebrew, Ukrainian) or AZERTY.
+pub fn matches_binding_with_keycode(
+    binding_str: &str,
+    key: gdk::Key,
+    keycode: u32,
+    mods: gdk::ModifierType,
+) -> bool {
+    if matches_binding(binding_str, key, mods) {
+        return true;
+    }
+    let Some(expected) = parse_binding(binding_str) else {
+        return false;
+    };
+    if normalize_mods(mods) != expected.mods {
+        return false;
+    }
+    use gtk4::gdk::prelude::DisplayExtManual;
+    let Some(display) = gdk::Display::default() else {
+        return false;
+    };
+    let Some(entries) = display.map_keycode(keycode) else {
+        return false;
+    };
+    entries.into_iter().any(|(keymap_key, mapped_key)| {
+        keymap_key.group() == 0 && normalize_event_key(mapped_key) == expected.key
+    })
+}
+
 /// Matches just the key of a Push-to-Talk binding on key release (since modifiers may be released
 /// in any order).
 pub fn matches_key_only(binding_str: &str, key: gdk::Key) -> bool {

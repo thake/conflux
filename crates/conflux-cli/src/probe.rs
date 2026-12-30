@@ -170,7 +170,7 @@ pub(crate) async fn run_appshare_probe(
                                     ans.remote_srtp_key.clone(),
                                 ) {
                                     rdp_started = true;
-                                    let peer: SocketAddr = format!("{rip}:{rport}").parse()?;
+                                    let peer: SocketAddr = SocketAddr::new(rip.parse()?, rport);
                                     println!("[appshare] Connecting ICE-TCP to {peer} (ufrag={rufrag})...");
                                     let mut tr = connect_appsharing_xdata(
                                         peer,
@@ -271,10 +271,5 @@ pub(crate) async fn run_appshare_probe(
 }
 
 pub(crate) fn detect_local_ipv4() -> Option<String> {
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    match sock.local_addr().ok()?.ip() {
-        std::net::IpAddr::V4(v4) => Some(v4.to_string()),
-        _ => None,
-    }
+    conflux_common::discover_primary_ipv4().map(|ip| ip.to_string())
 }

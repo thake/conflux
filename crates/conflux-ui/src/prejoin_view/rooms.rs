@@ -25,7 +25,7 @@ impl SaveRoomDialog {
             .modal(true)
             .destroy_with_parent(true)
             .default_width(440)
-            .resizable(false)
+            .resizable(true)
             .hide_on_close(true)
             .build();
         let header = HeaderBar::builder().show_title_buttons(true).build();

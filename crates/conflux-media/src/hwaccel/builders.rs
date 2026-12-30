@@ -213,6 +213,22 @@ mod vpx_tune_tests {
     }
 }
 
+pub(super) fn set_prop_u32_or_i32(elem: &gst::Element, prop: &str, val: u32) {
+    let Some(pspec) = elem.find_property(prop) else {
+        return;
+    };
+    let ty = pspec.value_type();
+    if ty == gst::glib::Type::U32 {
+        elem.set_property(prop, val);
+    } else if ty == gst::glib::Type::I32 {
+        elem.set_property(prop, val.min(i32::MAX as u32) as i32);
+    } else if ty == gst::glib::Type::U64 {
+        elem.set_property(prop, u64::from(val));
+    } else if ty == gst::glib::Type::I64 {
+        elem.set_property(prop, i64::from(val));
+    }
+}
+
 pub(super) fn make_configured_encoder(
     name: &str,
     codec: VideoCodec,
@@ -226,6 +242,10 @@ pub(super) fn make_configured_encoder(
 
     let kbps = (initial_bitrate_bps / 1000).clamp(64, 12_000);
     let gop = keyframe_interval.max(15) as u32;
+    let host_cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(2);
+    let sw_threads = host_cpus.clamp(1, 4);
 
     let (input_format, bitrate_ctrl) = match name {
         "x264enc" => {
@@ -233,8 +253,8 @@ pub(super) fn make_configured_encoder(
             elem.set_property_from_str("speed-preset", "ultrafast");
             elem.set_property("bitrate", kbps);
             elem.set_property("key-int-max", gop);
-            elem.set_property("threads", 1u32);
-            elem.set_property("sliced-threads", false);
+            elem.set_property("threads", sw_threads);
+            elem.set_property("sliced-threads", sw_threads > 1);
             elem.set_property("aud", false);
             if has_prop(&elem, "bframes") {
                 elem.set_property("bframes", 0u32);
@@ -311,24 +331,17 @@ pub(super) fn make_configured_encoder(
             ("I420", BitrateControl::BpsI32("target-bitrate"))
         }
         "svtav1enc" => {
-            if has_prop(&elem, "preset") {
-                elem.set_property("preset", 10u32);
-            }
-            if has_prop(&elem, "intra-period-length") {
-                elem.set_property("intra-period-length", gop as i32);
-            }
+            set_prop_u32_or_i32(&elem, "preset", 10);
+            set_prop_u32_or_i32(&elem, "logical-processors", sw_threads);
+            set_prop_u32_or_i32(&elem, "intra-period-length", gop);
             // Capped CRF (`crf=30` + `max-bitrate`) avoids `pred-struct=1` live-source stalls in
             // SVT-AV1 2.3 while supporting `GST_PARAM_MUTABLE_PLAYING` live BWE `max-bitrate`.
             if has_prop(&elem, "max-bitrate") {
-                if has_prop(&elem, "crf") {
-                    elem.set_property("crf", 30i32);
-                }
-                elem.set_property("max-bitrate", kbps);
+                set_prop_u32_or_i32(&elem, "crf", 30);
+                set_prop_u32_or_i32(&elem, "max-bitrate", kbps);
                 ("I420", BitrateControl::KbpsU32("max-bitrate"))
             } else {
-                if has_prop(&elem, "target-bitrate") {
-                    elem.set_property("target-bitrate", kbps);
-                }
+                set_prop_u32_or_i32(&elem, "target-bitrate", kbps);
                 ("I420", BitrateControl::KbpsU32("target-bitrate"))
             }
         }
@@ -336,55 +349,47 @@ pub(super) fn make_configured_encoder(
             if has_prop(&elem, "usage-profile") {
                 elem.set_property_from_str("usage-profile", "realtime");
             }
-            if has_prop(&elem, "cpu-used") {
-                elem.set_property("cpu-used", 8i32);
-            }
+            set_prop_u32_or_i32(&elem, "cpu-used", 8);
+            set_prop_u32_or_i32(&elem, "threads", sw_threads);
             if has_prop(&elem, "end-usage") {
                 elem.set_property_from_str("end-usage", "cbr");
             }
-            if has_prop(&elem, "lag-in-frames") {
-                elem.set_property("lag-in-frames", 0u32);
-            }
-            if has_prop(&elem, "keyframe-max-dist") {
-                elem.set_property("keyframe-max-dist", gop as i32);
-            }
-            if has_prop(&elem, "target-bitrate") {
-                elem.set_property("target-bitrate", kbps);
-            }
+            set_prop_u32_or_i32(&elem, "lag-in-frames", 0);
+            set_prop_u32_or_i32(&elem, "keyframe-max-dist", gop);
+            set_prop_u32_or_i32(&elem, "target-bitrate", kbps);
             ("I420", BitrateControl::KbpsU32("target-bitrate"))
         }
         "vah264enc" | "vaapih264enc" | "qsvh264enc" => {
             if has_prop(&elem, "rate-control") {
                 elem.set_property_from_str("rate-control", "cbr");
             }
-            if has_prop(&elem, "bitrate") {
-                elem.set_property("bitrate", kbps);
-            }
+            set_prop_u32_or_i32(&elem, "bitrate", kbps);
             if has_prop(&elem, "key-int-max") {
-                elem.set_property("key-int-max", gop);
+                set_prop_u32_or_i32(&elem, "key-int-max", gop);
             } else if has_prop(&elem, "keyframe-period") {
-                elem.set_property("keyframe-period", gop);
+                set_prop_u32_or_i32(&elem, "keyframe-period", gop);
             }
             if has_prop(&elem, "b-frames") {
-                elem.set_property("b-frames", 0u32);
+                set_prop_u32_or_i32(&elem, "b-frames", 0);
             } else if has_prop(&elem, "max-bframes") {
-                elem.set_property("max-bframes", 0u32);
+                set_prop_u32_or_i32(&elem, "max-bframes", 0);
             }
-            if has_prop(&elem, "ref-frames") {
-                // Single reference frame (`max_dec_frame_buffering=1`) eliminates decoder DPB
-                // latency and prevents Chromium's `SpsVuiRewriter` from mutating SPS VUI bits
-                // before WebRTC Insertable Streams SFrame E2EE decryption.
-                elem.set_property("ref-frames", 1u32);
+            // Single reference frame (`max_dec_frame_buffering=1`) eliminates decoder DPB
+            // latency and prevents Chromium's `SpsVuiRewriter` from mutating SPS VUI bits
+            // before WebRTC Insertable Streams SFrame E2EE decryption.
+            for ref_prop in ["ref-frames", "refs", "num-ref-frames"] {
+                if has_prop(&elem, ref_prop) {
+                    set_prop_u32_or_i32(&elem, ref_prop, 1);
+                    break;
+                }
             }
             if has_prop(&elem, "aud") {
                 elem.set_property("aud", false);
             }
-            if has_prop(&elem, "target-usage") {
-                elem.set_property("target-usage", 4u32);
-            }
+            set_prop_u32_or_i32(&elem, "target-usage", 4);
             ("NV12", BitrateControl::KbpsU32("bitrate"))
         }
-        "nvh264enc" => {
+        "nvautogpuh264enc" | "nvcudah264enc" | "nvh264enc" => {
             if has_prop(&elem, "rc-mode") {
                 elem.set_property_from_str("rc-mode", "cbr");
             }
@@ -394,16 +399,32 @@ pub(super) fn make_configured_encoder(
             if has_prop(&elem, "zerolatency") {
                 elem.set_property("zerolatency", true);
             }
-            if has_prop(&elem, "bitrate") {
-                elem.set_property("bitrate", kbps);
-            }
-            if has_prop(&elem, "gop-size") {
-                elem.set_property("gop-size", gop as i32);
-            }
-            if has_prop(&elem, "bframes") {
-                elem.set_property("bframes", 0u32);
-            }
+            set_prop_u32_or_i32(&elem, "bitrate", kbps);
+            set_prop_u32_or_i32(&elem, "gop-size", gop);
+            set_prop_u32_or_i32(&elem, "bframes", 0);
+            set_prop_u32_or_i32(&elem, "dpb-size", 1);
+            set_prop_u32_or_i32(&elem, "num-ref-frames", 1);
             ("NV12", BitrateControl::KbpsU32("bitrate"))
+        }
+        "v4l2h264enc" | "nvv4l2h264enc" => {
+            if has_prop(&elem, "extra-controls") {
+                let bps_i32 = initial_bitrate_bps.clamp(64_000, 12_000_000) as i32;
+                let ctrl = gst::Structure::builder("controls")
+                    .field("video_bitrate", bps_i32)
+                    .field("h264_i_frame_period", gop as i32)
+                    .build();
+                elem.set_property("extra-controls", ctrl);
+                ("NV12", BitrateControl::V4l2ExtraControls)
+            } else if has_prop(&elem, "bitrate") {
+                set_prop_u32_or_i32(
+                    &elem,
+                    "bitrate",
+                    initial_bitrate_bps.clamp(64_000, 12_000_000),
+                );
+                ("NV12", BitrateControl::BpsU32("bitrate"))
+            } else {
+                ("NV12", BitrateControl::None)
+            }
         }
         "vtenc_h264_hw" | "vtenc_h264" => {
             if has_prop(&elem, "realtime") {
@@ -459,7 +480,7 @@ pub(super) fn make_configured_encoder(
             }
             ("NV12", BitrateControl::KbpsU32("bitrate"))
         }
-        "nvvp8enc" | "nvvp9enc" | "nvav1enc" => {
+        "nvcudaav1enc" | "nvav1enc" => {
             if has_prop(&elem, "rc-mode") {
                 elem.set_property_from_str("rc-mode", "cbr");
             }
@@ -469,15 +490,9 @@ pub(super) fn make_configured_encoder(
             if has_prop(&elem, "zerolatency") {
                 elem.set_property("zerolatency", true);
             }
-            if has_prop(&elem, "bitrate") {
-                elem.set_property("bitrate", kbps);
-            }
-            if has_prop(&elem, "gop-size") {
-                elem.set_property("gop-size", gop as i32);
-            }
-            if has_prop(&elem, "bframes") {
-                elem.set_property("bframes", 0u32);
-            }
+            set_prop_u32_or_i32(&elem, "bitrate", kbps);
+            set_prop_u32_or_i32(&elem, "gop-size", gop);
+            set_prop_u32_or_i32(&elem, "bframes", 0);
             ("NV12", BitrateControl::KbpsU32("bitrate"))
         }
         "vtenc_av1" | "mfav1enc" => {
@@ -496,12 +511,19 @@ pub(super) fn make_configured_encoder(
             ("NV12", BitrateControl::KbpsU32("bitrate"))
         }
         _ => {
-            // Generic V4L2 / AV1 fallback
+            // Generic fallback — never select an unsupported property name
             if has_prop(&elem, "bitrate") {
-                elem.set_property("bitrate", kbps);
+                set_prop_u32_or_i32(&elem, "bitrate", kbps);
                 ("NV12", BitrateControl::KbpsU32("bitrate"))
-            } else {
+            } else if has_prop(&elem, "target-bitrate") {
+                set_prop_u32_or_i32(
+                    &elem,
+                    "target-bitrate",
+                    initial_bitrate_bps.clamp(64_000, 12_000_000),
+                );
                 ("I420", BitrateControl::BpsI32("target-bitrate"))
+            } else {
+                ("I420", BitrateControl::None)
             }
         }
     };
@@ -516,21 +538,28 @@ pub(super) fn make_configured_encoder(
     })
 }
 
-/// Caps software video decoder worker threads so multi-tile galleries don't spawn 8+ idle
-/// threads per tile (e.g. 9×8 = 72 threads on a 3×3 grid), while keeping 4 threads for
-/// high-resolution QHD/4K remote screen shares.
+/// Caps software video decoder worker threads scaled to host CPU count so multi-tile galleries
+/// don't oversubscribe low-core hosts or spawn 8+ idle threads per tile, while keeping up to 4
+/// threads for high-resolution QHD/4K remote screen shares.
 pub fn tune_software_video_decoder(built: &BuiltVideoDecoder, is_screenshare: bool) {
     if built.is_hardware {
         return;
     }
-    let threads = if is_screenshare { 4u32 } else { 2u32 };
+    let host_cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(2);
+    let threads = if is_screenshare {
+        host_cpus.clamp(1, 4)
+    } else {
+        host_cpus.clamp(1, 2)
+    };
     match built.element_name.as_str() {
-        "vp8dec" | "vp9dec" if has_prop(&built.element, "threads") => {
-            built.element.set_property("threads", threads);
+        "vp8dec" | "vp9dec" | "av1dec" if has_prop(&built.element, "threads") => {
+            set_prop_u32_or_i32(&built.element, "threads", threads);
         }
         "avdec_h264" | "avdec_vp8" | "avdec_vp9" => {
             if has_prop(&built.element, "max-threads") {
-                built.element.set_property("max-threads", threads as i32);
+                set_prop_u32_or_i32(&built.element, "max-threads", threads);
             }
             // Force slice-level threading so libavcodec never activates `FF_THREAD_FRAME`
             // multi-frame lookahead (which buffers 3–4 frames and stalls 1–2 fps screenshares).
@@ -539,7 +568,10 @@ pub fn tune_software_video_decoder(built: &BuiltVideoDecoder, is_screenshare: bo
             }
         }
         "dav1ddec" if has_prop(&built.element, "n-threads") => {
-            built.element.set_property("n-threads", threads);
+            set_prop_u32_or_i32(&built.element, "n-threads", threads);
+        }
+        "openh264dec" if has_prop(&built.element, "num-threads") => {
+            set_prop_u32_or_i32(&built.element, "num-threads", threads);
         }
         _ => {}
     }

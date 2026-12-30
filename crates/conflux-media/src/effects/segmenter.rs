@@ -163,7 +163,18 @@ fn try_prepare_wgpu_plan(typed: &TypedModel, label: &str) -> Option<GpuPlan> {
         }
     };
 
-    if ctx.shader_f16()
+    let fp16_disabled = matches!(
+        std::env::var("CONFLUX_SEG_FP16").ok().as_deref(),
+        Some("0" | "false" | "off")
+    );
+    let slow_fp16_gpu = super::active_effects_gpu_adapter_name().is_some_and(|name| {
+        let low = name.to_ascii_lowercase();
+        // Pascal (GTX 10-series) and older GPUs advertise shader-f16 at 1:64 emulated rate.
+        low.contains("gtx 10") || low.contains("quadro p") || low.contains("mx150")
+    });
+    if !fp16_disabled
+        && !slow_fp16_gpu
+        && ctx.shader_f16()
         && let Ok(mut decluttered) = typed.clone().into_decluttered()
         && let Ok(Some(tx)) = get_transform("f32-to-f16")
         && tx.transform(&mut decluttered).is_ok()

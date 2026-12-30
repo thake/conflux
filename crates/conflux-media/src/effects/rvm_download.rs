@@ -22,21 +22,30 @@ pub const RVM_MODEL_EXPECTED_BYTES: u64 = 14_972_000;
 
 /// Returns the user-local cache directory for optional downloaded ML models
 /// (`$XDG_CACHE_HOME/conflux/models` or `$HOME/.cache/conflux/models`).
+///
+/// Honors the XDG Base Directory Specification by ignoring relative `XDG_CACHE_HOME` values
+/// and never falling back to a shared world-writable `/tmp/conflux-models` path.
 pub fn model_cache_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("conflux").join("models");
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        let p = Path::new(trimmed);
+        if !trimmed.is_empty() && p.is_absolute() {
+            return p.join("conflux").join("models");
+        }
+    }
+    if let Some(proj) = directories::ProjectDirs::from("org", "thake", "conflux") {
+        return proj.cache_dir().join("models");
     }
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
+        && Path::new(home.trim()).is_absolute()
     {
-        return PathBuf::from(home)
+        return PathBuf::from(home.trim())
             .join(".cache")
             .join("conflux")
             .join("models");
     }
-    std::env::temp_dir().join("conflux-models")
+    PathBuf::new()
 }
 
 /// Returns the on-disk path where the optional user-downloaded RVM ONNX model is stored.
@@ -79,11 +88,19 @@ where
     F: Fn(u64, u64) + Send + 'static,
 {
     use std::io::Write;
-    let dest = rvm_model_path();
+    let cache_dir = model_cache_dir();
+    if cache_dir.as_os_str().is_empty() {
+        return Err("no writable user cache directory ($XDG_CACHE_HOME or $HOME unset)".into());
+    }
+    let dest = cache_dir.join("rvm_mobilenetv3_fp32.onnx");
     let Some(parent) = dest.parent().map(Path::to_path_buf) else {
         return Err("invalid model cache path".into());
     };
-    let tmp = dest.with_extension("onnx.part");
+    let tmp = parent.join(format!(
+        ".rvm_mobilenetv3_fp32.onnx.{}.{}.part",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     let tmp_prep = tmp.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         std::fs::create_dir_all(&parent).map_err(|e| format!("failed to create cache dir: {e}"))?;

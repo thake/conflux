@@ -171,15 +171,10 @@
             min-height: 24px;
             min-width: 24px;
             padding: 1px 7px;
-            font-size: 12px;
-        }
-        headerbar.compact-header windowcontrols button {
-            min-height: 22px;
-            min-width: 22px;
-            padding: 0;
+            font-size: 0.88em;
         }
         headerbar.compact-header .title {
-            font-size: 12px;
+            font-size: 0.92em;
             font-weight: 700;
         }
         headerbar.compact-header .protocol-badge,
@@ -738,7 +733,10 @@
         .chat-input-box {
             border-radius: 8px;
             border: 1px solid rgba(128, 128, 128, 0.35);
-            background-color: @theme_base_color;
+            background-color: #ffffff;
+        }
+        window.conflux-dark .chat-input-box {
+            background-color: #181c24;
         }
         .chat-placeholder {
             font-size: 12px;

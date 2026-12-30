@@ -289,6 +289,8 @@ pub fn build_webrtc_echo_probe(probe_name: &str) -> Option<gst::Element> {
 pub struct SpeechDenoiser {
     df3: Option<DfTract>,
     df3_failed: bool,
+    df3_hop_ema_ms: f64,
+    df3_overrun_streak: u32,
     rnnoise: Option<Box<DenoiseState<'static>>>,
     last_mode: NoiseSuppressionMode,
     in_queue: VecDeque<i16>,
@@ -310,6 +312,8 @@ impl SpeechDenoiser {
         Self {
             df3: None,
             df3_failed: false,
+            df3_hop_ema_ms: 0.0,
+            df3_overrun_streak: 0,
             rnnoise: None,
             last_mode: NoiseSuppressionMode::Off,
             in_queue: VecDeque::with_capacity(DSP_FRAME_SAMPLES * 2),
@@ -386,6 +390,7 @@ impl SpeechDenoiser {
                     }
                 }
                 self.ensure_df3();
+                let t0 = std::time::Instant::now();
                 let ok = if let Some(df) = self.df3.as_mut() {
                     df.process(self.df_in.view(), self.df_out.view_mut())
                         .is_ok()
@@ -393,6 +398,28 @@ impl SpeechDenoiser {
                     false
                 };
                 if ok {
+                    let hop_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if self.df3_hop_ema_ms == 0.0 {
+                        self.df3_hop_ema_ms = hop_ms;
+                    } else {
+                        self.df3_hop_ema_ms = self.df3_hop_ema_ms * 0.85 + hop_ms * 0.15;
+                    }
+                    // Each hop represents 10 ms of real-time 48 kHz audio; if sustained inference
+                    // exceeds 7.5 ms on slow/low-core CPUs, automatically downgrade to RNNoise
+                    // (<1 ms) so microphone audio never chops or drops frames.
+                    if self.df3_hop_ema_ms > 7.5 {
+                        self.df3_overrun_streak = self.df3_overrun_streak.saturating_add(1);
+                        if self.df3_overrun_streak >= 20 {
+                            warn!(
+                                ema_ms = format!("{:.2}", self.df3_hop_ema_ms),
+                                "DeepFilterNet3 exceeded 10 ms real-time CPU budget; auto-downgrading to RNNoise (AI Fast)"
+                            );
+                            self.df3 = None;
+                            self.df3_failed = true;
+                        }
+                    } else {
+                        self.df3_overrun_streak = 0;
+                    }
                     if let Some(row) = self.df_out.as_slice() {
                         for (d, &v) in dst.iter_mut().zip(row.iter()) {
                             *d = (soft_limit_f32(v) * 32767.0).round() as i16;

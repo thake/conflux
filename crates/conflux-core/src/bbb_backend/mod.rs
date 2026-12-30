@@ -213,17 +213,31 @@ impl BbbBackend {
             .await
             .map_err(|e| CoreError::Protocol(e.to_string()))?;
         // Match official BBB 4.0 HTML5 pre-connect reachability & STUN/TURN bootstrap sequence.
-        let (_, _) = tokio::join!(
+        let (_, (extra_stun_urls, raw_turns)) = tokio::join!(
             self.client.probe_livekit_http(),
-            self.client.fetch_turn_servers()
+            self.client.fetch_ice_servers()
         );
+        let extra_turn_servers: Vec<conflux_media::TurnServerConfig> = raw_turns
+            .into_iter()
+            .filter_map(|(url, user, pass)| {
+                conflux_media::TurnServerConfig::parse_ice_url(&url, &user, &pass)
+            })
+            .collect();
         let sub_mode = match mode {
             WebRtcMediaMode::PublishOnly => {
                 crate::livekit_session::LiveKitSubscribeMode::PublishOnly
             }
             WebRtcMediaMode::FullDuplex => crate::livekit_session::LiveKitSubscribeMode::Selective,
         };
-        LiveKitSession::connect_with_mode(&ws_url, &token, bind_addr, sub_mode).await
+        LiveKitSession::connect_with_mode_and_ice(
+            &ws_url,
+            &token,
+            bind_addr,
+            sub_mode,
+            extra_stun_urls,
+            extra_turn_servers,
+        )
+        .await
     }
 
     /// Automatically chooses LiveKit (BBB 4.0 / LiveKit-enabled BBB 3.0) or `bbb-webrtc-sfu`

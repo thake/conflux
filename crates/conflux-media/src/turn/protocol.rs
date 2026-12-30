@@ -1,17 +1,13 @@
 use super::*;
 
 pub(super) fn build_tls_client_config() -> rustls::ClientConfig {
-    use rustls::pki_types::pem::PemObject;
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    // Honor `SSL_CERT_FILE` so enterprise corporate-firewall root CAs and local test CAs verify cleanly.
-    if let Ok(ca_path) = std::env::var("SSL_CERT_FILE")
-        && !ca_path.trim().is_empty()
-        && let Ok(certs) = rustls::pki_types::CertificateDer::pem_file_iter(&ca_path)
-    {
-        for cert in certs.flatten() {
-            let _ = root_store.add(cert);
-        }
+    // Load OS system root CAs across Ubuntu/Debian/Fedora/Arch/openSUSE/NixOS + honor
+    // both `SSL_CERT_FILE` and `SSL_CERT_DIR` for enterprise/corporate firewall root CAs.
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = root_store.add(cert);
     }
     #[allow(deprecated)]
     let provider = rustls::crypto::CryptoProvider::get_default()

@@ -348,8 +348,8 @@ pub(crate) struct MediaState {
     pub(crate) last_disconnect_error: Option<String>,
     /// Prevents repeating the E2EE passphrase-mismatch banner every second.
     pub(crate) e2ee_mismatch_warned: bool,
-    /// Active desktop session screen-sleep / suspend inhibition cookie (`gtk4::Application::inhibit`).
-    pub(crate) inhibit_cookie: Option<u32>,
+    /// Portable multi-backend desktop screen-sleep & suspend inhibitor (GTK + Freedesktop Portal + ScreenSaver).
+    pub(crate) inhibitor: crate::desktop_env::PortableInhibitor,
     /// Logical guard tracking whether screen-sleep / suspend inhibition is currently held for an active call.
     pub(crate) inhibit_active: bool,
 }
@@ -547,15 +547,16 @@ impl MediaState {
             is_reconnecting: false,
             last_disconnect_error: None,
             e2ee_mismatch_warned: false,
-            inhibit_cookie: None,
+            inhibitor: crate::desktop_env::PortableInhibitor::default(),
             inhibit_active: false,
         }
     }
 
     /// Acquires desktop screen-sleep & suspend inhibition while an active call is running.
     ///
-    /// Uses `gtk4::Application::inhibit(IDLE | SUSPEND)` which bridges automatically to
-    /// `org.freedesktop.portal.Inhibit` on Wayland/Flatpak and `org.gnome.SessionManager` on X11.
+    /// Uses [`crate::desktop_env::PortableInhibitor`] (`gtk4::Application::inhibit` ->
+    /// `org.freedesktop.ScreenSaver.Inhibit` -> `org.freedesktop.portal.Inhibit`) so GNOME,
+    /// KDE Plasma, Sway, Hyprland, XFCE, Cinnamon, and MATE all stay awake cleanly.
     /// Idempotent: calling twice while already inhibited is a no-op.
     pub(crate) fn acquire_call_inhibit(
         &mut self,
@@ -565,29 +566,14 @@ impl MediaState {
         if self.inhibit_active {
             return;
         }
-        let cookie = app.inhibit(
-            Some(window),
-            gtk4::ApplicationInhibitFlags::IDLE | gtk4::ApplicationInhibitFlags::SUSPEND,
-            Some("Active video conference in Conflux"),
-        );
-        self.inhibit_cookie = if cookie != 0 { Some(cookie) } else { None };
+        self.inhibitor.acquire(app, window);
         self.inhibit_active = true;
-        info!(
-            cookie,
-            "Acquired screen-sleep and suspend inhibition for active call"
-        );
     }
 
     /// Releases any previously acquired screen-sleep & suspend inhibition.
     /// Idempotent: safe to call multiple times on leave, disconnect, or window close.
     pub(crate) fn release_call_inhibit(&mut self, app: &gtk4::Application) {
-        if let Some(cookie) = self.inhibit_cookie.take() {
-            app.uninhibit(cookie);
-            info!(
-                cookie,
-                "Released screen-sleep and suspend inhibition after call"
-            );
-        }
+        self.inhibitor.release(app);
         self.inhibit_active = false;
     }
 

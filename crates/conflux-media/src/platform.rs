@@ -6,6 +6,7 @@
 
 use crate::error::{MediaError, Result};
 use gstreamer as gst;
+use gstreamer::prelude::*;
 
 /// Returns `true` when `CONFLUX_FAKE_MEDIA=1` is set in the environment, replacing physical
 /// microphones, speakers, and webcams with live GStreamer synthetic test sources (`audiotestsrc`,
@@ -17,7 +18,6 @@ pub fn fake_media_enabled() -> bool {
 /// Creates the platform-appropriate microphone audio capture element.
 pub fn make_audio_source(device: Option<&str>) -> Result<gst::Element> {
     if fake_media_enabled() {
-        use gstreamer::prelude::*;
         // Build a live 48 kHz mono synthetic speech-formant source (155–180 Hz fundamental +
         // harmonics + 3.5 Hz syllabic envelope). Unlike a pure steady 440 Hz sine wave (which
         // DeepFilterNet3/RNNoise and AEC3 legitimately suppress as hum/echo), voiced formants
@@ -79,17 +79,43 @@ pub fn make_audio_source(device: Option<&str>) -> Result<gst::Element> {
     #[cfg(target_os = "linux")]
     {
         if let Some(dev) = device {
-            gst::ElementFactory::make("pipewiresrc")
-                .property("target-object", dev)
+            if let Some(pa_dev) = dev.strip_prefix("pulse:") {
+                return gst::ElementFactory::make("pulsesrc")
+                    .property("device", pa_dev)
+                    .build()
+                    .or_else(|_| gst::ElementFactory::make("autoaudiosrc").build())
+                    .map_err(|_| MediaError::MissingElement("pulsesrc / autoaudiosrc".into()));
+            }
+            if let Some(alsa_dev) = dev.strip_prefix("alsa:") {
+                return gst::ElementFactory::make("alsasrc")
+                    .property("device", alsa_dev)
+                    .build()
+                    .or_else(|_| gst::ElementFactory::make("autoaudiosrc").build())
+                    .map_err(|_| MediaError::MissingElement("alsasrc / autoaudiosrc".into()));
+            }
+            if linux_pipewire_reachable()
+                && let Ok(el) = gst::ElementFactory::make("pipewiresrc")
+                    .property("target-object", dev)
+                    .build()
+            {
+                return Ok(el);
+            }
+            gst::ElementFactory::make("pulsesrc")
+                .property("device", dev)
                 .build()
                 .or_else(|_| gst::ElementFactory::make("autoaudiosrc").build())
-                .map_err(|_| MediaError::MissingElement("pipewiresrc / autoaudiosrc".into()))
+                .map_err(|_| {
+                    MediaError::MissingElement("pipewiresrc / pulsesrc / autoaudiosrc".into())
+                })
         } else {
             // Use autoaudiosrc by default on Linux: untargeted pipewiresrc can bind to a camera node!
             gst::ElementFactory::make("autoaudiosrc")
                 .build()
+                .or_else(|_| gst::ElementFactory::make("pulsesrc").build())
                 .or_else(|_| gst::ElementFactory::make("pipewiresrc").build())
-                .map_err(|_| MediaError::MissingElement("autoaudiosrc / pipewiresrc".into()))
+                .map_err(|_| {
+                    MediaError::MissingElement("autoaudiosrc / pulsesrc / pipewiresrc".into())
+                })
         }
     }
     #[cfg(target_os = "macos")]
@@ -155,19 +181,34 @@ pub fn make_screen_audio_source() -> Result<gst::Element> {
     }
     #[cfg(target_os = "linux")]
     {
-        let props = gst::Structure::builder("props")
-            .field("stream.capture.sink", true)
-            .field("node.name", "conflux-screen-audio")
-            .field("media.category", "Capture")
-            .field("media.role", "Screen")
-            .build();
-        gst::ElementFactory::make("pipewiresrc")
-            .property("stream-properties", &props)
-            .property("do-timestamp", true)
-            .build()
-            .or_else(|_| gst::ElementFactory::make("pulsesrc").build())
-            .or_else(|_| gst::ElementFactory::make("autoaudiosrc").build())
-            .map_err(|_| MediaError::MissingElement("pipewiresrc / pulsesrc / autoaudiosrc".into()))
+        if linux_pipewire_reachable() {
+            let props = gst::Structure::builder("props")
+                .field("stream.capture.sink", true)
+                .field("node.name", "conflux-screen-audio")
+                .field("media.category", "Capture")
+                .field("media.role", "Screen")
+                .build();
+            if let Ok(el) = gst::ElementFactory::make("pipewiresrc")
+                .property("stream-properties", &props)
+                .property("do-timestamp", true)
+                .build()
+            {
+                return Ok(el);
+            }
+        }
+        // PulseAudio-only fallback: ONLY capture an explicit `.monitor` sink source; NEVER fall
+        // back to bare `pulsesrc` or `autoaudiosrc` (which would silently capture the microphone!).
+        if let Some(monitor_dev) = crate::devices::find_pulse_monitor_source()
+            && let Ok(el) = gst::ElementFactory::make("pulsesrc")
+                .property("device", &monitor_dev)
+                .property("do-timestamp", true)
+                .build()
+        {
+            return Ok(el);
+        }
+        Err(MediaError::Pipeline(
+            "System audio capture requires PipeWire or a PulseAudio monitor sink (refusing microphone fallback)".into(),
+        ))
     }
     #[cfg(target_os = "windows")]
     {
@@ -202,28 +243,74 @@ pub fn make_audio_sink(device: Option<&str>, sync: bool) -> Result<gst::Element>
     }
     #[cfg(target_os = "linux")]
     {
-        if let Some(dev) = device {
-            gst::ElementFactory::make("pipewiresink")
-                .property("target-object", dev)
-                .property("sync", sync)
-                .build()
-                .or_else(|_| {
-                    gst::ElementFactory::make("autoaudiosink")
-                        .property("sync", sync)
-                        .build()
-                })
-                .map_err(|_| MediaError::MissingElement("pipewiresink / autoaudiosink".into()))
+        let sink = if let Some(dev) = device {
+            if let Some(pa_dev) = dev.strip_prefix("pulse:") {
+                gst::ElementFactory::make("pulsesink")
+                    .property("device", pa_dev)
+                    .property("sync", sync)
+                    .build()
+                    .or_else(|_| {
+                        gst::ElementFactory::make("autoaudiosink")
+                            .property("sync", sync)
+                            .build()
+                    })
+                    .map_err(|_| MediaError::MissingElement("pulsesink / autoaudiosink".into()))?
+            } else if let Some(alsa_dev) = dev.strip_prefix("alsa:") {
+                gst::ElementFactory::make("alsasink")
+                    .property("device", alsa_dev)
+                    .property("sync", sync)
+                    .build()
+                    .or_else(|_| {
+                        gst::ElementFactory::make("autoaudiosink")
+                            .property("sync", sync)
+                            .build()
+                    })
+                    .map_err(|_| MediaError::MissingElement("alsasink / autoaudiosink".into()))?
+            } else if linux_pipewire_reachable()
+                && let Ok(el) = gst::ElementFactory::make("pipewiresink")
+                    .property("target-object", dev)
+                    .property("sync", sync)
+                    .build()
+            {
+                el
+            } else {
+                gst::ElementFactory::make("pulsesink")
+                    .property("device", dev)
+                    .property("sync", sync)
+                    .build()
+                    .or_else(|_| {
+                        gst::ElementFactory::make("autoaudiosink")
+                            .property("sync", sync)
+                            .build()
+                    })
+                    .map_err(|_| {
+                        MediaError::MissingElement(
+                            "pipewiresink / pulsesink / autoaudiosink".into(),
+                        )
+                    })?
+            }
         } else {
             gst::ElementFactory::make("autoaudiosink")
                 .property("sync", sync)
                 .build()
                 .or_else(|_| {
+                    gst::ElementFactory::make("pulsesink")
+                        .property("sync", sync)
+                        .build()
+                })
+                .or_else(|_| {
                     gst::ElementFactory::make("pipewiresink")
                         .property("sync", sync)
                         .build()
                 })
-                .map_err(|_| MediaError::MissingElement("autoaudiosink / pipewiresink".into()))
+                .map_err(|_| {
+                    MediaError::MissingElement("autoaudiosink / pulsesink / pipewiresink".into())
+                })?
+        };
+        if sink.find_property("qos").is_some() {
+            sink.set_property("qos", false);
         }
+        Ok(sink)
     }
     #[cfg(target_os = "macos")]
     {
@@ -292,35 +379,32 @@ pub fn make_camera_source(device: Option<&str>) -> Result<gst::Element> {
     {
         if let Some(dev) = device {
             if dev.starts_with("/dev/video") {
-                gst::ElementFactory::make("v4l2src")
-                    .property("device", dev)
-                    .property("do-timestamp", true)
-                    .build()
-                    .map_err(|_| MediaError::MissingElement("v4l2src".into()))
-            } else {
-                gst::ElementFactory::make("pipewiresrc")
+                return make_v4l2_camera_source(Some(dev));
+            }
+            if linux_pipewire_reachable()
+                && let Ok(el) = gst::ElementFactory::make("pipewiresrc")
                     .property("target-object", dev)
                     .property("do-timestamp", true)
                     .build()
-                    .or_else(|_| gst::ElementFactory::make("v4l2src").build())
-                    .map_err(|_| MediaError::MissingElement("pipewiresrc / v4l2src".into()))
+            {
+                return Ok(el);
             }
-        } else {
-            // Prefer v4l2src on Linux when no specific PipeWire target-object is chosen:
-            // untargeted pipewiresrc can bind to a non-camera node or reject scaled RGBA caps (-22).
-            gst::ElementFactory::make("v4l2src")
-                .property("do-timestamp", true)
-                .build()
-                .or_else(|_| {
-                    gst::ElementFactory::make("pipewiresrc")
-                        .property("do-timestamp", true)
-                        .build()
-                })
-                .or_else(|_| gst::ElementFactory::make("autovideosrc").build())
-                .map_err(|_| {
-                    MediaError::MissingElement("v4l2src / pipewiresrc / autovideosrc".into())
-                })
+            return make_v4l2_camera_source(None);
         }
+        // Prefer v4l2src on Linux when no specific PipeWire target-object is chosen:
+        // untargeted pipewiresrc can bind to a non-camera node or reject scaled RGBA caps (-22).
+        make_v4l2_camera_source(None)
+            .or_else(|_| {
+                gst::ElementFactory::make("pipewiresrc")
+                    .property("do-timestamp", true)
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("pipewiresrc".into()))
+            })
+            .or_else(|_| {
+                gst::ElementFactory::make("autovideosrc")
+                    .build()
+                    .map_err(|_| MediaError::MissingElement("autovideosrc".into()))
+            })
     }
     #[cfg(target_os = "macos")]
     {
@@ -365,6 +449,130 @@ pub fn make_camera_source(device: Option<&str>) -> Result<gst::Element> {
             .build()
             .map_err(|_| MediaError::MissingElement("autovideosrc".into()))
     }
+}
+
+/// Returns `true` when a PipeWire daemon socket is reachable on Linux (`$PIPEWIRE_REMOTE` or
+/// `$XDG_RUNTIME_DIR/pipewire-0`). Prevents instantiating `pipewiresrc`/`pipewiresink` on
+/// PulseAudio-only or ALSA-only distros where `gstreamer1.0-pipewire` happens to be installed.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_pipewire_reachable() -> bool {
+    if let Ok(remote) = std::env::var("PIPEWIRE_REMOTE") {
+        let trimmed = remote.trim();
+        if !trimmed.is_empty() {
+            if std::path::Path::new(trimmed).exists() {
+                return true;
+            }
+            if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR")
+                && std::path::Path::new(&rt).join(trimmed).exists()
+            {
+                return true;
+            }
+        }
+    }
+    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+        return std::path::Path::new(&rt).join("pipewire-0").exists();
+    }
+    false
+}
+
+/// Builds a `v4l2src` camera source that transparently decodes MJPEG (`image/jpeg ! jpegdec`)
+/// for USB 2.0 UVC webcams (e.g. Logitech C920/C922/Brio, HDMI capture cards) whose uncompressed
+/// `video/x-raw` caps are absent or throttled below 24 fps at HD resolutions.
+#[cfg(target_os = "linux")]
+fn make_v4l2_camera_source(device: Option<&str>) -> Result<gst::Element> {
+    let mut builder = gst::ElementFactory::make("v4l2src").property("do-timestamp", true);
+    if let Some(dev) = device {
+        builder = builder.property("device", dev);
+    }
+    let src = builder
+        .build()
+        .map_err(|_| MediaError::MissingElement("v4l2src".into()))?;
+
+    let need_mjpeg = (|| -> bool {
+        if src.set_state(gst::State::Ready).is_err() {
+            return false;
+        }
+        let caps = src.static_pad("src").map(|p| p.query_caps(None));
+        let _ = src.set_state(gst::State::Null);
+        let Some(caps) = caps else {
+            return false;
+        };
+        let mut raw_fast_hd = false;
+        let mut jpeg_fast_hd = false;
+        let has_fast_fps = |s: &gst::StructureRef| -> bool {
+            if let Ok(f) = s.get::<gst::Fraction>("framerate") {
+                return f.numer() * 10 >= f.denom().max(1) * 240;
+            }
+            if let Ok(list) = s.get::<gst::List>("framerate") {
+                return list.iter().any(|v| {
+                    v.get::<gst::Fraction>()
+                        .ok()
+                        .is_some_and(|f| f.numer() * 10 >= f.denom().max(1) * 240)
+                });
+            }
+            if let Ok(range) = s.get::<gst::FractionRange>("framerate") {
+                let max = range.max();
+                return max.numer() * 10 >= max.denom().max(1) * 240;
+            }
+            true
+        };
+        let is_hd_width = |s: &gst::StructureRef| -> bool {
+            if let Ok(w) = s.get::<i32>("width") {
+                return w >= 640;
+            }
+            if let Ok(r) = s.get::<gst::IntRange<i32>>("width") {
+                return r.max() >= 640;
+            }
+            true
+        };
+        for s in caps.iter() {
+            match s.name().as_str() {
+                "video/x-raw" if is_hd_width(s) && has_fast_fps(s) => raw_fast_hd = true,
+                "image/jpeg" if is_hd_width(s) && has_fast_fps(s) => jpeg_fast_hd = true,
+                _ => {}
+            }
+        }
+        !raw_fast_hd && jpeg_fast_hd
+    })();
+
+    if !need_mjpeg {
+        return Ok(src);
+    }
+
+    let jpeg_dec = if crate::hwaccel::is_hw_accel_enabled() {
+        gst::ElementFactory::make("vajpegdec")
+            .build()
+            .or_else(|_| gst::ElementFactory::make("jpegdec").build())
+    } else {
+        gst::ElementFactory::make("jpegdec").build()
+    };
+    let Ok(dec) = jpeg_dec else {
+        return Ok(src);
+    };
+    let jpeg_caps = gst::Caps::builder("image/jpeg").build();
+    let Ok(cf) = gst::ElementFactory::make("capsfilter")
+        .property("caps", &jpeg_caps)
+        .build()
+    else {
+        return Ok(src);
+    };
+    let bin = gst::Bin::with_name("conflux-v4l2-mjpeg-src");
+    if bin.add_many([&src, &cf, &dec]).is_err()
+        || gst::Element::link_many([&src, &cf, &dec]).is_err()
+    {
+        return Ok(src);
+    }
+    if let Some(pad) = dec.static_pad("src")
+        && let Ok(ghost) = gst::GhostPad::with_target(&pad)
+        && bin.add_pad(&ghost).is_ok()
+    {
+        tracing::info!(
+            ?device,
+            "Using MJPEG -> jpegdec capture path for USB UVC webcam"
+        );
+        return Ok(bin.upcast());
+    }
+    Ok(src)
 }
 
 /// Returns the GStreamer source element snippet for desktop screen capture on the current OS.
