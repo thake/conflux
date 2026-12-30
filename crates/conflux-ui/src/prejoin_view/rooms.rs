@@ -173,19 +173,9 @@ pub(crate) fn normalize_meeting_url(raw: &str) -> String {
 }
 
 /// Detects from a meeting URL alone whether end-to-end encryption (E2EE) passphrase input
-/// should be presented automatically.
+/// should be presented automatically (delegates to registered protocol providers + generic flags).
 pub(crate) fn detect_url_passphrase_mode(url: &str) -> PassphraseMode {
-    let lower = url.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return PassphraseMode::None;
-    }
-    if lower.contains("#e2ee")
-        || lower.contains("e2ee=true")
-        || lower.contains("e2ee=1")
-        || lower.contains("e2ee=on")
-        || lower.contains("perparticipante2ee=true")
-        || lower.contains("config.e2ee")
-    {
+    if crate::registry::default_registry().url_requests_e2ee(url) {
         PassphraseMode::E2ee
     } else {
         PassphraseMode::None
@@ -194,83 +184,17 @@ pub(crate) fn detect_url_passphrase_mode(url: &str) -> PassphraseMode {
 
 /// Extracts an inline E2EE secret if supplied in the URL fragment (`#e2ee=mysecret`).
 pub(crate) fn extract_url_e2ee_secret(url: &str) -> Option<String> {
-    let (_, frag) = url.trim().split_once('#')?;
-    for part in frag.split('&') {
-        if let Some((k, v)) = part.split_once('=')
-            && (k.eq_ignore_ascii_case("e2ee") || k.eq_ignore_ascii_case("e2ee_key"))
-        {
-            let val = v.trim();
-            if !val.is_empty()
-                && !val.eq_ignore_ascii_case("true")
-                && !val.eq_ignore_ascii_case("1")
-                && !val.eq_ignore_ascii_case("on")
-            {
-                return Some(val.to_string());
-            }
-        }
-    }
-    None
+    conflux_common::extract_url_e2ee_secret(url)
 }
 
-/// Returns `true` when a join error message specifically indicates the server requires a
-/// meeting passcode/access code/PIN (e.g. `CoreError::PasscodeRequired`).
+/// Returns `true` when a join error message indicates the server requires a meeting passcode.
 pub(crate) fn error_requests_passcode(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    if lower.contains("access token") || lower.contains("jwt") || lower.contains("guest access") {
-        return false;
-    }
-    lower.contains("passcode")
-        || lower.contains("invalidpasscode")
-        || lower.contains("access code")
-        || lower.contains("invalidaccesscode")
-        || lower.contains("pin required")
-        || lower.contains("room password")
+    crate::registry::default_registry().error_requests_passcode(err)
 }
 
-/// Appends or replaces the `passcode=` query parameter on a meeting URL (e.g. CMS Web Bridge 3
-/// or BigBlueButton Greenlight), trimming whitespace and stripping any stale redacted `secret=`.
+/// Appends or replaces a room passcode on a meeting URL via the matching protocol provider.
 pub(crate) fn append_passcode_to_url(raw_url: &str, passcode: &str) -> String {
-    let clean_url = raw_url.trim();
-    let trimmed = passcode.trim();
-    if trimmed.is_empty() {
-        return clean_url.to_string();
-    }
-    let (without_frag, frag) = match clean_url.split_once('#') {
-        Some((before, f)) => (before, Some(f)),
-        None => (clean_url, None),
-    };
-    let encoded: String = trimmed
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect();
-    let rebuilt = if let Some((base, query)) = without_frag.split_once('?') {
-        let mut kept: Vec<&str> = query
-            .split('&')
-            .filter(|kv| {
-                let k = kv.split('=').next().unwrap_or("");
-                !k.is_empty()
-                    && !k.eq_ignore_ascii_case("passcode")
-                    && !k.eq_ignore_ascii_case("password")
-                    && !k.eq_ignore_ascii_case("access_code")
-                    && !k.eq_ignore_ascii_case("secret")
-            })
-            .collect();
-        let param = format!("passcode={encoded}");
-        kept.push(&param);
-        format!("{base}?{}", kept.join("&"))
-    } else {
-        format!("{without_frag}?passcode={encoded}")
-    };
-    match frag {
-        Some(f) => format!("{rebuilt}#{f}"),
-        None => rebuilt,
-    }
+    crate::registry::default_registry().apply_passcode_to_url(raw_url, passcode)
 }
 
 pub(crate) fn refresh_recent_meetings_popover(

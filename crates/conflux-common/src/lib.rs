@@ -277,6 +277,140 @@ pub fn is_safe_room_slug(slug: &str) -> bool {
         })
 }
 
+/// Returns `true` when `url` carries a generic end-to-end encryption flag (`#e2ee`, `e2ee=true`,
+/// `e2ee=1`, or `e2ee=on`). Protocol-specific URL flags live on `MeetingProvider::url_requests_e2ee`.
+pub fn has_generic_e2ee_url_flag(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("#e2ee")
+        || lower.contains("e2ee=true")
+        || lower.contains("e2ee=1")
+        || lower.contains("e2ee=on")
+}
+
+/// Extracts an inline E2EE secret if supplied in the URL fragment (`#e2ee=<secret>` or
+/// `#e2ee_key=<secret>`), ignoring boolean enable flags (`true`, `1`, `on`).
+pub fn extract_url_e2ee_secret(url: &str) -> Option<String> {
+    let (_, frag) = url.trim().split_once('#')?;
+    for part in frag.split('&') {
+        if let Some((k, v)) = part.split_once('=')
+            && (k.eq_ignore_ascii_case("e2ee") || k.eq_ignore_ascii_case("e2ee_key"))
+        {
+            let val = v.trim();
+            if !val.is_empty()
+                && !val.eq_ignore_ascii_case("true")
+                && !val.eq_ignore_ascii_case("1")
+                && !val.eq_ignore_ascii_case("on")
+            {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Appends or replaces the `passcode=` query parameter on a meeting URL, trimming whitespace
+/// and stripping any stale passcode/password/access_code/secret query parameters while
+/// preserving any URL fragment.
+pub fn append_passcode_query_param(raw_url: &str, passcode: &str) -> String {
+    let clean_url = raw_url.trim();
+    let trimmed = passcode.trim();
+    if trimmed.is_empty() {
+        return clean_url.to_string();
+    }
+    let (without_frag, frag) = match clean_url.split_once('#') {
+        Some((before, f)) => (before, Some(f)),
+        None => (clean_url, None),
+    };
+    let encoded: String = trimmed
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let rebuilt = if let Some((base, query)) = without_frag.split_once('?') {
+        let mut kept: Vec<&str> = query
+            .split('&')
+            .filter(|kv| {
+                let k = kv.split('=').next().unwrap_or("");
+                !k.is_empty()
+                    && !k.eq_ignore_ascii_case("passcode")
+                    && !k.eq_ignore_ascii_case("password")
+                    && !k.eq_ignore_ascii_case("access_code")
+                    && !k.eq_ignore_ascii_case("secret")
+            })
+            .collect();
+        let param = format!("passcode={encoded}");
+        kept.push(&param);
+        format!("{base}?{}", kept.join("&"))
+    } else {
+        format!("{without_frag}?passcode={encoded}")
+    };
+    match frag {
+        Some(f) => format!("{rebuilt}#{f}"),
+        None => rebuilt,
+    }
+}
+
+/// Computes a normalized room identity key for passcode/E2EE input lifecycle.
+///
+/// Preserves room-identifying query parameters while stripping URL fragments and auth/passcode
+/// parameters so editing whitespace or appending a passcode stays on the same room, whereas
+/// switching to a different room ID clears any stale passcode/E2EE secret.
+pub fn meeting_room_identity_key(raw_url: &str) -> String {
+    let without_frag = raw_url.trim().split('#').next().unwrap_or("").trim();
+    let (base, query_opt) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
+    };
+    let norm_base = base.trim_end_matches('/').to_ascii_lowercase();
+    let Some(query) = query_opt else {
+        return norm_base;
+    };
+    let mut kept: Vec<String> = query
+        .split('&')
+        .filter_map(|pair| {
+            let p = pair.trim();
+            if p.is_empty() {
+                return None;
+            }
+            let key = p
+                .split('=')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(
+                key.as_str(),
+                "passcode"
+                    | "password"
+                    | "access_code"
+                    | "accesscode"
+                    | "secret"
+                    | "pin"
+                    | "pwd"
+                    | "key"
+                    | "e2ee"
+            ) {
+                return None;
+            }
+            Some(p.to_ascii_lowercase())
+        })
+        .collect();
+    kept.sort();
+    if kept.is_empty() {
+        norm_base
+    } else {
+        format!("{norm_base}?{}", kept.join("&"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,5 +552,32 @@ mod tests {
         assert!(!is_safe_room_slug("../admin"));
         assert!(!is_safe_room_slug("room?jwt=evil"));
         assert!(!is_safe_room_slug("room#frag"));
+    }
+
+    #[test]
+    fn generic_e2ee_passcode_and_room_identity_helpers_work() {
+        assert!(has_generic_e2ee_url_flag("https://example.org/r#e2ee"));
+        assert!(has_generic_e2ee_url_flag("https://example.org/r?e2ee=true"));
+        assert!(!has_generic_e2ee_url_flag("https://example.org/r"));
+        assert_eq!(
+            extract_url_e2ee_secret("https://example.org/r#e2ee=my-secret").as_deref(),
+            Some("my-secret")
+        );
+        assert_eq!(
+            extract_url_e2ee_secret("https://example.org/r#e2ee=true"),
+            None
+        );
+        assert_eq!(
+            append_passcode_query_param("https://example.org/m?id=1&secret=old#top", "12 34"),
+            "https://example.org/m?id=1&passcode=12%2034#top"
+        );
+        assert_eq!(
+            meeting_room_identity_key("https://example.org/m?id=1&passcode=999#frag"),
+            meeting_room_identity_key("https://example.org/m?id=1")
+        );
+        assert_ne!(
+            meeting_room_identity_key("https://example.org/m?id=1"),
+            meeting_room_identity_key("https://example.org/m?id=2")
+        );
     }
 }

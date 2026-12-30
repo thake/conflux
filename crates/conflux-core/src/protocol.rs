@@ -798,6 +798,19 @@ pub trait MeetingProvider: Send + Sync {
     fn extract_signed_display_name(&self, _raw_url: &str) -> Option<String> {
         None
     }
+    /// Returns `true` when `raw_url` indicates end-to-end encryption should be enabled upfront.
+    fn url_requests_e2ee(&self, raw_url: &str) -> bool {
+        conflux_common::has_generic_e2ee_url_flag(raw_url)
+    }
+    /// Appends or updates a user-entered meeting passcode on `raw_url` for this protocol.
+    fn apply_passcode_to_url(&self, raw_url: &str, passcode: &str) -> String {
+        conflux_common::append_passcode_query_param(raw_url, passcode)
+    }
+    /// Returns `true` when a protocol-specific error or denial reason string indicates the
+    /// server requires a room passcode / access code / password.
+    fn error_requests_passcode(&self, _err: &str) -> bool {
+        false
+    }
     fn capabilities(&self) -> Capabilities;
     /// Returns `0` if this provider cannot handle `url`, or `1..=100` confidence score.
     fn matches_url(&self, url: &str) -> u8;

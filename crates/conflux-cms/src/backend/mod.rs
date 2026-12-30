@@ -181,6 +181,10 @@ impl MeetingProvider for CmsProvider {
         CmsMeetingUrl::match_score(url)
     }
 
+    fn error_requests_passcode(&self, err: &str) -> bool {
+        err.to_ascii_lowercase().contains("invalidpasscode")
+    }
+
     fn create_backend(&self) -> CoreResult<Box<dyn MeetingBackend>> {
         Ok(Box::new(CmsBackend::new()))
     }

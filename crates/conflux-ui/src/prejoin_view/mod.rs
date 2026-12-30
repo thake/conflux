@@ -579,56 +579,8 @@ pub(crate) fn clear_join_status(lbl: &Label) {
 }
 
 /// Computes a normalized room identity key for passcode/E2EE field lifecycle.
-/// Preserves room-identifying query parameters (e.g. CMS `?id=`, BBB `?meetingID=`,
-/// SfB `lync15:confjoin?url=`) while stripping fragments and auth/passcode query parameters
-/// so editing whitespace or appending a passcode stays on the same room, whereas switching
-/// to a different room ID clears any stale passcode/E2EE secret.
 pub(crate) fn meeting_room_identity_key(raw_url: &str) -> String {
-    let without_frag = raw_url.trim().split('#').next().unwrap_or("").trim();
-    let (base, query_opt) = match without_frag.split_once('?') {
-        Some((b, q)) => (b, Some(q)),
-        None => (without_frag, None),
-    };
-    let norm_base = base.trim_end_matches('/').to_ascii_lowercase();
-    let Some(query) = query_opt else {
-        return norm_base;
-    };
-    let mut kept: Vec<String> = query
-        .split('&')
-        .filter_map(|pair| {
-            let p = pair.trim();
-            if p.is_empty() {
-                return None;
-            }
-            let key = p
-                .split('=')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if matches!(
-                key.as_str(),
-                "passcode"
-                    | "password"
-                    | "access_code"
-                    | "accesscode"
-                    | "secret"
-                    | "pin"
-                    | "pwd"
-                    | "key"
-                    | "e2ee"
-            ) {
-                return None;
-            }
-            Some(p.to_ascii_lowercase())
-        })
-        .collect();
-    if kept.is_empty() {
-        norm_base
-    } else {
-        kept.sort();
-        format!("{norm_base}?{}", kept.join("&"))
-    }
+    conflux_common::meeting_room_identity_key(raw_url)
 }
 
 #[cfg(test)]

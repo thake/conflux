@@ -77,6 +77,15 @@ impl MeetingProvider for JitsiProvider {
         JitsiMeetingUrl::match_score(url)
     }
 
+    fn url_requests_e2ee(&self, raw_url: &str) -> bool {
+        conflux_common::has_generic_e2ee_url_flag(raw_url)
+            || raw_url.to_ascii_lowercase().contains("config.e2ee")
+    }
+
+    fn error_requests_passcode(&self, err: &str) -> bool {
+        err.to_ascii_lowercase().contains("room password")
+    }
+
     fn create_backend(&self) -> CoreResult<Box<dyn MeetingBackend>> {
         Ok(Box::new(JitsiBackend::new()?))
     }

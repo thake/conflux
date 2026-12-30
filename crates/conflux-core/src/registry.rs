@@ -136,6 +136,43 @@ impl ProtocolRegistry {
             .iter()
             .find_map(|p| p.extract_signed_display_name(raw_url))
     }
+
+    /// Returns `true` when `raw_url` signals E2EE should be enabled (asking the matching provider
+    /// first, then falling back to generic `#e2ee` / `e2ee=true` flags).
+    pub fn url_requests_e2ee(&self, raw_url: &str) -> bool {
+        if let Some(p) = self.detect(raw_url) {
+            return p.url_requests_e2ee(raw_url);
+        }
+        conflux_common::has_generic_e2ee_url_flag(raw_url)
+            || self.providers.iter().any(|p| p.url_requests_e2ee(raw_url))
+    }
+
+    /// Applies a user-entered room passcode to `raw_url` using the matching provider's rules
+    /// (defaulting to the standard `?passcode=` query parameter).
+    pub fn apply_passcode_to_url(&self, raw_url: &str, passcode: &str) -> String {
+        if let Some(p) = self.detect(raw_url) {
+            p.apply_passcode_to_url(raw_url, passcode)
+        } else {
+            conflux_common::append_passcode_query_param(raw_url, passcode)
+        }
+    }
+
+    /// Returns `true` when an error or denial reason string indicates the server requires a
+    /// meeting passcode / access code / PIN (combining generic passcode markers with each
+    /// registered provider's protocol-specific error codes).
+    pub fn error_requests_passcode(&self, err: &str) -> bool {
+        let lower = err.to_ascii_lowercase();
+        if lower.contains("access token") || lower.contains("jwt") || lower.contains("guest access")
+        {
+            return false;
+        }
+        lower.contains("passcode")
+            || lower.contains("pin required")
+            || self
+                .providers
+                .iter()
+                .any(|p| p.error_requests_passcode(err))
+    }
 }
 
 /// Redacts SDES-SRTP master keys (`a=crypto:`), ICE passwords (`a=ice-pwd:`), and DTLS

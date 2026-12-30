@@ -169,6 +169,13 @@ impl MeetingProvider for MatrixProvider {
         MatrixCallUrl::match_score(url)
     }
 
+    fn url_requests_e2ee(&self, raw_url: &str) -> bool {
+        conflux_common::has_generic_e2ee_url_flag(raw_url)
+            || raw_url
+                .to_ascii_lowercase()
+                .contains("perparticipante2ee=true")
+    }
+
     fn create_backend(&self) -> CoreResult<Box<dyn MeetingBackend>> {
         Ok(Box::new(MatrixBackend::new()?))
     }

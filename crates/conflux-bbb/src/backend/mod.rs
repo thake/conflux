@@ -84,6 +84,11 @@ impl MeetingProvider for BbbProvider {
         BbbMeetingUrl::extract_signed_full_name(raw_url)
     }
 
+    fn error_requests_passcode(&self, err: &str) -> bool {
+        let lower = err.to_ascii_lowercase();
+        lower.contains("access code") || lower.contains("invalidaccesscode")
+    }
+
     fn create_backend(&self) -> CoreResult<Box<dyn MeetingBackend>> {
         Ok(Box::new(BbbBackend::new()?))
     }
