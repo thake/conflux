@@ -334,12 +334,12 @@ pub(crate) fn attach_moderator_menu(
 
     pop.set_child(Some(&vbox));
     let btn = MenuButton::builder()
-        .icon_name("view-more-symbolic")
         .popover(&pop)
         .tooltip_text("Moderator actions")
         .valign(gtk4::Align::Center)
         .css_classes(["flat"])
         .build();
+    crate::icons::set_menu_button_portable_icon(&btn, "view-more-symbolic");
     btn.update_property(&[gtk4::accessible::Property::Label("Moderator actions")]);
     row_widget.append(&btn);
 }

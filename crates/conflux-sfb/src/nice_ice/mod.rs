@@ -1,3 +1,4 @@
+mod proxy;
 mod sdp;
 #[cfg(test)]
 mod tests;
@@ -358,28 +359,36 @@ impl NiceIceSession {
     ) -> Result<Self> {
         type ResolvedRelay = (String, Option<u16>, Option<u16>, String, String);
         let mut resolved_relays: Vec<ResolvedRelay> = Vec::new();
+        let mut first_relay_target: Option<(String, u16)> = None;
         if let Some(tok) = mras {
             for r in &tok.relays {
                 let port = r.tcp_port.unwrap_or(443);
+                if first_relay_target.is_none() {
+                    first_relay_target = Some((r.host_name.clone(), port));
+                }
                 if let Ok(addrs) = tokio::net::lookup_host((r.host_name.as_str(), port)).await {
                     let addrs: Vec<SocketAddr> = addrs.collect();
-                    if let Some(chosen) = addrs
-                        .iter()
-                        .copied()
-                        .find(SocketAddr::is_ipv4)
-                        .or_else(|| addrs.into_iter().next())
-                    {
-                        resolved_relays.push((
-                            chosen.ip().to_string(),
-                            r.udp_port,
-                            r.tcp_port,
-                            tok.username.clone(),
-                            tok.password.clone(),
-                        ));
+                    let chosen_v4 = addrs.iter().copied().find(SocketAddr::is_ipv4);
+                    let chosen_v6 = addrs.iter().copied().find(SocketAddr::is_ipv6);
+                    for chosen in [chosen_v4, chosen_v6].into_iter().flatten() {
+                        let ip_str = chosen.ip().to_string();
+                        if !resolved_relays.iter().any(|(existing, up, tp, _, _)| {
+                            existing == &ip_str && *up == r.udp_port && *tp == r.tcp_port
+                        }) {
+                            resolved_relays.push((
+                                ip_str,
+                                r.udp_port,
+                                r.tcp_port,
+                                tok.username.clone(),
+                                tok.password.clone(),
+                            ));
+                        }
                     }
                 }
             }
         }
+
+        let nice_proxy = proxy::resolve_nice_proxy(first_relay_target.as_ref()).await;
 
         let (gather_tx, gather_rx) = tokio::sync::oneshot::channel::<()>();
         let ice_connected = Arc::new(AtomicBool::new(false));
@@ -404,6 +413,9 @@ impl NiceIceSession {
                 return Err(SfbError::MediaNegotiation(
                     "nice_agent_new returned NULL".into(),
                 ));
+            }
+            if let Some(ref pcfg) = nice_proxy {
+                proxy::apply_nice_proxy(agent as *mut c_void, pcfg);
             }
             if let Ok(local_ip) = std::env::var("CONFLUX_SFB_LOCAL_IP")
                 && let Ok(c_ip) = CString::new(local_ip.trim())

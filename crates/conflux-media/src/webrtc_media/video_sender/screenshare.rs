@@ -226,6 +226,7 @@ pub(super) fn link_linear_screenshare_frontend(
     }
 
     let scale = gst::ElementFactory::make("videoscale")
+        .property("add-borders", true)
         .build()
         .map_err(|_| MediaError::MissingElement("videoscale".into()))?;
     let conv = gst::ElementFactory::make("videoconvert")

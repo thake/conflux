@@ -21,10 +21,12 @@ use crate::stun::{ATTR_ERROR_CODE, ATTR_FINGERPRINT};
 use crate::stun::{
     ATTR_ICE_CONTROLLING, ATTR_MESSAGE_INTEGRITY, ATTR_MS_VERSION, ATTR_PRIORITY,
     ATTR_USE_CANDIDATE, ATTR_USERNAME, ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST,
-    MSG_BINDING_SUCCESS, STUN_MAGIC_COOKIE, decode_plain_address, decode_xor_address,
-    decode_xor_address_with_cookie, encode_xor_address,
+    MSG_BINDING_SUCCESS, STUN_MAGIC_COOKIE, decode_plain_address,
+    decode_xor_address_with_cookie_and_tid, encode_xor_address_with_tid,
 };
 pub use crate::stun::{ParsedStunMessage, build_stun_message, parse_stun_message};
+#[cfg(test)]
+use crate::stun::{decode_xor_address, encode_xor_address};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use hmac::{Hmac, Mac};
@@ -35,7 +37,7 @@ use sha2::Sha256;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tracing::{debug, info};
 
 type HmacSha1 = Hmac<Sha1>;
@@ -101,7 +103,7 @@ pub enum TurnTransport {
 pub struct TurnAllocation {
     pub transport: TurnTransport,
     pub socket: Option<UdpSocket>,
-    pub tcp_stream: Option<TcpStream>,
+    pub tcp_stream: Option<conflux_common::proxy::ProxyStream>,
     pub relay_server: SocketAddr,
     pub relayed_addr: SocketAddr,
     pub mapped_addr: Option<SocketAddr>,
@@ -162,7 +164,10 @@ impl TurnAllocation {
         let mut tx_id = [0u8; 12];
         rand::rng().fill_bytes(&mut tx_id);
         let attrs = vec![
-            (ATTR_XOR_PEER_ADDRESS, encode_xor_address(peer)),
+            (
+                ATTR_XOR_PEER_ADDRESS,
+                encode_xor_address_with_tid(peer, &tx_id),
+            ),
             (ATTR_USERNAME, self.username.as_bytes().to_vec()),
             (ATTR_REALM, self.realm.as_bytes().to_vec()),
             (ATTR_NONCE, self.nonce.as_bytes().to_vec()),
@@ -190,7 +195,10 @@ impl TurnAllocation {
         let mut tx_id = [0u8; 12];
         rand::rng().fill_bytes(&mut tx_id);
         let attrs = vec![
-            (ATTR_XOR_PEER_ADDRESS, encode_xor_address(peer)),
+            (
+                ATTR_XOR_PEER_ADDRESS,
+                encode_xor_address_with_tid(peer, &tx_id),
+            ),
             (ATTR_DATA, payload.to_vec()),
         ];
         let pkt = build_stun_message(MSG_SEND_INDICATION, tx_id, &attrs, None);
@@ -210,7 +218,9 @@ impl TurnAllocation {
             .attrs
             .iter()
             .find(|(t, _)| *t == ATTR_XOR_PEER_ADDRESS)
-            .and_then(|(_, v)| decode_xor_address(v))?;
+            .and_then(|(_, v)| {
+                decode_xor_address_with_cookie_and_tid(v, STUN_MAGIC_COOKIE, &parsed.tx_id)
+            })?;
         let data = parsed
             .attrs
             .iter()
@@ -268,7 +278,10 @@ pub async fn spawn_turn_udp_bridge(
                         let mut tx_id = [0u8; 12];
                         rand::rng().fill_bytes(&mut tx_id);
                         let attrs = vec![
-                            (ATTR_XOR_PEER_ADDRESS, encode_xor_address(peer_addr)),
+                            (
+                                ATTR_XOR_PEER_ADDRESS,
+                                encode_xor_address_with_tid(peer_addr, &tx_id),
+                            ),
                             (ATTR_DATA, from_gst[..n].to_vec()),
                         ];
                         let pkt = build_stun_message(MSG_SEND_INDICATION, tx_id, &attrs, None);
@@ -309,10 +322,19 @@ pub async fn allocate_mras_turn(mras: &MediaRelayAccessToken) -> Result<TurnAllo
         }
     });
 
+    let format_host_port = |host: &str, port: u16| -> String {
+        let trimmed = host.trim().trim_matches(['[', ']']);
+        if trimmed.contains(':') {
+            format!("[{trimmed}]:{port}")
+        } else {
+            format!("{trimmed}:{port}")
+        }
+    };
+
     let mut errors = Vec::new();
     for relay in ordered {
         let udp_port = relay.udp_port.unwrap_or(3478);
-        let udp_target = format!("{}:{udp_port}", relay.host_name);
+        let udp_target = format_host_port(&relay.host_name, udp_port);
         match allocate_turn_udp(&udp_target, &mras.username, &mras.password).await {
             Ok(alloc) => return Ok(alloc),
             Err(e) => {
@@ -322,7 +344,7 @@ pub async fn allocate_mras_turn(mras: &MediaRelayAccessToken) -> Result<TurnAllo
         }
 
         let tcp_port = relay.tcp_port.unwrap_or(443);
-        let tcp_target = format!("{}:{tcp_port}", relay.host_name);
+        let tcp_target = format_host_port(&relay.host_name, tcp_port);
         match allocate_turn_pseudo_tls(&tcp_target, &mras.username, &mras.password).await {
             Ok(alloc) => return Ok(alloc),
             Err(e) => {
@@ -338,27 +360,54 @@ pub async fn allocate_mras_turn(mras: &MediaRelayAccessToken) -> Result<TurnAllo
     )))
 }
 
-/// Performs RFC 5766 / `[MS-TURN]` two-step UDP Allocate.
+/// Performs RFC 5766 / `[MS-TURN]` two-step UDP Allocate, trying all resolved IPv4/IPv6
+/// endpoints so dual-stack DNS records work on both IPv4-only and IPv6-only networks.
 pub async fn allocate_turn_udp(
     server_host_port: &str,
     username: &str,
     password: &str,
 ) -> Result<TurnAllocation> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(server_host_port)
+    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host(server_host_port)
         .await
         .map_err(|e| {
             SfbError::MediaNegotiation(format!("DNS lookup {server_host_port} failed: {e}"))
         })?
         .collect();
-    let server_addr = addrs
-        .iter()
-        .copied()
-        .find(SocketAddr::is_ipv4)
-        .or_else(|| addrs.into_iter().next())
-        .ok_or_else(|| {
-            SfbError::MediaNegotiation(format!("no IP address for TURN server {server_host_port}"))
-        })?;
+    if addrs.is_empty() {
+        return Err(SfbError::MediaNegotiation(format!(
+            "no IP address for TURN server {server_host_port}"
+        )));
+    }
+    let has_local_v4 = conflux_common::discover_primary_ipv4().is_some();
+    addrs.sort_by_key(|a| {
+        if has_local_v4 {
+            usize::from(a.is_ipv6())
+        } else {
+            usize::from(a.is_ipv4())
+        }
+    });
+    let mut last_err = None;
+    for server_addr in addrs {
+        match allocate_turn_udp_addr(server_addr, username, password).await {
+            Ok(alloc) => return Ok(alloc),
+            Err(e) => {
+                debug!(%server_addr, error = %e, "TURN UDP attempt failed; trying next address");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        SfbError::MediaNegotiation(format!(
+            "no reachable IP for TURN server {server_host_port}"
+        ))
+    }))
+}
 
+async fn allocate_turn_udp_addr(
+    server_addr: SocketAddr,
+    username: &str,
+    password: &str,
+) -> Result<TurnAllocation> {
     let bind_addr = if server_addr.is_ipv6() {
         "[::]:0"
     } else {

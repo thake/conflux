@@ -51,6 +51,7 @@ pub fn discover_local_ips() -> Vec<IpAddr> {
 
                 let flags = ifa.ifa_flags as i32;
                 if (flags & libc::IFF_UP) == 0
+                    || (flags & libc::IFF_RUNNING) == 0
                     || (flags & libc::IFF_LOOPBACK) != 0
                     || ifa.ifa_addr.is_null()
                 {
@@ -98,6 +99,17 @@ pub fn discover_local_ips() -> Vec<IpAddr> {
             libc::freeifaddrs(ifap);
         }
     }
+
+    // Rank IPv6 Global Unicast (`2000::/3`) ahead of ULA (`fc00::/7`) so Internet-routable IPv6
+    // addresses are always bound first on dual-stack hosts with local FRITZ!Box/Tailscale ULAs.
+    let rank_v6 = |list: &mut Vec<IpAddr>| {
+        list.sort_by_key(|ip| match ip {
+            IpAddr::V6(v6) if (v6.segments()[0] & 0xe000) == 0x2000 => 0u8,
+            _ => 1u8,
+        });
+    };
+    rank_v6(&mut primary_v6);
+    rank_v6(&mut bridge_v6);
 
     let mut out = Vec::new();
     if !primary_v4.is_empty() {

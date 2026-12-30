@@ -36,6 +36,33 @@ impl SrtpVideoReceiver {
         headless_test: bool,
         dump_ppm_path: Option<String>,
     ) -> Result<Self> {
+        let hw_enabled = crate::hwaccel::is_hw_accel_enabled();
+        match Self::new_with_frame_dump_hw(
+            cfg,
+            payload_type,
+            headless_test,
+            dump_ppm_path.clone(),
+            hw_enabled,
+        ) {
+            Ok(rx) => Ok(rx),
+            Err(hw_err) if hw_enabled => {
+                tracing::warn!(
+                    error = %hw_err,
+                    "SrtpVideoReceiver HW pipeline build/link failed; retrying with CPU software decoder"
+                );
+                Self::new_with_frame_dump_hw(cfg, payload_type, headless_test, dump_ppm_path, false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn new_with_frame_dump_hw(
+        cfg: &SrtpEndpointConfig,
+        payload_type: i32,
+        headless_test: bool,
+        dump_ppm_path: Option<String>,
+        allow_hw: bool,
+    ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-srtp-video-rx");
         crate::pipeline::install_bus_drain_handler(&pipeline, "sfb-srtp-video-rx");
 
@@ -66,20 +93,8 @@ impl SrtpVideoReceiver {
             Some(caps_for_key.to_value())
         });
         let depay = make("rtph264depay")?;
-        let built_dec = match crate::hwaccel::build_video_decoder(
-            crate::hwaccel::VideoCodec::H264,
-            crate::hwaccel::is_hw_accel_enabled(),
-        ) {
-            Ok(d) => d,
-            Err(hw_err) if crate::hwaccel::is_hw_accel_enabled() => {
-                tracing::warn!(
-                    error = %hw_err,
-                    "SrtpVideoReceiver HW H.264 decoder failed; falling back to CPU software decoder"
-                );
-                crate::hwaccel::build_video_decoder(crate::hwaccel::VideoCodec::H264, false)?
-            }
-            Err(e) => return Err(e),
-        };
+        let built_dec =
+            crate::hwaccel::build_video_decoder(crate::hwaccel::VideoCodec::H264, allow_hw)?;
         crate::hwaccel::tune_software_video_decoder(&built_dec, false);
         let decoder_name = built_dec.element_name.clone();
         let is_hardware_decoder = built_dec.is_hardware;
@@ -477,92 +492,84 @@ impl MultiStreamVideoReceiver {
                 });
             }
 
-            let branch_bin = gst::Bin::with_name(&format!("gallery-ssrc-bin-{ssrc}"));
-            // Bounded leaky RTP packet queue before `rtph264depay`: large enough to hold a full
-            // FU-A fragmented H.264 IDR frame (up to 120 RTP packets / 256 KiB), yet strictly
-            // capped so a stalled decoder branch cannot grow memory unboundedly.
-            let Ok(queue) = gst::ElementFactory::make("queue")
-                .property_from_str("leaky", "downstream")
-                .property("max-size-buffers", 120u32)
-                .property("max-size-bytes", 256 * 1024u32)
-                .property("max-size-time", 0u64)
-                .build()
+            let try_build_branch = |allow_hw: bool| -> Option<(
+                gst::Bin,
+                gst::Element,
+                gst::Element,
+                String,
+                gst::GhostPad,
+            )> {
+                let branch_bin = gst::Bin::with_name(&format!("gallery-ssrc-bin-{ssrc}"));
+                let queue = gst::ElementFactory::make("queue")
+                    .property_from_str("leaky", "downstream")
+                    .property("max-size-buffers", 120u32)
+                    .property("max-size-bytes", 256 * 1024u32)
+                    .property("max-size-time", 0u64)
+                    .build()
+                    .ok()?;
+                let depay = gst::ElementFactory::make("rtph264depay").build().ok()?;
+                let built_dec =
+                    crate::hwaccel::build_video_decoder(crate::hwaccel::VideoCodec::H264, allow_hw)
+                        .ok()?;
+                let dec_label = built_dec.display_label();
+                let parse = gst::ElementFactory::make("h264parse").build().ok();
+                let dec = built_dec.element;
+                let conv = gst::ElementFactory::make("videoconvert").build().ok()?;
+                let sink = if headless_test {
+                    gst::ElementFactory::make("fakesink")
+                        .property("sync", false)
+                        .build()
+                        .ok()?
+                } else {
+                    gst::ElementFactory::make("gtk4paintablesink")
+                        .name(format!("gtk4-gallery-sink-{ssrc}"))
+                        .property("sync", false)
+                        .property("enable-last-sample", false)
+                        .build()
+                        .ok()?
+                };
+                branch_bin
+                    .add_many([&queue, &depay, &dec, &conv, &sink])
+                    .ok()?;
+                let linked = if let Some(ref p) = parse {
+                    branch_bin.add(p).is_ok()
+                        && gst::Element::link_many([&queue, &depay, p, &dec, &conv, &sink]).is_ok()
+                } else {
+                    gst::Element::link_many([&queue, &depay, &dec, &conv, &sink]).is_ok()
+                };
+                if !linked {
+                    let _ = branch_bin.set_state(gst::State::Null);
+                    return None;
+                }
+                let q_sink = queue.static_pad("sink")?;
+                let ghost = gst::GhostPad::with_target(&q_sink).ok()?;
+                let _ = ghost.set_active(true);
+                if branch_bin.add_pad(&ghost).is_err() {
+                    let _ = branch_bin.set_state(gst::State::Null);
+                    return None;
+                }
+                Some((branch_bin, dec, sink, dec_label, ghost))
+            };
+            let hw_enabled = crate::hwaccel::is_hw_accel_enabled();
+            let Some((branch_bin, dec, sink, dec_label, ghost)) = try_build_branch(hw_enabled)
+                .or_else(|| {
+                    if hw_enabled {
+                        tracing::warn!(
+                            ssrc,
+                            "Gallery H.264 HW branch link failed; falling back to software decoder"
+                        );
+                        try_build_branch(false)
+                    } else {
+                        None
+                    }
+                })
             else {
                 return;
             };
-            let Ok(depay) = gst::ElementFactory::make("rtph264depay").build() else {
-                return;
-            };
-            let Ok(built_dec) = crate::hwaccel::build_video_decoder(
-                crate::hwaccel::VideoCodec::H264,
-                crate::hwaccel::is_hw_accel_enabled(),
-            )
-            .or_else(|e| {
-                tracing::warn!(error = %e, ssrc, "Gallery H.264 HW decoder unavailable; falling back to software");
-                crate::hwaccel::build_video_decoder(crate::hwaccel::VideoCodec::H264, false)
-            }) else {
-                return;
-            };
-            let dec_label = built_dec.display_label();
-            let parse = gst::ElementFactory::make("h264parse").build().ok();
-            let dec = built_dec.element;
-            let Ok(conv) = gst::ElementFactory::make("videoconvert").build() else {
-                return;
-            };
-            let sink_res = if headless_test {
-                gst::ElementFactory::make("fakesink")
-                    .property("sync", false)
-                    .build()
-            } else {
-                gst::ElementFactory::make("gtk4paintablesink")
-                    .name(format!("gtk4-gallery-sink-{ssrc}"))
-                    .property("sync", false)
-                    .property("enable-last-sample", false)
-                    .build()
-            };
-            let Ok(sink) = sink_res else {
-                return;
-            };
-
-            if branch_bin
-                .add_many([&queue, &depay, &dec, &conv, &sink])
-                .is_err()
-            {
-                return;
-            }
-            let linked = if let Some(ref p) = parse {
-                branch_bin.add(p).is_ok()
-                    && gst::Element::link_many([&queue, &depay, p, &dec, &conv, &sink]).is_ok()
-            } else {
-                gst::Element::link_many([&queue, &depay, &dec, &conv, &sink]).is_ok()
-            };
-            if !linked {
+            if pipe.add(&branch_bin).is_err() {
                 let _ = branch_bin.set_state(gst::State::Null);
                 return;
             }
-            let Some(q_sink) = queue.static_pad("sink") else {
-                let _ = branch_bin.set_state(gst::State::Null);
-                return;
-            };
-            let Ok(ghost) = gst::GhostPad::with_target(&q_sink) else {
-                let _ = branch_bin.set_state(gst::State::Null);
-                return;
-            };
-            let _ = ghost.set_active(true);
-            if branch_bin.add_pad(&ghost).is_err() || pipe.add(&branch_bin).is_err() {
-                let _ = branch_bin.set_state(gst::State::Null);
-                return;
-            }
-
-            // Sync state downstream-to-upstream so downstream pads are ready before upstream flows
-            for elem in [&sink, &conv, &dec] {
-                let _ = elem.sync_state_with_parent();
-            }
-            if let Some(ref p) = parse {
-                let _ = p.sync_state_with_parent();
-            }
-            let _ = depay.sync_state_with_parent();
-            let _ = queue.sync_state_with_parent();
             let _ = branch_bin.sync_state_with_parent();
 
             let last_seen_ms = Arc::new(AtomicU64::new(now_ms));

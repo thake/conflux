@@ -1,7 +1,7 @@
 use super::context::AppContext;
 use crate::chat::sync_drawer_ui;
 use crate::i18n::tr;
-use crate::shortcuts::{matches_binding, matches_key_only};
+use crate::shortcuts::{matches_binding_with_keycode, matches_key_only_with_keycode};
 use crate::stage::{rebuild_stage, sync_popout_window};
 use crate::state::LayoutMode;
 use crate::theme::{DockStyle, set_dock_btn_state};
@@ -816,17 +816,17 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 }
             }
             // Push-to-Talk: consume OS key auto-repeat even if a modifier key was released
-            // before the base key (matches key-release `matches_key_only` behavior).
+            // before the base key (matches key-release `matches_key_only_with_keycode` behavior).
             if !typing
                 && media_key.borrow().ptt_active
-                && matches_key_only(&shortcuts.push_to_talk, key)
+                && matches_key_only_with_keycode(&shortcuts.push_to_talk, key, keycode)
             {
                 return glib::Propagation::Stop;
             }
             // Push-to-Talk: hold configured PTT key while muted (and not typing) to unmute temporarily
             if !typing
                 && mic_btn_key.property::<bool>("visible")
-                && matches_binding(&shortcuts.push_to_talk, key, mods)
+                && matches_binding_with_keycode(&shortcuts.push_to_talk, key, keycode, mods)
             {
                 let mut m = media_key.borrow_mut();
                 if m.ptt_active {
@@ -910,9 +910,9 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
 
         let media_rel = Rc::clone(&media);
         let mic_btn_rel = mic_btn.clone();
-        key_ctrl.connect_key_released(move |_, key, _, _| {
+        key_ctrl.connect_key_released(move |_, key, keycode, _| {
             let ptt_binding = media_rel.borrow().settings.shortcuts.push_to_talk.clone();
-            if matches_key_only(&ptt_binding, key) {
+            if matches_key_only_with_keycode(&ptt_binding, key, keycode) {
                 let mut m = media_rel.borrow_mut();
                 if m.ptt_active {
                     m.ptt_active = false;

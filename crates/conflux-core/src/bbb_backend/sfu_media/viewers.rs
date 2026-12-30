@@ -87,6 +87,7 @@ pub(super) struct RemoteViewersCtx {
     pub(super) remote_screen_bg: RemoteScreenSlot,
     pub(super) shared_video_sfu_view: SharedVideoSfuSlot,
     pub(super) bind_addr: SocketAddr,
+    pub(super) stun_servers: Vec<SocketAddr>,
     pub(super) turn_servers: Vec<conflux_media::TurnServerConfig>,
     pub(super) speakers_tx: broadcast::Sender<Vec<(String, f32)>>,
 }
@@ -110,6 +111,7 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
         remote_screen_bg,
         shared_video_sfu_view,
         bind_addr,
+        stun_servers,
         turn_servers,
         speakers_tx,
     } = ctx;
@@ -147,6 +149,7 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
         let mut screen_connect_slot = ScreenConnectSlot(None);
         let want_remote_screen = Arc::new(AtomicBool::new(false));
         let remote_screen_gen = Arc::new(AtomicU64::new(0));
+        let stun_servers_shared = Arc::new(stun_servers);
         let turn_servers_shared = Arc::new(turn_servers);
         let shared_wanted_ids: Arc<std::sync::Mutex<HashSet<String>>> =
             Arc::new(std::sync::Mutex::new(HashSet::new()));
@@ -418,6 +421,7 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                         let screen_slot_c = Arc::clone(&remote_screen_bg);
                         let want_c = Arc::clone(&want_remote_screen);
                         let gen_c = Arc::clone(&remote_screen_gen);
+                        let stun_c = Arc::clone(&stun_servers_shared);
                         let turn_c = Arc::clone(&turn_servers_shared);
                         screen_connect_slot.set(tokio::spawn(async move {
                             let Some((meeting_id, voice_conf, user_id, user_name)) =
@@ -462,7 +466,7 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                                         false,
                                         None,
                                         None,
-                                        &[],
+                                        &stun_c,
                                         &turn_c,
                                         None,
                                         true,
@@ -784,6 +788,7 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                     let stop_c = Arc::clone(&stopping_cams);
                     let closed_c = Arc::clone(&sfu_closed_view);
                     let wanted_c = Arc::clone(&shared_wanted_ids);
+                    let stun_c = Arc::clone(&stun_servers_shared);
                     let turn_c = Arc::clone(&turn_servers_shared);
                     viewer_tasks.spawn(async move {
                         let conn_guard = conn_guard;
@@ -823,7 +828,7 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                                     false,
                                     None,
                                     None,
-                                    &[],
+                                    &stun_c,
                                     &turn_c,
                                     None,
                                     true,

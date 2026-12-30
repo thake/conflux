@@ -5,6 +5,7 @@ mod viewers;
 
 use super::*;
 use policy::CameraThresholdDebouncer;
+pub(in crate::bbb_backend) use publish_guard::fetch_bbb_ice_servers;
 
 /// Single-flight shared BBB 3.0 `/bbb-webrtc-sfu` video WebSocket slot.
 ///
@@ -122,6 +123,7 @@ pub(super) async fn connect_sfu_audio_once(
     token: &str,
     cookie: Option<&str>,
     bind_addr: SocketAddr,
+    stun_servers: &[SocketAddr],
     turn_servers: &[conflux_media::TurnServerConfig],
 ) -> CoreResult<(BbbSfuClient, WebRtcHandle, broadcast::Receiver<SfuEvent>)> {
     let audio_sfu = BbbSfuClient::connect_with_cookie(ws_sfu_url, token, cookie)
@@ -141,7 +143,7 @@ pub(super) async fn connect_sfu_audio_once(
                 false,
                 None,
                 None,
-                &[],
+                stun_servers,
                 turn_servers,
                 None,
                 true,
@@ -167,6 +169,7 @@ pub(super) async fn connect_sfu_audio_once(
                 bind_addr,
                 opus_vp8_only: true,
                 verify_fingerprint: true,
+                stun_servers: stun_servers.to_vec(),
                 turn_servers: turn_servers.to_vec(),
                 ..Default::default()
             })
@@ -278,15 +281,8 @@ impl BbbBackend {
             .await
             .map_err(|e| CoreError::Protocol(e.to_string()))?;
         let cookie = self.client.sfu_cookie().await;
-        let turn_servers: Vec<conflux_media::TurnServerConfig> = self
-            .client
-            .fetch_turn_servers()
-            .await
-            .into_iter()
-            .filter_map(|(url, user, pass)| {
-                conflux_media::TurnServerConfig::parse_ice_url(&url, &user, &pass)
-            })
-            .collect();
+        let (stun_servers, turn_servers) = fetch_bbb_ice_servers(&self.client).await;
+        let stun_servers_for_sfu = stun_servers.clone();
         let turn_servers_for_sfu = turn_servers.clone();
 
         // Connect audio SFU with one retry (e.g. immediately after returning from a breakout room);
@@ -301,6 +297,7 @@ impl BbbBackend {
                     &token,
                     cookie.as_deref(),
                     bind_addr,
+                    &stun_servers,
                     &turn_servers,
                 )
                 .await
@@ -557,6 +554,7 @@ impl BbbBackend {
                 remote_screen_bg,
                 shared_video_sfu_view,
                 bind_addr,
+                stun_servers: stun_servers.clone(),
                 turn_servers: turn_servers.clone(),
                 speakers_tx,
             });
@@ -617,6 +615,7 @@ impl BbbBackend {
             token,
             cookie,
             bind_addr,
+            stun_servers_for_sfu,
             turn_servers_for_sfu,
             outbound_sinks_tx,
             inbound_tx,

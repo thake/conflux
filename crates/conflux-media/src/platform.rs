@@ -518,10 +518,10 @@ fn make_v4l2_camera_source(device: Option<&str>) -> Result<gst::Element> {
         };
         let is_hd_width = |s: &gst::StructureRef| -> bool {
             if let Ok(w) = s.get::<i32>("width") {
-                return w >= 640;
+                return w >= 1280;
             }
             if let Ok(r) = s.get::<gst::IntRange<i32>>("width") {
-                return r.max() >= 640;
+                return r.max() >= 1280;
             }
             true
         };
@@ -539,14 +539,9 @@ fn make_v4l2_camera_source(device: Option<&str>) -> Result<gst::Element> {
         return Ok(src);
     }
 
-    let jpeg_dec = if crate::hwaccel::is_hw_accel_enabled() {
-        gst::ElementFactory::make("vajpegdec")
-            .build()
-            .or_else(|_| gst::ElementFactory::make("jpegdec").build())
-    } else {
-        gst::ElementFactory::make("jpegdec").build()
-    };
-    let Ok(dec) = jpeg_dec else {
+    // Use reliable software `jpegdec` (unprobed `vajpegdec` frequently fails USB UVC YUV422
+    // MJPEG subsampling on Intel/AMD VA-API drivers).
+    let Ok(dec) = gst::ElementFactory::make("jpegdec").build() else {
         return Ok(src);
     };
     let jpeg_caps = gst::Caps::builder("image/jpeg").build();

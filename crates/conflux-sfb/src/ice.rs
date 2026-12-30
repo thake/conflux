@@ -2,7 +2,7 @@ use crate::error::{Result, SfbError};
 use crate::stun::{
     ATTR_ICE_CONTROLLING, ATTR_PRIORITY, ATTR_USE_CANDIDATE, ATTR_USERNAME,
     ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST, MSG_BINDING_SUCCESS, build_stun_message,
-    encode_xor_address, parse_stun_message, verify_stun_integrity,
+    encode_xor_address_with_tid, parse_stun_message, verify_stun_integrity,
 };
 use rand::RngCore;
 use std::collections::VecDeque;
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
 /// Single-socket ICE STUN + SRTP multiplexer.
@@ -177,7 +177,7 @@ pub async fn spawn_ice_srtp_bridge(
                                             continue;
                                         }
                                         debug!(%src, "Responding to inbound ICE STUN Binding Request");
-                                        let xaddr = encode_xor_address(src);
+                                        let xaddr = encode_xor_address_with_tid(src, &msg.tx_id);
                                         let resp = build_stun_message(
                                             MSG_BINDING_SUCCESS,
                                             msg.tx_id,
@@ -224,20 +224,22 @@ pub async fn spawn_ice_tcp_srtp_bridge(
     remote_pwd: String,
     gst_rx_addr: SocketAddr,
 ) -> Result<IceSrtpBridge> {
-    let stream = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(remote_tcp_peer))
-        .await
-        .map_err(|_| {
-            SfbError::MediaNegotiation(format!("ICE-TCP connect timeout to {remote_tcp_peer}"))
-        })?
-        .map_err(|e| {
-            SfbError::MediaNegotiation(format!("ICE-TCP connect to {remote_tcp_peer} failed: {e}"))
-        })?;
+    let stream = conflux_common::proxy::connect_tcp_with_proxy(
+        "turn",
+        &remote_tcp_peer.ip().to_string(),
+        remote_tcp_peer.port(),
+        Duration::from_secs(4),
+    )
+    .await
+    .map_err(|e| {
+        SfbError::MediaNegotiation(format!("ICE-TCP connect to {remote_tcp_peer} failed: {e}"))
+    })?;
 
     let advertised_udp_port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
     let _ = stream.set_nodelay(true);
     info!(%remote_tcp_peer, "Connected TCP socket to SfB Edge tcp-pass candidate");
 
-    let (tcp_rx, mut tcp_tx) = stream.into_split();
+    let (tcp_rx, mut tcp_tx) = tokio::io::split(stream);
 
     let gst_bridge_sock = UdpSocket::bind("127.0.0.1:0")
         .await
@@ -378,7 +380,8 @@ pub async fn spawn_ice_tcp_srtp_bridge(
                                         warn!(%remote_tcp_peer, "Ignoring unauthenticated inbound ICE-TCP STUN Binding Request");
                                         continue;
                                     }
-                                    let xaddr = encode_xor_address(remote_tcp_peer);
+                                    let xaddr =
+                                        encode_xor_address_with_tid(remote_tcp_peer, &msg.tx_id);
                                     let resp = build_stun_message(
                                         MSG_BINDING_SUCCESS,
                                         msg.tx_id,
@@ -495,7 +498,10 @@ mod tests {
             let resp = build_stun_message(
                 MSG_BINDING_SUCCESS,
                 req.tx_id,
-                &[(ATTR_XOR_MAPPED_ADDRESS, encode_xor_address(peer))],
+                &[(
+                    ATTR_XOR_MAPPED_ADDRESS,
+                    encode_xor_address_with_tid(peer, &req.tx_id),
+                )],
                 Some((b"remotePwd12345678901234", false)),
             );
             sock.write_all(&(resp.len() as u16).to_be_bytes())

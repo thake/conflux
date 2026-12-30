@@ -8,6 +8,6 @@ Icon=org.thake.Conflux
 Terminal=false
 Categories=Network;Chat;InstantMessaging;
 Keywords=conflux;meeting;conference;video;lync;sfb;bbb;bigbluebutton;livekit;jitsi;matrix;element;cms;cisco;
-MimeType=x-scheme-handler/lync15;x-scheme-handler/sfb;x-scheme-handler/livekit;x-scheme-handler/jitsi;x-scheme-handler/matrix;x-scheme-handler/cms;
+MimeType=x-scheme-handler/lync15;x-scheme-handler/sfb;x-scheme-handler/livekit;x-scheme-handler/jitsi;x-scheme-handler/org.jitsi.meet;x-scheme-handler/matrix;x-scheme-handler/element;x-scheme-handler/cms;
 StartupNotify=true
 StartupWMClass=org.thake.Conflux

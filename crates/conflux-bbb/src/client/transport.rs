@@ -1,7 +1,8 @@
 use super::*;
 
-type GraphQlWsStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type GraphQlWsStream = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<conflux_common::proxy::ProxyStream>,
+>;
 
 pub(super) fn build_bbb_http_client(cookie_jar: Arc<reqwest::cookie::Jar>) -> Result<Client> {
     let mut default_headers = reqwest::header::HeaderMap::new();

@@ -214,8 +214,9 @@ pub fn matches_binding(binding_str: &str, key: gdk::Key, mods: gdk::ModifierType
 }
 
 /// Matches a GTK key event `(key, keycode, mods)` against a configured binding string, falling
-/// back to the hardware `keycode`'s group-0 (Latin) keysym via `gdk::Display::map_keycode()`
-/// when the active XKB layout is non-Latin (Cyrillic, Greek, Arabic, Hebrew, Ukrainian) or AZERTY.
+/// back to the hardware `keycode`'s keysym across all configured XKB groups via
+/// `gdk::Display::map_keycode()` when the active layout is non-Latin (Cyrillic, Greek, Arabic,
+/// Hebrew, Ukrainian) or AZERTY.
 pub fn matches_binding_with_keycode(
     binding_str: &str,
     key: gdk::Key,
@@ -238,9 +239,9 @@ pub fn matches_binding_with_keycode(
     let Some(entries) = display.map_keycode(keycode) else {
         return false;
     };
-    entries.into_iter().any(|(keymap_key, mapped_key)| {
-        keymap_key.group() == 0 && normalize_event_key(mapped_key) == expected.key
-    })
+    entries
+        .into_iter()
+        .any(|(_, mapped_key)| normalize_event_key(mapped_key) == expected.key)
 }
 
 /// Matches just the key of a Push-to-Talk binding on key release (since modifiers may be released
@@ -250,6 +251,26 @@ pub fn matches_key_only(binding_str: &str, key: gdk::Key) -> bool {
         return false;
     };
     normalize_event_key(key) == expected.key
+}
+
+/// Matches just the key of a Push-to-Talk binding across any XKB layout group using `keycode`.
+pub fn matches_key_only_with_keycode(binding_str: &str, key: gdk::Key, keycode: u32) -> bool {
+    if matches_key_only(binding_str, key) {
+        return true;
+    }
+    let Some(expected) = parse_binding(binding_str) else {
+        return false;
+    };
+    use gtk4::gdk::prelude::DisplayExtManual;
+    let Some(display) = gdk::Display::default() else {
+        return false;
+    };
+    let Some(entries) = display.map_keycode(keycode) else {
+        return false;
+    };
+    entries
+        .into_iter()
+        .any(|(_, mapped_key)| normalize_event_key(mapped_key) == expected.key)
 }
 
 /// Assigns `new_binding` to `action`, clearing any conflicting action that previously held the

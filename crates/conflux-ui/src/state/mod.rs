@@ -33,6 +33,7 @@ pub(crate) enum UiMsg {
     CapabilitiesUpdated(conflux_core::Capabilities),
     ProtocolBadge(String),
     MediaStatus(String),
+    DevicesInitialized(conflux_media::DeviceSnapshot),
     DevicesChanged(conflux_media::DeviceSnapshot),
     SrtpAudioReady {
         local_rx_port: u16,

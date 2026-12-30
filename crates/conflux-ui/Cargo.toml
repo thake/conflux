@@ -43,7 +43,7 @@ name = "conflux"
 maintainer = "Conflux Contributors"
 section = "net"
 priority = "optional"
-depends = "$auto, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-gtk4, gstreamer1.0-pipewire | gstreamer1.0-pulseaudio | gstreamer1.0-alsa, libnice10, xdg-desktop-portal"
+depends = "$auto, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-libav, gstreamer1.0-gtk4, gstreamer1.0-x, gstreamer1.0-pipewire, libnice10, xdg-desktop-portal"
 extended-description = """Conflux — native Linux GTK4 multi-protocol video conferencing client \
 supporting BigBlueButton 3.0 & 4.0, Jitsi Meet, MatrixRTC / Element Call, \
 Standalone LiveKit, Cisco Meeting Server Web Bridge 3, and Skype for Business \

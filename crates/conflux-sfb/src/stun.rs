@@ -213,6 +213,10 @@ pub fn append_attr(buf: &mut Vec<u8>, attr_type: u16, value: &[u8]) {
 }
 
 pub fn encode_xor_address(addr: SocketAddr) -> Vec<u8> {
+    encode_xor_address_with_tid(addr, &[0u8; 12])
+}
+
+pub fn encode_xor_address_with_tid(addr: SocketAddr, txn_id: &[u8; 12]) -> Vec<u8> {
     match addr {
         SocketAddr::V4(v4) => {
             let xport = v4.port() ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
@@ -224,7 +228,7 @@ pub fn encode_xor_address(addr: SocketAddr) -> Vec<u8> {
             out.extend_from_slice(&xip.to_be_bytes());
             out
         }
-        SocketAddr::V6(v6) => encode_xor_address_v6(v6, STUN_MAGIC_COOKIE, &[0u8; 12]),
+        SocketAddr::V6(v6) => encode_xor_address_v6(v6, STUN_MAGIC_COOKIE, txn_id),
     }
 }
 

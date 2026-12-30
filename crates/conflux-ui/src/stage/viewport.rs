@@ -108,7 +108,7 @@ pub(crate) fn compute_remote_tile_viewports_with_strip_and_self(
         mode,
         stage_w,
         stage_h,
-        scale_factor,
+        f64::from(scale_factor.max(1)),
         rdp_inline,
         dock_self,
         pinned,
@@ -128,7 +128,7 @@ pub(crate) fn compute_remote_tile_viewports_detailed(
     mode: LayoutMode,
     stage_w: u32,
     stage_h: u32,
-    scale_factor: u32,
+    scale_factor: f64,
     rdp_inline: bool,
     dock_self: bool,
     pinned: &[u32],
@@ -141,8 +141,12 @@ pub(crate) fn compute_remote_tile_viewports_detailed(
     right_strip_w: i32,
     tiles: &[(u32, Option<&str>, bool)],
 ) -> Vec<(String, u32, u32, bool, u32)> {
-    let scale = scale_factor.max(1);
-    let phys = |v: u32| v.saturating_mul(scale);
+    let scale = if scale_factor.is_finite() && scale_factor >= 1.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let phys = |v: u32| ((f64::from(v) * scale).round() as u32).max(1);
     let sw = stage_w.max(320);
     let sh = stage_h.max(240);
     let presenter_set: std::collections::HashSet<usize> =
@@ -295,16 +299,15 @@ pub(crate) fn sync_remote_video_viewports(
     let alloc_h = stage_container.height();
     let stage_w = if alloc_w > 64 { alloc_w as u32 } else { 1280 };
     let stage_h = if alloc_h > 64 { alloc_h as u32 } else { 720 };
-    // Use fractional surface scale (GTK 4.12+) so 125%/150% HiDPI reports accurate pixel dimensions
-    // instead of doubling bandwidth demand via integer `scale_factor() == 2`.
+    // Use fractional surface scale (GTK 4.12+) so 125%/150% HiDPI reports accurate physical
+    // pixel dimensions while keeping layout/pagination planning strictly in logical pixels
+    // (100% matching `rebuild_stage()`).
     let frac_scale = stage_container
         .native()
         .and_then(|n| n.surface())
         .map(|s| s.scale())
         .filter(|&sc| sc.is_finite() && sc >= 1.0)
         .unwrap_or_else(|| f64::from(stage_container.scale_factor().max(1)));
-    let stage_phys_w = ((f64::from(stage_w) * frac_scale).round() as u32).max(1);
-    let stage_phys_h = ((f64::from(stage_h) * frac_scale).round() as u32).max(1);
 
     let mut m = media.borrow_mut();
     let Some(cmd_tx) = m.webrtc_cmd_tx.clone() else {
@@ -372,9 +375,9 @@ pub(crate) fn sync_remote_video_viewports(
         .is_some();
     let mut reports = compute_remote_tile_viewports_detailed(
         m.layout_mode,
-        stage_phys_w,
-        stage_phys_h,
-        1,
+        stage_w,
+        stage_h,
+        frac_scale,
         rdp_inline,
         dock_self,
         &m.pinned_ssrcs,
@@ -383,8 +386,8 @@ pub(crate) fn sync_remote_video_viewports(
         &presenter_strip_indices,
         m.stage_page,
         m.settings.max_videos_per_page as usize,
-        ((f64::from(m.horizontal_strip_height) * frac_scale).round() as i32).max(1),
-        ((f64::from(m.right_strip_width) * frac_scale).round() as i32).max(1),
+        m.horizontal_strip_height,
+        m.right_strip_width,
         &tile_refs,
     );
     if let Some(pop_mid) = popped_ss_mid {

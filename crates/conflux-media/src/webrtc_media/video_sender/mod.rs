@@ -290,6 +290,7 @@ impl WebRtcVideoSender {
                 .build()
                 .map_err(|_| MediaError::MissingElement("videoconvert".into()))?;
             let scale = gst::ElementFactory::make("videoscale")
+                .property("add-borders", is_screenshare)
                 .build()
                 .map_err(|_| MediaError::MissingElement("videoscale".into()))?;
             let mut rgba_caps_builder = gst::Caps::builder("video/x-raw")
@@ -438,11 +439,13 @@ impl WebRtcVideoSender {
                 hwaccel::build_video_encoder(codec, initial_bitrate_bps, fps.max(15), allow_hw)?;
             hwaccel::tune_vpx_encoder(&built_enc, is_screenshare, height);
             let h264_out_stage = if codec == VideoCodec::H264 {
-                let h264_caps = gst::Caps::builder("video/x-h264")
-                    .field("profile", "constrained-baseline")
+                let mut h264_caps_b = gst::Caps::builder("video/x-h264")
                     .field("stream-format", "byte-stream")
-                    .field("alignment", "au")
-                    .build();
+                    .field("alignment", "au");
+                if !built_enc.element_name.contains("v4l2") {
+                    h264_caps_b = h264_caps_b.field("profile", "constrained-baseline");
+                }
+                let h264_caps = h264_caps_b.build();
                 let cf = gst::ElementFactory::make("capsfilter")
                     .property("caps", &h264_caps)
                     .build()

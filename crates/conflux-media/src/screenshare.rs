@@ -222,19 +222,27 @@ pub async fn request_wayland_screencast_with_parent(
                     .set_persist_mode(PersistMode::DoNot),
             )
             .await
-            .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
+            .map_err(|e| (false, MediaError::ScreenCast(e.to_string())))?;
 
         let response = proxy
             .start(&session, parent_ident.as_ref(), Default::default())
             .await
-            .map_err(|e| MediaError::ScreenCast(e.to_string()))?
+            .map_err(|e| (false, MediaError::ScreenCast(e.to_string())))?
             .response()
-            .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
+            .map_err(|e| {
+                let cancelled = matches!(
+                    e,
+                    ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)
+                );
+                (cancelled, MediaError::ScreenCast(e.to_string()))
+            })?;
 
-        let stream = response
-            .streams()
-            .first()
-            .ok_or_else(|| MediaError::ScreenCast("no screen/window stream selected".into()))?;
+        let stream = response.streams().first().ok_or_else(|| {
+            (
+                false,
+                MediaError::ScreenCast("no screen/window stream selected".into()),
+            )
+        })?;
         let node_id = stream.pipe_wire_node_id();
         let (width, height) = compute_share_dimensions(stream.size());
         let portal_size = stream.size();
@@ -244,9 +252,9 @@ pub async fn request_wayland_screencast_with_parent(
         let pipewire_fd = proxy
             .open_pipe_wire_remote(&session, Default::default())
             .await
-            .map_err(|e| MediaError::ScreenCast(e.to_string()))?;
+            .map_err(|e| (false, MediaError::ScreenCast(e.to_string())))?;
 
-        Ok::<_, MediaError>((
+        Ok::<_, (bool, MediaError)>((
             pipewire_fd,
             node_id,
             width,
@@ -260,10 +268,14 @@ pub async fn request_wayland_screencast_with_parent(
 
     let (pipewire_fd, node_id, width, height, is_monitor, position, portal_size) = match acquire {
         Ok(vals) => vals,
-        Err(err) => {
+        Err((user_cancelled, err)) => {
             // Explicitly close the portal session on any early error or user cancellation so
             // xdg-desktop-portal does not leak a dangling ScreenCast session.
             let _ = session.close().await;
+            if !user_cancelled && let Some(x11_sess) = try_x11_screencast_fallback(&err.to_string())
+            {
+                return Ok(x11_sess);
+            }
             return Err(err);
         }
     };
@@ -362,6 +374,13 @@ fn try_x11_screencast_fallback(portal_err: &str) -> Option<ScreenCastSession> {
 /// Non-Linux screen-capture session initializer (macOS AVFoundation / Windows D3D11).
 #[cfg(not(target_os = "linux"))]
 pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
+    request_wayland_screencast_with_parent(None).await
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn request_wayland_screencast_with_parent(
+    _parent_window_id: Option<String>,
+) -> Result<ScreenCastSession> {
     let (width, height) = compute_share_dimensions(None);
     info!(
         width,
@@ -375,6 +394,7 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
         is_monitor: true,
         position: None,
         portal_size: Some((i32::from(width), i32::from(height))),
+        is_x11: false,
     })
 }
 

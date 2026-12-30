@@ -78,18 +78,25 @@ impl LiveKitSession {
                 height.max(240) as i32,
                 20,
             );
-            conflux_media::SimulcastLayerSpec::adapt_for_host_hardware(
+            let adapted = conflux_media::SimulcastLayerSpec::adapt_for_host_hardware(
                 base_layers,
                 hw_multi_session,
-            )
-            .into_iter()
-            .map(|s| LiveKitSimulcastLayer {
-                rid: s.rid,
-                width: s.width as u32,
-                height: s.height as u32,
-                bitrate: s.max_bitrate_bps,
-            })
-            .collect()
+            );
+            // Collapse single-layer adapted plans (e.g. <=2-core CPU-only hosts) to standard
+            // non-simulcast video instead of emitting a single-RID `a=simulcast:send f` line.
+            if adapted.len() <= 1 {
+                Vec::new()
+            } else {
+                adapted
+                    .into_iter()
+                    .map(|s| LiveKitSimulcastLayer {
+                        rid: s.rid,
+                        width: s.width as u32,
+                        height: s.height as u32,
+                        bitrate: s.max_bitrate_bps,
+                    })
+                    .collect()
+            }
         } else {
             Vec::new()
         };
@@ -495,11 +502,39 @@ impl LiveKitSession {
             .await
             .map_err(|e| CoreError::Media(e.to_string()))?;
 
+        let mut turn_servers: Vec<conflux_media::TurnServerConfig> = self
+            .join_info
+            .ice_servers
+            .iter()
+            .flat_map(|s| {
+                s.urls.iter().filter_map(|u| {
+                    conflux_media::TurnServerConfig::parse_ice_url(u, &s.username, &s.credential)
+                })
+            })
+            .collect();
+        turn_servers.extend(self.extra_turn_servers.iter().cloned());
+        let mut stun_urls: Vec<String> = self
+            .join_info
+            .ice_servers
+            .iter()
+            .flat_map(|s| s.urls.iter())
+            .filter(|u| {
+                let low = u.trim().to_ascii_lowercase();
+                low.starts_with("stun:") || low.starts_with("stuns:")
+            })
+            .cloned()
+            .collect();
+        stun_urls.extend(self.extra_stun_urls.iter().cloned());
+        let stun_servers = super::resolve_stun_urls(&stun_urls).await;
+
         let (mut peer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
             audio: kind == LiveKitTrackKind::Audio,
             video: kind == LiveKitTrackKind::Video,
             direction: WebRtcDirection::SendOnly,
             bind_addr,
+            stun_servers,
+            turn_servers,
+            e2ee: self.e2ee.clone(),
             ..Default::default()
         })
         .await

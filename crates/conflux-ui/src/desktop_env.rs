@@ -87,12 +87,126 @@ pub(crate) fn clamp_window_size_to_monitor(
     if geom.width() <= 0 || geom.height() <= 0 {
         return (preferred_w, preferred_h);
     }
-    // Leave room for desktop panels/docks (~90% width, ~86% height).
-    let max_w = ((geom.width() as f64) * 0.90).round() as i32;
-    let max_h = ((geom.height() as f64) * 0.86).round() as i32;
-    let w = preferred_w.min(max_w.max(min_w));
-    let h = preferred_h.min(max_h.max(min_h));
+    // Leave room for desktop panels/docks (~90% width, ~86% height), never exceeding the
+    // monitor's logical work area even on 1366×768@150% or 1920×1080@200% screens.
+    let max_w = (((geom.width() as f64) * 0.90).round() as i32).max(320);
+    let max_h = (((geom.height() as f64) * 0.86).round() as i32).max(240);
+    let eff_min_w = min_w.min(max_w);
+    let eff_min_h = min_h.min(max_h);
+    let w = preferred_w.min(max_w).max(eff_min_w);
+    let h = preferred_h.min(max_h).max(eff_min_h);
     (w, h)
+}
+
+/// Exports a Freedesktop portal parent window identifier (`"x11:<hex_xid>"` on X11 or
+/// `"wayland:<handle>"` on Wayland) for `window` using runtime GTK4 backend symbols, falling
+/// back cleanly to `None` when running headless/Xvfb or if export is unsupported.
+pub(crate) fn export_window_identifier<F>(window: &impl IsA<gtk4::Widget>, callback: F)
+where
+    F: FnOnce(Option<String>) + 'static,
+{
+    let Some(surface) = window.native().and_then(|n| n.surface()) else {
+        callback(None);
+        return;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
+
+        const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
+        unsafe extern "C" {
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+            fn g_type_check_instance_is_a(instance: *mut c_void, iface_type: usize) -> c_int;
+        }
+        let surf_ptr: *mut c_void = surface.as_ptr() as *mut c_void;
+
+        // 1. X11 backend (`gdk_x11_surface_get_xid`)
+        unsafe {
+            let fn_type = dlsym(RTLD_DEFAULT, c"gdk_x11_surface_get_type".as_ptr());
+            let fn_xid = dlsym(RTLD_DEFAULT, c"gdk_x11_surface_get_xid".as_ptr());
+            if !fn_type.is_null() && !fn_xid.is_null() {
+                let get_type: unsafe extern "C" fn() -> usize = std::mem::transmute(fn_type);
+                if g_type_check_instance_is_a(surf_ptr, get_type()) != 0 {
+                    let get_xid: unsafe extern "C" fn(*mut c_void) -> c_ulong =
+                        std::mem::transmute(fn_xid);
+                    let xid = get_xid(surf_ptr);
+                    if xid != 0 {
+                        callback(Some(format!("x11:{xid:x}")));
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 2. Wayland backend (`gdk_wayland_toplevel_export_handle`)
+        unsafe {
+            let fn_type = dlsym(RTLD_DEFAULT, c"gdk_wayland_toplevel_get_type".as_ptr());
+            let fn_export = dlsym(RTLD_DEFAULT, c"gdk_wayland_toplevel_export_handle".as_ptr());
+            if !fn_type.is_null() && !fn_export.is_null() {
+                let get_type: unsafe extern "C" fn() -> usize = std::mem::transmute(fn_type);
+                if g_type_check_instance_is_a(surf_ptr, get_type()) != 0 {
+                    type WaylandExportCb =
+                        unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void);
+                    type ExportFn = unsafe extern "C" fn(
+                        *mut c_void,
+                        WaylandExportCb,
+                        *mut c_void,
+                        Option<unsafe extern "C" fn(*mut c_void)>,
+                    ) -> c_int;
+                    struct CbBox {
+                        cb: Option<Box<dyn FnOnce(Option<String>)>>,
+                    }
+                    unsafe extern "C" fn on_exported(
+                        _toplevel: *mut c_void,
+                        handle: *const c_char,
+                        user_data: *mut c_void,
+                    ) {
+                        if user_data.is_null() {
+                            return;
+                        }
+                        let boxed = unsafe { &mut *(user_data as *mut CbBox) };
+                        let ident = if handle.is_null() {
+                            None
+                        } else {
+                            let s = unsafe { CStr::from_ptr(handle) }.to_string_lossy();
+                            (!s.is_empty()).then(|| format!("wayland:{s}"))
+                        };
+                        if let Some(cb) = boxed.cb.take() {
+                            cb(ident);
+                        }
+                    }
+                    unsafe extern "C" fn destroy_cb(user_data: *mut c_void) {
+                        if !user_data.is_null() {
+                            let mut boxed = unsafe { Box::from_raw(user_data as *mut CbBox) };
+                            if let Some(cb) = boxed.cb.take() {
+                                cb(None);
+                            }
+                        }
+                    }
+                    let export_handle: ExportFn = std::mem::transmute(fn_export);
+                    let raw_box = Box::into_raw(Box::new(CbBox {
+                        cb: Some(Box::new(callback)),
+                    }));
+                    let ok = export_handle(
+                        surf_ptr,
+                        on_exported,
+                        raw_box as *mut c_void,
+                        Some(destroy_cb),
+                    );
+                    if ok != 0 {
+                        return;
+                    }
+                    // `destroy_cb` is NOT called when `export_handle` returns FALSE: clean up now.
+                    let mut boxed = Box::from_raw(raw_box);
+                    if let Some(cb) = boxed.cb.take() {
+                        cb(None);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    callback(None);
 }
 
 /// Cached Freedesktop `org.freedesktop.portal.Settings` `color-scheme` value:
@@ -201,14 +315,14 @@ fn extract_portal_u32(v: &glib::Variant) -> Option<u32> {
 }
 
 fn update_portal_scheme<F: Fn(bool)>(code: u32, on_change: &F) {
-    // Freedesktop spec: 0 = no preference, 1 = prefer dark, 2 = prefer light
+    // Freedesktop spec: 0 = no preference (light default on GNOME), 1 = prefer dark, 2 = prefer light
     let encoded = match code {
         1 => 1u8,
         2 => 2u8,
         _ => 0u8,
     };
     let prev = PORTAL_COLOR_SCHEME.swap(encoded, Ordering::Relaxed);
-    if prev != encoded && encoded != 0 {
+    if prev != encoded {
         on_change(encoded == 1);
     }
 }

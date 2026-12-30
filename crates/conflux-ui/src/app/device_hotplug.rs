@@ -40,6 +40,58 @@ fn refresh_dropdown(
     res
 }
 
+/// Applies the initial background-enumerated [`DeviceSnapshot`] at startup, populating
+/// Settings dropdowns and reconciling persisted device selections silently (without emitting
+/// live "unplugged" toasts if a previously saved USB headset is not connected at launch).
+pub(crate) fn handle_devices_initialized(ctx: &AppContext, snapshot: DeviceSnapshot) {
+    let (cur_mic, cur_spk, cur_cam) = {
+        let m = ctx.media.borrow();
+        (
+            m.selected_mic.clone(),
+            m.selected_speaker.clone(),
+            m.selected_camera.clone(),
+        )
+    };
+
+    ctx.settings.suppress_device_sync.set(true);
+    let mic_res = refresh_dropdown(
+        &ctx.settings.mic_dropdown,
+        &ctx.settings.mic_targets,
+        &snapshot.mics,
+        cur_mic.as_deref(),
+    );
+    let spk_res = refresh_dropdown(
+        &ctx.settings.speaker_dropdown,
+        &ctx.settings.speaker_targets,
+        &snapshot.speakers,
+        cur_spk.as_deref(),
+    );
+    let cam_res = refresh_dropdown(
+        &ctx.settings.camera_dropdown,
+        &ctx.settings.camera_targets,
+        &snapshot.cameras,
+        cur_cam.as_deref(),
+    );
+    ctx.settings.suppress_device_sync.set(false);
+
+    let mut m = ctx.media.borrow_mut();
+    if mic_res.fell_back_to_default {
+        m.selected_mic = None;
+    }
+    if spk_res.fell_back_to_default {
+        m.selected_speaker = None;
+    }
+    if cam_res.fell_back_to_default {
+        m.selected_camera = None;
+    }
+    info!(
+        mics = snapshot.mics.len(),
+        speakers = snapshot.speakers.len(),
+        cameras = snapshot.cameras.len(),
+        "Populated audio/video device lists asynchronously"
+    );
+}
+
 /// Applies a refreshed [`DeviceSnapshot`] to the Settings dropdowns and active media pipelines.
 pub(crate) fn handle_devices_changed(ctx: &AppContext, snapshot: DeviceSnapshot) {
     let (cur_mic, cur_spk, cur_cam) = {

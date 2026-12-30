@@ -441,18 +441,22 @@ pub fn should_prefer_h264_encode() -> bool {
     is_hw_accel_enabled() && probe_capabilities().h264_enc.is_some()
 }
 
-/// Returns `true` when at least one local GStreamer AV1 encoder or decoder plugin is available
-/// so WebRTC SDP offers only advertise AV1 when the host can actually encode/decode it.
+/// Returns `true` when at least one usable local GStreamer AV1 encoder or decoder is available
+/// (honoring `--no-hw-accel` / Settings toggle and live-verified GPU capabilities) so WebRTC
+/// SDP offers only advertise AV1 when the host can actually encode/decode it.
 pub fn has_av1_support() -> bool {
-    gst::ElementFactory::find("svtav1enc").is_some()
+    let sw_ok = gst::ElementFactory::find("svtav1enc").is_some()
         || gst::ElementFactory::find("av1enc").is_some()
-        || gst::ElementFactory::find("vaav1enc").is_some()
-        || gst::ElementFactory::find("nvav1enc").is_some()
-        || gst::ElementFactory::find("qsvav1enc").is_some()
         || gst::ElementFactory::find("dav1ddec").is_some()
-        || gst::ElementFactory::find("av1dec").is_some()
-        || gst::ElementFactory::find("vaav1dec").is_some()
-        || gst::ElementFactory::find("nvav1dec").is_some()
+        || gst::ElementFactory::find("av1dec").is_some();
+    if sw_ok {
+        return true;
+    }
+    if !is_hw_accel_enabled() {
+        return false;
+    }
+    let caps = probe_capabilities();
+    caps.av1_enc.is_some() || caps.av1_dec.is_some()
 }
 
 /// Returns a display summary of the active acceleration state without probing GPU drivers when
@@ -466,9 +470,9 @@ pub fn active_summary_label() -> String {
 
 /// Returns the cached hardware video acceleration capabilities verified on this machine.
 /// Must be called after `gstreamer::init()`. Returns empty capabilities without touching GPU
-/// drivers when force-disabled via `--no-hw-accel` or `CONFLUX_HW_ACCEL=0`.
+/// drivers when disabled via `--no-hw-accel`, `CONFLUX_HW_ACCEL=0`, or persisted Settings.
 pub fn probe_capabilities() -> &'static HwAccelCapabilities {
-    if is_hw_accel_force_disabled() {
+    if !is_hw_accel_enabled() {
         return &EMPTY_HW_CAPS;
     }
     HW_CAPS_CACHE.get_or_init(|| {

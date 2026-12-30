@@ -40,12 +40,10 @@ pub(crate) fn build_self_pip(
         .child(&picture)
         .build();
     clamp.set_cursor_from_name(Some("grab"));
-    let mute_badge = gtk4::Image::builder()
-        .icon_name("microphone-disabled-symbolic")
-        .pixel_size(13)
-        .visible(true)
-        .css_classes(["tile-mute-icon"])
-        .build();
+    let mute_badge =
+        crate::icons::make_portable_icon_image_sized("microphone-disabled-symbolic", 13);
+    mute_badge.set_visible(true);
+    mute_badge.add_css_class("tile-mute-icon");
     let pill = GtkBox::builder()
         .orientation(Orientation::Horizontal)
         .spacing(5)
@@ -247,12 +245,10 @@ pub(crate) fn build_docked_self_tile(
         .content_fit(ContentFit::Cover)
         .build();
     let pill_margin = if strip_size.is_some() { 4 } else { 6 };
-    let mute_icon = gtk4::Image::builder()
-        .icon_name("microphone-disabled-symbolic")
-        .pixel_size(13)
-        .visible(false)
-        .css_classes(["tile-mute-icon"])
-        .build();
+    let mute_icon =
+        crate::icons::make_portable_icon_image_sized("microphone-disabled-symbolic", 13);
+    mute_icon.set_visible(false);
+    mute_icon.add_css_class("tile-mute-icon");
     if let Some(src) = mute_src {
         src.bind_property("visible", &mute_icon, "visible")
             .sync_create()

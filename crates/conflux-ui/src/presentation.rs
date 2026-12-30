@@ -18,6 +18,8 @@ use std::cell::RefCell;
 struct CachedSlidePixbuf {
     presentation_id: String,
     page_num: u32,
+    target_w: i32,
+    target_h: i32,
     bytes: std::sync::Arc<[u8]>,
     pixbuf: gdk_pixbuf::Pixbuf,
 }
@@ -51,6 +53,8 @@ fn decode_slide_pixbuf_cached(
         g.as_ref().and_then(|entry| {
             if entry.presentation_id == presentation_id
                 && entry.page_num == page_num
+                && entry.target_w == target_w
+                && entry.target_h == target_h
                 && std::sync::Arc::ptr_eq(&entry.bytes, bytes)
             {
                 Some(entry.pixbuf.clone())
@@ -67,6 +71,8 @@ fn decode_slide_pixbuf_cached(
         *c.borrow_mut() = Some(CachedSlidePixbuf {
             presentation_id: presentation_id.to_string(),
             page_num,
+            target_w,
+            target_h,
             bytes: std::sync::Arc::clone(bytes),
             pixbuf: pixbuf.clone(),
         });
@@ -186,7 +192,7 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
                 (0.0, header_h as f64, w as f64, content_h as f64)
             }
         };
-        LAST_WHITEBOARD_RECT.with(|r| r.set((area_x, area_y, area_w, area_h)));
+        LAST_WHITEBOARD_RECT.with(|r| r.set((w as f64, h as f64, area_x, area_y, area_w, area_h)));
 
         // Top slide title bar
         cr.set_source_rgb(0.11, 0.17, 0.28);
@@ -225,7 +231,7 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
                 shape.color.b.clamp(0.0, 1.0),
                 shape.color.a.clamp(0.0, 1.0),
             );
-            cr.set_line_width(shape.stroke_width.clamp(1.5, 48.0));
+            cr.set_line_width((shape.stroke_width * render_scale).clamp(1.5, 48.0 * render_scale));
             cr.set_line_cap(cairo::LineCap::Round);
             cr.set_line_join(cairo::LineJoin::Round);
 
@@ -331,13 +337,22 @@ pub(crate) const WHITEBOARD_TEX_H: f64 = 720.0;
 pub(crate) const WHITEBOARD_HEADER_H: f64 = 46.0;
 
 thread_local! {
-    static LAST_WHITEBOARD_RECT: std::cell::Cell<(f64, f64, f64, f64)> =
-        const { std::cell::Cell::new((0.0, WHITEBOARD_HEADER_H, WHITEBOARD_TEX_W, WHITEBOARD_TEX_H - WHITEBOARD_HEADER_H)) };
+    static LAST_WHITEBOARD_RECT: std::cell::Cell<(f64, f64, f64, f64, f64, f64)> =
+        const {
+            std::cell::Cell::new((
+                WHITEBOARD_TEX_W,
+                WHITEBOARD_TEX_H,
+                0.0,
+                WHITEBOARD_HEADER_H,
+                WHITEBOARD_TEX_W,
+                WHITEBOARD_TEX_H - WHITEBOARD_HEADER_H,
+            ))
+        };
 }
 
 /// Maps a pointer coordinate `(px, py)` inside a `ContentFit::Contain` `gtk4::Picture` of size
-/// `(widget_w, widget_h)` displaying the rendered 1280×720 whiteboard texture into normalized
-/// `[0.0, 1.0]` slide canvas coordinates matching the last rendered slide rect.
+/// `(widget_w, widget_h)` displaying the rendered whiteboard texture (1280×720 or HiDPI 1920×1080)
+/// into normalized `[0.0, 1.0]` slide canvas coordinates matching the last rendered slide rect.
 pub(crate) fn map_widget_point_to_whiteboard(
     px: f64,
     py: f64,
@@ -347,17 +362,18 @@ pub(crate) fn map_widget_point_to_whiteboard(
     if widget_w <= 1.0 || widget_h <= 1.0 {
         return (0.0, 0.0);
     }
-    let scale = (widget_w / WHITEBOARD_TEX_W).min(widget_h / WHITEBOARD_TEX_H);
+    let (tex_w, tex_h, area_x, area_y, area_w, area_h) =
+        LAST_WHITEBOARD_RECT.with(std::cell::Cell::get);
+    let scale = (widget_w / tex_w.max(1.0)).min(widget_h / tex_h.max(1.0));
     if scale <= 0.0 {
         return (0.0, 0.0);
     }
-    let drawn_w = WHITEBOARD_TEX_W * scale;
-    let drawn_h = WHITEBOARD_TEX_H * scale;
+    let drawn_w = tex_w * scale;
+    let drawn_h = tex_h * scale;
     let off_x = (widget_w - drawn_w) * 0.5;
     let off_y = (widget_h - drawn_h) * 0.5;
     let tex_x = (px - off_x) / scale;
     let tex_y = (py - off_y) / scale;
-    let (area_x, area_y, area_w, area_h) = LAST_WHITEBOARD_RECT.with(std::cell::Cell::get);
     let nx = ((tex_x - area_x) / area_w.max(1.0)).clamp(0.0, 1.0);
     let ny = ((tex_y - area_y) / area_h.max(1.0)).clamp(0.0, 1.0);
     (nx, ny)

@@ -166,12 +166,43 @@ impl MeetingBackend for JitsiBackend {
             AdaptiveBitrateConfig::webrtc_camera(),
         ));
         let sfu_subscribed_simulcast_mask = Arc::new(AtomicU8::new(SIMULCAST_MASK_ALL));
-        // Enable resolution-adaptive Jitsi 2/3-layer simulcast (`q`/`f` for SD, `q`/`h`/`f` for HD)
-        let (_, preset_h) = conflux_media::camera_resolution_preset().dimensions();
-        let simulcast_rids: Vec<&'static str> = if preset_h >= 720 {
-            vec!["q", "h", "f"]
+        // Enable resolution- & hardware-adaptive Jitsi simulcast (`q`/`f` or `q`/`h`/`f`),
+        // collapsing to single-layer non-simulcast on <=2-core CPU-only hosts.
+        let (preset_w, preset_h) = conflux_media::camera_resolution_preset().dimensions();
+        let hw_multi_session = tokio::task::spawn_blocking(|| {
+            let caps = conflux_media::probe_capabilities();
+            let hw_enc = caps
+                .h264_enc
+                .as_deref()
+                .or(caps.vp8_enc.as_deref())
+                .or(caps.vp9_enc.as_deref())
+                .or(caps.av1_enc.as_deref());
+            conflux_media::is_hw_accel_enabled() && hw_enc.is_some_and(|n| !n.contains("v4l2"))
+        })
+        .await
+        .unwrap_or(false);
+        let adapted_sim = if conflux_media::is_simulcast_env_disabled() {
+            Vec::new()
         } else {
-            vec!["q", "f"]
+            let base = conflux_media::SimulcastLayerSpec::default_webcam_layers(
+                preset_w.max(320),
+                preset_h.max(240),
+                20,
+            );
+            conflux_media::SimulcastLayerSpec::adapt_for_host_hardware(base, hw_multi_session)
+        };
+        let simulcast_rids: Vec<&'static str> = if adapted_sim.len() <= 1 {
+            Vec::new()
+        } else {
+            adapted_sim
+                .into_iter()
+                .filter_map(|s| match s.rid.as_str() {
+                    "q" => Some("q"),
+                    "h" => Some("h"),
+                    "f" => Some("f"),
+                    _ => None,
+                })
+                .collect()
         };
         let simulcast_rids_ctrl = simulcast_rids.clone();
         let e2ee = conflux_media::global_frame_cryptor(conflux_media::JITSI_E2EE_SALT);

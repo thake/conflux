@@ -192,7 +192,7 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
     let tx_cnt = std::sync::Arc::clone(&srtp_tx_packets);
     let rx_cnt = std::sync::Arc::clone(&srtp_rx_packets);
 
-    let (mut tcp_rx, mut tcp_tx) = tcp.into_split();
+    let (mut tcp_rx, mut tcp_tx) = tokio::io::split(tcp);
     let (tx_chan, mut rx_chan) = tokio::sync::mpsc::channel::<Vec<u8>>(512);
 
     let writer_task = tokio::spawn(async move {
@@ -357,7 +357,7 @@ pub async fn spawn_ms_turn_tcp_srtp_bridge(
                                     tracing::warn!(%remote_peer, "Ignoring unauthenticated inbound [MS-TURN] TCP 443 STUN Binding Request");
                                     continue;
                                 }
-                                let xaddr = encode_xor_address(remote_peer);
+                                let xaddr = encode_xor_address_with_tid(remote_peer, &msg.tx_id);
                                 let resp = build_stun_message(
                                     MSG_BINDING_SUCCESS,
                                     msg.tx_id,
@@ -624,7 +624,7 @@ pub(super) fn extract_relayed_addr(msg: &ParsedStunMessage) -> Result<SocketAddr
     msg.attrs
         .iter()
         .find(|(t, _)| *t == ATTR_XOR_RELAYED_ADDRESS)
-        .and_then(|(_, v)| decode_xor_address_with_cookie(v, STUN_MAGIC_COOKIE))
+        .and_then(|(_, v)| decode_xor_address_with_cookie_and_tid(v, STUN_MAGIC_COOKIE, &msg.tx_id))
         .or_else(|| {
             // [MS-TURN] draft-08 returns the allocated relay address in MAPPED-ADDRESS (0x0001)
             msg.attrs
@@ -647,6 +647,6 @@ pub(super) fn extract_mapped_addr(msg: &ParsedStunMessage) -> Option<SocketAddr>
             } else {
                 STUN_MAGIC_COOKIE
             };
-            decode_xor_address_with_cookie(v, cookie)
+            decode_xor_address_with_cookie_and_tid(v, cookie, &msg.tx_id)
         })
 }

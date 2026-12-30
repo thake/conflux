@@ -135,16 +135,41 @@ fn extract_target(d: &gstreamer::Device) -> Option<String> {
     {
         return Some(format!("pulse:{internal}"));
     }
-    if let Ok(pa_name) = props.get::<String>("device.name")
+    let is_pulse_api = props
+        .get::<String>("device.api")
+        .ok()
+        .is_some_and(|a| a.eq_ignore_ascii_case("pulse"));
+    if is_pulse_api
+        && let Ok(pa_name) = props.get::<String>("device.name")
         && !pa_name.is_empty()
     {
         return Some(format!("pulse:{pa_name}"));
     }
-    // ALSA provider targets (`alsasrc` / `alsasink` `device=<id>`)
-    if let Ok(alsa_dev) = props.get::<String>("alsa.id")
-        && !alsa_dev.is_empty()
+    // ALSA provider targets (`alsasrc` / `alsasink` `device=plughw:CARD=<id>,DEV=<dev>` or valid path)
+    if let Ok(path) = props.get::<String>("device.path")
+        && (path.starts_with("plughw:")
+            || path.starts_with("hw:")
+            || path.starts_with("default:")
+            || path.starts_with("sysdefault:")
+            || path.starts_with("front:"))
     {
-        return Some(format!("alsa:{alsa_dev}"));
+        return Some(format!("alsa:{path}"));
+    }
+    if let Ok(alsa_id) = props.get::<String>("alsa.id")
+        && !alsa_id.is_empty()
+    {
+        let dev_idx = props
+            .get::<i32>("alsa.device")
+            .ok()
+            .or_else(|| {
+                props
+                    .get::<String>("alsa.device")
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok())
+            })
+            .unwrap_or(0)
+            .max(0);
+        return Some(format!("alsa:plughw:CARD={alsa_id},DEV={dev_idx}"));
     }
     if let Ok(path) = props.get::<String>("device.path")
         && !path.is_empty()
@@ -175,23 +200,14 @@ pub(crate) fn find_pulse_monitor_source() -> Option<String> {
     let _ = gstreamer::init();
     let monitor = gstreamer::DeviceMonitor::new();
     let _ = monitor.start();
-    let found = monitor.devices().into_iter().find_map(|d| {
-        if !d.device_class().contains("Audio/Source") {
+    let all_devices = monitor.devices();
+    let default_sink_name: Option<String> = all_devices.iter().find_map(|d| {
+        if !d.device_class().contains("Audio/Sink") {
             return None;
         }
         let props = d.properties()?;
-        let is_monitor = props
-            .get::<String>("device.class")
-            .ok()
-            .is_some_and(|c| c.eq_ignore_ascii_case("monitor"))
-            || props
-                .get::<String>("internal-name")
-                .ok()
-                .is_some_and(|n| n.ends_with(".monitor"))
-            || d.display_name()
-                .to_ascii_lowercase()
-                .contains("monitor of ");
-        if !is_monitor {
+        let is_default = props.get::<bool>("is-default").unwrap_or(false);
+        if !is_default {
             return None;
         }
         props
@@ -205,8 +221,54 @@ pub(crate) fn find_pulse_monitor_source() -> Option<String> {
                     .filter(|s| !s.is_empty())
             })
     });
+    let expected_default_monitor = default_sink_name.map(|s| format!("{s}.monitor"));
+
+    let mut fallback_monitor: Option<String> = None;
+    let mut preferred_monitor: Option<String> = None;
+    for d in all_devices {
+        if !d.device_class().contains("Audio/Source") {
+            continue;
+        }
+        let Some(props) = d.properties() else {
+            continue;
+        };
+        let is_monitor = props
+            .get::<String>("device.class")
+            .ok()
+            .is_some_and(|c| c.eq_ignore_ascii_case("monitor"))
+            || props
+                .get::<String>("internal-name")
+                .ok()
+                .is_some_and(|n| n.ends_with(".monitor"))
+            || d.display_name()
+                .to_ascii_lowercase()
+                .contains("monitor of ");
+        if !is_monitor {
+            continue;
+        }
+        let name = props
+            .get::<String>("internal-name")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                props
+                    .get::<String>("node.name")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            });
+        let Some(name) = name else {
+            continue;
+        };
+        if expected_default_monitor.as_deref() == Some(name.as_str()) {
+            preferred_monitor = Some(name);
+            break;
+        }
+        if fallback_monitor.is_none() {
+            fallback_monitor = Some(name);
+        }
+    }
     monitor.stop();
-    found
+    preferred_monitor.or(fallback_monitor)
 }
 
 fn is_ir_only_camera(d: &gstreamer::Device) -> bool {

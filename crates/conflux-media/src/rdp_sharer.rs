@@ -58,7 +58,7 @@ impl ScreenCaptureSource {
         let launch = format!(
             "{src_desc} \
              ! videorate drop-only=true ! video/x-raw,framerate=10/1 \
-             ! videoconvert ! videoscale \
+             ! videoconvert ! videoscale add-borders=true \
              ! video/x-raw,format=RGBA,width={width},height={height} \
              ! appsink name=sink max-buffers=2 drop=true sync=false"
         );
@@ -71,7 +71,7 @@ impl ScreenCaptureSource {
         let launch = format!(
             "ximagesrc use-damage=true show-pointer=true do-timestamp=true \
              ! videorate drop-only=true ! video/x-raw,framerate=10/1 \
-             ! videoconvert ! videoscale \
+             ! videoconvert ! videoscale add-borders=true \
              ! video/x-raw,format=RGBA,width={width},height={height} \
              ! appsink name=sink max-buffers=2 drop=true sync=false"
         );

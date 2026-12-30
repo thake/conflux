@@ -1,6 +1,6 @@
 pub(super) use super::publish_guard::SfuCtrlCtx;
 use super::publish_guard::{
-    SfuAbortGuard, parse_sdp_video_bandwidth_bps, refresh_turn_servers,
+    SfuAbortGuard, parse_sdp_video_bandwidth_bps, refresh_ice_servers, spawn_screen_watch_task,
     teardown_sfu_ctrl_gracefully,
 };
 use super::*;
@@ -30,6 +30,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
         token,
         cookie,
         bind_addr,
+        stun_servers_for_sfu,
         turn_servers_for_sfu,
         outbound_sinks_tx,
         inbound_tx,
@@ -121,13 +122,18 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                         audio_ice_disc_since = None;
                         audio_sfu_ws_dropped
                             .store(false, std::sync::atomic::Ordering::Relaxed);
-                        let audio_turn_servers =
-                            refresh_turn_servers(&bbb_client, &turn_servers_for_sfu).await;
+                        let (audio_stun_servers, audio_turn_servers) = refresh_ice_servers(
+                            &bbb_client,
+                            &stun_servers_for_sfu,
+                            &turn_servers_for_sfu,
+                        )
+                        .await;
                         match connect_sfu_audio_once(
                             &ws_sfu_url,
                             &token,
                             cookie.as_deref(),
                             bind_addr,
+                            &audio_stun_servers,
                             &audio_turn_servers,
                         )
                         .await
@@ -294,8 +300,12 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                         let cam_stream_name = session_cam_stream_name.clone();
                         // Refresh `/bigbluebutton/api/stuns` before opening the camera PeerConnection
                         // to match official BBB 3.0 HTML5 ICE config fetching and rotate TURN creds.
-                        let cam_turn_servers =
-                            refresh_turn_servers(&bbb_client, &turn_servers_for_sfu).await;
+                        let (cam_stun_servers, cam_turn_servers) = refresh_ice_servers(
+                            &bbb_client,
+                            &stun_servers_for_sfu,
+                            &turn_servers_for_sfu,
+                        )
+                        .await;
                         match get_or_connect_video_sfu(
                             &shared_video_sfu_ctrl,
                             &guard.sfu_closed,
@@ -324,6 +334,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                     enable_bwe: false,
                                     keyframe_flag: Some(Arc::clone(&keyframe_for_sfu)),
                                     quality: Some(Arc::clone(&quality_for_sfu)),
+                                    stun_servers: cam_stun_servers,
                                     turn_servers: cam_turn_servers,
                                     ..Default::default()
                                 })
@@ -689,8 +700,12 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                             // Give akka-bbb-apps a brief moment to apply presenter rights before SFU auth check
                             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                         }
-                        let ss_turn_servers =
-                            refresh_turn_servers(&bbb_client, &turn_servers_for_sfu).await;
+                        let (ss_stun_servers, ss_turn_servers) = refresh_ice_servers(
+                            &bbb_client,
+                            &stun_servers_for_sfu,
+                            &turn_servers_for_sfu,
+                        )
+                        .await;
                         // Try native `hasAudio: true` (dual m=audio + m=video) first when requested;
                         // if a BBB 3.0 server rejects screen audio, fall back transparently to video-only.
                         let attempts: &[bool] = if has_audio { &[true, false] } else { &[false] };
@@ -724,6 +739,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                         &screen_keyframe_for_sfu,
                                     )),
                                     quality: Some(Arc::clone(&screen_quality_for_sfu)),
+                                    stun_servers: ss_stun_servers.clone(),
                                     turn_servers: ss_turn_servers.clone(),
                                     ..Default::default()
                                 })
@@ -750,7 +766,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                             };
                             // Subscribe BEFORE `start_screenshare_sender` so immediate server
                             // rejections, `stopSharing`, or disconnects are never missed.
-                            let mut ss_ev = ss_sfu.subscribe();
+                            let ss_ev = ss_sfu.subscribe();
                             match ss_sfu.start_screenshare_sender(&params, &offer_sdp).await {
                                 Ok(ans_sdp) => {
                                     let first_mid = if try_audio {
@@ -797,65 +813,17 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                             if let Some(prev) = guard.screen_watch_task.take() {
                                                 prev.abort();
                                             }
-                                            guard.screen_watch_task = Some(tokio::spawn(
-                                                async move {
-                                                    let health_fut = tokio::time::sleep(
-                                                        std::time::Duration::from_secs(3),
-                                                    );
-                                                    tokio::pin!(health_fut);
-                                                    let mut health_logged = false;
-                                                    loop {
-                                                        tokio::select! {
-                                                            _ = &mut health_fut, if !health_logged => {
-                                                                health_logged = true;
-                                                                info!(
-                                                                    dtls_connected = ss_connected.load(std::sync::atomic::Ordering::Relaxed),
-                                                                    tx_video_frames = ss_tx_frames.load(std::sync::atomic::Ordering::Relaxed),
-                                                                    has_audio = try_audio,
-                                                                    "BBB 3.0 SFU outbound screen share 3s health check"
-                                                                );
-                                                            }
-                                                            res = ss_ev.recv() => {
-                                                                match res {
-                                                                    Ok(SfuEvent::StopSharing { .. })
-                                                                    | Ok(SfuEvent::PlayStop { .. })
-                                                                    | Ok(SfuEvent::Disconnected { .. }) => {
-                                                                        warn!("BBB 3.0 SFU outbound screen share interrupted by server");
-                                                                        ss_interrupted.store(
-                                                                            true,
-                                                                            std::sync::atomic::Ordering::Release,
-                                                                        );
-                                                                        if let Some(tx) = ss_cmd_tx.upgrade() {
-                                                                            let _ = tx
-                                                                                .send(WebRtcMediaCommand::SetScreenShareActive {
-                                                                                    active: false,
-                                                                                    width: 0,
-                                                                                    height: 0,
-                                                                                    has_audio: false,
-                                                                                })
-                                                                                .await;
-                                                                        }
-                                                                        let _ = ss_events_tx.send(
-                                                                            ConferenceEvent::ScreenShareStopped {
-                                                                                presenter_id: ss_uid,
-                                                                            },
-                                                                        );
-                                                                        break;
-                                                                    }
-                                                                    Ok(SfuEvent::Error { code, reason, .. }) => {
-                                                                        warn!(code, %reason, "BBB 3.0 SFU outbound screen share error");
-                                                                    }
-                                                                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                                                        warn!(skipped, "BBB 3.0 SFU screen share watcher lagged");
-                                                                    }
-                                                                    Err(broadcast::error::RecvError::Closed) => break,
-                                                                    _ => {}
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                },
-                                            ));
+                                            guard.screen_watch_task =
+                                                Some(spawn_screen_watch_task(
+                                                    ss_ev,
+                                                    ss_connected,
+                                                    ss_tx_frames,
+                                                    ss_cmd_tx,
+                                                    ss_events_tx,
+                                                    ss_uid,
+                                                    ss_interrupted,
+                                                    try_audio,
+                                                ));
                                             guard.active_screen_sfu = Some((ss_sfu, handle));
                                             info!(
                                                 has_audio = try_audio,

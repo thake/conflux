@@ -4,6 +4,7 @@
 CARGO_BUILD_JOBS ?= 2
 export CARGO_BUILD_JOBS
 CARGO_TARGET_DIR ?= target
+export CARGO_TARGET_DIR
 BINDIR ?= $(HOME)/.local/bin
 FILTER ?=
 PROTO ?= bbb4

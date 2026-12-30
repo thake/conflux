@@ -48,13 +48,13 @@ impl PreJoinView {
     pub(crate) fn new(loaded_settings: &UserSettings, initial_url: Option<String>) -> Self {
         let join_outer = GtkBox::builder()
             .orientation(Orientation::Horizontal)
-            .spacing(28)
+            .spacing(24)
             .halign(gtk4::Align::Center)
             .valign(gtk4::Align::Center)
             .margin_top(16)
             .margin_bottom(16)
-            .margin_start(32)
-            .margin_end(32)
+            .margin_start(16)
+            .margin_end(16)
             .build();
 
         // Left column: Pre-join camera & audio preview ("Green Room")
@@ -262,7 +262,7 @@ impl PreJoinView {
             .orientation(Orientation::Vertical)
             .spacing(6)
             .valign(gtk4::Align::Center)
-            .width_request(420)
+            .width_request(360)
             .hexpand(true)
             .css_classes(["join-card"])
             .build();

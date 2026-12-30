@@ -33,11 +33,16 @@ impl NiceIceSession {
             crate::media_negotiation::AppSharingRole::Sharer => "a=sendonly",
             crate::media_negotiation::AppSharingRole::Viewer => "a=recvonly",
         };
+        let ip_ver = if video.origin_ip.contains(':') {
+            "IP6"
+        } else {
+            "IP4"
+        };
         let mut offer = format!(
             "v=0\r\n\
-             o=- {session_id} 0 IN IP4 {}\r\n\
+             o=- {session_id} 0 IN {ip_ver} {}\r\n\
              s=session\r\n\
-             c=IN IP4 {}\r\n\
+             c=IN {ip_ver} {}\r\n\
              b=CT:99980\r\n\
              t=0 0\r\n\
              a=x-mediabw:applicationsharing-video send=4000;recv=8100\r\n\
@@ -121,11 +126,16 @@ impl NiceIceSession {
         } else {
             ""
         };
+        let ip_ver = if audio.origin_ip.contains(':') {
+            "IP6"
+        } else {
+            "IP4"
+        };
         let mut offer = format!(
             "v=0\r\n\
-             o=- {session_id} {sdp_version} IN IP4 {}\r\n\
+             o=- {session_id} {sdp_version} IN {ip_ver} {}\r\n\
              s=session\r\n\
-             c=IN IP4 {}\r\n\
+             c=IN {ip_ver} {}\r\n\
              b=CT:99980\r\n\
              t=0 0\r\n\
              {mediabw_line}\
@@ -273,10 +283,7 @@ impl NiceIceSession {
                 pwd_line = line.to_string();
             } else if let Some(rest) = line.strip_prefix("a=candidate:") {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() < 8
-                    || parts[4].contains(':')
-                    || !parts[2].eq_ignore_ascii_case("UDP")
-                {
+                if parts.len() < 8 || !parts[2].eq_ignore_ascii_case("UDP") {
                     continue;
                 }
                 let Ok(comp) = parts[1].parse::<u8>() else {
@@ -297,14 +304,29 @@ impl NiceIceSession {
             }
         }
 
-        let primary_local = conflux_common::discover_primary_ipv4().map(|ip| ip.to_string());
+        let primary_local = conflux_common::discover_primary_ipv4()
+            .map(|ip| ip.to_string())
+            .or_else(|| {
+                conflux_common::discover_local_ips()
+                    .into_iter()
+                    .find(std::net::IpAddr::is_ipv6)
+                    .map(|ip| ip.to_string())
+            });
         let preferred_host_ip = udp_relays
-            .first()
+            .iter()
+            .find(|r| !r.4.contains(':'))
+            .or_else(|| udp_relays.first())
             .map(|r| r.4.clone())
             .or_else(|| {
                 primary_local
                     .as_ref()
                     .and_then(|p| udp_hosts.iter().find(|h| h.2 == *p).map(|h| h.2.clone()))
+            })
+            .or_else(|| {
+                udp_hosts
+                    .iter()
+                    .find(|h| !h.2.contains(':'))
+                    .map(|h| h.2.clone())
             })
             .or_else(|| udp_hosts.first().map(|h| h.2.clone()))
             .unwrap_or_else(|| "127.0.0.1".into());
@@ -389,7 +411,7 @@ impl NiceIceSession {
         let mut comp1_lines: Vec<String> = Vec::new();
         let mut comp2_lines: Vec<String> = Vec::new();
         let mut first_remote_rtp: Option<(String, String)> = None;
-        let mut first_remote_rtcp: Option<String> = None;
+        let mut first_remote_rtcp: Option<(String, String)> = None;
 
         for raw_line in remote_sdp.lines() {
             let line = raw_line.trim();
@@ -417,11 +439,24 @@ impl NiceIceSession {
                     continue;
                 }
                 let comp = parts[1];
-                if parts[2].eq_ignore_ascii_case("UDP") && !parts[4].contains(':') {
-                    if comp == "1" && first_remote_rtp.is_none() {
+                if parts[2].eq_ignore_ascii_case("UDP") {
+                    let is_v4 = !parts[4].contains(':');
+                    if comp == "1"
+                        && (first_remote_rtp.is_none()
+                            || (is_v4
+                                && first_remote_rtp
+                                    .as_ref()
+                                    .is_some_and(|(ip, _)| ip.contains(':'))))
+                    {
                         first_remote_rtp = Some((parts[4].to_string(), parts[5].to_string()));
-                    } else if comp == "2" && first_remote_rtcp.is_none() {
-                        first_remote_rtcp = Some(parts[5].to_string());
+                    } else if comp == "2"
+                        && (first_remote_rtcp.is_none()
+                            || (is_v4
+                                && first_remote_rtcp
+                                    .as_ref()
+                                    .is_some_and(|(ip, _)| ip.contains(':'))))
+                    {
+                        first_remote_rtcp = Some((parts[4].to_string(), parts[5].to_string()));
                     }
                 }
                 let normalized = if parts[2].eq_ignore_ascii_case("tcp-act") {
@@ -442,7 +477,7 @@ impl NiceIceSession {
                 }
             }
         }
-        if let (Some((rip, rtp_p)), Some(rtcp_p)) = (first_remote_rtp, first_remote_rtcp) {
+        if let (Some((rip, rtp_p)), Some((_, rtcp_p))) = (first_remote_rtp, first_remote_rtcp) {
             let slot = if target_media == "video" {
                 &self.remote_video_candidates
             } else {

@@ -24,6 +24,7 @@ pub(super) struct SfuCtrlCtx {
     pub(super) token: String,
     pub(super) cookie: Option<String>,
     pub(super) bind_addr: SocketAddr,
+    pub(super) stun_servers_for_sfu: Vec<SocketAddr>,
     pub(super) turn_servers_for_sfu: Vec<conflux_media::TurnServerConfig>,
     pub(super) outbound_sinks_tx: tokio::sync::watch::Sender<SfuOutboundSinks>,
     pub(super) inbound_tx: broadcast::Sender<conflux_media::webrtc::WebRtcInboundSample>,
@@ -75,25 +76,157 @@ pub(super) fn parse_sdp_video_bandwidth_bps(sdp: &str) -> Option<u32> {
     video_cap.or(session_cap)
 }
 
-/// Fetches fresh BBB 3.0 TURN/ICE servers before opening a new outbound PeerConnection, falling
-/// back to the startup list when the refresh returns none.
-pub(super) async fn refresh_turn_servers(
-    bbb_client: &conflux_bbb::BbbClient,
-    fallback: &[conflux_media::TurnServerConfig],
-) -> Vec<conflux_media::TurnServerConfig> {
-    let fresh: Vec<conflux_media::TurnServerConfig> = bbb_client
-        .fetch_turn_servers()
+/// Resolves `stun:` / `stuns:` URLs returned by BBB `/bigbluebutton/api/stuns` into socket
+/// addresses (up to 2 IPv4/IPv6 endpoints per server, deduplicated).
+pub(super) async fn resolve_bbb_stun_urls(urls: &[String]) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for raw in urls {
+        let trimmed = raw.trim();
+        let rest = trimmed
+            .strip_prefix("stuns:")
+            .or_else(|| trimmed.strip_prefix("stun:"))
+            .unwrap_or(trimmed);
+        let rest = rest.strip_prefix("//").unwrap_or(rest);
+        let host_port = rest.split(['?', '/']).next().unwrap_or("");
+        let (host, port) = if let Some(after_lb) = host_port.strip_prefix('[') {
+            if let Some((h, tail)) = after_lb.split_once(']') {
+                let p = tail
+                    .strip_prefix(':')
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(3478);
+                (h, p)
+            } else {
+                continue;
+            }
+        } else if let Some((h, p_str)) = host_port.rsplit_once(':')
+            && let Ok(p) = p_str.parse::<u16>()
+        {
+            (h, p)
+        } else if !host_port.is_empty() {
+            (host_port, 3478)
+        } else {
+            continue;
+        };
+        if let Ok(Ok(addrs)) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::net::lookup_host((host, port)),
+        )
         .await
+        {
+            for addr in addrs.take(2) {
+                if !out.contains(&addr) {
+                    out.push(addr);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Fetches and resolves both STUN and TURN servers from BBB `/bigbluebutton/api/stuns`.
+pub(in crate::bbb_backend) async fn fetch_bbb_ice_servers(
+    bbb_client: &conflux_bbb::BbbClient,
+) -> (Vec<SocketAddr>, Vec<conflux_media::TurnServerConfig>) {
+    let (stun_urls, raw_turns) = bbb_client.fetch_ice_servers().await;
+    let stun_servers = resolve_bbb_stun_urls(&stun_urls).await;
+    let turn_servers = raw_turns
         .into_iter()
         .filter_map(|(url, user, pass)| {
             conflux_media::TurnServerConfig::parse_ice_url(&url, &user, &pass)
         })
         .collect();
-    if fresh.is_empty() {
-        fallback.to_vec()
+    (stun_servers, turn_servers)
+}
+
+/// Fetches fresh BBB 3.0 STUN + TURN/ICE servers before opening a new outbound PeerConnection,
+/// falling back to the startup lists when a refresh returns none.
+pub(super) async fn refresh_ice_servers(
+    bbb_client: &conflux_bbb::BbbClient,
+    fallback_stun: &[SocketAddr],
+    fallback_turn: &[conflux_media::TurnServerConfig],
+) -> (Vec<SocketAddr>, Vec<conflux_media::TurnServerConfig>) {
+    let (fresh_stun, fresh_turn) = fetch_bbb_ice_servers(bbb_client).await;
+    let stuns = if fresh_stun.is_empty() {
+        fallback_stun.to_vec()
     } else {
-        fresh
-    }
+        fresh_stun
+    };
+    let turns = if fresh_turn.is_empty() {
+        fallback_turn.to_vec()
+    } else {
+        fresh_turn
+    };
+    (stuns, turns)
+}
+
+/// Watches an active BBB 3.0 SFU outbound screen-share session for 3s health telemetry and
+/// server-initiated interruptions (`StopSharing` / `PlayStop` / `Disconnected`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_screen_watch_task(
+    mut ss_ev: broadcast::Receiver<SfuEvent>,
+    ss_connected: Arc<std::sync::atomic::AtomicBool>,
+    ss_tx_frames: Arc<std::sync::atomic::AtomicU64>,
+    ss_cmd_tx: mpsc::WeakSender<WebRtcMediaCommand>,
+    ss_events_tx: broadcast::Sender<ConferenceEvent>,
+    ss_uid: String,
+    ss_interrupted: Arc<std::sync::atomic::AtomicBool>,
+    try_audio: bool,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let health_fut = tokio::time::sleep(std::time::Duration::from_secs(3));
+        tokio::pin!(health_fut);
+        let mut health_logged = false;
+        loop {
+            tokio::select! {
+                _ = &mut health_fut, if !health_logged => {
+                    health_logged = true;
+                    info!(
+                        dtls_connected = ss_connected.load(std::sync::atomic::Ordering::Relaxed),
+                        tx_video_frames = ss_tx_frames.load(std::sync::atomic::Ordering::Relaxed),
+                        has_audio = try_audio,
+                        "BBB 3.0 SFU outbound screen share 3s health check"
+                    );
+                }
+                res = ss_ev.recv() => {
+                    match res {
+                        Ok(SfuEvent::StopSharing { .. })
+                        | Ok(SfuEvent::PlayStop { .. })
+                        | Ok(SfuEvent::Disconnected { .. }) => {
+                            warn!("BBB 3.0 SFU outbound screen share interrupted by server");
+                            ss_interrupted.store(
+                                true,
+                                std::sync::atomic::Ordering::Release,
+                            );
+                            if let Some(tx) = ss_cmd_tx.upgrade() {
+                                let _ = tx
+                                    .send(WebRtcMediaCommand::SetScreenShareActive {
+                                        active: false,
+                                        width: 0,
+                                        height: 0,
+                                        has_audio: false,
+                                    })
+                                    .await;
+                            }
+                            let _ = ss_events_tx.send(
+                                ConferenceEvent::ScreenShareStopped {
+                                    presenter_id: ss_uid,
+                                },
+                            );
+                            break;
+                        }
+                        Ok(SfuEvent::Error { code, reason, .. }) => {
+                            warn!(code, %reason, "BBB 3.0 SFU outbound screen share error");
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(skipped, "BBB 3.0 SFU screen share watcher lagged");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// RAII drop guard ensuring that even if `sfu_ctrl_task` is aborted immediately by

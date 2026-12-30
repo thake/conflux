@@ -14,55 +14,9 @@ pub use net_ifaces::{
 /// server logs and proxies see consistent, modern browser headers with no custom client tokens.
 pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
-/// Standard `Accept-Language` header matching a desktop English Chromium client.
+/// Standard `Accept-Language` header matching a desktop English Chromium client (used by default
+/// for wire-parity with browser clients and deterministic tests).
 pub const BROWSER_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
-
-/// Derives a browser-style `Accept-Language` header from the active environment locale
-/// (`CONFLUX_LANG` / `LANGUAGE` / `LC_ALL` / `LC_MESSAGES` / `LANG`), falling back to
-/// [`BROWSER_ACCEPT_LANGUAGE`] (`en-US,en;q=0.9`) for `C`/`POSIX` or unset locales.
-pub fn browser_accept_language() -> String {
-    let raw = std::env::var("CONFLUX_LANG")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("LC_ALL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("LC_MESSAGES")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .or_else(|| std::env::var("LANG").ok().filter(|s| !s.trim().is_empty()))
-        });
-    let Some(val) = raw else {
-        return BROWSER_ACCEPT_LANGUAGE.to_string();
-    };
-    let clean = val
-        .split('.')
-        .next()
-        .unwrap_or(&val)
-        .split('@')
-        .next()
-        .unwrap_or(&val)
-        .trim();
-    if clean.is_empty() || clean.eq_ignore_ascii_case("C") || clean.eq_ignore_ascii_case("POSIX") {
-        return BROWSER_ACCEPT_LANGUAGE.to_string();
-    }
-    let bcp47 = clean.replace('_', "-");
-    let primary = bcp47.split('-').next().unwrap_or("en").to_ascii_lowercase();
-    if primary == "en" {
-        if bcp47.contains('-') {
-            format!("{bcp47},en;q=0.9")
-        } else {
-            BROWSER_ACCEPT_LANGUAGE.to_string()
-        }
-    } else if bcp47.contains('-') {
-        format!("{bcp47},{primary};q=0.9,en;q=0.8")
-    } else {
-        format!("{primary},en;q=0.9")
-    }
-}
 
 /// Standard spaced `Accept-Encoding` header matching Chrome (supported by `reqwest` gzip/deflate/brotli).
 pub const BROWSER_ACCEPT_ENCODING: &str = "gzip, deflate, br";

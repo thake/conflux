@@ -3,7 +3,7 @@ use crate::stage::rebuild_stage;
 use crate::state::{MediaState, RemoteTileData};
 use gtk4::prelude::*;
 use gtk4::{
-    Box as GtkBox, ContentFit, EventControllerMotion, GestureClick, Grid, Image, Label, MenuButton,
+    Box as GtkBox, ContentFit, EventControllerMotion, GestureClick, Grid, Label, MenuButton,
     Orientation, Overflow, Overlay, Picture,
 };
 use std::cell::RefCell;
@@ -27,13 +27,10 @@ pub(crate) fn make_name_pill(
         .css_classes(["name-pill"])
         .build();
     if is_muted {
-        pill.append(
-            &Image::builder()
-                .icon_name("microphone-disabled-symbolic")
-                .pixel_size(13)
-                .css_classes(["tile-mute-icon"])
-                .build(),
-        );
+        let mute_img =
+            crate::icons::make_portable_icon_image_sized("microphone-disabled-symbolic", 13);
+        mute_img.add_css_class("tile-mute-icon");
+        pill.append(&mute_img);
     }
     let mut lbl_b = Label::builder().label(label);
     if let Some(mc) = max_width_chars {

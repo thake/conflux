@@ -106,8 +106,8 @@ impl WebRtcSockets {
             }
         }
 
-        // Bind primary global/ULA IPv6 socket when available on dual-stack hosts
-        for &ip6 in v6_ips.iter().take(1) {
+        // Bind up to 2 global/ULA IPv6 sockets when available on dual-stack hosts
+        for &ip6 in v6_ips.iter().take(2) {
             if let Ok(s) = UdpSocket::bind(SocketAddr::new(IpAddr::V6(ip6), 0)).await
                 && let Ok(la) = s.local_addr()
             {

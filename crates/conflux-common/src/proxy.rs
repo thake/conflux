@@ -1,21 +1,57 @@
 //! Portable proxy-aware TCP and WebSocket connector honoring standard `HTTPS_PROXY`,
-//! `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` environment variables (HTTP `CONNECT` with optional
-//! Basic authentication and SOCKS5 / SOCKS5h with optional RFC 1929 username/password auth) plus
-//! bounded connection timeouts.
+//! `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` environment variables (HTTP `CONNECT` over
+//! plaintext `http://` or TLS `https://` proxies with optional Basic auth, SOCKS5 / SOCKS5h
+//! with optional RFC 1929 auth, IPv4/IPv6 CIDR `NO_PROXY` rules, and IPv6-literal proxy hosts)
+//! plus bounded connection timeouts.
 
 use std::io;
+use std::net::IpAddr;
 use std::time::Duration;
 
 /// Default bounded TCP/TLS/WebSocket connect timeout (prevents ~127s Linux SYN hangs on
 /// packet-dropping corporate firewalls or blackholed IPv6 routes).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Checks whether `host` matches the `NO_PROXY` / `no_proxy` bypass list.
+/// Checks whether `target_ip` falls inside an IPv4 or IPv6 CIDR range (`addr/prefix_len`).
+fn ip_in_cidr(target_ip: IpAddr, cidr: &str) -> bool {
+    let Some((net_str, prefix_str)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix_str.trim().parse::<u32>() else {
+        return false;
+    };
+    let Ok(net_ip) = net_str.trim().trim_matches(['[', ']']).parse::<IpAddr>() else {
+        return false;
+    };
+    match (target_ip, net_ip) {
+        (IpAddr::V4(t), IpAddr::V4(n)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - prefix)
+            };
+            (u32::from(t) & mask) == (u32::from(n) & mask)
+        }
+        (IpAddr::V6(t), IpAddr::V6(n)) if prefix <= 128 => {
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - prefix)
+            };
+            (u128::from(t) & mask) == (u128::from(n) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// Checks whether `host` matches the `NO_PROXY` / `no_proxy` bypass list (including IPv4/IPv6
+/// CIDR ranges such as `10.0.0.0/8`, `192.168.0.0/16`, `fd00::/8`, wildcards, and `:port`).
 pub fn is_no_proxy_match(host: &str, port: u16, no_proxy_raw: &str) -> bool {
     let target_host = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
     if crate::is_loopback_host(&target_host) {
         return true;
     }
+    let parsed_target_ip = target_host.parse::<IpAddr>().ok();
     for raw_entry in no_proxy_raw.split(',') {
         let entry = raw_entry.trim();
         if entry.is_empty() {
@@ -23,6 +59,14 @@ pub fn is_no_proxy_match(host: &str, port: u16, no_proxy_raw: &str) -> bool {
         }
         if entry == "*" {
             return true;
+        }
+        if entry.contains('/') {
+            if let Some(ip) = parsed_target_ip
+                && ip_in_cidr(ip, entry)
+            {
+                return true;
+            }
+            continue;
         }
         // Optional `:port` suffix (ignoring IPv6 literals inside `[...]`)
         let (entry_host, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
@@ -67,7 +111,13 @@ pub fn is_no_proxy_match(host: &str, port: u16, no_proxy_raw: &str) -> bool {
 /// (`"https"`, `"wss"`, `"turns"`, `"http"`, `"ws"`, `"turn"`), honoring `NO_PROXY` / `no_proxy`.
 pub fn resolve_proxy_url(scheme: &str, host: &str, port: u16) -> Option<url::Url> {
     let no_proxy = std::env::var("NO_PROXY")
-        .or_else(|_| std::env::var("no_proxy"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("no_proxy")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or_default();
     if is_no_proxy_match(host, port, &no_proxy) {
         return None;
@@ -97,33 +147,166 @@ pub fn resolve_proxy_url(scheme: &str, host: &str, port: u16) -> Option<url::Url
     None
 }
 
-/// Connects a TCP stream to `(host, port)`, transparently tunneling via HTTP `CONNECT` or
-/// SOCKS5/SOCKS5h if configured in environment proxy variables, bounded by `timeout`.
+/// A connected transport stream returned by [`connect_tcp_with_proxy`]: either a direct/tunneled
+/// plaintext [`tokio::net::TcpStream`] (`http://` or `socks5://` proxy, or direct) or a
+/// TLS-wrapped stream (`https://` proxy).
+#[cfg(feature = "net-proxy")]
+#[derive(Debug)]
+pub enum ProxyStream {
+    Plain(tokio::net::TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
+}
+
+#[cfg(feature = "net-proxy")]
+impl ProxyStream {
+    pub fn peer_addr(&self) -> io::Result<std::net::SocketAddr> {
+        match self {
+            Self::Plain(s) => s.peer_addr(),
+            Self::Tls(s) => s.get_ref().0.peer_addr(),
+        }
+    }
+
+    pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        match self {
+            Self::Plain(s) => s.local_addr(),
+            Self::Tls(s) => s.get_ref().0.local_addr(),
+        }
+    }
+
+    pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_nodelay(nodelay),
+            Self::Tls(s) => s.get_ref().0.set_nodelay(nodelay),
+        }
+    }
+}
+
+#[cfg(feature = "net-proxy")]
+impl tokio::io::AsyncRead for ProxyStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+#[cfg(feature = "net-proxy")]
+impl tokio::io::AsyncWrite for ProxyStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+#[cfg(feature = "net-proxy")]
+fn build_proxy_tls_config() -> rustls::ClientConfig {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = root_store.add(cert);
+    }
+    #[allow(deprecated)]
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()));
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("rustls default versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth()
+}
+
+/// Connects a TCP stream to `(host, port)`, transparently tunneling via HTTP `CONNECT` (over
+/// plaintext `http://` or TLS `https://` proxies) or SOCKS5/SOCKS5h if configured in environment
+/// proxy variables, bounded by `timeout`.
 #[cfg(feature = "net-proxy")]
 pub async fn connect_tcp_with_proxy(
     scheme: &str,
     host: &str,
     port: u16,
     timeout: Duration,
-) -> io::Result<tokio::net::TcpStream> {
+) -> io::Result<ProxyStream> {
     let clean_host = host.trim().trim_matches(['[', ']']).to_string();
     let proxy = resolve_proxy_url(scheme, &clean_host, port);
     tokio::time::timeout(timeout, async move {
-        let stream = match proxy {
-            None => tokio::net::TcpStream::connect((clean_host.as_str(), port)).await?,
+        match proxy {
+            None => {
+                let s = tokio::net::TcpStream::connect((clean_host.as_str(), port)).await?;
+                let _ = s.set_nodelay(true);
+                Ok(ProxyStream::Plain(s))
+            }
             Some(proxy_url) => match proxy_url.scheme() {
-                "socks5" | "socks5h" => connect_via_socks5(&proxy_url, &clean_host, port).await?,
-                "http" | "https" => connect_via_http_connect(&proxy_url, &clean_host, port).await?,
-                other => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!("unsupported proxy scheme '{other}'"),
-                    ));
+                "socks5" | "socks5h" => {
+                    let s = connect_via_socks5(&proxy_url, &clean_host, port).await?;
+                    let _ = s.set_nodelay(true);
+                    Ok(ProxyStream::Plain(s))
                 }
+                "http" => {
+                    let proxy_host = clean_proxy_host(&proxy_url)?;
+                    let proxy_port = proxy_url.port_or_known_default().unwrap_or(8080);
+                    let mut s =
+                        tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port)).await?;
+                    let _ = s.set_nodelay(true);
+                    perform_http_connect(&mut s, &proxy_url, &clean_host, port).await?;
+                    Ok(ProxyStream::Plain(s))
+                }
+                "https" => {
+                    let proxy_host = clean_proxy_host(&proxy_url)?;
+                    let proxy_port = proxy_url.port_or_known_default().unwrap_or(443);
+                    let tcp =
+                        tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port)).await?;
+                    let _ = tcp.set_nodelay(true);
+                    let tls_cfg = build_proxy_tls_config();
+                    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_cfg));
+                    let server_name =
+                        rustls::pki_types::ServerName::try_from(proxy_host).map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("invalid HTTPS proxy SNI: {e}"),
+                            )
+                        })?;
+                    let mut tls = connector.connect(server_name, tcp).await?;
+                    perform_http_connect(&mut tls, &proxy_url, &clean_host, port).await?;
+                    Ok(ProxyStream::Tls(Box::new(tls)))
+                }
+                other => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("unsupported proxy scheme '{other}'"),
+                )),
             },
-        };
-        let _ = stream.set_nodelay(true);
-        Ok(stream)
+        }
     })
     .await
     .map_err(|_| {
@@ -135,19 +318,25 @@ pub async fn connect_tcp_with_proxy(
 }
 
 #[cfg(feature = "net-proxy")]
-async fn connect_via_http_connect(
+fn clean_proxy_host(proxy_url: &url::Url) -> io::Result<String> {
+    let raw = proxy_url
+        .host_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "proxy URL missing host"))?;
+    Ok(raw.trim().trim_matches(['[', ']']).to_string())
+}
+
+#[cfg(feature = "net-proxy")]
+async fn perform_http_connect<S>(
+    stream: &mut S,
     proxy_url: &url::Url,
     target_host: &str,
     target_port: u16,
-) -> io::Result<tokio::net::TcpStream> {
+) -> io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     use base64::Engine as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let proxy_host = proxy_url
-        .host_str()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "proxy URL missing host"))?;
-    let proxy_port = proxy_url.port_or_known_default().unwrap_or(8080);
-    let mut stream = tokio::net::TcpStream::connect((proxy_host, proxy_port)).await?;
 
     let authority = if target_host.contains(':') {
         format!("[{target_host}]:{target_port}")
@@ -181,6 +370,12 @@ async fn connect_via_http_connect(
             break;
         }
     }
+    if !buf.ends_with(b"\r\n\r\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP CONNECT proxy response headers exceeded 16 KiB limit",
+        ));
+    }
     let header_str = String::from_utf8_lossy(&buf);
     let status_line = header_str.lines().next().unwrap_or("");
     let ok = status_line
@@ -194,7 +389,7 @@ async fn connect_via_http_connect(
             format!("HTTP CONNECT proxy rejected tunnel: {status_line}"),
         ));
     }
-    Ok(stream)
+    Ok(())
 }
 
 #[cfg(feature = "net-proxy")]
@@ -205,11 +400,9 @@ async fn connect_via_socks5(
 ) -> io::Result<tokio::net::TcpStream> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let proxy_host = proxy_url
-        .host_str()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SOCKS5 URL missing host"))?;
+    let proxy_host = clean_proxy_host(proxy_url)?;
     let proxy_port = proxy_url.port().unwrap_or(1080);
-    let mut stream = tokio::net::TcpStream::connect((proxy_host, proxy_port)).await?;
+    let mut stream = tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port)).await?;
 
     let has_auth = !proxy_url.username().is_empty() || proxy_url.password().is_some();
     if has_auth {
@@ -262,13 +455,13 @@ async fn connect_via_socks5(
 
     let mut req = Vec::with_capacity(10 + target_host.len());
     req.extend_from_slice(&[0x05, 0x01, 0x00]); // VER=5, CMD=CONNECT, RSV=0
-    if let Ok(ip) = target_host.parse::<std::net::IpAddr>() {
+    if let Ok(ip) = target_host.parse::<IpAddr>() {
         match ip {
-            std::net::IpAddr::V4(v4) => {
+            IpAddr::V4(v4) => {
                 req.push(0x01);
                 req.extend_from_slice(&v4.octets());
             }
-            std::net::IpAddr::V6(v6) => {
+            IpAddr::V6(v6) => {
                 req.push(0x04);
                 req.extend_from_slice(&v6.octets());
             }
@@ -342,6 +535,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// Connects a WebSocket client stream honoring `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`
+/// (including `https://` TLS proxies, `http://` CONNECT proxies, and `socks5://`/`socks5h://`)
 /// and enforcing a bounded `timeout` over TCP dial, proxy tunnel, TLS handshake, and WS upgrade.
 #[cfg(feature = "ws-proxy")]
 pub async fn connect_ws_with_proxy(
@@ -350,9 +544,7 @@ pub async fn connect_ws_with_proxy(
     timeout: Duration,
 ) -> Result<
     (
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<ProxyStream>>,
         tokio_tungstenite::tungstenite::handshake::client::Response,
     ),
     tokio_tungstenite::tungstenite::Error,
@@ -398,7 +590,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_proxy_matching_handles_loopback_wildcards_ports_and_ipv6() {
+    fn no_proxy_matching_handles_loopback_wildcards_ports_cidrs_and_ipv6() {
         assert!(is_no_proxy_match("127.0.0.1", 8080, ""));
         assert!(is_no_proxy_match("localhost", 443, ""));
         assert!(is_no_proxy_match("::1", 443, ""));
@@ -420,5 +612,15 @@ mod tests {
             "intranet.local:8443"
         ));
         assert!(is_no_proxy_match("2001:db8::1", 443, "[2001:db8::1]:443"));
+        // IPv4 & IPv6 CIDR matching
+        assert!(is_no_proxy_match(
+            "10.42.8.9",
+            443,
+            "10.0.0.0/8,192.168.0.0/16"
+        ));
+        assert!(!is_no_proxy_match("11.0.0.1", 443, "10.0.0.0/8"));
+        assert!(is_no_proxy_match("192.168.178.10", 443, "192.168.0.0/16"));
+        assert!(is_no_proxy_match("fd12:3456::1", 443, "fd00::/8"));
+        assert!(!is_no_proxy_match("2001:db8::1", 443, "fd00::/8"));
     }
 }

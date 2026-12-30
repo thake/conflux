@@ -3,7 +3,7 @@ set -euo pipefail
 
 APP_ID="org.thake.Conflux"
 BIN_NAME="conflux"
-BIN_DIR="${BIN_DIR:-${HOME}/.local/bin}"
+BIN_DIR="${BIN_DIR:-${BINDIR:-${HOME}/.local/bin}}"
 DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
 APPS_DIR="${DATA_HOME}/applications"
 ICON_DIR="${DATA_HOME}/icons/hicolor/scalable/apps"
@@ -16,7 +16,9 @@ SCHEMES=(
     "x-scheme-handler/sfb"
     "x-scheme-handler/livekit"
     "x-scheme-handler/jitsi"
+    "x-scheme-handler/org.jitsi.meet"
     "x-scheme-handler/matrix"
+    "x-scheme-handler/element"
     "x-scheme-handler/cms"
 )
 
@@ -43,7 +45,7 @@ ESCAPED_BIN_PATH="${ESCAPED_BIN_PATH//\"/\\\"}"
 ESCAPED_BIN_PATH="${ESCAPED_BIN_PATH//\$/\\\$}"
 ESCAPED_BIN_PATH="${ESCAPED_BIN_PATH//\`/\\\`}"
 {
-    while IFS= read -r line; do
+    while IFS= read -r line || [[ -n "${line}" ]]; do
         if [[ "${line}" == "Exec=${BIN_NAME} %u" ]]; then
             printf 'Exec="%s" %%u\n' "${ESCAPED_BIN_PATH}"
         else

@@ -274,15 +274,7 @@ impl BbbBackend {
             .await
             .map_err(|e| CoreError::Protocol(e.to_string()))?;
         let cookie = self.client.sfu_cookie().await;
-        let turn_servers: Vec<conflux_media::TurnServerConfig> = self
-            .client
-            .fetch_turn_servers()
-            .await
-            .into_iter()
-            .filter_map(|(url, user, pass)| {
-                conflux_media::TurnServerConfig::parse_ice_url(&url, &user, &pass)
-            })
-            .collect();
+        let (stun_servers, turn_servers) = sfu_media::fetch_bbb_ice_servers(&self.client).await;
         let sfu = BbbSfuClient::connect_with_cookie(&ws_sfu_url, &token, cookie.as_deref())
             .await
             .map_err(|e| CoreError::Media(e.to_string()))?;
@@ -302,6 +294,7 @@ impl BbbBackend {
             audio,
             video,
             direction,
+            stun_servers,
             turn_servers,
             ..Default::default()
         })

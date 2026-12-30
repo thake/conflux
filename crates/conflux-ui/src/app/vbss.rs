@@ -640,20 +640,31 @@ pub(crate) fn handle_vbss_media_ready(
                     local_ssrc,
                 )
             } else if let Some(ref sc) = m.screencast {
-                let res = SrtpVideoSender::new_pipewire_node_with_preview_and_size(
-                    sc.raw_fd(),
-                    sc.node_id,
-                    &cfg,
-                    u32::from(payload_type),
-                    false,
-                    Some(local_ssrc),
-                    i32::from(sc.width),
-                    i32::from(sc.height),
-                );
-                if let Ok(ref tx) = res {
-                    tx.set_portal_fd_owner(sc.owned_fd());
+                if sc.is_x11 {
+                    SrtpVideoSender::new_x11_with_preview_and_size(
+                        &cfg,
+                        u32::from(payload_type),
+                        false,
+                        Some(local_ssrc),
+                        i32::from(sc.width),
+                        i32::from(sc.height),
+                    )
+                } else {
+                    let res = SrtpVideoSender::new_pipewire_node_with_preview_and_size(
+                        sc.raw_fd(),
+                        sc.node_id,
+                        &cfg,
+                        u32::from(payload_type),
+                        false,
+                        Some(local_ssrc),
+                        i32::from(sc.width),
+                        i32::from(sc.height),
+                    );
+                    if let Ok(ref tx) = res {
+                        tx.set_portal_fd_owner(sc.owned_fd());
+                    }
+                    res
                 }
-                res
             } else {
                 unreachable!("checked above")
             };

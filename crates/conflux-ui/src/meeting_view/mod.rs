@@ -453,9 +453,14 @@ impl MeetingView {
                     if total_w <= 400 {
                         return;
                     }
+                    let min_sb = if total_w < 800 {
+                        220
+                    } else {
+                        MIN_SIDEBAR_WIDTH
+                    };
                     let w = total_w - p.position();
                     if crate::stage::is_pointer_button_held(p) {
-                        if (MIN_SIDEBAR_WIDTH..=MAX_SIDEBAR_WIDTH).contains(&w) {
+                        if (min_sb..=MAX_SIDEBAR_WIDTH).contains(&w) {
                             desired_w.set(w);
                         }
                         return;
@@ -463,7 +468,7 @@ impl MeetingView {
                     // When the window shrinks / un-maximizes while the drawer is open,
                     // `resize_end_child(false)` keeps the old pixel width and squeezes the stage.
                     // Defer re-clamping to idle without overwriting `desired_w`.
-                    let max_w = (total_w * 33 / 100).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                    let max_w = (total_w * 33 / 100).clamp(min_sb, MAX_SIDEBAR_WIDTH);
                     if w > max_w && !clamp_queued.replace(true) {
                         let (pw, sb_i, app_i, q_i) = (
                             p.downgrade(),
@@ -483,8 +488,10 @@ impl MeetingView {
                             if tw <= 400 {
                                 return;
                             }
-                            let mw = (tw * 33 / 100).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
-                            let target_pos = (tw - mw).max(320);
+                            let msb = if tw < 800 { 220 } else { MIN_SIDEBAR_WIDTH };
+                            let mstage = if tw < 800 { 240 } else { 320 };
+                            let mw = (tw * 33 / 100).clamp(msb, MAX_SIDEBAR_WIDTH);
+                            let target_pos = (tw - mw).max(mstage);
                             if tw - p.position() > mw && target_pos != p.position() {
                                 app_i.set(true);
                                 p.set_position(target_pos);
@@ -730,12 +737,12 @@ impl MeetingView {
         more_popover.set_child(Some(&more_box));
 
         let more_btn = gtk4::MenuButton::builder()
-            .icon_name("view-more-symbolic")
             .popover(&more_popover)
             .tooltip_text(tr("dock.more_tooltip"))
             .focus_on_click(false)
             .css_classes(["dock-more-btn"])
             .build();
+        crate::icons::set_menu_button_portable_icon(&more_btn, "view-more-symbolic");
         more_btn.update_property(&[gtk4::accessible::Property::Label(&tr("dock.more_tooltip"))]);
 
         let reactions_popover = gtk4::Popover::builder()

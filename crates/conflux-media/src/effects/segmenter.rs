@@ -169,8 +169,18 @@ fn try_prepare_wgpu_plan(typed: &TypedModel, label: &str) -> Option<GpuPlan> {
     );
     let slow_fp16_gpu = super::active_effects_gpu_adapter_name().is_some_and(|name| {
         let low = name.to_ascii_lowercase();
-        // Pascal (GTX 10-series) and older GPUs advertise shader-f16 at 1:64 emulated rate.
-        low.contains("gtx 10") || low.contains("quadro p") || low.contains("mx150")
+        // Maxwell / Pascal (GTX 9xx / 10xx / GT 1030 / MX150-350 / Quadro P / Titan X) emulate
+        // shader-f16 at 1:64 rate — force FP32 on those GPUs.
+        low.contains("gtx 10")
+            || low.contains("gtx 9")
+            || low.contains("gt 1030")
+            || low.contains("titan x")
+            || low.contains("quadro p")
+            || low.contains("mx150")
+            || low.contains("mx230")
+            || low.contains("mx250")
+            || low.contains("mx330")
+            || low.contains("mx350")
     });
     if !fp16_disabled
         && !slow_fp16_gpu

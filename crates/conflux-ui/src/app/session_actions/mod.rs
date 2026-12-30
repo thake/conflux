@@ -283,17 +283,20 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 .screencast_request_in_flight
                 .set(Some((sc_session_gen, sc_webrtc_gen)));
             let tx = tx.clone();
-            rt.spawn(async move {
-                let res = conflux_media::request_wayland_screencast_with_parent(None)
-                    .await
-                    .map_err(|e| e.to_string());
-                let _ = tx
-                    .send(UiMsg::MediaScoped {
-                        session_gen: sc_session_gen,
-                        webrtc_gen: sc_webrtc_gen,
-                        msg: Box::new(UiMsg::ScreenCastReady(res)),
-                    })
-                    .await;
+            let rt_sc = Arc::clone(&rt);
+            crate::desktop_env::export_window_identifier(&ctx_share.window, move |parent_id| {
+                rt_sc.spawn(async move {
+                    let res = conflux_media::request_wayland_screencast_with_parent(parent_id)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx
+                        .send(UiMsg::MediaScoped {
+                            session_gen: sc_session_gen,
+                            webrtc_gen: sc_webrtc_gen,
+                            msg: Box::new(UiMsg::ScreenCastReady(res)),
+                        })
+                        .await;
+                });
             });
         });
     }

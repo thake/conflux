@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "video_sender_helpers.rs"]
+mod helpers;
+
 ///   - encode branch: `x264enc` -> `rtph264pay` -> `srtpenc` -> `udpsink`
 ///   - optional local preview branch: `queue` -> `videoconvert` -> `gtk4paintablesink`
 pub struct SrtpVideoSender {
@@ -216,6 +219,36 @@ impl SrtpVideoSender {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_x11_with_preview_and_size(
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        with_preview: bool,
+        ssrc_override: Option<u32>,
+        width: i32,
+        height: i32,
+    ) -> Result<Self> {
+        let src = gst::ElementFactory::make("ximagesrc")
+            .property("use-damage", true)
+            .property("show-pointer", true)
+            .property("do-timestamp", true)
+            .build()
+            .map_err(|_| MediaError::MissingElement("ximagesrc".into()))?;
+        Self::new_inner(
+            src,
+            cfg,
+            payload_type,
+            with_preview,
+            false,
+            None,
+            ssrc_override,
+            width.clamp(320, 1920),
+            height.clamp(240, 1080),
+            15,
+            1_800_000,
+        )
+    }
+
     pub fn new(src: gst::Element, cfg: &SrtpEndpointConfig, payload_type: u32) -> Result<Self> {
         Self::new_with_preview(src, cfg, payload_type, false)
     }
@@ -301,11 +334,73 @@ impl SrtpVideoSender {
         fps: i32,
         initial_bitrate_bps: u32,
     ) -> Result<Self> {
+        let hw_enabled = crate::hwaccel::is_hw_accel_enabled();
+        match Self::new_inner_with_hw(
+            src.clone(),
+            cfg,
+            payload_type,
+            with_preview,
+            mirror_preview,
+            effect.clone(),
+            ssrc_override,
+            width,
+            height,
+            fps,
+            initial_bitrate_bps,
+            hw_enabled,
+        ) {
+            Ok(sender) => Ok(sender),
+            Err(hw_err) if hw_enabled => {
+                tracing::warn!(
+                    error = %hw_err,
+                    "SrtpVideoSender HW pipeline build/link failed; retrying with CPU software encoder"
+                );
+                if let Some(parent) = src.parent().and_then(|p| p.downcast::<gst::Bin>().ok()) {
+                    let _ = parent.remove(&src);
+                }
+                let _ = src.set_state(gst::State::Null);
+                Self::new_inner_with_hw(
+                    src,
+                    cfg,
+                    payload_type,
+                    with_preview,
+                    mirror_preview,
+                    effect,
+                    ssrc_override,
+                    width,
+                    height,
+                    fps,
+                    initial_bitrate_bps,
+                    false,
+                )
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner_with_hw(
+        src: gst::Element,
+        cfg: &SrtpEndpointConfig,
+        payload_type: u32,
+        with_preview: bool,
+        mirror_preview: bool,
+        effect: Option<crate::effects::SharedBackgroundEffect>,
+        ssrc_override: Option<u32>,
+        width: i32,
+        height: i32,
+        fps: i32,
+        initial_bitrate_bps: u32,
+        allow_hw: bool,
+    ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("sfb-srtp-video-tx");
         crate::pipeline::install_bus_drain_handler(&pipeline, "sfb-srtp-video-tx");
 
         let conv = make("videoconvert")?;
-        let scale = make("videoscale")?;
+        let scale = gst::ElementFactory::make("videoscale")
+            .property("add-borders", !mirror_preview)
+            .build()
+            .map_err(|_| MediaError::MissingElement("videoscale".into()))?;
         let rate = gst::ElementFactory::make("videorate")
             .property("drop-only", true)
             .property("max-rate", fps.max(10))
@@ -327,27 +422,12 @@ impl SrtpVideoSender {
         } else {
             None
         };
-        let built_enc = match crate::hwaccel::build_video_encoder(
+        let built_enc = crate::hwaccel::build_video_encoder(
             crate::hwaccel::VideoCodec::H264,
             initial_bitrate_bps,
             fps.max(15),
-            crate::hwaccel::is_hw_accel_enabled(),
-        ) {
-            Ok(enc) => enc,
-            Err(hw_err) if crate::hwaccel::is_hw_accel_enabled() => {
-                tracing::warn!(
-                    error = %hw_err,
-                    "SrtpVideoSender HW H.264 encoder failed; falling back to CPU software encoder"
-                );
-                crate::hwaccel::build_video_encoder(
-                    crate::hwaccel::VideoCodec::H264,
-                    initial_bitrate_bps,
-                    fps.max(15),
-                    false,
-                )?
-            }
-            Err(e) => return Err(e),
-        };
+            allow_hw,
+        )?;
         let encoder_name = built_enc.element_name.clone();
         let is_hardware_encoder = built_enc.is_hardware;
         let enc = built_enc.element.clone();
@@ -368,63 +448,16 @@ impl SrtpVideoSender {
             Arc::new(std::sync::Mutex::new(None));
         let applied_bitrate_bps = Arc::new(AtomicU32::new(initial_bitrate_bps));
         let applied_height = Arc::new(AtomicU32::new(height.max(90) as u32));
-        // Install dynamic `[MS-RTP]` VSR resolution scaling synchronously on `videoscale`'s
-        // sink pad (capture streaming thread) so caps renegotiation never races in-flight frames.
-        // Note: VA-API hardware encoders (`va*enc`) cannot shrink their surface pool in-place
-        // without hitting an upstream `gst_va_buffer_importer_import` assertion, so VA-API
-        // adapts bitrate/QP dynamically while software encoders adapt both resolution and bitrate.
-        let enc_ctrl_res = built_enc.downgrade();
-        if enc_ctrl_res.supports_in_place_resolution_scaling()
-            && let Some(scale_sink) = scale.static_pad("sink")
-        {
-            let q_res = Arc::clone(&quality);
-            let applied_h_res = Arc::clone(&applied_height);
-            let raw_cf_weak = raw_capsfilter.downgrade();
-            let eff_cf_weak = effect_stage.as_ref().map(|(f, _)| f.downgrade());
-            let input_fmt = built_enc.input_format;
-            let base_w = width;
-            let base_h = height;
-            scale_sink.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                if let Ok(guard) = q_res.try_lock()
-                    && let Some(ref q) = *guard
-                {
-                    let max_h = q.external_max_height();
-                    let (target_w, target_h) =
-                        crate::quality::scale_dimensions_for_max_height(base_w, base_h, max_h);
-                    let cur_h = applied_h_res.load(Ordering::Relaxed);
-                    if target_h as u32 != cur_h {
-                        if let Some(ref ef) = eff_cf_weak
-                            && let Some(ef_el) = ef.upgrade()
-                        {
-                            let new_i420 = gst::Caps::builder("video/x-raw")
-                                .field("format", "I420")
-                                .field("width", target_w)
-                                .field("height", target_h)
-                                .build();
-                            ef_el.set_property("caps", new_i420);
-                        }
-                        if let Some(rcf) = raw_cf_weak.upgrade() {
-                            let new_raw = gst::Caps::builder("video/x-raw")
-                                .field("format", input_fmt)
-                                .field("width", target_w)
-                                .field("height", target_h)
-                                .build();
-                            rcf.set_property("caps", new_raw);
-                        }
-                        applied_h_res.store(target_h as u32, Ordering::Relaxed);
-                        let _ = enc_ctrl_res.force_keyframe();
-                        info!(
-                            encoder = %enc_ctrl_res.element_name,
-                            prev_height = cur_h,
-                            new_width = target_w,
-                            new_height = target_h,
-                            "SrtpVideoSender dynamically adapted H.264 resolution from [MS-RTP] VSR"
-                        );
-                    }
-                }
-                gst::PadProbeReturn::Ok
-            });
-        }
+        helpers::install_dynamic_resolution_probe(
+            &built_enc,
+            &scale,
+            &raw_capsfilter,
+            effect_stage.as_ref(),
+            &quality,
+            &applied_height,
+            width,
+            height,
+        );
         if let Some(enc_src) = enc.static_pad("src") {
             let quality_cb = Arc::clone(&quality);
             let applied_cb = Arc::clone(&applied_bitrate_bps);
@@ -457,10 +490,12 @@ impl SrtpVideoSender {
             });
         }
 
-        let h264_caps = gst::Caps::builder("video/x-h264")
-            .field("profile", "constrained-baseline")
-            .field("stream-format", "byte-stream")
-            .build();
+        let mut h264_caps_b =
+            gst::Caps::builder("video/x-h264").field("stream-format", "byte-stream");
+        if !encoder_name.contains("v4l2") {
+            h264_caps_b = h264_caps_b.field("profile", "constrained-baseline");
+        }
+        let h264_caps = h264_caps_b.build();
         let capsfilter = gst::ElementFactory::make("capsfilter")
             .property("caps", &h264_caps)
             .build()
@@ -790,39 +825,8 @@ impl SrtpVideoSender {
                 .map_err(|e| MediaError::Pipeline(format!("srtpenc->udpsink failed: {e}")))?;
         }
 
-        if with_preview
-            && let Ok(gtk_sink) = gst::ElementFactory::make("gtk4paintablesink")
-                .name("srtp-local-preview-sink")
-                .property("sync", false)
-                .property("enable-last-sample", false)
-                .build()
-        {
-            let prev_queue = gst::ElementFactory::make("queue")
-                .property_from_str("leaky", "downstream")
-                .property("max-size-buffers", 2u32)
-                .build()
-                .map_err(|_| MediaError::MissingElement("queue".into()))?;
-            let prev_conv = make("videoconvert")?;
-            // Mirror only webcam self-view previews horizontally (never desktop screen shares)
-            // while keeping the outbound H.264 stream un-mirrored for remote participants.
-            if mirror_preview
-                && let Ok(flip) = gst::ElementFactory::make("videoflip")
-                    .property_from_str("video-direction", "horiz")
-                    .build()
-            {
-                pipeline
-                    .add_many([&prev_queue, &prev_conv, &flip, &gtk_sink])
-                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-                gst::Element::link_many([&tee, &prev_queue, &prev_conv, &flip, &gtk_sink])
-                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-            } else {
-                pipeline
-                    .add_many([&prev_queue, &prev_conv, &gtk_sink])
-                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-                gst::Element::link_many([&tee, &prev_queue, &prev_conv, &gtk_sink])
-                    .map_err(|e| MediaError::Pipeline(e.to_string()))?;
-            }
-            preview_sink = Some(gtk_sink);
+        if with_preview {
+            preview_sink = helpers::attach_preview_branch(&pipeline, &tee, mirror_preview)?;
         }
 
         info!(encoder = %enc_label, "Configured SDES-SRTP H.264 video sender");

@@ -107,13 +107,11 @@ pub(crate) fn make_participant_row_with_mute(name: &str, role: &str, is_muted: b
     row.append(&avatar);
     row.append(&info_col);
     if is_muted {
-        let mute_icon = gtk4::Image::builder()
-            .icon_name("microphone-disabled-symbolic")
-            .pixel_size(14)
-            .valign(gtk4::Align::Center)
-            .tooltip_text(crate::i18n::tr("dock.muted"))
-            .css_classes(["tile-mute-icon"])
-            .build();
+        let mute_icon =
+            crate::icons::make_portable_icon_image_sized("microphone-disabled-symbolic", 14);
+        mute_icon.set_valign(gtk4::Align::Center);
+        mute_icon.set_tooltip_text(Some(&crate::i18n::tr("dock.muted")));
+        mute_icon.add_css_class("tile-mute-icon");
         row.append(&mute_icon);
     }
     row

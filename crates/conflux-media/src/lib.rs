@@ -210,14 +210,23 @@ mod tests {
         video.stop();
     }
 
+    fn pick_ephemeral_udp_port() -> u16 {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .expect("bind ephemeral test UDP port")
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
     #[test]
     fn srtp_g722_audio_loopback_encrypts_and_decrypts() {
         init().expect("GStreamer init");
         let key = [0x42u8; 30];
+        let port = pick_ephemeral_udp_port();
         let cfg = SrtpEndpointConfig {
-            local_bind_port: 54100,
+            local_bind_port: port,
             remote_host: "127.0.0.1".into(),
-            remote_port: 54100,
+            remote_port: port,
             local_key: key,
             remote_key: key,
         };
@@ -252,10 +261,11 @@ mod tests {
     fn srtp_h264_vbss_video_loopback_encrypts_and_decrypts() {
         init().expect("GStreamer init");
         let key = [0x24u8; 30];
+        let port = pick_ephemeral_udp_port();
         let cfg = SrtpEndpointConfig {
-            local_bind_port: 54102,
+            local_bind_port: port,
             remote_host: "127.0.0.1".into(),
-            remote_port: 54102,
+            remote_port: port,
             local_key: key,
             remote_key: key,
         };
@@ -280,10 +290,11 @@ mod tests {
     fn srtcp_vsr_loopback_encrypts_and_decrypts() {
         init().expect("GStreamer init");
         let key = [0x33u8; 30];
+        let port = pick_ephemeral_udp_port();
         let cfg = SrtpEndpointConfig {
-            local_bind_port: 54104,
+            local_bind_port: port,
             remote_host: "127.0.0.1".into(),
-            remote_port: 54104,
+            remote_port: port,
             local_key: key,
             remote_key: key,
         };
@@ -347,7 +358,7 @@ mod tests {
     fn srtp_multi_ssrc_gallery_receiver_demuxes_two_streams() {
         init().expect("GStreamer init");
         let key = [0x55u8; 30];
-        let port = 54110u16;
+        let port = pick_ephemeral_udp_port();
         let cfg = SrtpEndpointConfig {
             local_bind_port: port,
             remote_host: "127.0.0.1".into(),

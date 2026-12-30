@@ -43,15 +43,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli_no_hw = args.iter().any(|a| a == "--no-hw-accel");
+    let hw_accel_saved = conflux_ui::saved_hardware_acceleration_enabled();
     if cli_no_hw {
         conflux_media::force_disable_hw_accel();
+    } else if !hw_accel_saved {
+        conflux_media::set_hw_accel_enabled(false);
     }
     // Honor `--no-hw-accel` (and saved `hardware_acceleration = false`) for GTK4 GSK rendering
     // too so older Intel/Nouveau/broken-Vulkan GPUs and VMs fall back cleanly to Cairo unless
     // the user explicitly configured `GSK_RENDERER`.
-    if std::env::var_os("GSK_RENDERER").is_none()
-        && (cli_no_hw || !conflux_ui::saved_hardware_acceleration_enabled())
-    {
+    if std::env::var_os("GSK_RENDERER").is_none() && (cli_no_hw || !hw_accel_saved) {
         // SAFETY: Called once at process startup before spawning any worker threads or initializing GTK.
         unsafe {
             std::env::set_var("GSK_RENDERER", "cairo");
@@ -59,11 +60,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     conflux_media::init()?;
-    // Warm GPU hardware codec capabilities on a background thread so opening Settings or
-    // starting the first WebRTC PeerConnection never stalls the GTK4 main loop.
-    std::thread::spawn(|| {
-        let _ = conflux_media::hwaccel::probe_capabilities();
-    });
+    // Warm GPU hardware codec capabilities on a background thread ONLY when HW acceleration is
+    // enabled so `--no-hw-accel` and persisted `hardware_acceleration = false` never touch GPU drivers.
+    if conflux_media::is_hw_accel_enabled() {
+        std::thread::spawn(|| {
+            let _ = conflux_media::hwaccel::probe_capabilities();
+        });
+    }
 
     // Scale Tokio worker threads to host CPU count (clamped 2..=6, overridable via
     // `CONFLUX_TOKIO_WORKERS`) so 2-core laptops are not oversubscribed and 16+ core workstations

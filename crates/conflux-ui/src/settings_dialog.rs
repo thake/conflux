@@ -214,66 +214,24 @@ impl SettingsDialog {
             sidebar_list.append(&make_sidebar_row(id, icon, label));
         }
 
-        // --- Enumerate media devices ---
-        let all_devices = conflux_media::list_devices();
-        let mic_devices: Vec<_> = all_devices
-            .iter()
-            .filter(|d| d.device_class.contains("Audio/Source"))
-            .cloned()
-            .collect();
-        let speaker_devices: Vec<_> = all_devices
-            .iter()
-            .filter(|d| d.device_class.contains("Audio/Sink"))
-            .cloned()
-            .collect();
-        let camera_devices: Vec<_> = all_devices
-            .iter()
-            .filter(|d| d.device_class.contains("Video/Source"))
-            .cloned()
-            .collect();
-
-        let make_device_dropdown = |devs: &[conflux_media::MediaDeviceInfo]| {
-            let mut names = vec![tr("settings.device_default")];
-            let mut targets: Vec<Option<String>> = vec![None];
-            for d in devs {
-                names.push(d.display_name.clone());
-                targets.push(d.target_object.clone());
-            }
-            let strs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        // --- Initialize device dropdowns non-blockingly (`[System Default]`); populated
+        // asynchronously off the GTK main thread via `UiMsg::DevicesInitialized` so slow
+        // PipeWire/PulseAudio/V4L2 scans never freeze startup! ---
+        let make_default_device_dropdown = || {
+            let names = [tr("settings.device_default")];
+            let strs: Vec<&str> = names.iter().map(String::as_str).collect();
             let dd = DropDown::new(Some(StringList::new(&strs)), gtk4::Expression::NONE);
             dd.set_selected(0);
-            (dd, targets)
+            (dd, vec![None])
         };
 
-        let (mic_dropdown, mic_targets) = make_device_dropdown(&mic_devices);
-        let (speaker_dropdown, speaker_targets) = make_device_dropdown(&speaker_devices);
-        let (camera_dropdown, camera_targets) = make_device_dropdown(&camera_devices);
+        let (mic_dropdown, mic_targets) = make_default_device_dropdown();
+        let (speaker_dropdown, speaker_targets) = make_default_device_dropdown();
+        let (camera_dropdown, camera_targets) = make_default_device_dropdown();
 
-        let select_saved =
-            |dd: &DropDown, targets: &[Option<String>], saved: Option<&str>| -> Option<String> {
-                if let Some(target) = saved
-                    && let Some(pos) = targets.iter().position(|t| t.as_deref() == Some(target))
-                {
-                    dd.set_selected(pos as u32);
-                    return Some(target.to_string());
-                }
-                None
-            };
-        let initial_selected_mic = select_saved(
-            &mic_dropdown,
-            &mic_targets,
-            loaded_settings.selected_mic.as_deref(),
-        );
-        let initial_selected_speaker = select_saved(
-            &speaker_dropdown,
-            &speaker_targets,
-            loaded_settings.selected_speaker.as_deref(),
-        );
-        let initial_selected_camera = select_saved(
-            &camera_dropdown,
-            &camera_targets,
-            loaded_settings.selected_camera.as_deref(),
-        );
+        let initial_selected_mic = loaded_settings.selected_mic.clone();
+        let initial_selected_speaker = loaded_settings.selected_speaker.clone();
+        let initial_selected_camera = loaded_settings.selected_camera.clone();
 
         // ============================================================
         // 1. General Page (Appearance, Language, Meetings & Breakouts)

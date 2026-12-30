@@ -239,11 +239,13 @@ pub(super) fn build_simulcast_branches(
             .map_err(|e| MediaError::Pipeline(e.to_string()))?;
 
         if codec == VideoCodec::H264 {
-            let h264_caps = gst::Caps::builder("video/x-h264")
-                .field("profile", "constrained-baseline")
+            let mut h264_caps_b = gst::Caps::builder("video/x-h264")
                 .field("stream-format", "byte-stream")
-                .field("alignment", "au")
-                .build();
+                .field("alignment", "au");
+            if !built_enc.element_name.contains("v4l2") {
+                h264_caps_b = h264_caps_b.field("profile", "constrained-baseline");
+            }
+            let h264_caps = h264_caps_b.build();
             let h264_cf = gst::ElementFactory::make("capsfilter")
                 .property("caps", &h264_caps)
                 .build()

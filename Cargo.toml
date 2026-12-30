@@ -21,7 +21,6 @@ exclude = ["fuzz"]
 default-members = [
     "crates/conflux-common",
     "crates/conflux-sfb",
-    "crates/conflux-sfb-mock",
     "crates/conflux-livekit",
     "crates/conflux-bbb",
     "crates/conflux-cms",

@@ -173,11 +173,11 @@ impl PresenterWindow {
         let make_ctrl = |icon: &str, tip_key: &str, classes: &[&str]| {
             let tip = tr(tip_key);
             let b = Button::builder()
-                .icon_name(icon)
                 .tooltip_text(&tip)
                 .focus_on_click(false)
                 .css_classes(classes)
                 .build();
+            crate::icons::set_button_portable_icon(&b, icon);
             b.update_property(&[gtk4::accessible::Property::Label(&tip)]);
             b
         };
@@ -201,7 +201,8 @@ impl PresenterWindow {
             .spacing(4)
             .halign(gtk4::Align::Center)
             .build();
-        let chat_icon = gtk4::Image::from_icon_name("chat-message-new-symbolic");
+        let chat_icon =
+            crate::icons::make_portable_icon_image_sized("chat-message-new-symbolic", 16);
         let chat_badge = Label::builder()
             .label("")
             .visible(false)
@@ -531,8 +532,13 @@ impl PresenterWindow {
         } else {
             "presenter.mode_strip"
         }));
-        self.window
-            .set_default_size(268, if speaker_only { 264 } else { 628 });
+        let (pw, ph) = crate::desktop_env::clamp_window_size_to_monitor(
+            268,
+            if speaker_only { 264 } else { 628 },
+            220,
+            220,
+        );
+        self.window.set_default_size(pw, ph);
         self.refresh(m);
     }
 
@@ -578,11 +584,14 @@ impl PresenterWindow {
         } else {
             true
         };
-        self.mic_btn.set_icon_name(if mic_muted {
-            "microphone-disabled-symbolic"
-        } else {
-            "audio-input-microphone-symbolic"
-        });
+        crate::icons::set_button_portable_icon(
+            &self.mic_btn,
+            if mic_muted {
+                "microphone-disabled-symbolic"
+            } else {
+                "audio-input-microphone-symbolic"
+            },
+        );
         if mic_muted {
             self.mic_btn.add_css_class("dock-btn-danger");
         } else {
@@ -590,11 +599,14 @@ impl PresenterWindow {
         }
 
         let cam_on = m.webrtc_video_tx.is_some() || m.srtp_video_tx.is_some() || m.video.is_some();
-        self.cam_btn.set_icon_name(if cam_on {
-            "camera-web-symbolic"
-        } else {
-            "camera-disabled-symbolic"
-        });
+        crate::icons::set_button_portable_icon(
+            &self.cam_btn,
+            if cam_on {
+                "camera-web-symbolic"
+            } else {
+                "camera-disabled-symbolic"
+            },
+        );
         if cam_on {
             self.cam_btn.remove_css_class("dock-btn-danger");
         } else {
@@ -602,11 +614,14 @@ impl PresenterWindow {
         }
 
         let sa_on = m.screen_audio_active;
-        self.screen_audio_btn.set_icon_name(if sa_on {
-            "audio-volume-high-symbolic"
-        } else {
-            "audio-volume-muted-symbolic"
-        });
+        crate::icons::set_button_portable_icon(
+            &self.screen_audio_btn,
+            if sa_on {
+                "audio-volume-high-symbolic"
+            } else {
+                "audio-volume-muted-symbolic"
+            },
+        );
         if sa_on {
             self.screen_audio_btn.remove_css_class("dock-btn-danger");
         } else {

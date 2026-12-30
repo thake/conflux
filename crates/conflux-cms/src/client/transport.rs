@@ -3,8 +3,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
-pub(super) type WsStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+pub(super) type WsStream = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<conflux_common::proxy::ProxyStream>,
+>;
 
 /// Axios `Accept` header sent by Cisco Meeting Server Web Bridge 3 SPA on `/api/*` requests.
 pub(super) const CMS_API_ACCEPT: &str = "application/json, text/plain, */*";

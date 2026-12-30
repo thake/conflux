@@ -136,13 +136,10 @@ pub(crate) fn make_presenter_audio_chip(
         .build();
     chip.append(&avatar);
     if is_muted && !is_speaking {
-        chip.append(
-            &gtk4::Image::builder()
-                .icon_name("microphone-disabled-symbolic")
-                .pixel_size(13)
-                .css_classes(["tile-mute-icon"])
-                .build(),
-        );
+        let mute_img =
+            crate::icons::make_portable_icon_image_sized("microphone-disabled-symbolic", 13);
+        mute_img.add_css_class("tile-mute-icon");
+        chip.append(&mute_img);
     }
     chip.append(&lbl);
     if hand_raised {

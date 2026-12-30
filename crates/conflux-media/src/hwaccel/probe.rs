@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) const H264_HW_ENCODERS: &[&str] = &[
     "vah264enc",
+    "vah264lpenc",
     "nvautogpuh264enc",
     "nvcudah264enc",
     "nvh264enc",
@@ -28,7 +29,7 @@ pub(super) const H264_HW_DECODERS: &[&str] = &[
     "qsvh264dec",
 ];
 
-pub(super) const VP8_HW_ENCODERS: &[&str] = &["vavp8enc", "vaapivp8enc"];
+pub(super) const VP8_HW_ENCODERS: &[&str] = &["vavp8enc", "vavp8lpenc", "vaapivp8enc"];
 pub(super) const VP8_HW_DECODERS: &[&str] = &[
     "vavp8dec",
     "nvvp8dec",
@@ -38,7 +39,7 @@ pub(super) const VP8_HW_DECODERS: &[&str] = &[
     "d3d11vp8dec",
 ];
 
-pub(super) const VP9_HW_ENCODERS: &[&str] = &["vavp9enc", "vaapivp9enc", "qsvvp9enc"];
+pub(super) const VP9_HW_ENCODERS: &[&str] = &["vavp9enc", "vavp9lpenc", "vaapivp9enc", "qsvvp9enc"];
 pub(super) const VP9_HW_DECODERS: &[&str] = &[
     "vavp9dec",
     "nvvp9dec",
@@ -51,6 +52,8 @@ pub(super) const VP9_HW_DECODERS: &[&str] = &[
 
 pub(super) const AV1_HW_ENCODERS: &[&str] = &[
     "vaav1enc",
+    "vaav1lpenc",
+    "nvautogpuav1enc",
     "nvcudaav1enc",
     "nvav1enc",
     "qsvav1enc",
@@ -346,6 +349,7 @@ pub(super) fn probe_decoder_element(
     let parser = match codec {
         VideoCodec::H264 => gst::ElementFactory::make("h264parse").build().ok(),
         VideoCodec::Vp9 => gst::ElementFactory::make("vp9parse").build().ok(),
+        VideoCodec::Av1 => gst::ElementFactory::make("av1parse").build().ok(),
         _ => None,
     };
     let Ok(conv_out) = gst::ElementFactory::make("videoconvert").build() else {

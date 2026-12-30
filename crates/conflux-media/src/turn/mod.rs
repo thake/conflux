@@ -288,19 +288,40 @@ impl TurnAllocation {
                             ))
                         })?
                         .collect();
-                // Prefer IPv4 when dual-stacked, but seamlessly support IPv6-only / NAT64 TURN servers.
-                let server_addr = addrs
-                    .iter()
-                    .copied()
-                    .find(SocketAddr::is_ipv4)
-                    .or_else(|| addrs.drain(..).next())
-                    .ok_or_else(|| {
-                        MediaError::Pipeline(format!(
-                            "TURN host '{}:{}' resolved to no socket addresses",
-                            cfg.host, cfg.port
-                        ))
-                    })?;
-                Self::allocate_udp(cfg, server_addr).await
+                if addrs.is_empty() {
+                    return Err(MediaError::Pipeline(format!(
+                        "TURN host '{}:{}' resolved to no socket addresses",
+                        cfg.host, cfg.port
+                    )));
+                }
+                let has_local_v4 = conflux_common::discover_primary_ipv4().is_some();
+                addrs.sort_by_key(|a| {
+                    if has_local_v4 {
+                        usize::from(a.is_ipv6())
+                    } else {
+                        usize::from(a.is_ipv4())
+                    }
+                });
+                let mut last_err = None;
+                for server_addr in addrs {
+                    match Self::allocate_udp(cfg, server_addr).await {
+                        Ok(alloc) => return Ok(alloc),
+                        Err(e) => {
+                            debug!(
+                                %server_addr,
+                                error = %e,
+                                "TURN-UDP attempt failed; trying next resolved address"
+                            );
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    MediaError::Pipeline(format!(
+                        "TURN host '{}:{}' had no reachable UDP addresses",
+                        cfg.host, cfg.port
+                    ))
+                }))
             }
             TurnTransport::Tcp => {
                 let stream = conflux_common::proxy::connect_tcp_with_proxy(

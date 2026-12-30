@@ -47,8 +47,8 @@ struct VideoFlushScheduler {
     pending: Vec<glib::WeakRef<CoalescedPaintable>>,
     timer_armed: bool,
     frame_clock: Option<glib::WeakRef<gdk::FrameClock>>,
+    fc_sig: Option<glib::SignalHandlerId>,
     fc_updating: bool,
-    fc_connected: bool,
     frame_tick_stride: u32,
     frame_tick_counter: u32,
 }
@@ -59,8 +59,8 @@ impl VideoFlushScheduler {
             pending: Vec::new(),
             timer_armed: false,
             frame_clock: None,
+            fc_sig: None,
             fc_updating: false,
-            fc_connected: false,
             frame_tick_stride: 2,
             frame_tick_counter: 0,
         }
@@ -72,9 +72,26 @@ thread_local! {
         const { RefCell::new(VideoFlushScheduler::new()) };
 }
 
+fn detach_scheduler_frame_clock(sched: &mut VideoFlushScheduler) -> Option<gdk::FrameClock> {
+    let old_fc = sched.frame_clock.take().and_then(|w| w.upgrade());
+    let old_sig = sched.fc_sig.take();
+    let was_updating = std::mem::replace(&mut sched.fc_updating, false);
+    if let Some(ref fc) = old_fc {
+        if let Some(sig) = old_sig {
+            fc.disconnect(sig);
+        }
+        if was_updating {
+            return Some(fc.clone());
+        }
+    }
+    None
+}
+
 /// Binds video redraw coalescing to the mapped window's `gdk::FrameClock` so flushes occur
 /// phase-locked to compositor vsync (every Nth frame tick targeting ~30 Hz for multi-tile
-/// efficiency, with zero timer-phase beat drift on 60/120/144 Hz displays).
+/// efficiency, with zero timer-phase beat drift on 60/120/144 Hz displays). Automatically falls
+/// back to the display-aligned GLib timer while the window is unmapped (e.g. Minimal Presenter
+/// Mode or minimized window with Pop-Out open) and re-arms immediately on remap.
 pub(crate) fn bind_window_frame_clock(window: &impl IsA<gtk4::Widget>) {
     let win_w = window.downgrade();
     window.connect_map(move |_| {
@@ -84,20 +101,24 @@ pub(crate) fn bind_window_frame_clock(window: &impl IsA<gtk4::Widget>) {
         let Some(fc) = w.frame_clock() else {
             return;
         };
-        let refresh_mhz = w
-            .display()
-            .monitors()
-            .item(0)
-            .and_then(|o| o.downcast::<gdk::Monitor>().ok())
-            .map(|m| m.refresh_rate())
-            .unwrap_or(60_000);
+        let monitor = w
+            .native()
+            .and_then(|n| n.surface())
+            .and_then(|s| w.display().monitor_at_surface(&s))
+            .or_else(|| {
+                w.display()
+                    .monitors()
+                    .item(0)
+                    .and_then(|o| o.downcast::<gdk::Monitor>().ok())
+            });
+        let refresh_mhz = monitor.map(|m| m.refresh_rate()).unwrap_or(60_000);
         let hz = if refresh_mhz > 10_000 {
             (refresh_mhz as f64) / 1000.0
         } else {
             60.0
         };
         let stride = (hz / 30.0).round().clamp(1.0, 8.0) as u32;
-        let need_connect = VIDEO_SCHEDULER.with(|cell| {
+        let (old_fc_to_end, need_connect, begin_now) = VIDEO_SCHEDULER.with(|cell| {
             let mut sched = cell.borrow_mut();
             let same_fc = sched
                 .frame_clock
@@ -105,51 +126,102 @@ pub(crate) fn bind_window_frame_clock(window: &impl IsA<gtk4::Widget>) {
                 .and_then(glib::WeakRef::upgrade)
                 .is_some_and(|existing| existing == fc);
             sched.frame_tick_stride = stride;
-            if same_fc && sched.fc_connected {
-                false
+            if same_fc && sched.fc_sig.is_some() {
+                let begin = if !sched.pending.is_empty() && !sched.fc_updating {
+                    sched.fc_updating = true;
+                    sched.timer_armed = true;
+                    true
+                } else {
+                    false
+                };
+                (None, false, begin)
             } else {
+                let old_end = detach_scheduler_frame_clock(&mut sched);
                 sched.frame_clock = Some(fc.downgrade());
-                sched.fc_updating = false;
-                sched.fc_connected = true;
-                true
+                let begin = if !sched.pending.is_empty() {
+                    sched.fc_updating = true;
+                    sched.timer_armed = true;
+                    true
+                } else {
+                    false
+                };
+                (old_end, true, begin)
             }
         });
-        if !need_connect {
-            return;
+        if let Some(old_fc) = old_fc_to_end {
+            old_fc.end_updating();
         }
-        fc.connect_update(|fc_live| {
-            let (should_flush, should_stop) = VIDEO_SCHEDULER.with(|cell| {
-                let mut sched = cell.borrow_mut();
-                if sched.pending.is_empty() {
-                    sched.timer_armed = false;
-                    let stop = std::mem::replace(&mut sched.fc_updating, false);
-                    return (false, stop);
-                }
-                sched.frame_tick_counter = sched.frame_tick_counter.wrapping_add(1);
-                let due = sched
-                    .frame_tick_counter
-                    .is_multiple_of(sched.frame_tick_stride.max(1));
-                (due, false)
-            });
-            if should_stop {
-                fc_live.end_updating();
-                return;
-            }
-            if should_flush {
-                flush_pending_batch();
-                let stop_after = VIDEO_SCHEDULER.with(|c| {
-                    let mut sched = c.borrow_mut();
+        if need_connect {
+            let sig = fc.connect_update(|fc_live| {
+                let (should_flush, should_stop) = VIDEO_SCHEDULER.with(|cell| {
+                    let mut sched = cell.borrow_mut();
                     if sched.pending.is_empty() {
-                        std::mem::replace(&mut sched.fc_updating, false)
-                    } else {
-                        false
+                        sched.timer_armed = false;
+                        let stop = std::mem::replace(&mut sched.fc_updating, false);
+                        return (false, stop);
                     }
+                    sched.frame_tick_counter = sched.frame_tick_counter.wrapping_add(1);
+                    let due = sched
+                        .frame_tick_counter
+                        .is_multiple_of(sched.frame_tick_stride.max(1));
+                    (due, false)
                 });
-                if stop_after {
+                if should_stop {
                     fc_live.end_updating();
+                    return;
                 }
+                if should_flush {
+                    flush_pending_batch();
+                    let stop_after = VIDEO_SCHEDULER.with(|c| {
+                        let mut sched = c.borrow_mut();
+                        if sched.pending.is_empty() {
+                            std::mem::replace(&mut sched.fc_updating, false)
+                        } else {
+                            false
+                        }
+                    });
+                    if stop_after {
+                        fc_live.end_updating();
+                    }
+                }
+            });
+            VIDEO_SCHEDULER.with(|cell| {
+                let mut sched = cell.borrow_mut();
+                if sched
+                    .frame_clock
+                    .as_ref()
+                    .and_then(glib::WeakRef::upgrade)
+                    .is_some_and(|cur| cur == fc)
+                {
+                    sched.fc_sig = Some(sig);
+                } else {
+                    fc.disconnect(sig);
+                }
+            });
+        }
+        if begin_now {
+            fc.begin_updating();
+        }
+    });
+
+    window.connect_unmap(move |_| {
+        let (old_fc_to_end, arm_fallback_timer) = VIDEO_SCHEDULER.with(|cell| {
+            let mut sched = cell.borrow_mut();
+            let old_end = detach_scheduler_frame_clock(&mut sched);
+            if !sched.pending.is_empty() {
+                sched.timer_armed = true;
+                (old_end, true)
+            } else {
+                sched.timer_armed = false;
+                (old_end, false)
             }
         });
+        if let Some(old_fc) = old_fc_to_end {
+            old_fc.end_updating();
+        }
+        if arm_fallback_timer {
+            glib::timeout_add_local_once(display_aligned_coalesce_interval(), flush_pending_batch);
+        }
     });
 }
 

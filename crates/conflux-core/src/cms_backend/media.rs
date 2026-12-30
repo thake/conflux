@@ -95,14 +95,14 @@ pub(super) async fn establish_cms_webrtc_peer(
     let mut stun_servers: Vec<SocketAddr> = Vec::new();
     let mut turn_servers: Vec<conflux_media::TurnServerConfig> = Vec::new();
     for ts in client.turn_servers().await {
+        let clean_host = ts.address.trim().trim_matches(['[', ']']);
         info!(
-            turn_addr = %ts.address,
+            turn_addr = %clean_host,
             udp_port = ?ts.udp_port,
             tcp_port = ?ts.tcp_port,
             "CMS advertised TURN/STUN server"
         );
         if let Some(port) = ts.udp_port {
-            let clean_host = ts.address.trim().trim_matches(['[', ']']);
             if let Ok(addrs) = tokio::net::lookup_host((clean_host, port)).await {
                 for a in addrs {
                     if !stun_servers.contains(&a) {
@@ -113,7 +113,7 @@ pub(super) async fn establish_cms_webrtc_peer(
             if !ts.username.is_empty() && !ts.password.is_empty() {
                 turn_servers.push(conflux_media::TurnServerConfig {
                     transport: conflux_media::TurnTransport::Udp,
-                    host: ts.address.clone(),
+                    host: clean_host.to_string(),
                     port,
                     username: ts.username.clone(),
                     credential: ts.password.clone(),
@@ -131,7 +131,7 @@ pub(super) async fn establish_cms_webrtc_peer(
             };
             turn_servers.push(conflux_media::TurnServerConfig {
                 transport,
-                host: ts.address.clone(),
+                host: clean_host.to_string(),
                 port: tcp_port,
                 username: ts.username.clone(),
                 credential: ts.password.clone(),
@@ -143,7 +143,7 @@ pub(super) async fn establish_cms_webrtc_peer(
         {
             turn_servers.push(conflux_media::TurnServerConfig {
                 transport: conflux_media::TurnTransport::Tls,
-                host: ts.address.clone(),
+                host: clean_host.to_string(),
                 port: tls_port,
                 username: ts.username.clone(),
                 credential: ts.password.clone(),

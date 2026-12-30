@@ -3,7 +3,7 @@
 
 set export
 CARGO_BUILD_JOBS := env_var_or_default("CARGO_BUILD_JOBS", "2")
-TARGET_DIR := env_var_or_default("CARGO_TARGET_DIR", "target")
+CARGO_TARGET_DIR := env_var_or_default("CARGO_TARGET_DIR", "target")
 BINDIR := env_var_or_default("BINDIR", env_var("HOME") + "/.local/bin")
 
 default:
@@ -83,9 +83,9 @@ verify-live proto="bbb4":
 install:
     cargo build --profile release-fast -p conflux-ui -p conflux-cli
     mkdir -p "{{BINDIR}}"
-    cp "{{TARGET_DIR}}/release-fast/conflux" "{{BINDIR}}/conflux.new"
+    cp "{{CARGO_TARGET_DIR}}/release-fast/conflux" "{{BINDIR}}/conflux.new"
     mv -f "{{BINDIR}}/conflux.new" "{{BINDIR}}/conflux"
-    cp "{{TARGET_DIR}}/release-fast/conflux-cli" "{{BINDIR}}/conflux-cli.new"
+    cp "{{CARGO_TARGET_DIR}}/release-fast/conflux-cli" "{{BINDIR}}/conflux-cli.new"
     mv -f "{{BINDIR}}/conflux-cli.new" "{{BINDIR}}/conflux-cli"
     ls -lh "{{BINDIR}}/conflux" "{{BINDIR}}/conflux-cli"
 
@@ -93,7 +93,7 @@ install:
 install-ui:
     cargo build --profile release-fast -p conflux-ui
     mkdir -p "{{BINDIR}}"
-    cp "{{TARGET_DIR}}/release-fast/conflux" "{{BINDIR}}/conflux.new"
+    cp "{{CARGO_TARGET_DIR}}/release-fast/conflux" "{{BINDIR}}/conflux.new"
     mv -f "{{BINDIR}}/conflux.new" "{{BINDIR}}/conflux"
     ls -lh "{{BINDIR}}/conflux"
 
@@ -101,9 +101,9 @@ install-ui:
 install-release:
     cargo build --release -p conflux-ui -p conflux-cli
     mkdir -p "{{BINDIR}}"
-    cp "{{TARGET_DIR}}/release/conflux" "{{BINDIR}}/conflux.new"
+    cp "{{CARGO_TARGET_DIR}}/release/conflux" "{{BINDIR}}/conflux.new"
     mv -f "{{BINDIR}}/conflux.new" "{{BINDIR}}/conflux"
-    cp "{{TARGET_DIR}}/release/conflux-cli" "{{BINDIR}}/conflux-cli.new"
+    cp "{{CARGO_TARGET_DIR}}/release/conflux-cli" "{{BINDIR}}/conflux-cli.new"
     mv -f "{{BINDIR}}/conflux-cli.new" "{{BINDIR}}/conflux-cli"
     ls -lh "{{BINDIR}}/conflux" "{{BINDIR}}/conflux-cli"
 

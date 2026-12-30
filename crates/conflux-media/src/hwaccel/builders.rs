@@ -359,7 +359,7 @@ pub(super) fn make_configured_encoder(
             set_prop_u32_or_i32(&elem, "target-bitrate", kbps);
             ("I420", BitrateControl::KbpsU32("target-bitrate"))
         }
-        "vah264enc" | "vaapih264enc" | "qsvh264enc" => {
+        "vah264enc" | "vah264lpenc" | "vaapih264enc" | "qsvh264enc" => {
             if has_prop(&elem, "rate-control") {
                 elem.set_property_from_str("rate-control", "cbr");
             }
@@ -433,12 +433,8 @@ pub(super) fn make_configured_encoder(
             if has_prop(&elem, "allow-frame-reordering") {
                 elem.set_property("allow-frame-reordering", false);
             }
-            if has_prop(&elem, "bitrate") {
-                elem.set_property("bitrate", kbps);
-            }
-            if has_prop(&elem, "max-keyframe-interval") {
-                elem.set_property("max-keyframe-interval", gop as i32);
-            }
+            set_prop_u32_or_i32(&elem, "bitrate", kbps);
+            set_prop_u32_or_i32(&elem, "max-keyframe-interval", gop);
             ("NV12", BitrateControl::KbpsU32("bitrate"))
         }
         "mfh264enc" => {
@@ -448,39 +444,29 @@ pub(super) fn make_configured_encoder(
             if has_prop(&elem, "rc-mode") {
                 elem.set_property_from_str("rc-mode", "cbr");
             }
-            if has_prop(&elem, "bitrate") {
-                elem.set_property("bitrate", kbps);
-            }
-            if has_prop(&elem, "gop-size") {
-                elem.set_property("gop-size", gop as i32);
-            }
-            if has_prop(&elem, "bframes") {
-                elem.set_property("bframes", 0u32);
-            }
+            set_prop_u32_or_i32(&elem, "bitrate", kbps);
+            set_prop_u32_or_i32(&elem, "gop-size", gop);
+            set_prop_u32_or_i32(&elem, "bframes", 0);
             ("NV12", BitrateControl::KbpsU32("bitrate"))
         }
-        "vavp8enc" | "vaapivp8enc" | "vavp9enc" | "vaapivp9enc" | "qsvvp9enc" | "vaav1enc"
-        | "qsvav1enc" => {
+        "vavp8enc" | "vavp8lpenc" | "vaapivp8enc" | "vavp9enc" | "vavp9lpenc" | "vaapivp9enc"
+        | "qsvvp9enc" | "vaav1enc" | "vaav1lpenc" | "qsvav1enc" => {
             if has_prop(&elem, "rate-control") {
                 elem.set_property_from_str("rate-control", "cbr");
             }
-            if has_prop(&elem, "bitrate") {
-                elem.set_property("bitrate", kbps);
-            }
+            set_prop_u32_or_i32(&elem, "bitrate", kbps);
             if has_prop(&elem, "key-int-max") {
-                elem.set_property("key-int-max", gop);
+                set_prop_u32_or_i32(&elem, "key-int-max", gop);
             } else if has_prop(&elem, "keyframe-period") {
-                elem.set_property("keyframe-period", gop);
+                set_prop_u32_or_i32(&elem, "keyframe-period", gop);
+            } else if has_prop(&elem, "gop-size") {
+                set_prop_u32_or_i32(&elem, "gop-size", gop);
             }
-            if has_prop(&elem, "b-frames") {
-                elem.set_property("b-frames", 0u32);
-            }
-            if has_prop(&elem, "target-usage") {
-                elem.set_property("target-usage", 4u32);
-            }
+            set_prop_u32_or_i32(&elem, "b-frames", 0);
+            set_prop_u32_or_i32(&elem, "target-usage", 4);
             ("NV12", BitrateControl::KbpsU32("bitrate"))
         }
-        "nvcudaav1enc" | "nvav1enc" => {
+        "nvautogpuav1enc" | "nvcudaav1enc" | "nvav1enc" => {
             if has_prop(&elem, "rc-mode") {
                 elem.set_property_from_str("rc-mode", "cbr");
             }
@@ -502,12 +488,8 @@ pub(super) fn make_configured_encoder(
             if has_prop(&elem, "low-latency") {
                 elem.set_property("low-latency", true);
             }
-            if has_prop(&elem, "bitrate") {
-                elem.set_property("bitrate", kbps);
-            }
-            if has_prop(&elem, "gop-size") {
-                elem.set_property("gop-size", gop as i32);
-            }
+            set_prop_u32_or_i32(&elem, "bitrate", kbps);
+            set_prop_u32_or_i32(&elem, "gop-size", gop);
             ("NV12", BitrateControl::KbpsU32("bitrate"))
         }
         _ => {
@@ -686,9 +668,18 @@ mod tests {
 
         let sw_vp8_dec = build_video_decoder(VideoCodec::Vp8, false).expect("SW VP8 dec");
         if sw_vp8_dec.element_name == "vp8dec" {
-            assert_eq!(sw_vp8_dec.element.property::<u32>("threads"), 2);
+            let host_cpus = std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(2);
+            assert_eq!(
+                sw_vp8_dec.element.property::<u32>("threads"),
+                host_cpus.clamp(1, 2)
+            );
             tune_software_video_decoder(&sw_vp8_dec, true);
-            assert_eq!(sw_vp8_dec.element.property::<u32>("threads"), 4);
+            assert_eq!(
+                sw_vp8_dec.element.property::<u32>("threads"),
+                host_cpus.clamp(1, 4)
+            );
         }
         assert!(!sw_vp8_dec.is_hardware);
 

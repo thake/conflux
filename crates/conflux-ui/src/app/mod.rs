@@ -401,9 +401,18 @@ pub fn build_ui(
         active_conference_url: Rc::new(RefCell::new(None)),
     });
 
-    // Live PipeWire / PulseAudio / V4L2 device hot-plug monitor (skipped during deterministic
+    // Populate audio/video device dropdowns asynchronously off the GTK main thread, and start
+    // the live PipeWire / PulseAudio / V4L2 device hot-plug monitor (skipped during deterministic
     // headless test/snapshot runs so host USB changes never interfere with automated tests).
     if persist_settings {
+        let tx_init = ctx.ui_tx.clone();
+        std::thread::Builder::new()
+            .name("conflux-device-init".into())
+            .spawn(move || {
+                let snap = conflux_media::DeviceSnapshot::capture_now();
+                let _ = tx_init.send_blocking(UiMsg::DevicesInitialized(snap));
+            })
+            .ok();
         let tx_dev = ctx.ui_tx.clone();
         *ctx.device_hotplug_watcher.borrow_mut() =
             Some(conflux_media::DeviceHotplugWatcher::start(move |snap| {
@@ -680,6 +689,9 @@ pub fn build_ui(
                         }
                         ctx.media.borrow_mut().last_media_detail = text.clone();
                         ctx.header.status_pill.set_tooltip_text(Some(&text));
+                    }
+                    UiMsg::DevicesInitialized(snapshot) => {
+                        device_hotplug::handle_devices_initialized(&ctx, snapshot);
                     }
                     UiMsg::DevicesChanged(snapshot) => {
                         device_hotplug::handle_devices_changed(&ctx, snapshot);

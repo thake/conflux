@@ -109,11 +109,9 @@ impl SharedGpuContext {
     }
 
     fn init() -> Result<Self, String> {
-        // 1. Initialize tract-wgpu's unified GPU context first so probe and runtime share the
-        //    EXACT same adapter (eliminating hybrid iGPU/dGPU adapter mismatch). Reject software
-        //    CPU adapters (e.g. llvmpipe in headless CI) where CPU fallback is faster.
-        let tract_ctx = tract_wgpu::try_wgpu_context()
-            .map_err(|e| format!("tract-wgpu context init failed: {e}"))?;
+        // 1. Probe Vulkan (preferred) then GLES and reject software CPU adapters (e.g. llvmpipe
+        //    in headless CI/VMs) BEFORE initializing `tract-wgpu`'s global context so software
+        //    rasterizers are never installed process-wide.
         let probe_backend = |backends: wgpu::Backends| {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
             desc.backends = backends;
@@ -138,8 +136,28 @@ impl SharedGpuContext {
         }
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
 
+        // 2. Initialize tract-wgpu's unified GPU context and verify device compute limits
+        //    before compiling shaders/bind-groups so GLES 3.1 / downlevel GPUs fall back cleanly
+        //    to CPU instead of panicking inside wgpu validation.
+        let tract_ctx = tract_wgpu::try_wgpu_context()
+            .map_err(|e| format!("tract-wgpu context init failed: {e}"))?;
         let device = tract_ctx.device().clone();
         let queue = tract_ctx.queue().clone();
+        let limits = device.limits();
+        if limits.max_storage_buffers_per_shader_stage < 8
+            || limits.max_compute_invocations_per_workgroup < 256
+            || limits.max_compute_workgroup_size_x < 16
+            || limits.max_compute_workgroup_size_y < 16
+        {
+            return Err(format!(
+                "GPU adapter '{}' compute limits below minimum (storage_buffers={}, workgroup_invocations={}, wg={}x{})",
+                adapter_name,
+                limits.max_storage_buffers_per_shader_stage,
+                limits.max_compute_invocations_per_workgroup,
+                limits.max_compute_workgroup_size_x,
+                limits.max_compute_workgroup_size_y,
+            ));
+        }
 
         let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
             binding,

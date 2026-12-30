@@ -66,7 +66,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .margin_bottom(6)
         .margin_start(4)
         .margin_end(8)
-        .width_request(280)
+        .width_request(220)
         .css_classes(["sidebar-drawer"])
         .build();
 
@@ -264,7 +264,10 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .spacing(6)
         .halign(gtk4::Align::Center)
         .build();
-    mod_mute_all_box.append(&gtk4::Image::from_icon_name("microphone-disabled-symbolic"));
+    mod_mute_all_box.append(&crate::icons::make_portable_icon_image_sized(
+        "microphone-disabled-symbolic",
+        16,
+    ));
     mod_mute_all_box.append(&Label::new(Some(&tr("people.mute_all"))));
     let mod_mute_all_btn = Button::builder()
         .child(&mod_mute_all_box)

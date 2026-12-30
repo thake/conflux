@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use zeroize::Zeroize;
@@ -24,8 +23,9 @@ use crate::error::{Result, SfbError};
 use crate::media_negotiation::SrtpKeyMaterial;
 use crate::stun::{
     ATTR_ICE_CONTROLLING, ATTR_PRIORITY, ATTR_USE_CANDIDATE, ATTR_USERNAME,
-    ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST, MSG_BINDING_SUCCESS, build_stun_message,
-    decode_xor_address, encode_xor_address, parse_stun_message, verify_stun_integrity,
+    ATTR_XOR_MAPPED_ADDRESS, MSG_BINDING_REQUEST, MSG_BINDING_SUCCESS, STUN_MAGIC_COOKIE,
+    build_stun_message, decode_xor_address_with_cookie_and_tid, encode_xor_address_with_tid,
+    parse_stun_message, verify_stun_integrity,
 };
 
 type Aes128Ctr = Ctr128BE<Aes128>;
@@ -390,16 +390,18 @@ pub async fn connect_appsharing_xdata(
     remote_key: SrtpKeyMaterial,
     mki_len: usize,
 ) -> Result<AppSharingXDataTransport> {
-    let stream = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(remote_tcp_peer))
-        .await
-        .map_err(|_| {
-            SfbError::MediaNegotiation(format!("AppSharing ICE-TCP timeout to {remote_tcp_peer}"))
-        })?
-        .map_err(|e| {
-            SfbError::MediaNegotiation(format!(
-                "AppSharing ICE-TCP connect to {remote_tcp_peer} failed: {e}"
-            ))
-        })?;
+    let stream = conflux_common::proxy::connect_tcp_with_proxy(
+        "turn",
+        &remote_tcp_peer.ip().to_string(),
+        remote_tcp_peer.port(),
+        Duration::from_secs(6),
+    )
+    .await
+    .map_err(|e| {
+        SfbError::MediaNegotiation(format!(
+            "AppSharing ICE-TCP connect to {remote_tcp_peer} failed: {e}"
+        ))
+    })?;
 
     let local_addr = stream
         .local_addr()
@@ -407,7 +409,7 @@ pub async fn connect_appsharing_xdata(
     let _ = stream.set_nodelay(true);
     info!(%remote_tcp_peer, %local_addr, "Connected TCP socket for applicationSharing");
 
-    let (tcp_rx, mut tcp_tx) = stream.into_split();
+    let (tcp_rx, mut tcp_tx) = tokio::io::split(stream);
     let ice_connected = Arc::new(AtomicBool::new(false));
     let ice_ok = Arc::clone(&ice_connected);
     let prflx_addr = Arc::new(std::sync::Mutex::new(None));
@@ -532,7 +534,12 @@ pub async fn connect_appsharing_xdata(
                                         continue;
                                     }
                                     if let Some(xor_val) = msg.attr_bytes(ATTR_XOR_MAPPED_ADDRESS)
-                                        && let Some(mapped) = decode_xor_address(&xor_val)
+                                        && let Some(mapped) =
+                                            decode_xor_address_with_cookie_and_tid(
+                                                &xor_val,
+                                                STUN_MAGIC_COOKIE,
+                                                &msg.tx_id,
+                                            )
                                         && let Ok(mut g) = prflx_slot.lock()
                                     {
                                         *g = Some(mapped);
@@ -556,7 +563,8 @@ pub async fn connect_appsharing_xdata(
                                         warn!(%remote_tcp_peer, "Ignoring unauthenticated inbound AppSharing STUN Binding Request");
                                         continue;
                                     }
-                                    let xaddr = encode_xor_address(remote_tcp_peer);
+                                    let xaddr =
+                                        encode_xor_address_with_tid(remote_tcp_peer, &msg.tx_id);
                                     let resp = build_stun_message(
                                         MSG_BINDING_SUCCESS,
                                         msg.tx_id,
@@ -698,7 +706,8 @@ pub async fn accept_appsharing_xdata(
                                 warn!(%remote_tcp_peer, "Ignoring unauthenticated inbound AppSharing STUN Binding Request");
                                 continue;
                             }
-                            let xaddr = encode_xor_address(remote_tcp_peer);
+                            let xaddr =
+                                encode_xor_address_with_tid(remote_tcp_peer, &msg.tx_id);
                             let resp = build_stun_message(
                                 MSG_BINDING_SUCCESS,
                                 msg.tx_id,
@@ -826,7 +835,10 @@ mod tests {
                     let resp = build_stun_message(
                         MSG_BINDING_SUCCESS,
                         req.tx_id,
-                        &[(ATTR_XOR_MAPPED_ADDRESS, encode_xor_address(client_addr))],
+                        &[(
+                            ATTR_XOR_MAPPED_ADDRESS,
+                            encode_xor_address_with_tid(client_addr, &req.tx_id),
+                        )],
                         Some((b"remotepwd123456789012345", false)),
                     );
 
