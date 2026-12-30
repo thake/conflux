@@ -37,19 +37,27 @@ pub const BROWSER_SEC_CH_UA_PLATFORM_LINUX: &str = "\"Linux\"";
 /// Windows desktop Client Hint platform for protocols requiring Windows Chrome UA (e.g. SfB 2019).
 pub const BROWSER_SEC_CH_UA_PLATFORM_WINDOWS: &str = "\"Windows\"";
 
-/// Derives the HTTP(S) `Origin` header value (`scheme://host[:port]`) from an HTTP(S) or WS(S) URL.
+/// Derives the HTTP(S) `Origin` header value (`scheme://host[:port]`) from an HTTP(S), WS(S),
+/// or recognized meeting URL.
 ///
-/// Maps `wss` → `https` and `ws` → `http`, preserves explicit non-default ports, and returns
-/// `None` if `raw_url` cannot be parsed or has no host.
+/// Maps `wss` and recognized secure meeting schemes (`jitsi`, `org.jitsi.meet`, `livekit`, `sfb`,
+/// `cms`, `matrix`, `element`) → `https`, maps `ws` → `http`, preserves explicit non-default
+/// ports, and returns `None` for unparseable URLs, missing hosts, or unknown/unsafe schemes
+/// (e.g. `javascript:`, `file:`, `ftp:`, `data:`).
 pub fn derive_http_origin(raw_url: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw_url).ok()?;
-    let host = parsed.host_str()?;
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str().filter(|h| !h.is_empty())?;
     let http_scheme = match parsed.scheme() {
-        "wss" | "https" | "jitsi" | "org.jitsi.meet" => "https",
+        "wss" | "https" | "jitsi" | "org.jitsi.meet" | "livekit" | "sfb" | "cms" | "matrix"
+        | "element" => "https",
         "ws" | "http" => "http",
-        other => other,
+        _ => return None,
     };
-    match parsed.port() {
+    let port = match (http_scheme, parsed.port()) {
+        ("https", Some(443)) | ("http", Some(80)) => None,
+        (_, p) => p,
+    };
+    match port {
         Some(port) => Some(format!("{http_scheme}://{host}:{port}")),
         None => Some(format!("{http_scheme}://{host}")),
     }
@@ -128,11 +136,21 @@ fn redact_fragment_secrets(frag: &str) -> String {
 pub fn redact_url_secrets(raw: &str) -> String {
     let trimmed = raw.trim();
     let Ok(mut parsed) = url::Url::parse(trimmed) else {
-        return trimmed
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(trimmed)
-            .to_string();
+        let base = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        if let Some((scheme, rest)) = base.split_once("://") {
+            let (authority, path) = match rest.find('/') {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, ""),
+            };
+            if let Some((userinfo, host)) = authority.rsplit_once('@') {
+                let redacted_userinfo = match userinfo.split_once(':') {
+                    Some((user, _)) => format!("{user}:[REDACTED]"),
+                    None => "[REDACTED]".to_string(),
+                };
+                return format!("{scheme}://{redacted_userinfo}@{host}{path}");
+            }
+        }
+        return base.to_string();
     };
     if parsed.password().is_some() {
         let _ = parsed.set_password(Some("[REDACTED]"));
@@ -579,5 +597,28 @@ mod tests {
             meeting_room_identity_key("https://example.org/m?id=1"),
             meeting_room_identity_key("https://example.org/m?id=2")
         );
+    }
+
+    #[test]
+    fn redact_url_secrets_strips_userinfo_on_unparseable_urls() {
+        let raw = "https://alice:supersecret99@bad host:99999/room?token=tok123#e2ee=key456";
+        let redacted = redact_url_secrets(raw);
+        assert!(
+            !redacted.contains("supersecret99"),
+            "userinfo password leaked in unparseable URL: {redacted}"
+        );
+        assert!(!redacted.contains("tok123"));
+        assert!(!redacted.contains("key456"));
+    }
+
+    #[test]
+    fn derive_http_origin_rejects_unknown_and_unsafe_schemes() {
+        assert_eq!(
+            derive_http_origin("javascript://evil.example/%0aalert(1)"),
+            None
+        );
+        assert_eq!(derive_http_origin("file://localhost/etc/passwd"), None);
+        assert_eq!(derive_http_origin("ftp://files.example.org/pub"), None);
+        assert_eq!(derive_http_origin("data:text/html,hi"), None);
     }
 }

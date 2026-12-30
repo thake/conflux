@@ -29,9 +29,14 @@ else
     BASE_IMAGE="debian:trixie-slim"
 fi
 
-CONFLUX_BIN="${CONFLUX_BIN:-$ROOT_DIR/${CARGO_TARGET_DIR:-target}/debug/conflux}"
-if [[ ! -x "$CONFLUX_BIN" ]]; then
-    echo "[matrix] Building debug conflux binary at $CONFLUX_BIN ..."
+if [[ -n "${CONFLUX_BIN:-}" ]]; then
+    if [[ ! -x "$CONFLUX_BIN" ]]; then
+        echo "ERROR: CONFLUX_BIN is not executable: $CONFLUX_BIN" >&2
+        exit 1
+    fi
+else
+    CONFLUX_BIN="$ROOT_DIR/${CARGO_TARGET_DIR:-target}/debug/conflux"
+    echo "[matrix] Ensuring debug conflux binary is up to date at $CONFLUX_BIN ..."
     (cd "$ROOT_DIR" && CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo build -p conflux-ui --bin conflux)
 fi
 

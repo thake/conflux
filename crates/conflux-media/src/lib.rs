@@ -14,6 +14,7 @@
 //!   encoding. Local meeting recording is strictly forbidden (privacy & legal invariant).
 
 pub mod audio;
+pub mod audio_cues;
 pub mod audio_dsp;
 pub mod devices;
 pub mod error;

@@ -108,21 +108,24 @@ Side-by-side comparison making it immediately clear whether a quality-scaling me
 
 ### Honest Verification Scope & Known Limitations
 
-#### Post-Refactor Readiness Sweep Status (Offline Gate)
+#### Post-Refactor Readiness & Portability Sweep Status (Offline Gate + Tier 1 Headless DE Matrix)
 - **Executed offline verification gate results:**
-  - **`make check`:** **PASS** (exit `0`) — `size-check` (`350` Rust files checked, default cap `950`, legacy ratchet `0`), `boundary-check` (`80` UI files, `7` CLI files, `10` manifests), `privacy-scan` (clean), `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `7` standalone `--all-targets` checks, and `12` `RUSTFLAGS="-D warnings"` single-protocol feature isolation checks across `conflux-cli` & `conflux-ui`.
-  - **`make test-core`:** **PASS** (exit `0`) — **218 passed, 0 failed, 0 ignored**:
+  - **`make check`:** **PASS** (exit `0`) — `size-check` (`351` Rust files checked, default cap `950`, legacy ratchet `0`), `boundary-check` (`80` UI files, `7` CLI files, `10` manifests), `privacy-scan` (clean), `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `7` standalone `--all-targets` checks, and `12` `RUSTFLAGS="-D warnings"` single-protocol feature isolation checks across `conflux-cli` & `conflux-ui`.
+  - **`make test-core`:** **PASS** (exit `0`) — **220 passed, 0 failed, 0 ignored**:
     - `conflux-bbb` (`--lib`): 39 passed, 0 failed, 0 ignored
     - `conflux-cms` (`--lib`): 25 passed, 0 failed, 0 ignored
-    - `conflux-core` (`--lib`): 4 passed, 0 failed, 0 ignored
+    - `conflux-core` (`--lib`): 6 passed, 0 failed, 0 ignored
     - `conflux-jitsi` (`--lib`): 31 passed, 0 failed, 0 ignored
     - `conflux-livekit` (`--lib`): 29 passed, 0 failed, 0 ignored
     - `conflux-matrix` (`--lib`): 13 passed, 0 failed, 0 ignored
     - `conflux-sfb` (`--lib`): 54 passed, 0 failed, 0 ignored
     - `conflux-cli --test resilience_faults`: 23 passed, 0 failed, 0 ignored
+  - **`make test-parity`:** **PASS** (exit `0`) — 31 passed, 0 failed across wire-parity & security tests (`conflux-{common,rtc,bbb,jitsi,livekit,matrix,cms,sfb}`).
+  - **Shared / Media / RTC / Effects unit tests (`cargo test -p conflux-common -p conflux-rtc -p conflux-effects -p conflux-media -p conflux-sfb-media --lib`):** **PASS** (exit `0`) — **112 passed, 0 failed, 0 ignored** (`conflux-common` 12, `conflux-rtc` 30, `conflux-effects` 11, `conflux-media` 43 incl. sound-theme preference & decode-error synthesized chime fallback, `conflux-sfb-media` 16).
   - **`make test-ui`:** **PASS** — **93 passed, 0 failed, 7 ignored** (`conflux-ui --lib`: 80/0/0, `atspi_smoke`: 1/0/0, `ui_e2e`: 11/0/7 `#[ignore]` live Docker/SfB UI tests, `ui_snapshots`: 1/0/0 generating 21 PNG snapshots).
+  - **`make test-matrix` (Tier 1 Headless Linux DE / Display / Audio / No-GPU Matrix):** **PASS** (exit `0`) across all 4 isolated container profiles (`sway` dual-output Wayland + fractional scaling, `kwin` virtual KDE Wayland + Breeze icons, `x11-hicolor` Xvfb/Openbox/PulseAudio + non-Adwaita icons, `minimal-nogpu-vp8` bare Xvfb with `VK_ICD_FILENAMES=/dev/null` and `--no-hw-accel` auto-Cairo): `R33` 10/10, `R34` 9/9, and 21/21 non-empty PNG snapshots on every profile.
 - **Suites NOT executed in this readiness gate:**
-  - `make test-parity`, `make fuzz-smoke` (`crates/conflux-cli/tests/parser_fuzz_smoke.rs`), and `conflux-cli --test memory_safety_e2e` were **not executed in this readiness gate**.
+  - `make fuzz-smoke` (`crates/conflux-cli/tests/parser_fuzz_smoke.rs`) and `conflux-cli --test memory_safety_e2e` were **not executed in this readiness gate**.
   - All `#[ignore]` live-server integration tests (`crates/conflux-cli/tests/live_{bbb_av,bbb_capabilities,bbb_multiparty,livekit_av,jitsi_av,jitsi_lobby_breakouts,matrix_av,e2ee_interop,screenshare_takeover,browser_h264_e2ee,cms_av,sfb_av,sfb_capabilities,sfb_moderation,sfb_windows_interop,sfb_windows_takeover}.rs`, `crates/conflux-media/tests/live_coturn_relay.rs`, and `make verify-live PROTO=bbb3|bbb4|livekit|jitsi|matrix`) were **not executed in this readiness gate**.
   - The **🐳 Live** results cited in the tables above come from the **2026-12-30 pre-split live regression sweep (`6dfe209`)** and were **not** re-run in this post-refactor offline sweep.
 

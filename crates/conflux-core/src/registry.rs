@@ -127,10 +127,8 @@ impl ProtocolRegistry {
     /// signed user display name (so UIs can pre-fill the name field without knowing protocol
     /// query parameter formats).
     pub fn extract_signed_display_name(&self, raw_url: &str) -> Option<String> {
-        if let Some(p) = self.detect(raw_url)
-            && let Some(name) = p.extract_signed_display_name(raw_url)
-        {
-            return Some(name);
+        if let Some(p) = self.detect(raw_url) {
+            return p.extract_signed_display_name(raw_url);
         }
         self.providers
             .iter()
@@ -194,9 +192,10 @@ impl ProtocolRegistry {
         if conflux_common::is_link_local_or_unspecified_host(host) {
             return Err("Refused unsafe breakout room host".to_string());
         }
-        if let Some(main) = main_url
-            && let Some(main_origin) = conflux_common::derive_http_origin(main)
-        {
+        if let Some(main) = main_url {
+            let main_origin = conflux_common::derive_http_origin(main).ok_or_else(|| {
+                "Refused breakout room URL for invalid main meeting URL".to_string()
+            })?;
             if !conflux_common::is_same_origin(&main_origin, &parsed_origin) {
                 return Err("Refused cross-origin breakout room URL".to_string());
             }
@@ -225,4 +224,84 @@ pub fn redact_sdp(sdp: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Capabilities;
+
+    struct DummyProvider {
+        id: &'static str,
+        match_prefix: &'static str,
+        signed_name: Option<&'static str>,
+    }
+
+    impl MeetingProvider for DummyProvider {
+        fn protocol_id(&self) -> &'static str {
+            self.id
+        }
+        fn display_name(&self) -> &'static str {
+            self.id
+        }
+        fn matches_url(&self, url: &str) -> u8 {
+            if url.starts_with(self.match_prefix) {
+                80
+            } else {
+                0
+            }
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn create_backend(&self) -> CoreResult<Box<dyn MeetingBackend>> {
+            Err(CoreError::Protocol("dummy".into()))
+        }
+        fn extract_signed_display_name(&self, _raw_url: &str) -> Option<String> {
+            self.signed_name.map(ToOwned::to_owned)
+        }
+    }
+
+    #[test]
+    fn validate_breakout_join_url_fails_closed_on_invalid_main_url_and_unsafe_scheme() {
+        let reg = ProtocolRegistry::new();
+        assert!(
+            reg.validate_breakout_join_url(
+                Some("not-a-valid-main-url"),
+                "https://evil.example.org/room"
+            )
+            .is_err(),
+            "unparseable main_url must fail closed instead of bypassing origin check"
+        );
+        assert!(
+            reg.validate_breakout_join_url(None, "javascript://evil.example.org/%0aalert(1)")
+                .is_err(),
+            "unsafe non-meeting scheme must be rejected even when main_url is None"
+        );
+        assert!(
+            reg.validate_breakout_join_url(None, "ftp://files.example.org/room")
+                .is_err(),
+            "ftp scheme must be rejected"
+        );
+    }
+
+    #[test]
+    fn extract_signed_display_name_does_not_cross_fallback_after_provider_match() {
+        let mut reg = ProtocolRegistry::new();
+        reg.register(Box::new(DummyProvider {
+            id: "jitsi",
+            match_prefix: "https://meet.example.org/",
+            signed_name: None,
+        }));
+        reg.register(Box::new(DummyProvider {
+            id: "bbb",
+            match_prefix: "https://bbb.example.org/",
+            signed_name: Some("WrongProviderName"),
+        }));
+        // URL matched `jitsi` (which has no signed display name); must NOT fall back to `bbb`.
+        assert_eq!(
+            reg.extract_signed_display_name("https://meet.example.org/standup"),
+            None
+        );
+    }
 }
