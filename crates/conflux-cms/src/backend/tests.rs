@@ -9,6 +9,16 @@ fn default_registry() -> ProtocolRegistry {
     reg
 }
 
+async fn wait_offer_count(mock: &MockCmsServer, min: usize) {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while mock.received_offer_count().await < min {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for >= {min} CMS offers"));
+}
+
 #[test]
 fn prepares_cms_sdp_offer_single_ssrc_and_reoffer_version() {
     let raw_offer = "\
@@ -213,6 +223,7 @@ async fn cms_provider_detect_probe_join_real_str0m_media_and_leave() {
     assert!(connected, "CMS str0m DTLS-SRTP peer did not connect");
 
     // Activate Extended screen share transceiver via SDP renegotiation, then push all 3 streams!
+    let offers_before_ss = mock.received_offer_count().await;
     bridge
         .cmd_tx
         .send(WebRtcMediaCommand::SetScreenShareActive {
@@ -223,7 +234,7 @@ async fn cms_provider_detect_probe_join_real_str0m_media_and_leave() {
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_offer_count(&mock, offers_before_ss + 1).await;
 
     // Push Opus audio + camera + screen share frames matching the negotiated codec to verify all 3 transceivers!
     let neg_codec = *bridge.negotiated_video_codec.borrow();
@@ -461,10 +472,7 @@ async fn cms_can_reshare_after_server_preempts_extended_stream() {
         .expect("CMS media bridge");
 
     // Wait for initial SDP offer (offer #1)
-    let d1 = tokio::time::Instant::now() + Duration::from_secs(4);
-    while tokio::time::Instant::now() < d1 && mock.received_offer_count().await < 1 {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
+    wait_offer_count(&mock, 1).await;
     assert_eq!(mock.received_offer_count().await, 1);
 
     // Start screen share -> triggers re-offer #2
@@ -478,10 +486,7 @@ async fn cms_can_reshare_after_server_preempts_extended_stream() {
         })
         .await
         .unwrap();
-    let d2 = tokio::time::Instant::now() + Duration::from_secs(4);
-    while tokio::time::Instant::now() < d2 && mock.received_offer_count().await < 2 {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
+    wait_offer_count(&mock, 2).await;
     assert_eq!(
         mock.received_offer_count().await,
         2,
@@ -489,22 +494,23 @@ async fn cms_can_reshare_after_server_preempts_extended_stream() {
     );
 
     // Wait for mock server to preempt our Extended stream via ServerStreamSelection(false)
-    let mut saw_stopped = false;
-    let d3 = tokio::time::Instant::now() + Duration::from_secs(4);
-    while tokio::time::Instant::now() < d3 && !saw_stopped {
-        if let Ok(Ok(ConferenceEvent::ScreenShareStopped { .. })) =
-            tokio::time::timeout(Duration::from_millis(200), events.recv()).await
-        {
-            saw_stopped = true;
+    let saw_stopped = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Ok(ev) = events.recv().await {
+            if matches!(ev, ConferenceEvent::ScreenShareStopped { .. }) {
+                return true;
+            }
         }
-    }
+        false
+    })
+    .await
+    .unwrap_or(false);
     assert!(
         saw_stopped,
         "expected ServerStreamSelection(extended=false) to emit ScreenShareStopped"
     );
 
-    // Wait briefly for ServerStreamSelection(false) RecvOnly sync to settle before re-sharing
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Wait deterministically for ServerStreamSelection(false) RecvOnly re-offer (#3) to reach server before re-sharing
+    wait_offer_count(&mock, 3).await;
     let offers_before_reshare = mock.received_offer_count().await;
 
     // Now user clicks Share again -> must send a fresh SendOnly re-offer (not silently dropped!)
@@ -518,12 +524,7 @@ async fn cms_can_reshare_after_server_preempts_extended_stream() {
         })
         .await
         .unwrap();
-    let d4 = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < d4
-        && mock.received_offer_count().await <= offers_before_reshare
-    {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
+    wait_offer_count(&mock, offers_before_reshare + 1).await;
     let all_offers = mock.received_offers().await;
     assert!(
         all_offers.len() > offers_before_reshare

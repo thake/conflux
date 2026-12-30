@@ -519,14 +519,14 @@ impl AppContext {
     /// participant tiles are never obscured.
     pub(crate) fn sync_whiteboard_toolbar_visibility(&self) {
         let can_draw = self.can_whiteboard_draw.get();
-        let has_slide = self.active_slide_for_draw.borrow().is_some();
-        let (wb_hidden, popped, has_webrtc_ss, non_wb_stage_content, mode, pip_strip) = {
+        let (has_slide, wb_hidden, popped, has_webrtc_ss, non_wb_stage_content, mode, pip_strip) = {
             let m = self.media.borrow();
             let has_ss = m
                 .remote_tiles
                 .iter()
                 .any(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label));
             (
+                m.active_slide_for_draw.is_some(),
                 m.hide_whiteboard,
                 m.screen_popped_out,
                 has_ss,
@@ -562,9 +562,9 @@ impl AppContext {
     /// Unified reset of active poll card, unread indicators (including `⋮` More button badge),
     /// and optionally the poll composer rows/question across Lobby, Breakout, and Exit transitions.
     pub(crate) fn reset_poll_ui(self: &Rc<Self>, clear_composer: bool) {
-        *self.current_poll_id.borrow_mut() = None;
         {
             let mut m = self.media.borrow_mut();
+            m.current_poll_id = None;
             m.has_unread_poll = false;
             m.voted_poll_options = None;
         }

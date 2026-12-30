@@ -156,8 +156,7 @@ wait_ready() {
 
     for i in $(seq 1 60); do
         if compose_for "$target" exec -T bbb-graphql-server curl -fsS http://127.0.0.1:8085/healthz >/dev/null 2>&1; then
-            echo "[bbb-ctl] $target GraphQL ready!"
-            return 0
+            break
         fi
         if [[ "$i" -eq 60 ]]; then
             echo "[bbb-ctl] ERROR: $target GraphQL did not become ready within 120s" >&2
@@ -166,6 +165,63 @@ wait_ready() {
         fi
         sleep 2
     done
+
+    for i in $(seq 1 30); do
+        local gql_code=""
+        gql_code="$(curl -sk -o /dev/null -w '%{http_code}' --cacert "$CERTS_DIR/ca.crt" "https://${domain}/graphql" 2>/dev/null || true)"
+        if [[ -n "$gql_code" && "$gql_code" != "000" && "$gql_code" != "502" && "$gql_code" != "503" && "$gql_code" != "504" ]]; then
+            break
+        fi
+        if [[ "$i" -eq 30 ]]; then
+            echo "[bbb-ctl] ERROR: $target bbb-graphql-middleware did not become ready within 60s (http=$gql_code)" >&2
+            compose_for "$target" logs --tail=30 bbb-graphql-middleware >&2 || true
+            exit 1
+        fi
+        sleep 2
+    done
+
+    # Verify apps-akka <-> Redis <-> Postgres (bbb_graphql) pipeline end-to-end before returning,
+    # because bbb-graphql-server drops/recreates bbb_graphql on startup while apps-akka boots.
+    local secret probe_id="conflux-ready-probe-$$"
+    if [[ "$target" == "v3" ]]; then
+        secret="$BBB3_SECRET"
+    else
+        secret="$BBB4_SECRET"
+    fi
+    python3 - "$domain" "$secret" "$probe_id" "$CERTS_DIR/ca.crt" <<'PY'
+import hashlib, ssl, sys, urllib.parse, urllib.request
+domain, secret, mid, ca_path = sys.argv[1:5]
+ctx = ssl.create_default_context(cafile=ca_path)
+qs = urllib.parse.urlencode({"name": mid, "meetingID": mid, "attendeePW": "ap", "moderatorPW": "mp"})
+cs = hashlib.sha256(("create" + qs + secret).encode()).hexdigest()
+with urllib.request.urlopen(f"https://{domain}/bigbluebutton/api/create?{qs}&checksum={cs}", context=ctx, timeout=15) as r:
+    xml = r.read().decode()
+if "<returncode>SUCCESS</returncode>" not in xml:
+    sys.stderr.write(f"probe create failed: {xml}\n")
+    sys.exit(1)
+PY
+    for i in $(seq 1 30); do
+        local cnt=""
+        cnt="$(compose_for "$target" exec -T postgres psql -U postgres -d bbb_graphql -tAc "SELECT count(*) FROM meeting WHERE \"extId\"='${probe_id}';" 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ "$cnt" == "1" ]]; then
+            break
+        fi
+        if [[ "$i" -eq 30 ]]; then
+            echo "[bbb-ctl] ERROR: $target apps-akka did not persist probe meeting to bbb_graphql within 30s" >&2
+            compose_for "$target" logs --tail=40 apps-akka >&2 || true
+            exit 1
+        fi
+        sleep 1
+    done
+    python3 - "$domain" "$secret" "$probe_id" "$CERTS_DIR/ca.crt" <<'PY' || true
+import hashlib, ssl, sys, urllib.parse, urllib.request
+domain, secret, mid, ca_path = sys.argv[1:5]
+ctx = ssl.create_default_context(cafile=ca_path)
+qs = urllib.parse.urlencode({"meetingID": mid, "password": "mp"})
+cs = hashlib.sha256(("end" + qs + secret).encode()).hexdigest()
+urllib.request.urlopen(f"https://{domain}/bigbluebutton/api/end?{qs}&checksum={cs}", context=ctx, timeout=10).read()
+PY
+    echo "[bbb-ctl] $target GraphQL ready!"
 }
 
 cmd_up() {
@@ -197,11 +253,11 @@ cmd_up() {
 cmd_down() {
     local target="${1:-all}"
     case "$target" in
-        v3) compose_for v3 down -v --remove-orphans ;;
-        v4) compose_for v4 down -v --remove-orphans ;;
+        v3) compose_for v3 down -v --remove-orphans || compose_for v3 down -v --remove-orphans ;;
+        v4) compose_for v4 down -v --remove-orphans || compose_for v4 down -v --remove-orphans ;;
         all)
-            compose_for v3 down -v --remove-orphans || true
-            compose_for v4 down -v --remove-orphans || true
+            compose_for v3 down -v --remove-orphans || compose_for v3 down -v --remove-orphans || true
+            compose_for v4 down -v --remove-orphans || compose_for v4 down -v --remove-orphans || true
             ;;
         *)
             usage >&2

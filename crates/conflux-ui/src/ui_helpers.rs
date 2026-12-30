@@ -10,7 +10,7 @@ use gtk4::{Application, ApplicationWindow, Box as GtkBox, Button, MenuButton, Or
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 
 pub(crate) type ChatRecipientList = Rc<RefCell<Vec<(Option<String>, String)>>>;
 
@@ -307,7 +307,7 @@ pub(crate) fn attach_moderator_menu(
     in_lobby: bool,
     is_muted: bool,
     can_assign_presenter: bool,
-    backend_slot: &Arc<Mutex<Option<Box<dyn MeetingBackend>>>>,
+    backend_slot: &Arc<RwLock<Option<Box<dyn MeetingBackend>>>>,
     rt: &Arc<tokio::runtime::Runtime>,
     ui_tx: &async_channel::Sender<crate::state::UiMsg>,
     session_gen: &Arc<std::sync::atomic::AtomicU64>,
@@ -344,7 +344,7 @@ pub(crate) fn attach_moderator_menu(
                 let tx2 = tx_c.clone();
                 let expected_gen = sgen_c.load(std::sync::atomic::Ordering::SeqCst);
                 rt_c.spawn(async move {
-                    if let Some(backend) = bs2.lock().await.as_ref() {
+                    if let Some(backend) = bs2.read().await.as_ref() {
                         let res = backend
                             .send_command(conflux_core::MeetingCommand::AdmitGuest {
                                 user_id: uid2,
@@ -400,7 +400,7 @@ pub(crate) fn attach_moderator_menu(
                 let tx2 = tx_c.clone();
                 let expected_gen = sgen_c.load(std::sync::atomic::Ordering::SeqCst);
                 rt_c.spawn(async move {
-                    if let Some(backend) = bs2.lock().await.as_ref() {
+                    if let Some(backend) = bs2.read().await.as_ref() {
                         let cmd = match action {
                             0 => conflux_core::MeetingCommand::MuteParticipant {
                                 user_id: uid2,

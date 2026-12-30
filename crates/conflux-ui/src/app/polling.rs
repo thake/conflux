@@ -1,55 +1,14 @@
-#![allow(unused_imports)]
-use super::context::{
-    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, format_shortcut_hint,
-};
-use crate::chat::{
-    MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_system_divider, sync_drawer_ui,
-    update_typing_label,
-};
-use crate::config::{
-    NotificationSettings, UserSettings, extract_host_key, parse_tags, redact_url_secrets,
-    suggest_room_name,
-};
+use super::context::AppContext;
+use crate::chat::update_typing_label;
 use crate::i18n::{tr, tr_fmt};
-use crate::prejoin_view::{
-    PassphraseMode, RoomListAction, append_passcode_to_url, detect_url_passphrase_mode,
-    error_requests_passcode, extract_url_e2ee_secret, normalize_meeting_url,
-    refresh_recent_meetings_popover, refresh_rooms_list,
-};
-use crate::presentation::{clear_slide_pixbuf_cache, render_presentation_slide_texture};
-use crate::registry::default_registry;
-use crate::shortcuts::{
-    ShortcutAction, assign_binding_resolving_conflicts, format_binding, matches_binding,
-    matches_key_only,
-};
-use crate::stage::{rebuild_stage, sync_popout_window};
-use crate::state::{
-    BreakoutTimerEntry, LayoutMode, UiMsg, format_breakout_countdown,
-    hot_switch_audio_devices_selective, hot_switch_camera_device,
-};
-use crate::theme::{
-    DockStyle, StatusKind, apply_appearance, set_dock_btn_state, set_header_status,
-    set_self_pip_speaking,
-};
-use crate::ui_helpers::{
-    DEPARTED_RECIPIENT_SENTINEL, attach_moderator_menu, dispatch_notification,
-    format_compact_protocol_badge, format_participant_status_label, sync_chat_recipient_dropdown,
-};
-use conflux_core::{ConferenceEvent, ConferenceState, CreateBreakoutRoomsRequest};
-use conflux_media::{
-    AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor, NotificationSound,
-    VideoPipeline, VideoSource, WebRtcAudioPlayer, WebRtcMicSender, WebRtcVideoDecoderTile,
-    WebRtcVideoSender, play_sound_cue, play_test_chime, request_wayland_screencast,
-};
-use gtk4::gdk;
-use gtk4::gio;
+use crate::stage::rebuild_stage;
+use crate::state::{LayoutMode, format_breakout_countdown};
+use crate::theme::set_self_pip_speaking;
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{Box as GtkBox, Button, CheckButton, EventControllerKey, Label, Orientation};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use tracing::{error, info};
 
 pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
     let active_backend = Arc::clone(&ctx.active_backend);
@@ -336,7 +295,7 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
             if should_send {
                 let b_slot = Arc::clone(&backend_t);
                 rt_t.spawn(async move {
-                    if let Some(b) = b_slot.lock().await.as_ref()
+                    if let Some(b) = b_slot.read().await.as_ref()
                         && b.capabilities().typing_indicator
                     {
                         let _ = b.send_typing().await;

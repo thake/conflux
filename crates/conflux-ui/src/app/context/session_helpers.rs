@@ -35,7 +35,7 @@ impl AppContext {
     /// and protocol-specific moderator controls (duration, free-join, extend, broadcast).
     pub(crate) fn sync_breakout_phase_visibility(&self) {
         let can_ctrl = self.can_breakout_control.get();
-        let rooms_empty = self.active_breakout_rooms.borrow().is_empty();
+        let rooms_empty = self.media.borrow().active_breakout_rooms.is_empty();
         let show_setup = can_ctrl && rooms_empty;
         let show_active = can_ctrl && !rooms_empty;
 
@@ -111,7 +111,7 @@ impl AppContext {
                     let em = em.clone();
                     let sgen = sgen_r.load(Ordering::SeqCst);
                     rt_r.spawn(async move {
-                        if let Some(backend) = b.lock().await.as_ref()
+                        if let Some(backend) = b.read().await.as_ref()
                             && let Err(e) = backend.send_reaction(&em).await
                         {
                             tracing::error!(error = %e, "Failed to send reaction");
@@ -158,15 +158,12 @@ pub(crate) fn can_commit_breakout_transition(
         && breakout_gen.load(Ordering::SeqCst) == expected_breakout_gen
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn abort_and_clear_session_slots(
     gen_ref: &AtomicU64,
     expected_gen: u64,
     in_br_slot: &AtomicBool,
     br_task_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     main_task_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    br_slot: &tokio::sync::Mutex<Option<Arc<dyn BreakoutController>>>,
-    polls_slot: &tokio::sync::Mutex<Option<Arc<dyn PollController>>>,
 ) -> bool {
     let still_owner = || gen_ref.load(Ordering::SeqCst) == expected_gen;
     if !still_owner() {
@@ -191,44 +188,130 @@ pub(crate) async fn abort_and_clear_session_slots(
             h.abort();
         }
     }
-    {
-        let mut g = br_slot.lock().await;
-        if !still_owner() {
-            return false;
-        }
-        *g = None;
-    }
-    {
-        let mut g = polls_slot.lock().await;
-        if !still_owner() {
-            return false;
-        }
-        *g = None;
-    }
     still_owner()
 }
 
-/// Atomically checks `session_gen` inside `parked_slot.lock()` before re-parking `backend`.
-/// If the session already ended, calls `backend.leave().await` outside the lock so `Leave` never
-/// leaks a zombie backend in `parked_slot`.
+/// Dispatches a main-room breakout moderator command (`CreateBreakoutRooms`,
+/// `ExtendBreakoutDuration`, `CloseBreakoutRooms`, `BroadcastBreakoutMessage`, or
+/// `MoveParticipantToBreakout`) to the parked main-room backend when the user is currently
+/// inside a breakout room, falling back to `active_backend` otherwise.
+pub(crate) async fn dispatch_main_room_breakout_command(
+    active_backend: &tokio::sync::RwLock<Option<Box<dyn conflux_core::MeetingBackend>>>,
+    parked_main_backend: &tokio::sync::RwLock<Option<Box<dyn conflux_core::MeetingBackend>>>,
+    cmd: conflux_core::MeetingCommand,
+) -> Option<conflux_core::CoreResult<()>> {
+    let parked_g = parked_main_backend.read().await;
+    if let Some(main_b) = parked_g.as_ref() {
+        return Some(main_b.send_command(cmd).await);
+    }
+    drop(parked_g);
+    let active_g = active_backend.read().await;
+    if let Some(active_b) = active_g.as_ref() {
+        return Some(active_b.send_command(cmd).await);
+    }
+    None
+}
+
+/// Outcome of [`repark_or_leave`] when a stale breakout return yields control of `main_backend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReparkOutcome {
+    Reparked,
+    RestoredToActive,
+    LeftStale,
+}
+
+/// Atomically checks `session_gen` and `in_breakout_mode` inside `parked_slot.write()` +
+/// `active_slot.write()` before deciding whether to re-park `backend`, recover it into
+/// `active_slot` (when a superseded `Switch` failed and a subsequent `Return` left both slots
+/// empty), or call `backend.leave().await` outside the lock so `Leave` never leaks a zombie.
 pub(crate) async fn repark_or_leave(
-    parked_slot: &tokio::sync::Mutex<Option<Box<dyn conflux_core::MeetingBackend>>>,
+    active_slot: &tokio::sync::RwLock<Option<Box<dyn conflux_core::MeetingBackend>>>,
+    parked_slot: &tokio::sync::RwLock<Option<Box<dyn conflux_core::MeetingBackend>>>,
+    in_breakout_mode: &std::sync::atomic::AtomicBool,
     session_gen: &AtomicU64,
     expected_gen: u64,
     backend: Box<dyn conflux_core::MeetingBackend>,
-) {
-    let stale = {
-        let mut parked_g = parked_slot.lock().await;
-        if session_gen.load(Ordering::SeqCst) == expected_gen {
-            *parked_g = Some(backend);
-            None
+) -> ReparkOutcome {
+    let decision = {
+        let mut parked_g = parked_slot.write().await;
+        let mut active_g = active_slot.write().await;
+        if session_gen.load(Ordering::SeqCst) != expected_gen {
+            Err(backend)
+        } else if in_breakout_mode.load(Ordering::SeqCst) {
+            if parked_g.is_none() {
+                *parked_g = Some(backend);
+                Ok(ReparkOutcome::Reparked)
+            } else {
+                Err(backend)
+            }
+        } else if active_g.is_none() && parked_g.is_none() {
+            *active_g = Some(backend);
+            Ok(ReparkOutcome::RestoredToActive)
         } else {
-            Some(backend)
+            Err(backend)
         }
     };
-    if let Some(mut stale_b) = stale {
-        let _ = stale_b.leave().await;
+    match decision {
+        Ok(outcome) => outcome,
+        Err(mut stale_b) => {
+            let _ = stale_b.leave().await;
+            ReparkOutcome::LeftStale
+        }
     }
+}
+
+/// Calls [`repark_or_leave`] and, when an orphaned `main_backend` was recovered straight into
+/// `active_slot` (e.g. a superseded `Return` followed by a failed `Switch` + empty `Return`),
+/// restarts its WebRTC media and notifies the server of breakout exit cleanly.
+pub(crate) async fn repark_or_recover_main_backend(
+    active_slot: &tokio::sync::RwLock<Option<Box<dyn conflux_core::MeetingBackend>>>,
+    parked_slot: &tokio::sync::RwLock<Option<Box<dyn conflux_core::MeetingBackend>>>,
+    in_br_flag: &std::sync::atomic::AtomicBool,
+    session: (&AtomicU64, u64),
+    ret_ws_gen_ref: &AtomicU64,
+    tx_ret: &async_channel::Sender<crate::state::UiMsg>,
+    main_backend: Box<dyn conflux_core::MeetingBackend>,
+) {
+    let (ret_gen_ref, expected_ret_gen) = session;
+    if repark_or_leave(
+        active_slot,
+        parked_slot,
+        in_br_flag,
+        ret_gen_ref,
+        expected_ret_gen,
+        main_backend,
+    )
+    .await
+        != ReparkOutcome::RestoredToActive
+    {
+        return;
+    }
+    if ret_gen_ref.load(Ordering::SeqCst) != expected_ret_gen || in_br_flag.load(Ordering::SeqCst) {
+        return;
+    }
+    let ws_gen = ret_ws_gen_ref.fetch_add(1, Ordering::SeqCst) + 1;
+    let active_g = active_slot.read().await;
+    let Some(main_b) = active_g.as_ref() else {
+        return;
+    };
+    match main_b.start_webrtc_media().await {
+        Ok(Some(bridge)) => {
+            let _ = tx_ret
+                .send(crate::state::UiMsg::WebRtcMediaReady {
+                    start_gen: ws_gen,
+                    bridge,
+                })
+                .await;
+        }
+        Ok(None) | Err(_) => {
+            let _ = tx_ret
+                .send(crate::state::UiMsg::WebRtcMediaFailed { start_gen: ws_gen })
+                .await;
+        }
+    }
+    let _ = main_b
+        .send_command(conflux_core::MeetingCommand::LeaveBreakoutRoom)
+        .await;
 }
 
 /// Validates a server-supplied breakout `join_url` via `ProtocolRegistry` before switching
@@ -243,8 +326,8 @@ pub(crate) fn validate_breakout_join_url(
 #[cfg(test)]
 mod r18_tests {
     use super::{
-        abort_and_clear_session_slots, can_commit_breakout_transition,
-        cleanup_failed_join_forwarder, validate_breakout_join_url,
+        ReparkOutcome, abort_and_clear_session_slots, can_commit_breakout_transition,
+        cleanup_failed_join_forwarder, repark_or_leave, validate_breakout_join_url,
     };
 
     #[test]
@@ -343,8 +426,6 @@ mod r18_tests {
         let in_br = Arc::new(AtomicBool::new(false));
         let br_task = Arc::new(tokio::sync::Mutex::new(None));
         let main_task = Arc::new(tokio::sync::Mutex::new(None));
-        let br_slot = Arc::new(tokio::sync::Mutex::new(None));
-        let polls_slot = Arc::new(tokio::sync::Mutex::new(None));
 
         let hold_br = br_task.lock().await;
         let cleanup_fut = tokio::spawn({
@@ -352,14 +433,7 @@ mod r18_tests {
             let in_br_c = Arc::clone(&in_br);
             let br_t_c = Arc::clone(&br_task);
             let main_t_c = Arc::clone(&main_task);
-            let br_s_c = Arc::clone(&br_slot);
-            let polls_c = Arc::clone(&polls_slot);
-            async move {
-                abort_and_clear_session_slots(
-                    &gen_c, 1, &in_br_c, &br_t_c, &main_t_c, &br_s_c, &polls_c,
-                )
-                .await
-            }
+            async move { abort_and_clear_session_slots(&gen_c, 1, &in_br_c, &br_t_c, &main_t_c).await }
         });
         tokio::task::yield_now().await;
 
@@ -382,5 +456,208 @@ mod r18_tests {
             still_present && still_alive,
             "R21.3: delayed cleanup_session_on_exit aborted Session #2's main_task forwarder (present={still_present}, alive={still_alive})"
         );
+    }
+
+    struct DummyMainBackend {
+        left_called: Arc<AtomicBool>,
+        ev_tx: tokio::sync::broadcast::Sender<conflux_core::ConferenceEvent>,
+    }
+
+    impl DummyMainBackend {
+        fn new(left_called: Arc<AtomicBool>) -> Self {
+            let (ev_tx, _) = tokio::sync::broadcast::channel(4);
+            Self { left_called, ev_tx }
+        }
+    }
+
+    impl conflux_core::MeetingBackend for DummyMainBackend {
+        fn protocol_id(&self) -> &'static str {
+            "bbb"
+        }
+        fn display_name(&self) -> &'static str {
+            "BBB Test"
+        }
+        fn capabilities(&self) -> conflux_core::Capabilities {
+            conflux_core::Capabilities::default()
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<conflux_core::ConferenceEvent> {
+            self.ev_tx.subscribe()
+        }
+        fn probe<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _raw_url: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = conflux_core::CoreResult<conflux_core::BackendProbeReport>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Err(conflux_core::CoreError::Protocol("unused".into())) })
+        }
+        fn join<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 mut self,
+            _raw_url: &'life1 str,
+            _display_name: &'life2 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = conflux_core::CoreResult<()>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn leave<'life0, 'async_trait>(
+            &'life0 mut self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = conflux_core::CoreResult<()>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.left_called.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+        fn send_chat<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _text: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = conflux_core::CoreResult<()>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn send_typing<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = conflux_core::CoreResult<()>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn participants<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Vec<conflux_core::ConferenceParticipant>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Vec::new() })
+        }
+        fn start_webrtc_media<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = conflux_core::CoreResult<
+                            Option<conflux_core::ConferenceMediaBridge>,
+                        >,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[tokio::test]
+    async fn repark_or_leave_restores_main_backend_to_active_when_not_in_breakout_and_slots_empty()
+    {
+        let active_slot: tokio::sync::RwLock<Option<Box<dyn conflux_core::MeetingBackend>>> =
+            tokio::sync::RwLock::new(None);
+        let parked_slot: tokio::sync::RwLock<Option<Box<dyn conflux_core::MeetingBackend>>> =
+            tokio::sync::RwLock::new(None);
+        let in_br = AtomicBool::new(false);
+        let session_gen = AtomicU64::new(7);
+        let left_called = Arc::new(AtomicBool::new(false));
+
+        // Return #1 superseded by failed Switch #2 + Return #2 (`!in_br`, both slots None):
+        // main_backend MUST be restored into `active_slot`, NOT trapped in `parked_slot`.
+        let outcome = repark_or_leave(
+            &active_slot,
+            &parked_slot,
+            &in_br,
+            &session_gen,
+            7,
+            Box::new(DummyMainBackend::new(Arc::clone(&left_called))),
+        )
+        .await;
+        assert_eq!(outcome, ReparkOutcome::RestoredToActive);
+        assert!(active_slot.read().await.is_some());
+        assert!(parked_slot.read().await.is_none());
+        assert!(!left_called.load(Ordering::SeqCst));
+
+        // While actively in breakout (`in_br == true`), repark goes back to `parked_slot`.
+        in_br.store(true, Ordering::SeqCst);
+        let left_park = Arc::new(AtomicBool::new(false));
+        let outcome2 = repark_or_leave(
+            &active_slot,
+            &parked_slot,
+            &in_br,
+            &session_gen,
+            7,
+            Box::new(DummyMainBackend::new(Arc::clone(&left_park))),
+        )
+        .await;
+        assert_eq!(outcome2, ReparkOutcome::Reparked);
+        assert!(parked_slot.read().await.is_some());
+        assert!(!left_park.load(Ordering::SeqCst));
+
+        // Stale session_gen leaves the backend instead of reparking/restoring.
+        let left_stale = Arc::new(AtomicBool::new(false));
+        let outcome3 = repark_or_leave(
+            &active_slot,
+            &parked_slot,
+            &in_br,
+            &session_gen,
+            6,
+            Box::new(DummyMainBackend::new(Arc::clone(&left_stale))),
+        )
+        .await;
+        assert_eq!(outcome3, ReparkOutcome::LeftStale);
+        assert!(left_stale.load(Ordering::SeqCst));
     }
 }

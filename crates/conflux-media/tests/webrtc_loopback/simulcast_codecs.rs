@@ -531,6 +531,7 @@ async fn webrtc_vp9_three_layer_simulcast_with_l1t3_temporal_svc_encodes_all_spa
 
 #[tokio::test]
 async fn webrtc_answerer_prefers_hw_codec_on_sendrecv_and_falls_back_cleanly() {
+    crate::init().expect("GStreamer init");
     let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
     // 1. Remote offerer (like Jitsi Jicofo) offers VP8 first, then H.264 + VP9 on `sendrecv`.

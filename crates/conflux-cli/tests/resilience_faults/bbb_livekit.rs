@@ -132,6 +132,7 @@ async fn bbb_30_sfu_audio_failure_degrades_gracefully_to_video_and_screenshare()
         .expect("bridge should be Some");
 
     // Camera and screen share commands must still work without error
+    let offers_before_cam = server.received_offers().await.len();
     bridge
         .cmd_tx
         .send(WebRtcMediaCommand::SetCameraActive {
@@ -141,7 +142,15 @@ async fn bbb_30_sfu_audio_failure_degrades_gracefully_to_video_and_screenshare()
         })
         .await
         .expect("send SetCameraActive");
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while server.received_offers().await.len() <= offers_before_cam {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("camera SFU offer must arrive even when audio SFU failed");
+
+    let offers_before_ss = server.received_offers().await.len();
     bridge
         .cmd_tx
         .send(WebRtcMediaCommand::SetScreenShareActive {
@@ -152,13 +161,22 @@ async fn bbb_30_sfu_audio_failure_degrades_gracefully_to_video_and_screenshare()
         })
         .await
         .expect("send SetScreenShareActive");
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while server.received_offers().await.len() <= offers_before_ss {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("screenshare SFU offer must arrive even when audio SFU failed");
+
     bridge
         .cmd_tx
         .send(WebRtcMediaCommand::Close)
         .await
         .expect("send Close");
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(Duration::from_secs(3), bridge.cmd_tx.closed())
+        .await
+        .expect("BBB 3.0 SFU bridge must close cleanly");
     backend.leave().await.expect("leave");
     server.shutdown();
 }
@@ -216,6 +234,7 @@ async fn bbb_30_server_initiated_screenshare_interrupt_recovers_cleanly() {
     assert!(got_stopped, "Expected ConferenceEvent::ScreenShareStopped");
 
     // Recovery: immediately starting camera afterwards must succeed cleanly
+    let offers_before_cam = server.received_offers().await.len();
     bridge
         .cmd_tx
         .send(WebRtcMediaCommand::SetCameraActive {
@@ -225,9 +244,17 @@ async fn bbb_30_server_initiated_screenshare_interrupt_recovers_cleanly() {
         })
         .await
         .expect("re-enable camera after server SS interrupt");
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while server.received_offers().await.len() <= offers_before_cam {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("recovery camera SFU offer must arrive after SS interrupt");
     bridge.cmd_tx.send(WebRtcMediaCommand::Close).await.ok();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(Duration::from_secs(3), bridge.cmd_tx.closed())
+        .await
+        .expect("BBB 3.0 SFU bridge must close cleanly");
     backend.leave().await.expect("leave");
     server.shutdown();
 }
@@ -452,7 +479,9 @@ async fn rapid_idempotent_media_toggles_and_double_leave_do_not_deadlock() {
         ] {
             let _ = bridge.cmd_tx.send(cmd).await;
         }
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        tokio::time::timeout(Duration::from_secs(5), bridge.cmd_tx.closed())
+            .await
+            .expect("bridge must process rapid command burst and close cleanly");
 
         // Double leave must be safe and idempotent
         let _ = backend.leave().await;
@@ -516,12 +545,28 @@ async fn standalone_livekit_screenshare_cam_toggle_and_multi_participant() {
             width: 640,
             height: 480,
         },
-        WebRtcMediaCommand::SetScreenShareActive {
+    ] {
+        bridge.cmd_tx.send(cmd).await.expect("send LiveKit cmd");
+    }
+    let tracks_before_ss = server.recorded_add_tracks().await.len();
+    bridge
+        .cmd_tx
+        .send(WebRtcMediaCommand::SetScreenShareActive {
             active: true,
             width: 1280,
             height: 720,
             has_audio: true,
-        },
+        })
+        .await
+        .expect("send LiveKit ScreenShare ON");
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while server.recorded_add_tracks().await.len() <= tracks_before_ss {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("LiveKit ScreenShare AddTrack must be recorded before stopping");
+    for cmd in [
         WebRtcMediaCommand::SetScreenShareActive {
             active: false,
             width: 0,
@@ -536,8 +581,10 @@ async fn standalone_livekit_screenshare_cam_toggle_and_multi_participant() {
         WebRtcMediaCommand::Close,
     ] {
         bridge.cmd_tx.send(cmd).await.expect("send LiveKit cmd");
-        tokio::time::sleep(Duration::from_millis(60)).await;
     }
+    tokio::time::timeout(Duration::from_secs(4), bridge.cmd_tx.closed())
+        .await
+        .expect("LiveKit bridge must finish all queued media toggles and close");
 
     backend.leave().await.expect("first leave");
     backend.leave().await.expect("second idempotent leave");
@@ -601,7 +648,14 @@ async fn bbb_duplicate_participant_updates_never_duplicate_roster() {
         .await
         .expect("join");
     wait_connected(&mut rx).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while backend.participants().await.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("BBB duplicate-users roster should populate both unique participants");
+    while rx.try_recv().is_ok() {}
 
     let roster = backend.participants().await;
     assert_eq!(
@@ -742,9 +796,10 @@ async fn bbb_40_livekit_server_screenshare_interrupt_and_force_mute_recover_clea
         })
         .await
         .expect("re-enable camera after BBB 4.0 SS interrupt");
-    tokio::time::sleep(Duration::from_millis(150)).await;
     bridge.cmd_tx.send(WebRtcMediaCommand::Close).await.ok();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(Duration::from_secs(3), bridge.cmd_tx.closed())
+        .await
+        .expect("BBB 4.0 LiveKit bridge must execute camera recovery and close");
     backend.leave().await.expect("leave");
     server.shutdown();
 }
@@ -803,7 +858,9 @@ async fn bbb_40_livekit_mid_call_ws_drop_reconnects_automatically() {
     );
 
     bridge.cmd_tx.send(WebRtcMediaCommand::Close).await.ok();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(Duration::from_secs(3), bridge.cmd_tx.closed())
+        .await
+        .expect("BBB 4.0 LiveKit bridge must close cleanly");
     backend.leave().await.expect("leave");
     server.shutdown();
 }

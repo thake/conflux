@@ -514,7 +514,7 @@ pub(super) async fn run_rounds_24_28(
         tick().await;
         h.raise_hand_btn.emit_clicked();
         tick().await;
-        let raised_after_click = *h.raised_state.borrow();
+        let raised_after_click = media_u.borrow().raised_state;
         let mut self_p = conflux_core::ConferenceParticipant {
             id: "self-r27".into(),
             display_name: "Alice".into(),
@@ -540,7 +540,7 @@ pub(super) async fn run_rounds_24_28(
             )))
             .await;
         tick().await;
-        let still_raised = *h.raised_state.borrow();
+        let still_raised = media_u.borrow().raised_state;
         let btn_still_active = h.raise_hand_btn.has_css_class("dock-btn-active");
         if !raised_after_click || still_raised || btn_still_active {
             failures.push(format!(

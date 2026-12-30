@@ -794,9 +794,12 @@ pub(super) async fn run_rounds_29(
         let ctrl = Arc::new(RecordingBreakoutCtrl::default());
         {
             let ctrl_trait: Arc<dyn conflux_core::BreakoutController> = ctrl.clone();
-            let slot = Arc::clone(&h.active_breakouts);
+            let slot = Arc::clone(&h.active_backend);
             h.rt.block_on(async move {
-                *slot.lock().await = Some(ctrl_trait);
+                *slot.write().await = Some(Box::new(crate::test_harness::StubControllerBackend {
+                    breakouts: Some(ctrl_trait),
+                    polls: None,
+                }));
             });
         }
         let caps = conflux_core::Capabilities {

@@ -1,8 +1,8 @@
 use super::*;
+use crate::session_machine::{SessionEffect, SessionInput};
 
 pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
     let active_backend_for_loop = Arc::clone(&ctx.active_backend);
-    let active_slide_for_loop = Rc::clone(&ctx.active_slide_for_draw);
     let app_for_quit = ctx.app.clone();
     let breakout_banner_for_loop = ctx.meeting.breakout_active_banner.clone();
     let chat_recipient_dd_for_loop = ctx.meeting.chat_recipient_dropdown.clone();
@@ -11,7 +11,6 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
     let join_btn_for_loop = ctx.prejoin.join_btn.clone();
     let join_in_flight_for_loop = Rc::clone(&ctx.join_in_flight);
     let join_status = ctx.prejoin.join_status.clone();
-    let latest_presentation = Rc::clone(&ctx.latest_presentation);
     let layout_btn_for_loop = ctx.header.layout_btn.clone();
     let lobby_label = ctx.lobby.lobby_label.clone();
     let media = Rc::clone(&ctx.media);
@@ -27,7 +26,6 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
     let prejoin_mic_test_for_loop = ctx.prejoin.prejoin_mic_test_btn.clone();
     let protocol_badge_for_loop = ctx.header.protocol_badge.clone();
     let raise_hand_for_loop = ctx.meeting.raise_hand_btn.clone();
-    let raised_state_for_loop = Rc::clone(&ctx.raised_state);
     let rt_for_media = Arc::clone(&ctx.rt);
     let session_gen_for_loop = Arc::clone(&ctx.session_gen);
     let show_sidebar_for_loop = ctx.header.show_sidebar_check.clone();
@@ -47,38 +45,34 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
     let webrtc_start_task_for_loop = Arc::clone(&ctx.webrtc_start_task);
     let window_for_loop = ctx.window.clone();
     let cur_gen = ctx.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-    let _ = match &st {
-        ConferenceState::Connecting => {
-            ctx.drive_session(crate::session_machine::SessionInput::ServerConnecting {
-                session_gen: cur_gen,
-            })
-        }
-        ConferenceState::InLobby => {
-            ctx.drive_session(crate::session_machine::SessionInput::ServerInLobby {
-                session_gen: cur_gen,
-            })
-        }
-        ConferenceState::Connected => {
-            ctx.drive_session(crate::session_machine::SessionInput::ServerConnected {
-                session_gen: cur_gen,
-            })
-        }
-        ConferenceState::Denied { .. } => {
-            ctx.drive_session(crate::session_machine::SessionInput::ServerDenied {
-                session_gen: cur_gen,
-            })
-        }
+    let sm_effects = match &st {
+        ConferenceState::Connecting => ctx.drive_session(SessionInput::ServerConnecting {
+            session_gen: cur_gen,
+        }),
+        ConferenceState::InLobby => ctx.drive_session(SessionInput::ServerInLobby {
+            session_gen: cur_gen,
+        }),
+        ConferenceState::Connected => ctx.drive_session(SessionInput::ServerConnected {
+            session_gen: cur_gen,
+        }),
+        ConferenceState::Denied { .. } => ctx.drive_session(SessionInput::ServerDenied {
+            session_gen: cur_gen,
+        }),
         ConferenceState::Left | ConferenceState::Idle => {
-            ctx.drive_session(crate::session_machine::SessionInput::ServerLeft {
+            ctx.drive_session(SessionInput::ServerLeft {
                 session_gen: cur_gen,
             })
         }
-        ConferenceState::Failed(_) => {
-            ctx.drive_session(crate::session_machine::SessionInput::ServerFailed {
-                session_gen: cur_gen,
-            })
-        }
+        ConferenceState::Failed(_) => ctx.drive_session(SessionInput::ServerFailed {
+            session_gen: cur_gen,
+        }),
     };
+    if sm_effects.contains(&SessionEffect::DropStaleEvent)
+        && !(matches!(st, ConferenceState::Connecting)
+            && stack.visible_child_name().as_deref() == Some("meeting"))
+    {
+        return;
+    }
     match st {
         ConferenceState::Connecting => {
             // Ignore late `Connecting` events arriving on the Join screen after
@@ -119,6 +113,8 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                 .set(ctx.reaction_toast_gen.get().wrapping_add(1));
             ctx.meeting.reaction_toast_label.set_visible(false);
             ctx.meeting.reaction_toast_label.set_text("");
+            let was_in_meeting = stack.visible_child_name().as_deref() == Some("meeting")
+                || sm_effects.contains(&SessionEffect::TeardownMedia);
             let (preserve_muted, preserve_cam, had_webrtc, had_live_media) = {
                 let m = media.borrow();
                 let muted = if m.has_active_call_audio() {
@@ -138,13 +134,55 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                     || m.inhibit_active;
                 (muted, cam, had_w, live)
             };
-            if had_live_media {
-                ctx.teardown_media();
+            if had_live_media || was_in_meeting {
+                if had_live_media {
+                    ctx.teardown_media();
+                } else {
+                    let popout_to_close = {
+                        let mut m = media.borrow_mut();
+                        m.reset_active_meeting();
+                        m.popout_window.take()
+                    };
+                    if let Some(w) = popout_to_close {
+                        w.set_child(None::<&gtk4::Widget>);
+                        w.destroy();
+                    }
+                    ctx.meeting
+                        .video_picture
+                        .set_paintable(None::<&gtk4::gdk::Paintable>);
+                    clear_slide_pixbuf_cache();
+                    ctx.meeting.typing_label.set_visible(false);
+                    ctx.meeting.typing_label.set_text("");
+                    ctx.rebuild_stage();
+                }
+                ctx.meeting.chat_new_msgs_btn.set_visible(false);
+                ctx.meeting.wb_color_btn.set_label("● Red");
                 while let Some(child) = participants_list.first_child() {
                     participants_list.remove(&child);
                 }
+                while let Some(child) = ctx.meeting.breakouts_list.first_child() {
+                    ctx.meeting.breakouts_list.remove(&child);
+                }
+                while let Some(child) = ctx.meeting.breakout_assign_list.first_child() {
+                    ctx.meeting.breakout_assign_list.remove(&child);
+                }
+                ctx.main_room_breakout_caps
+                    .set((false, false, false, false, false));
+                *ctx.main_room_self_participant_id.borrow_mut() = None;
+                *ctx.active_conference_url.borrow_mut() = None;
+                ctx.can_moderate.set(false);
+                ctx.can_assign_presenter.set(false);
+                ctx.can_whiteboard_draw.set(false);
+                ctx.can_breakout_control.set(false);
+                ctx.can_breakout_duration.set(false);
+                ctx.can_breakout_free_join.set(false);
+                ctx.can_breakout_broadcast.set(false);
+                ctx.can_audio.set(true);
+                ctx.can_video.set(true);
+                ctx.can_screenshare.set(true);
+                ctx.meeting.breakout_assign_box.set_visible(false);
+                ctx.sync_breakout_phase_visibility();
                 popout_check_for_loop.set_active(false);
-                *raised_state_for_loop.borrow_mut() = false;
                 ctx.meeting.local_preview_hand_badge.set_visible(false);
                 ctx.meeting.local_preview_reaction_badge.set_visible(false);
                 ctx.meeting.local_preview_reaction_badge.set_text("");
@@ -160,8 +198,6 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                     &[],
                     false,
                 );
-                *active_slide_for_loop.borrow_mut() = None;
-                *latest_presentation.borrow_mut() = None;
                 wb_draw_toggle_for_loop.set_active(false);
                 wb_draw_bar_for_loop.set_visible(false);
                 ctx.meeting.participants_search.set_text("");
@@ -195,6 +231,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                     m.webrtc_media_pending = true;
                 }
             }
+            ctx.sync_session_machine_media();
             stack.set_visible_child_name("lobby");
             layout_btn_for_loop.set_visible(false);
             lobby_label.set_text("Waiting for moderator admission…");
@@ -221,7 +258,12 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                 m.drain_prejoin_and_test_pipelines_async(&rt_for_media);
                 m.is_reconnecting = false;
                 m.last_disconnect_error = None;
-                let start_deferred = if m.webrtc_media_pending && !m.webrtc_media_started {
+                let start_deferred = if (m.webrtc_media_pending && !m.webrtc_media_started)
+                    || (sm_effects
+                        .iter()
+                        .any(|fx| matches!(fx, SessionEffect::StartWebRtcMedia { .. }))
+                        && !m.webrtc_media_started)
+                {
                     m.webrtc_media_pending = false;
                     m.webrtc_media_started = true;
                     true
@@ -240,6 +282,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                 };
                 (badge, start_deferred)
             };
+            ctx.sync_session_machine_media();
             prejoin_mic_test_for_loop.set_label(&tr("prejoin.mic_test"));
             prejoin_mic_bar_for_loop.set_fraction(0.0);
             test_mic_for_loop.set_label(&tr("settings.test_mic"));
@@ -277,7 +320,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                         {
                             return;
                         }
-                        let guard = backend_slot.lock().await;
+                        let guard = backend_slot.read().await;
                         if let Some(backend) = guard.as_ref() {
                             match backend.start_webrtc_media().await {
                                 Ok(Some(bridge)) => {
@@ -406,10 +449,19 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
             }
         }
         ConferenceState::Denied { reason } => {
-            let reason = conflux_common::redact_url_secrets(&reason);
+            let reason = conflux_common::redact_embedded_url_secrets(&reason);
+            let (disconnect_backends, clear_passphrase) = sm_effects
+                .iter()
+                .find_map(|fx| match fx {
+                    SessionEffect::CleanupSession {
+                        disconnect_backends,
+                        clear_passphrase,
+                    } => Some((*disconnect_backends, *clear_passphrase)),
+                    _ => None,
+                })
+                .unwrap_or((true, true));
             ctx.teardown_media();
-            ctx.cleanup_session_on_exit(true, true);
-            *latest_presentation.borrow_mut() = None;
+            ctx.cleanup_session_on_exit(disconnect_backends, clear_passphrase);
             stack.set_visible_child_name("join");
             ctx.ensure_prejoin_mic_monitor();
             layout_btn_for_loop.set_visible(false);
@@ -443,10 +495,19 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
             join_btn_for_loop.set_sensitive(true);
             join_btn_for_loop.set_label(&tr("prejoin.join_now"));
             if stack.visible_child_name().as_deref() != Some("join") {
+                let (disconnect_backends, clear_passphrase) = sm_effects
+                    .iter()
+                    .find_map(|fx| match fx {
+                        SessionEffect::CleanupSession {
+                            disconnect_backends,
+                            clear_passphrase,
+                        } => Some((*disconnect_backends, *clear_passphrase)),
+                        _ => None,
+                    })
+                    .unwrap_or((true, true));
                 let disconnect_reason = media.borrow_mut().last_disconnect_error.take();
                 ctx.teardown_media();
-                ctx.cleanup_session_on_exit(true, true);
-                *latest_presentation.borrow_mut() = None;
+                ctx.cleanup_session_on_exit(disconnect_backends, clear_passphrase);
                 if let Some(reason) = disconnect_reason {
                     crate::prejoin_view::set_join_status_error(&join_status, &reason);
                 } else {
@@ -471,6 +532,22 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                     "Connecting…" | "Joining..." | "Resolving..."
                 )
             {
+                let (disconnect_backends, clear_passphrase) = sm_effects
+                    .iter()
+                    .find_map(|fx| match fx {
+                        SessionEffect::CleanupSession {
+                            disconnect_backends,
+                            clear_passphrase,
+                        } => Some((*disconnect_backends, *clear_passphrase)),
+                        _ => None,
+                    })
+                    .unwrap_or((true, true));
+                let disconnect_reason = media.borrow_mut().last_disconnect_error.take();
+                ctx.teardown_media();
+                ctx.cleanup_session_on_exit(disconnect_backends, clear_passphrase);
+                if let Some(reason) = disconnect_reason {
+                    crate::prejoin_view::set_join_status_error(&join_status, &reason);
+                }
                 protocol_badge_for_loop.set_visible(false);
                 set_header_status(
                     &status_pill,
@@ -483,10 +560,22 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
             }
         }
         ConferenceState::Failed(err) => {
-            let err = conflux_common::redact_url_secrets(&err);
+            let err = conflux_common::redact_embedded_url_secrets(&err);
+            let (disconnect_backends, clear_passphrase) = sm_effects
+                .iter()
+                .find_map(|fx| match fx {
+                    SessionEffect::CleanupSession {
+                        disconnect_backends,
+                        clear_passphrase,
+                    } => Some((*disconnect_backends, *clear_passphrase)),
+                    _ => None,
+                })
+                .unwrap_or((true, false));
             ctx.teardown_media();
-            ctx.cleanup_session_on_exit(true, error_requests_passcode(&err));
-            *latest_presentation.borrow_mut() = None;
+            ctx.cleanup_session_on_exit(
+                disconnect_backends,
+                clear_passphrase || error_requests_passcode(&err),
+            );
             stack.set_visible_child_name("join");
             ctx.ensure_prejoin_mic_monitor();
             layout_btn_for_loop.set_visible(false);

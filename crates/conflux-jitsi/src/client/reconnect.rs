@@ -79,7 +79,7 @@ pub(super) async fn reconnect_xmpp_ws(
                 }
             }
             Err(e) => {
-                let safe_err = crate::url::redact_url_for_error(&e.to_string());
+                let safe_err = conflux_common::redact_embedded_url_secrets(&e.to_string());
                 warn!(
                     ws = %safe_ws,
                     attempt = idx + 1,

@@ -484,4 +484,89 @@ mod tests {
             WebRtcVideoCodecPolicy::Auto
         );
     }
+
+    #[test]
+    fn answerer_with_prefer_h264_negotiates_h264_first_against_vp8_first_sendrecv_offer() {
+        use std::time::Instant;
+        use str0m::change::SdpOffer;
+        use str0m::media::{Direction, MediaKind};
+        use str0m::{Candidate, Rtc};
+
+        let mut offerer = configure_rtc_codecs(
+            Rtc::builder(),
+            WebRtcVideoCodecPolicy::PreferVp8,
+            false,
+            true,
+            false,
+        )
+        .build(Instant::now());
+        offerer.add_local_candidate(
+            Candidate::host("127.0.0.1:20001".parse().unwrap(), "udp").unwrap(),
+        );
+        let mut ch = offerer.sdp_api();
+        ch.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+        let video_mid = ch.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+        let (offer, _pending) = ch.apply().expect("offer");
+        let offer_sdp = offer.to_sdp_string();
+
+        // Confirm the offer lists VP8 before H264 in the m=video line.
+        let offer_m_video = offer_sdp
+            .lines()
+            .find(|l| l.starts_with("m=video "))
+            .expect("m=video line in offer");
+        let vp8_pt = offer_sdp
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("a=rtpmap:")
+                    .and_then(|r| r.split_once(' '))
+                    .filter(|(_, codec)| codec.starts_with("VP8/"))
+                    .map(|(pt, _)| pt)
+            })
+            .expect("VP8 pt in offer");
+        let h264_pt = offer_sdp
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("a=rtpmap:")
+                    .and_then(|r| r.split_once(' '))
+                    .filter(|(_, codec)| codec.starts_with("H264/"))
+                    .map(|(pt, _)| pt)
+            })
+            .expect("H264 pt in offer");
+        assert!(
+            offer_m_video.find(vp8_pt).unwrap() < offer_m_video.find(h264_pt).unwrap(),
+            "Offer must list VP8 before H264: {offer_m_video}"
+        );
+
+        let mut answerer = configure_rtc_codecs(
+            Rtc::builder(),
+            WebRtcVideoCodecPolicy::PreferH264,
+            false,
+            true,
+            true,
+        )
+        .build(Instant::now());
+        answerer.add_local_candidate(
+            Candidate::host("127.0.0.1:20002".parse().unwrap(), "udp").unwrap(),
+        );
+        let parsed_offer = SdpOffer::from_sdp_string(&offer_sdp).unwrap();
+        let answer = answerer.sdp_api().accept_offer(parsed_offer).unwrap();
+        let answer_sdp = answer.to_sdp_string();
+
+        let answer_m_video = answer_sdp
+            .lines()
+            .find(|l| l.starts_with("m=video "))
+            .expect("m=video line in answer");
+        assert!(
+            answer_m_video.find(h264_pt).unwrap() < answer_m_video.find(vp8_pt).unwrap(),
+            "PreferH264 answer must prioritize H264 before VP8: {answer_m_video}"
+        );
+
+        let first_writer_codec = answerer
+            .writer(video_mid)
+            .expect("video writer")
+            .payload_params()
+            .next()
+            .map(|p| p.spec().codec);
+        assert_eq!(first_writer_codec, Some(str0m::format::Codec::H264));
+    }
 }

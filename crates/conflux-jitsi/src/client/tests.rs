@@ -876,3 +876,21 @@ async fn jitsi_xmpp_ws_drop_after_join_auto_reconnects_and_prunes_ghost_roster()
     let _ = client.leave().await;
     srv.abort();
 }
+
+#[test]
+fn ws_connect_error_redacts_embedded_url_secrets_without_truncating_trailing_text() {
+    let formatted = super::xmpp::format_ws_connect_error(
+        "wss://meet.jit.si/xmpp-websocket",
+        "HTTP handshake wss://alice:pw99@meet.jit.si/xmpp-websocket?token=jwtsecret123 failed: 502 Bad Gateway",
+    );
+    assert!(!formatted.contains("alice"), "username leaked: {formatted}");
+    assert!(!formatted.contains("pw99"), "password leaked: {formatted}");
+    assert!(
+        !formatted.contains("jwtsecret123"),
+        "token leaked: {formatted}"
+    );
+    assert!(
+        formatted.ends_with("failed: 502 Bad Gateway"),
+        "trailing error text truncated: {formatted}"
+    );
+}

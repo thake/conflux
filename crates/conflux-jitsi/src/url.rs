@@ -27,19 +27,7 @@ impl std::fmt::Debug for JitsiMeetingUrl {
     }
 }
 
-pub(crate) fn redact_url_for_error(raw: &str) -> String {
-    let base = conflux_common::redact_url_secrets(raw);
-    let Some((scheme, rest)) = base.split_once("://") else {
-        return base;
-    };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_end);
-    if let Some((_, host)) = authority.rsplit_once('@') {
-        format!("{scheme}://[REDACTED]@{host}{tail}")
-    } else {
-        base
-    }
-}
+pub(crate) use conflux_common::redact_url_for_error;
 
 fn percent_decode_component(raw: &str) -> String {
     let bytes = raw.as_bytes();

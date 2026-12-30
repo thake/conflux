@@ -106,8 +106,57 @@ pub fn is_sensitive_url_key(key: &str) -> bool {
     )
 }
 
-fn redact_fragment_secrets(frag: &str) -> String {
-    let (prefix, qs) = if let Some((p, q)) = frag.split_once('?') {
+fn percent_decode_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_decode_iterative(raw: &str) -> String {
+    let mut cur = raw.to_string();
+    for _ in 0..3 {
+        let next = percent_decode_component(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn redact_fragment_secrets(frag: &str, depth: u8) -> String {
+    let (prefix, qs) = if let Some((p, q)) = frag.split_once('?')
+        && !p.contains('=')
+    {
         (Some(p), q)
     } else if frag.contains('=') {
         (None, frag)
@@ -117,10 +166,18 @@ fn redact_fragment_secrets(frag: &str) -> String {
     let parts: Vec<String> = qs
         .split('&')
         .map(|pair| {
-            if let Some((k, _)) = pair.split_once('=')
-                && is_sensitive_url_key(k)
-            {
-                return format!("{k}=[REDACTED]");
+            if let Some((k, v)) = pair.split_once('=') {
+                let decoded_k = percent_decode_iterative(k);
+                if is_sensitive_url_key(&decoded_k) {
+                    return format!("{k}=[REDACTED]");
+                }
+                if depth < 2 && decoded_k.eq_ignore_ascii_case("url") {
+                    let decoded_v = percent_decode_component(v);
+                    let redacted_nested = redact_url_secrets_inner(&decoded_v, depth + 1);
+                    if redacted_nested != decoded_v {
+                        return format!("{k}={}", percent_encode_query_value(&redacted_nested));
+                    }
+                }
             }
             pair.to_string()
         })
@@ -131,9 +188,7 @@ fn redact_fragment_secrets(frag: &str) -> String {
     }
 }
 
-/// Redacts sensitive query parameters, URL userinfo passwords, and fragment secrets from any
-/// meeting URL before storing in probe reports, diagnostics, logs, or errors.
-pub fn redact_url_secrets(raw: &str) -> String {
+fn redact_url_secrets_inner(raw: &str, depth: u8) -> String {
     let trimmed = raw.trim();
     let Ok(mut parsed) = url::Url::parse(trimmed) else {
         let base = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
@@ -158,8 +213,12 @@ pub fn redact_url_secrets(raw: &str) -> String {
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
         .map(|(k, v)| {
-            if is_sensitive_url_key(&k) {
+            let decoded_k = percent_decode_iterative(&k);
+            if is_sensitive_url_key(&decoded_k) {
                 (k.into_owned(), "[REDACTED]".to_string())
+            } else if depth < 2 && decoded_k.eq_ignore_ascii_case("url") {
+                let redacted_nested = redact_url_secrets_inner(&v, depth + 1);
+                (k.into_owned(), redacted_nested)
             } else {
                 (k.into_owned(), v.into_owned())
             }
@@ -172,10 +231,193 @@ pub fn redact_url_secrets(raw: &str) -> String {
             qp.append_pair(&k, &v);
         }
     }
-    if let Some(frag) = parsed.fragment().map(redact_fragment_secrets) {
+    if let Some(frag) = parsed.fragment().map(|f| redact_fragment_secrets(f, depth)) {
         parsed.set_fragment(Some(&frag));
     }
     parsed.to_string()
+}
+
+/// Redacts sensitive query parameters, URL userinfo passwords, and fragment secrets from any
+/// meeting URL before storing in probe reports, diagnostics, logs, or errors (replacing values
+/// with `[REDACTED]` and recursing into nested `url=` query values).
+pub fn redact_url_secrets(raw: &str) -> String {
+    redact_url_secrets_inner(raw, 0)
+}
+
+fn filter_query_pairs_strip(qs: &str, depth: u8) -> Vec<String> {
+    qs.split('&')
+        .filter_map(|pair| {
+            let (raw_key, raw_val) = match pair.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (pair, None),
+            };
+            let decoded_key = percent_decode_iterative(raw_key);
+            if is_sensitive_url_key(&decoded_key) {
+                return None;
+            }
+            if depth < 2
+                && decoded_key.eq_ignore_ascii_case("url")
+                && let Some(val) = raw_val
+            {
+                let decoded_val = percent_decode_component(val);
+                let stripped_nested = strip_url_secrets_inner(&decoded_val, depth + 1);
+                if stripped_nested != decoded_val {
+                    return Some(format!(
+                        "{raw_key}={}",
+                        percent_encode_query_value(&stripped_nested)
+                    ));
+                }
+            }
+            Some(pair.to_string())
+        })
+        .collect()
+}
+
+fn strip_url_secrets_inner(raw: &str, depth: u8) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (without_frag, fragment) = match trimmed.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (trimmed, None),
+    };
+    let (base_raw, query) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
+    };
+    // Strip userinfo password if present (`scheme://user:pass@host/path` -> `scheme://user@host/path`)
+    let base = if let Some((scheme, rest)) = base_raw.split_once("://") {
+        let auth_end = rest.find('/').unwrap_or(rest.len());
+        let (auth, path) = rest.split_at(auth_end);
+        if let Some((userinfo, host)) = auth.rsplit_once('@')
+            && let Some((user, _pass)) = userinfo.split_once(':')
+        {
+            format!("{scheme}://{user}@{host}{path}")
+        } else {
+            base_raw.to_string()
+        }
+    } else {
+        base_raw.to_string()
+    };
+
+    let mut out = base;
+    if let Some(q) = query {
+        let kept = filter_query_pairs_strip(q, depth);
+        if !kept.is_empty() {
+            out.push('?');
+            out.push_str(&kept.join("&"));
+        }
+    }
+    if let Some(frag) = fragment {
+        let cleaned_frag = if let Some((prefix, qs)) = frag.split_once('?')
+            && !prefix.contains('=')
+        {
+            let kept = filter_query_pairs_strip(qs, depth);
+            if kept.is_empty() {
+                prefix.to_string()
+            } else {
+                format!("{prefix}?{}", kept.join("&"))
+            }
+        } else if frag.contains('=') {
+            filter_query_pairs_strip(frag, depth).join("&")
+        } else {
+            frag.to_string()
+        };
+        if !cleaned_frag.is_empty() {
+            out.push('#');
+            out.push_str(&cleaned_frag);
+        }
+    }
+    out
+}
+
+/// Strips sensitive query/fragment parameters and userinfo passwords completely (preserving
+/// `user@host` usernames and recursing into nested `url=` values) for persisted config and
+/// one-click rejoin URLs.
+pub fn strip_url_secrets(raw: &str) -> String {
+    strip_url_secrets_inner(raw, 0)
+}
+
+/// Redacts secrets from a URL for error messages, additionally replacing any userinfo
+/// (`user@host` or `user:pass@host`) with `[REDACTED]@host`.
+pub fn redact_url_for_error(raw: &str) -> String {
+    let base = redact_url_secrets(raw);
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return base;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    if let Some((_, host)) = authority.rsplit_once('@') {
+        format!("{scheme}://[REDACTED]@{host}{tail}")
+    } else {
+        base
+    }
+}
+
+fn redact_continuation_token(core: &str) -> String {
+    let (without_frag, frag_opt) = match core.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (core, None),
+    };
+    let (path_raw, query_opt) = match without_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_frag, None),
+    };
+    let path_clean = if let Some((auth, tail)) = path_raw
+        .find('/')
+        .map_or((path_raw, ""), |i| path_raw.split_at(i))
+        .into()
+        && let Some((_, host)) = auth.rsplit_once('@')
+    {
+        format!("[REDACTED]@{host}{tail}")
+    } else {
+        path_raw.to_string()
+    };
+    let mut out = path_clean;
+    if let Some(q) = query_opt {
+        out.push('?');
+        out.push_str(&redact_fragment_secrets(q, 0));
+    }
+    if let Some(f) = frag_opt {
+        out.push('#');
+        out.push_str(&redact_fragment_secrets(f, 0));
+    }
+    out
+}
+
+/// Redacts embedded URL tokens inside multi-word error or log messages without truncating
+/// trailing non-URL text.
+pub fn redact_embedded_url_secrets(msg: &str) -> String {
+    let mut pending_url_continuation = false;
+    msg.split_whitespace()
+        .map(|tok| {
+            let after_lead = tok.trim_start_matches(['\'', '"', '(', '<', '[']);
+            let lead = &tok[..tok.len() - after_lead.len()];
+            let core =
+                after_lead.trim_end_matches(['\'', '"', ',', ';', '.', ')', '>', ']', ':', '!']);
+            let trail = &after_lead[core.len()..];
+            let lower = core.to_ascii_lowercase();
+            if core.contains("://") || lower.starts_with("lync15:") || lower.starts_with("lync15s:")
+            {
+                let redacted = redact_url_for_error(core);
+                pending_url_continuation = core
+                    .split_once("://")
+                    .is_some_and(|(_, after)| !after.contains(['/', '?', '#']));
+                format!("{lead}{redacted}{trail}")
+            } else if pending_url_continuation
+                && (core.contains(['/', '?', '#']) || core.contains('='))
+            {
+                let redacted = redact_continuation_token(core);
+                pending_url_continuation = !core.contains(['?', '#']) && trail.is_empty();
+                format!("{lead}{redacted}{trail}")
+            } else {
+                pending_url_continuation = false;
+                tok.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Returns `true` if `host` refers to a loopback address (`localhost`, `127.0.0.0/8`, `::1`,
@@ -430,195 +672,4 @@ pub fn meeting_room_identity_key(raw_url: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn user_agent_and_accept_language_have_no_conflux_brand_leak() {
-        assert!(BROWSER_USER_AGENT.contains("Chrome/136.0.0.0"));
-        assert!(!BROWSER_USER_AGENT.to_ascii_lowercase().contains("conflux"));
-        assert!(!BROWSER_USER_AGENT.to_ascii_lowercase().contains("reqwest"));
-        assert_eq!(BROWSER_ACCEPT_LANGUAGE, "en-US,en;q=0.9");
-        assert_eq!(BROWSER_ACCEPT_ENCODING, "gzip, deflate, br");
-        assert!(BROWSER_SEC_CH_UA.contains("136"));
-        assert!(BROWSER_ACCEPT_HTML.starts_with("text/html,"));
-    }
-
-    #[test]
-    fn derive_http_origin_maps_ws_and_preserves_explicit_port() {
-        assert_eq!(
-            derive_http_origin("wss://meet.example.org/xmpp-websocket?room=demo").as_deref(),
-            Some("https://meet.example.org")
-        );
-        assert_eq!(
-            derive_http_origin("ws://127.0.0.1:7880/rtc?access_token=secret").as_deref(),
-            Some("http://127.0.0.1:7880")
-        );
-        assert_eq!(
-            derive_http_origin("https://bbb.example.org:8443/bigbluebutton/api/join").as_deref(),
-            Some("https://bbb.example.org:8443")
-        );
-        assert_eq!(
-            derive_http_origin("http://localhost:8008/_matrix/client/v3/sync").as_deref(),
-            Some("http://localhost:8008")
-        );
-        assert_eq!(derive_http_origin("not-a-url"), None);
-    }
-
-    #[test]
-    fn redact_url_query_strips_query_and_fragment() {
-        assert_eq!(
-            redact_url_query("https://meet.example.org/room?jwt=secret#config.startSilent=true"),
-            "https://meet.example.org/room"
-        );
-        assert_eq!(
-            redact_url_query("https://meet.example.org/room#fragment"),
-            "https://meet.example.org/room"
-        );
-        assert_eq!(
-            redact_url_query("https://meet.example.org/room"),
-            "https://meet.example.org/room"
-        );
-    }
-
-    #[test]
-    fn validate_derived_endpoint_blocks_ssrf_and_downgrades() {
-        // Remote HTTPS -> remote HTTPS/WSS allowed
-        assert!(
-            validate_derived_endpoint_url(
-                "https://matrix.example.org/room",
-                "https://jwt.example.org",
-                false
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_derived_endpoint_url(
-                "https://bbb.example.org/b/abc",
-                "wss://sfu.example.org/livekit",
-                true
-            )
-            .is_ok()
-        );
-        // Remote HTTPS -> loopback / metadata / plaintext HTTP/WS blocked
-        assert!(
-            validate_derived_endpoint_url(
-                "https://matrix.example.org/room",
-                "http://127.0.0.1:8080/sfu/get",
-                false
-            )
-            .is_err()
-        );
-        assert!(
-            validate_derived_endpoint_url(
-                "https://matrix.example.org/room",
-                "https://127.0.0.1:8443/sfu/get",
-                false
-            )
-            .is_err()
-        );
-        assert!(
-            validate_derived_endpoint_url(
-                "https://matrix.example.org/room",
-                "https://169.254.169.254/latest/meta-data/",
-                false
-            )
-            .is_err()
-        );
-        assert!(
-            validate_derived_endpoint_url(
-                "https://bbb.example.org/b/abc",
-                "ws://sfu.example.org/livekit",
-                true
-            )
-            .is_err()
-        );
-        assert!(
-            validate_derived_endpoint_url(
-                "https://localhost:8443/b/abc",
-                "http://localhost:8080/api",
-                false
-            )
-            .is_err()
-        );
-        // Local loopback HTTP -> loopback HTTP/WS allowed (for local mocks & Docker Matrix)
-        assert!(
-            validate_derived_endpoint_url(
-                "http://127.0.0.1:8008/room",
-                "http://127.0.0.1:8080",
-                false
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_derived_endpoint_url(
-                "http://127.0.0.1:8008/room",
-                "ws://127.0.0.1:7880",
-                true
-            )
-            .is_ok()
-        );
-        assert!(is_same_origin(
-            "https://bbb.example.org:8443/a",
-            "https://bbb.example.org:8443/b"
-        ));
-        assert!(!is_same_origin(
-            "https://bbb.example.org/a",
-            "https://evil.example.org/a"
-        ));
-        assert!(is_safe_room_slug("team-alpha_1"));
-        assert!(!is_safe_room_slug("../admin"));
-        assert!(!is_safe_room_slug("room?jwt=evil"));
-        assert!(!is_safe_room_slug("room#frag"));
-    }
-
-    #[test]
-    fn generic_e2ee_passcode_and_room_identity_helpers_work() {
-        assert!(has_generic_e2ee_url_flag("https://example.org/r#e2ee"));
-        assert!(has_generic_e2ee_url_flag("https://example.org/r?e2ee=true"));
-        assert!(!has_generic_e2ee_url_flag("https://example.org/r"));
-        assert_eq!(
-            extract_url_e2ee_secret("https://example.org/r#e2ee=my-secret").as_deref(),
-            Some("my-secret")
-        );
-        assert_eq!(
-            extract_url_e2ee_secret("https://example.org/r#e2ee=true"),
-            None
-        );
-        assert_eq!(
-            append_passcode_query_param("https://example.org/m?id=1&secret=old#top", "12 34"),
-            "https://example.org/m?id=1&passcode=12%2034#top"
-        );
-        assert_eq!(
-            meeting_room_identity_key("https://example.org/m?id=1&passcode=999#frag"),
-            meeting_room_identity_key("https://example.org/m?id=1")
-        );
-        assert_ne!(
-            meeting_room_identity_key("https://example.org/m?id=1"),
-            meeting_room_identity_key("https://example.org/m?id=2")
-        );
-    }
-
-    #[test]
-    fn redact_url_secrets_strips_userinfo_on_unparseable_urls() {
-        let raw = "https://alice:supersecret99@bad host:99999/room?token=tok123#e2ee=key456";
-        let redacted = redact_url_secrets(raw);
-        assert!(
-            !redacted.contains("supersecret99"),
-            "userinfo password leaked in unparseable URL: {redacted}"
-        );
-        assert!(!redacted.contains("tok123"));
-        assert!(!redacted.contains("key456"));
-    }
-
-    #[test]
-    fn derive_http_origin_rejects_unknown_and_unsafe_schemes() {
-        assert_eq!(
-            derive_http_origin("javascript://evil.example/%0aalert(1)"),
-            None
-        );
-        assert_eq!(derive_http_origin("file://localhost/etc/passwd"), None);
-        assert_eq!(derive_http_origin("ftp://files.example.org/pub"), None);
-        assert_eq!(derive_http_origin("data:text/html,hi"), None);
-    }
-}
+mod tests;

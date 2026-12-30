@@ -23,7 +23,6 @@ pub(super) async fn run_rounds_6_9(
     let stats_popover_u = h.stats_popover.clone();
     let stats_screen_u = h.stats_screen_lbl.clone();
     let sidebar_stack_u = h.sidebar_stack.clone();
-    let active_breakouts_u = Arc::clone(&h.active_breakouts);
     let breakout_create_btn_u = h.breakout_create_btn.clone();
     let breakout_close_all_btn_u = h.breakout_close_all_btn.clone();
     let breakout_leave_btn_u = h.breakout_leave_btn.clone();
@@ -491,7 +490,11 @@ pub(super) async fn run_rounds_6_9(
                 })
             }
         }
-        *active_breakouts_u.lock().await = Some(Arc::new(FailingBreakoutCtrl));
+        *active_backend_u.write().await =
+            Some(Box::new(crate::test_harness::StubControllerBackend {
+                breakouts: Some(Arc::new(FailingBreakoutCtrl)),
+                polls: None,
+            }));
         in_br_u.store(false, std::sync::atomic::Ordering::SeqCst);
 
         for (label, btn) in [
@@ -512,7 +515,7 @@ pub(super) async fn run_rounds_6_9(
                     ));
             }
         }
-        *active_breakouts_u.lock().await = None;
+        *active_backend_u.write().await = None;
     }
 
     // =========================================================================
@@ -650,7 +653,7 @@ pub(super) async fn run_rounds_6_9(
             let disconnected_jitsi = default_registry()
                 .create_backend_for_url("https://meet.jit.si/r83-reaction-fail")
                 .unwrap();
-            *slot.lock().await = Some(disconnected_jitsi);
+            *slot.write().await = Some(disconnected_jitsi);
         });
         toast_u.set_text("");
         toast_u.set_visible(false);
@@ -683,7 +686,7 @@ pub(super) async fn run_rounds_6_9(
         }
         let slot2 = Arc::clone(&active_backend_u);
         rt_u.block_on(async move {
-            *slot2.lock().await = None;
+            *slot2.write().await = None;
         });
     }
 

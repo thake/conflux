@@ -22,9 +22,6 @@ impl AppContext {
         };
         TestHarnessHandles {
             active_backend: Arc::clone(&self.active_backend),
-            active_breakouts: Arc::clone(&self.active_breakouts),
-            active_polls: Arc::clone(&self.active_polls),
-            active_slide_for_draw: Rc::clone(&self.active_slide_for_draw),
             aec_check: self.settings.aec_check.clone(),
             agc_check: self.settings.agc_check.clone(),
             app: self.app.clone(),
@@ -164,7 +161,6 @@ impl AppContext {
             probe_btn: self.prejoin.probe_btn.clone(),
             protocol_badge: self.header.protocol_badge.clone(),
             raise_hand_btn: self.meeting.raise_hand_btn.clone(),
-            raised_state: Rc::clone(&self.raised_state),
             reaction_toast_label: self.meeting.reaction_toast_label.clone(),
             reactions_btn: self.meeting.reactions_btn.clone(),
             rebuild_rooms,

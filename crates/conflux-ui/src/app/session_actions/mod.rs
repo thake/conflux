@@ -1,105 +1,45 @@
-#![allow(unused_imports)]
-use crate::app::context::{
-    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, format_shortcut_hint,
+pub(super) use crate::app::context::{AppContext, cleanup_failed_join_forwarder};
+pub(super) use crate::config::{UserSettings, redact_url_secrets};
+pub(super) use crate::i18n::tr;
+pub(super) use crate::prejoin_view::{
+    PassphraseMode, append_passcode_to_url, extract_url_e2ee_secret, normalize_meeting_url,
+    refresh_recent_meetings_popover,
 };
-use crate::chat::{
-    MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_system_divider, sync_drawer_ui,
-    update_typing_label,
-};
-use crate::config::{
-    NotificationSettings, UserSettings, extract_host_key, parse_tags, redact_url_secrets,
-    suggest_room_name,
-};
-use crate::i18n::tr;
-use crate::prejoin_view::{
-    PassphraseMode, RoomListAction, append_passcode_to_url, detect_url_passphrase_mode,
-    error_requests_passcode, extract_url_e2ee_secret, normalize_meeting_url,
-    refresh_recent_meetings_popover, refresh_rooms_list,
-};
-use crate::presentation::{clear_slide_pixbuf_cache, render_presentation_slide_texture};
-use crate::registry::default_registry;
-use crate::shortcuts::{
-    ShortcutAction, assign_binding_resolving_conflicts, format_binding, matches_binding,
-    matches_key_only,
-};
-use crate::stage::{rebuild_stage, sync_popout_window};
-use crate::state::{
-    BreakoutTimerEntry, LayoutMode, UiMsg, format_breakout_countdown,
-    hot_switch_audio_devices_selective, hot_switch_camera_device,
-};
-use crate::theme::{
-    DockStyle, StatusKind, apply_appearance, set_dock_btn_state, set_header_status,
-    set_self_pip_speaking,
-};
-use crate::ui_helpers::{
-    DEPARTED_RECIPIENT_SENTINEL, attach_moderator_menu, dispatch_notification,
-    format_compact_protocol_badge, format_participant_status_label, sync_chat_recipient_dropdown,
-};
-use conflux_core::{ConferenceEvent, ConferenceState, CreateBreakoutRoomsRequest};
-use conflux_media::{
-    AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor, NotificationSound,
-    VideoPipeline, VideoSource, WebRtcAudioPlayer, WebRtcMicSender, WebRtcVideoDecoderTile,
-    WebRtcVideoSender, play_sound_cue, play_test_chime, request_wayland_screencast,
-};
-use gtk4::gdk;
-use gtk4::gio;
-use gtk4::glib;
-use gtk4::prelude::*;
-use gtk4::{Box as GtkBox, Button, CheckButton, EventControllerKey, Label, Orientation};
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::Arc;
-use tracing::{error, info};
+pub(super) use crate::presentation::clear_slide_pixbuf_cache;
+pub(super) use crate::registry::default_registry;
+pub(super) use crate::stage::rebuild_stage;
+pub(super) use crate::state::UiMsg;
+pub(super) use crate::theme::{DockStyle, set_dock_btn_state};
+pub(super) use conflux_core::{ConferenceEvent, ConferenceState};
+pub(super) use conflux_media::{AudioPipeline, VideoPipeline, VideoSource, WebRtcVideoSender};
+pub(super) use gtk4::gdk;
+pub(super) use gtk4::glib;
+pub(super) use gtk4::prelude::*;
+pub(super) use std::rc::Rc;
+pub(super) use std::sync::Arc;
+pub(super) use tracing::{error, info};
 
 mod av_controls;
 mod join;
 
-#[allow(unused_variables)]
 pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
     join::wire_probe_and_join(ctx);
     av_controls::wire_av_controls(ctx);
     let active_backend = Arc::clone(&ctx.active_backend);
-    let active_breakouts = Arc::clone(&ctx.active_breakouts);
-    let active_passphrase_mode = Rc::clone(&ctx.active_passphrase_mode);
-    let active_polls = Arc::clone(&ctx.active_polls);
     let app = ctx.app.clone();
     let breakout_event_task = Arc::clone(&ctx.breakout_event_task);
-    let cam_btn = ctx.meeting.cam_btn.clone();
     let native_media_slot = Arc::clone(&ctx.native_media_ctrl);
-    let e2ee_entry = ctx.prejoin.e2ee_entry.clone();
-    let in_breakout_mode = Arc::clone(&ctx.in_breakout_mode);
-    let join_btn = ctx.prejoin.join_btn.clone();
-    let join_in_flight = Rc::clone(&ctx.join_in_flight);
-    let join_status = ctx.prejoin.join_status.clone();
-    let local_preview_frame = ctx.meeting.local_preview_frame.clone();
-    let local_preview_picture = ctx.meeting.local_preview_picture.clone();
     let main_event_task = Arc::clone(&ctx.main_event_task);
     let media = Rc::clone(&ctx.media);
-    let mic_btn = ctx.meeting.mic_btn.clone();
-    let mic_level_bar = ctx.settings.mic_level_bar.clone();
-    let name_entry = ctx.prejoin.name_entry.clone();
     let parked_main_backend = Arc::clone(&ctx.parked_main_backend);
-    let pending_leave_task = Arc::clone(&ctx.pending_leave_task);
-    let prejoin_mic_bar = ctx.prejoin.prejoin_mic_bar.clone();
-    let prejoin_mic_test_btn = ctx.prejoin.prejoin_mic_test_btn.clone();
     let presenter_dock_btn = ctx.meeting.presenter_dock_btn.clone();
-    let probe_btn = ctx.prejoin.probe_btn.clone();
-    let recent_box = ctx.prejoin.recent_box.clone();
-    let recent_btn = ctx.prejoin.recent_btn.clone();
-    let recent_popover = ctx.prejoin.recent_popover.clone();
     let rt = Arc::clone(&ctx.rt);
     let save_room_dialog = &ctx.save_room;
     let session_gen = Arc::clone(&ctx.session_gen);
     let settings_window = ctx.settings.window.clone();
     let share_btn = ctx.meeting.share_btn.clone();
-    let speaker_btn = ctx.meeting.speaker_btn.clone();
     let status_pill = ctx.header.status_pill.clone();
-    let test_mic_btn = ctx.settings.test_mic_btn.clone();
-    let test_video_btn = ctx.settings.test_video_btn.clone();
-    let test_video_preview = ctx.settings.test_video_preview.clone();
     let ui_tx = ctx.ui_tx.clone();
-    let url_entry = ctx.prejoin.url_entry.clone();
-    let video_picture = ctx.meeting.video_picture.clone();
     let window = ctx.window.clone();
 
     {
@@ -192,7 +132,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                         return;
                     }
                     if active_backend_share
-                        .try_lock()
+                        .try_read()
                         .ok()
                         .is_some_and(|g| g.is_some())
                     {
@@ -219,7 +159,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 }
             }
             if native_share.lock().ok().is_none_or(|g| g.is_none())
-                && (!matches!(active_backend_share.try_lock(), Ok(g) if g.is_none())
+                && (!matches!(active_backend_share.try_read(), Ok(g) if g.is_none())
                     || media.borrow().webrtc_media_started)
                 && media.borrow().webrtc_outbound_tx.is_none()
             {
@@ -379,10 +319,10 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                     if let Some(h) = bt.lock().await.take() {
                         h.abort();
                     }
-                    if let Some(mut backend) = b.lock().await.take() {
+                    if let Some(mut backend) = b.write().await.take() {
                         let _ = backend.leave().await;
                     }
-                    if let Some(mut main_b) = p.lock().await.take() {
+                    if let Some(mut main_b) = p.write().await.take() {
                         let _ = main_b.leave().await;
                     }
                 })
@@ -417,10 +357,10 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
             }
             info!("Signal received (SIGINT/SIGTERM) — leaving meeting cleanly...");
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                if let Some(mut backend) = backend_slot.lock().await.take() {
+                if let Some(mut backend) = backend_slot.write().await.take() {
                     let _ = backend.leave().await;
                 }
-                if let Some(mut main_b) = parked_slot.lock().await.take() {
+                if let Some(mut main_b) = parked_slot.write().await.take() {
                     let _ = main_b.leave().await;
                 }
             })

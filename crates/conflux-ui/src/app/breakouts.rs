@@ -1,53 +1,17 @@
-#![allow(unused_imports)]
 use super::context::{
-    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder,
-    format_shortcut_hint, repark_or_leave, validate_breakout_join_url,
+    AppContext, can_commit_breakout_transition, repark_or_recover_main_backend,
+    validate_breakout_join_url,
 };
-use crate::chat::{
-    MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_system_divider, sync_drawer_ui,
-    update_typing_label,
-};
-use crate::config::{
-    NotificationSettings, UserSettings, extract_host_key, parse_tags, redact_url_secrets,
-    suggest_room_name,
-};
+use crate::chat::sync_drawer_ui;
+use crate::config::{UserSettings, redact_url_secrets};
 use crate::i18n::tr;
-use crate::prejoin_view::{
-    PassphraseMode, RoomListAction, append_passcode_to_url, detect_url_passphrase_mode,
-    error_requests_passcode, extract_url_e2ee_secret, normalize_meeting_url,
-    refresh_recent_meetings_popover, refresh_rooms_list,
-};
-use crate::presentation::{clear_slide_pixbuf_cache, render_presentation_slide_texture};
 use crate::registry::default_registry;
-use crate::shortcuts::{
-    ShortcutAction, assign_binding_resolving_conflicts, format_binding, matches_binding,
-    matches_key_only,
-};
-use crate::stage::{rebuild_stage, sync_popout_window};
-use crate::state::{
-    BreakoutTimerEntry, LayoutMode, UiMsg, format_breakout_countdown,
-    hot_switch_audio_devices_selective, hot_switch_camera_device,
-};
-use crate::theme::{
-    DockStyle, StatusKind, apply_appearance, set_dock_btn_state, set_header_status,
-    set_self_pip_speaking,
-};
-use crate::ui_helpers::{
-    DEPARTED_RECIPIENT_SENTINEL, attach_moderator_menu, dispatch_notification,
-    format_compact_protocol_badge, format_participant_status_label, sync_chat_recipient_dropdown,
-};
-use conflux_core::{ConferenceEvent, ConferenceState, CreateBreakoutRoomsRequest};
-use conflux_media::{
-    AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor, NotificationSound,
-    VideoPipeline, VideoSource, WebRtcAudioPlayer, WebRtcMicSender, WebRtcVideoDecoderTile,
-    WebRtcVideoSender, play_sound_cue, play_test_chime, request_wayland_screencast,
-};
-use gtk4::gdk;
-use gtk4::gio;
-use gtk4::glib;
+use crate::session_machine::{Page, SessionEffect, SessionInput};
+use crate::state::UiMsg;
+use crate::theme::{DockStyle, set_dock_btn_state};
+use crate::ui_helpers::sync_chat_recipient_dropdown;
+use conflux_core::{ConferenceEvent, ConferenceState};
 use gtk4::prelude::*;
-use gtk4::{Box as GtkBox, Button, CheckButton, EventControllerKey, Label, Orientation};
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use tracing::{error, info};
@@ -70,8 +34,6 @@ pub(crate) fn handle_switch_to_breakout_room(
         return;
     }
     let active_backend_for_loop = Arc::clone(&ctx.active_backend);
-    let active_polls_for_loop = Arc::clone(&ctx.active_polls);
-    let active_slide_for_loop = Rc::clone(&ctx.active_slide_for_draw);
     let app_for_quit = ctx.app.clone();
     let breakout_banner_for_loop = ctx.meeting.breakout_active_banner.clone();
     let breakout_gen_for_loop = Arc::clone(&ctx.breakout_gen);
@@ -91,7 +53,6 @@ pub(crate) fn handle_switch_to_breakout_room(
     let prejoin_mic_bar_for_loop = ctx.prejoin.prejoin_mic_bar.clone();
     let prejoin_mic_test_for_loop = ctx.prejoin.prejoin_mic_test_btn.clone();
     let raise_hand_for_loop = ctx.meeting.raise_hand_btn.clone();
-    let raised_state_for_loop = Rc::clone(&ctx.raised_state);
     let rt_for_media = Arc::clone(&ctx.rt);
     let session_gen_for_loop = Arc::clone(&ctx.session_gen);
     let show_sidebar_for_loop = ctx.header.show_sidebar_check.clone();
@@ -104,9 +65,15 @@ pub(crate) fn handle_switch_to_breakout_room(
     let tx_for_media = ctx.ui_tx.clone();
     let wb_draw_bar_for_loop = ctx.meeting.whiteboard_draw_bar.clone();
     let wb_draw_toggle_for_loop = ctx.meeting.wb_draw_toggle_btn.clone();
+    let webrtc_start_gen_for_loop = Arc::clone(&ctx.webrtc_start_gen);
     let window_for_loop = ctx.window.clone();
 
     if stack.visible_child_name().as_deref() != Some("meeting") {
+        return;
+    }
+    ctx.session_sm.borrow_mut().sync_page(Page::Meeting);
+    let br_effects = ctx.drive_session(SessionInput::BreakoutSwitchStarted);
+    if br_effects.contains(&SessionEffect::RejectStaleBreakout) {
         return;
     }
     let safe_url = redact_url_secrets(&join_url);
@@ -127,11 +94,21 @@ pub(crate) fn handle_switch_to_breakout_room(
             true,
         );
     }
-    // Snapshot live mute, camera, call timer, and breakout countdown timers
-    // BEFORE `teardown_media` so switching to a breakout room never silently
-    // unmutes, loses an active webcam, resets the call timer, or freezes
-    // breakout countdowns!
-    let (preserve_muted, preserve_cam, preserve_since, preserve_timers) = {
+    // Snapshot live mute, camera, call timer, breakout room list/plan/names, and countdown
+    // timers BEFORE `teardown_media` (which calls `reset_active_meeting()`) so switching to a
+    // breakout room never silently unmutes, loses an active webcam, resets the call timer, or
+    // wipes main-room breakout sidebar state!
+    let (
+        preserve_muted,
+        preserve_cam,
+        preserve_since,
+        preserve_timers,
+        preserve_rooms,
+        preserve_plan,
+        preserve_room_names,
+        preserve_br_name,
+        preserve_br_deadline,
+    ) = {
         let mut m = media.borrow_mut();
         let muted = m
             .webrtc_mic
@@ -140,7 +117,22 @@ pub(crate) fn handle_switch_to_breakout_room(
         let cam = m.webrtc_video_tx.is_some() || m.prejoin_cam_wanted;
         let since = m.connected_since;
         let timers = std::mem::take(&mut m.breakout_timers);
-        (muted, cam, since, timers)
+        let rooms = std::mem::take(&mut m.active_breakout_rooms);
+        let plan = std::mem::take(&mut m.breakout_plan);
+        let room_names = std::mem::take(&mut m.breakout_room_names);
+        let br_name = m.breakout_active_name.take();
+        let br_deadline = m.breakout_active_deadline.take();
+        (
+            muted,
+            cam,
+            since,
+            timers,
+            rooms,
+            plan,
+            room_names,
+            br_name,
+            br_deadline,
+        )
     };
     breakout_label_for_loop.set_text(&room_name);
     breakout_banner_for_loop.set_visible(true);
@@ -152,12 +144,17 @@ pub(crate) fn handle_switch_to_breakout_room(
         m.prejoin_cam_wanted = preserve_cam;
         m.connected_since = preserve_since;
         m.breakout_timers = preserve_timers;
+        m.active_breakout_rooms = preserve_rooms;
+        m.breakout_plan = preserve_plan;
+        m.breakout_room_names = preserve_room_names;
+        m.breakout_active_name = preserve_br_name;
+        m.breakout_active_deadline = preserve_br_deadline;
     }
+    ctx.sync_session_machine_media();
     prejoin_mic_test_for_loop.set_label(&tr("prejoin.mic_test"));
     prejoin_mic_bar_for_loop.set_fraction(0.0);
     test_mic_for_loop.set_label(&tr("settings.test_mic"));
     mic_bar_for_loop.set_fraction(0.0);
-    *active_slide_for_loop.borrow_mut() = None;
     wb_draw_toggle_for_loop.set_active(false);
     wb_draw_bar_for_loop.set_visible(false);
     popout_check_for_loop.set_active(false);
@@ -171,7 +168,6 @@ pub(crate) fn handle_switch_to_breakout_room(
         &[],
         false,
     );
-    *raised_state_for_loop.borrow_mut() = false;
     set_dock_btn_state(
         &raise_hand_for_loop,
         "conflux-hand-symbolic",
@@ -208,12 +204,21 @@ pub(crate) fn handle_switch_to_breakout_room(
     let active_slot = Arc::clone(&active_backend_for_loop);
     let parked_slot = Arc::clone(&parked_main_for_loop);
     let br_task_slot = Arc::clone(&breakout_task_for_loop);
-    let br_polls_slot = Arc::clone(&active_polls_for_loop);
     let in_br_flag = Arc::clone(&in_breakout_for_loop);
     let expected_br_gen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
     let br_gen_ref = Arc::clone(&session_gen_for_loop);
     let my_br_op_gen = breakout_gen_for_loop.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let br_op_gen_ref = Arc::clone(&breakout_gen_for_loop);
+    let switch_effects = ctx.drive_session(SessionInput::BreakoutSwitchCommit {
+        session_gen: expected_br_gen,
+        breakout_gen: my_br_op_gen,
+    });
+    for fx in &switch_effects {
+        if let SessionEffect::StartWebRtcMedia { start_gen } = fx {
+            webrtc_start_gen_for_loop.store(*start_gen, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    ctx.sync_session_machine_media();
     let tx_br = tx_for_media.clone();
     let display_name = {
         let raw = name_entry_for_media.text().trim().to_string();
@@ -256,8 +261,8 @@ pub(crate) fn handle_switch_to_breakout_room(
     }
     // Park the main room backend (or take a previous breakout to leave outside locks)
     let prev_br_to_leave = {
-        let mut parked = parked_slot.lock().await;
-        let mut active_g = active_slot.lock().await;
+        let mut parked = parked_slot.write().await;
+        let mut active_g = active_slot.write().await;
         if !can_commit_breakout_transition(
             &br_gen_ref,
             expected_br_gen,
@@ -458,14 +463,13 @@ pub(crate) fn handle_switch_to_breakout_room(
                 return;
             }
             let stale_br = {
-                let mut active_g = active_slot.lock().await;
+                let mut active_g = active_slot.write().await;
                 if can_commit_breakout_transition(
                     &br_gen_ref,
                     expected_br_gen,
                     &br_op_gen_ref,
                     my_br_op_gen,
                 ) {
-                    *br_polls_slot.lock().await = br_backend.polls();
                     *active_g = Some(br_backend);
                     None
                 } else {
@@ -509,9 +513,6 @@ pub(crate) fn handle_switch_to_breakout_room(
 
 pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
     let active_backend_for_loop = Arc::clone(&ctx.active_backend);
-    let active_breakouts_for_loop = Arc::clone(&ctx.active_breakouts);
-    let active_polls_for_loop = Arc::clone(&ctx.active_polls);
-    let active_slide_for_loop = Rc::clone(&ctx.active_slide_for_draw);
     let app_for_quit = ctx.app.clone();
     let breakout_banner_for_loop = ctx.meeting.breakout_active_banner.clone();
     let breakout_gen_for_loop = Arc::clone(&ctx.breakout_gen);
@@ -529,7 +530,6 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
     let prejoin_mic_bar_for_loop = ctx.prejoin.prejoin_mic_bar.clone();
     let prejoin_mic_test_for_loop = ctx.prejoin.prejoin_mic_test_btn.clone();
     let raise_hand_for_loop = ctx.meeting.raise_hand_btn.clone();
-    let raised_state_for_loop = Rc::clone(&ctx.raised_state);
     let rt_for_media = Arc::clone(&ctx.rt);
     let session_gen_for_loop = Arc::clone(&ctx.session_gen);
     let show_sidebar_for_loop = ctx.header.show_sidebar_check.clone();
@@ -554,13 +554,26 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
     if !in_breakout_for_loop.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
+    ctx.session_sm.borrow_mut().sync_page(Page::Meeting);
+    let ret_effects = ctx.drive_session(SessionInput::ReturnToMainStarted);
+    if ret_effects.contains(&SessionEffect::RejectStaleBreakout) {
+        return;
+    }
     {
         let conf_url = crate::app::background_rules::current_conference_url(ctx);
         let _ =
             crate::app::background_rules::apply_for_context(ctx, conf_url.as_deref(), None, true);
     }
     info!("Returning from breakout room to main room");
-    let (preserve_muted, preserve_cam, preserve_since, preserve_timers) = {
+    let (
+        preserve_muted,
+        preserve_cam,
+        preserve_since,
+        preserve_timers,
+        preserve_rooms,
+        preserve_plan,
+        preserve_room_names,
+    ) = {
         let mut m = media.borrow_mut();
         let muted = m
             .webrtc_mic
@@ -569,12 +582,15 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
         let cam = m.webrtc_video_tx.is_some() || m.prejoin_cam_wanted;
         let since = m.connected_since;
         let timers = std::mem::take(&mut m.breakout_timers);
-        (muted, cam, since, timers)
+        let rooms = std::mem::take(&mut m.active_breakout_rooms);
+        let plan = std::mem::take(&mut m.breakout_plan);
+        let room_names = std::mem::take(&mut m.breakout_room_names);
+        (muted, cam, since, timers, rooms, plan, room_names)
     };
     ctx.teardown_media();
     // Keep `webrtc_media_started = true`, restore live mute + camera state (`C2`),
-    // preserve `connected_since` and `breakout_timers` so the call timer and
-    // sidebar breakout countdowns keep running, and re-acquire screen-sleep
+    // preserve `connected_since`, `breakout_timers`, and main-room breakout sidebar state so the
+    // call timer and sidebar breakout countdowns/lists keep running, and re-acquire screen-sleep
     // inhibition since we are still in the call.
     {
         let mut m = media.borrow_mut();
@@ -584,13 +600,15 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
         m.prejoin_cam_wanted = preserve_cam;
         m.connected_since = Some(preserve_since.unwrap_or_else(std::time::Instant::now));
         m.breakout_timers = preserve_timers;
+        m.active_breakout_rooms = preserve_rooms;
+        m.breakout_plan = preserve_plan;
+        m.breakout_room_names = preserve_room_names;
         m.breakout_active_deadline = None;
     }
     prejoin_mic_test_for_loop.set_label(&tr("prejoin.mic_test"));
     prejoin_mic_bar_for_loop.set_fraction(0.0);
     test_mic_for_loop.set_label(&tr("settings.test_mic"));
     mic_bar_for_loop.set_fraction(0.0);
-    *active_slide_for_loop.borrow_mut() = None;
     wb_draw_toggle_for_loop.set_active(false);
     wb_draw_bar_for_loop.set_visible(false);
     popout_check_for_loop.set_active(false);
@@ -604,7 +622,6 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
         &[],
         false,
     );
-    *raised_state_for_loop.borrow_mut() = false;
     set_dock_btn_state(
         &raise_hand_for_loop,
         "conflux-hand-symbolic",
@@ -640,14 +657,27 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
     let active_slot = Arc::clone(&active_backend_for_loop);
     let parked_slot = Arc::clone(&parked_main_for_loop);
     let br_task_slot = Arc::clone(&breakout_task_for_loop);
-    let br_ctrl_slot = Arc::clone(&active_breakouts_for_loop);
-    let ret_polls_slot = Arc::clone(&active_polls_for_loop);
+    let in_br_flag = Arc::clone(&in_breakout_for_loop);
     let expected_ret_gen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
     let ret_gen_ref = Arc::clone(&session_gen_for_loop);
     let my_ret_op_gen = breakout_gen_for_loop.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let ret_op_gen_ref = Arc::clone(&breakout_gen_for_loop);
     let ret_ws_gen_ref = Arc::clone(&webrtc_start_gen_for_loop);
-    let my_ret_ws_gen = ret_ws_gen_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let commit_effects = ctx.drive_session(SessionInput::ReturnToMainCommit {
+        session_gen: expected_ret_gen,
+        breakout_gen: my_ret_op_gen,
+    });
+    let my_ret_ws_gen = commit_effects
+        .iter()
+        .find_map(|fx| match fx {
+            SessionEffect::StartWebRtcMedia { start_gen } => {
+                ret_ws_gen_ref.store(*start_gen, std::sync::atomic::Ordering::SeqCst);
+                Some(*start_gen)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| ret_ws_gen_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
+    ctx.sync_session_machine_media();
     let saved_main_self_id = ctx.main_room_self_participant_id.borrow().clone();
     let tx_ret = tx_for_media.clone();
     rt_for_media.spawn(async move {
@@ -677,8 +707,8 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
     // Return before the switch task parked `main_backend` reclaims `main_backend` instead of
     // calling `leave()` on it!
     let (br_to_leave, parked_main) = {
-        let mut parked_g = parked_slot.lock().await;
-        let mut active_g = active_slot.lock().await;
+        let mut parked_g = parked_slot.write().await;
+        let mut active_g = active_slot.write().await;
         if !can_commit_breakout_transition(
             &ret_gen_ref,
             expected_ret_gen,
@@ -703,10 +733,18 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
             &ret_op_gen_ref,
             my_ret_op_gen,
         ) {
-            repark_or_leave(&parked_slot, &ret_gen_ref, expected_ret_gen, main_backend).await;
+            repark_or_recover_main_backend(
+                &active_slot,
+                &parked_slot,
+                &in_br_flag,
+                (&ret_gen_ref, expected_ret_gen),
+                &ret_ws_gen_ref,
+                &tx_ret,
+                main_backend,
+            )
+            .await;
             return;
         }
-        *ret_polls_slot.lock().await = main_backend.polls();
         let main_caps = main_backend.capabilities();
         let _ = tx_ret
             .send(UiMsg::BreakoutScoped {
@@ -733,7 +771,16 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
                 &ret_op_gen_ref,
                 my_ret_op_gen,
             ) {
-                repark_or_leave(&parked_slot, &ret_gen_ref, expected_ret_gen, main_backend).await;
+                repark_or_recover_main_backend(
+                    &active_slot,
+                    &parked_slot,
+                    &in_br_flag,
+                    (&ret_gen_ref, expected_ret_gen),
+                    &ret_ws_gen_ref,
+                    &tx_ret,
+                    main_backend,
+                )
+                .await;
                 return;
             }
             let _ = tx_ret
@@ -755,7 +802,16 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
                 &ret_op_gen_ref,
                 my_ret_op_gen,
             ) {
-                repark_or_leave(&parked_slot, &ret_gen_ref, expected_ret_gen, main_backend).await;
+                repark_or_recover_main_backend(
+                    &active_slot,
+                    &parked_slot,
+                    &in_br_flag,
+                    (&ret_gen_ref, expected_ret_gen),
+                    &ret_ws_gen_ref,
+                    &tx_ret,
+                    main_backend,
+                )
+                .await;
                 return;
             }
             let _ = tx_ret
@@ -787,18 +843,17 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
                 media_res = main_backend.start_webrtc_media().await;
             }
         }
-        // Commit main_backend inside `active_slot.lock()` BEFORE awaiting `tx_ret.send(...).await`
+        // Commit main_backend inside `active_slot.write()` BEFORE awaiting `tx_ret.send(...).await`
         // so a concurrent Leave or breakout switch can never leave `main_backend` overwriting the
         // newer transition or orphaned without `leave()`.
         let stale_main = {
-            let mut active_g = active_slot.lock().await;
+            let mut active_g = active_slot.write().await;
             if can_commit_breakout_transition(
                 &ret_gen_ref,
                 expected_ret_gen,
                 &ret_op_gen_ref,
                 my_ret_op_gen,
             ) {
-                *ret_polls_slot.lock().await = main_backend.polls();
                 *active_g = Some(main_backend);
                 None
             } else {
@@ -811,7 +866,16 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
                     .cmd_tx
                     .try_send(conflux_core::WebRtcMediaCommand::Close);
             }
-            repark_or_leave(&parked_slot, &ret_gen_ref, expected_ret_gen, stale_b).await;
+            repark_or_recover_main_backend(
+                &active_slot,
+                &parked_slot,
+                &in_br_flag,
+                (&ret_gen_ref, expected_ret_gen),
+                &ret_ws_gen_ref,
+                &tx_ret,
+                stale_b,
+            )
+            .await;
             return;
         }
         match media_res {
@@ -841,9 +905,11 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
         expected_ret_gen,
         &ret_op_gen_ref,
         my_ret_op_gen,
-    ) && let Some(ctrl) = br_ctrl_slot.lock().await.clone()
+    ) && let Some(main_b) = active_slot.read().await.as_ref()
     {
-        let _ = ctrl.leave_room().await;
+        let _ = main_b
+            .send_command(conflux_core::MeetingCommand::LeaveBreakoutRoom)
+            .await;
     }
 });
 }

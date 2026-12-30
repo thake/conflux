@@ -14,8 +14,7 @@ use tracing::error;
 
 pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
     let active_backend = Arc::clone(&ctx.active_backend);
-    let active_breakouts = Arc::clone(&ctx.active_breakouts);
-    let active_polls = Arc::clone(&ctx.active_polls);
+    let parked_main_backend = Arc::clone(&ctx.parked_main_backend);
     let breakout_broadcast_btn = ctx.meeting.breakout_broadcast_btn.clone();
     let breakout_broadcast_entry = ctx.meeting.breakout_broadcast_entry.clone();
     let breakout_close_all_btn = ctx.meeting.breakout_close_all_btn.clone();
@@ -29,7 +28,6 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
     let chat_recipients = Rc::clone(&ctx.chat_recipients);
     let chat_send_btn = ctx.meeting.chat_send_btn.clone();
     let chat_view = ctx.meeting.chat_view.clone();
-    let current_poll_id = Rc::clone(&ctx.current_poll_id);
     let in_breakout_mode = Arc::clone(&ctx.in_breakout_mode);
     let media = Rc::clone(&ctx.media);
     let mod_mute_all_btn = ctx.meeting.mod_mute_all_btn.clone();
@@ -40,7 +38,6 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
     let poll_start_yn_btn = ctx.meeting.poll_start_yn_btn.clone();
     let polls_dock_btn = ctx.meeting.polls_dock_btn.clone();
     let raise_hand_btn = ctx.meeting.raise_hand_btn.clone();
-    let raised_state = Rc::clone(&ctx.raised_state);
     let rt = Arc::clone(&ctx.rt);
     let session_gen = Arc::clone(&ctx.session_gen);
     let show_sidebar_check = ctx.header.show_sidebar_check.clone();
@@ -51,20 +48,20 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
     let ui_tx = ctx.ui_tx.clone();
 
     // --- Button Handlers ---
-    // Wire Raise Hand dock button (capability-driven via MeetingBackend::set_raise_hand)
+    // Wire Raise Hand dock button (capability-driven via MeetingBackend::send_command)
     {
         let backend_slot = Arc::clone(&active_backend);
         let rt_c = Arc::clone(&rt);
         let tx_rh = ui_tx.clone();
         let sgen_rh = Arc::clone(&session_gen);
-        let raised_state = Rc::clone(&raised_state);
+        let media_rh = Rc::clone(&media);
         let btn_c = raise_hand_btn.clone();
         let self_hand_badge = ctx.meeting.local_preview_hand_badge.clone();
         raise_hand_btn.connect_clicked(move |_| {
             let next = {
-                let mut r = raised_state.borrow_mut();
-                *r = !*r;
-                *r
+                let mut m = media_rh.borrow_mut();
+                m.raised_state = !m.raised_state;
+                m.raised_state
             };
             self_hand_badge.set_visible(next);
             if next {
@@ -86,8 +83,10 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             let tx_rh = tx_rh.clone();
             let sgen = sgen_rh.load(std::sync::atomic::Ordering::SeqCst);
             rt_c.spawn(async move {
-                if let Some(backend) = backend_slot.lock().await.as_ref()
-                    && let Err(e) = backend.set_raise_hand(next).await
+                if let Some(backend) = backend_slot.read().await.as_ref()
+                    && let Err(e) = backend
+                        .send_command(conflux_core::MeetingCommand::SetRaiseHand(next))
+                        .await
                 {
                     error!(error = %e, "Failed to toggle raise hand");
                     let _ = tx_rh
@@ -187,16 +186,16 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                         .breakout_room_count_spin
                         .value_as_int()
                         .clamp(1, 24) as u32;
-                    let user_ids: Vec<String> = c
-                        .media
-                        .borrow()
-                        .roster_participants
-                        .iter()
-                        .map(|(id, _)| id.clone())
-                        .collect();
-                    c.breakout_plan
-                        .borrow_mut()
-                        .auto_assign_round_robin(&user_ids, room_count);
+                    {
+                        let mut m = c.media.borrow_mut();
+                        let user_ids: Vec<String> = m
+                            .roster_participants
+                            .iter()
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        m.breakout_plan
+                            .auto_assign_round_robin(&user_ids, room_count);
+                    }
                     super::breakout_assign::rebuild_breakout_assignment_panel(&c);
                 }
             });
@@ -207,20 +206,20 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             .breakout_clear_assign_btn
             .connect_clicked(move |_| {
                 if let Some(c) = ctx_clr.upgrade() {
-                    c.breakout_plan.borrow_mut().clear();
+                    c.media.borrow_mut().breakout_plan.clear();
                     super::breakout_assign::rebuild_breakout_assignment_panel(&c);
                 }
             });
     }
     {
-        let br_slot = Arc::clone(&active_breakouts);
+        let backend_slot = Arc::clone(&active_backend);
+        let parked_slot = Arc::clone(&parked_main_backend);
         let count_spin = breakout_room_count_spin.clone();
         let dur_spin = ctx.meeting.breakout_duration_spin.clone();
         let free_join_chk = ctx.meeting.breakout_free_join_check.clone();
         let can_dur = Rc::clone(&ctx.can_breakout_duration);
         let can_fj = Rc::clone(&ctx.can_breakout_free_join);
-        let names_br = Rc::clone(&ctx.breakout_room_names);
-        let plan_br = Rc::clone(&ctx.breakout_plan);
+        let media_br = Rc::clone(&media);
         let rt_c = Arc::clone(&rt);
         let tx_err = ui_tx.clone();
         let sgen_bc = Arc::clone(&session_gen);
@@ -232,8 +231,13 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             let room_count = count_spin.value_as_int().clamp(1, 24) as u32;
             let duration_minutes = dur_spin.value_as_int().clamp(0, 1440) as u32;
             let free_join = free_join_chk.is_active();
-            let draft_names = names_br.borrow().clone();
-            let assignments = plan_br.borrow().to_request_assignments(room_count);
+            let (draft_names, assignments) = {
+                let m = media_br.borrow();
+                (
+                    m.breakout_room_names.clone(),
+                    m.breakout_plan.to_request_assignments(room_count),
+                )
+            };
             let req = super::breakout_templates::build_create_breakout_request(
                 room_count,
                 &draft_names,
@@ -243,13 +247,18 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                 can_fj.get(),
                 assignments,
             );
-            let br_slot = Arc::clone(&br_slot);
+            let backend_slot = Arc::clone(&backend_slot);
+            let parked_slot = Arc::clone(&parked_slot);
             let tx_err = tx_err.clone();
             let sgen = sgen_bc.load(std::sync::atomic::Ordering::SeqCst);
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
             rt_c.spawn(async move {
-                if let Some(ctrl) = br_slot.lock().await.clone()
-                    && let Err(e) = ctrl.create_rooms(req).await
+                if let Some(Err(e)) = super::context::dispatch_main_room_breakout_command(
+                    &backend_slot,
+                    &parked_slot,
+                    conflux_core::MeetingCommand::CreateBreakoutRooms(req),
+                )
+                .await
                 {
                     error!(error = %e, "Failed to create breakout rooms");
                     let _ = tx_err
@@ -273,7 +282,8 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         });
     }
     {
-        let br_slot = Arc::clone(&active_breakouts);
+        let backend_slot = Arc::clone(&active_backend);
+        let parked_slot = Arc::clone(&parked_main_backend);
         let rt_c = Arc::clone(&rt);
         let tx_err = ui_tx.clone();
         let sgen_ex = Arc::clone(&session_gen);
@@ -282,14 +292,21 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             btn.set_sensitive(false);
             let btn_w = btn.downgrade();
             let ctx_w = ctx_ex.clone();
-            let br_slot = Arc::clone(&br_slot);
+            let backend_slot = Arc::clone(&backend_slot);
+            let parked_slot = Arc::clone(&parked_slot);
             let tx_err = tx_err.clone();
             let sgen = sgen_ex.load(std::sync::atomic::Ordering::SeqCst);
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
             rt_c.spawn(async move {
                 let mut ok = false;
-                if let Some(ctrl) = br_slot.lock().await.clone() {
-                    match ctrl.extend_rooms(5).await {
+                if let Some(res) = super::context::dispatch_main_room_breakout_command(
+                    &backend_slot,
+                    &parked_slot,
+                    conflux_core::MeetingCommand::ExtendBreakoutDuration { minutes: 5 },
+                )
+                .await
+                {
+                    match res {
                         Ok(()) => ok = true,
                         Err(e) => {
                             error!(error = %e, "Failed to extend breakout rooms");
@@ -323,20 +340,28 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         });
     }
     {
-        let br_slot = Arc::clone(&active_breakouts);
+        let backend_slot = Arc::clone(&active_backend);
+        let parked_slot = Arc::clone(&parked_main_backend);
         let rt_c = Arc::clone(&rt);
         let tx_err = ui_tx.clone();
         let sgen_cl = Arc::clone(&session_gen);
         breakout_close_all_btn.connect_clicked(move |btn| {
             btn.set_sensitive(false);
             let btn_w = btn.downgrade();
-            let br_slot = Arc::clone(&br_slot);
+            let backend_slot = Arc::clone(&backend_slot);
+            let parked_slot = Arc::clone(&parked_slot);
             let tx_err = tx_err.clone();
             let sgen = sgen_cl.load(std::sync::atomic::Ordering::SeqCst);
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
             rt_c.spawn(async move {
-                if let Some(ctrl) = br_slot.lock().await.clone() {
-                    let msg = match ctrl.close_all_rooms().await {
+                if let Some(res) = super::context::dispatch_main_room_breakout_command(
+                    &backend_slot,
+                    &parked_slot,
+                    conflux_core::MeetingCommand::CloseBreakoutRooms,
+                )
+                .await
+                {
+                    let msg = match res {
                         Ok(()) => UiMsg::ActionStatusToast(tr("breakouts.closed_toast")),
                         Err(e) => {
                             error!(error = %e, "Failed to close breakout rooms");
@@ -364,13 +389,13 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         });
     }
     {
-        let br_slot = Arc::clone(&active_breakouts);
+        let backend_slot = Arc::clone(&active_backend);
         let in_br = Arc::clone(&in_breakout_mode);
         let tx_ret = ui_tx.clone();
         let sgen_lv = Arc::clone(&session_gen);
         let rt_c = Arc::clone(&rt);
         breakout_leave_btn.connect_clicked(move |_| {
-            let br_slot = Arc::clone(&br_slot);
+            let backend_slot = Arc::clone(&backend_slot);
             let in_br = Arc::clone(&in_br);
             let tx_ret = tx_ret.clone();
             let sgen = sgen_lv.load(std::sync::atomic::Ordering::SeqCst);
@@ -382,8 +407,10 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                             msg: Box::new(UiMsg::ReturnToMainRoom),
                         })
                         .await;
-                } else if let Some(ctrl) = br_slot.lock().await.clone()
-                    && let Err(e) = ctrl.leave_room().await
+                } else if let Some(backend) = backend_slot.read().await.as_ref()
+                    && let Err(e) = backend
+                        .send_command(conflux_core::MeetingCommand::LeaveBreakoutRoom)
+                        .await
                 {
                     error!(error = %e, "Failed to leave breakout room");
                     let _ = tx_ret
@@ -400,7 +427,8 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         });
     }
     {
-        let br_slot = Arc::clone(&active_breakouts);
+        let backend_slot = Arc::clone(&active_backend);
+        let parked_slot = Arc::clone(&parked_main_backend);
         let entry = breakout_broadcast_entry.clone();
         let tx_bc = ui_tx.clone();
         let sgen_bd = Arc::clone(&session_gen);
@@ -411,12 +439,19 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                 return;
             }
             entry.set_text("");
-            let br_slot = Arc::clone(&br_slot);
+            let backend_slot = Arc::clone(&backend_slot);
+            let parked_slot = Arc::clone(&parked_slot);
             let tx_bc = tx_bc.clone();
             let sgen = sgen_bd.load(std::sync::atomic::Ordering::SeqCst);
             rt_c.spawn(async move {
-                if let Some(ctrl) = br_slot.lock().await.clone() {
-                    let ui_msg = match ctrl.send_broadcast_message(&msg).await {
+                if let Some(res) = super::context::dispatch_main_room_breakout_command(
+                    &backend_slot,
+                    &parked_slot,
+                    conflux_core::MeetingCommand::BroadcastBreakoutMessage { text: msg.clone() },
+                )
+                .await
+                {
+                    let ui_msg = match res {
                         Ok(()) => UiMsg::ActionStatusToast(tr("breakouts.broadcast_sent")),
                         Err(e) => {
                             error!(error = %e, "Failed to broadcast to breakouts");
@@ -500,7 +535,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         });
     }
     {
-        let polls_slot = Arc::clone(&active_polls);
+        let backend_slot = Arc::clone(&active_backend);
         let entry = poll_question_entry.clone();
         let ctx_pc = Rc::downgrade(ctx);
         let tx_pc = ui_tx.clone();
@@ -532,7 +567,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             } else {
                 vec![tr("polls.yes"), tr("polls.no")]
             };
-            let polls_slot = Arc::clone(&polls_slot);
+            let backend_slot = Arc::clone(&backend_slot);
             let tx_pc = tx_pc.clone();
             let sgen = sgen_pc.load(std::sync::atomic::Ordering::SeqCst);
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
@@ -544,8 +579,13 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                 }
             });
             rt_c.spawn(async move {
-                if let Some(ctrl) = polls_slot.lock().await.clone()
-                    && let Err(e) = ctrl.create_poll(&question, options.clone()).await
+                if let Some(backend) = backend_slot.read().await.as_ref()
+                    && let Err(e) = backend
+                        .send_command(conflux_core::MeetingCommand::CreatePoll {
+                            question: question.clone(),
+                            options: options.clone(),
+                        })
+                        .await
                 {
                     error!(error = %e, "Failed to start poll");
                     let _ = tx_pc
@@ -568,21 +608,25 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         });
     }
     {
-        let polls_slot = Arc::clone(&active_polls);
-        let poll_id_ref = Rc::clone(&current_poll_id);
+        let backend_slot = Arc::clone(&active_backend);
+        let media_pp = Rc::clone(&media);
         let tx_pp = ui_tx.clone();
         let sgen_pp = Arc::clone(&session_gen);
         let rt_c = Arc::clone(&rt);
         poll_publish_btn.connect_clicked(move |_| {
-            let Some(pid) = poll_id_ref.borrow().clone() else {
+            let Some(pid) = media_pp.borrow().current_poll_id.clone() else {
                 return;
             };
-            let polls_slot = Arc::clone(&polls_slot);
+            let backend_slot = Arc::clone(&backend_slot);
             let tx_pp = tx_pp.clone();
             let sgen = sgen_pp.load(std::sync::atomic::Ordering::SeqCst);
             rt_c.spawn(async move {
-                if let Some(ctrl) = polls_slot.lock().await.clone()
-                    && let Err(e) = ctrl.publish_results(&pid).await
+                if let Some(backend) = backend_slot.read().await.as_ref()
+                    && let Err(e) = backend
+                        .send_command(conflux_core::MeetingCommand::PublishPollResults {
+                            poll_id: pid,
+                        })
+                        .await
                 {
                     error!(error = %e, "Failed to publish poll results");
                     let _ = tx_pp
@@ -598,17 +642,19 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         });
     }
     {
-        let polls_slot = Arc::clone(&active_polls);
+        let backend_slot = Arc::clone(&active_backend);
         let tx_px = ui_tx.clone();
         let sgen_px = Arc::clone(&session_gen);
         let rt_c = Arc::clone(&rt);
         poll_cancel_btn.connect_clicked(move |_| {
-            let polls_slot = Arc::clone(&polls_slot);
+            let backend_slot = Arc::clone(&backend_slot);
             let tx_px = tx_px.clone();
             let sgen = sgen_px.load(std::sync::atomic::Ordering::SeqCst);
             rt_c.spawn(async move {
-                if let Some(ctrl) = polls_slot.lock().await.clone()
-                    && let Err(e) = ctrl.cancel_poll().await
+                if let Some(backend) = backend_slot.read().await.as_ref()
+                    && let Err(e) = backend
+                        .send_command(conflux_core::MeetingCommand::CancelPoll)
+                        .await
                 {
                     error!(error = %e, "Failed to end poll");
                     let _ = tx_px
@@ -700,13 +746,16 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             let tx_chat = tx_for_chat.clone();
             let sgen = sgen_chat.load(std::sync::atomic::Ordering::SeqCst);
             rt_chat.spawn(async move {
-                if let Some(backend) = backend_slot.lock().await.as_ref() {
-                    let res = if let Some(ref rec_id) = selected_recipient_id {
-                        backend.send_private_chat(rec_id, &text).await
+                if let Some(backend) = backend_slot.read().await.as_ref() {
+                    let cmd = if let Some(recipient_id) = selected_recipient_id {
+                        conflux_core::MeetingCommand::SendPrivateChat {
+                            recipient_id,
+                            text: text.clone(),
+                        }
                     } else {
-                        backend.send_chat(&text).await
+                        conflux_core::MeetingCommand::SendChat { text: text.clone() }
                     };
-                    if let Err(e) = res {
+                    if let Err(e) = backend.send_command(cmd).await {
                         error!(error = %e, "Failed to send chat via backend");
                         let _ = tx_chat
                             .send(UiMsg::SessionScoped {
@@ -738,7 +787,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                 let tx_m = tx_m.clone();
                 let sgen = sgen_m.load(std::sync::atomic::Ordering::SeqCst);
                 rt_m.spawn(async move {
-                    if let Some(backend) = b.lock().await.as_ref() {
+                    if let Some(backend) = b.read().await.as_ref() {
                         let res = backend
                             .send_command(conflux_core::MeetingCommand::MuteAll {
                                 except_presenters: true,

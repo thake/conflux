@@ -116,9 +116,13 @@ async fn cms_media_rebuild_emits_audio_and_video_ended_and_drops_cleanly() {
         .expect("second CMS bridge");
 
     // Drop backend WITHOUT calling `leave()` to verify `CmsActivePeer::Drop` + `CmsBackend::Drop`.
+    let bridge2_cmd_tx = _bridge2.cmd_tx.clone();
     drop(bridge);
+    drop(_bridge2);
     drop(backend);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(3), bridge2_cmd_tx.closed())
+        .await
+        .expect("CmsBackend::Drop must terminate bridge2 control task and close cmd_tx");
     drop(server);
 
     assert!(
@@ -163,8 +167,10 @@ async fn bbb_v3_sfu_immediate_leave_and_drop_orphan_zero_tasks_or_ws() {
             .await
             .expect("start_webrtc_media")
             .expect("SFU bridge");
+        let cmd_tx = bridge.cmd_tx.clone();
 
         // Activate webcam + screenshare to spawn `cam_announce_task`, `screen_watch_task`, etc.
+        let offers_before = server.received_offers().await.len();
         let _ = bridge
             .cmd_tx
             .send(WebRtcMediaCommand::SetCameraActive {
@@ -182,7 +188,13 @@ async fn bbb_v3_sfu_immediate_leave_and_drop_orphan_zero_tasks_or_ws() {
                 has_audio: false,
             })
             .await;
-        tokio::time::sleep(Duration::from_millis(180)).await;
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while server.received_offers().await.len() < offers_before + 2 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("camera + screenshare SFU tasks must submit offers before leave/drop");
 
         if mode == "immediate_leave" {
             // Race `leave()` immediately without sending `WebRtcMediaCommand::Close` first!
@@ -195,8 +207,10 @@ async fn bbb_v3_sfu_immediate_leave_and_drop_orphan_zero_tasks_or_ws() {
             drop(bridge);
         }
 
-        // Wait briefly for aborted tasks to unwind and verify no leaked receiver keeps channels open.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Verify aborted tasks unwind and close `cmd_tx` deterministically.
+        tokio::time::timeout(Duration::from_secs(3), cmd_tx.closed())
+            .await
+            .expect("BBB 3.0 SFU abort/leave must close cmd_tx without orphaned tasks");
         server.shutdown();
     }
 }

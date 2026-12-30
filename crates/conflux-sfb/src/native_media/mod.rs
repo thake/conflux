@@ -226,7 +226,10 @@ impl SfbNativeMediaSession {
                     }
                     Ok(MeetingEvent::LocalAudioMuted(muted)) => {
                         let event_tx = {
-                            let mut st = sess_bg.state.lock().unwrap();
+                            let mut st = sess_bg.state.lock().unwrap_or_else(|e| {
+                                warn!("SfB native media state mutex was poisoned; recovering");
+                                e.into_inner()
+                            });
                             if muted {
                                 st.wanted_mic_muted = true;
                                 if let Some(ref mut srtp) = st.srtp_audio {
@@ -388,7 +391,10 @@ impl NativeMediaSession for SfbNativeMediaSession {
         let (tx, rx) = mpsc::channel(128);
         let my_gen = self.media_gen_atomic.fetch_add(1, Ordering::SeqCst) + 1;
         let (local_key_b64, local_vkey_b64) = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| {
+                warn!("SfB native media state mutex was poisoned during start; recovering");
+                e.into_inner()
+            });
             st.active = true;
             st.media_gen = my_gen;
             st.event_tx = Some(tx);
@@ -644,6 +650,62 @@ mod tests {
         assert_eq!(t.audio_stats_summary, "Audio: Idle");
 
         let rt = tokio::runtime::Handle::current();
+        session.teardown_media(&rt);
+        session.shutdown(&rt);
+    }
+
+    #[tokio::test]
+    async fn sfb_native_media_session_handles_poisoned_state_mutex_without_panicking() {
+        use super::{NativeMediaSession, SfbNativeMediaSession};
+        use conflux_media::{
+            AudioProcessingConfig, NativeMediaStartConfig, new_shared_audio_processing,
+            new_shared_background_effect,
+        };
+        use std::sync::Arc;
+        use tokio::sync::{RwLock, broadcast};
+
+        let client = Arc::new(RwLock::new(
+            crate::MeetingClient::new().expect("MeetingClient::new"),
+        ));
+        let (tx, rx) = broadcast::channel(16);
+        let session = SfbNativeMediaSession::new(client, rx);
+
+        // Poison the inner `state` mutex intentionally from another thread.
+        let state_arc = Arc::clone(&session.state);
+        let _ = std::thread::spawn(move || {
+            let _guard = state_arc.lock().unwrap();
+            panic!("intentional mutex poison for test");
+        })
+        .join();
+        assert!(session.state.is_poisoned(), "state mutex must be poisoned");
+
+        // Trigger LocalAudioMuted through the broadcast channel (line 229) and wait for
+        // `start()` (line 391) — neither may panic on a poisoned mutex.
+        let _ = tx.send(crate::MeetingEvent::LocalAudioMuted(true));
+        tokio::task::yield_now().await;
+
+        let rt = tokio::runtime::Handle::current();
+        let cfg = NativeMediaStartConfig {
+            mic_device: None,
+            speaker_device: None,
+            camera_device: None,
+            initial_mic_muted: false,
+            initial_speaker_muted: false,
+            initial_camera_wanted: false,
+            audio_dsp: new_shared_audio_processing(AudioProcessingConfig::default()),
+            background_effect: new_shared_background_effect(Default::default()),
+            can_audio: true,
+            can_video: true,
+            self_participant_id: None,
+            local_display_name: "Test User".into(),
+        };
+        let _rx = session.start(&rt, cfg);
+
+        // Also send LocalAudioMuted while active and verify telemetry/teardown stay panic-free.
+        let _ = tx.send(crate::MeetingEvent::LocalAudioMuted(true));
+        tokio::task::yield_now().await;
+
+        let _ = session.telemetry();
         session.teardown_media(&rt);
         session.shutdown(&rt);
     }

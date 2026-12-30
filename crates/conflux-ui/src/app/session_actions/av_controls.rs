@@ -1,50 +1,19 @@
 use super::*;
 
-#[allow(unused_variables)]
 pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
     let active_backend = Arc::clone(&ctx.active_backend);
-    let active_breakouts = Arc::clone(&ctx.active_breakouts);
-    let active_passphrase_mode = Rc::clone(&ctx.active_passphrase_mode);
-    let active_polls = Arc::clone(&ctx.active_polls);
-    let app = ctx.app.clone();
-    let breakout_event_task = Arc::clone(&ctx.breakout_event_task);
     let cam_btn = ctx.meeting.cam_btn.clone();
     let native_media_slot = Arc::clone(&ctx.native_media_ctrl);
-    let e2ee_entry = ctx.prejoin.e2ee_entry.clone();
-    let in_breakout_mode = Arc::clone(&ctx.in_breakout_mode);
-    let join_btn = ctx.prejoin.join_btn.clone();
-    let join_in_flight = Rc::clone(&ctx.join_in_flight);
-    let join_status = ctx.prejoin.join_status.clone();
     let local_preview_frame = ctx.meeting.local_preview_frame.clone();
     let local_preview_picture = ctx.meeting.local_preview_picture.clone();
-    let main_event_task = Arc::clone(&ctx.main_event_task);
     let media = Rc::clone(&ctx.media);
     let mic_btn = ctx.meeting.mic_btn.clone();
-    let mic_level_bar = ctx.settings.mic_level_bar.clone();
-    let name_entry = ctx.prejoin.name_entry.clone();
-    let parked_main_backend = Arc::clone(&ctx.parked_main_backend);
-    let pending_leave_task = Arc::clone(&ctx.pending_leave_task);
-    let prejoin_mic_bar = ctx.prejoin.prejoin_mic_bar.clone();
-    let prejoin_mic_test_btn = ctx.prejoin.prejoin_mic_test_btn.clone();
-    let presenter_dock_btn = ctx.meeting.presenter_dock_btn.clone();
-    let probe_btn = ctx.prejoin.probe_btn.clone();
-    let recent_box = ctx.prejoin.recent_box.clone();
-    let recent_btn = ctx.prejoin.recent_btn.clone();
-    let recent_popover = ctx.prejoin.recent_popover.clone();
     let rt = Arc::clone(&ctx.rt);
-    let save_room_dialog = &ctx.save_room;
-    let session_gen = Arc::clone(&ctx.session_gen);
-    let settings_window = ctx.settings.window.clone();
-    let share_btn = ctx.meeting.share_btn.clone();
     let speaker_btn = ctx.meeting.speaker_btn.clone();
-    let status_pill = ctx.header.status_pill.clone();
-    let test_mic_btn = ctx.settings.test_mic_btn.clone();
     let test_video_btn = ctx.settings.test_video_btn.clone();
     let test_video_preview = ctx.settings.test_video_preview.clone();
     let ui_tx = ctx.ui_tx.clone();
-    let url_entry = ctx.prejoin.url_entry.clone();
     let video_picture = ctx.meeting.video_picture.clone();
-    let window = ctx.window.clone();
 
     {
         let media = Rc::clone(&media);
@@ -147,7 +116,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
             }
             if native_mic.lock().ok().is_none_or(|g| g.is_none())
                 && active_backend_mic
-                    .try_lock()
+                    .try_read()
                     .ok()
                     .is_some_and(|g| g.is_some())
             {
@@ -409,7 +378,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
             }
             if native_cam.lock().ok().is_none_or(|g| g.is_none())
                 && active_backend_cam
-                    .try_lock()
+                    .try_read()
                     .ok()
                     .is_some_and(|g| g.is_some())
             {

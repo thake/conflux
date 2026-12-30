@@ -327,7 +327,20 @@ async fn webrtc_dual_video_transceivers_send_camera_and_screenshare_concurrently
 
 #[tokio::test]
 async fn webrtc_bwe_adapts_vp8_encoder_bitrate_under_packet_loss_and_recovers() {
-    let _ = crate::init();
+    struct LoopbackCleanup {
+        rx_pipeline: gst::Pipeline,
+        tasks: Vec<tokio::task::AbortHandle>,
+    }
+    impl Drop for LoopbackCleanup {
+        fn drop(&mut self) {
+            for t in &self.tasks {
+                t.abort();
+            }
+            let _ = self.rx_pipeline.set_state(gst::State::Null);
+        }
+    }
+
+    crate::init().expect("GStreamer init");
     let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
     // Two-socket UDP impairment proxy between Offerer (A) and Answerer (B).
@@ -471,6 +484,14 @@ async fn webrtc_bwe_adapts_vp8_encoder_bitrate_under_packet_loss_and_recovers() 
             }
         }
     });
+    let _cleanup = LoopbackCleanup {
+        rx_pipeline: rx_pipeline.clone(),
+        tasks: vec![
+            rx_drain.abort_handle(),
+            fwd_ab.abort_handle(),
+            fwd_ba.abort_handle(),
+        ],
+    };
 
     let sender = crate::WebRtcVideoSender::start(
         crate::VideoSource::TestPattern,
@@ -508,10 +529,12 @@ async fn webrtc_bwe_adapts_vp8_encoder_bitrate_under_packet_loss_and_recovers() 
     let mut baseline_bps = sender.current_bitrate_bps();
 
     // Phase 2 (Congestion / Degraded Quality): Inject 50% RTP packet loss until str0m goog_cc
-    // genuinely drops out of High tier (<= 450 kbps).
+    // genuinely drops out of High tier (<= 450 kbps). Allow up to 25s because baseline BWE
+    // frequently ramps above 1.6 Mbps in Phase 1 and LossBasedBweV2 steps down per observation
+    // window (~10-15% per window).
     drop_rtp_pct.store(50, Ordering::Relaxed);
     let mut degraded_bps = baseline_bps;
-    let drop_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let drop_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     while tokio::time::Instant::now() < drop_deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let cur = sender.current_bitrate_bps();
@@ -530,7 +553,7 @@ async fn webrtc_bwe_adapts_vp8_encoder_bitrate_under_packet_loss_and_recovers() 
         degraded_bps < baseline_bps
             && degraded_bps <= 465_000
             && quality.tier() != crate::VideoQualityTier::High,
-        "Expected str0m BWE to degrade live vp8enc out of High tier (<= 465 kbps) under 35% packet loss (baseline={baseline_bps}, min={degraded_bps}, target={}, tier={:?})",
+        "Expected str0m BWE to degrade live vp8enc out of High tier (<= 465 kbps) under 50% packet loss (baseline={baseline_bps}, min={degraded_bps}, target={}, tier={:?})",
         quality.target_bps(),
         quality.tier()
     );

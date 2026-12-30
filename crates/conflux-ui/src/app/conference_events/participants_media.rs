@@ -2,38 +2,21 @@ use super::*;
 
 pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
     let active_backend_for_loop = Arc::clone(&ctx.active_backend);
-    let app_for_quit = ctx.app.clone();
     let can_assign_pres_for_loop = Rc::clone(&ctx.can_assign_presenter);
     let can_moderate_for_loop = Rc::clone(&ctx.can_moderate);
     let chat_recipient_dd_for_loop = ctx.meeting.chat_recipient_dropdown.clone();
     let chat_recipients_for_loop = Rc::clone(&ctx.chat_recipients);
-    let layout_btn_for_loop = ctx.header.layout_btn.clone();
-    let local_preview_for_loop = ctx.meeting.local_preview_frame.clone();
     let media = Rc::clone(&ctx.media);
-    let mic_btn_for_media = ctx.meeting.mic_btn.clone();
     let name_entry_for_media = ctx.prejoin.name_entry.clone();
     let participants_list = ctx.meeting.participants_list.clone();
-    let people_dock_for_loop = ctx.meeting.people_dock_btn.clone();
-    let protocol_badge_for_loop = ctx.header.protocol_badge.clone();
-    let raise_hand_btn_for_loop = ctx.meeting.raise_hand_btn.clone();
-    let raised_state_for_loop = Rc::clone(&ctx.raised_state);
     let rt_for_media = Arc::clone(&ctx.rt);
     let session_gen_for_loop = Arc::clone(&ctx.session_gen);
-    let show_sidebar_for_loop = ctx.header.show_sidebar_check.clone();
-    let sidebar_dock_for_loop = ctx.meeting.sidebar_dock_btn.clone();
-    let sidebar_for_loop = ctx.meeting.sidebar.clone();
     let sidebar_stack_for_loop = ctx.meeting.sidebar_stack.clone();
-    let sidebar_title_for_loop = ctx.meeting.sidebar_title.clone();
     let stack = ctx.stack.clone();
-    let stage_container = ctx.meeting.stage_container.clone();
-    let status_badge = ctx.header.status_badge.clone();
-    let status_dot = ctx.header.status_dot.clone();
     let status_pill = ctx.header.status_pill.clone();
     let tx_for_media = ctx.ui_tx.clone();
-    let video_picture = ctx.meeting.video_picture.clone();
     let webrtc_start_gen_for_loop = Arc::clone(&ctx.webrtc_start_gen);
     let webrtc_start_task_for_loop = Arc::clone(&ctx.webrtc_start_task);
-    let window_for_loop = ctx.window.clone();
     match ev {
         ConferenceEvent::SelfParticipantId(sid) => {
             if !ctx
@@ -125,11 +108,11 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     true,
                 );
                 rebuild_stage(
-                    &stage_container,
-                    &video_picture,
-                    &local_preview_for_loop,
+                    &ctx.meeting.stage_container,
+                    &ctx.meeting.video_picture,
+                    &ctx.meeting.local_preview_frame,
                     &media,
-                    &layout_btn_for_loop,
+                    &ctx.header.layout_btn,
                 );
             }
         }
@@ -191,13 +174,15 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     m.roster_participants
                         .push((p.id.clone(), p.display_name.clone()));
                 }
+                if is_self && p.hand_raised {
+                    m.raised_state = true;
+                }
                 (is_self, m.participant_meta.len(), m.unread_chat_count)
             };
             if is_self && p.hand_raised {
-                *raised_state_for_loop.borrow_mut() = true;
                 ctx.meeting.local_preview_hand_badge.set_visible(true);
                 set_dock_btn_state(
-                    &raise_hand_btn_for_loop,
+                    &ctx.meeting.raise_hand_btn,
                     "conflux-hand-symbolic",
                     &tr("dock.lower_hand"),
                     DockStyle::Active,
@@ -219,8 +204,8 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 let notice = format!("{} is waiting in the lobby", p.display_name);
                 ctx.show_toast(&notice, 6);
                 dispatch_notification(
-                    &app_for_quit,
-                    &window_for_loop,
+                    &ctx.app,
+                    &ctx.window,
                     &media,
                     NotificationSound::LobbyAdmitted,
                     "conflux-lobby",
@@ -229,8 +214,8 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 );
             } else if settled && !is_self && !p.in_lobby {
                 dispatch_notification(
-                    &app_for_quit,
-                    &window_for_loop,
+                    &ctx.app,
+                    &ctx.window,
                     &media,
                     NotificationSound::ParticipantJoined,
                     "conflux-participant",
@@ -275,23 +260,23 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "chat".into());
             sync_drawer_ui(
-                &sidebar_for_loop,
+                &ctx.meeting.sidebar,
                 &sidebar_stack_for_loop,
-                &sidebar_title_for_loop,
-                &sidebar_dock_for_loop,
-                &people_dock_for_loop,
-                show_sidebar_for_loop.is_active(),
+                &ctx.meeting.sidebar_title,
+                &ctx.meeting.sidebar_dock_btn,
+                &ctx.meeting.people_dock_btn,
+                ctx.header.show_sidebar_check.is_active(),
                 &tab,
                 count,
                 unread,
             );
             ctx.sync_lobby_guest_badge();
             rebuild_stage(
-                &stage_container,
-                &video_picture,
-                &local_preview_for_loop,
+                &ctx.meeting.stage_container,
+                &ctx.meeting.video_picture,
+                &ctx.meeting.local_preview_frame,
                 &media,
-                &layout_btn_for_loop,
+                &ctx.header.layout_btn,
             );
         }
         ConferenceEvent::ParticipantUpdated(p) => {
@@ -489,12 +474,12 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "chat".into());
                 sync_drawer_ui(
-                    &sidebar_for_loop,
+                    &ctx.meeting.sidebar,
                     &sidebar_stack_for_loop,
-                    &sidebar_title_for_loop,
-                    &sidebar_dock_for_loop,
-                    &people_dock_for_loop,
-                    show_sidebar_for_loop.is_active(),
+                    &ctx.meeting.sidebar_title,
+                    &ctx.meeting.sidebar_dock_btn,
+                    &ctx.meeting.people_dock_btn,
+                    ctx.header.show_sidebar_check.is_active(),
                     &tab,
                     count,
                     unread,
@@ -507,11 +492,11 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 || (reaction_changed && !is_self)
             {
                 rebuild_stage(
-                    &stage_container,
-                    &video_picture,
-                    &local_preview_for_loop,
+                    &ctx.meeting.stage_container,
+                    &ctx.meeting.video_picture,
+                    &ctx.meeting.local_preview_frame,
                     &media,
-                    &layout_btn_for_loop,
+                    &ctx.header.layout_btn,
                 );
             }
             if is_self {
@@ -527,19 +512,25 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                         ctx.meeting.local_preview_reaction_badge.set_visible(false);
                     }
                 }
-                let prev = *raised_state_for_loop.borrow();
+                let prev = {
+                    let mut m = media.borrow_mut();
+                    let prev = m.raised_state;
+                    if prev != p.hand_raised {
+                        m.raised_state = p.hand_raised;
+                    }
+                    prev
+                };
                 if prev != p.hand_raised {
-                    *raised_state_for_loop.borrow_mut() = p.hand_raised;
                     if p.hand_raised {
                         set_dock_btn_state(
-                            &raise_hand_btn_for_loop,
+                            &ctx.meeting.raise_hand_btn,
                             "conflux-hand-symbolic",
                             &tr("dock.lower_hand"),
                             DockStyle::Active,
                         );
                     } else {
                         set_dock_btn_state(
-                            &raise_hand_btn_for_loop,
+                            &ctx.meeting.raise_hand_btn,
                             "conflux-hand-symbolic",
                             &tr("dock.raise_hand"),
                             DockStyle::Normal,
@@ -549,8 +540,8 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             }
             if newly_raised_hand && !is_self {
                 dispatch_notification(
-                    &app_for_quit,
-                    &window_for_loop,
+                    &ctx.app,
+                    &ctx.window,
                     &media,
                     NotificationSound::HandRaised,
                     "conflux-hand",
@@ -585,8 +576,8 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             };
             if let Some(name) = left_name {
                 dispatch_notification(
-                    &app_for_quit,
-                    &window_for_loop,
+                    &ctx.app,
+                    &ctx.window,
                     &media,
                     NotificationSound::ParticipantLeft,
                     "conflux-participant",
@@ -617,23 +608,23 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "chat".into());
             sync_drawer_ui(
-                &sidebar_for_loop,
+                &ctx.meeting.sidebar,
                 &sidebar_stack_for_loop,
-                &sidebar_title_for_loop,
-                &sidebar_dock_for_loop,
-                &people_dock_for_loop,
-                show_sidebar_for_loop.is_active(),
+                &ctx.meeting.sidebar_title,
+                &ctx.meeting.sidebar_dock_btn,
+                &ctx.meeting.people_dock_btn,
+                ctx.header.show_sidebar_check.is_active(),
                 &tab,
                 count,
                 unread,
             );
             ctx.sync_lobby_guest_badge();
             rebuild_stage(
-                &stage_container,
-                &video_picture,
-                &local_preview_for_loop,
+                &ctx.meeting.stage_container,
+                &ctx.meeting.video_picture,
+                &ctx.meeting.local_preview_frame,
                 &media,
-                &layout_btn_for_loop,
+                &ctx.header.layout_btn,
             );
         }
         ConferenceEvent::ScreenShareStarted {
@@ -683,7 +674,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     }
                 }
                 set_dock_btn_state(
-                    &mic_btn_for_media,
+                    &ctx.meeting.mic_btn,
                     "microphone-disabled-symbolic",
                     &tr("dock.muted"),
                     DockStyle::Danger,
@@ -700,10 +691,19 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             info!(%detail, media_ready, "Conference server metadata updated");
             let badge = format_compact_protocol_badge(&detail, compact_badge.as_deref());
             if !badge.is_empty() {
-                protocol_badge_for_loop.set_text(&badge);
+                ctx.header.protocol_badge.set_text(&badge);
                 if stack.visible_child_name().as_deref() == Some("meeting") {
-                    protocol_badge_for_loop.set_visible(true);
+                    ctx.header.protocol_badge.set_visible(true);
                 }
+            }
+            let cur_gen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
+            let sm_effects =
+                ctx.drive_session(crate::session_machine::SessionInput::ServerMediaReady {
+                    session_gen: cur_gen,
+                    media_ready,
+                });
+            if sm_effects.contains(&crate::session_machine::SessionEffect::DropStaleEvent) {
+                return;
             }
             let start_webrtc = {
                 let mut m = media.borrow_mut();
@@ -724,13 +724,25 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     false
                 }
             };
+            ctx.sync_session_machine_media();
             status_pill.set_tooltip_text(Some(&detail));
             if start_webrtc {
                 let backend_slot = Arc::clone(&active_backend_for_loop);
                 let gen_check = Arc::clone(&session_gen_for_loop);
                 let start_gen = gen_check.load(std::sync::atomic::Ordering::SeqCst);
                 let ws_gen_ref = Arc::clone(&webrtc_start_gen_for_loop);
-                let my_ws_gen = ws_gen_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let my_ws_gen = sm_effects
+                    .iter()
+                    .find_map(|fx| match fx {
+                        crate::session_machine::SessionEffect::StartWebRtcMedia { start_gen } => {
+                            ws_gen_ref.store(*start_gen, std::sync::atomic::Ordering::SeqCst);
+                            Some(*start_gen)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        ws_gen_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+                    });
                 let tx = tx_for_media.clone();
                 let handle = rt_for_media.spawn(async move {
                     // Wait briefly if join() is still storing the newly-connected backend into active_slot
@@ -741,7 +753,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                         {
                             return;
                         }
-                        let guard = backend_slot.lock().await;
+                        let guard = backend_slot.read().await;
                         if let Some(backend) = guard.as_ref() {
                             match backend.start_webrtc_media().await {
                                 Ok(Some(bridge)) => {
@@ -845,7 +857,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             }
         }
         ConferenceEvent::Error(err) => {
-            let err = conflux_common::redact_url_secrets(&err);
+            let err = conflux_common::redact_embedded_url_secrets(&err);
             error!(%err, "Conference backend error");
             if stack.visible_child_name().as_deref() == Some("join") {
                 return;
@@ -860,8 +872,8 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 };
                 set_header_status(
                     &status_pill,
-                    &status_dot,
-                    &status_badge,
+                    &ctx.header.status_dot,
+                    &ctx.header.status_badge,
                     StatusKind::Waiting,
                     "Reconnecting…",
                     &err,
@@ -869,8 +881,8 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 // Debounce ConnectionAlert sound/desktop notification to once per outage
                 if !was_reconnecting {
                     dispatch_notification(
-                        &app_for_quit,
-                        &window_for_loop,
+                        &ctx.app,
+                        &ctx.window,
                         &media,
                         NotificationSound::ConnectionAlert,
                         "conflux-connection",
@@ -890,15 +902,27 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 let is_terminal_media_loss = lower.contains("media disconnected")
                     || (media.borrow().is_reconnecting && lower.contains("disconnected"));
                 if is_terminal_media_loss {
+                    let cur_gen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
+                    let effects = ctx.drive_session(
+                        crate::session_machine::SessionInput::WebRtcMediaPermanentlyLost {
+                            session_gen: cur_gen,
+                        },
+                    );
+                    if !effects.contains(&crate::session_machine::SessionEffect::DropStaleEvent) {
+                        let mut m = media.borrow_mut();
+                        m.webrtc_media_started = false;
+                        m.webrtc_media_pending = false;
+                    }
                     {
                         let mut m = media.borrow_mut();
                         m.is_reconnecting = false;
                         m.connected_since = None;
                     }
+                    ctx.sync_session_machine_media();
                     set_header_status(
                         &status_pill,
-                        &status_dot,
-                        &status_badge,
+                        &ctx.header.status_dot,
+                        &ctx.header.status_badge,
                         StatusKind::Off,
                         "Media lost",
                         &err,

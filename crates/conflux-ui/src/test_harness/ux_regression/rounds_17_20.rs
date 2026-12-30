@@ -12,7 +12,6 @@ pub(super) async fn run_rounds_17_20(
     let leave_btn_u = h.leave_btn.clone();
     let participants_list_u = h.participants_list.clone();
     let raise_hand_u = h.raise_hand_btn.clone();
-    let raised_state_u = Rc::clone(&h.raised_state);
     let popout_chk_u = h.popout_screen_check.clone();
     let mic_btn_u = h.mic_btn.clone();
     let controls_wrap_u = h.controls_wrap.clone();
@@ -340,7 +339,7 @@ pub(super) async fn run_rounds_17_20(
             .await;
         tick().await;
         popout_chk_u.set_active(true);
-        *raised_state_u.borrow_mut() = true;
+        media_u.borrow_mut().raised_state = true;
         set_dock_btn_state(
             &raise_hand_u,
             "conflux-hand-symbolic",
@@ -362,11 +361,11 @@ pub(super) async fn run_rounds_17_20(
             rows_in_lobby += 1;
             c = child.next_sibling();
         }
-        if rows_in_lobby != 0 || popout_chk_u.is_active() || *raised_state_u.borrow() {
+        if rows_in_lobby != 0 || popout_chk_u.is_active() || media_u.borrow().raised_state {
             failures.push(format!(
                     "R20.1a: ConferenceState::InLobby left stale widgets after teardown (rows={rows_in_lobby}, popout={}, raised={})",
                     popout_chk_u.is_active(),
-                    *raised_state_u.borrow()
+                    media_u.borrow().raised_state
                 ));
         }
         // Re-admit and verify join + leave leaves 0 ghost rows

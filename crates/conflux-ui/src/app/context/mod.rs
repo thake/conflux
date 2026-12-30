@@ -1,6 +1,5 @@
 use crate::chat::sync_drawer_ui;
-#[allow(unused_imports)]
-use crate::config::{ShortcutSettings, UserSettings};
+pub(super) use crate::config::{ShortcutSettings, UserSettings};
 use crate::i18n::tr;
 use crate::meeting_view::MeetingView;
 use crate::prejoin_view::{LobbyView, PassphraseMode, PreJoinView, SaveRoomDialog};
@@ -16,20 +15,19 @@ use crate::state::{LayoutMode, MediaState, UiMsg};
 use crate::test_harness::TestHarnessHandles;
 use crate::theme::{AppearanceMode, DockStyle, StatusKind, set_dock_btn_state, set_header_status};
 use crate::ui_helpers::{ChatRecipientList, attach_moderator_menu, sync_chat_recipient_dropdown};
-use conflux_core::{BreakoutController, MeetingBackend, PollController};
+use conflux_core::MeetingBackend;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
-#[allow(unused_imports)]
-use gtk4::{
-    Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, HeaderBar, Label,
-    MenuButton, Orientation, Popover, Separator, Stack,
+use gtk4::{Application, ApplicationWindow, Box as GtkBox, Stack};
+pub(super) use gtk4::{
+    Button, CheckButton, HeaderBar, Label, MenuButton, Orientation, Popover, Separator,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 pub(crate) type BreakoutCapsSnapshot = (bool, bool, bool, bool, bool);
 
@@ -42,7 +40,8 @@ mod test_handles;
 pub(crate) use header::{HeaderWidgets, format_shortcut_hint};
 pub(crate) use session_helpers::{
     abort_and_clear_session_slots, can_commit_breakout_transition, cleanup_failed_join_forwarder,
-    repark_or_leave, validate_breakout_join_url,
+    dispatch_main_room_breakout_command, repark_or_recover_main_backend,
+    validate_breakout_join_url,
 };
 
 pub(crate) struct AppContext {
@@ -69,21 +68,14 @@ pub(crate) struct AppContext {
 
     pub(crate) native_media_ctrl:
         Arc<std::sync::Mutex<Option<Arc<dyn conflux_media::NativeMediaSession>>>>,
-    pub(crate) active_backend: Arc<Mutex<Option<Box<dyn MeetingBackend>>>>,
-    pub(crate) parked_main_backend: Arc<Mutex<Option<Box<dyn MeetingBackend>>>>,
+    pub(crate) active_backend: Arc<RwLock<Option<Box<dyn MeetingBackend>>>>,
+    pub(crate) parked_main_backend: Arc<RwLock<Option<Box<dyn MeetingBackend>>>>,
     pub(crate) in_breakout_mode: Arc<AtomicBool>,
     pub(crate) main_event_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) breakout_event_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    pub(crate) raised_state: Rc<RefCell<bool>>,
     pub(crate) programmatic_layout: Rc<Cell<bool>>,
-    pub(crate) active_breakouts: Arc<Mutex<Option<Arc<dyn BreakoutController>>>>,
-    pub(crate) active_breakout_rooms: Rc<RefCell<Vec<conflux_core::BreakoutRoom>>>,
-    pub(crate) breakout_plan: Rc<RefCell<super::breakout_assign::BreakoutAssignmentPlan>>,
-    pub(crate) breakout_room_names: Rc<RefCell<Vec<String>>>,
     pub(crate) breakout_template_ids: Rc<RefCell<Vec<String>>>,
     pub(crate) programmatic_breakout_tpl: Rc<Cell<bool>>,
-    pub(crate) active_polls: Arc<Mutex<Option<Arc<dyn PollController>>>>,
-    pub(crate) current_poll_id: Rc<RefCell<Option<String>>>,
     pub(crate) chat_recipients: ChatRecipientList,
     pub(crate) can_moderate: Rc<Cell<bool>>,
     pub(crate) can_assign_presenter: Rc<Cell<bool>>,
@@ -99,8 +91,6 @@ pub(crate) struct AppContext {
     pub(crate) can_audio: Rc<Cell<bool>>,
     pub(crate) can_video: Rc<Cell<bool>>,
     pub(crate) can_screenshare: Rc<Cell<bool>>,
-    pub(crate) active_slide_for_draw: Rc<RefCell<Option<conflux_core::PresentationSlide>>>,
-    pub(crate) wb_color_idx: Rc<Cell<usize>>,
     pub(crate) reaction_toast_gen: Rc<Cell<u64>>,
     pub(crate) probe_gen: Arc<AtomicU64>,
     pub(crate) pending_leave_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -112,8 +102,6 @@ pub(crate) struct AppContext {
     pub(crate) session_gen: Arc<AtomicU64>,
     pub(crate) breakout_gen: Arc<AtomicU64>,
     pub(crate) session_sm: RefCell<SessionMachine>,
-    pub(crate) latest_presentation: Rc<RefCell<Option<conflux_core::PresentationSlide>>>,
-    pub(crate) presentation_render_pending: Rc<Cell<bool>>,
     pub(crate) auto_prejoin_mic: bool,
     pub(crate) device_hotplug_watcher: RefCell<Option<conflux_media::DeviceHotplugWatcher>>,
     pub(crate) programmatic_bg_sync: Rc<Cell<bool>>,
@@ -142,6 +130,20 @@ impl AppContext {
             self.breakout_gen.load(Ordering::SeqCst),
         );
         sm.reduce(input)
+    }
+
+    pub(crate) fn sync_session_machine_media(&self) {
+        let (started, pending) = {
+            let m = self.media.borrow();
+            (m.webrtc_media_started, m.webrtc_media_pending)
+        };
+        let mut sm = self.session_sm.borrow_mut();
+        sm.sync_generations(
+            self.session_gen.load(Ordering::SeqCst),
+            self.webrtc_start_gen.load(Ordering::SeqCst),
+            self.breakout_gen.load(Ordering::SeqCst),
+        );
+        sm.sync_media_flags(started, pending);
     }
 
     pub(crate) fn rebuild_stage(&self) {
@@ -409,7 +411,7 @@ impl AppContext {
         self.meeting.poll_publish_btn.set_visible(caps.poll_publish);
         self.meeting.poll_cancel_btn.set_visible(caps.poll_cancel);
         if !caps.raise_hand {
-            *self.raised_state.borrow_mut() = false;
+            self.media.borrow_mut().raised_state = false;
             self.meeting.local_preview_hand_badge.set_visible(false);
             set_dock_btn_state(
                 &self.meeting.raise_hand_btn,
@@ -493,7 +495,7 @@ impl AppContext {
         self.meeting.reaction_toast_label.set_text("");
         self.meeting.poll_question_entry.set_text("");
         self.meeting.breakout_broadcast_entry.set_text("");
-        *self.raised_state.borrow_mut() = false;
+        self.media.borrow_mut().raised_state = false;
         self.meeting.local_preview_hand_badge.set_visible(false);
         self.meeting.local_preview_reaction_badge.set_visible(false);
         self.meeting.local_preview_reaction_badge.set_text("");
@@ -533,7 +535,6 @@ impl AppContext {
         self.header.diagnostics_hud_check.set_active(false);
         self.header.fullscreen_check.set_active(false);
         self.header.popout_screen_check.set_active(false);
-        *self.current_poll_id.borrow_mut() = None;
         self.meeting.poll_publish_btn.set_sensitive(false);
         self.meeting.poll_publish_btn.set_visible(true);
         self.meeting.poll_cancel_btn.set_sensitive(false);
@@ -544,6 +545,7 @@ impl AppContext {
         {
             let mut m = self.media.borrow_mut();
             m.can_audio = true;
+            m.current_poll_id = None;
             m.voted_poll_options = None;
             m.pending_participant_row_swaps.clear();
         }
@@ -589,6 +591,7 @@ impl AppContext {
         self.header.show_sidebar_check.set_active(false);
         self.meeting.wb_draw_toggle_btn.set_active(false);
         self.meeting.whiteboard_draw_bar.set_visible(false);
+        self.meeting.wb_color_btn.set_label("● Red");
         *self.active_conference_url.borrow_mut() = None;
         let prejoin_url = self.prejoin.url_entry.text().to_string();
         let _ = crate::app::background_rules::apply_for_context(
@@ -597,7 +600,6 @@ impl AppContext {
             None,
             false,
         );
-        *self.active_slide_for_draw.borrow_mut() = None;
         self.can_moderate.set(false);
         self.can_assign_presenter.set(false);
         self.can_whiteboard_draw.set(false);
@@ -609,7 +611,6 @@ impl AppContext {
         self.meeting.breakout_free_join_check.set_active(true);
         self.meeting.breakout_names_box.set_visible(false);
         self.meeting.breakout_template_name_entry.set_text("");
-        self.breakout_room_names.borrow_mut().clear();
         self.can_screenshare.set(true);
         sync_chat_recipient_dropdown(
             &self.meeting.chat_recipient_dropdown,
@@ -637,6 +638,13 @@ impl AppContext {
             m.stage_page = 0;
             m.breakout_active_name = None;
             m.breakout_active_deadline = None;
+            m.active_slide_for_draw = None;
+            m.latest_presentation = None;
+            m.presentation_render_pending = false;
+            m.wb_color_idx = 0;
+            m.active_breakout_rooms.clear();
+            m.breakout_plan.clear();
+            m.breakout_room_names.clear();
             m.raised_hands.clear();
             m.muted_participants.clear();
             m.active_reactions.clear();
@@ -681,9 +689,6 @@ impl AppContext {
         while let Some(child) = self.meeting.breakout_assign_list.first_child() {
             self.meeting.breakout_assign_list.remove(&child);
         }
-        self.active_breakout_rooms.borrow_mut().clear();
-        self.breakout_plan.borrow_mut().clear();
-        self.breakout_room_names.borrow_mut().clear();
         self.can_breakout_control.set(false);
         self.can_breakout_duration.set(false);
         self.can_breakout_free_join.set(false);
@@ -752,8 +757,6 @@ impl AppContext {
         let gen_ref = Arc::clone(&self.session_gen);
         let active_slot = Arc::clone(&self.active_backend);
         let parked_slot = Arc::clone(&self.parked_main_backend);
-        let br_slot = Arc::clone(&self.active_breakouts);
-        let polls_slot = Arc::clone(&self.active_polls);
         let br_task_slot = Arc::clone(&self.breakout_event_task);
         let main_task_slot = Arc::clone(&self.main_event_task);
         self.in_breakout_mode.store(false, Ordering::SeqCst);
@@ -765,16 +768,14 @@ impl AppContext {
                 &in_br_slot,
                 &br_task_slot,
                 &main_task_slot,
-                &br_slot,
-                &polls_slot,
             )
             .await
             {
                 return;
             }
             let (act_to_leave, main_to_leave) = {
-                let mut parked_g = parked_slot.lock().await;
-                let mut active_g = active_slot.lock().await;
+                let mut parked_g = parked_slot.write().await;
+                let mut active_g = active_slot.write().await;
                 if gen_ref.load(Ordering::SeqCst) == expected_gen {
                     (active_g.take(), parked_g.take())
                 } else {
@@ -797,18 +798,29 @@ impl AppContext {
     /// Reuses `teardown_media` + `cleanup_session_on_exit` so widget resets never drift.
     pub(crate) fn leave_session(&self) {
         self.probe_gen.fetch_add(1, Ordering::SeqCst);
-        let _ = self.drive_session(SessionInput::LeaveRequested);
+        let effects = self.drive_session(SessionInput::LeaveRequested);
+        let should_disconnect = effects.iter().any(|fx| {
+            matches!(
+                fx,
+                SessionEffect::CleanupSession {
+                    disconnect_backends: true,
+                    ..
+                }
+            )
+        });
+        let clear_passphrase = effects.iter().any(|fx| {
+            matches!(
+                fx,
+                SessionEffect::CleanupSession {
+                    clear_passphrase: true,
+                    ..
+                }
+            )
+        });
         crate::prejoin_view::clear_join_status(&self.prejoin.join_status);
         self.meeting.breakout_active_banner.set_visible(false);
-        *self.latest_presentation.borrow_mut() = None;
         self.teardown_media();
-        self.cleanup_session_on_exit(false, true);
-        {
-            let mut m = self.media.borrow_mut();
-            m.last_disconnect_error = None;
-            m.last_typing_sent = None;
-            m.last_media_detail = "Not connected".into();
-        }
+        self.cleanup_session_on_exit(false, clear_passphrase);
         self.stack.set_visible_child_name("join");
         self.ensure_prejoin_mic_monitor();
         self.header.layout_btn.set_visible(false);
@@ -823,6 +835,9 @@ impl AppContext {
         );
         self.rebuild_stage();
 
+        if !should_disconnect {
+            return;
+        }
         // Spawn backend disconnect tracked in `pending_leave_task` so an immediate Join
         // can await the old session's leave() before reconnecting.
         let backend_slot = Arc::clone(&self.active_backend);
@@ -831,8 +846,6 @@ impl AppContext {
         let in_br_slot = Arc::clone(&self.in_breakout_mode);
         let main_task_slot = Arc::clone(&self.main_event_task);
         let br_task_slot = Arc::clone(&self.breakout_event_task);
-        let breakouts_slot = Arc::clone(&self.active_breakouts);
-        let polls_slot = Arc::clone(&self.active_polls);
         let leave_handle = self.rt.spawn(async move {
             in_br_slot.store(false, Ordering::SeqCst);
             if let Some(h) = br_task_slot.lock().await.take() {
@@ -841,12 +854,10 @@ impl AppContext {
             if let Some(h) = main_task_slot.lock().await.take() {
                 h.abort();
             }
-            *breakouts_slot.lock().await = None;
-            *polls_slot.lock().await = None;
-            if let Some(mut b) = backend_slot.lock().await.take() {
+            if let Some(mut b) = backend_slot.write().await.take() {
                 let _ = b.leave().await;
             }
-            if let Some(mut main_b) = parked_slot.lock().await.take() {
+            if let Some(mut main_b) = parked_slot.write().await.take() {
                 let _ = main_b.leave().await;
             }
         });

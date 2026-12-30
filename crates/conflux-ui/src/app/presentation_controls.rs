@@ -97,7 +97,7 @@ pub(crate) fn upload_presentation_from_path(ctx: &Rc<AppContext>, path: PathBuf)
             }
         };
         let controller = {
-            let guard = backend_slot.lock().await;
+            let guard = backend_slot.read().await;
             guard.as_ref().and_then(|b| b.presentation_controller())
         };
         let Some(ctrl) = controller else {
@@ -141,8 +141,8 @@ pub(crate) fn upload_presentation_from_path(ctx: &Rc<AppContext>, path: PathBuf)
 
 fn trigger_slide_step(ctx: &Rc<AppContext>, delta: i32) {
     let target = {
-        let slide_opt = ctx.active_slide_for_draw.borrow();
-        let Some(sl) = slide_opt.as_ref() else {
+        let m = ctx.media.borrow();
+        let Some(sl) = m.active_slide_for_draw.as_ref() else {
             return;
         };
         let total = sl.total_pages.max(1);
@@ -157,7 +157,7 @@ fn trigger_slide_step(ctx: &Rc<AppContext>, delta: i32) {
     let ui_tx = ctx.ui_tx.clone();
     let sgen = ctx.session_gen.load(Ordering::SeqCst);
     ctx.rt.spawn(async move {
-        if let Some(backend) = backend_slot.lock().await.as_ref()
+        if let Some(backend) = backend_slot.read().await.as_ref()
             && let Err(e) = backend
                 .send_command(conflux_core::MeetingCommand::SetSlidePage(target))
                 .await
@@ -236,23 +236,31 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
             ("● Blue", conflux_core::WhiteboardColor::BLUE),
             ("● Black", conflux_core::WhiteboardColor::BLACK),
         ];
-        let color_idx_btn = Rc::clone(&ctx.wb_color_idx);
+        let media_color_btn = Rc::clone(&ctx.media);
         ctx.meeting.wb_color_btn.connect_clicked(move |btn| {
-            let next = (color_idx_btn.get() + 1) % wb_colors.len();
-            color_idx_btn.set(next);
+            let next = {
+                let mut m = media_color_btn.borrow_mut();
+                let next = (m.wb_color_idx + 1) % wb_colors.len();
+                m.wb_color_idx = next;
+                next
+            };
             btn.set_label(wb_colors[next].0);
         });
 
-        let slide_for_clear = Rc::clone(&ctx.active_slide_for_draw);
+        let media_for_clear = Rc::clone(&ctx.media);
         let backend_clear = Arc::clone(&ctx.active_backend);
         let tx_clear = ctx.ui_tx.clone();
         let sgen_wb_c = Arc::clone(&ctx.session_gen);
         let rt_clear = Arc::clone(&ctx.rt);
         ctx.meeting.wb_clear_btn.connect_clicked(move |_| {
-            let info = slide_for_clear.borrow().as_ref().map(|sl| {
-                let ids: Vec<String> = sl.annotations.iter().map(|a| a.id.clone()).collect();
-                (sl.page_id.clone(), ids)
-            });
+            let info = media_for_clear
+                .borrow()
+                .active_slide_for_draw
+                .as_ref()
+                .map(|sl| {
+                    let ids: Vec<String> = sl.annotations.iter().map(|a| a.id.clone()).collect();
+                    (sl.page_id.clone(), ids)
+                });
             if let Some((page_id, ids)) = info
                 && !ids.is_empty()
             {
@@ -260,7 +268,7 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
                 let tx_clear = tx_clear.clone();
                 let sgen = sgen_wb_c.load(Ordering::SeqCst);
                 rt_clear.spawn(async move {
-                    if let Some(backend) = b.lock().await.as_ref()
+                    if let Some(backend) = b.read().await.as_ref()
                         && let Err(e) = backend
                             .send_command(conflux_core::MeetingCommand::DeleteAnnotations {
                                 page_id,
@@ -333,8 +341,6 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
         let can_draw_u = Rc::clone(&ctx.can_whiteboard_draw);
         let media_draw_u = Rc::clone(&ctx.media);
         let vid_pic_u = ctx.meeting.video_picture.clone();
-        let slide_upd = Rc::clone(&ctx.active_slide_for_draw);
-        let color_idx_upd = Rc::clone(&ctx.wb_color_idx);
         let pts_upd = Rc::clone(&stroke_pts);
         let orig_upd = Rc::clone(&stroke_origin);
         let preview_ms_u = Rc::clone(&last_preview_ms);
@@ -367,13 +373,15 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
             let now_ms = preview_epoch.elapsed().as_millis() as u64;
             if pts.len() >= 2 && now_ms.saturating_sub(preview_ms_u.get()) >= 33 {
                 preview_ms_u.set(now_ms);
-                if let Some(base_slide) = slide_upd.borrow().as_ref() {
+                let m = media_draw_u.borrow();
+                if let Some(base_slide) = m.active_slide_for_draw.as_ref() {
                     let mut preview_slide = base_slide.clone();
-                    let color = match color_idx_upd.get() % 3 {
+                    let color = match m.wb_color_idx % 3 {
                         1 => conflux_core::WhiteboardColor::BLUE,
                         2 => conflux_core::WhiteboardColor::BLACK,
                         _ => conflux_core::WhiteboardColor::RED,
                     };
+                    drop(m);
                     preview_slide
                         .annotations
                         .push(conflux_core::WhiteboardShape {
@@ -398,19 +406,15 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
         let draw_toggle_e = ctx.meeting.wb_draw_toggle_btn.clone();
         let can_draw_e = Rc::clone(&ctx.can_whiteboard_draw);
         let media_draw_e = Rc::clone(&ctx.media);
-        let slide_end = Rc::clone(&ctx.active_slide_for_draw);
         let vid_pic_e = ctx.meeting.video_picture.clone();
         let pts_end = Rc::clone(&stroke_pts);
-        let color_idx_end = Rc::clone(&ctx.wb_color_idx);
         let backend_draw = Arc::clone(&ctx.active_backend);
         let tx_draw = ctx.ui_tx.clone();
         let sgen_wb_d = Arc::clone(&ctx.session_gen);
         let rt_draw = Arc::clone(&ctx.rt);
-        let restore_clean_slide = |slide_ref: &Rc<
-            RefCell<Option<conflux_core::PresentationSlide>>,
-        >,
+        let restore_clean_slide = |media_ref: &Rc<RefCell<crate::state::MediaState>>,
                                    vid_pic: &gtk4::Picture| {
-            if let Some(clean_slide) = slide_ref.borrow().as_ref()
+            if let Some(clean_slide) = media_ref.borrow().active_slide_for_draw.as_ref()
                 && let Some(tex) = crate::presentation::render_presentation_slide_texture_for_widget(
                     clean_slide,
                     Some(vid_pic.upcast_ref()),
@@ -421,12 +425,12 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
         };
         {
             let pts_cancel = Rc::clone(&stroke_pts);
-            let slide_cancel = Rc::clone(&ctx.active_slide_for_draw);
+            let media_cancel = Rc::clone(&ctx.media);
             let vid_cancel = ctx.meeting.video_picture.clone();
             drag.connect_cancel(move |_, _| {
                 if !pts_cancel.borrow_mut().is_empty() {
                     pts_cancel.borrow_mut().clear();
-                    if let Some(clean_slide) = slide_cancel.borrow().as_ref()
+                    if let Some(clean_slide) = media_cancel.borrow().active_slide_for_draw.as_ref()
                         && let Some(tex) =
                             crate::presentation::render_presentation_slide_texture_for_widget(
                                 clean_slide,
@@ -440,25 +444,30 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
         }
         drag.connect_drag_end(move |_, _, _| {
             let points = std::mem::take(&mut *pts_end.borrow_mut());
-            let m = media_draw_e.borrow();
-            let draw_ok = draw_toggle_e.is_active()
-                && can_draw_e.get()
-                && !m.hide_whiteboard
-                && m.stage_is_whiteboard;
-            drop(m);
+            let (draw_ok, page_id_opt, wb_color_idx) = {
+                let m = media_draw_e.borrow();
+                (
+                    draw_toggle_e.is_active()
+                        && can_draw_e.get()
+                        && !m.hide_whiteboard
+                        && m.stage_is_whiteboard,
+                    m.active_slide_for_draw.as_ref().map(|s| s.page_id.clone()),
+                    m.wb_color_idx,
+                )
+            };
             if !draw_ok {
                 if points.len() >= 2 {
-                    restore_clean_slide(&slide_end, &vid_pic_e);
+                    restore_clean_slide(&media_draw_e, &vid_pic_e);
                 }
                 return;
             }
             if points.len() < 2 {
                 return;
             }
-            let Some(page_id) = slide_end.borrow().as_ref().map(|s| s.page_id.clone()) else {
+            let Some(page_id) = page_id_opt else {
                 return;
             };
-            let color = match color_idx_end.get() % 3 {
+            let color = match wb_color_idx % 3 {
                 1 => conflux_core::WhiteboardColor::BLUE,
                 2 => conflux_core::WhiteboardColor::BLACK,
                 _ => conflux_core::WhiteboardColor::RED,
@@ -492,12 +501,12 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
             let tx_draw = tx_draw.clone();
             let sgen = sgen_wb_d.load(Ordering::SeqCst);
             let (ok_tx, ok_rx) = tokio::sync::oneshot::channel::<bool>();
-            let slide_err = Rc::clone(&slide_end);
+            let media_err = Rc::clone(&media_draw_e);
             let vid_err = vid_pic_e.downgrade();
             gtk4::glib::spawn_future_local(async move {
                 if !ok_rx.await.unwrap_or(false)
                     && let Some(vp) = vid_err.upgrade()
-                    && let Some(clean_slide) = slide_err.borrow().as_ref()
+                    && let Some(clean_slide) = media_err.borrow().active_slide_for_draw.as_ref()
                     && let Some(tex) =
                         crate::presentation::render_presentation_slide_texture_for_widget(
                             clean_slide,
@@ -509,7 +518,7 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
             });
             rt_draw.spawn(async move {
                 let mut submitted = false;
-                if let Some(backend) = b.lock().await.as_ref() {
+                if let Some(backend) = b.read().await.as_ref() {
                     match backend
                         .send_command(conflux_core::MeetingCommand::SubmitAnnotation {
                             page_id,

@@ -33,7 +33,6 @@ pub(super) async fn run_rounds_1_2(
     let hide_wb_chk_u = h.hide_whiteboard_check.clone();
     let wb_draw_bar_u = h.whiteboard_draw_bar.clone();
     let wb_draw_toggle_u = h.wb_draw_toggle_btn.clone();
-    let active_slide_u = Rc::clone(&h.active_slide_for_draw);
     let chat_recips_u = Rc::clone(&h.chat_recipients);
     let poll_pub_btn_u = h.poll_publish_btn.clone();
     let poll_cancel_btn_u = h.poll_cancel_btn.clone();
@@ -52,7 +51,6 @@ pub(super) async fn run_rounds_1_2(
     let chat_list_u = h.chat_list.clone();
     let chat_send_btn_u = h.chat_send_btn.clone();
     let raise_hand_u = h.raise_hand_btn.clone();
-    let raised_state_u = Rc::clone(&h.raised_state);
     let rt_u = Arc::clone(&h.rt);
     let tick = || async {
         glib::timeout_future(std::time::Duration::from_millis(60)).await;
@@ -490,14 +488,14 @@ pub(super) async fn run_rounds_1_2(
         tick().await;
         if wb_draw_bar_u.is_visible()
             || wb_draw_toggle_u.is_active()
-            || active_slide_u.borrow().is_some()
+            || media_u.borrow().active_slide_for_draw.is_some()
             || chat_recips_u.borrow().len() > 1
         {
             failures.push(format!(
                     "R2.3: SwitchToBreakoutRoom leaked stale state (bar_vis={}, toggle={}, slide_some={}, recips={})",
                     wb_draw_bar_u.is_visible(),
                     wb_draw_toggle_u.is_active(),
-                    active_slide_u.borrow().is_some(),
+                    media_u.borrow().active_slide_for_draw.is_some(),
                     chat_recips_u.borrow().len()
                 ));
         }
@@ -809,7 +807,7 @@ pub(super) async fn run_rounds_1_2(
             let mock_backend = default_registry()
                 .create_backend_for_url("https://meet.jit.si/conflux-r2-disconnected")
                 .expect("create disconnected Jitsi backend");
-            *slot.lock().await = Some(mock_backend);
+            *slot.write().await = Some(mock_backend);
         });
 
         // R2.15: chat send failure restores draft and appends error row
@@ -831,21 +829,21 @@ pub(super) async fn run_rounds_1_2(
         }
 
         // R2.16: raise_hand failure reverts raised_state & raise_hand_btn active class
-        *raised_state_u.borrow_mut() = false;
+        media_u.borrow_mut().raised_state = false;
         raise_hand_u.emit_clicked();
         tick().await;
         tick().await;
-        if *raised_state_u.borrow() || raise_hand_u.has_css_class("dock-btn-active") {
+        if media_u.borrow().raised_state || raise_hand_u.has_css_class("dock-btn-active") {
             failures.push(format!(
                     "R2.16: failed set_raise_hand left raise_hand_btn stuck raised (state={}, active_css={})",
-                    *raised_state_u.borrow(),
+                    media_u.borrow().raised_state,
                     raise_hand_u.has_css_class("dock-btn-active")
                 ));
         }
 
         let slot2 = Arc::clone(&active_backend_u);
         rt_u.block_on(async move {
-            *slot2.lock().await = None;
+            *slot2.write().await = None;
         });
     }
 

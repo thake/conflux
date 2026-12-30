@@ -376,22 +376,20 @@ impl CmsMeetingUrl {
 }
 
 pub(crate) fn redact_untrusted_url(raw: &str) -> String {
-    let redacted = conflux_common::redact_url_secrets(raw);
-    if Url::parse(raw.trim()).is_ok() {
-        return redacted;
+    let trimmed = raw.trim();
+    if !trimmed.contains(char::is_whitespace) {
+        return conflux_common::redact_url_for_error(raw);
     }
-    let Some((scheme, rest)) = redacted.split_once("://") else {
-        return redacted;
-    };
-    let (authority, suffix) = match rest.find(['/', '?', '#']) {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    if let Some((_, host)) = authority.rsplit_once('@') {
-        format!("{scheme}://[REDACTED]@{host}{suffix}")
-    } else {
-        redacted
+    let mut parts = trimmed.split_whitespace();
+    let first = parts.next().unwrap_or("");
+    let second = parts.next().unwrap_or("");
+    if let Some((_, after_scheme)) = first.split_once("://")
+        && !after_scheme.contains(['/', '?', '#'])
+        && second.contains(['/', '?', '#'])
+    {
+        return conflux_common::redact_url_for_error(raw);
     }
+    conflux_common::redact_embedded_url_secrets(raw)
 }
 
 #[cfg(test)]
@@ -509,6 +507,24 @@ mod tests {
         let summary = u.redacted_summary();
         assert!(!summary.contains("9850559056"));
         assert!(summary.contains("REDACTED"));
+
+        let err_msg = redact_untrusted_url("https://host/join?token=abc failed: 500");
+        assert!(!err_msg.contains("abc"), "token leaked: {err_msg}");
+        assert!(err_msg.contains("REDACTED"), "expected REDACTED: {err_msg}");
+        assert!(
+            err_msg.ends_with("failed: 500"),
+            "trailing error text truncated: {err_msg}"
+        );
+
+        let multi = redact_untrusted_url("HTTP POST https://host/join?token=abc failed: 500");
+        assert!(!multi.contains("abc") && multi.ends_with("failed: 500"));
+
+        let bad_host =
+            redact_untrusted_url("ws://user:SECRET_PW@bad host/websockify/?token=TOK123");
+        assert!(
+            !bad_host.contains("SECRET_PW") && !bad_host.contains("TOK123"),
+            "malformed URL with space in host leaked secret: {bad_host}"
+        );
     }
 
     #[test]

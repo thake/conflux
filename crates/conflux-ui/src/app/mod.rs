@@ -1,5 +1,5 @@
 mod background_rules;
-mod breakout_assign;
+pub(crate) mod breakout_assign;
 mod breakout_templates;
 mod breakouts;
 mod conference_events;
@@ -24,7 +24,7 @@ use crate::prejoin_view::{
     LobbyView, PassphraseMode, PreJoinView, SaveRoomDialog, detect_url_passphrase_mode,
     error_requests_passcode,
 };
-use crate::session_machine::{SessionInput, SessionMachine};
+use crate::session_machine::{SessionEffect, SessionInput, SessionMachine};
 use crate::settings_dialog::SettingsDialog;
 #[cfg(any(debug_assertions, feature = "test-harness"))]
 use crate::snapshots::spawn_snapshot_capture;
@@ -41,7 +41,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_ui(
@@ -348,23 +348,14 @@ pub fn build_ui(
         capturing_shortcut: Rc::new(RefCell::new(None)),
         rebuild_rooms_fn: RefCell::new(None),
         native_media_ctrl: Arc::new(std::sync::Mutex::new(None)),
-        active_backend: Arc::new(Mutex::new(None)),
-        parked_main_backend: Arc::new(Mutex::new(None)),
+        active_backend: Arc::new(RwLock::new(None)),
+        parked_main_backend: Arc::new(RwLock::new(None)),
         in_breakout_mode: Arc::new(AtomicBool::new(false)),
         main_event_task: Arc::new(Mutex::new(None)),
         breakout_event_task: Arc::new(Mutex::new(None)),
-        raised_state: Rc::new(RefCell::new(false)),
         programmatic_layout: Rc::new(Cell::new(false)),
-        active_breakouts: Arc::new(Mutex::new(None)),
-        active_breakout_rooms: Rc::new(RefCell::new(Vec::new())),
-        breakout_plan: Rc::new(RefCell::new(
-            breakout_assign::BreakoutAssignmentPlan::default(),
-        )),
-        breakout_room_names: Rc::new(RefCell::new(Vec::new())),
         breakout_template_ids: Rc::new(RefCell::new(Vec::new())),
         programmatic_breakout_tpl: Rc::new(Cell::new(false)),
-        active_polls: Arc::new(Mutex::new(None)),
-        current_poll_id: Rc::new(RefCell::new(None)),
         chat_recipients: Rc::new(RefCell::new(vec![(None, tr("chat.everyone"))])),
         can_moderate: Rc::new(Cell::new(false)),
         can_assign_presenter: Rc::new(Cell::new(false)),
@@ -378,8 +369,6 @@ pub fn build_ui(
         can_audio: Rc::new(Cell::new(true)),
         can_video: Rc::new(Cell::new(true)),
         can_screenshare: Rc::new(Cell::new(true)),
-        active_slide_for_draw: Rc::new(RefCell::new(None)),
-        wb_color_idx: Rc::new(Cell::new(0)),
         reaction_toast_gen: Rc::new(Cell::new(0)),
         probe_gen: Arc::new(AtomicU64::new(0)),
         pending_leave_task: Arc::new(std::sync::Mutex::new(None)),
@@ -391,8 +380,6 @@ pub fn build_ui(
         session_gen: Arc::new(AtomicU64::new(0)),
         breakout_gen: Arc::new(AtomicU64::new(0)),
         session_sm: RefCell::new(SessionMachine::new()),
-        latest_presentation: Rc::new(RefCell::new(None)),
-        presentation_render_pending: Rc::new(Cell::new(false)),
         auto_prejoin_mic: snapshot_dir.is_none(),
         device_hotplug_watcher: RefCell::new(None),
         programmatic_bg_sync: Rc::new(Cell::new(false)),
@@ -628,7 +615,7 @@ pub fn build_ui(
                                     );
                                 }
                                 Err(err) => {
-                                    let safe = conflux_common::redact_url_secrets(&err);
+                                    let safe = conflux_common::redact_embedded_url_secrets(&err);
                                     crate::prejoin_view::set_join_status_error(
                                         &ctx.prejoin.join_status,
                                         &format!("Probe failed: {safe}"),
@@ -638,18 +625,30 @@ pub fn build_ui(
                         }
                     }
                     UiMsg::JoinError(err) => {
-                        let safe_err = conflux_common::redact_url_secrets(&err);
+                        let safe_err = conflux_common::redact_embedded_url_secrets(&err);
                         let err = safe_err;
                         let cur_gen = ctx.session_gen.load(Ordering::SeqCst);
-                        let _ = ctx.drive_session(SessionInput::JoinFailed {
+                        let effects = ctx.drive_session(SessionInput::JoinFailed {
                             session_gen: cur_gen,
                         });
+                        if effects.contains(&SessionEffect::DropStaleEvent) {
+                            continue;
+                        }
+                        let (disconnect_backends, clear_passphrase) = effects
+                            .iter()
+                            .find_map(|fx| match fx {
+                                SessionEffect::CleanupSession {
+                                    disconnect_backends,
+                                    clear_passphrase,
+                                } => Some((*disconnect_backends, *clear_passphrase)),
+                                _ => None,
+                            })
+                            .unwrap_or((true, false));
                         let already_tried_passcode = ctx.active_passphrase_mode.get()
                             == PassphraseMode::Passcode
                             && !ctx.prejoin.e2ee_entry.text().trim().is_empty();
                         ctx.teardown_media();
-                        ctx.cleanup_session_on_exit(true, false);
-                        *ctx.latest_presentation.borrow_mut() = None;
+                        ctx.cleanup_session_on_exit(disconnect_backends, clear_passphrase);
                         ctx.stack.set_visible_child_name("join");
                         ctx.ensure_prejoin_mic_monitor();
                         ctx.header.layout_btn.set_visible(false);
@@ -782,7 +781,7 @@ pub fn build_ui(
                             ctx.meeting.chat_buffer.set_text(&text);
                         }
                         let now_hhmm = jiff::Zoned::now().strftime("%H:%M").to_string();
-                        let safe = conflux_common::redact_url_secrets(&error);
+                        let safe = conflux_common::redact_embedded_url_secrets(&error);
                         append_chat_row_capped(
                             &ctx.meeting.chat_list,
                             &make_system_divider(
@@ -801,7 +800,7 @@ pub fn build_ui(
                         if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
                             continue;
                         }
-                        *ctx.raised_state.borrow_mut() = reverted_to;
+                        ctx.media.borrow_mut().raised_state = reverted_to;
                         ctx.meeting
                             .local_preview_hand_badge
                             .set_visible(reverted_to);
@@ -820,14 +819,14 @@ pub fn build_ui(
                                 DockStyle::Normal,
                             );
                         }
-                        let safe = conflux_common::redact_url_secrets(&error);
+                        let safe = conflux_common::redact_embedded_url_secrets(&error);
                         ctx.show_toast(&format!("Raise hand failed: {safe}"), 4);
                     }
                     UiMsg::ActionErrorToast(msg) | UiMsg::ActionStatusToast(msg) => {
                         if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
                             continue;
                         }
-                        ctx.show_toast(&conflux_common::redact_url_secrets(&msg), 4);
+                        ctx.show_toast(&conflux_common::redact_embedded_url_secrets(&msg), 4);
                     }
                     UiMsg::BreakoutBroadcastFailed { text, error } => {
                         if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
@@ -842,7 +841,7 @@ pub fn build_ui(
                         {
                             ctx.meeting.breakout_broadcast_entry.set_text(&text);
                         }
-                        let safe = conflux_common::redact_url_secrets(&error);
+                        let safe = conflux_common::redact_embedded_url_secrets(&error);
                         ctx.show_toast(&format!("Broadcast failed: {safe}"), 4);
                     }
                     UiMsg::PollCreateFailed {
@@ -878,7 +877,7 @@ pub fn build_ui(
                                 polls_composer::sync_poll_start_button_label(&ctx);
                             }
                         }
-                        let safe = conflux_common::redact_url_secrets(&error);
+                        let safe = conflux_common::redact_embedded_url_secrets(&error);
                         ctx.show_toast(&format!("Failed to start poll: {safe}"), 4);
                     }
                 }
@@ -918,4 +917,18 @@ pub fn build_ui(
         ux_regression_test,
         snapshot_dir,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn redact_embedded_url_secrets_preserves_trailing_passcode_keyword_after_url_query() {
+        let raw = "HTTP GET https://cms.example.org/call?token=supersecret failed: passcode required (not-authorized)";
+        let safe = conflux_common::redact_embedded_url_secrets(raw);
+        assert!(!safe.contains("supersecret"), "secret leaked: {safe}");
+        assert!(
+            crate::prejoin_view::error_requests_passcode(&safe),
+            "trailing passcode keyword was truncated: {safe}"
+        );
+    }
 }

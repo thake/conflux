@@ -258,7 +258,7 @@ pub(crate) fn rebuild_breakout_room_name_rows(ctx: &Rc<AppContext>) {
         list.remove(&child);
     }
     ctx.sync_breakout_phase_visibility();
-    let rooms_active = !ctx.active_breakout_rooms.borrow().is_empty();
+    let rooms_active = !ctx.media.borrow().active_breakout_rooms.is_empty();
     if !ctx.can_breakout_control.get() || rooms_active {
         return;
     }
@@ -268,11 +268,11 @@ pub(crate) fn rebuild_breakout_room_name_rows(ctx: &Rc<AppContext>) {
         .breakout_room_count_spin
         .value_as_int()
         .clamp(1, 24) as u32;
-    {
-        let mut names = ctx.breakout_room_names.borrow_mut();
-        normalize_room_names_draft(&mut names, room_count);
-    }
-    let snapshot = ctx.breakout_room_names.borrow().clone();
+    let snapshot = {
+        let mut m = ctx.media.borrow_mut();
+        normalize_room_names_draft(&mut m.breakout_room_names, room_count);
+        m.breakout_room_names.clone()
+    };
     for seq in 1..=room_count {
         let idx = (seq - 1) as usize;
         let row = GtkBox::builder()
@@ -306,11 +306,12 @@ pub(crate) fn rebuild_breakout_room_name_rows(ctx: &Rc<AppContext>) {
         let ctx_w = Rc::downgrade(ctx);
         entry.connect_changed(move |e| {
             if let Some(c) = ctx_w.upgrade() {
-                let mut names = c.breakout_room_names.borrow_mut();
-                if idx < names.len() {
-                    names[idx] = e.text().to_string();
+                {
+                    let mut m = c.media.borrow_mut();
+                    if idx < m.breakout_room_names.len() {
+                        m.breakout_room_names[idx] = e.text().to_string();
+                    }
                 }
-                drop(names);
                 // In-place DropDown model sync avoids tearing down Assign Attendees rows on every keystroke.
                 super::breakout_assign::sync_breakout_assignment_room_labels(&c);
             }
@@ -394,9 +395,9 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
                     c.meeting.breakout_template_name_entry.set_text(&tpl.name);
                     let has_custom_names = tpl.room_names.iter().any(|n| !n.trim().is_empty());
                     {
-                        let mut names = c.breakout_room_names.borrow_mut();
-                        *names = tpl.room_names.clone();
-                        normalize_room_names_draft(&mut names, tpl.room_count);
+                        let mut m = c.media.borrow_mut();
+                        m.breakout_room_names = tpl.room_names.clone();
+                        normalize_room_names_draft(&mut m.breakout_room_names, tpl.room_count);
                     }
                     c.meeting
                         .breakout_room_count_spin
@@ -440,7 +441,7 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
                     .breakout_room_count_spin
                     .value_as_int()
                     .clamp(1, 24) as u32;
-                let names = c.breakout_room_names.borrow().clone();
+                let names = c.media.borrow().breakout_room_names.clone();
                 let saved = {
                     let mut m = c.media.borrow_mut();
                     let res = m.settings.save_breakout_template(&name, count, &names);
@@ -486,7 +487,7 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
                     .breakout_room_count_spin
                     .value_as_int()
                     .clamp(1, 24) as u32;
-                let names = c.breakout_room_names.borrow().clone();
+                let names = c.media.borrow().breakout_room_names.clone();
                 let copy_suffix = tr("breakouts.template_copy_suffix");
                 let copied = {
                     let mut m = c.media.borrow_mut();

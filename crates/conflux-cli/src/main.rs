@@ -15,6 +15,9 @@ use std::path::PathBuf;
     about = "Headless CLI client, protocol inspector & multi-protocol video-loop bot runner for Conflux"
 )]
 struct Cli {
+    /// Disable GPU hardware video acceleration (CPU only)
+    #[arg(long, global = true)]
+    no_hw_accel: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -183,6 +186,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    if cli.no_hw_accel {
+        conflux_media::force_disable_hw_accel();
+    }
 
     match cli.command {
         Commands::Probe { url } => run_unified_probe(url).await?,
@@ -336,4 +342,34 @@ async fn run_unified_probe(raw_url: String) -> Result<(), Box<dyn std::error::Er
         report.capabilities.presentation_view,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_global_no_hw_accel_flag_before_and_after_subcommand() {
+        let default_cli = Cli::try_parse_from(["conflux-cli", "probe", "https://example.org/room"])
+            .expect("default probe parses");
+        assert!(!default_cli.no_hw_accel);
+
+        let before = Cli::try_parse_from([
+            "conflux-cli",
+            "--no-hw-accel",
+            "probe",
+            "https://example.org/room",
+        ])
+        .expect("--no-hw-accel before subcommand parses");
+        assert!(before.no_hw_accel);
+
+        let after = Cli::try_parse_from([
+            "conflux-cli",
+            "probe",
+            "https://example.org/room",
+            "--no-hw-accel",
+        ])
+        .expect("--no-hw-accel after subcommand parses");
+        assert!(after.no_hw_accel);
+    }
 }

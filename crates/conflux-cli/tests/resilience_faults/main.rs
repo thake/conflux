@@ -96,4 +96,5 @@ async fn wait_connected(rx: &mut tokio::sync::broadcast::Receiver<ConferenceEven
 
 mod bbb_livekit;
 mod cms;
+mod jitsi_matrix;
 mod turn_codecs;

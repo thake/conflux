@@ -68,6 +68,7 @@ pub enum MeetingCommand {
         annotation_ids: Vec<String>,
     },
     CreateBreakoutRooms(CreateBreakoutRoomsRequest),
+    LeaveBreakoutRoom,
     CloseBreakoutRooms,
     BroadcastBreakoutMessage {
         text: String,
@@ -221,6 +222,15 @@ pub(crate) async fn dispatch_meeting_command<B: MeetingBackend + ?Sized>(
                 })?;
             ctrl.create_rooms(req).await
         }
+        MeetingCommand::LeaveBreakoutRoom => {
+            let ctrl = backend
+                .breakouts()
+                .ok_or(CoreError::UnsupportedCapability {
+                    backend: proto,
+                    capability: "breakout_rooms",
+                })?;
+            ctrl.leave_room().await
+        }
         MeetingCommand::CloseBreakoutRooms => {
             let ctrl = backend
                 .breakouts()
@@ -264,8 +274,9 @@ pub(crate) async fn dispatch_meeting_command<B: MeetingBackend + ?Sized>(
 mod tests {
     use super::*;
     use crate::protocol::{
-        BackendProbeReport, Capabilities, ConferenceEvent, ModeratorController, PollController,
-        WhiteboardColor, WhiteboardController, WhiteboardShapeKind,
+        BackendProbeReport, BreakoutController, BreakoutJoinTarget, BreakoutRoom, Capabilities,
+        ConferenceEvent, ModeratorController, PollController, WhiteboardColor,
+        WhiteboardController, WhiteboardShapeKind,
     };
     use async_trait::async_trait;
     use std::sync::{Arc, Mutex};
@@ -355,10 +366,51 @@ mod tests {
         }
     }
 
+    #[async_trait]
+    impl BreakoutController for MockSubCtrl {
+        async fn list_rooms(&self) -> CoreResult<Vec<BreakoutRoom>> {
+            Ok(Vec::new())
+        }
+        async fn create_rooms(&self, req: CreateBreakoutRoomsRequest) -> CoreResult<()> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("bo_create:{}", req.room_count));
+            Ok(())
+        }
+        async fn join_room(&self, room_id: &str) -> CoreResult<BreakoutJoinTarget> {
+            Ok(BreakoutJoinTarget {
+                room_id: room_id.into(),
+                room_name: room_id.into(),
+                join_url: String::new(),
+            })
+        }
+        async fn leave_room(&self) -> CoreResult<()> {
+            self.log.lock().unwrap().push("bo_leave".into());
+            Ok(())
+        }
+        async fn close_all_rooms(&self) -> CoreResult<()> {
+            self.log.lock().unwrap().push("bo_close".into());
+            Ok(())
+        }
+        async fn extend_rooms(&self, extra_minutes: u32) -> CoreResult<()> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("bo_extend:{extra_minutes}"));
+            Ok(())
+        }
+        async fn send_broadcast_message(&self, message: &str) -> CoreResult<()> {
+            self.log.lock().unwrap().push(format!("bo_bcast:{message}"));
+            Ok(())
+        }
+    }
+
     struct StubBackend {
         tx: broadcast::Sender<ConferenceEvent>,
         sub: Option<Arc<MockSubCtrl>>,
         log: Arc<Mutex<Vec<String>>>,
+        include_breakouts: bool,
     }
 
     #[async_trait]
@@ -401,6 +453,13 @@ mod tests {
         fn whiteboard(&self) -> Option<Arc<dyn WhiteboardController>> {
             self.sub.clone().map(|c| c as Arc<dyn WhiteboardController>)
         }
+        fn breakouts(&self) -> Option<Arc<dyn BreakoutController>> {
+            if self.include_breakouts {
+                self.sub.clone().map(|c| c as Arc<dyn BreakoutController>)
+            } else {
+                None
+            }
+        }
     }
 
     #[tokio::test]
@@ -408,11 +467,12 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (tx, _) = broadcast::channel(8);
         let backend = StubBackend {
-            tx,
+            tx: tx.clone(),
             sub: Some(Arc::new(MockSubCtrl {
                 log: Arc::clone(&log),
             })),
             log: Arc::clone(&log),
+            include_breakouts: false,
         };
 
         backend
@@ -484,6 +544,30 @@ mod tests {
                 capability: "presentation_view"
             }
         ));
+        let leave_bo_err = backend
+            .send_command(MeetingCommand::LeaveBreakoutRoom)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            leave_bo_err,
+            CoreError::UnsupportedCapability {
+                backend: "stub",
+                capability: "breakout_rooms"
+            }
+        ));
+
+        let bo_backend = StubBackend {
+            tx,
+            sub: Some(Arc::new(MockSubCtrl {
+                log: Arc::clone(&log),
+            })),
+            log: Arc::clone(&log),
+            include_breakouts: true,
+        };
+        bo_backend
+            .send_command(MeetingCommand::LeaveBreakoutRoom)
+            .await
+            .unwrap();
 
         assert_eq!(
             *log.lock().unwrap(),
@@ -493,6 +577,7 @@ mod tests {
                 "admit:u1:true",
                 "poll_vote:p1:[0, 2]",
                 "wb_add:pg1:s1",
+                "bo_leave",
             ]
         );
     }

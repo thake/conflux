@@ -151,7 +151,6 @@ pub(crate) struct MediaState {
     pub(crate) self_mute_badge: Option<gtk4::glib::WeakRef<gtk4::Image>>,
     pub(crate) whiteboard_draw_bar: Option<gtk4::glib::WeakRef<gtk4::Box>>,
     pub(crate) docked_self_tile: Option<gtk4::glib::WeakRef<gtk4::Overlay>>,
-    pub(crate) self_speaking_active: bool,
     pub(crate) hide_non_video: bool,
     pub(crate) hide_whiteboard: bool,
     pub(crate) popout_window: Option<Window>,
@@ -179,8 +178,6 @@ pub(crate) struct MediaState {
     /// True when `mic_monitor` was started automatically as a raw Pre-Join level meter (so
     /// clicking Settings → Audio "Test Mic" upgrades it to DSP testing instead of turning it off).
     pub(crate) mic_monitor_is_auto_prejoin: bool,
-    pub(crate) last_typing_sent: Option<std::time::Instant>,
-    pub(crate) last_media_detail: String,
     pub(crate) settings: UserSettings,
     pub(crate) persist_settings: bool,
     pub(crate) background_effect: SharedBackgroundEffect,
@@ -230,16 +227,8 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_speakers_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) webrtc_media_started: bool,
     pub(crate) webrtc_media_pending: bool,
-    pub(crate) breakout_active_name: Option<String>,
-    pub(crate) breakout_active_deadline: Option<std::time::Instant>,
     /// Isolated video test pipeline for Settings -> "Test Local Video" (never touches meeting stage).
     pub(crate) settings_test_video: Option<VideoPipeline>,
-    /// True while signaling or media is actively reconnecting (pauses timer overwrites & notification spam).
-    pub(crate) is_reconnecting: bool,
-    /// Preserves a server-sent disconnect reason (e.g., CMS `removedByHost`) across an immediate `Left`.
-    pub(crate) last_disconnect_error: Option<String>,
-    /// Prevents repeating the E2EE passphrase-mismatch banner every second.
-    pub(crate) e2ee_mismatch_warned: bool,
     /// Portable multi-backend desktop screen-sleep & suspend inhibitor (GTK + Freedesktop Portal + ScreenSaver).
     pub(crate) inhibitor: crate::desktop_env::PortableInhibitor,
     /// Logical guard tracking whether screen-sleep / suspend inhibition is currently held for an active call.
@@ -331,7 +320,6 @@ impl MediaState {
             self_mute_badge: None,
             whiteboard_draw_bar: None,
             docked_self_tile: None,
-            self_speaking_active: false,
             hide_non_video: false,
             hide_whiteboard: false,
             popout_window: None,
@@ -350,8 +338,6 @@ impl MediaState {
             prejoin_video: None,
             mic_monitor: None,
             mic_monitor_is_auto_prejoin: false,
-            last_typing_sent: None,
-            last_media_detail: "Not connected".into(),
             background_effect: conflux_media::new_shared_background_effect(
                 conflux_media::BackgroundEffect::Off,
             ),
@@ -396,12 +382,7 @@ impl MediaState {
             webrtc_speakers_task: None,
             webrtc_media_started: false,
             webrtc_media_pending: false,
-            breakout_active_name: None,
-            breakout_active_deadline: None,
             settings_test_video: None,
-            is_reconnecting: false,
-            last_disconnect_error: None,
-            e2ee_mismatch_warned: false,
             inhibitor: crate::desktop_env::PortableInhibitor::default(),
             inhibit_active: false,
         }

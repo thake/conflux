@@ -1,8 +1,16 @@
 use super::*;
 
+struct PipelineNullGuard(gst::Pipeline);
+
+impl Drop for PipelineNullGuard {
+    fn drop(&mut self) {
+        let _ = self.0.set_state(gst::State::Null);
+    }
+}
+
 #[tokio::test]
 async fn webrtc_h264_hw_or_sw_loopback_decodes_non_black_frames() {
-    let _ = crate::init();
+    crate::init().expect("GStreamer init");
     let (mut peer_a, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
         audio: false,
         video: true,
@@ -71,6 +79,7 @@ async fn webrtc_h264_hw_or_sw_loopback_decodes_non_black_frames() {
         .unwrap()
         .downcast::<gst_app::AppSrc>()
         .unwrap();
+    crate::pipeline::configure_live_appsrc(&appsrc, 16, 4 * 1024 * 1024);
     let parse = gst::ElementFactory::make("h264parse").build().unwrap();
     let built_dec = hwaccel::build_video_decoder(VideoCodec::H264, hwaccel::is_hw_accel_enabled())
         .expect("build H.264 decoder");
@@ -120,6 +129,7 @@ async fn webrtc_h264_hw_or_sw_loopback_decodes_non_black_frames() {
             gst::PadProbeReturn::Ok
         });
     rx_pipe.set_state(gst::State::Playing).unwrap();
+    let _rx_guard = PipelineNullGuard(rx_pipe.clone());
 
     let rx_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     let mut h264_samples = 0u32;
@@ -140,6 +150,14 @@ async fn webrtc_h264_hw_or_sw_loopback_decodes_non_black_frames() {
             let _ = appsrc.push_buffer(buf);
         }
     }
+    let sender_enc_label = sender.encoder_label().to_string();
+    let built_dec_label = built_dec.display_label();
+    let _ = appsrc.end_of_stream();
+    drop(sender);
+    handle_a.stop();
+    handle_b.stop();
+    drop(_rx_guard);
+
     assert!(
         h264_samples >= 3,
         "Expected >=3 H.264 samples over DTLS-SRTP"
@@ -147,18 +165,14 @@ async fn webrtc_h264_hw_or_sw_loopback_decodes_non_black_frames() {
     assert!(
         non_black.load(Ordering::Relaxed) >= 5,
         "Expected >=5 non-black decoded H.264 RGBA frames (enc={}, dec={})",
-        sender.encoder_label(),
-        built_dec.display_label()
+        sender_enc_label,
+        built_dec_label
     );
-
-    drop(sender);
-    handle_a.stop();
-    handle_b.stop();
-    let _ = rx_pipe.set_state(gst::State::Null);
 }
 
 #[tokio::test]
 async fn webrtc_h264_offer_falls_back_to_vp8_when_remote_only_supports_vp8() {
+    crate::init().expect("GStreamer init");
     let (mut peer_a, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
         audio: false,
         video: true,
@@ -191,6 +205,7 @@ async fn webrtc_h264_offer_falls_back_to_vp8_when_remote_only_supports_vp8() {
 
 #[tokio::test]
 async fn webrtc_simulcast_offer_advertises_rid_and_simulcast_lines() {
+    crate::init().expect("GStreamer init");
     let (_peer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
         audio: false,
         video: true,

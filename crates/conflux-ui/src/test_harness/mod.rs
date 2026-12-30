@@ -59,6 +59,117 @@ pub fn set_ux_filter(filter: Option<String>) {
 
 /// Returns `true` if the UX regression case `case_id` should run under the active
 /// `CONFLUX_UX_FILTER` / `--ux-filter` setting (case-insensitive substring match).
+#[cfg(all(
+    feature = "protocol-sfb",
+    feature = "protocol-bbb",
+    feature = "protocol-cms",
+    feature = "protocol-jitsi",
+    feature = "protocol-livekit",
+    feature = "protocol-matrix"
+))]
+pub(crate) struct StubControllerBackend {
+    pub(crate) breakouts: Option<Arc<dyn conflux_core::BreakoutController>>,
+    pub(crate) polls: Option<Arc<dyn conflux_core::PollController>>,
+}
+
+#[cfg(all(
+    feature = "protocol-sfb",
+    feature = "protocol-bbb",
+    feature = "protocol-cms",
+    feature = "protocol-jitsi",
+    feature = "protocol-livekit",
+    feature = "protocol-matrix"
+))]
+impl conflux_core::MeetingBackend for StubControllerBackend {
+    fn protocol_id(&self) -> &'static str {
+        "bbb"
+    }
+    fn display_name(&self) -> &'static str {
+        "Stub Backend"
+    }
+    fn capabilities(&self) -> conflux_core::Capabilities {
+        conflux_core::Capabilities::default()
+    }
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<conflux_core::ConferenceEvent> {
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        rx
+    }
+    fn probe<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _url: &'life1 str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = conflux_core::CoreResult<conflux_core::BackendProbeReport>,
+                > + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Err(conflux_core::CoreError::NotConnected) })
+    }
+    fn join<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 mut self,
+        _url: &'life1 str,
+        _name: &'life2 str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = conflux_core::CoreResult<()>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Ok(()) })
+    }
+    fn send_chat<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _text: &'life1 str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = conflux_core::CoreResult<()>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Ok(()) })
+    }
+    fn send_typing<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = conflux_core::CoreResult<()>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Ok(()) })
+    }
+    fn leave<'life0, 'async_trait>(
+        &'life0 mut self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = conflux_core::CoreResult<()>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Ok(()) })
+    }
+    fn breakouts(&self) -> Option<Arc<dyn conflux_core::BreakoutController>> {
+        self.breakouts.clone()
+    }
+    fn polls(&self) -> Option<Arc<dyn conflux_core::PollController>> {
+        self.polls.clone()
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) fn ux_should_run(case_id: &str) -> bool {
     if let Some(override_filter) = UX_FILTER_OVERRIDE.get() {
@@ -84,11 +195,7 @@ pub(crate) fn ux_should_run(case_id: &str) -> bool {
 #[derive(Clone)]
 pub(crate) struct TestHarnessHandles {
     pub(crate) active_backend:
-        Arc<tokio::sync::Mutex<Option<Box<dyn conflux_core::MeetingBackend>>>>,
-    pub(crate) active_breakouts:
-        Arc<tokio::sync::Mutex<Option<Arc<dyn conflux_core::BreakoutController>>>>,
-    pub(crate) active_polls: Arc<tokio::sync::Mutex<Option<Arc<dyn conflux_core::PollController>>>>,
-    pub(crate) active_slide_for_draw: Rc<RefCell<Option<conflux_core::PresentationSlide>>>,
+        Arc<tokio::sync::RwLock<Option<Box<dyn conflux_core::MeetingBackend>>>>,
     pub(crate) aec_check: gtk4::CheckButton,
     pub(crate) agc_check: gtk4::CheckButton,
     pub(crate) app: gtk4::Application,
@@ -192,7 +299,7 @@ pub(crate) struct TestHarnessHandles {
     pub(crate) notif_unfocused_check: gtk4::CheckButton,
     pub(crate) ns_dropdown: gtk4::DropDown,
     pub(crate) parked_main_backend:
-        Arc<tokio::sync::Mutex<Option<Box<dyn conflux_core::MeetingBackend>>>>,
+        Arc<tokio::sync::RwLock<Option<Box<dyn conflux_core::MeetingBackend>>>>,
     pub(crate) participants_list: gtk4::ListBox,
     pub(crate) passphrase_box: gtk4::Box,
     pub(crate) passphrase_label: gtk4::Label,
@@ -225,7 +332,6 @@ pub(crate) struct TestHarnessHandles {
     pub(crate) probe_btn: gtk4::Button,
     pub(crate) protocol_badge: gtk4::Label,
     pub(crate) raise_hand_btn: gtk4::Button,
-    pub(crate) raised_state: Rc<RefCell<bool>>,
     pub(crate) reaction_toast_label: gtk4::Label,
     pub(crate) reactions_btn: gtk4::MenuButton,
     pub(crate) rebuild_rooms: Rc<dyn Fn()>,

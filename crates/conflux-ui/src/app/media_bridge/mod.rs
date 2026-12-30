@@ -1,52 +1,17 @@
-#![allow(unused_imports)]
-use super::context::{
-    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, format_shortcut_hint,
-};
-use crate::chat::{
-    MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_system_divider, sync_drawer_ui,
-    update_typing_label,
-};
-use crate::config::{
-    NotificationSettings, UserSettings, extract_host_key, parse_tags, redact_url_secrets,
-    suggest_room_name,
-};
+use super::context::AppContext;
+pub(super) use crate::chat::{MAX_CHAT_ROWS, append_chat_row_capped, make_system_divider};
 use crate::i18n::tr;
-use crate::prejoin_view::{
-    PassphraseMode, RoomListAction, append_passcode_to_url, detect_url_passphrase_mode,
-    error_requests_passcode, extract_url_e2ee_secret, normalize_meeting_url,
-    refresh_recent_meetings_popover, refresh_rooms_list,
-};
-use crate::presentation::{clear_slide_pixbuf_cache, render_presentation_slide_texture};
-use crate::registry::default_registry;
-use crate::shortcuts::{
-    ShortcutAction, assign_binding_resolving_conflicts, format_binding, matches_binding,
-    matches_key_only,
-};
+pub(super) use crate::session_machine::{Page, SessionEffect, SessionInput};
 use crate::stage::{rebuild_stage, sync_popout_window};
-use crate::state::{
-    BreakoutTimerEntry, LayoutMode, RemoteTileData, UiMsg, format_breakout_countdown,
-    hot_switch_audio_devices_selective, hot_switch_camera_device,
-};
-use crate::theme::{
-    DockStyle, StatusKind, apply_appearance, set_dock_btn_state, set_header_status,
-    set_self_pip_speaking,
-};
-use crate::ui_helpers::{
-    DEPARTED_RECIPIENT_SENTINEL, attach_moderator_menu, dispatch_notification,
-    format_compact_protocol_badge, format_participant_status_label, sync_chat_recipient_dropdown,
-};
-use conflux_core::{ConferenceEvent, ConferenceState, CreateBreakoutRoomsRequest};
-use conflux_media::{
-    AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor, NotificationSound,
-    VideoPipeline, VideoSource, WebRtcAudioPlayer, WebRtcMicSender, WebRtcVideoDecoderTile,
-    WebRtcVideoSender, play_sound_cue, play_test_chime, request_wayland_screencast,
+pub(super) use crate::state::LayoutMode;
+use crate::state::{RemoteTileData, UiMsg, hot_switch_camera_device};
+use crate::theme::{DockStyle, StatusKind, set_dock_btn_state, set_header_status};
+pub(super) use conflux_media::{
+    VideoSource, WebRtcAudioPlayer, WebRtcMicSender, WebRtcVideoDecoderTile, WebRtcVideoSender,
 };
 use gtk4::gdk;
-use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{Box as GtkBox, Button, CheckButton, EventControllerKey, Label, Orientation};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -290,14 +255,28 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                 if cur_page.as_deref() == Some("lobby") {
                     m.webrtc_media_pending = true;
                 }
+                drop(m);
+                ctx.sync_session_machine_media();
+                return;
+            }
+            ctx.session_sm.borrow_mut().sync_page(Page::Meeting);
+            let sgen = ctx.session_gen.load(std::sync::atomic::Ordering::SeqCst);
+            let fx = ctx.drive_session(SessionInput::WebRtcMediaFailed {
+                session_gen: sgen,
+                start_gen,
+            });
+            if fx.contains(&SessionEffect::DropStaleEvent) {
                 return;
             }
             {
                 let mut m = media.borrow_mut();
                 m.webrtc_media_started = false;
-                m.webrtc_media_pending = false;
+                // Keep `webrtc_media_pending` aligned with `SessionMachine::WebRtcMediaFailed`
+                // so a subsequent Lobby -> Meeting re-admission or reconnect retries media cleanly.
+                m.webrtc_media_pending = true;
                 m.connected_since = None;
             }
+            ctx.sync_session_machine_media();
             set_header_status(
                 &status_pill,
                 &status_dot,

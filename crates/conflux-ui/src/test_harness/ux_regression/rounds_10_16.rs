@@ -35,6 +35,8 @@ pub(super) async fn run_rounds_10_16(
         *ran_cases += 1;
         struct SlowFailingMainBackend {
             left_called: Arc<std::sync::atomic::AtomicBool>,
+            media_entered: Arc<std::sync::atomic::AtomicBool>,
+            media_gate: Arc<tokio::sync::Notify>,
             ev_tx: tokio::sync::broadcast::Sender<ConferenceEvent>,
         }
         impl conflux_core::MeetingBackend for SlowFailingMainBackend {
@@ -179,8 +181,11 @@ pub(super) async fn run_rounds_10_16(
                 'life0: 'async_trait,
                 Self: 'async_trait,
             {
-                Box::pin(async {
-                    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                let entered = Arc::clone(&self.media_entered);
+                let gate = Arc::clone(&self.media_gate);
+                Box::pin(async move {
+                    entered.store(true, std::sync::atomic::Ordering::SeqCst);
+                    gate.notified().await;
                     Err(conflux_core::CoreError::Media(
                         "simulated media failure".into(),
                     ))
@@ -189,28 +194,60 @@ pub(super) async fn run_rounds_10_16(
         }
 
         let left_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let media_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let media_gate = Arc::new(tokio::sync::Notify::new());
         let left_chk = Arc::clone(&left_called);
+        let entered_chk = Arc::clone(&media_entered);
+        let gate_chk = Arc::clone(&media_gate);
         let parked_slot = Arc::clone(&parked_main_u);
         rt_u.block_on(async move {
             let (ev_tx, _) = tokio::sync::broadcast::channel(8);
-            *parked_slot.lock().await = Some(Box::new(SlowFailingMainBackend {
+            *parked_slot.write().await = Some(Box::new(SlowFailingMainBackend {
                 left_called: left_chk,
+                media_entered: entered_chk,
+                media_gate: gate_chk,
                 ev_tx,
             }));
         });
         stack_u.set_visible_child_name("meeting");
+        let _ = ui_tx_u
+            .send(UiMsg::Conference(ConferenceEvent::StateChanged(
+                ConferenceState::Connected,
+            )))
+            .await;
+        tick().await;
         in_br_u.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = ui_tx_u.send(UiMsg::ReturnToMainRoom).await;
-        tick().await;
-        // User clicks Leave while ReturnToMainRoom's start_webrtc_media() is still in flight
+        for _ in 0..300 {
+            if media_entered.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            glib::timeout_future(std::time::Duration::from_millis(10)).await;
+        }
+        if !media_entered.load(std::sync::atomic::Ordering::SeqCst) {
+            failures.push(
+                "R10.2: ReturnToMainRoom never entered start_webrtc_media() before Leave".into(),
+            );
+        }
+        // User clicks Leave while ReturnToMainRoom's start_webrtc_media() is deterministically blocked in flight
         leave_btn_u.emit_clicked();
-        glib::timeout_future(std::time::Duration::from_millis(650)).await;
         tick().await;
+        media_gate.notify_waiters();
+        for _ in 0..300 {
+            let active_empty = {
+                let slot = Arc::clone(&active_backend_u);
+                rt_u.block_on(async move { slot.read().await.is_none() })
+            };
+            if left_called.load(std::sync::atomic::Ordering::SeqCst) && active_empty {
+                break;
+            }
+            glib::timeout_future(std::time::Duration::from_millis(10)).await;
+        }
         tick().await;
 
         let leaked_backend = {
             let slot = Arc::clone(&active_backend_u);
-            rt_u.block_on(async move { slot.lock().await.is_some() })
+            rt_u.block_on(async move { slot.read().await.is_some() })
         };
         let left_was_called = left_called.load(std::sync::atomic::Ordering::SeqCst);
         let leaked_roster = !media_u.borrow().roster_participants.is_empty();
@@ -222,7 +259,7 @@ pub(super) async fn run_rounds_10_16(
         }
         let slot_clean = Arc::clone(&active_backend_u);
         rt_u.block_on(async move {
-            *slot_clean.lock().await = None;
+            *slot_clean.write().await = None;
         });
     }
 

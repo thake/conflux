@@ -22,7 +22,6 @@ pub(crate) fn scale_screenshare_dimensions(src_w: u32, src_h: u32) -> (i32, i32)
     (w, h)
 }
 
-#[allow(unused_variables)]
 pub(super) fn handle_screencast_ready(
     ctx: &Rc<AppContext>,
     mut sc: conflux_media::ScreenCastSession,
@@ -224,7 +223,7 @@ pub(super) fn handle_screencast_ready(
     }
     rt_for_media.spawn_blocking(move || drop(sc));
     if active_backend_for_loop
-        .try_lock()
+        .try_read()
         .ok()
         .is_some_and(|g| g.is_some())
     {

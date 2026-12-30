@@ -71,7 +71,7 @@ required-features = ["protocol-bbb"]
 
 [[test]]
 name = "resilience_faults"
-required-features = ["protocol-sfb", "protocol-bbb", "protocol-livekit", "protocol-cms"]
+required-features = ["protocol-sfb", "protocol-bbb", "protocol-livekit", "protocol-cms", "protocol-jitsi", "protocol-matrix"]
 
 [[test]]
 name = "live_cms_av"

@@ -115,7 +115,11 @@ pub(super) async fn run_rounds_34(
             .await;
 
         // 1. Immediate vote failure must roll back optimistic `voted_poll_options` & button CSS
-        *h.active_polls.lock().await = Some(Arc::new(FailingPollCtrl { gate: None }));
+        *h.active_backend.write().await =
+            Some(Box::new(crate::test_harness::StubControllerBackend {
+                breakouts: None,
+                polls: Some(Arc::new(FailingPollCtrl { gate: None })),
+            }));
         let _ = ui_tx
             .send(UiMsg::Conference(ConferenceEvent::PollUpdated(Some(
                 conflux_core::ConferencePoll {
@@ -164,9 +168,13 @@ pub(super) async fn run_rounds_34(
 
         // 2. Delayed vote failure after poll-r34-b replaces poll-r34-a must NOT touch poll-r34-b
         let gate = Arc::new(tokio::sync::Notify::new());
-        *h.active_polls.lock().await = Some(Arc::new(FailingPollCtrl {
-            gate: Some(Arc::clone(&gate)),
-        }));
+        *h.active_backend.write().await =
+            Some(Box::new(crate::test_harness::StubControllerBackend {
+                breakouts: None,
+                polls: Some(Arc::new(FailingPollCtrl {
+                    gate: Some(Arc::clone(&gate)),
+                })),
+            }));
         if let Some(btn) = h
             .poll_options_box
             .first_child()
@@ -207,7 +215,7 @@ pub(super) async fn run_rounds_34(
                 "R34.1: stale vote failure from poll-r34-a clobbered newer poll-r34-b state".into(),
             );
         }
-        *h.active_polls.lock().await = None;
+        *h.active_backend.write().await = None;
     }
 
     // R34.2: Deferred participant row swap while popover is open + cleanup on ParticipantLeft

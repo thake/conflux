@@ -69,6 +69,7 @@ pub enum SessionInput {
     ServerConnecting { session_gen: u64 },
     ServerInLobby { session_gen: u64 },
     ServerConnected { session_gen: u64 },
+    ServerMediaReady { session_gen: u64, media_ready: bool },
     ServerDenied { session_gen: u64 },
     ServerLeft { session_gen: u64 },
     ServerFailed { session_gen: u64 },
@@ -148,6 +149,18 @@ impl SessionMachine {
         self.state.breakout_gen = breakout_gen;
     }
 
+    /// Synchronize `webrtc_media_started` / `webrtc_media_pending` when an imperative shell
+    /// transition (e.g., native media or breakout return) adjusts media flags directly.
+    pub fn sync_media_flags(&mut self, webrtc_media_started: bool, webrtc_media_pending: bool) {
+        self.state.webrtc_media_started = webrtc_media_started;
+        self.state.webrtc_media_pending = webrtc_media_pending;
+    }
+
+    /// Synchronize active page when the imperative shell transitions directly (e.g., test harness).
+    pub fn sync_page(&mut self, page: Page) {
+        self.state.page = page;
+    }
+
     pub fn reduce(&mut self, input: SessionInput) -> Vec<SessionEffect> {
         match input {
             SessionInput::JoinRequested => {
@@ -209,6 +222,8 @@ impl SessionMachine {
                 }
                 let had_live_call =
                     self.state.page == Page::Meeting || self.state.webrtc_media_started;
+                let had_media_armed =
+                    self.state.webrtc_media_started || self.state.webrtc_media_pending;
                 self.state.webrtc_start_gen = self.state.webrtc_start_gen.wrapping_add(1);
                 self.state.page = Page::Lobby;
                 self.state.status = SessionStatus::InLobby;
@@ -216,7 +231,7 @@ impl SessionMachine {
                 self.state.is_reconnecting = false;
                 self.state.in_breakout = false;
                 self.state.webrtc_media_started = false;
-                self.state.webrtc_media_pending = true;
+                self.state.webrtc_media_pending = had_media_armed;
                 let mut effects = vec![SessionEffect::AbortInFlightWebRtcStart];
                 if had_live_call {
                     effects.push(SessionEffect::TeardownMedia);
@@ -239,11 +254,41 @@ impl SessionMachine {
                 ];
                 if self.should_trigger_webrtc_start() {
                     self.state.webrtc_start_gen = self.state.webrtc_start_gen.wrapping_add(1);
+                    self.state.webrtc_media_pending = false;
+                    self.state.webrtc_media_started = true;
                     effects.push(SessionEffect::StartWebRtcMedia {
                         start_gen: self.state.webrtc_start_gen,
                     });
                 }
                 effects
+            }
+            SessionInput::ServerMediaReady {
+                session_gen,
+                media_ready,
+            } => {
+                if !self.is_current_session(session_gen) {
+                    return vec![SessionEffect::DropStaleEvent];
+                }
+                if !media_ready {
+                    if !self.state.webrtc_media_started {
+                        self.state.webrtc_media_pending = false;
+                    }
+                    return Vec::new();
+                }
+                if self.state.webrtc_media_started {
+                    return Vec::new();
+                }
+                if self.state.page == Page::Meeting {
+                    self.state.webrtc_media_pending = false;
+                    self.state.webrtc_media_started = true;
+                    self.state.webrtc_start_gen = self.state.webrtc_start_gen.wrapping_add(1);
+                    vec![SessionEffect::StartWebRtcMedia {
+                        start_gen: self.state.webrtc_start_gen,
+                    }]
+                } else {
+                    self.state.webrtc_media_pending = true;
+                    Vec::new()
+                }
             }
             SessionInput::ServerDenied { session_gen } => {
                 if !self.is_current_session(session_gen) {
@@ -305,7 +350,7 @@ impl SessionMachine {
                 self.state.breakout_gen = self.state.breakout_gen.wrapping_add(1);
                 self.state.webrtc_start_gen = self.state.webrtc_start_gen.wrapping_add(1);
                 self.state.webrtc_media_started = false;
-                self.state.webrtc_media_pending = true;
+                self.state.webrtc_media_pending = false;
                 vec![
                     SessionEffect::AbortInFlightWebRtcStart,
                     SessionEffect::TeardownMedia,

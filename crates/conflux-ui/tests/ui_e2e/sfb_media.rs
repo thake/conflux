@@ -615,6 +615,8 @@ fn headless_gtk4_ui_live_sfb_e2e() {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let stop_peer = Arc::new(Notify::new());
     let stop_peer_task = Arc::clone(&stop_peer);
+    let ready_peer = Arc::new(Notify::new());
+    let ready_peer_task = Arc::clone(&ready_peer);
     let peer_url = meeting_url.clone();
 
     let peer_handle = rt.spawn(async move {
@@ -809,6 +811,7 @@ fn headless_gtk4_ui_live_sfb_e2e() {
             peer_vbss_tx.set_quality_controller(Arc::clone(q));
         }
         peer_vbss_tx.start().expect("live peer VbSS tx start");
+        ready_peer_task.notify_one();
 
         let _ = tokio::time::timeout(Duration::from_secs(45), stop_peer_task.notified()).await;
 
@@ -833,8 +836,12 @@ fn headless_gtk4_ui_live_sfb_e2e() {
         (rx_audio_frames, rx_video_frames)
     });
 
-    // Give peer 2s to connect and publish into RTCAVMCU + RTCASMCU before GTK4 UI joins
-    std::thread::sleep(Duration::from_secs(2));
+    // Wait deterministically until the live peer has started AV + VbSS publishing before GTK4 UI joins
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(25), ready_peer.notified())
+            .await
+            .expect("live SfB peer did not become ready to publish AV + VbSS");
+    });
 
     let bin = env!("CARGO_BIN_EXE_conflux");
     let output = headless

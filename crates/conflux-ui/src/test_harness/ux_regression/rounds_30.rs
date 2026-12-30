@@ -157,9 +157,12 @@ pub(super) async fn run_rounds_30(
         let ctrl = Arc::new(RecordingBreakoutCtrl::default());
         {
             let ctrl_trait: Arc<dyn conflux_core::BreakoutController> = ctrl.clone();
-            let slot = Arc::clone(&h.active_breakouts);
+            let slot = Arc::clone(&h.active_backend);
             h.rt.block_on(async move {
-                *slot.lock().await = Some(ctrl_trait);
+                *slot.write().await = Some(Box::new(crate::test_harness::StubControllerBackend {
+                    breakouts: Some(ctrl_trait),
+                    polls: None,
+                }));
             });
         }
         let bbb_caps = conflux_core::Capabilities {
@@ -345,9 +348,12 @@ pub(super) async fn run_rounds_30(
         let ctrl = Arc::new(RecordingBreakoutCtrl::default());
         {
             let ctrl_trait: Arc<dyn conflux_core::BreakoutController> = ctrl.clone();
-            let slot = Arc::clone(&h.active_breakouts);
+            let slot = Arc::clone(&h.active_backend);
             h.rt.block_on(async move {
-                *slot.lock().await = Some(ctrl_trait);
+                *slot.write().await = Some(Box::new(crate::test_harness::StubControllerBackend {
+                    breakouts: Some(ctrl_trait),
+                    polls: None,
+                }));
             });
         }
         let _ = ui_tx
@@ -584,9 +590,12 @@ pub(super) async fn run_rounds_30(
         let pctrl = Arc::new(RecordingPollCtrl::default());
         {
             let trait_obj: Arc<dyn conflux_core::PollController> = pctrl.clone();
-            let slot = Arc::clone(&h.active_polls);
+            let slot = Arc::clone(&h.active_backend);
             h.rt.block_on(async move {
-                *slot.lock().await = Some(trait_obj);
+                *slot.write().await = Some(Box::new(crate::test_harness::StubControllerBackend {
+                    breakouts: None,
+                    polls: Some(trait_obj),
+                }));
             });
         }
         let _ = ui_tx

@@ -1,5 +1,10 @@
 use super::*;
 
+pub(super) fn format_ws_connect_error(safe_ws: &str, err_msg: &str) -> String {
+    let safe_err = conflux_common::redact_embedded_url_secrets(err_msg);
+    format!("connect {safe_ws}: {safe_err}")
+}
+
 impl JitsiClient {
     pub async fn join(&self, raw_url: &str, display_name: &str) -> Result<()> {
         let (parsed, cfg) = self.probe(raw_url).await?;
@@ -77,10 +82,7 @@ impl JitsiClient {
             conflux_common::proxy::DEFAULT_CONNECT_TIMEOUT,
         )
         .await
-        .map_err(|e| {
-            let safe_err = crate::url::redact_url_for_error(&e.to_string());
-            JitsiError::WebSocket(format!("connect {safe_ws}: {safe_err}"))
-        })?;
+        .map_err(|e| JitsiError::WebSocket(format_ws_connect_error(&safe_ws, &e.to_string())))?;
 
         info!(ws = %safe_ws, room = %room_jid, nick = %local_nick, "Connected to Jitsi XMPP WebSocket");
 

@@ -1,45 +1,7 @@
 use super::*;
 
 pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
-    let active_polls_for_loop = Arc::clone(&ctx.active_polls);
-    let active_slide_for_loop = Rc::clone(&ctx.active_slide_for_draw);
-    let app_for_quit = ctx.app.clone();
-    let breakout_banner_for_loop = ctx.meeting.breakout_active_banner.clone();
-    let breakout_label_for_loop = ctx.meeting.breakout_active_label.clone();
-    let chat_list = ctx.meeting.chat_list.clone();
-    let chat_scroll_for_loop = ctx.meeting.chat_scroll.clone();
-    let current_poll_id_for_loop = Rc::clone(&ctx.current_poll_id);
-    let latest_presentation = Rc::clone(&ctx.latest_presentation);
-    let layout_btn_for_loop = ctx.header.layout_btn.clone();
-    let local_preview_for_loop = ctx.meeting.local_preview_frame.clone();
     let media = Rc::clone(&ctx.media);
-    let name_entry_for_media = ctx.prejoin.name_entry.clone();
-    let people_dock_for_loop = ctx.meeting.people_dock_btn.clone();
-    let poll_cancel_for_loop = ctx.meeting.poll_cancel_btn.clone();
-    let poll_options_for_loop = ctx.meeting.poll_options_box.clone();
-    let poll_publish_for_loop = ctx.meeting.poll_publish_btn.clone();
-    let poll_question_for_loop = ctx.meeting.poll_question_label.clone();
-    let poll_status_for_loop = ctx.meeting.poll_status_label.clone();
-    let polls_dock_for_loop = ctx.meeting.polls_dock_btn.clone();
-    let popout_check_for_loop = ctx.header.popout_screen_check.clone();
-    let presentation_render_pending = Rc::clone(&ctx.presentation_render_pending);
-    let reaction_gen_for_loop = Rc::clone(&ctx.reaction_toast_gen);
-    let reaction_toast_for_loop = ctx.meeting.reaction_toast_label.clone();
-    let rt_for_media = Arc::clone(&ctx.rt);
-    let session_gen_for_loop = Arc::clone(&ctx.session_gen);
-    let show_sidebar_for_loop = ctx.header.show_sidebar_check.clone();
-    let sidebar_dock_for_loop = ctx.meeting.sidebar_dock_btn.clone();
-    let sidebar_for_loop = ctx.meeting.sidebar.clone();
-    let sidebar_stack_for_loop = ctx.meeting.sidebar_stack.clone();
-    let sidebar_title_for_loop = ctx.meeting.sidebar_title.clone();
-    let stack = ctx.stack.clone();
-    let stack_for_loop = ctx.stack.clone();
-    let stage_container = ctx.meeting.stage_container.clone();
-    let tx_for_media = ctx.ui_tx.clone();
-    let typing_label_for_loop = ctx.meeting.typing_label.clone();
-    let video_picture = ctx.meeting.video_picture.clone();
-    let wb_draw_toggle_for_loop = ctx.meeting.wb_draw_toggle_btn.clone();
-    let window_for_loop = ctx.window.clone();
     match ev {
         ConferenceEvent::ChatReceived(chat) => {
             let time = chat
@@ -54,11 +16,12 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 Some(_) => format!("{} (Private)", chat.sender_name),
                 None => chat.sender_name.clone(),
             };
-            let chat_visible = stack_for_loop.visible_child_name().as_deref() == Some("meeting")
-                && window_for_loop.is_visible()
-                && sidebar_for_loop.is_visible()
-                && sidebar_stack_for_loop.visible_child_name().as_deref() == Some("chat");
-            let adj = chat_scroll_for_loop.vadjustment();
+            let chat_list = &ctx.meeting.chat_list;
+            let chat_visible = ctx.stack.visible_child_name().as_deref() == Some("meeting")
+                && ctx.window.is_visible()
+                && ctx.meeting.sidebar.is_visible()
+                && ctx.meeting.sidebar_stack.visible_child_name().as_deref() == Some("chat");
+            let adj = ctx.meeting.chat_scroll.vadjustment();
             let prev_val = adj.value();
             let is_self = chat.is_self;
             let should_autoscroll = chat_visible
@@ -66,14 +29,14 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     || (adj.upper() - adj.page_size()) <= 1.0
                     || (prev_val + adj.page_size() >= adj.upper() - 48.0));
             append_chat_row_capped(
-                &chat_list,
+                chat_list,
                 &make_chat_bubble(&display_sender, &chat.text, &time, is_self),
                 MAX_CHAT_ROWS,
             );
             let appended_row = chat_list.last_child();
             if should_autoscroll {
                 ctx.meeting.chat_new_msgs_btn.set_visible(false);
-                let scroll_c = chat_scroll_for_loop.clone();
+                let scroll_c = ctx.meeting.chat_scroll.clone();
                 glib::idle_add_local_once(move || {
                     let adj = scroll_c.vadjustment();
                     // Respect a user who scrolled upward before this idle callback ran.
@@ -98,7 +61,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             let (count, unread) = {
                 let mut m = media.borrow_mut();
                 m.typing_users.remove(&chat.sender_name);
-                update_typing_label(&typing_label_for_loop, &m.typing_users);
+                update_typing_label(&ctx.meeting.typing_label, &m.typing_users);
                 if !chat.is_self && !chat_visible {
                     let existing_valid = m
                         .first_unread_chat_row
@@ -121,17 +84,14 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 (m.participant_meta.len(), m.unread_chat_count)
             };
             if !chat.is_self && !chat_visible {
-                let tab = sidebar_stack_for_loop
+                let tab = ctx
+                    .meeting
+                    .sidebar_stack
                     .visible_child_name()
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "chat".into());
-                sync_drawer_ui(
-                    &sidebar_for_loop,
-                    &sidebar_stack_for_loop,
-                    &sidebar_title_for_loop,
-                    &sidebar_dock_for_loop,
-                    &people_dock_for_loop,
-                    show_sidebar_for_loop.is_active(),
+                ctx.sync_drawer(
+                    ctx.header.show_sidebar_check.is_active(),
                     &tab,
                     count,
                     unread,
@@ -139,8 +99,8 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             }
             if !chat.is_self {
                 dispatch_notification(
-                    &app_for_quit,
-                    &window_for_loop,
+                    &ctx.app,
+                    &ctx.window,
                     &media,
                     NotificationSound::Chat,
                     "conflux-chat",
@@ -155,7 +115,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             emoji,
         } => {
             let local_name = {
-                let raw = name_entry_for_media.text().trim().to_string();
+                let raw = ctx.prejoin.name_entry.text().trim().to_string();
                 if !raw.is_empty() {
                     raw
                 } else {
@@ -182,13 +142,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 ctx.meeting.local_preview_reaction_badge.set_text(trimmed);
                 ctx.meeting.local_preview_reaction_badge.set_visible(show);
             } else {
-                rebuild_stage(
-                    &stage_container,
-                    &video_picture,
-                    &local_preview_for_loop,
-                    &media,
-                    &layout_btn_for_loop,
-                );
+                ctx.rebuild_stage();
             }
             // Mirror transient reaction in the People list row status label.
             refresh_participant_row_reaction(
@@ -198,26 +152,14 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 &participant_name,
             );
 
-            let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
-            reaction_gen_for_loop.set(toast_gen);
-            reaction_toast_for_loop.set_text(&format!("{participant_name}  {emoji}"));
-            reaction_toast_for_loop.set_visible(true);
-            let toast_w = reaction_toast_for_loop.downgrade();
-            let gen_ref = Rc::clone(&reaction_gen_for_loop);
-            glib::timeout_add_seconds_local_once(4, move || {
-                if gen_ref.get() == toast_gen
-                    && let Some(lbl) = toast_w.upgrade()
-                {
-                    lbl.set_visible(false);
-                }
-            });
+            ctx.show_toast(&format!("{participant_name}  {emoji}"), 4);
         }
         ConferenceEvent::TypingStatus {
             participant_name,
             is_typing,
         } => {
             let local_name = {
-                let raw = name_entry_for_media.text().trim().to_string();
+                let raw = ctx.prejoin.name_entry.text().trim().to_string();
                 if !raw.is_empty() {
                     raw
                 } else {
@@ -238,37 +180,45 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 } else {
                     m.typing_users.remove(&participant_name);
                 }
-                update_typing_label(&typing_label_for_loop, &m.typing_users);
+                update_typing_label(&ctx.meeting.typing_label, &m.typing_users);
             }
         }
         ConferenceEvent::PresentationUpdated(slide) => {
-            if stack.visible_child_name().as_deref() != Some("meeting") {
+            if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
                 return;
             }
-            *active_slide_for_loop.borrow_mut() = Some(slide.clone());
             crate::app::presentation_controls::sync_presentation_toolbar(ctx, &slide);
+            let should_schedule = {
+                let mut m = media.borrow_mut();
+                m.active_slide_for_draw = Some(slide.clone());
+                // Latest-only coalescing so rapid whiteboard drag strokes never pile up
+                // redundant 3.68 MB Cairo rasterizations on the GTK main thread.
+                m.latest_presentation = Some(slide);
+                !std::mem::replace(&mut m.presentation_render_pending, true)
+            };
             ctx.sync_whiteboard_toolbar_visibility();
-            // Latest-only coalescing so rapid whiteboard drag strokes never pile up
-            // redundant 3.68 MB Cairo rasterizations on the GTK main thread.
-            *latest_presentation.borrow_mut() = Some(slide);
-            if !presentation_render_pending.replace(true) {
-                let slot = Rc::clone(&latest_presentation);
-                let pending = Rc::clone(&presentation_render_pending);
-                let active_slide_chk = Rc::clone(&active_slide_for_loop);
-                let stack_chk = stack_for_loop.clone();
-                let video_pic_p = video_picture.clone();
-                let stage_p = stage_container.clone();
-                let local_prev_p = local_preview_for_loop.clone();
+            if should_schedule {
+                let stack_chk = ctx.stack.clone();
+                let video_pic_p = ctx.meeting.video_picture.clone();
+                let stage_p = ctx.meeting.stage_container.clone();
+                let local_prev_p = ctx.meeting.local_preview_frame.clone();
                 let media_p = Rc::clone(&media);
-                let layout_btn_p = layout_btn_for_loop.clone();
-                let popout_chk_p = popout_check_for_loop.clone();
+                let layout_btn_p = ctx.header.layout_btn.clone();
+                let popout_chk_p = ctx.header.popout_screen_check.clone();
                 glib::idle_add_local_once(move || {
-                    pending.set(false);
-                    let Some(slide) = slot.borrow_mut().take() else {
+                    let (slide_opt, has_active_slide) = {
+                        let mut m = media_p.borrow_mut();
+                        m.presentation_render_pending = false;
+                        (
+                            m.latest_presentation.take(),
+                            m.active_slide_for_draw.is_some(),
+                        )
+                    };
+                    let Some(slide) = slide_opt else {
                         return;
                     };
                     // Guard against stale slide render firing after Leave/Clear/Lobby
-                    if active_slide_chk.borrow().is_none()
+                    if !has_active_slide
                         || stack_chk.visible_child_name().as_deref() != Some("meeting")
                     {
                         return;
@@ -325,13 +275,18 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             }
         }
         ConferenceEvent::PresentationCleared => {
-            *active_slide_for_loop.borrow_mut() = None;
+            {
+                let mut m = media.borrow_mut();
+                m.active_slide_for_draw = None;
+                m.latest_presentation = None;
+            }
             crate::app::presentation_controls::reset_presentation_toolbar(ctx);
-            wb_draw_toggle_for_loop.set_active(false);
+            ctx.meeting.wb_draw_toggle_btn.set_active(false);
             ctx.sync_whiteboard_toolbar_visibility();
-            *latest_presentation.borrow_mut() = None;
             clear_slide_pixbuf_cache();
-            video_picture.set_paintable(None::<&gdk::Paintable>);
+            ctx.meeting
+                .video_picture
+                .set_paintable(None::<&gdk::Paintable>);
             let clear_popout = {
                 let mut m = media.borrow_mut();
                 let was_wb = m.stage_is_whiteboard;
@@ -351,26 +306,20 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 }
             };
             if clear_popout {
-                popout_check_for_loop.set_active(false);
+                ctx.header.popout_screen_check.set_active(false);
             }
             sync_popout_window(
-                &stage_container,
-                &video_picture,
-                &local_preview_for_loop,
+                &ctx.meeting.stage_container,
+                &ctx.meeting.video_picture,
+                &ctx.meeting.local_preview_frame,
                 &media,
-                &layout_btn_for_loop,
-                &popout_check_for_loop,
+                &ctx.header.layout_btn,
+                &ctx.header.popout_screen_check,
             );
-            rebuild_stage(
-                &stage_container,
-                &video_picture,
-                &local_preview_for_loop,
-                &media,
-                &layout_btn_for_loop,
-            );
+            ctx.rebuild_stage();
         }
         ConferenceEvent::BreakoutRoomsUpdated(rooms) => {
-            *ctx.active_breakout_rooms.borrow_mut() = rooms;
+            ctx.media.borrow_mut().active_breakout_rooms = rooms;
             rebuild_breakout_rooms_list(ctx);
             super::super::breakout_templates::rebuild_breakout_room_name_rows(ctx);
             super::super::breakout_assign::rebuild_breakout_assignment_panel(ctx);
@@ -380,7 +329,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             join_url,
             ..
         } => {
-            if stack.visible_child_name().as_deref() == Some("meeting") {
+            if ctx.stack.visible_child_name().as_deref() == Some("meeting") {
                 let in_br = ctx
                     .in_breakout_mode
                     .load(std::sync::atomic::Ordering::SeqCst);
@@ -410,8 +359,8 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     m.breakout_active_deadline = m.breakout_timers.first().and_then(|t| t.deadline);
                 }
             }
-            breakout_label_for_loop.set_text(&room_name);
-            breakout_banner_for_loop.set_visible(true);
+            ctx.meeting.breakout_active_label.set_text(&room_name);
+            ctx.meeting.breakout_active_banner.set_visible(true);
             sync_breakout_room_button_states(ctx);
             let conf_url = crate::app::background_rules::current_conference_url(ctx);
             let _ = crate::app::background_rules::apply_for_context(
@@ -423,7 +372,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
         }
         ConferenceEvent::BreakoutRoomLeft => {
             media.borrow_mut().breakout_active_name = None;
-            breakout_banner_for_loop.set_visible(false);
+            ctx.meeting.breakout_active_banner.set_visible(false);
             sync_breakout_room_button_states(ctx);
             let conf_url = crate::app::background_rules::current_conference_url(ctx);
             let _ = crate::app::background_rules::apply_for_context(
@@ -434,33 +383,35 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             );
         }
         ConferenceEvent::PollUpdated(poll_opt) => {
+            let poll_options_for_loop = &ctx.meeting.poll_options_box;
             while let Some(child) = poll_options_for_loop.first_child() {
                 poll_options_for_loop.remove(&child);
             }
             if let Some(poll) = poll_opt {
-                let is_new_poll =
-                    current_poll_id_for_loop.borrow().as_deref() != Some(poll.id.as_str());
-                *current_poll_id_for_loop.borrow_mut() = Some(poll.id.clone());
-                let voted_opt_ids: Vec<u32> = {
+                let (is_new_poll, voted_opt_ids) = {
                     let mut m = media.borrow_mut();
-                    if is_new_poll || poll.ended {
+                    let is_new = m.current_poll_id.as_deref() != Some(poll.id.as_str());
+                    m.current_poll_id = Some(poll.id.clone());
+                    if is_new || poll.ended {
                         m.voted_poll_options = None;
                     }
-                    m.voted_poll_options
+                    let ids = m
+                        .voted_poll_options
                         .as_ref()
                         .filter(|(pid, _)| pid == &poll.id)
                         .map(|(_, ids)| ids.clone())
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    (is_new, ids)
                 };
                 let is_multi = poll.multiple_response;
-                poll_publish_for_loop.set_sensitive(!poll.published);
-                poll_cancel_for_loop.set_sensitive(!poll.ended);
+                ctx.meeting.poll_publish_btn.set_sensitive(!poll.published);
+                ctx.meeting.poll_cancel_btn.set_sensitive(!poll.ended);
                 let q = if poll.question.trim().is_empty() {
                     tr("polls.active_fallback")
                 } else {
                     poll.question.clone()
                 };
-                poll_question_for_loop.set_text(&q);
+                ctx.meeting.poll_question_label.set_text(&q);
                 let total_votes: u32 = poll.options.iter().map(|o| o.vote_count).sum();
                 let state_lbl = if poll.published {
                     tr("polls.status_published")
@@ -470,7 +421,9 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     tr("polls.status_live")
                 };
                 let votes_lbl = tr_fmt("polls.votes_count", &[("n", &total_votes.to_string())]);
-                poll_status_for_loop.set_text(&format!("{state_lbl} · {votes_lbl}"));
+                ctx.meeting
+                    .poll_status_label
+                    .set_text(&format!("{state_lbl} · {votes_lbl}"));
                 for opt in poll.options {
                     let pct = (opt.vote_count * 100).checked_div(total_votes).unwrap_or(0);
                     let btn_lbl = if total_votes > 0 {
@@ -502,11 +455,10 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     }
                     let pid = poll.id.clone();
                     let oid = opt.id;
-                    let polls_slot = Arc::clone(&active_polls_for_loop);
-                    let rt_p = Arc::clone(&rt_for_media);
-                    let tx_p = tx_for_media.clone();
-                    let vote_sgen = Arc::clone(&session_gen_for_loop);
-                    let current_poll_id_vote = Rc::clone(&current_poll_id_for_loop);
+                    let backend_slot = Arc::clone(&ctx.active_backend);
+                    let rt_p = Arc::clone(&ctx.rt);
+                    let tx_p = ctx.ui_tx.clone();
+                    let vote_sgen = Arc::clone(&ctx.session_gen);
                     let opt_box_c = poll_options_for_loop.clone();
                     let vote_lbl_c = vote_lbl.clone();
                     let raw_lbl = btn_lbl.clone();
@@ -563,18 +515,23 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         let pid = pid.clone();
                         let submit_ids = next_ids.clone();
                         let expected_ids = submit_ids.clone();
-                        let polls_slot = Arc::clone(&polls_slot);
+                        let backend_slot = Arc::clone(&backend_slot);
                         let tx_p = tx_p.clone();
                         let sgen = vote_sgen.load(std::sync::atomic::Ordering::SeqCst);
                         let vote_sgen_err = Arc::clone(&vote_sgen);
-                        let current_poll_id_err = Rc::clone(&current_poll_id_vote);
                         let opt_box_err = opt_box_c.downgrade();
                         let media_err = Rc::clone(&media_vote);
                         let (res_tx, res_rx) = tokio::sync::oneshot::channel::<bool>();
                         rt_p.spawn(async move {
                             let mut ok = true;
-                            if let Some(ctrl) = polls_slot.lock().await.clone() {
-                                let msg = match ctrl.vote(&pid, submit_ids).await {
+                            if let Some(backend) = backend_slot.read().await.as_ref() {
+                                let msg = match backend
+                                    .send_command(conflux_core::MeetingCommand::VotePoll {
+                                        poll_id: pid,
+                                        option_ids: submit_ids,
+                                    })
+                                    .await
+                                {
                                     Ok(()) => UiMsg::ActionStatusToast(tr("polls.vote_submitted")),
                                     Err(e) => {
                                         ok = false;
@@ -594,7 +551,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         glib::spawn_future_local(async move {
                             if !res_rx.await.unwrap_or(true) {
                                 if vote_sgen_err.load(std::sync::atomic::Ordering::SeqCst) != sgen
-                                    || current_poll_id_err.borrow().as_deref()
+                                    || media_err.borrow().current_poll_id.as_deref()
                                         != Some(pid_err.as_str())
                                 {
                                     return;
@@ -649,15 +606,15 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     });
                     poll_options_for_loop.append(&vote_btn);
                 }
-                let on_polls = show_sidebar_for_loop.is_active()
-                    && window_for_loop.is_visible()
-                    && sidebar_stack_for_loop.visible_child_name().as_deref() == Some("polls");
+                let on_polls = ctx.header.show_sidebar_check.is_active()
+                    && ctx.window.is_visible()
+                    && ctx.meeting.sidebar_stack.visible_child_name().as_deref() == Some("polls");
                 if !poll.ended && !on_polls && is_new_poll {
                     media.borrow_mut().has_unread_poll = true;
                     ctx.meeting.more_btn.add_css_class("dock-btn-unread");
                     ctx.show_toast(&format!("{}: {q}", tr("dock.polls")), 6);
                     set_dock_btn_state(
-                        &polls_dock_for_loop,
+                        &ctx.meeting.polls_dock_btn,
                         "view-list-symbolic",
                         &format!("{} •", tr("dock.polls")),
                         DockStyle::Unread,
@@ -667,7 +624,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     ctx.sync_lobby_guest_badge();
                     if !on_polls {
                         set_dock_btn_state(
-                            &polls_dock_for_loop,
+                            &ctx.meeting.polls_dock_btn,
                             "view-list-symbolic",
                             &tr("dock.polls"),
                             DockStyle::Normal,
@@ -675,17 +632,24 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     }
                 }
             } else {
-                *current_poll_id_for_loop.borrow_mut() = None;
-                media.borrow_mut().has_unread_poll = false;
+                {
+                    let mut m = media.borrow_mut();
+                    m.current_poll_id = None;
+                    m.has_unread_poll = false;
+                }
                 ctx.sync_lobby_guest_badge();
-                poll_publish_for_loop.set_sensitive(false);
-                poll_cancel_for_loop.set_sensitive(false);
-                poll_question_for_loop.set_text(&tr("polls.no_active"));
-                poll_status_for_loop.set_text(&tr("polls.waiting_hint"));
-                let on_polls = show_sidebar_for_loop.is_active()
-                    && sidebar_stack_for_loop.visible_child_name().as_deref() == Some("polls");
+                ctx.meeting.poll_publish_btn.set_sensitive(false);
+                ctx.meeting.poll_cancel_btn.set_sensitive(false);
+                ctx.meeting
+                    .poll_question_label
+                    .set_text(&tr("polls.no_active"));
+                ctx.meeting
+                    .poll_status_label
+                    .set_text(&tr("polls.waiting_hint"));
+                let on_polls = ctx.header.show_sidebar_check.is_active()
+                    && ctx.meeting.sidebar_stack.visible_child_name().as_deref() == Some("polls");
                 set_dock_btn_state(
-                    &polls_dock_for_loop,
+                    &ctx.meeting.polls_dock_btn,
                     "view-list-symbolic",
                     &tr("dock.polls"),
                     if on_polls {
@@ -771,15 +735,15 @@ pub(crate) fn sync_breakout_room_button_states(ctx: &AppContext) {
     }
 }
 
-/// Rebuilds the active Breakout Rooms list from `ctx.active_breakout_rooms` and
-/// `media.borrow().breakout_active_name` so `"In Room"` / `"Join"` labels and button sensitivity
-/// always match the user's current room across room joins, switches, and returns to Main Room.
+/// Rebuilds the active Breakout Rooms list from `ctx.media.borrow().active_breakout_rooms` and
+/// `breakout_active_name` so `"In Room"` / `"Join"` labels and button sensitivity always match
+/// the user's current room across room joins, switches, and returns to Main Room.
 pub(crate) fn rebuild_breakout_rooms_list(ctx: &Rc<AppContext>) {
     let breakouts_list = &ctx.meeting.breakouts_list;
     while let Some(child) = breakouts_list.first_child() {
         breakouts_list.remove(&child);
     }
-    let rooms = ctx.active_breakout_rooms.borrow().clone();
+    let rooms = ctx.media.borrow().active_breakout_rooms.clone();
     let now = std::time::Instant::now();
     let mut timer_entries = Vec::new();
     let mut first_deadline: Option<std::time::Instant> = None;
@@ -875,7 +839,8 @@ pub(crate) fn rebuild_breakout_rooms_list(ctx: &Rc<AppContext>) {
             .valign(gtk4::Align::Center)
             .build();
         let rid = room.id.clone();
-        let br_slot = Arc::clone(&ctx.active_breakouts);
+        let backend_slot = Arc::clone(&ctx.active_backend);
+        let parked_slot = Arc::clone(&ctx.parked_main_backend);
         let br_gen_click = Arc::clone(&ctx.session_gen);
         let rt_br = Arc::clone(&ctx.rt);
         let tx_br = ctx.ui_tx.clone();
@@ -883,14 +848,26 @@ pub(crate) fn rebuild_breakout_rooms_list(ctx: &Rc<AppContext>) {
             btn.set_sensitive(false);
             let btn_weak = btn.downgrade();
             let rid = rid.clone();
-            let br_slot = Arc::clone(&br_slot);
+            let backend_slot = Arc::clone(&backend_slot);
+            let parked_slot = Arc::clone(&parked_slot);
             let gen_ref = Arc::clone(&br_gen_click);
             let expected_gen = gen_ref.load(std::sync::atomic::Ordering::SeqCst);
             let tx_br = tx_br.clone();
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
             rt_br.spawn(async move {
                 let mut ok = false;
-                if let Some(ctrl) = br_slot.lock().await.clone() {
+                let ctrl_opt = {
+                    let parked_g = parked_slot.read().await;
+                    let from_parked = parked_g.as_ref().and_then(|b| b.breakouts());
+                    drop(parked_g);
+                    if from_parked.is_some() {
+                        from_parked
+                    } else {
+                        let guard = backend_slot.read().await;
+                        guard.as_ref().and_then(|b| b.breakouts())
+                    }
+                };
+                if let Some(ctrl) = ctrl_opt {
                     match ctrl.join_room(&rid).await {
                         Ok(target) => {
                             if gen_ref.load(std::sync::atomic::Ordering::SeqCst) == expected_gen {

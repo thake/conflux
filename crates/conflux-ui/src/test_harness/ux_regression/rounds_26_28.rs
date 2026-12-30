@@ -328,7 +328,7 @@ pub(super) async fn run_rounds_26_28(
         tick().await;
         h.chat_recipient_dropdown.set_selected(1); // Select Alice for DM
         h.polls_dock_btn.emit_clicked(); // Open sidebar on "polls"
-        *h.raised_state.borrow_mut() = true;
+        media_u.borrow_mut().raised_state = true;
         tick().await;
 
         // Revoke private_chat, polls, breakout_rooms, reactions, raise_hand
@@ -350,7 +350,7 @@ pub(super) async fn run_rounds_26_28(
         tick().await;
         let tab_after_polls_revoked = h.sidebar_stack.visible_child_name().map(|s| s.to_string());
         let dm_sel_after_revoke = h.chat_recipient_dropdown.selected();
-        let raised_after_revoke = *h.raised_state.borrow();
+        let raised_after_revoke = media_u.borrow().raised_state;
 
         // Now Alice leaves: must NOT leave DEPARTED_RECIPIENT_SENTINEL locked in chat_recipients
         let _ = ui_tx_u

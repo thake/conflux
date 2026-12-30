@@ -149,7 +149,7 @@ fn make_compact_room_dropdown(items: &[&str]) -> DropDown {
 }
 
 fn build_precreation_room_labels(ctx: &AppContext, room_count: u32) -> Vec<String> {
-    let names_snap = ctx.breakout_room_names.borrow().clone();
+    let names_snap = ctx.media.borrow().breakout_room_names.clone();
     let mut labels = Vec::with_capacity(room_count as usize + 1);
     labels.push(tr("breakouts.unassigned"));
     for seq in 1..=room_count {
@@ -166,7 +166,7 @@ fn build_precreation_room_labels(ctx: &AppContext, room_count: u32) -> Vec<Strin
 /// Updates pre-creation "Assign Attendees" `DropDown` models in place when room names are edited,
 /// avoiding tearing down rows or resetting scroll position on every keystroke.
 pub(crate) fn sync_breakout_assignment_room_labels(ctx: &Rc<AppContext>) {
-    if !ctx.can_breakout_control.get() || !ctx.active_breakout_rooms.borrow().is_empty() {
+    if !ctx.can_breakout_control.get() || !ctx.media.borrow().active_breakout_rooms.is_empty() {
         return;
     }
     let room_count = ctx
@@ -205,7 +205,7 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
     }
     ctx.meeting.breakout_assign_box.set_visible(true);
 
-    let rooms = ctx.active_breakout_rooms.borrow().clone();
+    let rooms = ctx.media.borrow().active_breakout_rooms.clone();
     let roster: Vec<(String, String)> = ctx.media.borrow().roster_participants.clone();
     let active_ids: Vec<String> = roster.iter().map(|(id, _)| id.clone()).collect();
     let room_count = ctx
@@ -213,11 +213,12 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
         .breakout_room_count_spin
         .value_as_int()
         .clamp(1, 24) as u32;
-    {
-        let mut plan = ctx.breakout_plan.borrow_mut();
-        plan.prune_departed(&active_ids);
-        plan.clamp_room_count(room_count);
-    }
+    let plan_is_empty = {
+        let mut m = ctx.media.borrow_mut();
+        m.breakout_plan.prune_departed(&active_ids);
+        m.breakout_plan.clamp_room_count(room_count);
+        m.breakout_plan.is_empty()
+    };
 
     if rooms.is_empty() {
         ctx.meeting
@@ -231,7 +232,7 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
             .set_visible(!roster.is_empty());
         ctx.meeting
             .breakout_clear_assign_btn
-            .set_sensitive(!ctx.breakout_plan.borrow().is_empty());
+            .set_sensitive(!plan_is_empty);
         if roster.is_empty() {
             list.append(
                 &Label::builder()
@@ -261,19 +262,19 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
                 .ellipsize(gtk4::pango::EllipsizeMode::End)
                 .build();
             let dd = make_compact_room_dropdown(&str_refs);
-            let cur_idx = ctx.breakout_plan.borrow().get(&uid).unwrap_or(0);
+            let cur_idx = ctx.media.borrow().breakout_plan.get(&uid).unwrap_or(0);
             dd.set_selected(cur_idx.min(room_count));
-            let plan_w = Rc::downgrade(&ctx.breakout_plan);
+            let media_w = Rc::downgrade(&ctx.media);
             let clear_btn_w = ctx.meeting.breakout_clear_assign_btn.downgrade();
             let uid_c = uid.clone();
             dd.connect_selected_notify(move |d| {
-                if let Some(plan_rc) = plan_w.upgrade() {
+                if let Some(media_rc) = media_w.upgrade() {
                     let sel = d.selected();
                     let target = (sel > 0).then_some(sel);
-                    let mut p = plan_rc.borrow_mut();
-                    p.set(&uid_c, target);
+                    let mut m = media_rc.borrow_mut();
+                    m.breakout_plan.set(&uid_c, target);
                     if let Some(btn) = clear_btn_w.upgrade() {
-                        btn.set_sensitive(!p.is_empty());
+                        btn.set_sensitive(!m.breakout_plan.is_empty());
                     }
                 }
             });
@@ -343,7 +344,8 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
                 .and_then(|rid| target_ids.iter().position(|id| id == rid))
                 .unwrap_or(0) as u32;
             dd.set_selected(cur_idx);
-            let br_slot = Arc::clone(&ctx.active_breakouts);
+            let backend_slot = Arc::clone(&ctx.active_backend);
+            let parked_slot = Arc::clone(&ctx.parked_main_backend);
             let rt_c = Arc::clone(&ctx.rt);
             let tx_err = ctx.ui_tx.clone();
             let sgen_ref = Arc::clone(&ctx.session_gen);
@@ -360,7 +362,8 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
                 let Some(target_id) = tids.get(sel as usize).cloned() else {
                     return;
                 };
-                let br_slot = Arc::clone(&br_slot);
+                let backend_slot = Arc::clone(&backend_slot);
+                let parked_slot = Arc::clone(&parked_slot);
                 let tx_err = tx_err.clone();
                 let sgen = sgen_ref.load(std::sync::atomic::Ordering::SeqCst);
                 let uid_bg = uid_c.clone();
@@ -369,8 +372,15 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
                 let (res_tx, res_rx) = tokio::sync::oneshot::channel::<bool>();
                 rt_c.spawn(async move {
                     let mut ok = true;
-                    if let Some(ctrl) = br_slot.lock().await.clone()
-                        && let Err(e) = ctrl.move_participant(&uid_bg, &target_id).await
+                    if let Some(Err(e)) = super::context::dispatch_main_room_breakout_command(
+                        &backend_slot,
+                        &parked_slot,
+                        conflux_core::MeetingCommand::MoveParticipantToBreakout {
+                            user_id: uid_bg.clone(),
+                            room_id: target_id.clone(),
+                        },
+                    )
+                    .await
                     {
                         ok = false;
                         error!(error = %e, user_id = %uid_bg, target_room = %target_id, "Failed to move breakout attendee");

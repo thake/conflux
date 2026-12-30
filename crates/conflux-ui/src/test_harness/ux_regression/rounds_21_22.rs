@@ -12,11 +12,9 @@ pub(super) async fn run_rounds_21_22(
     let leave_btn_u = h.leave_btn.clone();
     let participants_list_u = h.participants_list.clone();
     let wb_draw_bar_u = h.whiteboard_draw_bar.clone();
-    let active_slide_u = Rc::clone(&h.active_slide_for_draw);
     let share_btn_u = h.share_btn.clone();
     let local_prev_u = h.local_preview_frame.clone();
     let chat_buf_u = h.chat_buffer.clone();
-    let raised_state_u = Rc::clone(&h.raised_state);
     let controls_wrap_u = h.controls_wrap.clone();
     let session_gen_u = Arc::clone(&h.session_gen);
     let hide_self_chk_u = h.hide_self_check.clone();
@@ -66,11 +64,11 @@ pub(super) async fn run_rounds_21_22(
             )))
             .await;
         tick().await;
-        if wb_draw_bar_u.is_visible() || active_slide_u.borrow().is_some() {
+        if wb_draw_bar_u.is_visible() || media_u.borrow().active_slide_for_draw.is_some() {
             failures.push(format!(
                     "R21.1: PresentationUpdated in Lobby leaked wb_draw_bar / active_slide over blank stage (wb_vis={}, slide_some={})",
                     wb_draw_bar_u.is_visible(),
-                    active_slide_u.borrow().is_some()
+                    media_u.borrow().active_slide_for_draw.is_some()
                 ));
         }
         leave_btn_u.emit_clicked();
@@ -239,7 +237,7 @@ pub(super) async fn run_rounds_21_22(
         let leaked_chat = chat_buf_u
             .text(&chat_buf_u.start_iter(), &chat_buf_u.end_iter(), false)
             .to_string();
-        let leaked_raise = *raised_state_u.borrow();
+        let leaked_raise = media_u.borrow().raised_state;
         let leaked_tip = status_pill_u
             .tooltip_text()
             .map(|s| s.to_string())
@@ -250,7 +248,7 @@ pub(super) async fn run_rounds_21_22(
                 ));
         }
         chat_buf_u.set_text("");
-        *raised_state_u.borrow_mut() = false;
+        media_u.borrow_mut().raised_state = false;
         leave_btn_u.emit_clicked();
         tick().await;
     }

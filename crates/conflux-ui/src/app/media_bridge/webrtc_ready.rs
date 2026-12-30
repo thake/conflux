@@ -31,7 +31,21 @@ pub(super) fn handle_webrtc_media_ready(
             if cur_page.as_deref() == Some("lobby") {
                 m.webrtc_media_pending = true;
             }
+            drop(m);
+            ctx.sync_session_machine_media();
         }
+        return;
+    }
+    ctx.session_sm.borrow_mut().sync_page(Page::Meeting);
+    let sgen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
+    let sm_fx = ctx.drive_session(SessionInput::WebRtcMediaReady {
+        session_gen: sgen,
+        start_gen,
+    });
+    if sm_fx.contains(&SessionEffect::DropStaleEvent) {
+        let _ = bridge
+            .cmd_tx
+            .try_send(conflux_core::WebRtcMediaCommand::Close);
         return;
     }
     let (join_muted, cam_wanted, mic_dev, spk_dev, audio_dsp_handle, aec_clock) = {

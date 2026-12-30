@@ -356,7 +356,7 @@ pub(super) async fn run_rounds_31(
             let backend_box: Box<dyn conflux_core::MeetingBackend> =
                 Box::new(MockPresBackend { ctrl });
             h.rt.block_on(async move {
-                *backend_slot.lock().await = Some(backend_box);
+                *backend_slot.write().await = Some(backend_box);
             });
         }
         let _ = ui_tx
@@ -428,7 +428,7 @@ pub(super) async fn run_rounds_31(
         {
             let backend_slot = Arc::clone(&h.active_backend);
             h.rt.block_on(async move {
-                *backend_slot.lock().await = None;
+                *backend_slot.write().await = None;
             });
         }
         let _ = ui_tx

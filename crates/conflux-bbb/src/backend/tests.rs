@@ -167,7 +167,9 @@ async fn sfu_media_bridge_reconnects_after_breakout_return_and_activates_camera_
         .expect("initial start_webrtc_media")
         .expect("SFU bridge 1");
     let _ = bridge1.cmd_tx.send(WebRtcMediaCommand::Close).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::timeout(Duration::from_secs(3), bridge1.cmd_tx.closed())
+        .await
+        .expect("bridge1 control task should exit after Close");
 
     // Second bridge (simulating returning to Lobby / main room from breakout)
     let bridge2 = backend
@@ -198,6 +200,7 @@ async fn sfu_media_bridge_reconnects_after_breakout_return_and_activates_camera_
         }
     });
 
+    let offers_before_cam = v3.received_offers().await.len();
     bridge2
         .cmd_tx
         .send(WebRtcMediaCommand::SetCameraActive {
@@ -207,7 +210,15 @@ async fn sfu_media_bridge_reconnects_after_breakout_return_and_activates_camera_
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while v3.received_offers().await.len() <= offers_before_cam
+            || sent_frames.load(std::sync::atomic::Ordering::Relaxed) < 3
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("Webcam sender must publish offer and push >= 3 VP8 frames after breakout return");
     assert!(
         sent_frames.load(std::sync::atomic::Ordering::Relaxed) >= 3,
         "Webcam sender must push VP8 frames after breakout return"
@@ -223,6 +234,7 @@ async fn sfu_media_bridge_reconnects_after_breakout_return_and_activates_camera_
         .unwrap();
 
     // Also exercise SFU outbound screenshare start + stop with explicit vw/vh + has_audio
+    let offers_before_ss = v3.received_offers().await.len();
     bridge2
         .cmd_tx
         .send(WebRtcMediaCommand::SetScreenShareActive {
@@ -233,7 +245,13 @@ async fn sfu_media_bridge_reconnects_after_breakout_return_and_activates_camera_
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while v3.received_offers().await.len() <= offers_before_ss {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("SFU outbound screenshare must submit SDP offer");
     bridge2
         .cmd_tx
         .send(WebRtcMediaCommand::SetScreenShareActive {
@@ -245,6 +263,7 @@ async fn sfu_media_bridge_reconnects_after_breakout_return_and_activates_camera_
         .await
         .unwrap();
     let _ = bridge2.cmd_tx.send(WebRtcMediaCommand::Close).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), bridge2.cmd_tx.closed()).await;
     sender.abort();
     backend.leave().await.unwrap();
     v3.shutdown();
@@ -286,8 +305,21 @@ async fn bbb3_paused_remote_camera_emits_video_ended_when_remote_stops() {
         .expect("start_webrtc_media")
         .expect("BBB 3.0 SFU bridge");
 
-    // Wait briefly for initial `cam-1` subscription, then pause it via Focus mode viewport
-    tokio::time::sleep(Duration::from_millis(180)).await;
+    // Wait deterministically for initial `cam-1` announcement/subscription, then pause it via Focus mode viewport
+    let cam_announced = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(sample) = bridge.inbound_rx.recv().await {
+            if sample.mid == "cam-1" && !sample.is_ended() {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        cam_announced,
+        "Expected initial cam-1 announcement before pausing viewport"
+    );
     bridge
         .cmd_tx
         .send(WebRtcMediaCommand::SetRemoteVideoViewport {

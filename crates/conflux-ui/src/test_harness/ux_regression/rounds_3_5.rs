@@ -491,7 +491,7 @@ pub(super) async fn run_rounds_3_5(
             let b = default_registry()
                 .create_backend_for_url("https://meet.jit.si/conflux-r3-nomedia")
                 .expect("create Jitsi backend");
-            *slot.lock().await = Some(b);
+            *slot.write().await = Some(b);
         });
         {
             let mut m = media_u.borrow_mut();
@@ -513,7 +513,7 @@ pub(super) async fn run_rounds_3_5(
         }
         let slot2 = Arc::clone(&active_backend_u);
         rt_u.block_on(async move {
-            *slot2.lock().await = None;
+            *slot2.write().await = None;
         });
         let _ = &prejoin_mic_u;
     }
@@ -605,7 +605,7 @@ pub(super) async fn run_rounds_3_5(
             let b = default_registry()
                 .create_backend_for_url("https://meet.jit.si/conflux-r4-noshare")
                 .expect("create Jitsi backend");
-            *slot.lock().await = Some(b);
+            *slot.write().await = Some(b);
         });
         {
             let mut m = media_u.borrow_mut();
@@ -626,7 +626,7 @@ pub(super) async fn run_rounds_3_5(
         }
         let slot2 = Arc::clone(&active_backend_u);
         rt_u.block_on(async move {
-            *slot2.lock().await = None;
+            *slot2.write().await = None;
         });
     }
 

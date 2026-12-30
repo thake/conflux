@@ -1,50 +1,33 @@
 use super::*;
+use crate::session_machine::{Page, SessionEffect, SessionInput};
 
-#[allow(unused_variables)]
 pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
     let active_backend = Arc::clone(&ctx.active_backend);
-    let active_breakouts = Arc::clone(&ctx.active_breakouts);
     let active_passphrase_mode = Rc::clone(&ctx.active_passphrase_mode);
-    let active_polls = Arc::clone(&ctx.active_polls);
-    let app = ctx.app.clone();
-    let breakout_event_task = Arc::clone(&ctx.breakout_event_task);
-    let cam_btn = ctx.meeting.cam_btn.clone();
     let native_media_slot = Arc::clone(&ctx.native_media_ctrl);
     let e2ee_entry = ctx.prejoin.e2ee_entry.clone();
     let in_breakout_mode = Arc::clone(&ctx.in_breakout_mode);
     let join_btn = ctx.prejoin.join_btn.clone();
     let join_in_flight = Rc::clone(&ctx.join_in_flight);
     let join_status = ctx.prejoin.join_status.clone();
-    let local_preview_frame = ctx.meeting.local_preview_frame.clone();
-    let local_preview_picture = ctx.meeting.local_preview_picture.clone();
     let main_event_task = Arc::clone(&ctx.main_event_task);
     let media = Rc::clone(&ctx.media);
-    let mic_btn = ctx.meeting.mic_btn.clone();
     let mic_level_bar = ctx.settings.mic_level_bar.clone();
     let name_entry = ctx.prejoin.name_entry.clone();
-    let parked_main_backend = Arc::clone(&ctx.parked_main_backend);
     let pending_leave_task = Arc::clone(&ctx.pending_leave_task);
     let prejoin_mic_bar = ctx.prejoin.prejoin_mic_bar.clone();
     let prejoin_mic_test_btn = ctx.prejoin.prejoin_mic_test_btn.clone();
-    let presenter_dock_btn = ctx.meeting.presenter_dock_btn.clone();
     let probe_btn = ctx.prejoin.probe_btn.clone();
     let recent_box = ctx.prejoin.recent_box.clone();
     let recent_btn = ctx.prejoin.recent_btn.clone();
     let recent_popover = ctx.prejoin.recent_popover.clone();
     let rt = Arc::clone(&ctx.rt);
-    let save_room_dialog = &ctx.save_room;
     let session_gen = Arc::clone(&ctx.session_gen);
-    let settings_window = ctx.settings.window.clone();
-    let share_btn = ctx.meeting.share_btn.clone();
-    let speaker_btn = ctx.meeting.speaker_btn.clone();
-    let status_pill = ctx.header.status_pill.clone();
     let test_mic_btn = ctx.settings.test_mic_btn.clone();
     let test_video_btn = ctx.settings.test_video_btn.clone();
     let test_video_preview = ctx.settings.test_video_preview.clone();
     let ui_tx = ctx.ui_tx.clone();
     let url_entry = ctx.prejoin.url_entry.clone();
-    let video_picture = ctx.meeting.video_picture.clone();
-    let window = ctx.window.clone();
 
     {
         let rt = Arc::clone(&rt);
@@ -103,8 +86,6 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
         let backend_slot = Arc::clone(&active_backend);
         let main_task_join = Arc::clone(&main_event_task);
         let in_br_join = Arc::clone(&in_breakout_mode);
-        let breakouts_slot = Arc::clone(&active_breakouts);
-        let polls_slot = Arc::clone(&active_polls);
         let pending_leave_join = Arc::clone(&pending_leave_task);
         let session_gen_join = Arc::clone(&session_gen);
         let rt = Arc::clone(&rt);
@@ -193,6 +174,13 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                 }
             }
             probe_gen_join.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ctx_rb.session_sm.borrow_mut().sync_page(Page::Join);
+            let join_effects = ctx_rb.drive_session(SessionInput::JoinRequested);
+            if join_effects.contains(&SessionEffect::AbortInFlightWebRtcStart) {
+                ctx_rb
+                    .webrtc_start_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             join_in_flight_j.set(true);
             join_btn_self.set_sensitive(false);
             join_btn_self.set_label(&tr("app.status.joining"));
@@ -231,6 +219,7 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                 }
                 Some(m.settings.recent_meetings.clone())
             };
+            ctx_rb.sync_session_machine_media();
             if let Some(meetings) = updated_recent {
                 refresh_recent_meetings_popover(
                     &recent_box_j,
@@ -247,8 +236,6 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
             let br_task_slot_ref = Arc::clone(&ctx_rb.breakout_event_task);
             let main_task_slot = Arc::clone(&main_task_join);
             let in_br_flag = Arc::clone(&in_br_join);
-            let breakouts_slot = Arc::clone(&breakouts_slot);
-            let polls_slot = Arc::clone(&polls_slot);
             let pending_leave_slot = Arc::clone(&pending_leave_join);
             let gen_join_ref = Arc::clone(&session_gen_join);
             let tx = tx.clone();
@@ -269,8 +256,8 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                     prev.abort();
                 }
                 let (prev_act, prev_parked) = {
-                    let mut parked_g = parked_slot_ref.lock().await;
-                    let mut active_g = backend_slot.lock().await;
+                    let mut parked_g = parked_slot_ref.write().await;
+                    let mut active_g = backend_slot.write().await;
                     (active_g.take(), parked_g.take())
                 };
                 if let Some(mut prev_b) = prev_act {
@@ -396,6 +383,25 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                                                 break;
                                             }
                                         }
+                                        ConferenceEvent::Error(ref err) => {
+                                            let lower = err.to_ascii_lowercase();
+                                            if (lower.contains("kicked")
+                                                || lower.contains("removed")
+                                                || lower.contains("meeting ended")
+                                                || lower.contains("connection lost"))
+                                                && tx_ev
+                                                    .send(UiMsg::SessionScoped {
+                                                        session_gen: my_gen,
+                                                        msg: Box::new(UiMsg::Conference(
+                                                            ConferenceEvent::Error(err.clone()),
+                                                        )),
+                                                    })
+                                                    .await
+                                                    .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
                                         _ => {}
                                     }
                                     continue;
@@ -448,10 +454,8 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                             return;
                         }
                         let stale_join = {
-                            let mut backend_g = backend_slot.lock().await;
+                            let mut backend_g = backend_slot.write().await;
                             if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
-                                *breakouts_slot.lock().await = backend.breakouts();
-                                *polls_slot.lock().await = backend.polls();
                                 *backend_g = Some(backend);
                                 None
                             } else {

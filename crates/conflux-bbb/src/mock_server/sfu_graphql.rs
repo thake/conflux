@@ -274,6 +274,11 @@ pub(super) async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState
             Ok(()) = &mut admit_rx, if !admitted => {
                 admitted = true;
                 let status = if cfg.deny_lobby { "DENY" } else { "ALLOW" };
+                let voice_val = if cfg.deny_lobby {
+                    Value::Null
+                } else {
+                    json!({ "joined": true, "muted": true })
+                };
                 let _ = sink.send(Message::Text(json!({
                     "id": "sub-user-current",
                     "type": "next",
@@ -285,7 +290,8 @@ pub(super) async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState
                                 "role": role,
                                 "guestStatus": status,
                                 "loggedOut": false,
-                                "presenter": cfg.moderator
+                                "presenter": cfg.moderator,
+                                "voice": voice_val
                             }]
                         }
                     }
@@ -309,7 +315,7 @@ pub(super) async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState
                             "role": role,
                             "presenter": cfg.moderator,
                             "raiseHand": false,
-                            "voice": { "muted": true },
+                            "voice": { "joined": true, "muted": true },
                             "cameras": []
                         }),
                     ];
@@ -574,6 +580,24 @@ pub(super) async fn handle_ws(socket: WebSocket, state: Arc<RwLock<MockRoomState
                                 "id": id,
                                 "type": "next",
                                 "payload": { "data": { "userSetSpeechOptions": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("userSetMuted") {
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "userSetMuted": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("cameraBroadcastStart") {
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "cameraBroadcastStart": true } }
+                            }).to_string().into())).await;
+                        } else if query.contains("cameraBroadcastStop") {
+                            let _ = sink.send(Message::Text(json!({
+                                "id": id,
+                                "type": "next",
+                                "payload": { "data": { "cameraBroadcastStop": true } }
                             }).to_string().into())).await;
                         } else if query.contains("userSetConnectionAlive") {
                             let _ = sink.send(Message::Text(json!({

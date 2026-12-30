@@ -65,6 +65,26 @@ pub(crate) struct ActiveMeetingState {
     pub(crate) pip_drag_active: bool,
     pub(crate) stage_is_whiteboard: bool,
     pub(crate) breakout_timers: Vec<BreakoutTimerEntry>,
+    pub(crate) breakout_active_name: Option<String>,
+    pub(crate) breakout_active_deadline: Option<std::time::Instant>,
+    /// True while signaling or media is actively reconnecting (pauses timer overwrites & notification spam).
+    pub(crate) is_reconnecting: bool,
+    /// Preserves a server-sent disconnect reason (e.g., CMS `removedByHost`) across an immediate `Left`.
+    pub(crate) last_disconnect_error: Option<String>,
+    /// Prevents repeating the E2EE passphrase-mismatch banner every second.
+    pub(crate) e2ee_mismatch_warned: bool,
+    pub(crate) last_typing_sent: Option<std::time::Instant>,
+    pub(crate) self_speaking_active: bool,
+    pub(crate) last_media_detail: String,
+    pub(crate) raised_state: bool,
+    pub(crate) active_breakout_rooms: Vec<conflux_core::BreakoutRoom>,
+    pub(crate) breakout_plan: crate::app::breakout_assign::BreakoutAssignmentPlan,
+    pub(crate) breakout_room_names: Vec<String>,
+    pub(crate) current_poll_id: Option<String>,
+    pub(crate) active_slide_for_draw: Option<conflux_core::PresentationSlide>,
+    pub(crate) latest_presentation: Option<conflux_core::PresentationSlide>,
+    pub(crate) presentation_render_pending: bool,
+    pub(crate) wb_color_idx: usize,
 }
 
 impl Default for ActiveMeetingState {
@@ -102,6 +122,23 @@ impl Default for ActiveMeetingState {
             pip_drag_active: false,
             stage_is_whiteboard: false,
             breakout_timers: Vec::new(),
+            breakout_active_name: None,
+            breakout_active_deadline: None,
+            is_reconnecting: false,
+            last_disconnect_error: None,
+            e2ee_mismatch_warned: false,
+            last_typing_sent: None,
+            self_speaking_active: false,
+            last_media_detail: "Not connected".into(),
+            raised_state: false,
+            active_breakout_rooms: Vec::new(),
+            breakout_plan: crate::app::breakout_assign::BreakoutAssignmentPlan::default(),
+            breakout_room_names: Vec::new(),
+            current_poll_id: None,
+            active_slide_for_draw: None,
+            latest_presentation: None,
+            presentation_render_pending: false,
+            wb_color_idx: 0,
         }
     }
 }
@@ -171,6 +208,43 @@ mod tests {
         s.strip_drag_pending = true;
         s.pip_drag_active = true;
         s.stage_is_whiteboard = true;
+        s.breakout_active_name = Some("Room 1".into());
+        s.breakout_active_deadline = Some(std::time::Instant::now());
+        s.is_reconnecting = true;
+        s.last_disconnect_error = Some("kicked".into());
+        s.e2ee_mismatch_warned = true;
+        s.last_typing_sent = Some(std::time::Instant::now());
+        s.self_speaking_active = true;
+        s.last_media_detail = "LiveKit SFU".into();
+        s.raised_state = true;
+        s.active_breakout_rooms.push(conflux_core::BreakoutRoom {
+            id: "br-1".into(),
+            name: "Room 1".into(),
+            sequence: 1,
+            duration_secs: 300,
+            remaining_secs: Some(300),
+            is_free_join: true,
+            join_url: None,
+            participants: Vec::new(),
+        });
+        s.breakout_plan.set("p1", Some(1));
+        s.breakout_room_names.push("Alpha".into());
+        s.current_poll_id = Some("poll-1".into());
+        s.active_slide_for_draw = Some(conflux_core::PresentationSlide {
+            presentation_id: "pr-1".into(),
+            page_id: "pg-1".into(),
+            presentation_name: "Deck".into(),
+            page_num: 1,
+            total_pages: 1,
+            image_url: None,
+            image_bytes: None,
+            width: 800.0,
+            height: 600.0,
+            annotations: Vec::new(),
+        });
+        s.latest_presentation = s.active_slide_for_draw.clone();
+        s.presentation_render_pending = true;
+        s.wb_color_idx = 2;
 
         let proj_before = s.dock_projection(true);
         assert_eq!(proj_before.lobby_guest_count, 1);
@@ -209,6 +283,23 @@ mod tests {
         assert!(!s.strip_drag_pending);
         assert!(!s.pip_drag_active);
         assert!(!s.stage_is_whiteboard);
+        assert_eq!(s.breakout_active_name, None);
+        assert_eq!(s.breakout_active_deadline, None);
+        assert!(!s.is_reconnecting);
+        assert_eq!(s.last_disconnect_error, None);
+        assert!(!s.e2ee_mismatch_warned);
+        assert_eq!(s.last_typing_sent, None);
+        assert!(!s.self_speaking_active);
+        assert_eq!(s.last_media_detail, "Not connected");
+        assert!(!s.raised_state);
+        assert!(s.active_breakout_rooms.is_empty());
+        assert!(s.breakout_plan.is_empty());
+        assert!(s.breakout_room_names.is_empty());
+        assert_eq!(s.current_poll_id, None);
+        assert!(s.active_slide_for_draw.is_none());
+        assert!(s.latest_presentation.is_none());
+        assert!(!s.presentation_render_pending);
+        assert_eq!(s.wb_color_idx, 0);
 
         let proj_after = s.dock_projection(true);
         assert_eq!(proj_after.lobby_guest_count, 0);
