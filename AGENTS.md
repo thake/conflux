@@ -44,6 +44,16 @@ Conflux is a native Linux GTK4 + Rust multi-protocol video conferencing client s
 - **Capability-driven UI:** Dock controls (`share_btn`, `polls_dock_btn`, `breakouts_dock_btn`, `raise_hand_btn`, `reactions_btn`, whiteboard toolbar) are strictly driven by `Capabilities`. Revoking `caps.screenshare` mid-share must immediately stop active local capture & Presenter Companion.
 - **Locale parity:** Every `tr*()` key must exist with matching placeholders across all 8 JSON files in `crates/conflux-ui/locales/` (enforced by `i18n::tests::all_locales_parse_and_have_100_percent_key_and_placeholder_parity`).
 - **Subscription ordering:** Always subscribe to protocol client event channels *before* awaiting SDP/media publish (`publish_audio_and_video`, `establish_cms_webrtc_peer`) so startup reconnect/advertisement events are never lost.
+- **Portability & UX guardrails (never regress):**
+  - **Portable icons only:** Route all GTK4 symbolic icon buttons/images through `crates/conflux-ui/src/icons.rs` (`set_button_portable_icon`, `set_menu_button_portable_icon`, `make_portable_icon_image*`) with bundled SVG fallbacks — never leave raw `.icon_name(...)` on core controls that break on non-Adwaita themes.
+  - **URL-safe HTTP errors:** Every protocol crate's `From<reqwest::Error>` and manual HTTP error formatting MUST strip URLs via `e.without_url()` (and UI error banners/logs apply `conflux_common::redact_url_secrets` as defense-in-depth).
+  - **Never block the GTK4 main thread on GPU/device probes:** Keep device enumeration (`UiMsg::DevicesInitialized`), VA-API/NVENC probing (`try_cached_active_summary_label` + `UiMsg::GpuCapabilitiesReady`), and Vulkan/wgpu shader compilation off the GTK4 main thread, and initialize `wgpu` effects lazily (only when a background effect is active) to avoid startup overhead and exit-time driver races.
+  - **Narrow-viewport & HiDPI fit:** All sidebar drawers (`220px` min width at `<800px` windows) and Settings pages (`740px` default) MUST use ellipsizing labels/dropdowns or vertical stacking so localized labels (DE/ES/PL/NL) never clip off-screen with `hscrollbar_policy(Never)`.
+  - **Desktop & multi-monitor respect:** Honor explicit user `ShareStartMode::FullWindow` (never force Minimal Mode on KDE/X11/tiling WMs), keep `CoalescedPaintable`'s FrameClock stall watchdog active for occluded windows, and wire standard `Ctrl+Q` (`app.quit`) cleanly through `window.close()`.
+
+## Workflow & Alignment Rules
+- **Default grilling before non-trivial new features:** Before implementing a new user-facing feature (new UX flow, layout mode, shortcut, notification/default behavior change, or multi-monitor behavior), ask 2–4 concise, targeted clarifying questions up front (defaults, edge cases, protocol/DE differences) via `ask_question` before writing code — unless the user explicitly asks to decide autonomously or runs a self-contained `/goal` loop.
+- **Fast iteration, full gate before commit:** During active iteration, use `make check` + targeted single-crate tests or `make test-ux FILTER=...` for ~20–40 s feedback; before committing any round or milestone, always run the full verification suite (`make check`, `make privacy-scan`, `make test-core`, and `make test-ui`).
 
 ## Canonical Commands
 
@@ -59,6 +69,7 @@ Use `make <target>` (or `just <target>` if `just` is installed). Default `CARGO_
 | `make test-ux FILTER=R22.3` | Run a single filtered UX regression case (or all if `FILTER` omitted) |
 | `make test-ui` | Full headless GTK4 `ui_e2e` + `atspi_smoke` + `ui_snapshots` (`--test-threads=1`) |
 | `make verify-live PROTO=bbb4` | Start local Docker stack (`bbb3\|bbb4\|jitsi\|matrix\|livekit`), run live E2E, auto-teardown |
+| `make profile-live PROFILE_SECS=10` | Sample per-thread delta CPU%, RSS, FDs, GPU env, and redacted logs from a live `conflux` process |
 | `make test-all` | Full CI-equivalent check + workspace test suite |
 | `make install` | Release build + atomic install to `~/.local/bin/conflux` |
 | `make privacy-scan` | Scan working tree diff for forbidden CMS domains/secrets or local recorders |

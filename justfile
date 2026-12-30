@@ -79,6 +79,10 @@ test-all: check
 verify-live proto="bbb4":
     ./docker/verify-live.sh {{proto}}
 
+# Capture a one-shot per-thread delta CPU%, memory, FD, and redacted log snapshot of a running Conflux
+profile-live secs="10":
+    python3 scripts/profile_live.py {{secs}}
+
 # Build optimized local binaries (`release-fast`, no ThinLTO) and atomically install to BINDIR
 install:
     cargo build --profile release-fast -p conflux-ui -p conflux-cli
