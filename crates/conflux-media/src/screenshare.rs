@@ -61,6 +61,24 @@ impl ScreenCastSession {
         self.portal_closed_rx.take()
     }
 
+    /// Returns inclusive X11 pixel crop bounds `(startx, starty, endx, endy)` for `ximagesrc`
+    /// when `is_x11` is set and a physical monitor rectangle was captured.
+    pub fn x11_crop_bounds(&self) -> Option<(u32, u32, u32, u32)> {
+        if !self.is_x11 {
+            return None;
+        }
+        let (x, y) = self.position?;
+        let (w, h) = self.portal_size?;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let sx = x.max(0) as u32;
+        let sy = y.max(0) as u32;
+        let ex = sx.saturating_add((w as u32).saturating_sub(1));
+        let ey = sy.saturating_add((h as u32).saturating_sub(1));
+        Some((sx, sy, ex, ey))
+    }
+
     pub fn raw_fd(&self) -> i32 {
         #[cfg(target_os = "linux")]
         {
@@ -167,10 +185,23 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
 pub async fn request_wayland_screencast_with_parent(
     parent_window_id: Option<String>,
 ) -> Result<ScreenCastSession> {
+    request_wayland_screencast_with_parent_and_x11_rect(parent_window_id, None).await
+}
+
+/// Same as [`request_wayland_screencast_with_parent`], additionally supplying the physical
+/// `(x, y, width, height)` rectangle of the active monitor so the X11 `ximagesrc` fallback crops
+/// cleanly to one monitor at native resolution instead of capturing the entire multi-monitor root.
+#[cfg(target_os = "linux")]
+pub async fn request_wayland_screencast_with_parent_and_x11_rect(
+    parent_window_id: Option<String>,
+    x11_monitor_rect: Option<(i32, i32, i32, i32)>,
+) -> Result<ScreenCastSession> {
     let proxy = match Screencast::new().await {
         Ok(p) => p,
         Err(portal_err) => {
-            if let Some(x11_sess) = try_x11_screencast_fallback(&portal_err.to_string()) {
+            if let Some(x11_sess) =
+                try_x11_screencast_fallback(&portal_err.to_string(), x11_monitor_rect)
+            {
                 return Ok(x11_sess);
             }
             return Err(MediaError::ScreenCast(portal_err.to_string()));
@@ -180,7 +211,9 @@ pub async fn request_wayland_screencast_with_parent(
     let session = match proxy.create_session(Default::default()).await {
         Ok(s) => s,
         Err(portal_err) => {
-            if let Some(x11_sess) = try_x11_screencast_fallback(&portal_err.to_string()) {
+            if let Some(x11_sess) =
+                try_x11_screencast_fallback(&portal_err.to_string(), x11_monitor_rect)
+            {
                 return Ok(x11_sess);
             }
             return Err(MediaError::ScreenCast(portal_err.to_string()));
@@ -274,7 +307,9 @@ pub async fn request_wayland_screencast_with_parent(
             // Explicitly close the portal session on any early error or user cancellation so
             // xdg-desktop-portal does not leak a dangling ScreenCast session.
             let _ = session.close().await;
-            if !user_cancelled && let Some(x11_sess) = try_x11_screencast_fallback(&err.to_string())
+            if !user_cancelled
+                && let Some(x11_sess) =
+                    try_x11_screencast_fallback(&err.to_string(), x11_monitor_rect)
             {
                 return Ok(x11_sess);
             }
@@ -343,7 +378,10 @@ pub async fn request_wayland_screencast_with_parent(
 /// Fallback screen capture for X11 desktops/WMs (XFCE, MATE, Cinnamon, i3, LXQt) that do not run
 /// `xdg-desktop-portal` + PipeWire ScreenCast.
 #[cfg(target_os = "linux")]
-fn try_x11_screencast_fallback(portal_err: &str) -> Option<ScreenCastSession> {
+fn try_x11_screencast_fallback(
+    portal_err: &str,
+    x11_monitor_rect: Option<(i32, i32, i32, i32)>,
+) -> Option<ScreenCastSession> {
     let is_x11 = std::env::var("XDG_SESSION_TYPE")
         .ok()
         .is_some_and(|s| s.eq_ignore_ascii_case("x11"))
@@ -352,9 +390,15 @@ fn try_x11_screencast_fallback(portal_err: &str) -> Option<ScreenCastSession> {
         return None;
     }
     let file = std::fs::File::open("/dev/null").ok()?;
-    let (width, height) = compute_share_dimensions(None);
+    let (position, portal_size) = match x11_monitor_rect {
+        Some((x, y, w, h)) if w > 0 && h > 0 => (Some((x, y)), Some((w, h))),
+        _ => (None, None),
+    };
+    let (width, height) = compute_share_dimensions(portal_size);
     warn!(
         portal_err,
+        ?position,
+        ?portal_size,
         width,
         height,
         "xdg-desktop-portal ScreenCast unavailable on X11; falling back to GStreamer ximagesrc"
@@ -367,8 +411,8 @@ fn try_x11_screencast_fallback(portal_err: &str) -> Option<ScreenCastSession> {
         width,
         height,
         is_monitor: true,
-        position: None,
-        portal_size: Some((i32::from(width), i32::from(height))),
+        position,
+        portal_size: portal_size.or(Some((i32::from(width), i32::from(height)))),
         is_x11: true,
     })
 }
@@ -381,7 +425,15 @@ pub async fn request_wayland_screencast() -> Result<ScreenCastSession> {
 
 #[cfg(not(target_os = "linux"))]
 pub async fn request_wayland_screencast_with_parent(
+    parent_window_id: Option<String>,
+) -> Result<ScreenCastSession> {
+    request_wayland_screencast_with_parent_and_x11_rect(parent_window_id, None).await
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn request_wayland_screencast_with_parent_and_x11_rect(
     _parent_window_id: Option<String>,
+    _x11_monitor_rect: Option<(i32, i32, i32, i32)>,
 ) -> Result<ScreenCastSession> {
     let (width, height) = compute_share_dimensions(None);
     info!(

@@ -63,7 +63,8 @@ pub use effects::{
     global_segmentation_quality, is_rvm_model_installed, load_background_thumbnail_rgba,
     load_background_video_thumbnail_rgba, model_cache_dir, new_shared_background_effect,
     new_shared_segmentation_quality, rvm_model_path, set_global_segmentation_quality,
-    sha256_file_hex, validate_background_image, validate_background_video,
+    sha256_file_hex, try_cached_effects_gpu_adapter_name, validate_background_image,
+    validate_background_video,
 };
 pub use error::{MediaError, Result};
 pub use hwaccel::{
@@ -72,6 +73,7 @@ pub use hwaccel::{
     has_av1_encode_support, has_av1_support, has_h264_decode_support, has_h264_encode_support,
     has_h264_support, is_hw_accel_enabled, is_hw_accel_force_disabled, preferred_auto_video_codec,
     preferred_hw_encode_codec, probe_capabilities, set_hw_accel_enabled, should_prefer_h264_encode,
+    try_cached_active_summary_label,
 };
 pub use quality::{
     AdaptiveBitrateConfig, AdaptiveVideoQuality, CameraResolutionPreset, RtcpVideoFeedback,
@@ -83,7 +85,7 @@ pub use rdp_viewer::{RdpFrame, build_sfb_rdp_config, spawn_rdp_viewer};
 pub use screen_audio::{ScreenAudioCapture, ScreenAudioMixer};
 pub use screenshare::{
     ScreenCastSession, compute_share_dimensions, request_wayland_screencast,
-    request_wayland_screencast_with_parent,
+    request_wayland_screencast_with_parent, request_wayland_screencast_with_parent_and_x11_rect,
 };
 pub use srtp_transport::{
     MS_RTP_VSR_SOURCE_ANY, MultiStreamVideoReceiver, RemoteVideoStream, SrtpAudioTransport,

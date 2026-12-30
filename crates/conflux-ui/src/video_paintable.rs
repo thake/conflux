@@ -53,6 +53,8 @@ struct VideoFlushScheduler {
     toplevel_state_sig: Option<glib::SignalHandlerId>,
     fc_updating: bool,
     fc_suspended: bool,
+    fc_watchdog_armed: bool,
+    fc_watchdog_gen: u64,
     frame_tick_stride: u32,
     frame_tick_counter: u32,
 }
@@ -69,10 +71,33 @@ impl VideoFlushScheduler {
             toplevel_state_sig: None,
             fc_updating: false,
             fc_suspended: false,
+            fc_watchdog_armed: false,
+            fc_watchdog_gen: 0,
             frame_tick_stride: 2,
             frame_tick_counter: 0,
         }
     }
+}
+
+/// If the compositor stops ticking `main_window`'s `FrameClock` (e.g. occluded Wayland toplevel on
+/// Sway/Hyprland/older KWin or during Mutter's pre-SUSPENDED grace window), flush via timer after
+/// this threshold so visible Pop-Out Screen and Presenter Companion windows never freeze.
+const FRAME_CLOCK_STALL_WATCHDOG: Duration = Duration::from_millis(85);
+
+fn arm_frame_clock_watchdog(wd_gen: u64) {
+    glib::timeout_add_local_once(FRAME_CLOCK_STALL_WATCHDOG, move || {
+        let should_flush = VIDEO_SCHEDULER.with(|cell| {
+            let mut sched = cell.borrow_mut();
+            if sched.fc_watchdog_gen != wd_gen {
+                return false;
+            }
+            sched.fc_watchdog_armed = false;
+            sched.fc_updating && !sched.fc_suspended && !sched.pending.is_empty()
+        });
+        if should_flush {
+            flush_pending_batch();
+        }
+    });
 }
 
 thread_local! {
@@ -241,6 +266,9 @@ pub(crate) fn bind_window_frame_clock(window: &impl IsA<gtk4::Widget>) {
             let sig = fc.connect_update(|fc_live| {
                 let (should_flush, should_stop) = VIDEO_SCHEDULER.with(|cell| {
                     let mut sched = cell.borrow_mut();
+                    // Live compositor vsync tick arrived — cancel any pending stall watchdog.
+                    sched.fc_watchdog_gen = sched.fc_watchdog_gen.wrapping_add(1);
+                    sched.fc_watchdog_armed = false;
                     if sched.pending.is_empty() || sched.fc_suspended {
                         if sched.pending.is_empty() {
                             sched.timer_armed = false;
@@ -349,24 +377,31 @@ fn schedule_flush(paintable: &CoalescedPaintable) {
         return;
     }
     let weak = paintable.downgrade();
-    let (should_arm_timer, fc_to_begin) = VIDEO_SCHEDULER.with(|cell| {
+    let (should_arm_timer, fc_to_begin, watchdog_gen) = VIDEO_SCHEDULER.with(|cell| {
         let mut sched = cell.borrow_mut();
         sched.pending.push(weak);
         if sched.timer_armed {
-            (false, None)
+            (false, None, None)
         } else {
             sched.timer_armed = true;
             if !sched.fc_suspended
                 && let Some(fc) = sched.frame_clock.as_ref().and_then(glib::WeakRef::upgrade)
             {
+                let wd = if !sched.fc_watchdog_armed {
+                    sched.fc_watchdog_armed = true;
+                    sched.fc_watchdog_gen = sched.fc_watchdog_gen.wrapping_add(1);
+                    Some(sched.fc_watchdog_gen)
+                } else {
+                    None
+                };
                 if !sched.fc_updating {
                     sched.fc_updating = true;
-                    (false, Some(fc))
+                    (false, Some(fc), wd)
                 } else {
-                    (false, None)
+                    (false, None, wd)
                 }
             } else {
-                (true, None)
+                (true, None, None)
             }
         }
     });
@@ -374,6 +409,9 @@ fn schedule_flush(paintable: &CoalescedPaintable) {
         fc.begin_updating();
     } else if should_arm_timer {
         glib::timeout_add_local_once(display_aligned_coalesce_interval(), flush_pending_batch);
+    }
+    if let Some(wd_gen) = watchdog_gen {
+        arm_frame_clock_watchdog(wd_gen);
     }
 }
 

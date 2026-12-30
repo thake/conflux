@@ -57,19 +57,19 @@ pub(crate) fn build_self_pip(
     pill.append(&Label::new(Some("You")));
     let enlarge_tip = tr("pip.enlarge_tooltip");
     let size_btn = Button::builder()
-        .icon_name("view-fullscreen-symbolic")
         .tooltip_text(&enlarge_tip)
         .focus_on_click(false)
         .css_classes(["pip-close-btn"])
         .build();
+    crate::icons::set_button_portable_icon(&size_btn, "view-fullscreen-symbolic");
     size_btn.update_property(&[gtk4::accessible::Property::Label(&enlarge_tip)]);
     let hide_tip = tr("view.hide_self");
     let hide_btn = Button::builder()
-        .icon_name("window-close-symbolic")
         .tooltip_text(&hide_tip)
         .focus_on_click(false)
         .css_classes(["pip-close-btn"])
         .build();
+    crate::icons::set_button_portable_icon(&hide_btn, "window-close-symbolic");
     hide_btn.update_property(&[gtk4::accessible::Property::Label(&hide_tip)]);
     let actions = GtkBox::builder()
         .orientation(Orientation::Horizontal)
@@ -145,11 +145,14 @@ pub(crate) fn build_self_pip(
             clamp_s.set_min_content_height(h);
             frame_s.set_width_request(w);
             frame_s.set_height_request(h);
-            size_btn_s.set_icon_name(if enlarged {
-                "view-restore-symbolic"
-            } else {
-                "view-fullscreen-symbolic"
-            });
+            crate::icons::set_button_portable_icon(
+                &size_btn_s,
+                if enlarged {
+                    "view-restore-symbolic"
+                } else {
+                    "view-fullscreen-symbolic"
+                },
+            );
             let tip = tr(if enlarged {
                 "pip.shrink_tooltip"
             } else {
@@ -301,19 +304,19 @@ pub(crate) fn build_docked_self_tile(
 
     let shrink_tip = tr("pip.shrink_tooltip");
     let shrink_btn = Button::builder()
-        .icon_name("view-restore-symbolic")
         .tooltip_text(&shrink_tip)
         .focus_on_click(false)
         .css_classes(["pip-close-btn"])
         .build();
+    crate::icons::set_button_portable_icon(&shrink_btn, "view-restore-symbolic");
     shrink_btn.update_property(&[gtk4::accessible::Property::Label(&shrink_tip)]);
     let hide_tip = tr("view.hide_self");
     let hide_btn = Button::builder()
-        .icon_name("window-close-symbolic")
         .tooltip_text(&hide_tip)
         .focus_on_click(false)
         .css_classes(["pip-close-btn"])
         .build();
+    crate::icons::set_button_portable_icon(&hide_btn, "window-close-symbolic");
     hide_btn.update_property(&[gtk4::accessible::Property::Label(&hide_tip)]);
     let actions = GtkBox::builder()
         .orientation(Orientation::Horizontal)

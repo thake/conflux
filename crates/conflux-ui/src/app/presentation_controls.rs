@@ -279,16 +279,30 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
             }
         });
 
+        // Switch cursor to crosshair whenever whiteboard drawing mode is enabled.
+        {
+            let vid_cur = ctx.meeting.video_picture.clone();
+            ctx.meeting.wb_draw_toggle_btn.connect_toggled(move |btn| {
+                vid_cur.set_cursor_from_name(if btn.is_active() {
+                    Some("crosshair")
+                } else {
+                    None
+                });
+            });
+        }
+
         let drag = gtk4::GestureDrag::new();
         let stroke_pts: Rc<RefCell<Vec<(f64, f64)>>> = Rc::new(RefCell::new(Vec::new()));
         let stroke_origin: Rc<RefCell<(f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0)));
+        let last_preview_ms: Rc<std::cell::Cell<u64>> = Rc::new(std::cell::Cell::new(0));
+        let preview_epoch = std::time::Instant::now();
         let draw_toggle_b = ctx.meeting.wb_draw_toggle_btn.clone();
         let can_draw_b = Rc::clone(&ctx.can_whiteboard_draw);
         let media_draw_b = Rc::clone(&ctx.media);
         let vid_pic_b = ctx.meeting.video_picture.clone();
         let pts_begin = Rc::clone(&stroke_pts);
         let orig_begin = Rc::clone(&stroke_origin);
-        drag.connect_drag_begin(move |_, sx, sy| {
+        drag.connect_drag_begin(move |gesture, sx, sy| {
             pts_begin.borrow_mut().clear();
             let m = media_draw_b.borrow();
             if !draw_toggle_b.is_active()
@@ -301,19 +315,25 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
             drop(m);
             let w = vid_pic_b.width().max(1) as f64;
             let h = vid_pic_b.height().max(1) as f64;
+            let Some(start_pt) =
+                crate::presentation::map_widget_point_to_whiteboard_checked(sx, sy, w, h)
+            else {
+                return;
+            };
+            // Claim the sequence so zoomed ScrolledWindow kinetic scrolling does not steal strokes.
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
             *orig_begin.borrow_mut() = (sx, sy);
-            pts_begin
-                .borrow_mut()
-                .push(crate::presentation::map_widget_point_to_whiteboard(
-                    sx, sy, w, h,
-                ));
+            pts_begin.borrow_mut().push(start_pt);
         });
         let draw_toggle_u = ctx.meeting.wb_draw_toggle_btn.clone();
         let can_draw_u = Rc::clone(&ctx.can_whiteboard_draw);
         let media_draw_u = Rc::clone(&ctx.media);
         let vid_pic_u = ctx.meeting.video_picture.clone();
+        let slide_upd = Rc::clone(&ctx.active_slide_for_draw);
+        let color_idx_upd = Rc::clone(&ctx.wb_color_idx);
         let pts_upd = Rc::clone(&stroke_pts);
         let orig_upd = Rc::clone(&stroke_origin);
+        let preview_ms_u = Rc::clone(&last_preview_ms);
         drag.connect_drag_update(move |_, ox, oy| {
             let m = media_draw_u.borrow();
             if !draw_toggle_u.is_active()
@@ -328,6 +348,9 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
             let w = vid_pic_u.width().max(1) as f64;
             let h = vid_pic_u.height().max(1) as f64;
             let mut pts = pts_upd.borrow_mut();
+            if pts.is_empty() {
+                return;
+            }
             if pts.len() < 512 {
                 pts.push(crate::presentation::map_widget_point_to_whiteboard(
                     sx + ox,
@@ -335,6 +358,37 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
                     w,
                     h,
                 ));
+            }
+            // Render a live local ink preview throttled to ~30 Hz so presenters never draw blind.
+            let now_ms = preview_epoch.elapsed().as_millis() as u64;
+            if pts.len() >= 2 && now_ms.saturating_sub(preview_ms_u.get()) >= 33 {
+                preview_ms_u.set(now_ms);
+                if let Some(base_slide) = slide_upd.borrow().as_ref() {
+                    let mut preview_slide = base_slide.clone();
+                    let color = match color_idx_upd.get() % 3 {
+                        1 => conflux_core::WhiteboardColor::BLUE,
+                        2 => conflux_core::WhiteboardColor::BLACK,
+                        _ => conflux_core::WhiteboardColor::RED,
+                    };
+                    preview_slide
+                        .annotations
+                        .push(conflux_core::WhiteboardShape {
+                            id: "__local_preview__".into(),
+                            color,
+                            stroke_width: 3.5,
+                            kind: conflux_core::WhiteboardShapeKind::Polyline {
+                                points: pts.clone(),
+                            },
+                        });
+                    if let Some(tex) =
+                        crate::presentation::render_presentation_slide_texture_for_widget(
+                            &preview_slide,
+                            Some(vid_pic_u.upcast_ref()),
+                        )
+                    {
+                        vid_pic_u.set_paintable(Some(&tex));
+                    }
+                }
             }
         });
         let draw_toggle_e = ctx.meeting.wb_draw_toggle_btn.clone();

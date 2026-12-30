@@ -399,7 +399,7 @@ impl MatrixClient {
                 .send()
                 .await?
                 .error_for_status()
-                .map_err(|e| MatrixError::Auth(format!("whoami failed: {e}")))?
+                .map_err(|e| MatrixError::Auth(format!("whoami failed: {}", e.without_url())))?
                 .json()
                 .await?;
             let uid = whoami
@@ -502,7 +502,9 @@ impl MatrixClient {
             .send()
             .await?
             .error_for_status()
-            .map_err(|e| MatrixError::Auth(format!("OpenID token request failed: {e}")))?
+            .map_err(|e| {
+                MatrixError::Auth(format!("OpenID token request failed: {}", e.without_url()))
+            })?
             .json()
             .await?;
 
@@ -605,10 +607,11 @@ impl MatrixClient {
                         }
                     }
                     Err(MatrixError::NotConnected) => break,
-                    Err(MatrixError::Http(e))
-                        if matches!(e.status().map(|s| s.as_u16()), Some(401) | Some(403)) =>
-                    {
-                        let msg = format!("Matrix /sync authentication failed: {e}");
+                    Err(MatrixError::Http {
+                        status: Some(401 | 403),
+                        message,
+                    }) => {
+                        let msg = format!("Matrix /sync authentication failed: {message}");
                         warn!("{msg}");
                         let _ = events_bg.send(MatrixEvent::StateChanged(MatrixState::Failed(msg)));
                         break;

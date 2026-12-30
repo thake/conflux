@@ -215,6 +215,47 @@ pub(crate) fn sync_chat_recipient_dropdown(
     SYNCING_CHAT_RECIPIENTS.with(|f| f.set(false));
 }
 
+/// Updates the moderator waiting-room badge on `people_dock_btn` and `more_btn`.
+pub(crate) fn sync_lobby_guest_badge(
+    people_dock_btn: &Button,
+    more_btn: &gtk4::MenuButton,
+    can_moderate: bool,
+    lobby_count: usize,
+    has_unread_poll: bool,
+) {
+    if can_moderate && lobby_count > 0 {
+        people_dock_btn.add_css_class("dock-btn-unread");
+        more_btn.add_css_class("dock-btn-unread");
+        people_dock_btn.set_tooltip_text(Some(&format!(
+            "{} ({lobby_count} waiting in lobby)",
+            crate::i18n::tr("dock.people")
+        )));
+    } else {
+        people_dock_btn.remove_css_class("dock-btn-unread");
+        people_dock_btn.set_tooltip_text(Some(&crate::i18n::tr("dock.people_tooltip")));
+        if !has_unread_poll {
+            more_btn.remove_css_class("dock-btn-unread");
+        }
+    }
+}
+
+/// Returns the active [`gtk4::Popover`] if a participant row currently has an open moderator
+/// `MenuButton` popover, so live `ParticipantUpdated` refreshes can defer replacing the row until
+/// the menu closes instead of tearing it down mid-click.
+pub(crate) fn row_open_moderator_popover(row_widget: &gtk4::Widget) -> Option<gtk4::Popover> {
+    let mut child = row_widget.first_child();
+    while let Some(w) = child {
+        if let Some(mb) = w.downcast_ref::<gtk4::MenuButton>()
+            && let Some(pop) = mb.popover()
+            && pop.is_visible()
+        {
+            return Some(pop);
+        }
+        child = w.next_sibling();
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attach_moderator_menu(
     row_widget: &GtkBox,

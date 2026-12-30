@@ -291,9 +291,39 @@ impl MeetingBackend for JitsiBackend {
 
         let jingle_task = tokio::spawn(async move {
             let _pump_keep = pump;
+            let mut ice_disc_since: Option<std::time::Instant> = None;
+            let mut ice_backoff = crate::resilience::ReconnectBackoff::new(2, 16);
+            let mut ice_watchdog = tokio::time::interval(std::time::Duration::from_secs(2));
+            ice_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ice_watchdog.tick().await;
             loop {
                 let ev = tokio::select! {
                     _ = &mut close_rx => break,
+                    _ = ice_watchdog.tick() => {
+                        let need_reneg = {
+                            let peer_g = media_ctx.active_peer.lock().await;
+                            peer_g.as_ref().is_some_and(|p| {
+                                matches!(
+                                    crate::resilience::evaluate_webrtc_health(
+                                        &p.handle,
+                                        &mut ice_disc_since,
+                                        std::time::Duration::from_secs(6),
+                                        std::time::Duration::from_secs(12),
+                                    ),
+                                    crate::resilience::MediaHealthDecision::NeedRebuild { .. }
+                                )
+                            })
+                        };
+                        if need_reneg && ice_backoff.is_ready() {
+                            ice_backoff.record_failure();
+                            ice_disc_since = None;
+                            warn!("Jitsi JVB ICE disconnected — triggering MUC media renegotiation");
+                            let _ = media_ctx.client.renegotiate_muc_media().await;
+                        } else if !need_reneg && ice_disc_since.is_none() {
+                            ice_backoff.record_success();
+                        }
+                        continue;
+                    }
                     res = jrx.recv() => match res {
                         Ok(ev) => ev,
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,

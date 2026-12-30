@@ -498,8 +498,10 @@ impl SettingsDialog {
         hw_accel_check.set_active(!hw_force_off && loaded_settings.hardware_acceleration);
         hw_accel_check.set_sensitive(!hw_force_off);
         hw_accel_check.set_tooltip_text(Some(&tr("settings.hardware_acceleration_tooltip")));
+        let initial_hw_summary = conflux_media::try_cached_active_summary_label()
+            .unwrap_or_else(|| "Detecting GPU…".to_string());
         let hw_accel_hint = Label::builder()
-            .label(format!("GPU: {}", conflux_media::active_summary_label()))
+            .label(format!("GPU: {initial_hw_summary}"))
             .xalign(0.0)
             .css_classes(["dim-label", "chat-time"])
             .build();

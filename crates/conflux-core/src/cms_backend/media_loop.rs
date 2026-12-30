@@ -118,7 +118,7 @@ pub(super) fn spawn_cms_media_control_loop(
     tokio::spawn(async move {
         let sink_for_ctrl = pump_for_ctrl.sink_handle();
         let mut audio_muted = false;
-        let mut video_muted = false;
+        let mut video_muted = true;
         let mut sharing_active = false;
         let mut remote_extended_active = false;
         let mut last_advertised_streams = None;

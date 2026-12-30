@@ -521,6 +521,15 @@ pub fn active_summary_label() -> String {
     probe_capabilities().summary_label()
 }
 
+/// Non-blocking variant of [`active_summary_label`] for UI startup: returns `None` when hardware
+/// acceleration is enabled but the background GPU probe has not finished yet.
+pub fn try_cached_active_summary_label() -> Option<String> {
+    if !is_hw_accel_enabled() {
+        return Some("Disabled (Software CPU)".to_string());
+    }
+    HW_CAPS_CACHE.get().map(HwAccelCapabilities::summary_label)
+}
+
 /// Returns the cached hardware video acceleration capabilities verified on this machine.
 /// Must be called after `gstreamer::init()`. Returns empty capabilities without touching GPU
 /// drivers when disabled via `--no-hw-accel`, `CONFLUX_HW_ACCEL=0`, or persisted Settings.

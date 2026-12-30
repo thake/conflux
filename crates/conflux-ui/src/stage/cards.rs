@@ -420,9 +420,15 @@ pub(super) fn make_screen_card(
         .css_classes(["video-tile"])
         .build();
     if zoom > 1.05 {
-        let (base_w, base_h) = media.borrow().rdp_resolution.unwrap_or((1280, 720));
-        screen_picture.set_width_request(((base_w as f64) * zoom * 0.85) as i32);
-        screen_picture.set_height_request(((base_h as f64) * zoom * 0.85) as i32);
+        let (rdp_w, rdp_h) = media.borrow().rdp_resolution.unwrap_or((1280, 720));
+        // Scale relative to the larger of the live stage viewport and native slide/screen size so
+        // 125%–150%+ always enlarges visibly even on maximized 1080p/1440p/4K displays.
+        let stage_w = stage_container.width().max(0) as u32;
+        let stage_h = stage_container.height().max(0) as u32;
+        let base_w = rdp_w.max(stage_w);
+        let base_h = rdp_h.max(stage_h);
+        screen_picture.set_width_request(((base_w as f64) * zoom).round() as i32);
+        screen_picture.set_height_request(((base_h as f64) * zoom).round() as i32);
         let scroller = ScrolledWindow::builder()
             .hexpand(true)
             .vexpand(true)
@@ -514,10 +520,10 @@ pub(super) fn make_screen_card(
                     rebuild_stage(&stage_s, &screen_s, &pip_s, &media_s, &layout_s);
                 } else {
                     if next_zoom > 1.05 {
-                        screen_s
-                            .set_width_request((res.0 as f64 * next_zoom * 0.85).round() as i32);
-                        screen_s
-                            .set_height_request((res.1 as f64 * next_zoom * 0.85).round() as i32);
+                        let base_w = res.0.max(stage_s.width().max(0) as u32);
+                        let base_h = res.1.max(stage_s.height().max(0) as u32);
+                        screen_s.set_width_request((base_w as f64 * next_zoom).round() as i32);
+                        screen_s.set_height_request((base_h as f64 * next_zoom).round() as i32);
                     }
                     reset_s.set_label(&format!("{}%", (next_zoom * 100.0).round() as i32));
                     bar_s.set_visible(next_zoom > 1.05);
@@ -565,8 +571,18 @@ pub(super) fn make_screen_card(
                 // Only mutate Picture size_request in-place when already wrapped in a ScrolledWindow;
                 // mutating an unwrapped Picture would force the top-level GTK window to grow off-screen.
                 if *base_zoom_s.borrow() > 1.05 {
-                    screen_z.set_width_request(((base_w as f64) * target * 0.85) as i32);
-                    screen_z.set_height_request(((base_h as f64) * target * 0.85) as i32);
+                    let vp_w = screen_z
+                        .parent()
+                        .map(|p| p.width().max(0) as u32)
+                        .unwrap_or(0);
+                    let vp_h = screen_z
+                        .parent()
+                        .map(|p| p.height().max(0) as u32)
+                        .unwrap_or(0);
+                    let eff_w = base_w.max(vp_w);
+                    let eff_h = base_h.max(vp_h);
+                    screen_z.set_width_request(((eff_w as f64) * target).round() as i32);
+                    screen_z.set_height_request(((eff_h as f64) * target).round() as i32);
                 }
                 zoom_reset_z.set_label(&format!("{}%", (target * 100.0).round() as i32));
                 zoom_bar_z.set_visible(true);

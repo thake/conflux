@@ -79,11 +79,13 @@ pub(crate) fn build_bg_rules_section() -> BgRulesWidgets {
         tr("settings.bg_custom_video"),
     ];
     let eff_refs: Vec<&str> = eff_labels.iter().map(String::as_str).collect();
-    let effect_dropdown = DropDown::new(Some(StringList::new(&eff_refs)), gtk4::Expression::NONE);
+    let effect_dropdown = crate::meeting_view::make_ellipsizing_dropdown(&eff_refs, 24);
+    effect_dropdown.set_hexpand(true);
     effect_dropdown.set_selected(3); // Modern Office default for new rules
 
     let browse_btn = Button::builder()
         .label(tr("settings.bg_choose"))
+        .halign(gtk4::Align::Start)
         .visible(false)
         .build();
 
@@ -100,14 +102,18 @@ pub(crate) fn build_bg_rules_section() -> BgRulesWidgets {
     let row2 = GtkBox::new(Orientation::Horizontal, 6);
     row2.append(&scope_dropdown);
     row2.append(&effect_dropdown);
-    row2.append(&browse_btn);
 
     let custom_path_lbl = Label::builder()
         .xalign(0.0)
+        .hexpand(true)
         .visible(false)
         .ellipsize(gtk4::pango::EllipsizeMode::Middle)
         .css_classes(["dim-label", "chat-time"])
         .build();
+
+    let browse_row = GtkBox::new(Orientation::Horizontal, 6);
+    browse_row.append(&browse_btn);
+    browse_row.append(&custom_path_lbl);
 
     let rules_list = GtkBox::builder()
         .orientation(Orientation::Vertical)
@@ -117,7 +123,7 @@ pub(crate) fn build_bg_rules_section() -> BgRulesWidgets {
 
     root.append(&row1);
     root.append(&row2);
-    root.append(&custom_path_lbl);
+    root.append(&browse_row);
     root.append(&rules_list);
 
     BgRulesWidgets {

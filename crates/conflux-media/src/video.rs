@@ -11,7 +11,9 @@ pub enum VideoSource {
     /// Wayland ScreenCast PipeWire node obtained from `xdg-desktop-portal`.
     PipeWireNode { fd: i32, node_id: u32 },
     /// X11 desktop capture fallback (`ximagesrc`) when `xdg-desktop-portal` is unavailable.
-    X11Screen,
+    /// Optional `crop` holds inclusive `(startx, starty, endx, endy)` pixel coordinates for a
+    /// single monitor so multi-monitor X11 sessions do not capture the entire virtual root.
+    X11Screen { crop: Option<(u32, u32, u32, u32)> },
     /// Built-in GStreamer test pattern (useful for mock meetings & pipeline verification).
     TestPattern,
 }
@@ -51,11 +53,20 @@ impl VideoPipeline {
                 .property("path", node_id.to_string())
                 .build()
                 .map_err(|_| MediaError::MissingElement("pipewiresrc".into()))?,
-            VideoSource::X11Screen => gst::ElementFactory::make("ximagesrc")
-                .property("use-damage", true)
-                .property("show-pointer", true)
-                .build()
-                .map_err(|_| MediaError::MissingElement("ximagesrc".into()))?,
+            VideoSource::X11Screen { crop } => {
+                let mut b = gst::ElementFactory::make("ximagesrc")
+                    .property("use-damage", true)
+                    .property("show-pointer", true);
+                if let Some((sx, sy, ex, ey)) = crop {
+                    b = b
+                        .property("startx", sx)
+                        .property("starty", sy)
+                        .property("endx", ex)
+                        .property("endy", ey);
+                }
+                b.build()
+                    .map_err(|_| MediaError::MissingElement("ximagesrc".into()))?
+            }
             VideoSource::TestPattern => gst::ElementFactory::make("videotestsrc")
                 .property("is-live", true)
                 .build()

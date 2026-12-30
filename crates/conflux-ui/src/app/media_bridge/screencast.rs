@@ -90,7 +90,13 @@ pub(super) fn handle_screencast_ready(
     let node_id = sc.node_id;
     let fd = sc.raw_fd();
     let (share_w, share_h) = (sc.width, sc.height);
-    let (sc_is_monitor, sc_pos, sc_size) = (sc.is_monitor, sc.position, sc.portal_size);
+    let (sc_is_monitor, sc_pos, sc_size, sc_is_x11, sc_x11_crop) = (
+        sc.is_monitor,
+        sc.position,
+        sc.portal_size,
+        sc.is_x11,
+        sc.x11_crop_bounds(),
+    );
     let (webrtc_outbound, webrtc_codec, webrtc_screen_fps) = {
         let m = media.borrow();
         (
@@ -108,8 +114,8 @@ pub(super) fn handle_screencast_ready(
             _ => (u32::from(share_w), u32::from(share_h)),
         };
         let (enc_w, enc_h) = scale_screenshare_dimensions(raw_w, raw_h);
-        let screen_src = if sc.is_x11 {
-            VideoSource::X11Screen
+        let screen_src = if sc_is_x11 {
+            VideoSource::X11Screen { crop: sc_x11_crop }
         } else {
             VideoSource::PipeWireNode { fd, node_id }
         };
@@ -174,6 +180,26 @@ pub(super) fn handle_screencast_ready(
                     "Sharing screen over WebRTC ({enc_w}x{enc_h})"
                 )));
                 drop(m);
+                if sc_is_x11 {
+                    let msg = if sc_x11_crop.is_some() {
+                        format!("Sharing current monitor via X11 fallback ({enc_w}×{enc_h})")
+                    } else {
+                        format!("Sharing full X11 desktop via fallback ({enc_w}×{enc_h})")
+                    };
+                    let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
+                    reaction_gen_for_loop.set(toast_gen);
+                    reaction_toast_for_loop.set_text(&msg);
+                    reaction_toast_for_loop.set_visible(true);
+                    let toast_w = reaction_toast_for_loop.downgrade();
+                    let gen_ref = Rc::clone(&reaction_gen_for_loop);
+                    glib::timeout_add_seconds_local_once(5, move || {
+                        if gen_ref.get() == toast_gen
+                            && let Some(lbl) = toast_w.upgrade()
+                        {
+                            lbl.set_visible(false);
+                        }
+                    });
+                }
                 ctx.apply_share_started_window_mode(sc_is_monitor, sc_pos, sc_size);
             }
             Err(e) => {

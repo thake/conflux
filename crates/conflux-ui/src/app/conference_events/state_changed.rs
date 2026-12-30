@@ -463,6 +463,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
             }
         }
         ConferenceState::Denied { reason } => {
+            let reason = conflux_common::redact_url_secrets(&reason);
             ctx.teardown_media();
             ctx.cleanup_session_on_exit(true, true);
             *latest_presentation.borrow_mut() = None;
@@ -539,6 +540,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
             }
         }
         ConferenceState::Failed(err) => {
+            let err = conflux_common::redact_url_secrets(&err);
             ctx.teardown_media();
             ctx.cleanup_session_on_exit(true, error_requests_passcode(&err));
             *latest_presentation.borrow_mut() = None;

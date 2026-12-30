@@ -132,7 +132,12 @@ impl CmsClient {
             .timeout(Duration::from_secs(6))
             .send()
             .await
-            .map_err(|e| CmsError::Http(format!("GET {cfg_url} failed: {e}")))?;
+            .map_err(|e| {
+                CmsError::Http(format!(
+                    "GET /api/configuration failed: {}",
+                    e.without_url()
+                ))
+            })?;
 
         if !resp.status().is_success() {
             return Err(CmsError::Http(format!(
@@ -202,11 +207,12 @@ impl CmsClient {
         let last_media_status = Arc::new(Mutex::new(None));
 
         // Step 3: Open initial WebSocket & authenticate synchronously so join() fails fast on auth error.
+        // Do NOT emit `Connected` unconditionally before `run_ws_session` inspects the initial
+        // `POST /api/call/participation/status` push (otherwise lobby guests with
+        // `awaitingActivation: true` briefly flash the active meeting stage and start WebRTC media).
         let ws_url = parsed.ws_url();
         let mut ws_stream = connect_ws(&ws_url, &parsed.origin, cookie_header.as_deref()).await?;
         authenticate_ws(&mut ws_stream, &join_data.jwt, 1).await?;
-
-        let _ = events_tx.send(CmsEvent::StateChanged(CmsSessionState::Connected));
 
         let ws_task = tokio::spawn(run_ws_session(WsSessionParams {
             ws: ws_stream,

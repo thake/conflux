@@ -97,6 +97,8 @@ impl MeetingBackend for CmsBackend {
         is_mod_bg.store(false, Ordering::Relaxed);
         self.event_task = Some(tokio::spawn(async move {
             let mut awaiting_reconnect_connected = false;
+            let mut in_lobby_bg = false;
+            let mut video_blocked_bg = false;
             loop {
                 let ev = match cms_rx.recv().await {
                     Ok(ev) => ev,
@@ -114,6 +116,7 @@ impl MeetingBackend for CmsBackend {
                         }
                         CmsSessionState::InLobby => {
                             awaiting_reconnect_connected = false;
+                            in_lobby_bg = true;
                             let _ =
                                 tx.send(ConferenceEvent::StateChanged(ConferenceState::InLobby));
                         }
@@ -124,10 +127,17 @@ impl MeetingBackend for CmsBackend {
                             let suppress_reconnect = awaiting_reconnect_connected
                                 && media_active_bg.load(Ordering::Relaxed);
                             awaiting_reconnect_connected = false;
+                            in_lobby_bg = false;
                             if !suppress_reconnect {
                                 let _ = tx.send(ConferenceEvent::StateChanged(
                                     ConferenceState::Connected,
                                 ));
+                                let _ = tx.send(ConferenceEvent::ServerInfo {
+                                    detail: format!(
+                                        "Cisco Meeting Server · Meeting {meeting_label}"
+                                    ),
+                                    media_ready: true,
+                                });
                             }
                         }
                         CmsSessionState::Reconnecting => {
@@ -200,11 +210,21 @@ impl MeetingBackend for CmsBackend {
                     }
                     CmsEvent::RemoteMediaBlocked {
                         audio_blocked,
-                        video_blocked: _,
+                        video_blocked,
                         awaiting_activation: _,
                     } => {
                         if audio_blocked {
                             let _ = tx.send(ConferenceEvent::LocalAudioMuted(true));
+                        }
+                        if video_blocked != video_blocked_bg {
+                            video_blocked_bg = video_blocked;
+                            let mut caps = cms_capabilities(is_mod_bg.load(Ordering::Relaxed));
+                            caps.video = !video_blocked;
+                            let _ = tx.send(ConferenceEvent::CapabilitiesChanged(caps));
+                            if video_blocked {
+                                let _ = tx
+                                    .send(ConferenceEvent::Error("Camera blocked by host".into()));
+                            }
                         }
                     }
                     CmsEvent::CallInfoUpdated(info) => {
@@ -215,7 +235,7 @@ impl MeetingBackend for CmsBackend {
                         }
                         let _ = tx.send(ConferenceEvent::ServerInfo {
                             detail,
-                            media_ready: true,
+                            media_ready: !in_lobby_bg,
                         });
                     }
                     CmsEvent::ServerStreamSelection {
@@ -286,16 +306,9 @@ impl MeetingBackend for CmsBackend {
             }
         }));
 
-        // `CmsClient::join` already enqueued `CmsSessionState::Connected` on `cms_rx` before any
-        // server-pushed `InLobby` status; letting `event_task` forward it in FIFO order avoids a
-        // duplicate `Connected` racing with `InLobby`.
-        let _ = self.events_tx.send(ConferenceEvent::ServerInfo {
-            detail: format!(
-                "Cisco Meeting Server · Meeting {}",
-                client.url().meeting_label()
-            ),
-            media_ready: true,
-        });
+        // Initial `ServerInfo { media_ready: true }` is emitted by `event_task` once
+        // `CmsSessionState::Connected` arrives (after initial `participation/status` confirms
+        // `awaitingActivation: false`), keeping lobby joins strictly free of media startup.
         Ok(())
     }
 
@@ -381,7 +394,7 @@ impl MeetingBackend for CmsBackend {
             &quality,
             &inbound_tx,
             false,
-            false,
+            true,
             false,
         )
         .await?;

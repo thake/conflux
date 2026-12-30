@@ -273,7 +273,12 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     {
                         return;
                     }
-                    if let Some(tex) = render_presentation_slide_texture(&slide) {
+                    if let Some(tex) =
+                        crate::presentation::render_presentation_slide_texture_for_widget(
+                            &slide,
+                            Some(video_pic_p.upcast_ref()),
+                        )
+                    {
                         // Never overwrite an active non-whiteboard RDP/VbSS screen share with
                         // background presentation updates; the slide remains cached in
                         // `active_slide_for_draw` for when sharing ends.
@@ -436,16 +441,18 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 let is_new_poll =
                     current_poll_id_for_loop.borrow().as_deref() != Some(poll.id.as_str());
                 *current_poll_id_for_loop.borrow_mut() = Some(poll.id.clone());
-                let voted_opt_id = {
+                let voted_opt_ids: Vec<u32> = {
                     let mut m = media.borrow_mut();
                     if is_new_poll || poll.ended {
-                        m.voted_poll_option = None;
+                        m.voted_poll_options = None;
                     }
-                    m.voted_poll_option
+                    m.voted_poll_options
                         .as_ref()
                         .filter(|(pid, _)| pid == &poll.id)
-                        .map(|(_, oid)| *oid)
+                        .map(|(_, ids)| ids.clone())
+                        .unwrap_or_default()
                 };
+                let is_multi = poll.multiple_response;
                 poll_publish_for_loop.set_sensitive(!poll.published);
                 poll_cancel_for_loop.set_sensitive(!poll.ended);
                 let q = if poll.question.trim().is_empty() {
@@ -471,7 +478,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     } else {
                         opt.key.clone()
                     };
-                    let is_voted = voted_opt_id == Some(opt.id);
+                    let is_voted = voted_opt_ids.contains(&opt.id);
                     let display_lbl = if is_voted {
                         format!("✓ {btn_lbl}")
                     } else {
@@ -503,39 +510,71 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     let raw_lbl = btn_lbl.clone();
                     let media_vote = Rc::clone(&media);
                     vote_btn.connect_clicked(move |btn| {
-                        // Immediate local selection feedback: strip checkmark from sibling options
-                        // and persist choice across live `PollUpdated` tallies (reverted on error).
-                        let mut c = opt_box_c.first_child();
-                        while let Some(w) = c {
-                            w.remove_css_class("suggested-action");
-                            if let Some(sb) = w.downcast_ref::<Button>()
-                                && let Some(sl) = sb.child().and_downcast::<Label>()
-                            {
-                                let cur = sl.text();
-                                if let Some(stripped) = cur.strip_prefix("✓ ") {
-                                    sl.set_text(stripped);
+                        let (prev_ids, next_ids, now_selected) = {
+                            let mut m = media_vote.borrow_mut();
+                            let prev = m
+                                .voted_poll_options
+                                .as_ref()
+                                .filter(|(p, _)| p == &pid)
+                                .map(|(_, ids)| ids.clone())
+                                .unwrap_or_default();
+                            let mut next = if is_multi { prev.clone() } else { Vec::new() };
+                            let selected = if is_multi && next.contains(&oid) {
+                                next.retain(|id| *id != oid);
+                                false
+                            } else {
+                                if !next.contains(&oid) {
+                                    next.push(oid);
                                 }
+                                true
+                            };
+                            m.voted_poll_options = if next.is_empty() {
+                                None
+                            } else {
+                                Some((pid.clone(), next.clone()))
+                            };
+                            (prev, next, selected)
+                        };
+                        if !is_multi {
+                            let mut c = opt_box_c.first_child();
+                            while let Some(w) = c {
+                                w.remove_css_class("suggested-action");
+                                if let Some(sb) = w.downcast_ref::<Button>()
+                                    && let Some(sl) = sb.child().and_downcast::<Label>()
+                                {
+                                    let cur = sl.text();
+                                    if let Some(stripped) = cur.strip_prefix("✓ ") {
+                                        sl.set_text(stripped);
+                                    }
+                                }
+                                c = w.next_sibling();
                             }
-                            c = w.next_sibling();
                         }
-                        btn.add_css_class("suggested-action");
-                        vote_lbl_c.set_text(&format!("✓ {raw_lbl}"));
-                        media_vote.borrow_mut().voted_poll_option = Some((pid.clone(), oid));
+                        if now_selected {
+                            btn.add_css_class("suggested-action");
+                            vote_lbl_c.set_text(&format!("✓ {raw_lbl}"));
+                        } else {
+                            btn.remove_css_class("suggested-action");
+                            vote_lbl_c.set_text(&raw_lbl);
+                        }
+                        if next_ids.is_empty() {
+                            return;
+                        }
                         let pid_err = pid.clone();
                         let pid = pid.clone();
+                        let submit_ids = next_ids.clone();
                         let polls_slot = Arc::clone(&polls_slot);
                         let tx_p = tx_p.clone();
                         let sgen = vote_sgen.load(std::sync::atomic::Ordering::SeqCst);
                         let btn_w = btn.downgrade();
                         let lbl_w = vote_lbl_c.downgrade();
-                        let opt_box_err = opt_box_c.downgrade();
                         let raw_rev = raw_lbl.clone();
                         let media_err = Rc::clone(&media_vote);
                         let (res_tx, res_rx) = tokio::sync::oneshot::channel::<bool>();
                         rt_p.spawn(async move {
                             let mut ok = true;
                             if let Some(ctrl) = polls_slot.lock().await.clone() {
-                                let msg = match ctrl.vote(&pid, vec![oid]).await {
+                                let msg = match ctrl.vote(&pid, submit_ids).await {
                                     Ok(()) => UiMsg::ActionStatusToast(tr("polls.vote_submitted")),
                                     Err(e) => {
                                         ok = false;
@@ -554,31 +593,31 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         });
                         glib::spawn_future_local(async move {
                             if !res_rx.await.unwrap_or(true) {
-                                let cleared = {
+                                {
                                     let mut m = media_err.borrow_mut();
-                                    if m.voted_poll_option.as_ref() == Some(&(pid_err, oid)) {
-                                        m.voted_poll_option = None;
-                                        true
-                                    } else {
-                                        false
+                                    if m.voted_poll_options
+                                        .as_ref()
+                                        .is_some_and(|(p, _)| p == &pid_err)
+                                    {
+                                        m.voted_poll_options = if prev_ids.is_empty() {
+                                            None
+                                        } else {
+                                            Some((pid_err, prev_ids.clone()))
+                                        };
                                     }
-                                };
+                                }
                                 if let Some(b) = btn_w.upgrade() {
-                                    b.remove_css_class("suggested-action");
-                                    if let Some(l) = lbl_w.upgrade() {
-                                        l.set_text(&raw_rev);
-                                    }
-                                } else if cleared && let Some(box_w) = opt_box_err.upgrade() {
-                                    let mut c = box_w.first_child();
-                                    while let Some(w) = c {
-                                        w.remove_css_class("suggested-action");
-                                        if let Some(sb) = w.downcast_ref::<Button>()
-                                            && let Some(sl) = sb.child().and_downcast::<Label>()
-                                            && let Some(s) = sl.text().strip_prefix("✓ ")
-                                        {
-                                            sl.set_text(s);
+                                    let was_sel = prev_ids.contains(&oid);
+                                    if was_sel {
+                                        b.add_css_class("suggested-action");
+                                        if let Some(l) = lbl_w.upgrade() {
+                                            l.set_text(&format!("✓ {raw_rev}"));
                                         }
-                                        c = w.next_sibling();
+                                    } else {
+                                        b.remove_css_class("suggested-action");
+                                        if let Some(l) = lbl_w.upgrade() {
+                                            l.set_text(&raw_rev);
+                                        }
                                     }
                                 }
                             }

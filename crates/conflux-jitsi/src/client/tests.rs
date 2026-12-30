@@ -718,3 +718,141 @@ async fn jitsi_breakout_move_resolves_real_occupant_jid_and_handles_inbound_move
     let _ = client.leave().await;
     srv.abort();
 }
+
+#[tokio::test]
+async fn jitsi_xmpp_ws_drop_after_join_auto_reconnects_and_prunes_ghost_roster() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let srv = tokio::spawn(async move {
+        if let Ok((mut http_sock, _)) = listener.accept().await {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 2048];
+            let _ = http_sock.read(&mut buf).await;
+            let cfg = format!(
+                "var config = {{ hosts: {{ domain: 'meet.jitsi', muc: 'conference.meet.jitsi' }}, websocket: 'ws://127.0.0.1:{port}/xmpp-websocket' }};"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                cfg.len(),
+                cfg
+            );
+            let _ = http_sock.write_all(resp.as_bytes()).await;
+        }
+
+        for session_idx in 0..2 {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    resp.headers_mut()
+                        .insert("Sec-WebSocket-Protocol", "xmpp".parse().unwrap());
+                    Ok(resp)
+                },
+            )
+            .await
+            else {
+                return;
+            };
+            let mut authed = false;
+            while let Some(Ok(WsMsg::Text(txt))) = ws.next().await {
+                if txt.contains("<open ") {
+                    let _ = ws
+                        .send(WsMsg::Text(
+                            "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' from='meet.jitsi' id='s1' version='1.0'/>".into(),
+                        ))
+                        .await;
+                    let features = if !authed {
+                        "<stream:features xmlns:stream='http://etherx.jabber.org/streams'><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>ANONYMOUS</mechanism></mechanisms></stream:features>"
+                    } else {
+                        "<stream:features xmlns:stream='http://etherx.jabber.org/streams'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></stream:features>"
+                    };
+                    let _ = ws.send(WsMsg::Text(features.into())).await;
+                } else if txt.contains("<auth ") {
+                    authed = true;
+                    let _ = ws
+                        .send(WsMsg::Text(
+                            "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>".into(),
+                        ))
+                        .await;
+                } else if txt.contains("<bind ") {
+                    let _ = ws
+                        .send(WsMsg::Text(
+                            "<iq id='bind-1' type='result' xmlns='jabber:client'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><jid>aaaa1111-0000-0000-0000-000000000000@meet.jitsi/r1</jid></bind></iq>".into(),
+                        ))
+                        .await;
+                } else if txt.contains("id='conf-1'") {
+                    let _ = ws
+                        .send(WsMsg::Text(
+                            "<iq id='conf-1' type='result' xmlns='jabber:client'><conference xmlns='http://jitsi.org/protocol/focus' ready='true'/></iq>".into(),
+                        ))
+                        .await;
+                } else if txt.contains("<presence ") && txt.contains("conference.meet.jitsi") {
+                    if session_idx == 0 {
+                        let _ = ws
+                            .send(WsMsg::Text(
+                                "<presence from='room1@conference.meet.jitsi/ghost999' xmlns='jabber:client'><nick xmlns='http://jabber.org/protocol/nick'>Ghost</nick><x xmlns='http://jabber.org/protocol/muc#user'><item affiliation='none' role='participant'/></x></presence>".into(),
+                            ))
+                            .await;
+                    }
+                    let _ = ws
+                        .send(WsMsg::Text(
+                            "<presence from='room1@conference.meet.jitsi/aaaa1111' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><item affiliation='owner' role='moderator'/><status code='110'/></x></presence>".into(),
+                        ))
+                        .await;
+                    if session_idx == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        let _ = ws.close(None).await;
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let client = JitsiClient::new().unwrap();
+    let mut rx = client.subscribe();
+    let url = format!("http://127.0.0.1:{port}/room1");
+    client.join(&url, "Tester").await.expect("join Jitsi");
+
+    let mut connected_count = 0usize;
+    let mut saw_reconnecting = false;
+    let mut saw_ghost_pruned = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && connected_count < 2 {
+        if let Ok(Ok(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+        {
+            match ev {
+                JitsiEvent::StateChanged(JitsiState::Connected) => connected_count += 1,
+                JitsiEvent::StateChanged(JitsiState::Reconnecting) => saw_reconnecting = true,
+                JitsiEvent::ParticipantLeft { nick } if nick == "ghost999" => {
+                    saw_ghost_pruned = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_reconnecting,
+        "expected JitsiState::Reconnecting after WS drop"
+    );
+    assert!(
+        saw_ghost_pruned,
+        "expected ghost999 pruned before MUC rejoin"
+    );
+    assert_eq!(
+        connected_count, 2,
+        "expected automatic reconnect to emit second JitsiState::Connected"
+    );
+
+    let _ = client.leave().await;
+    srv.abort();
+}

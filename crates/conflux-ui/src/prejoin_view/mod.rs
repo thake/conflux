@@ -163,10 +163,9 @@ impl PreJoinView {
             .spacing(8)
             .valign(gtk4::Align::Center)
             .build();
-        let prejoin_mic_icon = gtk4::Image::builder()
-            .icon_name("audio-input-microphone-symbolic")
-            .tooltip_text(tr("prejoin.mic_test"))
-            .build();
+        let prejoin_mic_icon =
+            crate::icons::make_portable_icon_image_sized("audio-input-microphone-symbolic", 16);
+        prejoin_mic_icon.set_tooltip_text(Some(&tr("prejoin.mic_test")));
         let prejoin_mic_bar = ProgressBar::builder()
             .fraction(0.0)
             .hexpand(true)
@@ -234,16 +233,16 @@ impl PreJoinView {
             };
         prejoin_bg_dropdown.set_selected(initial_bg_idx);
         let prejoin_bg_browse_btn = Button::builder()
-            .icon_name("folder-open-symbolic")
             .tooltip_text(tr("settings.bg_choose"))
             .visible(initial_bg_idx == 6 || initial_bg_idx == 9)
             .build();
+        crate::icons::set_button_portable_icon(&prejoin_bg_browse_btn, "folder-open-symbolic");
         prejoin_bg_browse_btn
             .update_property(&[gtk4::accessible::Property::Label(&tr("settings.bg_choose"))]);
         let prejoin_devices_btn = Button::builder()
-            .icon_name("preferences-system-symbolic")
             .tooltip_text(tr("prejoin.device_settings"))
             .build();
+        crate::icons::set_button_portable_icon(&prejoin_devices_btn, "preferences-system-symbolic");
         prejoin_devices_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
             "prejoin.device_settings",
         ))]);
@@ -287,11 +286,11 @@ impl PreJoinView {
             .hexpand(true)
             .build();
         let link_help_btn = Button::builder()
-            .icon_name("help-about-symbolic")
             .tooltip_text(tr("prejoin.link_help_tooltip"))
             .css_classes(["flat"])
             .focus_on_click(false)
             .build();
+        crate::icons::set_button_portable_icon(&link_help_btn, "help-about-symbolic");
         link_help_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
             "prejoin.link_help_tooltip",
         ))]);
@@ -306,9 +305,9 @@ impl PreJoinView {
             url_entry.set_text(url);
         }
         let save_room_btn = Button::builder()
-            .icon_name("bookmark-new-symbolic")
             .tooltip_text(tr("rooms.save_tooltip"))
             .build();
+        crate::icons::set_button_portable_icon(&save_room_btn, "bookmark-new-symbolic");
         save_room_btn.update_property(&[gtk4::accessible::Property::Label(&tr("rooms.save_btn"))]);
         let recent_popover = Popover::new();
         let recent_box = GtkBox::builder()

@@ -127,13 +127,32 @@ fn decode_slide_pixbuf(bytes: &[u8], target_w: i32, target_h: i32) -> Option<gdk
 }
 
 pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Option<gdk::Texture> {
-    let display_scale = gdk::Display::default()
-        .and_then(|d| d.monitors().item(0))
-        .and_then(|o| o.downcast::<gdk::Monitor>().ok())
+    render_presentation_slide_texture_for_widget(slide, None)
+}
+
+pub(crate) fn render_presentation_slide_texture_for_widget(
+    slide: &PresentationSlide,
+    widget: Option<&gtk4::Widget>,
+) -> Option<gdk::Texture> {
+    let monitor = widget
+        .and_then(|w| {
+            let surf = w.native().and_then(|n| n.surface())?;
+            w.display().monitor_at_surface(&surf)
+        })
+        .or_else(|| {
+            gdk::Display::default()
+                .and_then(|d| d.monitors().item(0))
+                .and_then(|o| o.downcast::<gdk::Monitor>().ok())
+        });
+    let display_scale = monitor
         .map(|m| crate::desktop_env::monitor_fractional_scale(&m).clamp(1.0, 2.0))
-        .unwrap_or(1.0);
-    // Keep 1280x720 logical coordinates while rendering up to 1920x1080 on HiDPI displays.
-    let render_scale: f64 = if display_scale > 1.25 { 1.5 } else { 1.0 };
+        .unwrap_or_else(|| {
+            widget
+                .map(|w| f64::from(w.scale_factor().max(1)))
+                .unwrap_or(1.0)
+        });
+    // Render crisp 1920x1080 on 125%+ fractional & HiDPI displays while preserving 1280x720 logic.
+    let render_scale: f64 = if display_scale >= 1.25 { 1.5 } else { 1.0 };
     let w = (1280.0 * render_scale).round() as i32;
     let h = (720.0 * render_scale).round() as i32;
     let header_h = (46.0 * render_scale).round() as i32;
@@ -348,6 +367,38 @@ thread_local! {
                 WHITEBOARD_TEX_H - WHITEBOARD_HEADER_H,
             ))
         };
+}
+
+/// Same as [`map_widget_point_to_whiteboard`], returning `None` when `(px, py)` falls outside the
+/// rendered slide content rectangle (e.g. in the 46 px header bar or letterbox margins) so
+/// stray drags outside the canvas never submit clamped border strokes.
+pub(crate) fn map_widget_point_to_whiteboard_checked(
+    px: f64,
+    py: f64,
+    widget_w: f64,
+    widget_h: f64,
+) -> Option<(f64, f64)> {
+    if widget_w <= 1.0 || widget_h <= 1.0 {
+        return None;
+    }
+    let (tex_w, tex_h, area_x, area_y, area_w, area_h) =
+        LAST_WHITEBOARD_RECT.with(std::cell::Cell::get);
+    let scale = (widget_w / tex_w.max(1.0)).min(widget_h / tex_h.max(1.0));
+    if scale <= 0.0 {
+        return None;
+    }
+    let drawn_w = tex_w * scale;
+    let drawn_h = tex_h * scale;
+    let off_x = (widget_w - drawn_w) * 0.5;
+    let off_y = (widget_h - drawn_h) * 0.5;
+    let tex_x = (px - off_x) / scale;
+    let tex_y = (py - off_y) / scale;
+    if tex_x < area_x || tex_x > area_x + area_w || tex_y < area_y || tex_y > area_y + area_h {
+        return None;
+    }
+    let nx = ((tex_x - area_x) / area_w.max(1.0)).clamp(0.0, 1.0);
+    let ny = ((tex_y - area_y) / area_h.max(1.0)).clamp(0.0, 1.0);
+    Some((nx, ny))
 }
 
 /// Maps a pointer coordinate `(px, py)` inside a `ContentFit::Contain` `gtk4::Picture` of size

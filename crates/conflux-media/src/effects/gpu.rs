@@ -365,6 +365,16 @@ impl GpuEffectEngine {
         SharedGpuContext::get().map(|c| c.adapter_name.clone())
     }
 
+    /// Non-blocking variant for UI startup: returns `None` if GPU init has not run yet.
+    pub(super) fn try_cached_adapter_name() -> Option<Option<String>> {
+        if !crate::hwaccel::is_hw_accel_enabled() || crate::platform::fake_media_enabled() {
+            return Some(None);
+        }
+        SHARED_GPU
+            .get()
+            .map(|opt| opt.as_ref().map(|c| c.adapter_name.clone()))
+    }
+
     pub(super) fn release_buffers(&mut self) {
         self.bufs = None;
     }

@@ -110,10 +110,10 @@ pub(crate) async fn spawn_livekit_media_bridge<H: LiveKitBridgeHooks>(
     let outbound_tx = match session.publisher_outbound_tx().await {
         Some(tx) => tx,
         None if !session.join_info.can_publish => {
-            // Subscribe-only LiveKit token: keep the inbound media bridge running with a
-            // closed no-op outbound sender so viewers still receive remote audio/video.
-            let (tx, _rx) = mpsc::channel(1);
-            tx
+            // Subscribe-only LiveKit token: keep the permanent `ResilientOutboundPump` channel
+            // open so a mid-call `can_publish: false -> true` permission promotion activates
+            // outbound Mic/Camera/ScreenShare immediately without re-bridging the UI.
+            session.outbound_bridge_tx()
         }
         None => {
             return Err(CoreError::Media(format!(

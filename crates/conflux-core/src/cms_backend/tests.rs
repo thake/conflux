@@ -565,8 +565,8 @@ async fn cms_join_with_lobby_emits_single_connected_and_stays_in_lobby() {
         .filter(|s| matches!(s, ConferenceState::Connected))
         .count();
     assert_eq!(
-        connected_count, 1,
-        "R6.5: CmsBackend::join must not emit duplicate ConferenceState::Connected that can race with InLobby (states={states:?})"
+        connected_count, 0,
+        "R6.5: CmsBackend::join must NOT emit premature ConferenceState::Connected before InLobby (states={states:?})"
     );
     assert_eq!(
         states.last(),

@@ -138,6 +138,15 @@ pub(super) fn handle_webrtc_media_ready(
         .try_send(conflux_core::WebRtcMediaCommand::SetMicMuted(
             effective_mic_muted,
         ));
+    if !media.borrow().prejoin_cam_wanted {
+        let _ = bridge
+            .cmd_tx
+            .try_send(conflux_core::WebRtcMediaCommand::SetCameraActive {
+                active: false,
+                width: 0,
+                height: 0,
+            });
+    }
 
     let initial_codec = *bridge.negotiated_video_codec.borrow();
     let initial_sim_rids = bridge.negotiated_simulcast_rids.borrow().clone();

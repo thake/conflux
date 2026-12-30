@@ -318,6 +318,13 @@ impl LiveKitSession {
             .unwrap_or((false, 0, 0))
     }
 
+    /// Returns the permanent `ResilientOutboundPump` sender unconditionally (even for initially
+    /// subscribe-only participants) so mid-call `can_publish: false -> true` promotion seamlessly
+    /// activates outbound Mic/Camera/ScreenShare over the existing UI media bridge.
+    pub fn outbound_bridge_tx(&self) -> mpsc::Sender<WebRtcOutboundSample> {
+        self.outbound_pump.bridge_tx()
+    }
+
     /// Returns a permanent lock-free outbound channel bridged via [`ResilientOutboundPump`]
     /// so Publisher PeerConnection rebuilds never disrupt local GStreamer pipelines.
     pub async fn publisher_outbound_tx(&self) -> Option<mpsc::Sender<WebRtcOutboundSample>> {

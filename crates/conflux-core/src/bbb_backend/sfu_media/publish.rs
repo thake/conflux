@@ -60,6 +60,8 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
         };
         let mut want_cam = false;
         let mut want_screen = false;
+        let mut desired_audio_muted: Option<bool> = None;
+        let mut voice_synced_once = false;
         let cam_sfu_interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cam_started_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_interrupted_screen = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -160,6 +162,15 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                 guard.audio_peer_opt = Some(new_peer);
                                 guard.audio_sfu_opt = Some(new_sfu);
                                 audio_backoff.record_success();
+                                if let Some(muted) = desired_audio_muted {
+                                    let bbb_re = bbb_client.clone();
+                                    tokio::spawn(async move {
+                                        let _ = bbb_re
+                                            .wait_for_voice_joined(std::time::Duration::from_secs(4))
+                                            .await;
+                                        let _ = bbb_re.set_audio_muted(muted).await;
+                                    });
+                                }
                                 let _ = events_tx_sfu.send(ConferenceEvent::StateChanged(
                                     ConferenceState::Connected,
                                 ));
@@ -287,6 +298,13 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
             };
             match cmd {
                 WebRtcMediaCommand::SetMicMuted(muted) => {
+                    desired_audio_muted = Some(muted);
+                    if !voice_synced_once {
+                        voice_synced_once = true;
+                        let _ = bbb_client
+                            .wait_for_voice_joined(std::time::Duration::from_secs(6))
+                            .await;
+                    }
                     let _ = bbb_client.set_audio_muted(muted).await;
                 }
                 WebRtcMediaCommand::SetCameraActive { active, .. } => {

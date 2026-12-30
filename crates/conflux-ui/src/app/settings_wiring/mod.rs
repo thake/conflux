@@ -472,7 +472,9 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
         hw_accel_check.connect_toggled(move |b| {
             let enabled = b.is_active();
             conflux_media::set_hw_accel_enabled(enabled);
-            hw_hint_lbl.set_text(&format!("GPU: {}", conflux_media::active_summary_label()));
+            let hint = conflux_media::try_cached_active_summary_label()
+                .unwrap_or_else(|| "Detecting GPU…".to_string());
+            hw_hint_lbl.set_text(&format!("GPU: {hint}"));
             let mut m = media_hw.borrow_mut();
             m.settings.hardware_acceleration = enabled;
             if m.persist_settings {

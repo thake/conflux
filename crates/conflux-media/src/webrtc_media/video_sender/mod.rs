@@ -234,19 +234,27 @@ impl WebRtcVideoSender {
                     .build()
                     .map_err(|_| MediaError::MissingElement("pipewiresrc".into()))?
             }
-            VideoSource::X11Screen => {
+            VideoSource::X11Screen { crop } => {
                 tracing::info!(
                     width,
                     height,
                     fps,
+                    ?crop,
                     codec = codec.as_str(),
                     "WebRtcVideoSender starting X11 ximagesrc screen share"
                 );
-                gst::ElementFactory::make("ximagesrc")
+                let mut b = gst::ElementFactory::make("ximagesrc")
                     .property("use-damage", true)
                     .property("show-pointer", true)
-                    .property("do-timestamp", true)
-                    .build()
+                    .property("do-timestamp", true);
+                if let Some((sx, sy, ex, ey)) = crop {
+                    b = b
+                        .property("startx", sx)
+                        .property("starty", sy)
+                        .property("endx", ex)
+                        .property("endy", ey);
+                }
+                b.build()
                     .map_err(|_| MediaError::MissingElement("ximagesrc".into()))?
             }
             VideoSource::TestPattern => gst::ElementFactory::make("videotestsrc")

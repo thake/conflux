@@ -102,6 +102,23 @@ pub fn build_ui(
         });
         app.add_action(&present_act);
     }
+    if app.lookup_action("quit").is_none() {
+        let quit_act = gtk4::gio::SimpleAction::new("quit", None);
+        let win_q = window.downgrade();
+        quit_act.connect_activate(move |_, _| {
+            if let Some(w) = win_q.upgrade() {
+                w.close();
+            }
+        });
+        app.add_action(&quit_act);
+        if !loaded_settings
+            .shortcuts
+            .leave_meeting
+            .eq_ignore_ascii_case("Ctrl+Q")
+        {
+            app.set_accels_for_action("app.quit", &["<Primary>q"]);
+        }
+    }
 
     let header_bar = HeaderBar::new();
     header_bar.add_css_class("compact-header");
@@ -419,6 +436,15 @@ pub fn build_ui(
                 let _ = tx_dev.try_send(UiMsg::DevicesChanged(snap));
             }));
     }
+    if (persist_settings || snapshot_dir.is_some()) && conflux_media::is_hw_accel_enabled() {
+        let bg_active = !matches!(
+            conflux_media::BackgroundEffect::from_key(
+                &ctx.media.borrow().settings.background_effect
+            ),
+            conflux_media::BackgroundEffect::Off
+        );
+        settings_wiring::segmentation_ui::spawn_gpu_probe_refresh(ctx.ui_tx.clone(), bg_active);
+    }
 
     // Sort & filter Participants list by actionable priority + direct metadata matching
     // (skipping avatar initials and hidden moderator popover menu labels).
@@ -630,6 +656,8 @@ pub fn build_ui(
                         }
                     }
                     UiMsg::JoinError(err) => {
+                        let safe_err = conflux_common::redact_url_secrets(&err);
+                        let err = safe_err;
                         let cur_gen = ctx.session_gen.load(Ordering::SeqCst);
                         let _ = ctx.drive_session(SessionInput::JoinFailed {
                             session_gen: cur_gen,
@@ -695,6 +723,23 @@ pub fn build_ui(
                     }
                     UiMsg::DevicesChanged(snapshot) => {
                         device_hotplug::handle_devices_changed(&ctx, snapshot);
+                    }
+                    UiMsg::GpuCapabilitiesReady {
+                        video_summary,
+                        effects_gpu,
+                    } => {
+                        ctx.settings
+                            .hw_accel_hint
+                            .set_text(&format!("GPU: {video_summary}"));
+                        let seg_lbl = match effects_gpu.as_deref() {
+                            Some(name) => {
+                                settings_wiring::segmentation_ui::format_gpu_status_label_from_adapter(
+                                    Some(name),
+                                )
+                            }
+                            None => settings_wiring::segmentation_ui::format_gpu_status_label_nonblocking(),
+                        };
+                        ctx.settings.bg_adv.seg_gpu_status_lbl.set_text(&seg_lbl);
                     }
                     UiMsg::SwitchToBreakoutRoom {
                         room_name,

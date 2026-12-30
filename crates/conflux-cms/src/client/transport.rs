@@ -520,7 +520,7 @@ pub(super) async fn perform_http_join(
         .body(join_body)
         .send()
         .await
-        .map_err(|e| CmsError::Http(format!("POST /api/join failed: {e}")))?;
+        .map_err(|e| CmsError::Http(format!("POST /api/join failed: {}", e.without_url())))?;
 
     let status = join_resp.status();
     merge_set_cookies(&mut cookie_jar, join_resp.headers());
@@ -603,11 +603,13 @@ pub(super) async fn run_ws_session(params: WsSessionParams) {
     } = params;
     let origin = parsed_url.origin.clone();
     let mut in_lobby = false;
+    let mut initial_state_emitted = false;
     let mut reconnect_attempt: u32 = 0;
 
     const MAX_RECONNECT_ATTEMPTS: u32 = 15;
     const PING_INTERVAL: Duration = Duration::from_secs(15);
     const LIVENESS_TIMEOUT: Duration = Duration::from_secs(35);
+    const INITIAL_STATUS_GRACE: Duration = Duration::from_millis(180);
 
     'outer: loop {
         let mut pending: HashMap<u64, oneshot::Sender<Result<RpcResponse>>> = HashMap::new();
@@ -617,9 +619,17 @@ pub(super) async fn run_ws_session(params: WsSessionParams) {
         let mut ping_ticker = tokio::time::interval(PING_INTERVAL);
         ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping_ticker.tick().await; // consume initial immediate tick
+        let initial_deadline = tokio::time::sleep(INITIAL_STATUS_GRACE);
+        tokio::pin!(initial_deadline);
 
         loop {
             tokio::select! {
+                _ = &mut initial_deadline, if !initial_state_emitted => {
+                    initial_state_emitted = true;
+                    if !in_lobby {
+                        let _ = events_tx.send(CmsEvent::StateChanged(CmsSessionState::Connected));
+                    }
+                }
                 _ = ping_ticker.tick() => {
                     // Evict timed-out RPC callers whose oneshot receivers have already dropped.
                     pending.retain(|_, tx| !tx.is_closed());
@@ -690,6 +700,16 @@ pub(super) async fn run_ws_session(params: WsSessionParams) {
                                     &events_tx,
                                     &mut in_lobby,
                                 );
+                                if !initial_state_emitted
+                                    && method == "POST"
+                                    && path == "/api/call/participation/status"
+                                {
+                                    initial_state_emitted = true;
+                                    if !in_lobby {
+                                        let _ = events_tx
+                                            .send(CmsEvent::StateChanged(CmsSessionState::Connected));
+                                    }
+                                }
                                 match action {
                                     PushAction::Continue => {}
                                     PushAction::SessionEnded => {

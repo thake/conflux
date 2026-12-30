@@ -84,12 +84,12 @@ impl PresenterWindow {
             .css_classes(["presenter-mode-btn"])
             .build();
         let close_btn = Button::builder()
-            .icon_name("window-close-symbolic")
             .tooltip_text(tr("presenter.hide_tooltip"))
             .valign(gtk4::Align::Center)
             .focus_on_click(false)
             .css_classes(["presenter-close-btn"])
             .build();
+        crate::icons::set_button_portable_icon(&close_btn, "window-close-symbolic");
         close_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
             "presenter.hide_tooltip",
         ))]);
@@ -225,7 +225,10 @@ impl PresenterWindow {
             .spacing(4)
             .halign(gtk4::Align::Center)
             .build();
-        stop_inner.append(&gtk4::Image::from_icon_name("media-playback-stop-symbolic"));
+        stop_inner.append(&crate::icons::make_portable_icon_image_sized(
+            "media-playback-stop-symbolic",
+            16,
+        ));
         stop_inner.append(&Label::new(Some(&tr("presenter.stop"))));
         let stop_share_btn = Button::builder()
             .child(&stop_inner)
@@ -245,12 +248,12 @@ impl PresenterWindow {
             .build();
         let prev_tip = tr("stage.prev_page");
         let prev_page_btn = Button::builder()
-            .icon_name("go-previous-symbolic")
             .tooltip_text(&prev_tip)
             .sensitive(false)
             .focus_on_click(false)
             .css_classes(["stage-pager-btn"])
             .build();
+        crate::icons::set_button_portable_icon(&prev_page_btn, "go-previous-symbolic");
         prev_page_btn.update_property(&[gtk4::accessible::Property::Label(&prev_tip)]);
         let page_lbl = Label::builder()
             .label("1 / 1")
@@ -258,12 +261,12 @@ impl PresenterWindow {
             .build();
         let next_tip = tr("stage.next_page");
         let next_page_btn = Button::builder()
-            .icon_name("go-next-symbolic")
             .tooltip_text(&next_tip)
             .sensitive(false)
             .focus_on_click(false)
             .css_classes(["stage-pager-btn"])
             .build();
+        crate::icons::set_button_portable_icon(&next_page_btn, "go-next-symbolic");
         next_page_btn.update_property(&[gtk4::accessible::Property::Label(&next_tip)]);
         pager_box.append(&prev_page_btn);
         pager_box.append(&page_lbl);

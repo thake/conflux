@@ -401,6 +401,12 @@ impl JitsiBackend {
                         JitsiEvent::StateChanged(st) => {
                             let mapped = match st {
                                 JitsiState::Connecting => ConferenceState::Connecting,
+                                JitsiState::Reconnecting => {
+                                    let _ = tx.send(ConferenceEvent::Error(
+                                        "Reconnecting Jitsi Meet…".into(),
+                                    ));
+                                    continue;
+                                }
                                 JitsiState::InLobby => ConferenceState::InLobby,
                                 JitsiState::Connected => {
                                     let is_mod = client_bg.is_moderator().await;

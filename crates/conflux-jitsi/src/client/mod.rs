@@ -20,6 +20,8 @@ use uuid::Uuid;
 use conflux_common::{BROWSER_ACCEPT_LANGUAGE, BROWSER_USER_AGENT, derive_http_origin};
 
 mod controls;
+mod message_json;
+mod reconnect;
 #[cfg(test)]
 mod tests;
 mod xmpp;
@@ -61,6 +63,7 @@ fn build_jitsi_ws_request(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JitsiState {
     Connecting,
+    Reconnecting,
     InLobby,
     Connected,
     Denied(String),

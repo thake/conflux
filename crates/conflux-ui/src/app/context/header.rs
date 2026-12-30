@@ -68,9 +68,9 @@ impl HeaderWidgets {
         settings_window: &gtk4::Window,
     ) -> Self {
         let devices_btn = Button::builder()
-            .icon_name("preferences-system-symbolic")
             .tooltip_text(tr("settings.tooltip"))
             .build();
+        crate::icons::set_button_portable_icon(&devices_btn, "preferences-system-symbolic");
         devices_btn.update_property(&[gtk4::accessible::Property::Label(&tr("settings.title"))]);
         {
             let sw = settings_window.clone();

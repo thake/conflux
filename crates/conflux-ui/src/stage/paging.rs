@@ -316,12 +316,12 @@ pub(crate) fn build_pager_bar(
 
     let prev_tip = tr("stage.prev_page");
     let prev_btn = Button::builder()
-        .icon_name("go-previous-symbolic")
         .tooltip_text(&prev_tip)
         .sensitive(current > 0)
         .focus_on_click(false)
         .css_classes(["stage-pager-btn"])
         .build();
+    crate::icons::set_button_portable_icon(&prev_btn, "go-previous-symbolic");
     prev_btn.update_property(&[gtk4::accessible::Property::Label(&prev_tip)]);
 
     let page_text = if compact {
@@ -341,12 +341,12 @@ pub(crate) fn build_pager_bar(
 
     let next_tip = tr("stage.next_page");
     let next_btn = Button::builder()
-        .icon_name("go-next-symbolic")
         .tooltip_text(&next_tip)
         .sensitive(current + 1 < total_pages)
         .focus_on_click(false)
         .css_classes(["stage-pager-btn"])
         .build();
+    crate::icons::set_button_portable_icon(&next_btn, "go-next-symbolic");
     next_btn.update_property(&[gtk4::accessible::Property::Label(&next_tip)]);
 
     {

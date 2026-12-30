@@ -418,12 +418,18 @@ impl AppContext {
                 // XFCE, Cinnamon, MATE), avoid fullscreen flashing and fighting the WM: switch
                 // cleanly to Minimal Presenter Mode instead.
                 if !crate::desktop_env::is_gnome_wayland() || crate::desktop_env::is_tiling_wm() {
-                    crate::presenter_window::enter_minimal_presenter_mode(
-                        &self.media,
-                        &self.app,
-                        &self.window,
-                        true,
-                    );
+                    // Honor explicit `ShareStartMode::FullWindow`: never force Minimal Mode when
+                    // the user opted out of it. Only `ShareStartMode::Auto` falls back to Minimal
+                    // Presenter Mode on non-GNOME/tiling desktops where cross-monitor placement
+                    // isn't possible without fighting the WM.
+                    if mode == ShareStartMode::Auto {
+                        crate::presenter_window::enter_minimal_presenter_mode(
+                            &self.media,
+                            &self.app,
+                            &self.window,
+                            true,
+                        );
+                    }
                     return;
                 }
                 if let Some(target_mon) = probe.non_shared_monitor {
@@ -666,7 +672,7 @@ impl AppContext {
         {
             let mut m = self.media.borrow_mut();
             m.has_unread_poll = false;
-            m.voted_poll_option = None;
+            m.voted_poll_options = None;
         }
         self.meeting.more_btn.remove_css_class("dock-btn-unread");
         self.meeting.poll_publish_btn.set_sensitive(false);

@@ -8,7 +8,7 @@ pub enum JitsiError {
     InvalidUrl(String),
 
     #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(String),
 
     #[error("XMPP WebSocket error: {0}")]
     WebSocket(String),
@@ -21,4 +21,10 @@ pub enum JitsiError {
 
     #[error("not connected to a Jitsi room")]
     NotConnected,
+}
+
+impl From<reqwest::Error> for JitsiError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Http(e.without_url().to_string())
+    }
 }

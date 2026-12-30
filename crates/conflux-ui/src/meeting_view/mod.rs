@@ -9,7 +9,7 @@ use gtk4::{
 
 mod drawer;
 mod self_pip;
-pub(crate) use drawer::configure_unlimited_duration_spin;
+pub(crate) use drawer::{configure_unlimited_duration_spin, make_ellipsizing_dropdown};
 pub(crate) use self_pip::{
     build_docked_self_tile, local_preview_paintable, set_docked_self_speaking,
     sync_docked_self_paintable,
@@ -246,11 +246,11 @@ impl MeetingView {
             .css_classes(["wb-toolbar"])
             .build();
         let pres_prev_btn = Button::builder()
-            .icon_name("go-previous-symbolic")
             .tooltip_text(tr("presentation.prev_slide"))
             .sensitive(false)
             .focus_on_click(false)
             .build();
+        crate::icons::set_button_portable_icon(&pres_prev_btn, "go-previous-symbolic");
         pres_prev_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
             "presentation.prev_slide",
         ))]);
@@ -261,27 +261,27 @@ impl MeetingView {
             .css_classes(["caption-heading"])
             .build();
         let pres_next_btn = Button::builder()
-            .icon_name("go-next-symbolic")
             .tooltip_text(tr("presentation.next_slide"))
             .sensitive(false)
             .focus_on_click(false)
             .build();
+        crate::icons::set_button_portable_icon(&pres_next_btn, "go-next-symbolic");
         pres_next_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
             "presentation.next_slide",
         ))]);
         let pres_upload_btn = Button::builder()
-            .icon_name("document-send-symbolic")
             .tooltip_text(tr("presentation.upload_slides"))
             .focus_on_click(false)
             .build();
+        crate::icons::set_button_portable_icon(&pres_upload_btn, "document-send-symbolic");
         pres_upload_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
             "presentation.upload_slides",
         ))]);
         let wb_draw_toggle_btn = gtk4::ToggleButton::builder()
-            .icon_name("document-edit-symbolic")
             .tooltip_text("Draw on Whiteboard")
             .focus_on_click(false)
             .build();
+        crate::icons::set_button_portable_icon(&wb_draw_toggle_btn, "document-edit-symbolic");
         wb_draw_toggle_btn
             .update_property(&[gtk4::accessible::Property::Label("Draw on Whiteboard")]);
         let wb_color_btn = Button::builder()
@@ -290,10 +290,10 @@ impl MeetingView {
             .focus_on_click(false)
             .build();
         let wb_clear_btn = Button::builder()
-            .icon_name("edit-clear-symbolic")
             .tooltip_text("Clear whiteboard annotations")
             .focus_on_click(false)
             .build();
+        crate::icons::set_button_portable_icon(&wb_clear_btn, "edit-clear-symbolic");
         wb_clear_btn.update_property(&[gtk4::accessible::Property::Label(
             "Clear whiteboard annotations",
         )]);
@@ -327,11 +327,11 @@ impl MeetingView {
             .css_classes(["diagnostics-hud-title"])
             .build();
         let diagnostics_hud_close_btn = Button::builder()
-            .icon_name("window-close-symbolic")
             .tooltip_text(tr("sidebar.close_tooltip"))
             .focus_on_click(false)
             .css_classes(["diagnostics-hud-close"])
             .build();
+        crate::icons::set_button_portable_icon(&diagnostics_hud_close_btn, "window-close-symbolic");
         diagnostics_hud_close_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
             "sidebar.close_tooltip",
         ))]);
@@ -761,13 +761,13 @@ impl MeetingView {
         reactions_popover.set_child(Some(&reactions_grid));
         let reactions_tip = tr("dock.reactions_tooltip");
         let reactions_btn = MenuButton::builder()
-            .icon_name("face-smile-symbolic")
             .popover(&reactions_popover)
             .tooltip_text(&reactions_tip)
             .focus_on_click(false)
             .visible(false)
             .css_classes(["dock-more-btn"])
             .build();
+        crate::icons::set_menu_button_portable_icon(&reactions_btn, "face-smile-symbolic");
         reactions_btn.update_property(&[gtk4::accessible::Property::Label(&reactions_tip)]);
 
         // Keep only the core always-needed call controls on the floating stage bar

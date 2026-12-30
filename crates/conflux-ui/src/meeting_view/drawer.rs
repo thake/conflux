@@ -384,8 +384,8 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     breakout_rooms_row.append(&breakout_room_count_spin);
 
     let breakout_duration_row = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(6)
+        .orientation(Orientation::Vertical)
+        .spacing(2)
         .visible(false)
         .build();
     let breakout_duration_lbl = Label::builder()
@@ -397,6 +397,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .build();
     let breakout_duration_spin = gtk4::SpinButton::with_range(0.0, 1440.0, 1.0);
     configure_unlimited_duration_spin(&breakout_duration_spin);
+    breakout_duration_spin.set_hexpand(true);
     breakout_duration_spin.set_value(0.0);
     breakout_duration_spin.update_property(&[gtk4::accessible::Property::Label(&tr(
         "breakouts.duration_label",
@@ -463,8 +464,13 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     breakout_extend_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
         "breakouts.extend_tooltip",
     ))]);
-    let breakout_close_all_btn = Button::builder()
+    let breakout_close_all_lbl = Label::builder()
         .label(tr("breakouts.close_all"))
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .build();
+    let breakout_close_all_btn = Button::builder()
+        .child(&breakout_close_all_lbl)
+        .tooltip_text(tr("breakouts.close_all"))
         .css_classes(["destructive-action"])
         .hexpand(true)
         .build();
@@ -507,14 +513,26 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .ellipsize(gtk4::pango::EllipsizeMode::End)
         .css_classes(["dim-label", "chat-time"])
         .build();
-    let breakout_assign_actions = GtkBox::new(Orientation::Horizontal, 6);
-    let breakout_auto_assign_btn = Button::builder()
+    let breakout_assign_actions = GtkBox::new(Orientation::Horizontal, 4);
+    let auto_assign_lbl = Label::builder()
         .label(tr("breakouts.auto_assign"))
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .xalign(0.0)
+        .build();
+    let breakout_auto_assign_btn = Button::builder()
+        .child(&auto_assign_lbl)
+        .tooltip_text(tr("breakouts.auto_assign"))
         .css_classes(["flat"])
+        .hexpand(true)
         .visible(false)
         .build();
-    let breakout_clear_assign_btn = Button::builder()
+    let clear_assign_lbl = Label::builder()
         .label(tr("breakouts.clear_assign"))
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .build();
+    let breakout_clear_assign_btn = Button::builder()
+        .child(&clear_assign_lbl)
+        .tooltip_text(tr("breakouts.clear_assign"))
         .css_classes(["flat"])
         .visible(false)
         .sensitive(false)
@@ -590,15 +608,25 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     let poll_actions_row = GtkBox::builder()
         .orientation(Orientation::Horizontal)
         .spacing(6)
-        .homogeneous(true)
+        .homogeneous(false)
+        .build();
+    let poll_publish_lbl = Label::builder()
+        .label(tr("polls.publish"))
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
         .build();
     let poll_publish_btn = Button::builder()
-        .label(tr("polls.publish"))
+        .child(&poll_publish_lbl)
+        .tooltip_text(tr("polls.publish"))
         .sensitive(false)
         .hexpand(true)
         .build();
-    let poll_cancel_btn = Button::builder()
+    let poll_cancel_lbl = Label::builder()
         .label(tr("polls.end"))
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .build();
+    let poll_cancel_btn = Button::builder()
+        .child(&poll_cancel_lbl)
+        .tooltip_text(tr("polls.end"))
         .sensitive(false)
         .hexpand(true)
         .css_classes(["destructive-action"])
@@ -781,7 +809,7 @@ fn build_fast_emoji_popover(chat_buffer: &TextBuffer, chat_view: &TextView) -> P
 /// `"Unlimited"` (and parses `"Unlimited"` / `"0"` back to `0.0`).
 pub(crate) fn configure_unlimited_duration_spin(spin: &gtk4::SpinButton) {
     spin.set_numeric(false);
-    let min_chars = (tr("breakouts.duration_unlimited").chars().count() as i32 + 1).clamp(10, 15);
+    let min_chars = (tr("breakouts.duration_unlimited").chars().count() as i32 + 1).clamp(6, 10);
     spin.set_width_chars(min_chars);
     spin.connect_output(|s| {
         if s.value_as_int() <= 0 {
@@ -813,7 +841,7 @@ pub(crate) fn configure_unlimited_duration_spin(spin: &gtk4::SpinButton) {
     spin.update();
 }
 
-fn make_ellipsizing_dropdown(items: &[&str], max_chars: i32) -> gtk4::DropDown {
+pub(crate) fn make_ellipsizing_dropdown(items: &[&str], max_chars: i32) -> gtk4::DropDown {
     let factory = gtk4::SignalListItemFactory::new();
     factory.connect_setup(move |_, obj| {
         if let Some(item) = obj.downcast_ref::<gtk4::ListItem>() {

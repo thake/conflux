@@ -504,7 +504,11 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         let tx_pc = ui_tx.clone();
         let sgen_pc = Arc::clone(&session_gen);
         let rt_c = Arc::clone(&rt);
-        poll_start_yn_btn.connect_clicked(move |_| {
+        poll_start_yn_btn.connect_clicked(move |btn| {
+            if !btn.is_sensitive() {
+                return;
+            }
+            btn.set_sensitive(false);
             let q = entry.text().trim().to_string();
             let question = if q.is_empty() {
                 "Ready to proceed?".to_string()
@@ -529,6 +533,14 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             let polls_slot = Arc::clone(&polls_slot);
             let tx_pc = tx_pc.clone();
             let sgen = sgen_pc.load(std::sync::atomic::Ordering::SeqCst);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+            let btn_w = btn.downgrade();
+            glib::spawn_future_local(async move {
+                let _ = done_rx.await;
+                if let Some(b) = btn_w.upgrade() {
+                    b.set_sensitive(true);
+                }
+            });
             rt_c.spawn(async move {
                 if let Some(ctrl) = polls_slot.lock().await.clone()
                     && let Err(e) = ctrl.create_poll(&question, options.clone()).await
@@ -545,6 +557,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                         })
                         .await;
                 }
+                let _ = done_tx.send(());
             });
         });
         let poll_start_enter = poll_start_yn_btn.clone();
@@ -745,8 +758,21 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         }
 
         // Enter sends immediately; Shift+Enter inserts a newline in the multi-line composer.
+        // Track active IBus/Fcitx IME preedit composition so Enter commits CJK candidates first
+        // instead of prematurely sending uncommitted text.
+        let ime_preediting = Rc::new(std::cell::Cell::new(false));
+        {
+            let ime_flag = Rc::clone(&ime_preediting);
+            chat_view.connect_preedit_changed(move |_, preedit| {
+                ime_flag.set(!preedit.is_empty());
+            });
+        }
         let chat_key = EventControllerKey::new();
+        let ime_check = Rc::clone(&ime_preediting);
         chat_key.connect_key_pressed(move |_, key, _, mods| {
+            if ime_check.get() {
+                return glib::Propagation::Proceed;
+            }
             if (key == gdk::Key::Return || key == gdk::Key::KP_Enter)
                 && !mods.contains(gdk::ModifierType::SHIFT_MASK)
             {

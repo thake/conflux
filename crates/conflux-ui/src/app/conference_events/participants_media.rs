@@ -210,7 +210,19 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 .borrow()
                 .connected_since
                 .is_some_and(|t| t.elapsed().as_secs() >= 3);
-            if settled && !is_self && !p.in_lobby {
+            if p.in_lobby && can_moderate_for_loop.get() && !is_self {
+                let notice = format!("{} is waiting in the lobby", p.display_name);
+                ctx.show_toast(&notice, 6);
+                dispatch_notification(
+                    &app_for_quit,
+                    &window_for_loop,
+                    &media,
+                    NotificationSound::LobbyAdmitted,
+                    "conflux-lobby",
+                    &notice,
+                    "",
+                );
+            } else if settled && !is_self && !p.in_lobby {
                 dispatch_notification(
                     &app_for_quit,
                     &window_for_loop,
@@ -268,6 +280,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 count,
                 unread,
             );
+            ctx.sync_lobby_guest_badge();
             rebuild_stage(
                 &stage_container,
                 &video_picture,
@@ -353,7 +366,24 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 if matches_id {
                     let row_widget = build_updated_row();
                     if let Ok(lbr) = w.clone().downcast::<gtk4::ListBoxRow>() {
-                        lbr.set_child(Some(&row_widget));
+                        if let Some(open_pop) = lbr
+                            .child()
+                            .and_then(|c| crate::ui_helpers::row_open_moderator_popover(&c))
+                        {
+                            // Preserve an open moderator popover mid-click; swap in the refreshed
+                            // row as soon as the user clicks an action or dismisses the menu.
+                            let lbr_w = lbr.downgrade();
+                            let pending_row = RefCell::new(Some(row_widget));
+                            open_pop.connect_closed(move |_| {
+                                if let (Some(row), Some(new_child)) =
+                                    (lbr_w.upgrade(), pending_row.borrow_mut().take())
+                                {
+                                    row.set_child(Some(&new_child));
+                                }
+                            });
+                        } else {
+                            lbr.set_child(Some(&row_widget));
+                        }
                     } else {
                         participants_list.remove(&w);
                         let row = gtk4::ListBoxRow::builder()
@@ -532,6 +562,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     "",
                 );
             }
+            ctx.sync_lobby_guest_badge();
         }
         ConferenceEvent::ParticipantLeft { id } => {
             let (left_name, count, unread) = {
@@ -599,6 +630,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 count,
                 unread,
             );
+            ctx.sync_lobby_guest_badge();
             rebuild_stage(
                 &stage_container,
                 &video_picture,

@@ -35,6 +35,10 @@ pub(crate) enum UiMsg {
     MediaStatus(String),
     DevicesInitialized(conflux_media::DeviceSnapshot),
     DevicesChanged(conflux_media::DeviceSnapshot),
+    GpuCapabilitiesReady {
+        video_summary: String,
+        effects_gpu: Option<String>,
+    },
     SrtpAudioReady {
         local_rx_port: u16,
         remote_tx_port: u16,
@@ -195,7 +199,7 @@ pub(crate) struct MediaState {
     pub(crate) local_display_name: String,
     pub(crate) can_audio: bool,
     pub(crate) has_unread_poll: bool,
-    pub(crate) voted_poll_option: Option<(String, u32)>,
+    pub(crate) voted_poll_options: Option<(String, Vec<u32>)>,
     pub(crate) webrtc_mic_wanted_muted: bool,
     pub(crate) layout_mode: LayoutMode,
     /// Layout active before a remote screen share automatically switched Gallery -> Speaker,
@@ -423,7 +427,7 @@ impl MediaState {
             local_display_name: String::new(),
             can_audio: true,
             has_unread_poll: false,
-            voted_poll_option: None,
+            voted_poll_options: None,
             webrtc_mic_wanted_muted: true,
             layout_mode: LayoutMode::Gallery,
             layout_before_auto_screenshare: None,

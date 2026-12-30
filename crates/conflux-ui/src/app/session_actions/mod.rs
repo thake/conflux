@@ -284,11 +284,31 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 .set(Some((sc_session_gen, sc_webrtc_gen)));
             let tx = tx.clone();
             let rt_sc = Arc::clone(&rt);
+            // Capture the active monitor's physical X11 geometry on the GTK thread so an X11
+            // `ximagesrc` fallback crops cleanly to this monitor instead of the whole virtual root.
+            let x11_mon_rect = ctx_share
+                .window
+                .surface()
+                .and_then(|s| gtk4::prelude::WidgetExt::display(&ctx_share.window).monitor_at_surface(&s))
+                .or_else(|| {
+                    gtk4::prelude::WidgetExt::display(&ctx_share.window)
+                        .monitors()
+                        .item(0)
+                        .and_then(|o| o.downcast::<gtk4::gdk::Monitor>().ok())
+                })
+                .map(|mon| {
+                    let g = mon.geometry();
+                    let sf = mon.scale_factor().max(1);
+                    (g.x() * sf, g.y() * sf, g.width() * sf, g.height() * sf)
+                });
             crate::desktop_env::export_window_identifier(&ctx_share.window, move |parent_id| {
                 rt_sc.spawn(async move {
-                    let res = conflux_media::request_wayland_screencast_with_parent(parent_id)
-                        .await
-                        .map_err(|e| e.to_string());
+                    let res = conflux_media::request_wayland_screencast_with_parent_and_x11_rect(
+                        parent_id,
+                        x11_mon_rect,
+                    )
+                    .await
+                    .map_err(|e| e.to_string());
                     let _ = tx
                         .send(UiMsg::MediaScoped {
                             session_gen: sc_session_gen,

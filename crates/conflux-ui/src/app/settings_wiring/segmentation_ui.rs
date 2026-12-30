@@ -123,7 +123,7 @@ pub(crate) fn build_bg_advanced_widgets(
     seg_quality_dropdown.set_selected(quality_to_idx(init_q));
 
     let seg_gpu_status_lbl = Label::builder()
-        .label(format_gpu_status_label())
+        .label(format_gpu_status_label_nonblocking())
         .css_classes(["dim-label", "chat-time"])
         .wrap(true)
         .xalign(0.0)
@@ -189,14 +189,50 @@ pub(crate) fn build_bg_advanced_widgets(
     }
 }
 
-pub(crate) fn format_gpu_status_label() -> String {
+pub(crate) fn format_gpu_status_label_from_adapter(adapter: Option<&str>) -> String {
     if !conflux_media::is_hw_accel_enabled() {
         return tr("settings.seg_backend_cpu_disabled");
     }
-    match active_effects_gpu_adapter_name() {
-        Some(name) => tr_fmt("settings.seg_backend_vulkan", &[("gpu", &name)]),
+    match adapter {
+        Some(name) => tr_fmt("settings.seg_backend_vulkan", &[("gpu", name)]),
         None => tr("settings.seg_backend_cpu_fallback"),
     }
+}
+
+pub(crate) fn format_gpu_status_label_nonblocking() -> String {
+    if !conflux_media::is_hw_accel_enabled() {
+        return tr("settings.seg_backend_cpu_disabled");
+    }
+    match conflux_media::try_cached_effects_gpu_adapter_name() {
+        Some(adapter) => format_gpu_status_label_from_adapter(adapter.as_deref()),
+        None => tr_fmt(
+            "settings.seg_backend_vulkan",
+            &[("gpu", "Auto (on demand)")],
+        ),
+    }
+}
+
+pub(crate) fn spawn_gpu_probe_refresh(
+    ui_tx: async_channel::Sender<crate::state::UiMsg>,
+    probe_effects_gpu: bool,
+) {
+    std::thread::Builder::new()
+        .name("conflux-gpu-probe".into())
+        .spawn(move || {
+            let video_summary = conflux_media::active_summary_label();
+            let effects_gpu = if !conflux_media::is_hw_accel_enabled() {
+                None
+            } else if probe_effects_gpu {
+                active_effects_gpu_adapter_name()
+            } else {
+                conflux_media::try_cached_effects_gpu_adapter_name().flatten()
+            };
+            let _ = ui_tx.send_blocking(crate::state::UiMsg::GpuCapabilitiesReady {
+                video_summary,
+                effects_gpu,
+            });
+        })
+        .ok();
 }
 
 pub(crate) fn wire_segmentation_settings(ctx: &Rc<AppContext>) {
@@ -218,7 +254,12 @@ pub(crate) fn wire_segmentation_settings(ctx: &Rc<AppContext>) {
                     .settings
                     .bg_adv
                     .seg_gpu_status_lbl
-                    .set_text(&format_gpu_status_label());
+                    .set_text(&format_gpu_status_label_nonblocking());
+                if conflux_media::is_hw_accel_enabled()
+                    && conflux_media::try_cached_effects_gpu_adapter_name().is_none()
+                {
+                    spawn_gpu_probe_refresh(ctx_c.ui_tx.clone(), true);
+                }
                 set_global_segmentation_quality(q);
                 let mut m = ctx_c.media.borrow_mut();
                 m.settings.segmentation_quality = q.as_key().to_string();
@@ -228,11 +269,24 @@ pub(crate) fn wire_segmentation_settings(ctx: &Rc<AppContext>) {
             });
     }
 
-    // 2. Refresh GPU status label whenever HW Acceleration checkbox is toggled
+    // 2. Refresh GPU status label whenever HW Acceleration checkbox is toggled (non-blocking)
     {
         let lbl = ctx.settings.bg_adv.seg_gpu_status_lbl.clone();
+        let tx_gpu = ctx.ui_tx.clone();
+        let media_gpu = Rc::downgrade(&ctx.media);
         ctx.settings.hw_accel_check.connect_toggled(move |_| {
-            lbl.set_text(&format_gpu_status_label());
+            lbl.set_text(&format_gpu_status_label_nonblocking());
+            if conflux_media::is_hw_accel_enabled() {
+                let bg_active = media_gpu.upgrade().is_some_and(|m| {
+                    !matches!(
+                        conflux_media::BackgroundEffect::from_key(
+                            &m.borrow().settings.background_effect
+                        ),
+                        conflux_media::BackgroundEffect::Off
+                    )
+                });
+                spawn_gpu_probe_refresh(tx_gpu.clone(), bg_active);
+            }
         });
     }
 

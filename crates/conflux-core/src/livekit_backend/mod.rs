@@ -353,6 +353,7 @@ impl MeetingBackend for LiveKitBackend {
         }));
         let local_sid_bg = session.join_info.local_sid.clone();
         let local_identity_bg = session.join_info.local_identity.clone();
+        let session_bg = Arc::clone(&session);
         if let Some(old) = self.event_task.take() {
             old.abort();
         }
@@ -373,20 +374,56 @@ impl MeetingBackend for LiveKitBackend {
                                 if (!local_sid_bg.is_empty() && p.sid == local_sid_bg)
                                     || (!local_identity_bg.is_empty() && p.identity == local_identity_bg)
                                 {
-                                    if (p.can_publish.is_some() || p.can_publish_data.is_some())
-                                        && let Ok(mut g) = caps_bg.lock()
+                                    let cap_change = if p.can_publish.is_some()
+                                        || p.can_publish_data.is_some()
                                     {
-                                        let can_pub = p.can_publish.unwrap_or(g.audio);
-                                        let can_data = p.can_publish_data.unwrap_or(g.chat);
-                                        let next = livekit_capabilities_for_permissions(
-                                            can_pub, can_data,
-                                        );
-                                        if *g != next {
-                                            *g = next;
-                                            let _ = tx.send(
-                                                ConferenceEvent::CapabilitiesChanged(next),
+                                        caps_bg.lock().ok().and_then(|mut g| {
+                                            let was_pub = g.audio;
+                                            let can_pub = p.can_publish.unwrap_or(g.audio);
+                                            let can_data = p.can_publish_data.unwrap_or(g.chat);
+                                            let next = livekit_capabilities_for_permissions(
+                                                can_pub, can_data,
                                             );
+                                            if *g != next {
+                                                *g = next;
+                                                let promote_pub = !was_pub
+                                                    && can_pub
+                                                    && media_active_bg.load(Ordering::Relaxed);
+                                                Some((next, promote_pub))
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((next, promote_pub)) = cap_change {
+                                        if promote_pub
+                                            && session_bg.publisher_outbound_tx().await.is_none()
+                                        {
+                                            let (cam_w, cam_h) =
+                                                conflux_media::camera_resolution_preset()
+                                                    .dimensions();
+                                            let bind_addr = SocketAddr::new(
+                                                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                                                0,
+                                            );
+                                            if let Err(e) = session_bg
+                                                .publish_audio_and_video(
+                                                    "",
+                                                    cam_w as u32,
+                                                    cam_h as u32,
+                                                    bind_addr,
+                                                )
+                                                .await
+                                            {
+                                                tracing::warn!(
+                                                    error = %e,
+                                                    "Failed to lazily open LiveKit publisher on mid-call can_publish promotion"
+                                                );
+                                            }
                                         }
+                                        let _ = tx.send(ConferenceEvent::CapabilitiesChanged(next));
                                     }
                                     continue;
                                 }
@@ -753,7 +790,12 @@ impl MeetingBackend for LiveKitBackend {
         self.abort_media_tasks();
         let lk_events = session.client.subscribe();
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        if session.join_info.can_publish {
+        let can_pub_now = self
+            .caps
+            .lock()
+            .map(|c| c.audio)
+            .unwrap_or(session.join_info.can_publish);
+        if can_pub_now {
             let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
             let _ = session
                 .publish_audio_and_video("", cam_w as u32, cam_h as u32, bind_addr)

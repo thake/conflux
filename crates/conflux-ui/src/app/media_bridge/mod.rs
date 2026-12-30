@@ -457,7 +457,9 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                         };
                         let (enc_w, enc_h) = screencast::scale_screenshare_dimensions(raw_w, raw_h);
                         let src = if sc.is_x11 {
-                            VideoSource::X11Screen
+                            VideoSource::X11Screen {
+                                crop: sc.x11_crop_bounds(),
+                            }
                         } else {
                             VideoSource::PipeWireNode {
                                 fd: sc.raw_fd(),

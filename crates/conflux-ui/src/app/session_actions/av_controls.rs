@@ -246,6 +246,13 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                 return;
             }
             if let Some(outbound_tx) = m.webrtc_outbound_tx.clone() {
+                if outbound_tx.is_closed() {
+                    drop(m);
+                    let _ = tx_cam_err.try_send(UiMsg::ActionErrorToast(
+                        "Camera unavailable — video media is not connected".into(),
+                    ));
+                    return;
+                }
                 let preset = conflux_media::camera_resolution_preset();
                 let (cw, ch) = preset.dimensions();
                 let cfps = preset.fps();

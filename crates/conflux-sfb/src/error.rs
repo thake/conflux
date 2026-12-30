@@ -6,7 +6,7 @@ pub enum SfbError {
     InvalidMeetingUrl(String),
 
     #[error("HTTP request failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(String),
 
     #[error("URL parse error: {0}")]
     UrlParse(#[from] url::ParseError),
@@ -34,3 +34,10 @@ pub enum SfbError {
 }
 
 pub type Result<T> = std::result::Result<T, SfbError>;
+
+impl From<reqwest::Error> for SfbError {
+    fn from(e: reqwest::Error) -> Self {
+        // Strip URLs (which may contain UCWA `key=`/`ack=` tokens or meeting passcodes).
+        Self::Http(e.without_url().to_string())
+    }
+}

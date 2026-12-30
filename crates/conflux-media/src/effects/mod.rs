@@ -61,6 +61,13 @@ pub fn active_effects_gpu_adapter_name() -> Option<String> {
     GpuEffectEngine::active_adapter_name()
 }
 
+/// Non-blocking variant of [`active_effects_gpu_adapter_name`] for UI startup: returns `None` if
+/// the Vulkan compute backend has not been initialized yet (avoiding synchronous shader compile on
+/// the GTK4 main thread).
+pub fn try_cached_effects_gpu_adapter_name() -> Option<Option<String>> {
+    GpuEffectEngine::try_cached_adapter_name()
+}
+
 #[derive(PartialEq, Eq)]
 enum BgCacheKey {
     Preset(BackgroundPreset),
