@@ -21,6 +21,7 @@
 //!   `Referer: <origin>/html5client/` and share Chrome `User-Agent` / `Accept-Language` via
 //!   `conflux-common`. No custom client tokens are ever sent on the wire.
 
+pub mod backend;
 pub mod client;
 pub mod error;
 pub mod livekit;
@@ -30,6 +31,11 @@ pub mod sfu;
 pub mod url;
 pub mod version;
 pub mod whiteboard;
+
+pub use backend::{
+    BbbBackend, BbbLiveKitSession, BbbMediaTransport, BbbProvider, bbb_capabilities,
+    bbb_capabilities_for_roles,
+};
 
 pub use client::{
     BbbBreakoutParticipant, BbbBreakoutRoom, BbbCameraProfile, BbbCameraQualityPolicy,

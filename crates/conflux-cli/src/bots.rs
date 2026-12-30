@@ -8,10 +8,11 @@
 
 use crate::ivf::{ClipLadder, IvfError, parse_resolution};
 use crate::ivf_io::{collect_clip_paths, generate_demo_clips_async, load_clip_ladders_async};
+use conflux_cli::default_registry;
 use conflux_core::protocol::redact_url_secrets;
 use conflux_core::{
     ConferenceEvent, ConferenceState, CoreError, MeetingBackend, ProtocolRegistry,
-    WebRtcBridgeStatus, WebRtcMediaCommand, WebRtcMediaMode, default_registry,
+    WebRtcBridgeStatus, WebRtcMediaCommand, WebRtcMediaMode,
 };
 use conflux_media::webrtc::{WebRtcMediaKind, WebRtcOutboundSample};
 use conflux_media::{

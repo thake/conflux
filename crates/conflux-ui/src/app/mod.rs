@@ -384,7 +384,7 @@ pub fn build_ui(
         wb_color_idx: Rc::new(Cell::new(0)),
         reaction_toast_gen: Rc::new(Cell::new(0)),
         probe_gen: Arc::new(AtomicU64::new(0)),
-        sfb_media: Arc::new(conflux_core::SfbMediaSession::new()),
+        sfb_media: Arc::new(conflux_sfb::SfbMediaSession::new()),
         pending_leave_task: Arc::new(std::sync::Mutex::new(None)),
         webrtc_start_task: Arc::new(std::sync::Mutex::new(None)),
         webrtc_start_gen: Arc::new(AtomicU64::new(0)),

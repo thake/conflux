@@ -7,6 +7,9 @@ publish = false
 
 [dependencies]
 conflux-common = { workspace = true, features = ["ws-proxy"] }
+conflux-core.workspace = true
+conflux-rtc.workspace = true
+async-trait = "0.1"
 tokio.workspace = true
 reqwest.workspace = true
 serde.workspace = true

@@ -5,12 +5,32 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[[bin]]
+name = "conflux-cli"
+path = "src/main.rs"
+required-features = ["protocol-sfb"]
+
+[features]
+default = ["protocol-sfb", "protocol-bbb", "protocol-livekit", "protocol-cms", "protocol-jitsi", "protocol-matrix"]
+protocol-sfb = ["dep:conflux-sfb", "dep:conflux-sfb-media"]
+protocol-bbb = ["dep:conflux-bbb", "dep:conflux-livekit"]
+protocol-livekit = ["dep:conflux-livekit"]
+protocol-cms = ["dep:conflux-cms"]
+protocol-jitsi = ["dep:conflux-jitsi"]
+protocol-matrix = ["dep:conflux-matrix", "dep:conflux-livekit"]
+
 [dependencies]
 conflux-common.workspace = true
-conflux-sfb.workspace = true
-conflux-media.workspace = true
-conflux-sfb-media.workspace = true
+conflux-rtc.workspace = true
 conflux-core.workspace = true
+conflux-media.workspace = true
+conflux-sfb = { workspace = true, features = ["media"], optional = true }
+conflux-sfb-media = { workspace = true, optional = true }
+conflux-bbb = { workspace = true, optional = true }
+conflux-livekit = { workspace = true, optional = true }
+conflux-cms = { workspace = true, optional = true }
+conflux-jitsi = { workspace = true, optional = true }
+conflux-matrix = { workspace = true, optional = true }
 tokio.workspace = true
 clap.workspace = true
 tracing.workspace = true
@@ -18,6 +38,101 @@ tracing-subscriber.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+conflux-sfb-media.workspace = true
+conflux-sfb-mock = { path = "../conflux-sfb-mock" }
+conflux-bbb = { path = "../conflux-bbb", features = ["mock-server"] }
+conflux-cms = { path = "../conflux-cms", features = ["mock-server"] }
+conflux-livekit = { path = "../conflux-livekit", features = ["mock-server"] }
+reqwest.workspace = true
+url.workspace = true
+jiff.workspace = true
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+
+[[test]]
+name = "live_livekit_av"
+required-features = ["protocol-livekit"]
+
+[[test]]
+name = "live_bbb_av"
+required-features = ["protocol-bbb"]
+
+[[test]]
+name = "live_bbb_capabilities"
+required-features = ["protocol-bbb"]
+
+[[test]]
+name = "live_bbb_multiparty"
+required-features = ["protocol-bbb"]
+
+[[test]]
+name = "resilience_faults"
+required-features = ["protocol-sfb", "protocol-bbb", "protocol-livekit", "protocol-cms"]
+
+[[test]]
+name = "live_cms_av"
+required-features = ["protocol-cms"]
+
+[[test]]
+name = "live_jitsi_av"
+required-features = ["protocol-jitsi"]
+
+[[test]]
+name = "live_jitsi_lobby_breakouts"
+required-features = ["protocol-jitsi"]
+
+[[test]]
+name = "live_matrix_av"
+required-features = ["protocol-matrix"]
+
+[[test]]
+name = "live_sfb_capabilities"
+required-features = ["protocol-sfb"]
+
+[[test]]
+name = "live_sfb_moderation"
+required-features = ["protocol-sfb"]
+
+[[test]]
+name = "live_sfb_av"
+required-features = ["protocol-sfb"]
+
+[[test]]
+name = "live_sfb_windows_interop"
+required-features = ["protocol-sfb"]
+
+[[test]]
+name = "live_sfb_windows_takeover"
+required-features = ["protocol-sfb"]
+
+[[test]]
+name = "live_e2ee_interop"
+required-features = ["protocol-livekit", "protocol-jitsi"]
+
+[[test]]
+name = "live_browser_h264_e2ee"
+required-features = ["protocol-livekit"]
+
+[[test]]
+name = "live_screenshare_takeover"
+required-features = ["protocol-bbb", "protocol-jitsi", "protocol-livekit", "protocol-cms", "protocol-matrix"]
+
+[[test]]
+name = "memory_safety_e2e"
+required-features = ["protocol-sfb", "protocol-bbb", "protocol-livekit", "protocol-cms"]
+
+[[test]]
+name = "parser_fuzz_smoke"
+required-features = ["protocol-sfb", "protocol-bbb", "protocol-livekit", "protocol-cms", "protocol-jitsi", "protocol-matrix"]
+
+[[test]]
+name = "wiretap_audit"
+required-features = ["protocol-cms", "protocol-sfb"]
 
 [lints]
 workspace = true

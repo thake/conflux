@@ -13,7 +13,7 @@ Conflux is a native Linux GTK4 + Rust multi-protocol video conferencing client s
 2. **No third-party/government domains, room IDs, IPs, or secrets** in code, tests, logs, commits, or docs. Always redact tokens/passcodes/secrets in logs and persisted settings (`redact_url_secrets`). Real live server URLs **may and should** be used ephemerally in memory (via anonymizing wire-tap proxies) to reverse-engineer and verify closed protocols against official clients — never compare mock client vs. mock server as a substitute for real-server verification.
 3. **Headless UI testing only** — never launch visible desktop windows from automated tests. All GTK4 tests run under Xvfb/headless harness (`tests/ui_e2e.rs`, `tests/ui_snapshots.rs`, `tests/atspi_smoke.rs`).
 4. **Hardware acceleration must remain disableable** (`--no-hw-accel` / Settings toggle).
-5. **Preserve protocol feature isolation** in `conflux-core`: `--no-default-features --features protocol-{sfb,bbb,livekit,cms,jitsi,matrix}` must always compile cleanly (checked in CI).
+5. **Preserve protocol crate & feature-flag isolation:** `conflux-core` and all 6 protocol crates (`conflux-{sfb,bbb,livekit,cms,jitsi,matrix}`) MUST compile independently with zero unrelated protocols, and `conflux-cli` MUST compile cleanly with `--no-default-features --features protocol-{sfb,bbb,livekit,cms,jitsi,matrix}` (checked in `make check` and CI).
 6. **Keep files AI-sized (~400–800 lines target, 950 LOC hard cap for new files):** Enforced by `make size-check` (`scripts/check_file_sizes.py`). Split new features or large test suites into focused sibling modules instead of growing monoliths.
 7. **Deterministic tests:** Prefer event-driven triggers (e.g., firing after SDP answer or via `tokio::sync::Notify`) over tight wall-clock `sleep(ms)` timers that can flake under debug-mode DTLS cert generation.
 8. **Honest verification & scope-gap reporting:** Every test summary, protocol audit, and matrix update MUST explicitly distinguish what was proven on a **real live server** vs. **mock/unit tests only** vs. **not tested** (e.g., lobby-only captures, empty rooms, simulated faults, or unverified media/moderation paths). Never omit untested areas.
@@ -22,18 +22,21 @@ Conflux is a native Linux GTK4 + Rust multi-protocol video conferencing client s
 
 | Crate | Purpose |
 |---|---|
-| `crates/conflux-common` | Shared browser UA, `Accept-Language`, `derive_http_origin`, and URL query redaction |
-| `crates/conflux-sfb` | UCWA 2.0 / SfB 2019 signaling, auth, chat, roster, RDP application sharing |
+| `crates/conflux-common` | Shared browser UA, `Accept-Language`, `derive_http_origin`, proxy helpers, and URL query redaction |
+| `crates/conflux-rtc` | Pure-Rust `str0m` WebRTC, RFC 5766/8656 TURN, SFrame E2EE, simulcast plans, adaptive quality, codec/hwaccel state (zero GStreamer/`wgpu`/`ironrdp`) |
+| `crates/conflux-core` | Pure protocol-agnostic traits (`MeetingProvider`, `MeetingBackend`, `Capabilities`, `ConferenceEvent`, `MeetingCommand`, `ConferenceMediaBridge`, `ProtocolRegistry`) + `resilience` (zero protocol crate deps, zero GStreamer/`wgpu`/`ironrdp`) |
+| `crates/conflux-effects` | Local AI background segmentation (`tract-onnx`/`tract-wgpu`), Vulkan compute shaders (`wgpu`), presets, and looping video backgrounds |
+| `crates/conflux-media` | Core GStreamer capture/encode/decode, VA-API/NVENC/V4L2 probing, DeepFilterNet3/RNNoise DSP, Wayland/X11 screenshare, and WebRTC media pipelines (zero `ironrdp`) |
+| `crates/conflux-sfb-media` | Skype for Business SDES-SRTP G.722/H.264-UC transports, `[MS-RTP]` VSR RTCP bridge, and `[MS-RDPBCGR]` IronRDP sharer/viewer (only crate with `ironrdp` / GStreamer `srtp*`) |
+| `crates/conflux-sfb` | SfB 2019 UCWA 2.0 / `[MS-TURN]` / ICE / X-DATA client + `SfbProvider` / `SfbBackend` adapter (optional `media` feature for `SfbMediaSession` & `media_bridge`) |
 | `crates/conflux-sfb-mock` | Deterministic mock SfB server for offline E2E tests |
-| `crates/conflux-bbb` | BigBlueButton 3.0/4.0 GraphQL WS, SFU, whiteboard, polls, breakouts, mock server |
-| `crates/conflux-cms` | Cisco Meeting Server Web Bridge 3 WS/HTTP signaling, moderation, mock server |
-| `crates/conflux-jitsi` | Jitsi XMPP-over-WS, MUC, Jingle-to-Unified-Plan SDP, Colibri, polls, breakouts |
-| `crates/conflux-livekit` | LiveKit protobuf WS signaling, auto-reconnect, full-rejoin roster sync, mock server |
-| `crates/conflux-matrix` | Matrix CS-API `/sync`, MSC3401, OpenID → `lk-jwt-service`, polls, reactions |
-| `crates/conflux-media` | GStreamer audio/video, `str0m` WebRTC, SRTP, TURN/ICE, simulcast, E2EE, AI blur/DeepFilterNet |
-| `crates/conflux-core` | Unified `MeetingBackend` / `MeetingProvider` trait adapters + resilience helpers |
-| `crates/conflux-ui` | GTK4 desktop client (`lib.rs` + thin `main.rs`), i18n (8 locales), headless UI tests |
-| `crates/conflux-cli` | Headless CLI diagnostics & protocol probing tool |
+| `crates/conflux-bbb` | BigBlueButton 3.0/4.0 GraphQL WS, SFU, whiteboard, polls, breakouts, mock server + `BbbProvider` / `BbbBackend` adapter |
+| `crates/conflux-cms` | Cisco Meeting Server Web Bridge 3 WS/HTTP signaling, moderation, mock server + `CmsProvider` / `CmsBackend` adapter |
+| `crates/conflux-jitsi` | Jitsi XMPP-over-WS, MUC, Jingle-to-Unified-Plan SDP, Colibri, polls, breakouts + `JitsiProvider` / `JitsiBackend` adapter |
+| `crates/conflux-livekit` | LiveKit protobuf WS signaling, auto-reconnect, mock server + shared `LiveKitSession` & `LiveKitProvider` / `LiveKitBackend` adapter |
+| `crates/conflux-matrix` | Matrix CS-API `/sync`, MSC3401, OpenID → `lk-jwt-service`, polls, reactions + `MatrixProvider` / `MatrixBackend` adapter |
+| `crates/conflux-ui` | GTK4 desktop client & composition root (`registry.rs` registers protocol providers; rest of UI is protocol-blind), i18n (8 locales), headless UI tests |
+| `crates/conflux-cli` | Headless CLI composition root, diagnostics/probing, bot swarm, and multi-protocol integration test suites |
 
 ## Critical UI & Session Invariants
 - **Generation-gated session isolation:**
@@ -53,18 +56,24 @@ Conflux is a native Linux GTK4 + Rust multi-protocol video conferencing client s
 
 ## Protocol Boundary Ground Rules (Where Protocol-Specific Code Is Allowed)
 
-| Layer / Crate | Protocol-Specific Code Allowed? | Hard Boundary |
+The workspace dependency DAG is inverted so **composition roots depend downward on protocol crates, protocol crates depend downward on pure `conflux-core` + `conflux-rtc`, and shared core/media crates carry zero protocol-crate dependencies**:
+
+| Layer / Crate | Protocol-Specific Code Allowed? | Hard Boundary (Compiler-Enforced Where Possible) |
 |---|---|---|
-| **Protocol crates** (`conflux-{sfb,bbb,cms,jitsi,livekit,matrix}`) | **Yes (100% owner)** | Wire signaling, auth, URL parsing, reconnect quirks, mock servers. No GTK, no GStreamer, no cross-protocol imports (only `conflux-livekit` may be shared by BBB 4.0 and MatrixRTC). |
-| **Media crate** (`conflux-media`) | **Standards only (no protocol names)** | Generic media/network standards (WebRTC/`str0m`, SDES-SRTP, `[MS-RTP]` VSR, RDP, SFrame, TURN/STUN, GStreamer, GPU/DSP) configured via typed options/enums. Never branch on conferencing products or signaling URLs. |
-| **Core crate** (`conflux-core`) | **Adapters only (`protocol-*` feature-gated)** | Translates each protocol into unified `MeetingProvider`, `MeetingBackend`, `Capabilities`, `ConferenceEvent`, `MeetingCommand`, `ConferenceMediaBridge`, and `SfbMediaSession`. Every adapter must stay isolated behind its `#[cfg(feature = "protocol-<name>")]` flag. |
-| **UI & CLI crates** (`conflux-ui`, `conflux-cli`) | **No (protocol-blind by default)** | Drive all UI behavior from `Capabilities`, `ReactionPalette`, `ScreenAudioMode`, `ConferenceEvent`, `MeetingCommand`, and `WebRtcMediaCommand`. Never add `[dependencies]` on `conflux-{bbb,cms,jitsi,livekit,matrix}` (`dev-dependencies` for mock E2E tests only). |
+| **Protocol crates** (`conflux-{sfb,bbb,cms,jitsi,livekit,matrix}`) | **Yes (100% owner)** | Owns wire signaling, auth, URL parsing, reconnect quirks, mock servers, **and** its `MeetingProvider` / `MeetingBackend` adapter. Default builds depend only on `conflux-common`, `conflux-rtc`, and `conflux-core` (plus `conflux-livekit` for BBB 4.0 & MatrixRTC; `conflux-sfb-media` is opt-in behind `conflux-sfb/media`). **Zero** GTK4, **zero** GStreamer/`wgpu`/`ironrdp` in default builds, **zero** cross-protocol imports. |
+| **SfB media crate** (`conflux-sfb-media`) | **SfB media standards only** | Owns SDES-SRTP G.722/H.264-UC, `[MS-RTP]` VSR, `[MS-H264PF]` PACSI, and `[MS-RDPBCGR]` IronRDP sharer/viewer. The **only** crate in the workspace permitted to depend on `ironrdp` / `ironrdp-server` or GStreamer `srtp*` elements. Never imported by `conflux-core`, `conflux-rtc`, `conflux-media`, `conflux-effects`, or non-SfB protocol crates. |
+| **Core contracts crate** (`conflux-core`) | **No (zero protocol deps)** | Pure abstract traits (`MeetingProvider`, `MeetingBackend`, `Capabilities`, `ConferenceEvent`, `MeetingCommand`, `ConferenceMediaBridge`, `ProtocolRegistry`, `SlideImageBytes`) and generic `resilience` helpers. Depends **only** on `conflux-common` + `conflux-rtc`. **Never** add any `conflux-{sfb,bbb,cms,jitsi,livekit,matrix}` dependency (not even in `[dev-dependencies]`). |
+| **Pure RTC crate** (`conflux-rtc`) | **Standards only (no protocol names)** | Generic WebRTC (`str0m`), RFC 5766/8656 TURN, SFrame E2EE, simulcast ladders, codec policy, adaptive bitrate, and global `--no-hw-accel` state configured via typed options/enums. **Zero** GStreamer, **zero** `wgpu`, **zero** `ironrdp`, **zero** protocol branches. |
+| **Media & Effects crates** (`conflux-media`, `conflux-effects`) | **No (protocol-blind)** | Generic GStreamer audio/video capture/encode/decode, GPU probing, DeepFilterNet3/RNNoise DSP, Wayland/X11 screenshare (`conflux-media`), and local AI segmentation/`wgpu` shaders (`conflux-effects`). **Zero** `ironrdp`, **zero** protocol crate dependencies, **zero** product/URL branching. |
+| **Composition roots** (`conflux-ui`, `conflux-cli`) | **Registry wiring only** | Top of the DAG: depends on the 6 protocol crates (behind optional `protocol-*` Cargo features) **strictly inside `crates/conflux-ui/src/registry.rs` and `crates/conflux-cli/src/lib.rs`** to register compiled-in `MeetingProvider`s into `ProtocolRegistry` (plus `conflux-cli`'s dedicated SfB diagnostic subcommands `probe`/`join` and integration tests). Every other module in `conflux-ui` stays **100% protocol-blind**. |
 
 **Specific rules enforced on all new code:**
-1. **No `protocol_id()` behavioral branches in `conflux-ui`:** If a protocol differs in behavior (e.g. screenshare FPS, breakout duration, audio mixing, reaction set, moderation action), model it as a typed field/enum on `Capabilities` or `ConferenceMediaBridge` in `conflux-core` — never `if protocol_id == "bbb"`. *(Only cosmetic display formatting and same-protocol origin checks like `validate_breakout_join_url` may inspect `protocol_id`.)*
-2. **One-way ratchet on legacy SfB UI plumbing:** `conflux-ui` still carries a legacy `conflux-sfb` dependency for native G.722/H.264-UC SRTP, VbSS, and RDP pipelines. **Never** add new `conflux_sfb::*` imports, new SfB fields on `AppContext`/`MediaState`, or new `if webrtc { ... } else if srtp { ... }` branches outside `state/media_controls.rs`, `app/vbss.rs`, and `conference_events/sfb_media.rs`; route new SfB session state through `conflux_core::SfbMediaSession`.
-3. **Ephemeral state belongs in `ActiveMeetingState`:** Any per-meeting UI state must live inside `crates/conflux-ui/src/state/active_meeting.rs` so `reset_active_meeting()` clears it atomically across Lobby, Breakout, and Leave transitions regardless of protocol.
-4. **In-meeting actions go through `MeetingCommand`:** Prefer `backend.send_command(MeetingCommand::...)` over adding new optional controller `Arc<Mutex<Option<Arc<dyn ...>>>>` slots on `AppContext`.
+1. **No protocol crate imports in `conflux-ui` outside `registry.rs` (and `test_harness/`):** Never import `conflux_{bbb,cms,jitsi,livekit,matrix}` in any production UI module outside `crates/conflux-ui/src/registry.rs`. All UI behavior must be driven strictly by `conflux_core::{Capabilities, ReactionPalette, ScreenAudioMode, ConferenceEvent, MeetingCommand, WebRtcMediaCommand, ConferenceMediaBridge}`.
+2. **No `protocol_id()` behavioral branches in `conflux-ui`:** If a protocol differs in behavior (e.g. screenshare FPS, breakout duration, audio mixing, reaction set, moderation action), model it as a typed field/enum on `Capabilities` or `ConferenceMediaBridge` in `conflux-core` — never `if protocol_id == "bbb"`. *(Only cosmetic display formatting and same-protocol origin checks like `validate_breakout_join_url` may inspect `protocol_id`.)*
+3. **One-way ratchet on legacy SfB UI plumbing:** `conflux-ui` still carries legacy `conflux-sfb` (`features = ["media"]`) and `conflux-sfb-media` hooks for native G.722/H.264-UC SRTP, VbSS, and RDP pipelines. **Never** add new `conflux_sfb::*` or `conflux_sfb_media::*` imports, new SfB fields on `AppContext`/`MediaState`, or new `if webrtc { ... } else if srtp { ... }` branches outside `registry.rs`, `state/media_controls.rs`, `app/vbss.rs`, `app/session_actions/join.rs`, and `conference_events/sfb_media.rs`; route any SfB session state through `conflux_sfb::SfbMediaSession` and `conflux_sfb::sfb_client_from_backend`.
+4. **Ephemeral state belongs in `ActiveMeetingState`:** Any per-meeting UI state must live inside `crates/conflux-ui/src/state/active_meeting.rs` so `reset_active_meeting()` clears it atomically across Lobby, Breakout, and Leave transitions regardless of protocol.
+5. **In-meeting actions go through `MeetingCommand`:** Prefer `backend.send_command(MeetingCommand::...)` over adding new optional controller `Arc<Mutex<Option<Arc<dyn ...>>>>` slots on `AppContext`.
+6. **Keep protocol crates GStreamer-free:** Never add `conflux-media`, `conflux-effects`, `gstreamer`, `wgpu`, or `gtk4` to default dependencies (or `dev-dependencies`) of `conflux-core`, `conflux-rtc`, or `conflux-{sfb,bbb,cms,jitsi,livekit,matrix}` so `cargo test` on workspace `default-members` always compiles and runs cleanly without system GStreamer/GTK headers. Put multi-protocol GStreamer/live integration tests in `crates/conflux-cli/tests/`.
 
 ## Workflow & Alignment Rules
 - **TDD for every bug fix:** Whenever a bug is found (by the user, a live test, or a code/UX audit), fix it using strict Test-Driven Development:
@@ -80,11 +89,11 @@ Use `make <target>` (or `just <target>` if `just` is installed). Default `CARGO_
 
 | Command | Purpose |
 |---|---|
-| `make check` | `size-check`, `cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings`, all 6 protocol feature-flag isolation checks |
+| `make check` | `size-check`, `cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings`, all 7 standalone crate checks + all 6 `conflux-cli` protocol feature-flag isolation checks |
 | `make size-check` | Enforce 950-LOC cap for new Rust files + one-way legacy size ratchet (`scripts/check_file_sizes.py`) |
-| `make test-fast` | Fast pure-Rust unit tests (`conflux-ui --lib` + pure protocol crates) |
-| `make test-parity` | Wire-parity & anti-leak unit tests across `conflux-{common,bbb,jitsi,livekit,matrix,core}` |
-| `make test-core` | `conflux-core --lib` + `resilience_faults` (`--test-threads=2`) |
+| `make test-fast` | Fast pure-Rust unit tests (`conflux-ui --lib` + pure `default-members`: `common`, `rtc`, `core`, and all 6 protocol crates + adapters) |
+| `make test-parity` | Wire-parity & anti-leak unit tests across `conflux-{common,rtc,bbb,jitsi,livekit,matrix,cms,sfb}` |
+| `make test-core` | `conflux-core` + all 6 protocol crate adapters (`--lib`) + `conflux-cli --test resilience_faults` (`--test-threads=2`) |
 | `make test-ux FILTER=R22.3` | Run a single filtered UX regression case (or all if `FILTER` omitted) |
 | `make test-ui` | Full headless GTK4 `ui_e2e` + `atspi_smoke` + `ui_snapshots` (`--test-threads=1`) |
 | `make test-matrix` | Run Tier 1 headless Docker DE/display/audio/no-GPU matrix (`sway\|kwin\|x11-hicolor\|minimal-nogpu-vp8`) |

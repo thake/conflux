@@ -3,8 +3,8 @@ use super::*;
 #[test]
 #[ignore = "Requires live Docker Jitsi stack (run via ./docker/jitsi-ctl.sh test)"]
 fn headless_gtk4_ui_live_jitsi_e2e() {
-    use conflux_core::jitsi_backend::JitsiBackend;
     use conflux_core::{ConferenceEvent, MeetingBackend, WebRtcMediaCommand};
+    use conflux_jitsi::backend::JitsiBackend;
     use conflux_media::webrtc::SyntheticWebRtcProducer;
 
     let url = std::env::var("CONFLUX_LIVE_JITSI_URL").unwrap_or_else(|_| {
@@ -161,8 +161,8 @@ fn headless_gtk4_ui_live_jitsi_e2e() {
 #[test]
 #[ignore = "Requires live Docker MatrixRTC stack (run via ./docker/matrix-ctl.sh test)"]
 fn headless_gtk4_ui_live_matrix_e2e() {
-    use conflux_core::matrix_backend::MatrixBackend;
     use conflux_core::{ConferenceEvent, MeetingBackend, WebRtcMediaCommand};
+    use conflux_matrix::backend::MatrixBackend;
     use conflux_media::webrtc::SyntheticWebRtcProducer;
 
     let url = std::env::var("CONFLUX_LIVE_MATRIX_URL").unwrap_or_else(|_| {

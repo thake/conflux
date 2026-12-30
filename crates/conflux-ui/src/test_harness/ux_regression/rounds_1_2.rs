@@ -739,7 +739,7 @@ pub(super) async fn run_rounds_1_2(
         *ran_cases += 1;
         let _ = ui_tx_u
             .send(UiMsg::CapabilitiesUpdated(
-                conflux_core::matrix_backend::matrix_capabilities(),
+                conflux_matrix::backend::matrix_capabilities(),
             ))
             .await;
         tick().await;

@@ -10,6 +10,9 @@ mock-server = ["dep:axum"]
 
 [dependencies]
 conflux-common = { workspace = true, features = ["ws-proxy"] }
+conflux-core.workspace = true
+conflux-rtc.workspace = true
+async-trait = "0.1"
 tokio.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -27,6 +30,10 @@ base64 = "0.22"
 [dev-dependencies]
 axum = { workspace = true, features = ["ws"] }
 tracing-subscriber.workspace = true
+
+[[test]]
+name = "cms_e2e"
+required-features = ["mock-server"]
 
 [lints]
 workspace = true

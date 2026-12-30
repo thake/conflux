@@ -5,93 +5,17 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-[features]
-default = ["protocol-sfb", "protocol-bbb", "protocol-livekit", "protocol-cms", "protocol-jitsi", "protocol-matrix"]
-protocol-sfb = ["dep:conflux-sfb", "dep:conflux-sfb-media"]
-protocol-bbb = ["dep:conflux-bbb", "dep:conflux-livekit"]
-protocol-livekit = ["dep:conflux-livekit"]
-protocol-cms = ["dep:conflux-cms"]
-protocol-jitsi = ["dep:conflux-jitsi"]
-protocol-matrix = ["dep:conflux-matrix", "dep:conflux-livekit"]
-
 [dependencies]
 conflux-common.workspace = true
-conflux-sfb = { workspace = true, optional = true }
-conflux-sfb-media = { workspace = true, optional = true }
-conflux-bbb = { workspace = true, optional = true }
-conflux-livekit = { workspace = true, optional = true }
-conflux-cms = { workspace = true, optional = true }
-conflux-jitsi = { workspace = true, optional = true }
-conflux-matrix = { workspace = true, optional = true }
-conflux-media.workspace = true
+conflux-rtc.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 jiff.workspace = true
 thiserror.workspace = true
 url.workspace = true
 uuid.workspace = true
 async-trait = "0.1"
-
-[dev-dependencies]
-conflux-sfb-media.workspace = true
-conflux-sfb-mock = { path = "../conflux-sfb-mock" }
-conflux-bbb = { path = "../conflux-bbb", features = ["mock-server"] }
-conflux-cms = { path = "../conflux-cms", features = ["mock-server"] }
-conflux-livekit = { path = "../conflux-livekit", features = ["mock-server"] }
-reqwest.workspace = true
-tracing-subscriber.workspace = true
-serde_json.workspace = true
-base64 = "0.22"
-hmac = "0.12"
-sha2 = "0.10"
-tokio-tungstenite = "0.26"
-futures-util = "0.3"
-
-[[test]]
-name = "live_livekit_av"
-required-features = ["protocol-livekit"]
-
-[[test]]
-name = "live_bbb_av"
-required-features = ["protocol-bbb"]
-
-[[test]]
-name = "live_bbb_capabilities"
-required-features = ["protocol-bbb"]
-
-[[test]]
-name = "live_bbb_multiparty"
-required-features = ["protocol-bbb"]
-
-[[test]]
-name = "resilience_faults"
-required-features = ["protocol-sfb", "protocol-bbb", "protocol-livekit", "protocol-cms"]
-
-[[test]]
-name = "live_cms_av"
-required-features = ["protocol-cms"]
-
-[[test]]
-name = "live_jitsi_av"
-required-features = ["protocol-jitsi"]
-
-[[test]]
-name = "live_matrix_av"
-required-features = ["protocol-matrix"]
-
-[[test]]
-name = "live_sfb_capabilities"
-required-features = ["protocol-sfb"]
-
-[[test]]
-name = "live_sfb_av"
-required-features = ["protocol-sfb"]
-
-[[test]]
-name = "wiretap_audit"
-required-features = ["protocol-cms", "protocol-sfb"]
 
 [lints]
 workspace = true

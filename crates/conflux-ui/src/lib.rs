@@ -33,6 +33,8 @@ pub(crate) mod prejoin_view;
 pub(crate) mod presentation;
 pub(crate) mod presenter_strip;
 pub(crate) mod presenter_window;
+pub mod registry;
+pub use registry::default_registry;
 pub mod session_machine;
 pub(crate) mod settings_dialog;
 pub(crate) mod shortcuts;

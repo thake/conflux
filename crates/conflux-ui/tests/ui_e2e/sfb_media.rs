@@ -781,7 +781,7 @@ fn headless_gtk4_ui_live_sfb_e2e() {
         .ok()
         .flatten()
         .expect("live peer did not receive RTCASMCU VbSS SDP answer");
-        let mut vbss_bridge = conflux_core::activate_vbss_bridge(
+        let mut vbss_bridge = conflux_sfb::activate_vbss_bridge(
             &mut vbss_nice,
             &vbss_sdp,
             vbss_key.raw,

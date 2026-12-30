@@ -86,4 +86,4 @@ Write-Host "=== Ready for Linux Host Verification ===" -ForegroundColor Green
 Write-Host "Copy $SharePath\sfb-lab-ca.crt and $meetUrlFile to your Linux host, add /etc/hosts:"
 Write-Host "  192.168.122.50 $fqdn meet.$DomainName dialin.$DomainName webext.$DomainName lyncdiscover.$DomainName lyncdiscoverinternal.$DomainName"
 Write-Host "Then run:"
-Write-Host "  SSL_CERT_FILE=<path>/sfb-lab-ca.crt CONFLUX_WIRETAP_SFB_URL=<url> cargo test -p conflux-core --test wiretap_audit wiretap_conflux_sfb_client -- --ignored --nocapture"
+Write-Host "  SSL_CERT_FILE=<path>/sfb-lab-ca.crt CONFLUX_WIRETAP_SFB_URL=<url> cargo test -p conflux-cli --test wiretap_audit wiretap_conflux_sfb_client -- --ignored --nocapture"

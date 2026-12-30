@@ -18,10 +18,13 @@
 //! - **Browser headers:** Share Chrome `User-Agent`, `Accept-Language`, and derived `Origin`
 //!   from `conflux-common` across HTTP (`config.js`) and XMPP/Colibri WebSockets.
 
+pub mod backend;
 pub mod client;
 pub mod error;
 pub mod jingle;
 pub mod url;
+
+pub use backend::{JitsiBackend, JitsiProvider, jitsi_capabilities};
 
 pub use client::{
     JitsiBreakoutRoom, JitsiChatMessage, JitsiClient, JitsiEvent, JitsiParticipant, JitsiPoll,

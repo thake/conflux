@@ -479,7 +479,7 @@ async function captureCms(outDir, liveCmsUrl) {
   } else {
     const started = await spawnUntilPattern(
       "cargo",
-      ["test", "-p", "conflux-core", "--test", "wiretap_audit", "wiretap_mock_cms_server", "--", "--ignored", "--nocapture"],
+      ["test", "-p", "conflux-cli", "--test", "wiretap_audit", "wiretap_mock_cms_server", "--", "--ignored", "--nocapture"],
       /MOCK_CMS_READY (http:\/\/127\.0\.0\.1:\d+)/
     );
     mockProc = started.proc;
@@ -505,7 +505,7 @@ async function captureCms(outDir, liveCmsUrl) {
     try {
       await runCmd(
         "cargo",
-        ["test", "-p", "conflux-core", "--test", "wiretap_audit", "wiretap_conflux_cms_client", "--", "--ignored", "--nocapture"],
+        ["test", "-p", "conflux-cli", "--test", "wiretap_audit", "wiretap_conflux_cms_client", "--", "--ignored", "--nocapture"],
         { CONFLUX_WIRETAP_CMS_URL: `${proxyConflux.baseUrl}${meetingPath}`, CONFLUX_WIRETAP_NAME: "Alex Weber" }
       );
     } finally {
@@ -572,7 +572,7 @@ async function captureSfb(outDir, liveSfbUrl) {
     try {
       await runCmd(
         "cargo",
-        ["test", "-p", "conflux-core", "--test", "wiretap_audit", "wiretap_conflux_sfb_client", "--", "--ignored", "--nocapture"],
+        ["test", "-p", "conflux-cli", "--test", "wiretap_audit", "wiretap_conflux_sfb_client", "--", "--ignored", "--nocapture"],
         { CONFLUX_WIRETAP_SFB_URL: `${proxyConflux.baseUrl}${meetingPath}`, CONFLUX_WIRETAP_NAME: "Alex Weber" }
       );
     } finally {

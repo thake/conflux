@@ -355,7 +355,7 @@ function createJoinUrl(target, meetingId, name, role) {
 
 // Pre-build test binary once
 console.log("[INTEROP] Building conflux-core live_bbb_av test binary...");
-execFileSync("cargo", ["test", "-p", "conflux-core", "--test", "live_bbb_av", "--no-run"], {
+execFileSync("cargo", ["test", "-p", "conflux-cli", "--test", "live_bbb_av", "--no-run"], {
   cwd: REPO_ROOT, stdio: "inherit",
 });
 
@@ -381,7 +381,7 @@ try {
     // Spawn Conflux Rust client
     const rustLog = fs.openSync(path.join(dir, "rust.log"), "w");
     const rustProc = spawn("cargo", [
-      "test", "-p", "conflux-core", "--test", "live_bbb_av",
+      "test", "-p", "conflux-cli", "--test", "live_bbb_av",
       "live_bbb_interop_av_and_screenshare", "--", "--ignored", "--nocapture",
     ], {
       cwd: REPO_ROOT,

@@ -10,7 +10,7 @@
 //!   lets backends hot-swap dead WebRTC PeerConnections while keeping a single stable channel open
 //!   to GStreamer mic/camera/screen-share senders.
 
-use conflux_media::webrtc::{WebRtcHandle, WebRtcOutboundSample};
+use conflux_rtc::webrtc::{WebRtcHandle, WebRtcOutboundSample};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 

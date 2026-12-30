@@ -48,7 +48,7 @@ pub(super) async fn run_rounds_31_live(
 
         let _ = ui_tx
             .send(UiMsg::CapabilitiesUpdated(
-                conflux_core::bbb_backend::bbb_capabilities(true),
+                conflux_bbb::backend::bbb_capabilities(true),
             ))
             .await;
         tick().await;
@@ -57,7 +57,7 @@ pub(super) async fn run_rounds_31_live(
 
         let _ = ui_tx
             .send(UiMsg::CapabilitiesUpdated(
-                conflux_core::jitsi_backend::jitsi_capabilities(true),
+                conflux_jitsi::backend::jitsi_capabilities(true),
             ))
             .await;
         tick().await;
@@ -65,7 +65,7 @@ pub(super) async fn run_rounds_31_live(
 
         let _ = ui_tx
             .send(UiMsg::CapabilitiesUpdated(
-                conflux_core::matrix_backend::matrix_capabilities(),
+                conflux_matrix::backend::matrix_capabilities(),
             ))
             .await;
         tick().await;
@@ -73,7 +73,7 @@ pub(super) async fn run_rounds_31_live(
 
         let _ = ui_tx
             .send(UiMsg::CapabilitiesUpdated(
-                conflux_core::livekit_backend::livekit_capabilities(),
+                conflux_livekit::backend::livekit_capabilities(),
             ))
             .await;
         tick().await;
@@ -334,7 +334,7 @@ pub(super) async fn run_rounds_31_live(
         // 4. Clicking a reaction button updates self-view PiP reaction badge immediately
         let _ = ui_tx
             .send(UiMsg::CapabilitiesUpdated(
-                conflux_core::bbb_backend::bbb_capabilities(true),
+                conflux_bbb::backend::bbb_capabilities(true),
             ))
             .await;
         tick().await;

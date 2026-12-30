@@ -22,12 +22,15 @@
 //! - **Secret redaction & headers:** Redact `secret`/`passcode` query parameters in logs and use
 //!   `conflux-common` browser `User-Agent` / `Accept-Language` with no custom client tokens.
 
+pub mod backend;
 pub mod client;
 pub mod error;
 #[cfg(any(test, feature = "mock-server"))]
 pub mod mock_server;
 pub mod types;
 pub mod url;
+
+pub use backend::{CmsBackend, CmsProvider, cms_capabilities};
 
 pub use client::{CmsClient, CmsProbeInfo};
 pub use error::{CmsError, Result};

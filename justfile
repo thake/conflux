@@ -17,12 +17,19 @@ size-check:
 check: size-check
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
-    cargo check -p conflux-core --all-targets --no-default-features --features protocol-sfb
-    cargo check -p conflux-core --all-targets --no-default-features --features protocol-bbb
-    cargo check -p conflux-core --all-targets --no-default-features --features protocol-livekit
-    cargo check -p conflux-core --all-targets --no-default-features --features protocol-cms
-    cargo check -p conflux-core --all-targets --no-default-features --features protocol-jitsi
-    cargo check -p conflux-core --all-targets --no-default-features --features protocol-matrix
+    cargo check -p conflux-core --all-targets
+    cargo check -p conflux-sfb --all-targets
+    cargo check -p conflux-bbb --all-targets
+    cargo check -p conflux-livekit --all-targets
+    cargo check -p conflux-cms --all-targets
+    cargo check -p conflux-jitsi --all-targets
+    cargo check -p conflux-matrix --all-targets
+    cargo check -p conflux-cli --no-default-features --features protocol-sfb
+    cargo check -p conflux-cli --no-default-features --features protocol-bbb
+    cargo check -p conflux-cli --no-default-features --features protocol-livekit
+    cargo check -p conflux-cli --no-default-features --features protocol-cms
+    cargo check -p conflux-cli --no-default-features --features protocol-jitsi
+    cargo check -p conflux-cli --no-default-features --features protocol-matrix
 
 # Auto-format all crates
 fmt:
@@ -48,13 +55,13 @@ test-parity:
     cargo test -p conflux-sfb --lib sfb_client_aligns_launcher_and_ucwa_headers_caches_probe_and_avoids_brand_leaks
     cargo test -p conflux-sfb --lib sfb_client_falls_back_to_soap_webticket_ucwa_v1_when_oauth_is_blocked_with_403
     cargo test -p conflux-sfb --lib client::security_tests
-    cargo test -p conflux-core --lib livekit_simulcast_publish_aligns_sdp_and_add_track_codec_with_hw_plan
-    cargo test -p conflux-core --lib prepares_cms_sdp_offer_single_ssrc_and_reoffer_version
+    cargo test -p conflux-livekit --lib livekit_simulcast_publish_aligns_sdp_and_add_track_codec_with_hw_plan
+    cargo test -p conflux-cms --lib prepares_cms_sdp_offer_single_ssrc_and_reoffer_version
 
-# Core backend + resilience fault tests
+# Core + protocol adapter unit tests + resilience fault tests
 test-core:
-    cargo test -p conflux-core --lib -- --test-threads=4
-    cargo test -p conflux-core --test resilience_faults -- --test-threads=2
+    cargo test -p conflux-core -p conflux-sfb -p conflux-bbb -p conflux-livekit -p conflux-cms -p conflux-jitsi -p conflux-matrix --lib -- --test-threads=4
+    cargo test -p conflux-cli --test resilience_faults -- --test-threads=2
 
 # Targeted or full headless GTK4 UX regression suite (e.g. `just test-ux R22.3`)
 test-ux filter="":
@@ -70,7 +77,7 @@ test-ui:
 # Full CI-equivalent verification
 test-all: check
     cargo test --workspace --lib -- --test-threads=2
-    cargo test -p conflux-core --test resilience_faults -- --test-threads=2
+    cargo test -p conflux-cli --test resilience_faults -- --test-threads=2
     cargo test -p conflux-ui --test atspi_smoke
     cargo test -p conflux-ui --test ui_e2e -- --test-threads=1
     cargo test -p conflux-ui --test ui_snapshots -- --test-threads=1

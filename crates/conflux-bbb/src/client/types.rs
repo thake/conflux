@@ -97,52 +97,7 @@ pub const MAX_SEEN_CHAT_IDS: usize = 2_000;
 /// Maximum number of whiteboard shapes retained per presentation slide.
 pub const MAX_WHITEBOARD_SHAPES: usize = 2_000;
 
-/// Revocable shared slide image buffer.
-///
-/// Stored inside [`BbbPresentationSlide`] so that when a newer slide replaces the current one
-/// (or when the meeting ends), calling [`Self::clear`] immediately releases the underlying
-/// `Arc<[u8]>` even if older `PresentationUpdated` events are still sitting inside `broadcast`
-/// ring buffers.
-#[derive(Debug, Clone, Default)]
-pub struct SlideImageBytes {
-    inner: Arc<std::sync::RwLock<Option<Arc<[u8]>>>>,
-}
-
-impl PartialEq for SlideImageBytes {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner) || self.as_arc() == other.as_arc()
-    }
-}
-
-impl SlideImageBytes {
-    pub fn new(bytes: impl Into<Arc<[u8]>>) -> Self {
-        Self {
-            inner: Arc::new(std::sync::RwLock::new(Some(bytes.into()))),
-        }
-    }
-
-    pub fn as_arc(&self) -> Option<Arc<[u8]>> {
-        self.inner.read().ok().and_then(|g| g.clone())
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(|b| b.len()))
-            .unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn clear(&self) {
-        if let Ok(mut g) = self.inner.write() {
-            *g = None;
-        }
-    }
-}
+pub use conflux_core::SlideImageBytes;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BbbPresentationSlide {

@@ -94,7 +94,7 @@ cmd_test() {
         SSL_CERT_FILE="$CERTS_DIR/ca.crt" \
         CONFLUX_LIVE_MATRIX_URL="$url" \
         CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
-        cargo test -p conflux-core --test live_matrix_av -- --ignored --nocapture
+        cargo test -p conflux-cli --test live_matrix_av -- --ignored --nocapture
     )
     echo ""
     echo "=== [MATRIX-RTC GTK4 UI LIVE] Running real headless GTK4 desktop binary against ${url_ui} ==="

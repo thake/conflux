@@ -23,6 +23,8 @@ exclude = ["fuzz"]
 # discovered via pkg-config). Use `--workspace` once all system headers are installed.
 default-members = [
     "crates/conflux-common",
+    "crates/conflux-rtc",
+    "crates/conflux-core",
     "crates/conflux-sfb",
     "crates/conflux-livekit",
     "crates/conflux-bbb",

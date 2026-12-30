@@ -11,13 +11,26 @@ name = "conflux"
 path = "src/main.rs"
 
 [features]
+default = ["protocol-sfb", "protocol-bbb", "protocol-livekit", "protocol-cms", "protocol-jitsi", "protocol-matrix"]
+protocol-sfb = []
+protocol-bbb = ["dep:conflux-bbb"]
+protocol-livekit = ["dep:conflux-livekit"]
+protocol-cms = ["dep:conflux-cms"]
+protocol-jitsi = ["dep:conflux-jitsi"]
+protocol-matrix = ["dep:conflux-matrix"]
 # Enables headless test harness, UI snapshot capture, and memory-safety test suite in
 # release builds. Always enabled automatically in debug / `cargo test` builds.
 test-harness = []
 
 [dependencies]
 conflux-common.workspace = true
-conflux-sfb.workspace = true
+conflux-rtc.workspace = true
+conflux-sfb = { workspace = true, features = ["media"] }
+conflux-bbb = { workspace = true, optional = true }
+conflux-livekit = { workspace = true, optional = true }
+conflux-cms = { workspace = true, optional = true }
+conflux-jitsi = { workspace = true, optional = true }
+conflux-matrix = { workspace = true, optional = true }
 conflux-media.workspace = true
 conflux-sfb-media.workspace = true
 conflux-core.workspace = true

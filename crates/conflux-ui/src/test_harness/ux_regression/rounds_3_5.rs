@@ -720,7 +720,7 @@ pub(super) async fn run_rounds_3_5(
         *ran_cases += 1;
         let _ = ui_tx_u
             .send(UiMsg::CapabilitiesUpdated(
-                conflux_core::jitsi_backend::jitsi_capabilities(true),
+                conflux_jitsi::backend::jitsi_capabilities(true),
             ))
             .await;
         tick().await;
@@ -767,13 +767,13 @@ pub(super) async fn run_rounds_3_5(
         *ran_cases += 1;
         let _ = ui_tx_u
             .send(UiMsg::CapabilitiesUpdated(
-                conflux_core::bbb_backend::bbb_capabilities(false),
+                conflux_bbb::backend::bbb_capabilities(false),
             ))
             .await;
         tick().await;
         let _ = ui_tx_u
             .send(UiMsg::Conference(ConferenceEvent::CapabilitiesChanged(
-                conflux_core::bbb_backend::bbb_capabilities(true),
+                conflux_bbb::backend::bbb_capabilities(true),
             )))
             .await;
         tick().await;

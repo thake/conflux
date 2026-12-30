@@ -14,9 +14,12 @@
 //!   `m<epoch_ms>.<seq>`, and always drain the HTTP response body on `/leave` so Synapse/Dendrite
 //!   does not log premature client disconnects.
 
+pub mod backend;
 pub mod client;
 pub mod error;
 pub mod url;
+
+pub use backend::{MatrixBackend, MatrixProvider, matrix_capabilities};
 
 pub use client::{
     LiveKitSfuGrant, MatrixChatMessage, MatrixClient, MatrixEvent, MatrixParticipant, MatrixPoll,

@@ -89,7 +89,7 @@ pub(crate) async fn run_join(
                                 "[ice]   Gathering libnice OC2007R2 + MRAS Edge relay candidates (video={want_video}, vbss={vbss})..."
                             );
                             let vk_b64 = vk.to_sdp_inline_base64();
-                            match conflux_core::start_av_negotiation(
+                            match conflux_sfb::start_av_negotiation(
                                 &c,
                                 mras.as_ref(),
                                 &k.to_sdp_inline_base64(),

@@ -12,18 +12,37 @@
 //! - **UCWA 2.0 event channel:** Always advance the `p-next` URL sequentially and redact
 //!   `MsRtcOAuth` / bearer tokens in diagnostic logs.
 
+pub mod backend;
 pub mod client;
 pub mod conference;
 pub mod error;
 pub mod ice;
 pub mod launcher;
+#[cfg(feature = "media")]
+pub mod media_bridge;
 pub mod media_negotiation;
+#[cfg(feature = "media")]
+pub mod media_session;
 pub mod meeting_url;
 pub mod nice_ice;
 pub mod srtp_xdata;
 pub mod stun;
 pub mod turn;
 pub mod ucwa;
+
+pub use backend::{
+    SfbBackend, SfbProvider, sfb_capabilities, sfb_capabilities_for_role, sfb_client_from_backend,
+};
+#[cfg(feature = "media")]
+pub use media_bridge::{
+    AudioBridgeEndpoint, AvBridgeResult, ParsedAvAnswerMedia, ParsedVideoAnswerMedia,
+    SharerFrameSource, VbssBridgeResult, VideoBridgeEndpoint, activate_av_bridges,
+    activate_vbss_bridge, parse_av_answer_media, parse_vbss_answer_media, renegotiate_av_video,
+    renegotiate_av_video_rw, run_appsharing_session, start_av_negotiation, start_av_negotiation_rw,
+    start_vbss_negotiation_rw,
+};
+#[cfg(feature = "media")]
+pub use media_session::{SfbMediaSession, SharerFrameSlot};
 
 pub use client::{AppSharingOffer, MeetingClient, ProbeReport, SfbModerationHandle};
 pub use conference::{ChatMessage, MeetingEvent, MeetingState, Participant, ParticipantRole};

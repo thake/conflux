@@ -318,7 +318,7 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                             provider.display_name().to_string()
                         };
                         if let Ok(mut g) = sfb_slot_ref.lock() {
-                            *g = backend.sfb_client();
+                            *g = conflux_sfb::sfb_client_from_backend(backend.as_ref());
                         }
                         let _ = tx
                             .send(UiMsg::SessionScoped {

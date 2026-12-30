@@ -335,7 +335,7 @@ case "$cmd" in
                 url_b="$(cmd_create_join "$t" "$mid" "Bob Viewer" VIEWER)"
                 echo "=== [CAPABILITIES ${t^^}] Running live protocol capabilities suite ==="
                 CONFLUX_CAP_URL_ALICE="$url_a" CONFLUX_CAP_URL_BOB="$url_b" \
-                    cargo test -p conflux-core --test live_bbb_capabilities live_bbb_capabilities_suite -- --ignored --nocapture
+                    cargo test -p conflux-cli --test live_bbb_capabilities live_bbb_capabilities_suite -- --ignored --nocapture
             fi
         done
         ;;
@@ -345,7 +345,7 @@ case "$cmd" in
         lk_ws="wss://${BBB4_DOMAIN}/livekit"
         echo "=== [STANDALONE LIVEKIT] Running live 3-peer core multi-party + Simulcast + ScreenAudio suite ==="
         CONFLUX_LIVE_LIVEKIT_WS="$lk_ws" CONFLUX_LIVE_LIVEKIT_KEY="bbb" CONFLUX_LIVE_LIVEKIT_SECRET="$lk_secret" \
-            cargo test -p conflux-core --test live_livekit_av -- --ignored --nocapture
+            cargo test -p conflux-cli --test live_livekit_av -- --ignored --nocapture
         echo "=== [STANDALONE LIVEKIT GTK4 UI] Running real headless GTK4 desktop binary against live Docker LiveKit ==="
         readarray -t lk_urls < <(python3 - "$BBB4_DOMAIN" "$lk_secret" <<'PY'
 import base64, hashlib, hmac, json, sys, time
@@ -375,12 +375,12 @@ PY
         if [[ "$target" == "v3" || "$target" == "all" ]]; then
             url="$(cmd_create_join v3 "conflux-it-v3-$(date +%s)" "Conflux Rust SFU" MODERATOR)"
             CONFLUX_LIVE_BBB_URL="$url" CONFLUX_LIVE_HOLD_SECS="${CONFLUX_LIVE_HOLD_SECS:-5}" \
-                cargo test -p conflux-core --test live_bbb_av live_bbb_30_sfu_audio_video_and_screenshare -- --ignored --nocapture
+                cargo test -p conflux-cli --test live_bbb_av live_bbb_30_sfu_audio_video_and_screenshare -- --ignored --nocapture
         fi
         if [[ "$target" == "v4" || "$target" == "all" ]]; then
             url="$(cmd_create_join v4 "conflux-it-v4-$(date +%s)" "Conflux Rust LK" MODERATOR)"
             CONFLUX_LIVE_BBB_URL="$url" CONFLUX_LIVE_DURATION_SECS="${CONFLUX_LIVE_DURATION_SECS:-8}" \
-                cargo test -p conflux-core --test live_bbb_av live_bbb_40_audio_and_video_rust_and_browser -- --ignored --nocapture
+                cargo test -p conflux-cli --test live_bbb_av live_bbb_40_audio_and_video_rust_and_browser -- --ignored --nocapture
         fi
         ;;
     create-join) cmd_create_join "$@" ;;

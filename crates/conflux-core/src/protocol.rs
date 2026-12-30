@@ -329,21 +329,50 @@ pub struct WhiteboardShape {
     pub kind: WhiteboardShapeKind,
 }
 
-#[cfg(feature = "protocol-bbb")]
-pub use conflux_bbb::SlideImageBytes;
+/// Revocable shared slide image buffer.
+///
+/// Stored inside [`PresentationSlide`] (and protocol slide caches) so that when a newer slide
+/// replaces the current one or when a meeting ends, calling [`Self::clear`] immediately releases
+/// the underlying `Arc<[u8]>` even if older `PresentationUpdated` events are still sitting inside
+/// `broadcast` ring buffers.
+#[derive(Debug, Clone, Default)]
+pub struct SlideImageBytes {
+    inner: Arc<std::sync::RwLock<Option<Arc<[u8]>>>>,
+}
 
-#[cfg(not(feature = "protocol-bbb"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SlideImageBytes(std::sync::Arc<[u8]>);
+impl PartialEq for SlideImageBytes {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner) || self.as_arc() == other.as_arc()
+    }
+}
 
-#[cfg(not(feature = "protocol-bbb"))]
 impl SlideImageBytes {
-    pub fn new(bytes: Vec<u8>) -> Self {
-        Self(std::sync::Arc::from(bytes))
+    pub fn new(bytes: impl Into<Arc<[u8]>>) -> Self {
+        Self {
+            inner: Arc::new(std::sync::RwLock::new(Some(bytes.into()))),
+        }
     }
 
-    pub fn as_arc(&self) -> Option<std::sync::Arc<[u8]>> {
-        Some(std::sync::Arc::clone(&self.0))
+    pub fn as_arc(&self) -> Option<Arc<[u8]>> {
+        self.inner.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|b| b.len()))
+            .unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut g) = self.inner.write() {
+            *g = None;
+        }
     }
 }
 
@@ -581,10 +610,10 @@ pub enum WebRtcMediaCommand {
 }
 
 /// Protocol-agnostic live WebRTC media channels bridging `conflux-media` pipelines to any
-/// WebRTC backend (BigBlueButton 3.0/4.0 LiveKit, standalone LiveKit Meet, etc.).
+/// WebRTC backend (BigBlueButton 3.0/4.0 LiveKit, standalone LiveKit Meet, CMS, Jitsi, MatrixRTC).
 pub struct ConferenceMediaBridge {
-    pub outbound_tx: tokio::sync::mpsc::Sender<conflux_media::webrtc::WebRtcOutboundSample>,
-    pub inbound_rx: tokio::sync::broadcast::Receiver<conflux_media::webrtc::WebRtcInboundSample>,
+    pub outbound_tx: tokio::sync::mpsc::Sender<conflux_rtc::webrtc::WebRtcOutboundSample>,
+    pub inbound_rx: tokio::sync::broadcast::Receiver<conflux_rtc::webrtc::WebRtcInboundSample>,
     pub speakers_rx: tokio::sync::broadcast::Receiver<Vec<(String, f32)>>,
     pub cmd_tx: tokio::sync::mpsc::Sender<WebRtcMediaCommand>,
     /// Shared flag set by WebRTC peers when the remote SFU requests a camera keyframe (RTCP PLI/FIR).
@@ -593,12 +622,12 @@ pub struct ConferenceMediaBridge {
     /// concurrent webcam and screen-share encoders never steal each other's PLI requests.
     pub screen_keyframe_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Shared adaptive outbound video quality controller driven by `str0m` BWE (TWCC / REMB).
-    pub quality: std::sync::Arc<conflux_media::AdaptiveVideoQuality>,
+    pub quality: std::sync::Arc<conflux_rtc::AdaptiveVideoQuality>,
     /// Optional dedicated adaptive quality controller for outbound screen share (e.g. BBB 3.0 SFU
     /// where webcam `cameraQualityThresholds` caps must NOT throttle concurrent screenshare).
-    pub screen_quality: Option<std::sync::Arc<conflux_media::AdaptiveVideoQuality>>,
+    pub screen_quality: Option<std::sync::Arc<conflux_rtc::AdaptiveVideoQuality>>,
     /// Live SDP-negotiated outbound video codec (`H.264` when GPU HW encode + server agree, else `VP8`/`VP9`).
-    pub negotiated_video_codec: tokio::sync::watch::Receiver<conflux_media::VideoCodec>,
+    pub negotiated_video_codec: tokio::sync::watch::Receiver<conflux_rtc::VideoCodec>,
     /// Live SDP-negotiated outbound simulcast send RIDs (e.g. `["q", "h", "f"]` on LiveKit / BBB 4.0; empty on single-stream backends).
     pub negotiated_simulcast_rids: tokio::sync::watch::Receiver<Vec<String>>,
     /// Lock-free bitmask of outbound simulcast layers currently requested by the SFU
@@ -613,7 +642,7 @@ pub struct ConferenceMediaBridge {
     pub screenshare_fps: u32,
     /// Optional active frame-level End-to-End Encryption (SFrame / AES-128-GCM) cryptor for
     /// LiveKit (BBB 4.0, Standalone LiveKit, MatrixRTC) and Jitsi Meet rooms.
-    pub e2ee: Option<conflux_media::SharedFrameCryptor>,
+    pub e2ee: Option<conflux_rtc::SharedFrameCryptor>,
 }
 
 impl std::fmt::Debug for ConferenceMediaBridge {
@@ -719,10 +748,9 @@ pub trait MeetingBackend: Send + Sync {
         }
     }
 
-    /// Exposes the underlying SfB `MeetingClient` for SRTP A/V & RDP media bridges when
-    /// running against Skype for Business Server 2019.
-    #[cfg(feature = "protocol-sfb")]
-    fn sfb_client(&self) -> Option<Arc<tokio::sync::RwLock<conflux_sfb::MeetingClient>>> {
+    /// Optional type-safe downcast hook reserved strictly for legacy native media bridges
+    /// (e.g. Skype for Business SRTP/VbSS/RDP until folded behind [`ConferenceMediaBridge`]).
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
 }

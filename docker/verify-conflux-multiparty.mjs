@@ -217,7 +217,7 @@ async function waitStatus(file, expected, ms = 40000) {
 }
 
 console.log("[SUITE] Pre-building live_bbb_multiparty test binary...");
-execFileSync("cargo", ["test", "-p", "conflux-core", "--test", "live_bbb_multiparty", "--no-run"], {
+execFileSync("cargo", ["test", "-p", "conflux-cli", "--test", "live_bbb_multiparty", "--no-run"], {
   cwd: REPO_ROOT, stdio: "inherit",
 });
 
@@ -236,7 +236,7 @@ try {
 
     try {
       execFileSync("cargo", [
-        "test", "-p", "conflux-core", "--test", "live_bbb_multiparty",
+        "test", "-p", "conflux-cli", "--test", "live_bbb_multiparty",
         "live_bbb_multiparty_toggle_matrix", "--", "--ignored", "--nocapture",
       ], {
         cwd: REPO_ROOT,
@@ -272,7 +272,7 @@ try {
     const spawnPeer = (pDir, name, role, pattern) => {
       const logFd = fs.openSync(path.join(pDir, "peer.log"), "w");
       const proc = spawn("cargo", [
-        "test", "-p", "conflux-core", "--test", "live_bbb_multiparty",
+        "test", "-p", "conflux-cli", "--test", "live_bbb_multiparty",
         "live_bbb_mp_browser_peer", "--", "--ignored", "--nocapture",
       ], {
         cwd: REPO_ROOT,

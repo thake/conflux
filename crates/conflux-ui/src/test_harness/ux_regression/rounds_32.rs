@@ -275,7 +275,7 @@ pub(super) async fn run_rounds_32(
             .await;
         let _ = ui_tx
             .send(UiMsg::Conference(ConferenceEvent::CapabilitiesChanged(
-                conflux_core::bbb_backend::bbb_capabilities(true),
+                conflux_bbb::backend::bbb_capabilities(true),
             )))
             .await;
         for i in 1..=10 {
@@ -542,25 +542,16 @@ pub(super) async fn run_rounds_32(
         tick().await;
 
         let profiles: &[(&str, conflux_core::Capabilities)] = &[
-            ("sfb", conflux_core::sfb_backend::sfb_capabilities()),
-            ("bbb_mod", conflux_core::bbb_backend::bbb_capabilities(true)),
-            (
-                "bbb_viewer",
-                conflux_core::bbb_backend::bbb_capabilities(false),
-            ),
-            ("cms_mod", conflux_core::cms_backend::cms_capabilities(true)),
+            ("sfb", conflux_sfb::backend::sfb_capabilities()),
+            ("bbb_mod", conflux_bbb::backend::bbb_capabilities(true)),
+            ("bbb_viewer", conflux_bbb::backend::bbb_capabilities(false)),
+            ("cms_mod", conflux_cms::backend::cms_capabilities(true)),
             (
                 "jitsi_mod",
-                conflux_core::jitsi_backend::jitsi_capabilities(true),
+                conflux_jitsi::backend::jitsi_capabilities(true),
             ),
-            (
-                "livekit",
-                conflux_core::livekit_backend::livekit_capabilities(),
-            ),
-            (
-                "matrix",
-                conflux_core::matrix_backend::matrix_capabilities(),
-            ),
+            ("livekit", conflux_livekit::backend::livekit_capabilities()),
+            ("matrix", conflux_matrix::backend::matrix_capabilities()),
         ];
         for (name, caps) in profiles {
             let _ = ui_tx
@@ -710,7 +701,7 @@ pub(super) async fn run_rounds_32(
             .await;
         let _ = ui_tx
             .send(UiMsg::Conference(ConferenceEvent::CapabilitiesChanged(
-                conflux_core::bbb_backend::bbb_capabilities(true),
+                conflux_bbb::backend::bbb_capabilities(true),
             )))
             .await;
         h.name_entry.set_text("Alex");

@@ -163,7 +163,7 @@ pub(crate) async fn abort_and_clear_session_slots(
     gen_ref: &AtomicU64,
     expected_gen: u64,
     in_br_slot: &AtomicBool,
-    sfb_media: &conflux_core::SfbMediaSession,
+    sfb_media: &conflux_sfb::SfbMediaSession,
     br_task_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     main_task_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     br_slot: &tokio::sync::Mutex<Option<Arc<dyn BreakoutController>>>,
@@ -258,7 +258,7 @@ pub(crate) fn validate_breakout_join_url(
         if !conflux_common::is_same_origin(main_origin, &parsed_origin) {
             return Err("Refused cross-origin breakout room URL".to_string());
         }
-        let detected = conflux_core::default_registry()
+        let detected = crate::registry::default_registry()
             .detect(join_url)
             .map(|p| p.protocol_id());
         if detected != Some(main_proto.as_str()) {
@@ -375,7 +375,7 @@ mod r18_tests {
     async fn r21_3_cleanup_session_on_exit_must_not_abort_newer_session_slots() {
         let session_gen = Arc::new(AtomicU64::new(1));
         let in_br = Arc::new(AtomicBool::new(false));
-        let sfb_media = Arc::new(conflux_core::SfbMediaSession::new());
+        let sfb_media = Arc::new(conflux_sfb::SfbMediaSession::new());
         let br_task = Arc::new(tokio::sync::Mutex::new(None));
         let main_task = Arc::new(tokio::sync::Mutex::new(None));
         let br_slot = Arc::new(tokio::sync::Mutex::new(None));

@@ -74,14 +74,21 @@ jobs:
       - name: Static Analysis — Clippy (workspace lints, warnings denied)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Verify protocol feature-flag isolation (conflux-core)
+      - name: Verify protocol crate & feature-flag isolation
         run: |
-          cargo check --locked -p conflux-core --all-targets --no-default-features --features protocol-sfb
-          cargo check --locked -p conflux-core --all-targets --no-default-features --features protocol-bbb
-          cargo check --locked -p conflux-core --all-targets --no-default-features --features protocol-livekit
-          cargo check --locked -p conflux-core --all-targets --no-default-features --features protocol-cms
-          cargo check --locked -p conflux-core --all-targets --no-default-features --features protocol-jitsi
-          cargo check --locked -p conflux-core --all-targets --no-default-features --features protocol-matrix
+          cargo check --locked -p conflux-core --all-targets
+          cargo check --locked -p conflux-sfb --all-targets
+          cargo check --locked -p conflux-bbb --all-targets
+          cargo check --locked -p conflux-livekit --all-targets
+          cargo check --locked -p conflux-cms --all-targets
+          cargo check --locked -p conflux-jitsi --all-targets
+          cargo check --locked -p conflux-matrix --all-targets
+          cargo check --locked -p conflux-cli --no-default-features --features protocol-sfb
+          cargo check --locked -p conflux-cli --no-default-features --features protocol-bbb
+          cargo check --locked -p conflux-cli --no-default-features --features protocol-livekit
+          cargo check --locked -p conflux-cli --no-default-features --features protocol-cms
+          cargo check --locked -p conflux-cli --no-default-features --features protocol-jitsi
+          cargo check --locked -p conflux-cli --no-default-features --features protocol-matrix
 
       - name: Run full workspace test suite (headless Xvfb + AT-SPI2 for GTK4)
         env:

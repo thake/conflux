@@ -15,7 +15,10 @@ mock-server = ["dep:axum", "dep:clap", "dep:tracing-subscriber", "conflux-liveki
 
 [dependencies]
 conflux-common = { workspace = true, features = ["ws-proxy"] }
+conflux-core.workspace = true
+conflux-rtc.workspace = true
 conflux-livekit.workspace = true
+async-trait = "0.1"
 tokio.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -37,6 +40,10 @@ base64 = "0.22"
 [dev-dependencies]
 axum = { workspace = true, features = ["ws"] }
 conflux-livekit = { path = "../conflux-livekit", features = ["mock-server"] }
+
+[[test]]
+name = "bbb_e2e"
+required-features = ["mock-server"]
 
 [lints]
 workspace = true

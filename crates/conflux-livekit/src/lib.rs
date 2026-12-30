@@ -17,11 +17,16 @@
 //!   track IDs (`cid`), and include JS SDK query parameters (`sdk=js`, `version=...`, `protocol=15`)
 //!   with Chrome browser headers from `conflux-common`.
 
+pub mod backend;
 pub mod client;
 pub mod error;
 #[cfg(any(test, feature = "mock-server"))]
 pub mod mock_server;
+pub mod session;
 pub mod url;
+
+pub use backend::{LiveKitBackend, LiveKitProvider, livekit_capabilities};
+pub use session::LiveKitSession;
 
 pub use client::{
     LiveKitClient, LiveKitDataMessage, LiveKitEvent, LiveKitIceServer, LiveKitJoinInfo,

@@ -17,6 +17,7 @@ use crate::prejoin_view::{
     normalize_meeting_url, refresh_recent_meetings_popover, refresh_rooms_list,
 };
 use crate::presentation::{clear_slide_pixbuf_cache, render_presentation_slide_texture};
+use crate::registry::default_registry;
 use crate::shortcuts::{
     ShortcutAction, assign_binding_resolving_conflicts, format_binding, matches_binding,
     matches_key_only,
@@ -34,17 +35,17 @@ use crate::ui_helpers::{
     DEPARTED_RECIPIENT_SENTINEL, attach_moderator_menu, dispatch_notification,
     format_compact_protocol_badge, format_participant_status_label, sync_chat_recipient_dropdown,
 };
-use conflux_core::{
-    ConferenceEvent, ConferenceState, CreateBreakoutRoomsRequest, SharerFrameSource,
-    activate_av_bridges, default_registry, renegotiate_av_video, run_appsharing_session,
-    start_av_negotiation,
-};
+use conflux_core::{ConferenceEvent, ConferenceState, CreateBreakoutRoomsRequest};
 use conflux_media::{
     AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor, NotificationSound,
     VideoPipeline, VideoSource, WebRtcAudioPlayer, WebRtcMicSender, WebRtcVideoDecoderTile,
     WebRtcVideoSender, play_sound_cue, play_test_chime, request_wayland_screencast,
 };
 use conflux_sfb::{AppSharingRole, MeetingEvent, MeetingState, NiceIceSession, SrtpKeyMaterial};
+use conflux_sfb::{
+    SharerFrameSource, activate_av_bridges, renegotiate_av_video, run_appsharing_session,
+    start_av_negotiation,
+};
 use conflux_sfb_media::{
     MultiStreamVideoReceiver, RdpFrame, RemoteVideoStream, ScreenCaptureSource, SrtpAudioTransport,
     SrtpEndpointConfig, SrtpVideoSender,

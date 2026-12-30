@@ -71,7 +71,7 @@ cmd_test() {
         SSL_CERT_FILE="$CERTS_DIR/ca.crt" \
         CONFLUX_LIVE_JITSI_URL="$url" \
         CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
-        cargo test -p conflux-core --test live_jitsi_av -- --ignored --nocapture
+        cargo test -p conflux-cli --test live_jitsi_av -- --ignored --nocapture
     )
     local ui_url="https://localhost:${JITSI_PORT}/${room}-ui"
     echo ""

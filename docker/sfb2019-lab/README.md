@@ -102,7 +102,7 @@ export SSL_CERT_FILE="$VM_DIR/sfb-lab-ca.crt"
 export CONFLUX_WIRETAP_SFB_URL="$(cat "$VM_DIR/meet-url.txt")"
 
 # Run the real-server SfB client integration test (join -> lobby bypass -> chat -> typing -> AVMCU SDP -> leave)
-cargo test -p conflux-core --test wiretap_audit wiretap_conflux_sfb_client -- --ignored --nocapture
+cargo test -p conflux-cli --test wiretap_audit wiretap_conflux_sfb_client -- --ignored --nocapture
 
 # Or launch the Conflux GTK4 desktop client directly against the local lab
 cargo run -p conflux-ui -- --url "$CONFLUX_WIRETAP_SFB_URL"

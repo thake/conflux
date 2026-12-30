@@ -285,8 +285,8 @@ fn headless_gtk4_ui_standalone_livekit_e2e() {
 #[test]
 #[ignore]
 fn headless_gtk4_ui_live_standalone_livekit_e2e() {
-    use conflux_core::livekit_backend::LiveKitBackend;
     use conflux_core::{MeetingBackend, WebRtcMediaCommand};
+    use conflux_livekit::backend::LiveKitBackend;
     use conflux_media::webrtc::SyntheticWebRtcProducer;
 
     let url_gtk = std::env::var("CONFLUX_LIVE_LK_URL_GTK").expect("set CONFLUX_LIVE_LK_URL_GTK");
