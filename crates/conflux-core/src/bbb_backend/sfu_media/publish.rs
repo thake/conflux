@@ -1,43 +1,9 @@
+pub(super) use super::publish_guard::SfuCtrlCtx;
 use super::publish_guard::{
     SfuAbortGuard, parse_sdp_video_bandwidth_bps, refresh_turn_servers,
     teardown_sfu_ctrl_gracefully,
 };
 use super::*;
-
-pub(super) struct SfuCtrlCtx {
-    pub(super) sfu_closed: Arc<std::sync::atomic::AtomicBool>,
-    pub(super) outbound_router_task: tokio::task::JoinHandle<()>,
-    pub(super) remote_cam_task: tokio::task::JoinHandle<()>,
-    pub(super) audio_sfu_opt: Option<BbbSfuClient>,
-    pub(super) audio_peer_opt: Option<WebRtcHandle>,
-    pub(super) audio_rx_task: Option<tokio::task::JoinHandle<()>>,
-    pub(super) audio_sfu_watch: Option<tokio::task::JoinHandle<()>>,
-    pub(super) shared_video_sfu_ctrl: SharedVideoSfuSlot,
-    pub(super) remote_cam_handles: RemoteCamMap,
-    pub(super) remote_screen_handle: RemoteScreenSlot,
-    pub(super) cmd_rx: mpsc::Receiver<WebRtcMediaCommand>,
-    pub(super) bbb_client: conflux_bbb::BbbClient,
-    pub(super) events_tx_sfu: broadcast::Sender<ConferenceEvent>,
-    pub(super) cmd_tx_self: mpsc::WeakSender<WebRtcMediaCommand>,
-    pub(super) audio_sfu_ws_dropped: Arc<std::sync::atomic::AtomicBool>,
-    pub(super) keyframe_for_sfu: Arc<std::sync::atomic::AtomicBool>,
-    pub(super) screen_keyframe_for_sfu: Arc<std::sync::atomic::AtomicBool>,
-    pub(super) quality_for_sfu: Arc<conflux_media::AdaptiveVideoQuality>,
-    pub(super) screen_quality_for_sfu: Arc<conflux_media::AdaptiveVideoQuality>,
-    pub(super) ws_sfu_url: String,
-    pub(super) token: String,
-    pub(super) cookie: Option<String>,
-    pub(super) bind_addr: SocketAddr,
-    pub(super) turn_servers_for_sfu: Vec<conflux_media::TurnServerConfig>,
-    pub(super) outbound_sinks_tx: tokio::sync::watch::Sender<SfuOutboundSinks>,
-    pub(super) inbound_tx: broadcast::Sender<conflux_media::webrtc::WebRtcInboundSample>,
-    pub(super) local_sharing_screen: Arc<std::sync::atomic::AtomicBool>,
-    pub(super) local_sharing_tx: tokio::sync::watch::Sender<LocalShareSignal>,
-    pub(super) session_cam_stream_name: String,
-    pub(super) self_uid: String,
-    pub(super) viewport_bus: Option<ViewportVisibilityBus>,
-    pub(super) codec_tx: tokio::sync::watch::Sender<conflux_media::VideoCodec>,
-}
 
 pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()> {
     let SfuCtrlCtx {
@@ -94,6 +60,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
         let mut want_cam = false;
         let mut want_screen = false;
         let cam_sfu_interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cam_started_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_interrupted_screen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut audio_ice_disc_since: Option<std::time::Instant> = None;
         let mut cam_ice_disc_since: Option<std::time::Instant> = None;
@@ -206,19 +173,27 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                             .active_cam_sfu
                             .as_ref()
                             .is_some_and(|(_, sfu, _)| sfu.is_closed());
-                    let cam_dead = cam_ws_or_srv_dead
-                        || guard.active_cam_sfu.as_ref().is_some_and(|(_, _, h)| {
-                            matches!(
-                                crate::resilience::evaluate_webrtc_health(
-                                    h,
-                                    &mut cam_ice_disc_since,
-                                    std::time::Duration::from_secs(4),
-                                    std::time::Duration::from_secs(10),
-                                ),
-                                crate::resilience::MediaHealthDecision::NeedRebuild { .. }
-                            )
-                        });
-                    if (cam_dead || (want_cam && guard.active_cam_sfu.is_none()))
+                    if cam_started_ok.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        cam_backoff.record_success();
+                    }
+                    if !want_cam {
+                        cam_sfu_interrupted.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    let cam_dead = want_cam
+                        && (cam_ws_or_srv_dead
+                            || guard.active_cam_sfu.as_ref().is_some_and(|(_, _, h)| {
+                                matches!(
+                                    crate::resilience::evaluate_webrtc_health(
+                                        h,
+                                        &mut cam_ice_disc_since,
+                                        std::time::Duration::from_secs(4),
+                                        std::time::Duration::from_secs(10),
+                                    ),
+                                    crate::resilience::MediaHealthDecision::NeedRebuild { .. }
+                                )
+                            }));
+                    if want_cam
+                        && (cam_dead || guard.active_cam_sfu.is_none())
                         && cam_backoff.is_ready()
                     {
                         if cam_dead {
@@ -254,9 +229,12 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                             });
                         }
                     }
-                    let ss_dead = guard.active_screen_sfu.as_ref().is_some_and(|(sfu, h)| {
-                        sfu.is_closed()
-                            || matches!(
+                    // `SfuEvent::Disconnected` on screenshare is handled as a clean stop by
+                    // `screen_watch_task` (which signals `active: false` + `ScreenShareStopped`),
+                    // so the watchdog only rebuilds ICE-disconnected sessions while `want_screen`.
+                    let ss_dead = want_screen
+                        && guard.active_screen_sfu.as_ref().is_some_and(|(_, h)| {
+                            matches!(
                                 crate::resilience::evaluate_webrtc_health(
                                     h,
                                     &mut screen_ice_disc_since,
@@ -265,8 +243,9 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                 ),
                                 crate::resilience::MediaHealthDecision::NeedRebuild { .. }
                             )
-                    });
-                    if (ss_dead || (want_screen && guard.active_screen_sfu.is_none()))
+                        });
+                    if want_screen
+                        && (ss_dead || guard.active_screen_sfu.is_none())
                         && screen_backoff.is_ready()
                     {
                         if ss_dead {
@@ -381,7 +360,6 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                                             false,
                                                             std::sync::atomic::Ordering::Release,
                                                         );
-                                                        cam_backoff.record_success();
                                                         let _ = events_tx_sfu.send(
                                                             ConferenceEvent::StateChanged(
                                                                 ConferenceState::Connected,
@@ -394,6 +372,8 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                                         let stream_ann = cam_stream_name.clone();
                                                         let cam_int_flag =
                                                             Arc::clone(&cam_sfu_interrupted);
+                                                        let cam_ok_flag =
+                                                            Arc::clone(&cam_started_ok);
                                                         if let Some(prev) =
                                                             guard.cam_announce_task.take()
                                                         {
@@ -428,7 +408,10 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                                                                 {
                                                                                     return PlayStartOutcome::Started;
                                                                                 }
-                                                                                SfuEvent::Error { code, reason } => {
+                                                                                SfuEvent::Error { camera_id, code, reason }
+                                                                                    if camera_id.is_none()
+                                                                                        || camera_id.as_deref() == Some(stream_ann.as_str()) =>
+                                                                                {
                                                                                     warn!(code, %reason, "BBB 3.0 SFU camera error while waiting for playStart");
                                                                                     return PlayStartOutcome::Rejected;
                                                                                 }
@@ -472,6 +455,10 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                                                     );
                                                                     return;
                                                                 }
+                                                                cam_ok_flag.store(
+                                                                    true,
+                                                                    std::sync::atomic::Ordering::Release,
+                                                                );
                                                                 info!(
                                                                     %stream_ann,
                                                                     got_play_start = outcome == PlayStartOutcome::Started,
@@ -526,7 +513,10 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                                                                     );
                                                                                     break;
                                                                                 }
-                                                                                Ok(SfuEvent::Error { code, reason }) => {
+                                                                                Ok(SfuEvent::Error { camera_id, code, reason })
+                                                                                    if camera_id.is_none()
+                                                                                        || camera_id.as_deref() == Some(stream_ann.as_str()) =>
+                                                                                {
                                                                                     warn!(code, %reason, %stream_ann, "BBB 3.0 SFU camera runtime error");
                                                                                 }
                                                                                 Ok(SfuEvent::Disconnected { reason }) => {
@@ -608,20 +598,26 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                             }
                             None => warn!("BBB 3.0 SFU camera WS connect failed"),
                         }
-                    } else if !active
-                        && let Some((active_cam_name, cam_sfu, handle)) =
-                            guard.active_cam_sfu.take()
-                    {
+                    } else if !active {
+                        cam_sfu_interrupted.store(false, std::sync::atomic::Ordering::Release);
+                        cam_ice_disc_since = None;
                         if let Some(h) = guard.cam_announce_task.take() {
                             h.abort();
                         }
-                        outbound_sinks_tx.send_modify(|s| s.cam = None);
-                        cam_ice_disc_since = None;
-                        handle.stop_graceful().await;
-                        let _ = cam_sfu
-                            .stop_media(SfuMediaType::Video, SfuRole::Share, Some(&active_cam_name))
-                            .await;
-                        let _ = bbb_client.camera_broadcast_stop(&active_cam_name).await;
+                        if let Some((active_cam_name, cam_sfu, handle)) =
+                            guard.active_cam_sfu.take()
+                        {
+                            outbound_sinks_tx.send_modify(|s| s.cam = None);
+                            handle.stop_graceful().await;
+                            let _ = cam_sfu
+                                .stop_media(
+                                    SfuMediaType::Video,
+                                    SfuRole::Share,
+                                    Some(&active_cam_name),
+                                )
+                                .await;
+                            let _ = bbb_client.camera_broadcast_stop(&active_cam_name).await;
+                        }
                     }
                 }
                 WebRtcMediaCommand::SetScreenShareActive {
@@ -820,7 +816,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                                                         );
                                                                         break;
                                                                     }
-                                                                    Ok(SfuEvent::Error { code, reason }) => {
+                                                                    Ok(SfuEvent::Error { code, reason, .. }) => {
                                                                         warn!(code, %reason, "BBB 3.0 SFU outbound screen share error");
                                                                     }
                                                                     Err(broadcast::error::RecvError::Lagged(skipped)) => {

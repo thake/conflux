@@ -5,6 +5,7 @@
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_video::VideoFrameExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -222,7 +223,6 @@ pub fn load_background_video_thumbnail_rgba(
     let buf = sample
         .buffer()
         .ok_or_else(|| "Missing decoded video buffer".to_string())?;
-    use gstreamer_video::VideoFrameExt;
     let vframe = gstreamer_video::VideoFrameRef::from_buffer_ref_readable(buf, &vinfo)
         .map_err(|_| "Cannot map decoded video frame".to_string())?;
     let stride = vframe.plane_stride()[0];
@@ -279,6 +279,7 @@ impl VideoBackgroundPlayer {
         }
         let _ = crate::init();
         let pipeline = gst::Pipeline::with_name("conflux-bg-video-loop");
+        let start_guard = crate::pipeline::PipelineStartGuard::new_null_on_drop(&pipeline);
         let src = gst::ElementFactory::make("filesrc")
             .property("location", path.to_string_lossy().as_ref())
             .build()
@@ -348,19 +349,36 @@ impl VideoBackgroundPlayer {
         });
 
         let expected_bytes = width * height * 4;
+        let row_bytes = width * 4;
         let latest_frame = Arc::new(Mutex::new(Vec::<u8>::new()));
         let frame_cb = Arc::clone(&latest_frame);
         sink.set_callbacks(
             gstreamer_app::AppSinkCallbacks::builder()
                 .new_sample(move |appsink| {
                     let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    let caps = sample.caps().ok_or(gst::FlowError::Error)?;
+                    let info = gstreamer_video::VideoInfo::from_caps(caps)
+                        .map_err(|_| gst::FlowError::Error)?;
                     let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
-                    let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
-                    if map.len() >= expected_bytes
+                    let vframe =
+                        gstreamer_video::VideoFrameRef::from_buffer_ref_readable(buf, &info)
+                            .map_err(|_| gst::FlowError::Error)?;
+                    let stride = vframe.plane_stride()[0] as usize;
+                    let src_data = vframe.plane_data(0).map_err(|_| gst::FlowError::Error)?;
+                    if stride >= row_bytes
+                        && src_data.len() >= (height.saturating_sub(1)) * stride + row_bytes
                         && let Ok(mut g) = frame_cb.lock()
                     {
                         g.resize(expected_bytes, 255);
-                        g.copy_from_slice(&map.as_slice()[..expected_bytes]);
+                        if stride == row_bytes {
+                            g.copy_from_slice(&src_data[..expected_bytes]);
+                        } else {
+                            for y in 0..height {
+                                let s = y * stride;
+                                let d = y * row_bytes;
+                                g[d..d + row_bytes].copy_from_slice(&src_data[s..s + row_bytes]);
+                            }
+                        }
                     }
                     Ok(gst::FlowSuccess::Ok)
                 })
@@ -370,6 +388,7 @@ impl VideoBackgroundPlayer {
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| format!("Failed to play background video: {e}"))?;
+        start_guard.disarm();
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_t = Arc::clone(&stop_flag);

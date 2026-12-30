@@ -335,7 +335,7 @@ pub fn build_ui(
         let tx_dev = ctx.ui_tx.clone();
         *ctx.device_hotplug_watcher.borrow_mut() =
             Some(conflux_media::DeviceHotplugWatcher::start(move |snap| {
-                let _ = tx_dev.send_blocking(UiMsg::DevicesChanged(snap));
+                let _ = tx_dev.try_send(UiMsg::DevicesChanged(snap));
             }));
     }
 
@@ -446,7 +446,10 @@ pub fn build_ui(
                     | UiMsg::MediaScoped { .. }
                     | UiMsg::BreakoutScoped { .. } => {}
                     UiMsg::Quit => {
-                        ctx.device_hotplug_watcher.borrow_mut().take();
+                        ctx.ui_tx.close();
+                        if let Some(watcher) = ctx.device_hotplug_watcher.borrow_mut().take() {
+                            ctx.rt.spawn_blocking(move || drop(watcher));
+                        }
                         ctx.teardown_media();
                         let pw = ctx.media.borrow_mut().presenter_window.take();
                         if let Some(pw) = pw {

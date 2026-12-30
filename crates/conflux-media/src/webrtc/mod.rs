@@ -538,6 +538,7 @@ pub struct WebRtcPeer {
     negotiated_codec_tx: tokio::sync::watch::Sender<VideoCodec>,
     negotiated_simulcast_tx: tokio::sync::watch::Sender<Vec<String>>,
     e2ee: Option<crate::e2ee::SharedFrameCryptor>,
+    allow_non_sha256_dtls_fallback: bool,
 }
 
 enum WebRtcControl {

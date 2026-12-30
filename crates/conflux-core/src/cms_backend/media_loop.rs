@@ -370,8 +370,7 @@ pub(super) fn spawn_cms_media_control_loop(
                                 }
                                 Err(e) => {
                                     warn!(error = %e, active, "CMS set_media_direction failed; rebuilding peer");
-                                    sharing_active = active;
-                                    let _ = rebuild_cms_media(
+                                    let ok = rebuild_cms_media(
                                         "CMS screen share direction reset",
                                         &client_for_ctrl,
                                         &peer_for_ctrl,
@@ -382,11 +381,41 @@ pub(super) fn spawn_cms_media_control_loop(
                                         &skf_for_ctrl,
                                         &quality_for_ctrl,
                                         &events_tx_for_ctrl,
-                                        sharing_active,
+                                        active,
                                         audio_muted,
                                         video_muted,
                                     )
                                     .await;
+                                    if ok {
+                                        sharing_active = active;
+                                    } else if active {
+                                        sharing_active = false;
+                                        let _ = events_tx_for_ctrl.send(
+                                            ConferenceEvent::ScreenShareFailed {
+                                                reason: format!(
+                                                    "CMS screen share direction update failed: {e}"
+                                                ),
+                                            },
+                                        );
+                                        let _ = rebuild_cms_media(
+                                            "CMS fallback main-only after direction failure",
+                                            &client_for_ctrl,
+                                            &peer_for_ctrl,
+                                            &sink_for_ctrl,
+                                            &codec_tx_for_ctrl,
+                                            &inbound_tx_for_ctrl,
+                                            &kf_for_ctrl,
+                                            &skf_for_ctrl,
+                                            &quality_for_ctrl,
+                                            &events_tx_for_ctrl,
+                                            false,
+                                            audio_muted,
+                                            video_muted,
+                                        )
+                                        .await;
+                                    } else {
+                                        sharing_active = false;
+                                    }
                                 }
                             }
                         }
@@ -708,6 +737,7 @@ pub(super) fn spawn_cms_media_control_loop(
                 }
             }
         }
+        media_active_ctrl.store(false, std::sync::atomic::Ordering::Relaxed);
         pump_for_ctrl.swap_sink(None);
         if let Some(p) = peer_for_ctrl.lock().await.take() {
             p.stop();

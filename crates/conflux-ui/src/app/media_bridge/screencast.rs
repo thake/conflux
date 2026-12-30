@@ -196,7 +196,7 @@ pub(super) fn handle_screencast_ready(
             .ok()
             .is_some_and(|g| g.is_some())
     {
-        drop(sc);
+        rt_for_media.spawn_blocking(move || drop(sc));
         let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
         reaction_gen_for_loop.set(toast_gen);
         reaction_toast_for_loop.set_text("Screen sharing unavailable — media is not connected");

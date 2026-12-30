@@ -369,10 +369,13 @@ impl MeetingBackend for JitsiBackend {
                         .await;
                     }
                     JitsiEvent::JingleTerminated { .. } => {
+                        let _reoffer_guard = reoffer_lock_jingle.lock().await;
                         let _ = media_ctx.sink_tx.send(None);
                         *media_ctx.colibri_tx.lock().await = None;
                         let _ = media_ctx.colibri_task.lock().await.take();
                         let _ = media_ctx.active_peer.lock().await.take();
+                        *base_offer.lock().await = None;
+                        *local_screen_slot.lock().await = None;
                         {
                             let mut tracks = remote_tracks.lock().await;
                             for t in tracks.drain(..) {

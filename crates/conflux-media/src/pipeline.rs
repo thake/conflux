@@ -18,7 +18,57 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
-pub(crate) type StreamEndedCallbackSlot = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+pub(crate) enum StreamEndedState {
+    Empty,
+    Armed(Box<dyn FnOnce() + Send>),
+    AlreadyEnded,
+}
+
+pub(crate) type StreamEndedCallbackSlot = Arc<Mutex<StreamEndedState>>;
+
+pub(crate) fn new_stream_ended_slot() -> StreamEndedCallbackSlot {
+    Arc::new(Mutex::new(StreamEndedState::Empty))
+}
+
+/// Registers a one-shot external-stop callback. If the bus already observed stream termination
+/// before registration completed, invokes `cb()` immediately (outside the slot lock).
+pub(crate) fn register_stream_ended_callback<F: FnOnce() + Send + 'static>(
+    slot: &StreamEndedCallbackSlot,
+    cb: F,
+) {
+    let fire_now = {
+        let Ok(mut g) = slot.lock() else { return };
+        match *g {
+            StreamEndedState::AlreadyEnded => Some(cb),
+            _ => {
+                *g = StreamEndedState::Armed(Box::new(cb));
+                None
+            }
+        }
+    };
+    if let Some(cb) = fire_now {
+        cb();
+    }
+}
+
+pub(crate) fn clear_stream_ended_callback(slot: &StreamEndedCallbackSlot) {
+    if let Ok(mut g) = slot.lock() {
+        *g = StreamEndedState::Empty;
+    }
+}
+
+fn fire_stream_ended_callback(slot: &StreamEndedCallbackSlot) {
+    let cb = {
+        let Ok(mut g) = slot.lock() else { return };
+        match std::mem::replace(&mut *g, StreamEndedState::AlreadyEnded) {
+            StreamEndedState::Armed(cb) => Some(cb),
+            StreamEndedState::Empty | StreamEndedState::AlreadyEnded => None,
+        }
+    };
+    if let Some(cb) = cb {
+        cb();
+    }
+}
 
 /// Configures a live `appsrc` with bounded downstream-leaky backpressure so a stalled downstream
 /// decoder or sink drops stale buffers instead of growing memory without bound.
@@ -153,11 +203,7 @@ fn install_bus_drain_handler_inner(
                         pipeline = label,
                         "Screen share stream reached EOS (stopped externally)"
                     );
-                    if let Ok(mut g) = slot.lock()
-                        && let Some(cb) = g.take()
-                    {
-                        cb();
-                    }
+                    fire_stream_ended_callback(slot);
                 }
             }
             gst::MessageView::Error(e) => {
@@ -178,11 +224,7 @@ fn install_bus_drain_handler_inner(
                         error = %e.error(),
                         "Screen share stopped externally by desktop shell"
                     );
-                    if let Ok(mut g) = slot.lock()
-                        && let Some(cb) = g.take()
-                    {
-                        cb();
-                    }
+                    fire_stream_ended_callback(slot);
                     return gst::BusSyncReply::Drop;
                 }
                 tracing::error!(
@@ -230,9 +272,10 @@ mod tests {
 
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_cb = Arc::clone(&calls);
-        let slot: StreamEndedCallbackSlot = Arc::new(Mutex::new(Some(Box::new(move || {
+        let slot = new_stream_ended_slot();
+        register_stream_ended_callback(&slot, move || {
             calls_cb.fetch_add(1, Ordering::Relaxed);
-        }))));
+        });
 
         let guard =
             PipelineStartGuard::new_with_stream_end(&pipeline, "test-screen-tx", slot, true);
@@ -265,5 +308,17 @@ mod tests {
         // Subsequent EOS must not double-fire the oneshot callback.
         let _ = bus.post(gst::message::Eos::builder().src(&fake_pw).build());
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn stream_ended_fires_immediately_when_registered_after_eos() {
+        let slot = new_stream_ended_slot();
+        fire_stream_ended_callback(&slot);
+        let fired = Arc::new(AtomicUsize::new(0));
+        let fired_cb = Arc::clone(&fired);
+        register_stream_ended_callback(&slot, move || {
+            fired_cb.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(fired.load(Ordering::Relaxed), 1);
     }
 }

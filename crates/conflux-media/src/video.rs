@@ -61,6 +61,7 @@ impl VideoPipeline {
 
         let sink = gst::ElementFactory::make("gtk4paintablesink")
             .name("gtk4-video-sink")
+            .property("sync", false)
             .property("enable-last-sample", false)
             .build()
             .map_err(|_| {

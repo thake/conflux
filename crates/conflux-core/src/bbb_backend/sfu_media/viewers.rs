@@ -166,6 +166,8 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
         let mut health_tick = tokio::time::interval(std::time::Duration::from_millis(2500));
         health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         health_tick.tick().await;
+        let mut cam_retry_backoff = crate::resilience::ReconnectBackoff::new(2, 16);
+        let mut screen_retry_backoff = crate::resilience::ReconnectBackoff::new(2, 16);
 
         loop {
             let mut reconcile_cameras = false;
@@ -206,23 +208,61 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                             m.values()
                                 .any(|(sfu, peer, _)| sfu.is_closed() || peer.is_ice_disconnected())
                         });
-                        if any_dead_cam {
-                            reconcile_cameras = true;
-                        }
-                        let dead_screen = remote_screen_bg.lock().is_ok_and(|g| {
-                            g.as_ref().is_some_and(|(sfu, peer, _)| {
-                                sfu.is_closed() || peer.is_ice_disconnected()
+                        let any_missing_wanted_cam = shared_wanted_ids.lock().is_ok_and(|wanted| {
+                            let subs = remote_cams_bg.lock().ok();
+                            let conns = connecting_cams.lock().ok();
+                            let stops = stopping_cams.lock().ok();
+                            wanted.iter().any(|sid| {
+                                !subs.as_ref().is_some_and(|m| m.contains_key(sid))
+                                    && !conns.as_ref().is_some_and(|c| c.contains(sid))
+                                    && !stops.as_ref().is_some_and(|s| s.contains_key(sid))
                             })
                         });
-                        if dead_screen
-                            && !local_sharing_view.load(Ordering::Acquire)
-                            && want_remote_screen.load(Ordering::Acquire)
-                        {
+                        if any_dead_cam {
+                            cam_retry_backoff.record_success();
+                            reconcile_cameras = true;
+                        } else if any_missing_wanted_cam {
+                            if cam_retry_backoff.is_ready() {
+                                cam_retry_backoff.record_failure();
+                                reconcile_cameras = true;
+                            }
+                        } else {
+                            cam_retry_backoff.record_success();
+                        }
+                        let (has_active_screen, dead_screen) = remote_screen_bg
+                            .lock()
+                            .map(|g| match g.as_ref() {
+                                Some((sfu, peer, _)) => {
+                                    (true, sfu.is_closed() || peer.is_ice_disconnected())
+                                }
+                                None => (false, false),
+                            })
+                            .unwrap_or((false, false));
+                        let want_screen_now = !local_sharing_view.load(Ordering::Acquire)
+                            && want_remote_screen.load(Ordering::Acquire);
+                        let missing_screen = want_screen_now
+                            && !has_active_screen
+                            && !screen_connect_slot.is_inflight();
+                        if dead_screen && want_screen_now {
+                            screen_retry_backoff.record_success();
                             Some(BbbEvent::ScreenShareStarted {
                                 presenter_id: "presenter".into(),
                                 presenter_name: "Presenter".into(),
                             })
+                        } else if missing_screen {
+                            if screen_retry_backoff.is_ready() {
+                                screen_retry_backoff.record_failure();
+                                Some(BbbEvent::ScreenShareStarted {
+                                    presenter_id: "presenter".into(),
+                                    presenter_name: "Presenter".into(),
+                                })
+                            } else {
+                                None
+                            }
                         } else {
+                            if has_active_screen || !want_screen_now {
+                                screen_retry_backoff.record_success();
+                            }
                             None
                         }
                     }

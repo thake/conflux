@@ -601,11 +601,18 @@ impl MeetingBackend for MatrixBackend {
             .publish_audio_and_video("", cam_w as u32, cam_h as u32, bind_addr)
             .await?;
 
+        let self_user_id = self.client.user_id().await;
+        let local_sid = session.join_info.local_sid.clone();
+        let local_identity = session.join_info.local_identity.clone();
+
         struct MatrixLiveKitHooks {
             client: MatrixClient,
             session_slot: Arc<Mutex<Option<Arc<LiveKitSession>>>>,
             lk_media_state: MatrixLkMediaMap,
             lk_sid_to_user: MatrixLkSidMap,
+            local_sid: String,
+            local_identity: String,
+            self_user_id: String,
         }
         #[async_trait]
         impl crate::livekit_session::bridge::LiveKitBridgeHooks for MatrixLiveKitHooks {
@@ -627,8 +634,15 @@ impl MeetingBackend for MatrixBackend {
                 p: &conflux_livekit::LiveKitParticipant,
                 events_tx: &broadcast::Sender<ConferenceEvent>,
             ) {
+                if (!self.local_sid.is_empty() && p.sid == self.local_sid)
+                    || (!self.local_identity.is_empty() && p.identity == self.local_identity)
+                {
+                    return;
+                }
                 let user_id = normalize_matrix_speaker_key(&p.identity);
-                if user_id.is_empty() {
+                if user_id.is_empty()
+                    || (!self.self_user_id.is_empty() && user_id == self.self_user_id)
+                {
                     return;
                 }
                 let (audio_muted, video_active, screen_sharing) = extract_lk_media_state(p);
@@ -667,6 +681,9 @@ impl MeetingBackend for MatrixBackend {
                 sid: &str,
                 events_tx: &broadcast::Sender<ConferenceEvent>,
             ) {
+                if !self.local_sid.is_empty() && sid == self.local_sid {
+                    return;
+                }
                 let removed_uid = self.lk_sid_to_user.lock().ok().and_then(|mut sids| {
                     let uid = sids.remove(sid)?;
                     let still_present = sids.values().any(|u| u == &uid);
@@ -716,6 +733,9 @@ impl MeetingBackend for MatrixBackend {
                     session_slot: Arc::clone(&self.session),
                     lk_media_state: Arc::clone(&self.lk_media_state),
                     lk_sid_to_user: Arc::clone(&self.lk_sid_to_user),
+                    local_sid,
+                    local_identity,
+                    self_user_id,
                 },
             },
         )

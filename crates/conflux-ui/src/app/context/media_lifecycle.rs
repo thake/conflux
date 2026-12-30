@@ -8,7 +8,8 @@ impl AppContext {
     /// presenter companion, and screen-sleep inhibition.
     pub(crate) fn teardown_media(&self) {
         let (popout_to_close, pw_to_hide, should_restore_main, was_auto_fs) = {
-            self.webrtc_start_gen.fetch_add(1, Ordering::SeqCst);
+            let expected_sgen = self.session_gen.load(Ordering::SeqCst);
+            let expected_wgen = self.webrtc_start_gen.fetch_add(1, Ordering::SeqCst) + 1;
             self.screencast_gen.fetch_add(1, Ordering::SeqCst);
             self.portal_session_gen.fetch_add(1, Ordering::SeqCst);
             self.vbss_gen.fetch_add(1, Ordering::SeqCst);
@@ -34,30 +35,47 @@ impl AppContext {
                 h.abort();
             }
             {
+                let sgen_ref = Arc::clone(&self.session_gen);
+                let wgen_ref = Arc::clone(&self.webrtc_start_gen);
                 let vsr_slot = Arc::clone(&self.vsr_task);
                 let nice_slot = Arc::clone(&self.nice_ice);
                 let offer_slot = Arc::clone(&self.app_sharing_offer);
                 self.rt.spawn(async move {
-                    if let Some(h) = vsr_slot.lock().await.take() {
-                        h.abort();
+                    let still_owner = || {
+                        sgen_ref.load(Ordering::SeqCst) == expected_sgen
+                            && wgen_ref.load(Ordering::SeqCst) == expected_wgen
+                    };
+                    {
+                        let mut g = vsr_slot.lock().await;
+                        if !still_owner() {
+                            return;
+                        }
+                        if let Some(h) = g.take() {
+                            h.abort();
+                        }
                     }
-                    let taken_nice = nice_slot.lock().await.take();
+                    let taken_nice = {
+                        let mut g = nice_slot.lock().await;
+                        if !still_owner() {
+                            return;
+                        }
+                        g.take()
+                    };
                     if let Some(nice) = taken_nice {
                         let _ = tokio::task::spawn_blocking(move || drop(nice)).await;
                     }
-                    *offer_slot.lock().await = None;
+                    {
+                        let mut g = offer_slot.lock().await;
+                        if still_owner() {
+                            *g = None;
+                        }
+                    }
                 });
             }
             let mut m = self.media.borrow_mut();
             m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
             m.auto_unfullscreen_placement_gen = None;
             m.release_call_inhibit(&self.app);
-            m.audio = None;
-            m.mic_monitor = None;
-            m.settings_test_video = None;
-            m.srtp_audio = None;
-            m.srtp_video_tx = None;
-            m.srtp_video_rx = None;
             m.video_tx_port = None;
             m.audio_endpoint = None;
             m.local_audio_ssrc = None;
@@ -76,8 +94,6 @@ impl AppContext {
             m.raised_hands.clear();
             m.muted_participants.clear();
             m.active_reactions.clear();
-            m.video = None;
-            m.prejoin_video = None;
             m.stop_screenshare_pipelines_async(&self.rt);
             m.rdp_active = false;
             m.stage_is_whiteboard = false;
@@ -110,15 +126,13 @@ impl AppContext {
             m.webrtc_sfu_subscribed_mask = None;
             m.webrtc_e2ee = None;
             m.srtp_video_quality = None;
-            m.webrtc_mic = None;
-            m.webrtc_video_tx = None;
             m.recent_speakers.clear();
             let should_restore = m.take_restore_main_window();
             m.webrtc_simulcast_rids.clear();
             m.webrtc_video_codec = conflux_media::VideoCodec::Vp8;
             m.webrtc_aec_clock = None;
             m.webrtc_screen_audio_mode = conflux_core::ScreenAudioMode::DedicatedTrack;
-            m.stop_screen_audio();
+            m.drain_media_pipelines_async(&self.rt);
             m.webrtc_speaker_dev_tx = None;
             m.webrtc_speaker_muted.store(false, Ordering::Relaxed);
             m.webrtc_audio_rx_packets.store(0, Ordering::Relaxed);
@@ -435,6 +449,12 @@ impl AppContext {
                             .upgrade()
                             .is_some_and(|m| m.borrow().share_placement_gen == placement_gen);
                         if !still_valid {
+                            let hidden_for_minimal = media_w
+                                .upgrade()
+                                .is_some_and(|m| m.borrow().main_window_hidden_for_share);
+                            if !hidden_for_minimal {
+                                win.set_visible(true);
+                            }
                             drop(hold);
                             return;
                         }

@@ -1,5 +1,40 @@
 use super::*;
 
+pub(super) struct SfuCtrlCtx {
+    pub(super) sfu_closed: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) outbound_router_task: tokio::task::JoinHandle<()>,
+    pub(super) remote_cam_task: tokio::task::JoinHandle<()>,
+    pub(super) audio_sfu_opt: Option<BbbSfuClient>,
+    pub(super) audio_peer_opt: Option<WebRtcHandle>,
+    pub(super) audio_rx_task: Option<tokio::task::JoinHandle<()>>,
+    pub(super) audio_sfu_watch: Option<tokio::task::JoinHandle<()>>,
+    pub(super) shared_video_sfu_ctrl: SharedVideoSfuSlot,
+    pub(super) remote_cam_handles: RemoteCamMap,
+    pub(super) remote_screen_handle: RemoteScreenSlot,
+    pub(super) cmd_rx: mpsc::Receiver<WebRtcMediaCommand>,
+    pub(super) bbb_client: conflux_bbb::BbbClient,
+    pub(super) events_tx_sfu: broadcast::Sender<ConferenceEvent>,
+    pub(super) cmd_tx_self: mpsc::WeakSender<WebRtcMediaCommand>,
+    pub(super) audio_sfu_ws_dropped: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) keyframe_for_sfu: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) screen_keyframe_for_sfu: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) quality_for_sfu: Arc<conflux_media::AdaptiveVideoQuality>,
+    pub(super) screen_quality_for_sfu: Arc<conflux_media::AdaptiveVideoQuality>,
+    pub(super) ws_sfu_url: String,
+    pub(super) token: String,
+    pub(super) cookie: Option<String>,
+    pub(super) bind_addr: SocketAddr,
+    pub(super) turn_servers_for_sfu: Vec<conflux_media::TurnServerConfig>,
+    pub(super) outbound_sinks_tx: tokio::sync::watch::Sender<SfuOutboundSinks>,
+    pub(super) inbound_tx: broadcast::Sender<conflux_media::webrtc::WebRtcInboundSample>,
+    pub(super) local_sharing_screen: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) local_sharing_tx: tokio::sync::watch::Sender<LocalShareSignal>,
+    pub(super) session_cam_stream_name: String,
+    pub(super) self_uid: String,
+    pub(super) viewport_bus: Option<ViewportVisibilityBus>,
+    pub(super) codec_tx: tokio::sync::watch::Sender<conflux_media::VideoCodec>,
+}
+
 /// Parses the video bandwidth ceiling in bits/sec from an SDP answer (`b=TIAS:<bps>` or
 /// `b=AS:<kbps>` inside the `m=video` media section, falling back to session-level lines).
 /// Used to enforce server-advertised BBB 3.0 SFU screenshare caps on `screen_quality`.

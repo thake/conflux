@@ -84,6 +84,7 @@ pub enum SfuEvent {
         reason: String,
     },
     Error {
+        camera_id: Option<String>,
         code: i64,
         reason: String,
     },
@@ -335,7 +336,11 @@ impl BbbSfuClient {
                                             if let Some(entry) = matched {
                                                 let _ = entry.tx.send(Err(BbbError::WebSocket(format!("SFU error {code}: {reason}"))));
                                             }
-                                            let _ = events_bg.send(SfuEvent::Error { code, reason });
+                                            let _ = events_bg.send(SfuEvent::Error {
+                                                camera_id: msg_cid.map(str::to_string),
+                                                code,
+                                                reason,
+                                            });
                                         }
                                         "pong" => { debug!("bbb-webrtc-sfu pong"); }
                                         other => { debug!(id = other, raw = %txt, "bbb-webrtc-sfu unhandled message"); }

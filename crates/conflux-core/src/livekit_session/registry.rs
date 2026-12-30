@@ -114,10 +114,14 @@ impl LiveKitTrackRegistry {
         &mut self,
         p: &LiveKitParticipant,
         local_sid: &str,
+        local_identity: &str,
         mode: LiveKitSubscribeMode,
     ) -> ParticipantUpdateOutcome {
         let mut out = ParticipantUpdateOutcome::default();
-        let is_remote = p.sid != local_sid;
+        // Match BOTH `local_sid` AND `local_identity` so a `full_rejoin` that assigns a new
+        // server-side `local_sid` never causes Selective mode to self-subscribe to our own tracks.
+        let is_remote = (local_sid.is_empty() || p.sid != local_sid)
+            && (local_identity.is_empty() || p.identity != local_identity);
         let mut current_video_sids = HashSet::new();
         let mut current_audio_sids = HashSet::new();
         let display_lbl = effective_participant_label(&p.name, &p.identity, &p.sid);
@@ -472,15 +476,34 @@ mod tests {
                 },
             ],
         };
-        let out1 = reg.apply_participant_updated(&p, "LOCAL", LiveKitSubscribeMode::Selective);
+        let out1 =
+            reg.apply_participant_updated(&p, "LOCAL", "self-id", LiveKitSubscribeMode::Selective);
         assert_eq!(out1.tracks_to_subscribe.len(), 2);
         // Second identical update without rollback should not re-request already-subscribed tracks.
-        let out2 = reg.apply_participant_updated(&p, "LOCAL", LiveKitSubscribeMode::Selective);
+        let out2 =
+            reg.apply_participant_updated(&p, "LOCAL", "self-id", LiveKitSubscribeMode::Selective);
         assert!(out2.tracks_to_subscribe.is_empty());
         // Rolling back failed subscription RPC re-enables retry on subsequent ParticipantUpdated.
         reg.rollback_subscribed_tracks(&out1.tracks_to_subscribe);
-        let out3 = reg.apply_participant_updated(&p, "LOCAL", LiveKitSubscribeMode::Selective);
+        let out3 =
+            reg.apply_participant_updated(&p, "LOCAL", "self-id", LiveKitSubscribeMode::Selective);
         assert_eq!(out3.tracks_to_subscribe.len(), 2);
+        // Local participant after `full_rejoin` gets a new SID while keeping `local_identity`;
+        // Selective mode must NOT self-subscribe to our own tracks.
+        let self_rejoined = LiveKitParticipant {
+            sid: "PA_NEW_LOCAL_SID".into(),
+            identity: "self-id".into(),
+            name: "Me".into(),
+            state: conflux_livekit::LiveKitParticipantState::Active,
+            tracks: p.tracks.clone(),
+        };
+        let out_self = reg.apply_participant_updated(
+            &self_rejoined,
+            "LOCAL",
+            "self-id",
+            LiveKitSubscribeMode::Selective,
+        );
+        assert!(out_self.tracks_to_subscribe.is_empty());
         let _ = reg.apply_offer_mids(
             vec![("0".into(), "TR_V1".into())],
             vec![],
@@ -555,8 +578,8 @@ mod tests {
                 height: 360,
             }],
         };
-        let _ = reg.apply_participant_updated(&alice, "LOCAL", LiveKitSubscribeMode::Auto);
-        let _ = reg.apply_participant_updated(&bob, "LOCAL", LiveKitSubscribeMode::Auto);
+        let _ = reg.apply_participant_updated(&alice, "LOCAL", "self", LiveKitSubscribeMode::Auto);
+        let _ = reg.apply_participant_updated(&bob, "LOCAL", "self", LiveKitSubscribeMode::Auto);
 
         // Initial offer binds mid "0" to TR_OLD.
         let out1 =
@@ -602,8 +625,12 @@ mod tests {
                 height: 0,
             }],
         };
-        let out_data =
-            reg.apply_participant_updated(&data_p, "LOCAL", LiveKitSubscribeMode::Selective);
+        let out_data = reg.apply_participant_updated(
+            &data_p,
+            "LOCAL",
+            "self",
+            LiveKitSubscribeMode::Selective,
+        );
         assert!(out_data.tracks_to_subscribe.is_empty());
         let _ = reg.apply_participant_left("PA_DATA");
         let _ = reg.apply_participant_left("PA_BOB");

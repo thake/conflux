@@ -272,6 +272,11 @@ impl FrameCryptor {
         };
         if let Ok(mut tx) = self.tx_key.write() {
             *tx = Some((key_index, tx_slot));
+            // Reset TX counter INSIDE the `tx_key` write lock so concurrent `encrypt_frame`
+            // callers (which hold `tx_key.read()` while allocating a counter) can never pair a
+            // pre-reset counter with the newly rotated key.
+            self.tx_counter.store(0, Ordering::Release);
+            self.active_key_index.store(key_index, Ordering::Release);
         }
         let aead = key.to_aead_key();
         if let Ok(mut map) = self.keys.write() {
@@ -284,18 +289,17 @@ impl FrameCryptor {
             );
             prune_key_ring(&mut map, key_index);
         }
-        self.tx_counter.store(0, Ordering::Relaxed);
-        self.active_key_index.store(key_index, Ordering::Relaxed);
-        self.enabled.store(true, Ordering::Relaxed);
+        self.enabled.store(true, Ordering::Release);
     }
 
     /// Ratchets the currently active key forward in place (incrementing `key_index` wrapping
     /// `u8` so receivers can recognize or ratchet-sync seamlessly) and returns the new key index.
     pub fn ratchet_active_key(&self) -> u8 {
-        let cur_idx = self.active_key_index.load(Ordering::Relaxed);
-        let next_idx = cur_idx.wrapping_add(1);
+        let mut cur_idx = self.active_key_index.load(Ordering::Acquire);
         let next_mat_opt = self.tx_key.write().ok().and_then(|mut tx| {
-            let (_, cur_slot) = tx.as_ref()?;
+            let (slot_idx, cur_slot) = tx.as_ref()?;
+            cur_idx = *slot_idx;
+            let next_idx = cur_idx.wrapping_add(1);
             let next_mat = cur_slot.material.ratchet();
             let next_aead = next_mat.to_aead_key();
             *tx = Some((
@@ -305,9 +309,11 @@ impl FrameCryptor {
                     aead: next_aead,
                 },
             ));
-            Some(next_mat)
+            self.tx_counter.store(0, Ordering::Release);
+            self.active_key_index.store(next_idx, Ordering::Release);
+            Some((next_idx, next_mat))
         });
-        if let Some(next_mat) = next_mat_opt {
+        if let Some((next_idx, next_mat)) = next_mat_opt {
             if let Ok(mut map) = self.keys.write() {
                 let next_aead = next_mat.to_aead_key();
                 map.insert(
@@ -319,8 +325,6 @@ impl FrameCryptor {
                 );
                 prune_key_ring(&mut map, next_idx);
             }
-            self.tx_counter.store(0, Ordering::Relaxed);
-            self.active_key_index.store(next_idx, Ordering::Relaxed);
             next_idx
         } else {
             cur_idx
@@ -353,25 +357,25 @@ impl FrameCryptor {
         if plaintext.is_empty() {
             return Some(Vec::new());
         }
-        // Prevent 32-bit TX nonce counter wraparound by ratcheting before exhaustion.
-        if self.tx_counter.load(Ordering::Relaxed) >= u32::MAX - 1 {
-            self.ratchet_active_key();
-        }
-        let counter = loop {
-            let cur = self.tx_counter.load(Ordering::Relaxed);
-            if cur == u32::MAX {
-                return None;
+        // Hold `tx_key.read()` while allocating the monotonic TX counter so key rotation
+        // (`set_key` / `ratchet_active_key`, which resets `tx_counter` under `tx_key.write()`)
+        // can never pair a pre-reset counter with a newly rotated key.
+        let (tx_guard, counter) = loop {
+            let guard = self.tx_key.read().ok()?;
+            let cur = self.tx_counter.load(Ordering::Acquire);
+            if cur >= u32::MAX - 1 {
+                drop(guard);
+                self.ratchet_active_key();
+                continue;
             }
             if self
                 .tx_counter
-                .compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                break cur;
+                break (guard, cur);
             }
         };
-
-        let tx_guard = self.tx_key.read().ok()?;
         let (key_index, slot) = tx_guard.as_ref()?;
 
         let unenc_len = unencrypted_prefix_len(codec, plaintext).min(plaintext.len());

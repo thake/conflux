@@ -755,6 +755,7 @@ impl SrtpVideoSender {
         if with_preview
             && let Ok(gtk_sink) = gst::ElementFactory::make("gtk4paintablesink")
                 .name("srtp-local-preview-sink")
+                .property("sync", false)
                 .property("enable-last-sample", false)
                 .build()
         {

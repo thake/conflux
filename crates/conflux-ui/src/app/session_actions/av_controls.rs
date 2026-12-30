@@ -166,8 +166,8 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
         let tx_cam_err = ui_tx.clone();
         cam_btn.connect_clicked(move |_| {
             let mut m = media.borrow_mut();
-            if m.webrtc_video_tx.is_some() {
-                m.webrtc_video_tx = None;
+            if let Some(old_vtx) = m.webrtc_video_tx.take() {
+                rt.spawn_blocking(move || drop(old_vtx));
                 local_preview_picture.set_paintable(None::<&gdk::Paintable>);
                 local_preview_frame.set_visible(false);
                 if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
@@ -292,8 +292,12 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                 return;
             }
             if m.srtp_video_tx.is_some() || m.video.is_some() {
-                m.srtp_video_tx = None;
-                m.video = None;
+                let old_srtp = m.srtp_video_tx.take();
+                let old_vid = m.video.take();
+                rt.spawn_blocking(move || {
+                    drop(old_srtp);
+                    drop(old_vid);
+                });
                 local_preview_picture.set_paintable(None::<&gdk::Paintable>);
                 local_preview_frame.set_visible(false);
                 if m.srtp_video_rx.is_none() {

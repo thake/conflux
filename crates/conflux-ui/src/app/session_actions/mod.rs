@@ -279,13 +279,17 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
             ctx_share.screencast_request_in_flight.set(true);
             let tx = tx.clone();
             let sc_session_gen = sc_gen_share.load(std::sync::atomic::Ordering::SeqCst);
+            let sc_webrtc_gen = ctx_share
+                .webrtc_start_gen
+                .load(std::sync::atomic::Ordering::SeqCst);
             rt.spawn(async move {
                 let res = request_wayland_screencast()
                     .await
                     .map_err(|e| e.to_string());
                 let _ = tx
-                    .send(UiMsg::SessionScoped {
+                    .send(UiMsg::MediaScoped {
                         session_gen: sc_session_gen,
+                        webrtc_gen: sc_webrtc_gen,
                         msg: Box::new(UiMsg::ScreenCastReady(res)),
                     })
                     .await;
@@ -322,10 +326,13 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
         let rt = Arc::clone(&rt);
         let media = Rc::clone(&media);
         window.connect_close_request(move |_| {
-            ctx_close.device_hotplug_watcher.borrow_mut().take();
-            // Closing `ui_tx` immediately terminates the `glib::spawn_future_local` event loop
-            // so `window`, `stack`, `media`, and all GLib timers drop cleanly on window close.
+            // Closing `ui_tx` BEFORE detaching `device_hotplug_watcher` immediately wakes any
+            // blocked UI sender and terminates the `glib::spawn_future_local` event loop so
+            // `window`, `stack`, `media`, and all GLib timers drop cleanly on window close.
             ui_tx_close.close();
+            if let Some(watcher) = ctx_close.device_hotplug_watcher.borrow_mut().take() {
+                rt.spawn_blocking(move || drop(watcher));
+            }
             webrtc_start_gen_close.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Ok(mut g) = webrtc_start_task_close.lock()
                 && let Some(h) = g.take()
@@ -341,25 +348,16 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 let mut m = media.borrow_mut();
                 m.release_call_inhibit(&app_close);
                 let _ = m.take_restore_main_window();
-                m.audio = None;
-                m.srtp_audio = None;
-                m.srtp_video_tx = None;
-                m.srtp_video_rx = None;
                 m.remote_tiles.clear();
                 m.breakout_timers.clear();
                 m.unread_chat_count = 0;
                 m.first_unread_chat_row = None;
-                m.video = None;
-                m.prejoin_video = None;
-                m.mic_monitor = None;
                 m.stop_screenshare_pipelines_async(&rt);
                 if let Some(cmd_tx) = m.webrtc_cmd_tx.take() {
                     let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::Close);
                 }
                 m.webrtc_outbound_tx = None;
-                m.webrtc_mic = None;
-                m.webrtc_video_tx = None;
-                m.stop_screen_audio();
+                m.drain_media_pipelines_async(&rt);
                 if let Some(h) = m.webrtc_rx_task.take() {
                     h.abort();
                 }
@@ -384,6 +382,11 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 w.destroy();
             }
             if let Ok(mut g) = av_neg_close.lock()
+                && let Some(h) = g.take()
+            {
+                h.abort();
+            }
+            if let Ok(mut g) = ctx_close.av_act_task.lock()
                 && let Some(h) = g.take()
             {
                 h.abort();

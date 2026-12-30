@@ -432,13 +432,20 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                             }
                             return;
                         }
-                        if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
-                            let _ = backend.leave().await;
-                            return;
+                        let stale_join = {
+                            let mut backend_g = backend_slot.lock().await;
+                            if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+                                *breakouts_slot.lock().await = backend.breakouts();
+                                *polls_slot.lock().await = backend.polls();
+                                *backend_g = Some(backend);
+                                None
+                            } else {
+                                Some(backend)
+                            }
+                        };
+                        if let Some(mut stale_b) = stale_join {
+                            let _ = stale_b.leave().await;
                         }
-                        *breakouts_slot.lock().await = backend.breakouts();
-                        *polls_slot.lock().await = backend.polls();
-                        *backend_slot.lock().await = Some(backend);
                     }
                     Err(e) => {
                         if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) == my_gen {

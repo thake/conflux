@@ -160,11 +160,17 @@ impl MatrixCallUrl {
             conflux_common::validate_derived_endpoint_url(&outer_origin, hs.trim(), false)
                 .map_err(|e| MatrixError::InvalidUrl(format!("unsafe homeserver override: {e}")))?;
         }
-        if let Some(ref lk) = livekit_service_url {
-            conflux_common::validate_derived_endpoint_url(&outer_origin, lk.trim(), false)
-                .map_err(|e| {
-                    MatrixError::InvalidUrl(format!("unsafe livekit_service_url override: {e}"))
-                })?;
+        if let Some(lk) = livekit_service_url.take() {
+            let mut lk_url =
+                conflux_common::validate_derived_endpoint_url(&outer_origin, lk.trim(), false)
+                    .map_err(|e| {
+                        MatrixError::InvalidUrl(format!("unsafe livekit_service_url override: {e}"))
+                    })?;
+            let _ = lk_url.set_username("");
+            let _ = lk_url.set_password(None);
+            lk_url.set_query(None);
+            lk_url.set_fragment(None);
+            livekit_service_url = Some(lk_url.as_str().trim_end_matches('/').to_string());
         }
 
         // Derive the Matrix homeserver from `?homeserver=`, `viaServers=`, or the `:server_name`
@@ -266,12 +272,17 @@ mod tests {
         .unwrap();
         assert_eq!(u4.homeserver_url, "https://matrix.company.de");
 
-        // Explicit homeserver= strips userinfo, query, and fragment while preserving reverse-proxy path
+        // Explicit homeserver= and livekit_service_url= strip userinfo, query, and fragment
+        // while preserving reverse-proxy path prefixes.
         let u5 = MatrixCallUrl::parse(
-            "https://call.element.io/#?roomId=!abc:other.org&homeserver=https%3A%2F%2Fuser%3Asecret%40matrix.example.org%3A8448%2Fsubpath%3Ftoken%3Dleak%23frag",
+            "https://call.element.io/?livekit_service_url=https%3A%2F%2Fu%3Apw%40lk.example.org%2Fjwt%3Fk%3Dsecret%23h#?roomId=!abc:other.org&homeserver=https%3A%2F%2Fuser%3Asecret%40matrix.example.org%3A8448%2Fsubpath%3Ftoken%3Dleak%23frag",
         )
         .unwrap();
         assert_eq!(u5.homeserver_url, "https://matrix.example.org:8448/subpath");
+        assert_eq!(
+            u5.livekit_service_url.as_deref(),
+            Some("https://lk.example.org/jwt")
+        );
         assert!(!u5.homeserver_url.contains("secret"));
         assert!(!u5.homeserver_url.contains("leak"));
     }

@@ -591,21 +591,81 @@ impl NonBweBurstPacer {
             }
             out.push(t);
         }
+        out
+    }
+
+    /// Re-arms the next burst flush window *after* the batch UDP sends complete so slow kernel
+    /// backpressure cannot starve `socket.recv_from` / `control_rx` in the `biased;` select loop.
+    pub(super) fn arm_next_flush_after_send(&mut self, sent_count: usize) {
         let now = Instant::now();
         self.burst_window_start = Some(now);
-        self.burst_large_sent = out.len() as u32;
+        self.burst_large_sent = sent_count as u32;
         self.next_flush = if self.queue.is_empty() {
             None
         } else {
             Some(now + Duration::from_millis(2))
         };
-        out
     }
+}
+
+/// Scans an SDP answer for a secondary outbound video m-section (e.g. Jitsi simultaneous
+/// screen share `l-v-screen`) distinct from `primary_video_mid`.
+pub(super) fn detect_secondary_screen_video_mid(
+    ans_sdp: &str,
+    primary_video_mid: Option<Mid>,
+) -> Option<Mid> {
+    let mut cur_is_video = false;
+    let mut cur_mid: Option<String> = None;
+    let mut cur_sends = false;
+    let mut found_screen_mid: Option<Mid> = None;
+    let flush_sec = |is_vid: bool,
+                     mid_opt: &Option<String>,
+                     sends: bool,
+                     v_mid: Option<Mid>,
+                     out: &mut Option<Mid>| {
+        if is_vid
+            && sends
+            && let Some(m_str) = mid_opt.as_deref()
+        {
+            let m = Mid::from(m_str);
+            if v_mid != Some(m) && out.is_none() {
+                *out = Some(m);
+            }
+        }
+    };
+    for raw_l in ans_sdp.lines() {
+        let t = raw_l.trim();
+        if t.starts_with("m=") {
+            flush_sec(
+                cur_is_video,
+                &cur_mid,
+                cur_sends,
+                primary_video_mid,
+                &mut found_screen_mid,
+            );
+            cur_is_video = t.starts_with("m=video");
+            cur_mid = None;
+            cur_sends = false;
+        } else if let Some(m_val) = t.strip_prefix("a=mid:") {
+            cur_mid = Some(m_val.trim().to_string());
+        } else if t == "a=sendonly" || t == "a=sendrecv" {
+            cur_sends = true;
+        }
+    }
+    flush_sec(
+        cur_is_video,
+        &cur_mid,
+        cur_sends,
+        primary_video_mid,
+        &mut found_screen_mid,
+    );
+    found_screen_mid
 }
 
 pub(super) async fn send_transmit_pkt(
     socket: &UdpSocket,
     turn_relay: Option<&TurnAllocation>,
+    dead_turn_relayed_addr: Option<SocketAddr>,
     local_addr: SocketAddr,
     send_err_logged: &mut bool,
     t: &str0m::net::Transmit,
@@ -614,6 +674,9 @@ pub(super) async fn send_transmit_pkt(
         && t.source == turn.relayed_addr()
     {
         turn.send_to_peer(t.destination, t.contents.to_vec());
+    } else if dead_turn_relayed_addr == Some(t.source) {
+        // TURN TCP/TLS allocation died; drop packets sourced from its stale relayed address
+        // rather than sending them out via the local UDP host socket.
     } else if let Err(e) = socket.send_to(&t.contents, t.destination).await
         && !*send_err_logged
     {
@@ -698,9 +761,13 @@ mod tests {
         );
 
         // Draining takes 10 then 6 packets (15 large + 1 trailing small) and clears the timer.
-        assert_eq!(pacer.take_batch().len(), 10);
+        let b1 = pacer.take_batch();
+        assert_eq!(b1.len(), 10);
+        pacer.arm_next_flush_after_send(b1.len());
         assert!(pacer.sleep_duration(Instant::now()).is_some());
-        assert_eq!(pacer.take_batch().len(), 6);
+        let b2 = pacer.take_batch();
+        assert_eq!(b2.len(), 6);
+        pacer.arm_next_flush_after_send(b2.len());
         assert!(pacer.sleep_duration(Instant::now()).is_none());
     }
 }

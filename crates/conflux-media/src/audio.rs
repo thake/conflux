@@ -341,18 +341,36 @@ pub fn synthesize_chime_pcm(notes: &[ChimeNote], master_gain: f64) -> Vec<i16> {
 
 static LAST_CHIME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Plays a non-blocking polyphonic harmonic chime melody on the chosen speaker.
-/// Rate-limited to at most one chime every 150 ms so rapid meeting events never flood audio sinks.
-pub fn play_melody(speaker_target: Option<&str>, notes: &'static [ChimeNote], master_gain: f64) {
+/// Atomically claims the 150 ms global notification chime slot so concurrent events cannot flood
+/// audio sinks.
+fn try_acquire_chime_slot() -> bool {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let prev = LAST_CHIME_MS.load(std::sync::atomic::Ordering::Relaxed);
-    if now_ms.saturating_sub(prev) < 150 {
+    let mut prev = LAST_CHIME_MS.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        if now_ms.saturating_sub(prev) < 150 {
+            return false;
+        }
+        match LAST_CHIME_MS.compare_exchange_weak(
+            prev,
+            now_ms,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(cur) => prev = cur,
+        }
+    }
+}
+
+/// Plays a non-blocking polyphonic harmonic chime melody on the chosen speaker.
+/// Rate-limited to at most one chime every 150 ms so rapid meeting events never flood audio sinks.
+pub fn play_melody(speaker_target: Option<&str>, notes: &'static [ChimeNote], master_gain: f64) {
+    if !try_acquire_chime_slot() {
         return;
     }
-    LAST_CHIME_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
 
     let pcm = synthesize_chime_pcm(notes, master_gain);
     if pcm.is_empty() {
@@ -428,6 +446,9 @@ pub fn play_melody(speaker_target: Option<&str>, notes: &'static [ChimeNote], ma
 
 /// Plays a short non-blocking harmonic chime on the chosen speaker (backward-compatible helper).
 pub fn play_chime(speaker_target: Option<&str>, freq_hz: f64, duration_ms: u64, volume: f64) {
+    if !try_acquire_chime_slot() {
+        return;
+    }
     let notes = [ChimeNote {
         freq_hz,
         start_ms: 0,
@@ -733,15 +754,9 @@ pub fn notification_sound_theme_names(cue: NotificationSound) -> &'static [&'sta
 /// Plays an audio file (e.g. `.oga` / `.ogg` / `.wav` from `Yaru` or `sound-theme-freedesktop`)
 /// on the user's selected Conflux speaker device via GStreamer. Returns `true` if spawned cleanly.
 fn try_play_sound_file(speaker_target: Option<&str>, path: std::path::PathBuf) -> bool {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let prev = LAST_CHIME_MS.load(std::sync::atomic::Ordering::Relaxed);
-    if now_ms.saturating_sub(prev) < 150 {
+    if !try_acquire_chime_slot() {
         return true;
     }
-    LAST_CHIME_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
     let target = speaker_target.map(ToOwned::to_owned);
     std::thread::spawn(move || {
         let pipeline = gst::Pipeline::new();

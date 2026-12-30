@@ -185,6 +185,7 @@ pub(super) fn handle_webrtc_media_ready(
             },
             Audio {
                 mid: String,
+                seq: u64,
                 spk_gen: u64,
                 use_aec: bool,
                 first_opus: Arc<[u8]>,
@@ -192,6 +193,7 @@ pub(super) fn handle_webrtc_media_ready(
             },
             Video {
                 mid: String,
+                seq: u64,
                 label: Option<String>,
                 is_ss: bool,
                 sw_fallback: bool,
@@ -209,10 +211,9 @@ pub(super) fn handle_webrtc_media_ready(
         let mut aec_probe_mid: Option<String> = None;
         let mut slot_book = RemoteVideoSlotBook::default();
         let mut start_tasks: tokio::task::JoinSet<RxStartOutcome> = tokio::task::JoinSet::new();
-        let mut starting_video_mids: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut starting_audio_mids: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        let mut starting_video_mids: HashMap<String, u64> = HashMap::new();
+        let mut starting_audio_mids: HashMap<String, u64> = HashMap::new();
+        let mut rx_start_seq: u64 = 0;
         let mut spk_gen: u64 = 0;
         let mut audio_reap_tick = tokio::time::interval(std::time::Duration::from_secs(15));
         audio_reap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -237,12 +238,18 @@ pub(super) fn handle_webrtc_media_ready(
                         }
                         RxStartOutcome::Audio {
                             mid,
+                            seq,
                             spk_gen: g,
                             use_aec,
                             first_opus,
                             player,
                         } => {
-                            let still_wanted = starting_audio_mids.remove(&mid) && g == spk_gen;
+                            let still_wanted = if starting_audio_mids.get(&mid) == Some(&seq) {
+                                starting_audio_mids.remove(&mid);
+                                g == spk_gen
+                            } else {
+                                false
+                            };
                             if let Some(p) = player {
                                 if still_wanted && !owned.audio_players.contains_key(&mid) {
                                     p.push_opus(first_opus);
@@ -257,6 +264,7 @@ pub(super) fn handle_webrtc_media_ready(
                         }
                         RxStartOutcome::Video {
                             mid,
+                            seq,
                             label,
                             is_ss,
                             sw_fallback,
@@ -265,7 +273,12 @@ pub(super) fn handle_webrtc_media_ready(
                             result,
                         } => {
                             let now_v = std::time::Instant::now();
-                            let still_wanted = starting_video_mids.remove(&mid);
+                            let still_wanted = if starting_video_mids.get(&mid) == Some(&seq) {
+                                starting_video_mids.remove(&mid);
+                                true
+                            } else {
+                                false
+                            };
                             match result {
                                 Ok(tile) => {
                                     if !still_wanted || owned.video_tiles.contains_key(&mid) {
@@ -437,7 +450,9 @@ pub(super) fn handle_webrtc_media_ready(
                             if let Some((p, last_rx)) = owned.audio_players.get_mut(&sample.mid) {
                                 *last_rx = now;
                                 p.push_opus(data);
-                            } else if !starting_audio_mids.contains(&sample.mid) {
+                            } else if let std::collections::hash_map::Entry::Vacant(vacant_audio) =
+                                starting_audio_mids.entry(sample.mid.clone())
+                            {
                                 if owned.audio_players.len() >= MAX_AUDIO_PLAYERS
                                     && let Some(oldest_mid) = owned
                                         .audio_players
@@ -461,26 +476,34 @@ pub(super) fn handle_webrtc_media_ready(
                                     let dev_c = cur_spk_dev.clone();
                                     let muted_c = Arc::clone(&speaker_muted_flag);
                                     let aec_c = aec_clock_rx.clone();
-                                    let mid_c = sample.mid.clone();
+                                    let mid_c = sample.mid;
                                     let cur_spk_gen = spk_gen;
-                                    starting_audio_mids.insert(sample.mid);
+                                    rx_start_seq = rx_start_seq.wrapping_add(1);
+                                    let seq = rx_start_seq;
+                                    vacant_audio.insert(seq);
                                     start_tasks.spawn_blocking(move || {
-                                        let player = if use_aec {
-                                            WebRtcAudioPlayer::start_with_mute_and_aec(
-                                                dev_c.as_deref(),
-                                                muted_c,
-                                                Some(&aec_c),
-                                            )
-                                            .ok()
-                                        } else {
-                                            WebRtcAudioPlayer::start_with_mute(
-                                                dev_c.as_deref(),
-                                                muted_c,
-                                            )
-                                            .ok()
-                                        };
+                                        let player = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| {
+                                                if use_aec {
+                                                    WebRtcAudioPlayer::start_with_mute_and_aec(
+                                                        dev_c.as_deref(),
+                                                        muted_c,
+                                                        Some(&aec_c),
+                                                    )
+                                                    .ok()
+                                                } else {
+                                                    WebRtcAudioPlayer::start_with_mute(
+                                                        dev_c.as_deref(),
+                                                        muted_c,
+                                                    )
+                                                    .ok()
+                                                }
+                                            }),
+                                        )
+                                        .unwrap_or(None);
                                         RxStartOutcome::Audio {
                                             mid: mid_c,
+                                            seq,
                                             spk_gen: cur_spk_gen,
                                             use_aec,
                                             first_opus: data,
@@ -565,7 +588,7 @@ pub(super) fn handle_webrtc_media_ready(
                             WebRtcInboundPayload::Media { codec, data, .. },
                         ) => {
                             let now_v = std::time::Instant::now();
-                            if starting_video_mids.contains(&sample.mid) {
+                            if starting_video_mids.contains_key(&sample.mid) {
                                 // Decoder pipeline for this `mid` is already initializing on a
                                 // blocking thread; drop only this track's frames without stalling
                                 // call audio or other active video tracks.
@@ -595,15 +618,25 @@ pub(super) fn handle_webrtc_media_ready(
                                 let mid_c = sample.mid.clone();
                                 let lbl_c = sample.label.clone();
                                 let codec_c = codec.clone();
-                                starting_video_mids.insert(sample.mid);
+                                rx_start_seq = rx_start_seq.wrapping_add(1);
+                                let seq = rx_start_seq;
+                                starting_video_mids.insert(sample.mid, seq);
                                 start_tasks.spawn_blocking(move || {
                                     drop(bad_tile);
-                                    let res = WebRtcVideoDecoderTile::start_software_only(
-                                        &codec_c, is_ss,
+                                    let res = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| {
+                                            WebRtcVideoDecoderTile::start_software_only(
+                                                &codec_c, is_ss,
+                                            )
+                                            .map_err(|e| e.to_string())
+                                        }),
                                     )
-                                    .map_err(|e| e.to_string());
+                                    .unwrap_or_else(|_| {
+                                        Err("SW video decoder start panicked".into())
+                                    });
                                     RxStartOutcome::Video {
                                         mid: mid_c,
+                                        seq,
                                         label: lbl_c,
                                         is_ss,
                                         sw_fallback: true,
@@ -652,12 +685,20 @@ pub(super) fn handle_webrtc_media_ready(
                             let mid_c = sample.mid.clone();
                             let lbl_c = sample.label.clone();
                             let codec_c = codec.clone();
-                            starting_video_mids.insert(sample.mid);
+                            rx_start_seq = rx_start_seq.wrapping_add(1);
+                            let seq = rx_start_seq;
+                            starting_video_mids.insert(sample.mid, seq);
                             start_tasks.spawn_blocking(move || {
-                                let res = WebRtcVideoDecoderTile::start_with_mode(&codec_c, is_ss)
-                                    .map_err(|e| e.to_string());
+                                let res = std::panic::catch_unwind(
+                                    std::panic::AssertUnwindSafe(|| {
+                                        WebRtcVideoDecoderTile::start_with_mode(&codec_c, is_ss)
+                                            .map_err(|e| e.to_string())
+                                    }),
+                                )
+                                .unwrap_or_else(|_| Err("Video decoder start panicked".into()));
                                 RxStartOutcome::Video {
                                     mid: mid_c,
+                                    seq,
                                     label: lbl_c,
                                     is_ss,
                                     sw_fallback: false,

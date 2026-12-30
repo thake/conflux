@@ -698,6 +698,71 @@ impl MediaState {
         }
     }
 
+    /// Stops screen-audio capture/sender pipelines and offloads GStreamer `set_state(Null)`
+    /// teardown to `rt.spawn_blocking` so the GTK4 main loop never stalls.
+    pub(crate) fn stop_screen_audio_async(&mut self, rt: &tokio::runtime::Runtime) {
+        let was_active = self.screen_audio_active;
+        let tx = self.webrtc_screen_audio_tx.take();
+        let cap = self.screen_audio_capture.take();
+        self.screen_audio_active = false;
+        if was_active {
+            self.sync_webrtc_server_mic_mute();
+        }
+        if tx.is_some() || cap.is_some() {
+            rt.spawn_blocking(move || {
+                drop(tx);
+                drop(cap);
+            });
+        }
+    }
+
+    /// Clears all non-screenshare live GStreamer pipelines (including webcam AI segmenter &
+    /// video-background threads) immediately on `self` and drops them on a Tokio blocking worker
+    /// so `teardown_media` and window close never stall the GTK4 main thread.
+    pub(crate) fn drain_media_pipelines_async(&mut self, rt: &tokio::runtime::Runtime) {
+        let audio = self.audio.take();
+        let mic_monitor = self.mic_monitor.take();
+        let settings_test_video = self.settings_test_video.take();
+        let srtp_audio = self.srtp_audio.take();
+        let srtp_video_tx = self.srtp_video_tx.take();
+        let srtp_video_rx = self.srtp_video_rx.take();
+        let video = self.video.take();
+        let prejoin_video = self.prejoin_video.take();
+        let webrtc_mic = self.webrtc_mic.take();
+        let webrtc_video_tx = self.webrtc_video_tx.take();
+        let screen_audio_tx = self.webrtc_screen_audio_tx.take();
+        let screen_audio_cap = self.screen_audio_capture.take();
+        self.screen_audio_active = false;
+        let has_any = audio.is_some()
+            || mic_monitor.is_some()
+            || settings_test_video.is_some()
+            || srtp_audio.is_some()
+            || srtp_video_tx.is_some()
+            || srtp_video_rx.is_some()
+            || video.is_some()
+            || prejoin_video.is_some()
+            || webrtc_mic.is_some()
+            || webrtc_video_tx.is_some()
+            || screen_audio_tx.is_some()
+            || screen_audio_cap.is_some();
+        if has_any {
+            rt.spawn_blocking(move || {
+                drop(audio);
+                drop(mic_monitor);
+                drop(settings_test_video);
+                drop(srtp_audio);
+                drop(srtp_video_tx);
+                drop(srtp_video_rx);
+                drop(video);
+                drop(prejoin_video);
+                drop(webrtc_mic);
+                drop(webrtc_video_tx);
+                drop(screen_audio_tx);
+                drop(screen_audio_cap);
+            });
+        }
+    }
+
     /// Syncs the effective server-side audio-mute state to the active WebRTC backend.
     ///
     /// For `MixIntoMainAudio` backends (such as CMS Web Bridge 3 MCU), desktop audio shares the

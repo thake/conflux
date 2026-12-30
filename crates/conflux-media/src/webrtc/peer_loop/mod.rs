@@ -1,6 +1,7 @@
 mod outbound;
 use outbound::OutboundWriterState;
 
+use super::peer::{normalize_outbound_sdp_origin, sanitize_offer_dtls_fingerprints};
 use super::*;
 
 impl WebRtcPeer {
@@ -108,6 +109,7 @@ impl WebRtcPeer {
             let mut pending_ended: std::collections::VecDeque<WebRtcInboundSample> =
                 std::collections::VecDeque::new();
             let mut burst_pacer = outbound::NonBweBurstPacer::new();
+            let mut dead_turn_relayed_addr: Option<SocketAddr> = None;
 
             loop {
                 // Flush any track-ended lifecycle sentinels that previously saw a full media channel
@@ -166,6 +168,7 @@ impl WebRtcPeer {
                                 outbound::send_transmit_pkt(
                                     &self.socket,
                                     self.turn_relay.as_ref(),
+                                    dead_turn_relayed_addr,
                                     local_addr,
                                     &mut send_err_logged,
                                     &t,
@@ -460,16 +463,20 @@ impl WebRtcPeer {
                             None => std::future::pending().await,
                         }
                     } => {
-                        for t in burst_pacer.take_batch() {
+                        let batch = burst_pacer.take_batch();
+                        let sent_count = batch.len();
+                        for t in batch {
                             outbound::send_transmit_pkt(
                                 &self.socket,
                                 self.turn_relay.as_ref(),
+                                dead_turn_relayed_addr,
                                 local_addr,
                                 &mut send_err_logged,
                                 &t,
                             )
                             .await;
                         }
+                        burst_pacer.arm_next_flush_after_send(sent_count);
                     }
                     _ = tokio::time::sleep(sleep_dur) => {
                         if self.rtc.handle_input(Input::Timeout(Instant::now())).is_err() {
@@ -504,25 +511,40 @@ impl WebRtcPeer {
                             }
                         }
                     }
-                    Some((peer_src, data)) = async {
+                    maybe_relay = async {
                         match self.turn_relay.as_mut() {
                             Some(t) => t.rx_from_relay.recv().await,
                             None => std::future::pending().await,
                         }
                     } => {
-                        if let Some(ref turn) = self.turn_relay {
-                            rx_pkts += 1;
-                            let elapsed = (started_at.elapsed().as_millis() as u64).max(1);
-                            last_rx_elapsed_ms_bg.store(elapsed, Ordering::Relaxed);
-                            if let Ok(recv) = Receive::new(
-                                str0m::net::Protocol::Udp,
-                                peer_src,
-                                turn.relayed_addr(),
-                                &data,
-                            ) && let Err(e) =
-                                self.rtc.handle_input(Input::Receive(Instant::now(), recv))
-                            {
-                                warn!(%peer_src, error = %e, "WebRTC TURN handle_input(Receive) error");
+                        match maybe_relay {
+                            Some((peer_src, data)) => {
+                                if let Some(ref turn) = self.turn_relay {
+                                    rx_pkts += 1;
+                                    let elapsed = (started_at.elapsed().as_millis() as u64).max(1);
+                                    last_rx_elapsed_ms_bg.store(elapsed, Ordering::Relaxed);
+                                    if let Ok(recv) = Receive::new(
+                                        str0m::net::Protocol::Udp,
+                                        peer_src,
+                                        turn.relayed_addr(),
+                                        &data,
+                                    ) && let Err(e) =
+                                        self.rtc.handle_input(Input::Receive(Instant::now(), recv))
+                                    {
+                                        warn!(%peer_src, error = %e, "WebRTC TURN handle_input(Receive) error");
+                                    }
+                                }
+                            }
+                            None => {
+                                if let Some(dead) = self.turn_relay.take() {
+                                    let relayed = dead.relayed_addr();
+                                    warn!(
+                                        %local_addr,
+                                        %relayed,
+                                        "WebRTC TURN relay channel closed; detaching dead TurnAllocation"
+                                    );
+                                    dead_turn_relayed_addr = Some(relayed);
+                                }
                             }
                         }
                     }
@@ -568,65 +590,38 @@ impl WebRtcPeer {
                                     )));
                                     continue;
                                 }
-                                let res = SdpOffer::from_sdp_string(&offer_sdp)
-                                    .map_err(|e| MediaError::Pipeline(format!("Invalid WebRTC re-offer SDP: {e}")))
-                                    .and_then(|offer| {
-                                        self.rtc
-                                            .sdp_api()
-                                            .accept_offer(offer)
-                                            .map(|ans| ans.to_sdp_string())
-                                            .map_err(|e| MediaError::Pipeline(format!("WebRTC accept_reoffer failed: {e}")))
-                                    });
+                                let res = sanitize_offer_dtls_fingerprints(
+                                    &offer_sdp,
+                                    self.allow_non_sha256_dtls_fallback,
+                                )
+                                .and_then(|(effective_offer, _)| {
+                                    SdpOffer::from_sdp_string(&effective_offer).map_err(|e| {
+                                        MediaError::Pipeline(format!(
+                                            "Invalid WebRTC re-offer SDP: {e}"
+                                        ))
+                                    })
+                                })
+                                .and_then(|offer| {
+                                    self.rtc
+                                        .sdp_api()
+                                        .accept_offer(offer)
+                                        .map(|ans| {
+                                            normalize_outbound_sdp_origin(&ans.to_sdp_string())
+                                        })
+                                        .map_err(|e| {
+                                            MediaError::Pipeline(format!(
+                                                "WebRTC accept_reoffer failed: {e}"
+                                            ))
+                                        })
+                                });
                                 if let Ok(ref ans_sdp) = res {
                                     // Detect any secondary outbound video m-section (e.g. Jitsi
                                     // simultaneous screen share `l-v-screen`) negotiated via
                                     // `accept_reoffer` and bind/unbind `self.screen_video_mid`.
-                                    let mut cur_is_video = false;
-                                    let mut cur_mid: Option<String> = None;
-                                    let mut cur_sends = false;
-                                    let mut found_screen_mid: Option<Mid> = None;
-                                    let flush_sec = |is_vid: bool,
-                                                     mid_opt: &Option<String>,
-                                                     sends: bool,
-                                                     v_mid: Option<Mid>,
-                                                     out: &mut Option<Mid>| {
-                                        if is_vid
-                                            && sends
-                                            && let Some(m_str) = mid_opt.as_deref()
-                                        {
-                                            let m = Mid::from(m_str);
-                                            if v_mid != Some(m) && out.is_none() {
-                                                *out = Some(m);
-                                            }
-                                        }
-                                    };
-                                    for raw_l in ans_sdp.lines() {
-                                        let t = raw_l.trim();
-                                        if t.starts_with("m=") {
-                                            flush_sec(
-                                                cur_is_video,
-                                                &cur_mid,
-                                                cur_sends,
-                                                self.video_mid,
-                                                &mut found_screen_mid,
-                                            );
-                                            cur_is_video = t.starts_with("m=video");
-                                            cur_mid = None;
-                                            cur_sends = false;
-                                        } else if let Some(m_val) = t.strip_prefix("a=mid:") {
-                                            cur_mid = Some(m_val.trim().to_string());
-                                        } else if t == "a=sendonly" || t == "a=sendrecv" {
-                                            cur_sends = true;
-                                        }
-                                    }
-                                    flush_sec(
-                                        cur_is_video,
-                                        &cur_mid,
-                                        cur_sends,
+                                    if let Some(smid) = outbound::detect_secondary_screen_video_mid(
+                                        ans_sdp,
                                         self.video_mid,
-                                        &mut found_screen_mid,
-                                    );
-                                    if let Some(smid) = found_screen_mid {
+                                    ) {
                                         if self.screen_video_mid != Some(smid) {
                                             info!(%local_addr, mid = %smid, "WebRTC accept_reoffer bound secondary outbound ScreenVideo mid");
                                             self.screen_video_mid = Some(smid);
@@ -663,7 +658,10 @@ impl WebRtcPeer {
                                     Some((offer, pending)) => {
                                         self.pending_offer = Some(pending);
                                         pending_screen_audio_mid = Some(new_mid);
-                                        Ok((new_mid.to_string(), offer.to_sdp_string()))
+                                        Ok((
+                                            new_mid.to_string(),
+                                            normalize_outbound_sdp_origin(&offer.to_sdp_string()),
+                                        ))
                                     }
                                     None => Err(MediaError::Pipeline(
                                         "str0m add_media(Audio) produced no SDP offer".into(),
@@ -694,7 +692,10 @@ impl WebRtcPeer {
                                     Some((offer, pending)) => {
                                         self.pending_offer = Some(pending);
                                         pending_screen_video_mid = Some(new_mid);
-                                        Ok((new_mid.to_string(), offer.to_sdp_string()))
+                                        Ok((
+                                            new_mid.to_string(),
+                                            normalize_outbound_sdp_origin(&offer.to_sdp_string()),
+                                        ))
                                     }
                                     None => Err(MediaError::Pipeline(
                                         "str0m add_media produced no SDP offer".into(),
@@ -738,7 +739,7 @@ impl WebRtcPeer {
                                 let res = match change.apply() {
                                     Some((offer, pending)) => {
                                         self.pending_offer = Some(pending);
-                                        Ok(offer.to_sdp_string())
+                                        Ok(normalize_outbound_sdp_origin(&offer.to_sdp_string()))
                                     }
                                     None => Err(MediaError::Pipeline(
                                         "str0m set_direction produced no SDP re-offer".into(),

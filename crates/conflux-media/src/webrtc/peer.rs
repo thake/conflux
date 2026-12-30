@@ -340,6 +340,7 @@ impl WebRtcPeer {
                 negotiated_codec_tx,
                 negotiated_simulcast_tx,
                 e2ee: cfg.e2ee,
+                allow_non_sha256_dtls_fallback: !cfg.verify_fingerprint,
             },
             offer_sdp,
         ))
@@ -599,6 +600,7 @@ impl WebRtcPeer {
             negotiated_codec_tx,
             negotiated_simulcast_tx,
             e2ee,
+            allow_non_sha256_dtls_fallback,
         };
         peer.refresh_negotiated_video_codec();
         Ok((peer, answer_sdp))

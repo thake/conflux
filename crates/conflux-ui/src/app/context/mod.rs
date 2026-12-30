@@ -351,6 +351,7 @@ impl AppContext {
         self.meeting.poll_cancel_btn.set_visible(caps.poll_cancel);
         if !caps.raise_hand {
             *self.raised_state.borrow_mut() = false;
+            self.meeting.local_preview_hand_badge.set_visible(false);
             set_dock_btn_state(
                 &self.meeting.raise_hand_btn,
                 "conflux-hand-symbolic",
@@ -645,6 +646,7 @@ impl AppContext {
         let offer_slot = Arc::clone(&self.app_sharing_offer);
         let vsr_slot = Arc::clone(&self.vsr_task);
         let av_neg_slot = Arc::clone(&self.av_neg_task);
+        let av_act_slot = Arc::clone(&self.av_act_task);
         let as_init_slot = Arc::clone(&self.as_init_task);
         let msis_slot = Arc::clone(&self.active_video_msis);
         let labels_slot = Arc::clone(&self.slot_labels);
@@ -654,6 +656,7 @@ impl AppContext {
                 expected_gen,
                 &in_br_slot,
                 &av_neg_slot,
+                &av_act_slot,
                 &as_init_slot,
                 &br_task_slot,
                 &main_task_slot,
@@ -740,8 +743,14 @@ impl AppContext {
         let labels_slot = Arc::clone(&self.slot_labels);
         let vsr_slot = Arc::clone(&self.vsr_task);
         let av_neg_slot = Arc::clone(&self.av_neg_task);
+        let av_act_slot = Arc::clone(&self.av_act_task);
         let as_init_slot = Arc::clone(&self.as_init_task);
         if let Ok(mut g) = av_neg_slot.lock()
+            && let Some(h) = g.take()
+        {
+            h.abort();
+        }
+        if let Ok(mut g) = av_act_slot.lock()
             && let Some(h) = g.take()
         {
             h.abort();
@@ -754,6 +763,11 @@ impl AppContext {
         let leave_handle = self.rt.spawn(async move {
             in_br_slot.store(false, Ordering::SeqCst);
             if let Ok(mut g) = av_neg_slot.lock()
+                && let Some(h) = g.take()
+            {
+                h.abort();
+            }
+            if let Ok(mut g) = av_act_slot.lock()
                 && let Some(h) = g.take()
             {
                 h.abort();

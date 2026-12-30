@@ -259,11 +259,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
             if m.persist_settings {
                 m.settings.save();
             }
-            let is_sharing = m.webrtc_screen_tx.is_some()
-                || m.screen_capture.is_some()
-                || m.screencast.is_some()
-                || m.fake_screen_sharing;
-            if is_sharing {
+            if m.is_local_screen_sharing() {
                 let effective_audio = if active {
                     m.start_screen_audio()
                 } else {
@@ -271,7 +267,11 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                     false
                 };
                 if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
-                    let (sw, sh) = m.rdp_resolution.unwrap_or((1280, 720));
+                    let (sw, sh) = m
+                        .screencast
+                        .as_ref()
+                        .map(|s| (u32::from(s.width), u32::from(s.height)))
+                        .unwrap_or((1280, 720));
                     let _ =
                         cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
                             active: true,

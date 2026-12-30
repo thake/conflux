@@ -2,7 +2,6 @@ use super::*;
 
 pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: String) {
     let chat_list = ctx.meeting.chat_list.clone();
-    let tx_for_media = ctx.ui_tx.clone();
     let media = Rc::clone(&ctx.media);
     let presenter_dock_for_loop = ctx.meeting.presenter_dock_btn.clone();
     let share_btn_for_loop = ctx.meeting.share_btn.clone();
@@ -10,14 +9,14 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
     let video_picture = ctx.meeting.video_picture.clone();
     let local_preview_for_loop = ctx.meeting.local_preview_frame.clone();
     let layout_btn_for_loop = ctx.header.layout_btn.clone();
-    if ctx.active_sfb_client().is_some() {
+    let is_sfb = ctx.active_sfb_client().is_some();
+    if is_sfb {
         let now_hhmm = jiff::Zoned::now().strftime("%H:%M").to_string();
         append_chat_row_capped(
             &chat_list,
             &make_system_divider("Screen sharing stopped", &now_hhmm),
             MAX_CHAT_ROWS,
         );
-        let _ = tx_for_media.try_send(UiMsg::RdpScreenStopped);
     }
     let (stopped_local, restored_layout) = {
         let mut m = media.borrow_mut();
@@ -37,7 +36,7 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
             let had_vbss = m.vbss_video_tx.is_some();
             let had_pipes = m.stop_screenshare_pipelines_async(&ctx.rt);
             let had_fake = std::mem::replace(&mut m.fake_screen_sharing, false);
-            m.stop_screen_audio();
+            m.stop_screen_audio_async(&ctx.rt);
             was_rdp_sharing || had_pipes || had_vbss || had_fake
         } else {
             false
@@ -128,4 +127,7 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
         &media,
         &layout_btn_for_loop,
     );
+    if is_sfb {
+        crate::app::vbss::handle_rdp_screen_stopped(ctx);
+    }
 }

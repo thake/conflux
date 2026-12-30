@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_video::VideoFrameExt;
 use ironrdp::pdu::PduResult;
 use ironrdp::pdu::gcc::ChannelName;
 use ironrdp::pdu::surface_commands::{FrameAction, FrameMarkerPdu, SurfaceCommand};
@@ -90,8 +91,7 @@ impl ScreenCaptureSource {
         let pipeline = elem.downcast::<gst::Pipeline>().map_err(|_| {
             MediaError::Pipeline("screen capture pipeline is not a gst::Pipeline".into())
         })?;
-        let on_stream_ended: crate::pipeline::StreamEndedCallbackSlot =
-            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let on_stream_ended = crate::pipeline::new_stream_ended_slot();
         let start_guard = if is_pipewire {
             crate::pipeline::PipelineStartGuard::new_with_stream_end(
                 &pipeline,
@@ -112,21 +112,46 @@ impl ScreenCaptureSource {
         let (tx, rx) = mpsc::channel::<RdpFrame>(2);
         let w = width as u32;
         let h = height as u32;
+        let row_bytes = (w as usize) * 4;
+        let expected = row_bytes * (h as usize);
+        let startup_complete_cb = start_guard.startup_complete_flag();
 
         sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |appsink| {
+                    if let Some(ref flag) = startup_complete_cb {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     let sample = appsink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    let caps = sample.caps().ok_or(gst::FlowError::Error)?;
+                    let info = gstreamer_video::VideoInfo::from_caps(caps)
+                        .map_err(|_| gst::FlowError::Error)?;
                     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
-                    let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
-                    let expected = (w * h * 4) as usize;
-                    if map.len() >= expected
+                    let vframe =
+                        gstreamer_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
+                            .map_err(|_| gst::FlowError::Error)?;
+                    let stride = vframe.plane_stride()[0] as usize;
+                    let src_data = vframe.plane_data(0).map_err(|_| gst::FlowError::Error)?;
+                    if stride >= row_bytes
+                        && src_data.len() >= (h as usize).saturating_sub(1) * stride + row_bytes
                         && let Ok(permit) = tx.try_reserve()
                     {
+                        let rgba = if stride == row_bytes {
+                            src_data[..expected].to_vec()
+                        } else {
+                            let mut packed = vec![0u8; expected];
+                            for y in 0..(h as usize) {
+                                let s = y * stride;
+                                let d = y * row_bytes;
+                                packed[d..d + row_bytes]
+                                    .copy_from_slice(&src_data[s..s + row_bytes]);
+                            }
+                            packed
+                        };
                         permit.send(RdpFrame {
                             width: w,
                             height: h,
-                            rgba: map[..expected].to_vec(),
+                            rgba,
                         });
                     }
                     Ok(gst::FlowSuccess::Ok)
@@ -137,7 +162,7 @@ impl ScreenCaptureSource {
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| MediaError::Pipeline(format!("failed to start screen capture: {e}")))?;
-        start_guard.disarm();
+        let _ = start_guard.disarm_deferred();
         info!(
             width,
             height, "Started RGBA screen capture pipeline for RDP sharing"
@@ -166,15 +191,11 @@ impl ScreenCaptureSource {
     /// Registers a one-shot callback invoked when an external desktop-shell stop terminates the
     /// PipeWire screen-share stream.
     pub fn set_on_stream_ended<F: FnOnce() + Send + 'static>(&self, cb: F) {
-        if let Ok(mut guard) = self.on_stream_ended.lock() {
-            *guard = Some(Box::new(cb));
-        }
+        crate::pipeline::register_stream_ended_callback(&self.on_stream_ended, cb);
     }
 
     pub fn stop(&self) {
-        if let Ok(mut guard) = self.on_stream_ended.lock() {
-            *guard = None;
-        }
+        crate::pipeline::clear_stream_ended_callback(&self.on_stream_ended);
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
@@ -549,11 +570,12 @@ pub fn spawn_rdp_sharer(
         }
     }
 
-    // Keep stop_tx alive inside a lightweight tokio task; aborting this JoinHandle
-    // drops stop_tx, which immediately wakes stop_rx and terminates the RDP server thread.
+    // Keep stop_tx alive inside a lightweight tokio task; aborting this JoinHandle drops
+    // stop_tx (waking stop_rx), while a natural RDP server exit drops stop_rx and resolves
+    // `stop_tx.closed().await` so the task never lingers.
     tokio::spawn(async move {
-        let _guard = stop_tx;
-        std::future::pending::<()>().await;
+        let mut guard = stop_tx;
+        guard.closed().await;
     })
 }
 

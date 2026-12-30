@@ -325,9 +325,7 @@ impl std::fmt::Debug for super::WebRtcVideoSender {
 
 impl Drop for super::WebRtcVideoSender {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.on_stream_ended.lock() {
-            *guard = None;
-        }
+        crate::pipeline::clear_stream_ended_callback(&self.on_stream_ended);
         for sink in &self.appsinks {
             sink.set_callbacks(gstreamer_app::AppSinkCallbacks::builder().build());
         }

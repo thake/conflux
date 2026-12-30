@@ -410,8 +410,20 @@ pub(crate) fn handle_switch_to_breakout_room(
                 }
             });
             let fwd_abort = fwd.abort_handle();
-            if let Some(prev) = br_task_slot.lock().await.replace(fwd) {
-                prev.abort();
+            {
+                let mut br_g = br_task_slot.lock().await;
+                if !can_commit_breakout_transition(
+                    &br_gen_ref,
+                    expected_br_gen,
+                    &br_op_gen_ref,
+                    my_br_op_gen,
+                ) {
+                    fwd_abort.abort();
+                    return;
+                }
+                if let Some(prev) = br_g.replace(fwd) {
+                    prev.abort();
+                }
             }
             if let Err(e) = br_backend.join(&join_url, &display_name).await {
                 fwd_abort.abort();
@@ -441,18 +453,25 @@ pub(crate) fn handle_switch_to_breakout_room(
                 }
                 return;
             }
-            if !can_commit_breakout_transition(
-                &br_gen_ref,
-                expected_br_gen,
-                &br_op_gen_ref,
-                my_br_op_gen,
-            ) {
+            let stale_br = {
+                let mut active_g = active_slot.lock().await;
+                if can_commit_breakout_transition(
+                    &br_gen_ref,
+                    expected_br_gen,
+                    &br_op_gen_ref,
+                    my_br_op_gen,
+                ) {
+                    *br_polls_slot.lock().await = br_backend.polls();
+                    *active_g = Some(br_backend);
+                    None
+                } else {
+                    Some(br_backend)
+                }
+            };
+            if let Some(mut stale_b) = stale_br {
                 fwd_abort.abort();
-                let _ = br_backend.leave().await;
-                return;
+                let _ = stale_b.leave().await;
             }
-            *br_polls_slot.lock().await = br_backend.polls();
-            *active_slot.lock().await = Some(br_backend);
         }
         Err(e) => {
             error!(error = %e, "Unsupported breakout room URL; returning to main room");
@@ -778,31 +797,37 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
                 media_res = main_backend.start_webrtc_media().await;
             }
         }
-        if !can_commit_breakout_transition(
-            &ret_gen_ref,
-            expected_ret_gen,
-            &ret_op_gen_ref,
-            my_ret_op_gen,
-        ) {
+        // Commit main_backend inside `active_slot.lock()` BEFORE awaiting `tx_ret.send(...).await`
+        // so a concurrent Leave or breakout switch can never leave `main_backend` overwriting the
+        // newer transition or orphaned without `leave()`.
+        let stale_main = {
+            let mut active_g = active_slot.lock().await;
+            if can_commit_breakout_transition(
+                &ret_gen_ref,
+                expected_ret_gen,
+                &ret_op_gen_ref,
+                my_ret_op_gen,
+            ) {
+                *ret_polls_slot.lock().await = main_backend.polls();
+                *active_g = Some(main_backend);
+                None
+            } else {
+                Some(main_backend)
+            }
+        };
+        if let Some(mut stale_b) = stale_main {
             if let Ok(Some(bridge)) = media_res {
                 let _ = bridge
                     .cmd_tx
                     .try_send(conflux_core::WebRtcMediaCommand::Close);
             }
-            if ret_gen_ref.load(std::sync::atomic::Ordering::SeqCst)
-                == expected_ret_gen
-            {
-                *parked_slot.lock().await = Some(main_backend);
+            if ret_gen_ref.load(std::sync::atomic::Ordering::SeqCst) == expected_ret_gen {
+                *parked_slot.lock().await = Some(stale_b);
             } else {
-                let _ = main_backend.leave().await;
+                let _ = stale_b.leave().await;
             }
             return;
         }
-        // Commit main_backend BEFORE awaiting `tx_ret.send(...).await` so a concurrent Leave or
-        // breakout switch during the send yield can never leave `main_backend` overwriting the
-        // newer transition or orphaned without `leave()`.
-        *ret_polls_slot.lock().await = main_backend.polls();
-        *active_slot.lock().await = Some(main_backend);
         match media_res {
             Ok(Some(bridge)) => {
                 let _ = tx_ret

@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 fn monotonic_video_pts_90k() -> u64 {
     static VIDEO_PTS_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
     let epoch = VIDEO_PTS_EPOCH.get_or_init(std::time::Instant::now);
-    (epoch.elapsed().as_nanos() as u64 * 90_000) / 1_000_000_000
+    ((epoch.elapsed().as_nanos() * 90_000) / 1_000_000_000) as u64
 }
 
 mod audio;

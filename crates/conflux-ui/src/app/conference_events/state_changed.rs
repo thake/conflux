@@ -364,6 +364,11 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                     }
                 };
                 if should_start_av {
+                    // Bump `webrtc_start_gen` so any prior `teardown_media()` async cleanup task
+                    // from a Lobby/reconnect transition cannot clear this session's `nice_ice`,
+                    // `vsr_task`, or `app_sharing_offer`.
+                    ctx.webrtc_start_gen
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let c = Arc::clone(&sfb_c);
                     let nice_slot = Arc::clone(&ctx.nice_ice);
                     let tx = tx_for_media.clone();

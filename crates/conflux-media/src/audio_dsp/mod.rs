@@ -445,6 +445,18 @@ impl SpeechDenoiser {
 
     /// Processes an in-place slice of 48 kHz mono `S16LE` samples according to `mode`,
     /// preserving exact buffer length across arbitrary chunk sizes.
+    /// Releases neural denoiser weights (~20–40 MB) and clears buffered PCM when the live pad
+    /// probe switches into `Off` or `Standard` passthrough mode.
+    pub fn release_models_for_passthrough(&mut self, mode: NoiseSuppressionMode) {
+        if self.last_mode != mode {
+            self.in_queue.clear();
+            self.out_queue.clear();
+            self.df3 = None;
+            self.rnnoise = None;
+            self.last_mode = mode;
+        }
+    }
+
     pub fn process_i16_in_place(
         &mut self,
         samples: &mut [i16],
@@ -623,6 +635,7 @@ pub fn attach_s16le_mono_48k_denoiser_probe_with_dsp(
                 mode,
                 NoiseSuppressionMode::Off | NoiseSuppressionMode::Standard
             ) {
+                proc.release_models_for_passthrough(mode);
                 if let Some(gst::PadProbeData::Buffer(buf)) = &info.data
                     && let Ok(map) = buf.map_readable()
                 {

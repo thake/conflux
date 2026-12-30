@@ -231,7 +231,7 @@ pub(super) fn spawn_audio_sfu_watch(
                     )));
                     break;
                 }
-                SfuEvent::Error { code, reason } => {
+                SfuEvent::Error { code, reason, .. } => {
                     warn!(code, %reason, "BBB 3.0 SFU audio error");
                     let _ = events_tx.send(ConferenceEvent::Error(format!(
                         "BBB audio error ({code}): {reason}"

@@ -354,7 +354,7 @@ impl BackgroundProcessor {
             worker.invalidate_cached_results();
             self.last_active_quality = Some(eff_quality);
         }
-        let slot = worker.free_gpu_slot();
+        let slot = worker.claim_free_gpu_slot();
         let src_tensor = {
             let Some(ref mut gpu) = self.gpu_engine else {
                 return false;

@@ -147,15 +147,24 @@ impl GpuSegActor {
         rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
     }
 
-    fn free_gpu_slot(&self, session_id: u64) -> usize {
-        let Ok(st) = self.shared.0.lock() else {
+    fn claim_free_gpu_slot(&self, session_id: u64) -> usize {
+        let Ok(mut st) = self.shared.0.lock() else {
             return 0;
         };
-        if st.in_flight == Some((session_id, 0)) {
+        let slot = if st.in_flight == Some((session_id, 0)) {
             1
         } else {
             0
+        };
+        // Clear any queued pending job referencing `slot` BEFORE unlocking so the GPU actor
+        // cannot pop and start executing inference on `slot` while the GStreamer thread is
+        // concurrently uploading a newer frame into `ingest_slots[slot]`.
+        if let Some(sess) = st.sessions.get_mut(&session_id)
+            && sess.pending.as_ref().is_some_and(|p| p.slot == slot)
+        {
+            sess.pending = None;
         }
+        slot
     }
 
     fn invalidate_session(&self, session_id: u64) {
@@ -756,9 +765,10 @@ impl AsyncSegmenter {
         GpuSegActor::get().alloc_ingest_tensor(dt, shape)
     }
 
-    /// Returns a GPU ingest slot (`0` or `1`) guaranteed NOT to be in use by an in-flight worker job.
-    pub(super) fn free_gpu_slot(&self) -> usize {
-        GpuSegActor::get().free_gpu_slot(self.session_id)
+    /// Claims a GPU ingest slot (`0` or `1`) guaranteed NOT to be in use by an in-flight or
+    /// queued worker job until the caller submits the uploaded tensor via `submit_gpu_and_wait`.
+    pub(super) fn claim_free_gpu_slot(&self) -> usize {
+        GpuSegActor::get().claim_free_gpu_slot(self.session_id)
     }
 
     /// Invalidates cached masks (e.g. when switching segmentation tier or resolution).

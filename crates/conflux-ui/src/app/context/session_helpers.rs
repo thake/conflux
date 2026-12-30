@@ -31,6 +31,7 @@ pub(crate) async fn abort_and_clear_session_slots(
     expected_gen: u64,
     in_br_slot: &AtomicBool,
     av_neg_slot: &std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    av_act_slot: &std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     as_init_slot: &std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     br_task_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     main_task_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -48,6 +49,14 @@ pub(crate) async fn abort_and_clear_session_slots(
     }
     in_br_slot.store(false, Ordering::SeqCst);
     if let Ok(mut g) = av_neg_slot.lock() {
+        if !still_owner() {
+            return false;
+        }
+        if let Some(h) = g.take() {
+            h.abort();
+        }
+    }
+    if let Ok(mut g) = av_act_slot.lock() {
         if !still_owner() {
             return false;
         }
@@ -204,6 +213,7 @@ mod r18_tests {
         let session_gen = Arc::new(AtomicU64::new(1));
         let in_br = Arc::new(AtomicBool::new(false));
         let av_neg = Arc::new(std::sync::Mutex::new(None));
+        let av_act = Arc::new(std::sync::Mutex::new(None));
         let as_init = Arc::new(std::sync::Mutex::new(None));
         let br_task = Arc::new(tokio::sync::Mutex::new(None));
         let main_task = Arc::new(tokio::sync::Mutex::new(None));
@@ -220,6 +230,7 @@ mod r18_tests {
             let gen_c = Arc::clone(&session_gen);
             let in_br_c = Arc::clone(&in_br);
             let av_c = Arc::clone(&av_neg);
+            let av_act_c = Arc::clone(&av_act);
             let as_c = Arc::clone(&as_init);
             let br_t_c = Arc::clone(&br_task);
             let main_t_c = Arc::clone(&main_task);
@@ -232,8 +243,8 @@ mod r18_tests {
             let polls_c = Arc::clone(&polls_slot);
             async move {
                 abort_and_clear_session_slots(
-                    &gen_c, 1, &in_br_c, &av_c, &as_c, &br_t_c, &main_t_c, &vsr_c, &nice_c,
-                    &offer_c, &msis_c, &labels_c, &br_s_c, &polls_c,
+                    &gen_c, 1, &in_br_c, &av_c, &av_act_c, &as_c, &br_t_c, &main_t_c, &vsr_c,
+                    &nice_c, &offer_c, &msis_c, &labels_c, &br_s_c, &polls_c,
                 )
                 .await
             }

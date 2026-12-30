@@ -203,8 +203,7 @@ impl WebRtcVideoSender {
         });
         let is_webcam_source = matches!(source, VideoSource::Webcam);
         let is_pipewire_screen = matches!(source, VideoSource::PipeWireNode { .. });
-        let on_stream_ended: crate::pipeline::StreamEndedCallbackSlot =
-            Arc::new(std::sync::Mutex::new(None));
+        let on_stream_ended = crate::pipeline::new_stream_ended_slot();
         let start_guard = if is_pipewire_screen {
             crate::pipeline::PipelineStartGuard::new_with_stream_end(
                 &pipeline,
@@ -824,9 +823,7 @@ impl WebRtcVideoSender {
     /// Registers a one-shot callback invoked when an external desktop-shell stop (e.g. GNOME
     /// top-bar "Stop Sharing" button) terminates a PipeWire screen-share stream.
     pub fn set_on_stream_ended<F: FnOnce() + Send + 'static>(&self, cb: F) {
-        if let Ok(mut guard) = self.on_stream_ended.lock() {
-            *guard = Some(Box::new(cb));
-        }
+        crate::pipeline::register_stream_ended_callback(&self.on_stream_ended, cb);
     }
 
     pub fn current_encoded_height(&self) -> u32 {

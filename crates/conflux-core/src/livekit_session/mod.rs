@@ -182,6 +182,7 @@ impl LiveKitSession {
             })
             .collect();
         let local_sid_bg = join_info.local_sid.clone();
+        let local_identity_bg = join_info.local_identity.clone();
         let signal_task = tokio::spawn(async move {
             loop {
                 let ev = match rx.recv().await {
@@ -197,6 +198,7 @@ impl LiveKitSession {
                         let outcome = registry_bg.write().await.apply_participant_updated(
                             &p,
                             &local_sid_bg,
+                            &local_identity_bg,
                             mode,
                         );
                         label_version.fetch_add(1, Ordering::Release);
