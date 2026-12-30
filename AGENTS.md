@@ -51,6 +51,21 @@ Conflux is a native Linux GTK4 + Rust multi-protocol video conferencing client s
   - **Narrow-viewport & HiDPI fit:** All sidebar drawers (`220px` min width at `<800px` windows) and Settings pages (`740px` default) MUST use ellipsizing labels/dropdowns or vertical stacking so localized labels (DE/ES/PL/NL) never clip off-screen with `hscrollbar_policy(Never)`.
   - **Desktop & multi-monitor respect:** Honor explicit user `ShareStartMode::FullWindow` (never force Minimal Mode on KDE/X11/tiling WMs), keep `CoalescedPaintable`'s FrameClock stall watchdog active for occluded windows, and wire standard `Ctrl+Q` (`app.quit`) cleanly through `window.close()`.
 
+## Protocol Boundary Ground Rules (Where Protocol-Specific Code Is Allowed)
+
+| Layer / Crate | Protocol-Specific Code Allowed? | Hard Boundary |
+|---|---|---|
+| **Protocol crates** (`conflux-{sfb,bbb,cms,jitsi,livekit,matrix}`) | **Yes (100% owner)** | Wire signaling, auth, URL parsing, reconnect quirks, mock servers. No GTK, no GStreamer, no cross-protocol imports (only `conflux-livekit` may be shared by BBB 4.0 and MatrixRTC). |
+| **Media crate** (`conflux-media`) | **Standards only (no protocol names)** | Generic media/network standards (WebRTC/`str0m`, SDES-SRTP, `[MS-RTP]` VSR, RDP, SFrame, TURN/STUN, GStreamer, GPU/DSP) configured via typed options/enums. Never branch on conferencing products or signaling URLs. |
+| **Core crate** (`conflux-core`) | **Adapters only (`protocol-*` feature-gated)** | Translates each protocol into unified `MeetingProvider`, `MeetingBackend`, `Capabilities`, `ConferenceEvent`, `MeetingCommand`, `ConferenceMediaBridge`, and `SfbMediaSession`. Every adapter must stay isolated behind its `#[cfg(feature = "protocol-<name>")]` flag. |
+| **UI & CLI crates** (`conflux-ui`, `conflux-cli`) | **No (protocol-blind by default)** | Drive all UI behavior from `Capabilities`, `ReactionPalette`, `ScreenAudioMode`, `ConferenceEvent`, `MeetingCommand`, and `WebRtcMediaCommand`. Never add `[dependencies]` on `conflux-{bbb,cms,jitsi,livekit,matrix}` (`dev-dependencies` for mock E2E tests only). |
+
+**Specific rules enforced on all new code:**
+1. **No `protocol_id()` behavioral branches in `conflux-ui`:** If a protocol differs in behavior (e.g. screenshare FPS, breakout duration, audio mixing, reaction set, moderation action), model it as a typed field/enum on `Capabilities` or `ConferenceMediaBridge` in `conflux-core` — never `if protocol_id == "bbb"`. *(Only cosmetic display formatting and same-protocol origin checks like `validate_breakout_join_url` may inspect `protocol_id`.)*
+2. **One-way ratchet on legacy SfB UI plumbing:** `conflux-ui` still carries a legacy `conflux-sfb` dependency for native G.722/H.264-UC SRTP, VbSS, and RDP pipelines. **Never** add new `conflux_sfb::*` imports, new SfB fields on `AppContext`/`MediaState`, or new `if webrtc { ... } else if srtp { ... }` branches outside `state/media_controls.rs`, `app/vbss.rs`, and `conference_events/sfb_media.rs`; route new SfB session state through `conflux_core::SfbMediaSession`.
+3. **Ephemeral state belongs in `ActiveMeetingState`:** Any per-meeting UI state must live inside `crates/conflux-ui/src/state/active_meeting.rs` so `reset_active_meeting()` clears it atomically across Lobby, Breakout, and Leave transitions regardless of protocol.
+4. **In-meeting actions go through `MeetingCommand`:** Prefer `backend.send_command(MeetingCommand::...)` over adding new optional controller `Arc<Mutex<Option<Arc<dyn ...>>>>` slots on `AppContext`.
+
 ## Workflow & Alignment Rules
 - **TDD for every bug fix:** Whenever a bug is found (by the user, a live test, or a code/UX audit), fix it using strict Test-Driven Development:
   1. Write a failing regression test that reproduces the bug first (or tests the pure-logic boundary if the failure depends on external hardware/DE/WAN state, and explicitly note the external gap).
@@ -72,6 +87,7 @@ Use `make <target>` (or `just <target>` if `just` is installed). Default `CARGO_
 | `make test-core` | `conflux-core --lib` + `resilience_faults` (`--test-threads=2`) |
 | `make test-ux FILTER=R22.3` | Run a single filtered UX regression case (or all if `FILTER` omitted) |
 | `make test-ui` | Full headless GTK4 `ui_e2e` + `atspi_smoke` + `ui_snapshots` (`--test-threads=1`) |
+| `make test-matrix` | Run Tier 1 headless Docker DE/display/audio/no-GPU matrix (`sway\|kwin\|x11-hicolor\|minimal-nogpu-vp8`) |
 | `make verify-live PROTO=bbb4` | Start local Docker stack (`bbb3\|bbb4\|jitsi\|matrix\|livekit`), run live E2E, auto-teardown |
 | `make profile-live PROFILE_SECS=10` | Sample per-thread delta CPU%, RSS, FDs, GPU env, and redacted logs from a live `conflux` process |
 | `make test-all` | Full CI-equivalent check + workspace test suite |
