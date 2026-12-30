@@ -480,6 +480,10 @@ pub(super) fn spawn_cms_media_control_loop(
                             }
                         }
                         Ok(CmsEvent::Reconnected { call_moved, rejoined }) => {
+                            if call_moved || rejoined {
+                                speaking_participants.clear();
+                                let _ = speakers_tx.send(Vec::new());
+                            }
                             let media_unhealthy = {
                                 let guard = peer_for_ctrl.lock().await;
                                 match guard.as_ref() {

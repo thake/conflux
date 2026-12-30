@@ -828,10 +828,8 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 if m.persist_settings {
                     m.settings.save();
                 }
-                m.can_audio
-                    && !hot_switch_audio_devices_selective(&mut m, false, true)
-                    && m.webrtc_mic.is_none()
-                    && m.srtp_audio.is_none()
+                let switched = hot_switch_audio_devices_selective(&mut m, false, true);
+                m.can_audio && !switched && m.webrtc_mic.is_none() && m.srtp_audio.is_none()
             };
             if mic_lost {
                 notify_mic_switch_failed(&c);

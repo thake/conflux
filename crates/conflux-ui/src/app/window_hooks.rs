@@ -75,55 +75,97 @@ pub(crate) fn wire_window_focus_and_chat_visibility_hooks(ctx: &Rc<AppContext>) 
     let people_dock_vis = ctx.meeting.people_dock_btn.clone();
     let chat_scroll_vis = ctx.meeting.chat_scroll.clone();
     let chat_list_vis = ctx.meeting.chat_list.clone();
-    let sync_visible_chat = move |win_visible: bool| {
+    let polls_dock_vis = ctx.meeting.polls_dock_btn.clone();
+    let more_btn_vis = ctx.meeting.more_btn.clone();
+    let win_vis_weak = ctx.window.downgrade();
+    let sync_visible_drawer = move |win_visible: bool| {
         if !win_visible
             || stack_vis.visible_child_name().as_deref() != Some("meeting")
             || !sidebar_vis.is_visible()
-            || sidebar_stack_vis.visible_child_name().as_deref() != Some("chat")
         {
             return;
         }
-        let (count, first_unread_row, had_unread) = {
-            let mut m = media_vis.borrow_mut();
-            let had = m.unread_chat_count > 0;
-            m.unread_chat_count = 0;
-            if let Some(ref pw) = m.presenter_window {
-                pw.sync_control_states(&m);
+        match sidebar_stack_vis.visible_child_name().as_deref() {
+            Some("chat") => {
+                let (count, first_unread_row, had_unread) = {
+                    let mut m = media_vis.borrow_mut();
+                    let had = m.unread_chat_count > 0;
+                    m.unread_chat_count = 0;
+                    if let Some(ref pw) = m.presenter_window {
+                        pw.sync_control_states(&m);
+                    }
+                    (
+                        m.participant_meta.len(),
+                        m.first_unread_chat_row.take(),
+                        had,
+                    )
+                };
+                if had_unread {
+                    sync_drawer_ui(
+                        &sidebar_vis,
+                        &sidebar_stack_vis,
+                        &sidebar_title_vis,
+                        &chat_dock_vis,
+                        &people_dock_vis,
+                        true,
+                        "chat",
+                        count,
+                        0,
+                    );
+                }
+                crate::chat::scroll_chat_on_open(
+                    &chat_scroll_vis,
+                    &chat_list_vis,
+                    first_unread_row,
+                    had_unread,
+                );
             }
-            (
-                m.participant_meta.len(),
-                m.first_unread_chat_row.take(),
-                had,
-            )
-        };
-        if had_unread {
-            sync_drawer_ui(
-                &sidebar_vis,
-                &sidebar_stack_vis,
-                &sidebar_title_vis,
-                &chat_dock_vis,
-                &people_dock_vis,
-                true,
-                "chat",
-                count,
-                0,
-            );
+            Some("polls") => {
+                // Defer by one idle tick so `PresenterWindow`'s Chat button (which restores the
+                // main window immediately before switching the sidebar to `"chat"`) keeps
+                // `has_unread_poll` intact when the user was actually opening Chat.
+                let win_w = win_vis_weak.clone();
+                let stack_c = stack_vis.clone();
+                let sb_c = sidebar_vis.clone();
+                let sbs_c = sidebar_stack_vis.clone();
+                let media_c = Rc::clone(&media_vis);
+                let polls_c = polls_dock_vis.clone();
+                let more_c = more_btn_vis.clone();
+                gtk4::glib::idle_add_local_once(move || {
+                    if win_w.upgrade().is_some_and(|w| w.is_visible())
+                        && stack_c.visible_child_name().as_deref() == Some("meeting")
+                        && sb_c.is_visible()
+                        && sbs_c.visible_child_name().as_deref() == Some("polls")
+                    {
+                        let had = {
+                            let mut m = media_c.borrow_mut();
+                            let prev = m.has_unread_poll;
+                            m.has_unread_poll = false;
+                            prev
+                        };
+                        if had {
+                            more_c.remove_css_class("dock-btn-unread");
+                            crate::theme::set_dock_btn_state(
+                                &polls_c,
+                                "view-list-symbolic",
+                                &crate::i18n::tr("dock.polls"),
+                                crate::theme::DockStyle::Active,
+                            );
+                        }
+                    }
+                });
+            }
+            _ => {}
         }
-        crate::chat::scroll_chat_on_open(
-            &chat_scroll_vis,
-            &chat_list_vis,
-            first_unread_row,
-            had_unread,
-        );
     };
-    let sync_win = sync_visible_chat.clone();
+    let sync_win = sync_visible_drawer.clone();
     ctx.window.connect_visible_notify(move |w| {
         sync_win(w.is_visible());
     });
     let win_w = ctx.window.downgrade();
     ctx.stack.connect_visible_child_name_notify(move |_| {
         if let Some(w) = win_w.upgrade() {
-            sync_visible_chat(w.is_visible());
+            sync_visible_drawer(w.is_visible());
         }
     });
 }

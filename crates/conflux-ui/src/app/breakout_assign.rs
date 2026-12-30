@@ -287,12 +287,18 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
         ctx.meeting.breakout_auto_assign_btn.set_visible(false);
         ctx.meeting.breakout_clear_assign_btn.set_visible(false);
         let self_pid = ctx.media.borrow().self_participant_id.clone();
-        let mut move_roster = roster;
+        let main_self_pid = ctx.main_room_self_participant_id.borrow().clone();
+        let in_breakout = ctx
+            .in_breakout_mode
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let mut move_roster = if in_breakout { Vec::new() } else { roster };
         let mut seen_ids: std::collections::HashSet<String> =
             move_roster.iter().map(|(id, _)| id.clone()).collect();
         for r in &rooms {
             for p in &r.participants {
-                if self_pid.as_deref() == Some(p.user_id.as_str()) {
+                if self_pid.as_deref() == Some(p.user_id.as_str())
+                    || main_self_pid.as_deref() == Some(p.user_id.as_str())
+                {
                     continue;
                 }
                 if seen_ids.insert(p.user_id.clone()) {

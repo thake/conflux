@@ -388,7 +388,12 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                                                 })
                                                 .await;
                                         }
-                                        ev @ ConferenceEvent::BreakoutRoomMoveRequested { .. } => {
+                                        ev @ (ConferenceEvent::BreakoutRoomMoveRequested { .. }
+                                        | ConferenceEvent::StateChanged(
+                                            ConferenceState::Failed(_)
+                                                | ConferenceState::Denied { .. }
+                                                | ConferenceState::Left,
+                                        )) => {
                                             if tx_ev
                                                 .send(UiMsg::SessionScoped {
                                                     session_gen: my_gen,

@@ -101,7 +101,7 @@ pub(crate) fn hot_switch_audio_devices_selective(
         m.local_audio_ssrc,
     ) {
         Ok(mut transport) => {
-            transport.set_muted(mic_muted);
+            transport.set_muted(mic_muted || !m.can_audio);
             transport.set_speaker_muted(spk_muted);
             if let Err(e) = transport.start() {
                 error!(error = %e, "Failed to restart SRTP audio on new device");

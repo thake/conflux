@@ -209,40 +209,6 @@ impl AppContext {
         });
     }
 
-    /// Single source of truth for Breakouts sidebar phase visibility (Setup vs. Active Rooms)
-    /// and protocol-specific moderator controls (duration, free-join, extend, broadcast).
-    pub(crate) fn sync_breakout_phase_visibility(&self) {
-        let can_ctrl = self.can_breakout_control.get();
-        let rooms_empty = self.active_breakout_rooms.borrow().is_empty();
-        let show_setup = can_ctrl && rooms_empty;
-        let show_active = can_ctrl && !rooms_empty;
-
-        self.meeting.breakout_setup_box.set_visible(show_setup);
-        self.meeting
-            .breakout_duration_row
-            .set_visible(show_setup && self.can_breakout_duration.get());
-        self.meeting
-            .breakout_free_join_check
-            .set_visible(show_setup && self.can_breakout_free_join.get());
-        self.meeting.breakout_names_box.set_visible(show_setup);
-
-        self.meeting
-            .breakout_active_controls_box
-            .set_visible(show_active);
-        self.meeting
-            .breakout_extend_btn
-            .set_visible(show_active && self.can_breakout_duration.get());
-        self.meeting
-            .breakout_broadcast_row
-            .set_visible(show_active && self.can_breakout_broadcast.get());
-
-        // Hide the "No active breakout rooms" placeholder during moderator setup so the setup
-        // form and Assign Attendees list stay clean; viewers and active rooms always see the list.
-        self.meeting
-            .breakouts_list
-            .set_visible(!can_ctrl || !rooms_empty);
-    }
-
     /// Single source of truth for applying protocol `Capabilities` to dock buttons,
     /// whiteboard controls, moderator menus, and active local screenshare revocation.
     pub(crate) fn apply_capabilities(
@@ -433,6 +399,12 @@ impl AppContext {
         if !caps.polls {
             self.media.borrow_mut().has_unread_poll = false;
             self.meeting.more_btn.remove_css_class("dock-btn-unread");
+            set_dock_btn_state(
+                &self.meeting.polls_dock_btn,
+                "view-list-symbolic",
+                &tr("dock.polls"),
+                DockStyle::Normal,
+            );
         }
         self.meeting
             .poll_controls_box

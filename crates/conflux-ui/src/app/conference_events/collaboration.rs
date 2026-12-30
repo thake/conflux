@@ -528,6 +528,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         let sgen = vote_sgen.load(std::sync::atomic::Ordering::SeqCst);
                         let btn_w = btn.downgrade();
                         let lbl_w = vote_lbl_c.downgrade();
+                        let opt_box_err = opt_box_c.downgrade();
                         let raw_rev = raw_lbl.clone();
                         let media_err = Rc::clone(&media_vote);
                         let (res_tx, res_rx) = tokio::sync::oneshot::channel::<bool>();
@@ -553,17 +554,32 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         });
                         glib::spawn_future_local(async move {
                             if !res_rx.await.unwrap_or(true) {
-                                {
+                                let cleared = {
                                     let mut m = media_err.borrow_mut();
                                     if m.voted_poll_option.as_ref() == Some(&(pid_err, oid)) {
                                         m.voted_poll_option = None;
+                                        true
+                                    } else {
+                                        false
                                     }
-                                }
+                                };
                                 if let Some(b) = btn_w.upgrade() {
                                     b.remove_css_class("suggested-action");
-                                }
-                                if let Some(l) = lbl_w.upgrade() {
-                                    l.set_text(&raw_rev);
+                                    if let Some(l) = lbl_w.upgrade() {
+                                        l.set_text(&raw_rev);
+                                    }
+                                } else if cleared && let Some(box_w) = opt_box_err.upgrade() {
+                                    let mut c = box_w.first_child();
+                                    while let Some(w) = c {
+                                        w.remove_css_class("suggested-action");
+                                        if let Some(sb) = w.downcast_ref::<Button>()
+                                            && let Some(sl) = sb.child().and_downcast::<Label>()
+                                            && let Some(s) = sl.text().strip_prefix("✓ ")
+                                        {
+                                            sl.set_text(s);
+                                        }
+                                        c = w.next_sibling();
+                                    }
                                 }
                             }
                         });

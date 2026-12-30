@@ -691,6 +691,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
         let video_pic_key = video_picture.clone();
         let pip_key = local_preview_frame.clone();
         let layout_btn_key = layout_btn.clone();
+        let ui_tx_key = ctx.ui_tx.clone();
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             let shortcuts = media_key.borrow().settings.shortcuts.clone();
             let typing = window_key
@@ -849,6 +850,45 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                         &format!("{} (PTT)", tr("dock.mic")),
                         DockStyle::Speaking,
                     );
+                    return glib::Propagation::Stop;
+                }
+                if m.webrtc_mic.is_none()
+                    && m.can_audio
+                    && let Some(outbound_tx) = m
+                        .webrtc_outbound_tx
+                        .as_ref()
+                        .filter(|tx| !tx.is_closed())
+                        .cloned()
+                {
+                    match conflux_media::WebRtcMicSender::start_with_dsp_and_aec(
+                        outbound_tx,
+                        m.selected_mic.as_deref(),
+                        false,
+                        std::sync::Arc::clone(&m.audio_dsp),
+                        m.webrtc_aec_clock.as_ref(),
+                    ) {
+                        Ok(wmic) => {
+                            m.webrtc_mic = Some(wmic);
+                            m.webrtc_mic_wanted_muted = true;
+                            m.ptt_active = true;
+                            m.sync_webrtc_server_mic_mute();
+                            if let Some(ref pw) = m.presenter_window {
+                                pw.sync_control_states(&m);
+                            }
+                            set_dock_btn_state(
+                                &mic_btn_key,
+                                "audio-input-microphone-symbolic",
+                                &format!("{} (PTT)", tr("dock.mic")),
+                                DockStyle::Speaking,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "Failed to lazily start WebRTC mic for PTT");
+                            let _ = ui_tx_key.try_send(crate::state::UiMsg::ActionErrorToast(tr(
+                                "media.mic_switch_failed",
+                            )));
+                        }
+                    }
                     return glib::Propagation::Stop;
                 }
                 if let Some(srtp) = m.srtp_audio.as_mut()

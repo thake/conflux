@@ -420,8 +420,12 @@ impl JitsiClient {
             .breakout_rooms
             .iter()
             .find(|r| r.id == room_id || r.jid == room_id)?;
-        let slug = room.jid.split('@').next().unwrap_or(&room.id);
-        Some(url.breakout_join_url(slug))
+        let target = if room.jid.contains('@') {
+            room.jid.as_str()
+        } else {
+            room.id.as_str()
+        };
+        Some(url.breakout_join_url(target))
     }
 
     pub async fn leave(&self) -> Result<()> {

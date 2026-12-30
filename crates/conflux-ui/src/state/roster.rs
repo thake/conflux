@@ -17,6 +17,19 @@ impl MediaState {
             && !(self.stage_is_whiteboard && (self.hide_whiteboard || has_webrtc_ss))
     }
 
+    /// Returns the SSRC of the WebRTC screen-share tile currently hosted in the Dual-Monitor
+    /// pop-out window (excluded from main-stage layout & strip spotlight counts).
+    pub(crate) fn popped_webrtc_screenshare_ssrc(&self) -> Option<u32> {
+        if self.popout_window.is_some() && self.screen_popped_out {
+            self.remote_tiles
+                .iter()
+                .find(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label))
+                .map(|t| t.ssrc)
+        } else {
+            None
+        }
+    }
+
     /// Computes the number of spotlight slots reserved in Strip modes, matching `stage/layout.rs`.
     pub(crate) fn effective_strip_spotlight_slots(&self, rdp_inline: bool) -> usize {
         if matches!(
@@ -25,10 +38,11 @@ impl MediaState {
         ) {
             return 1;
         }
+        let popped_ssrc = self.popped_webrtc_screenshare_ssrc();
         let pinned_visible = self
             .pinned_ssrcs
             .iter()
-            .filter(|&&s| self.remote_tiles.iter().any(|t| t.ssrc == s))
+            .filter(|&&s| popped_ssrc != Some(s) && self.remote_tiles.iter().any(|t| t.ssrc == s))
             .count();
         if pinned_visible > 0 {
             pinned_visible + usize::from(rdp_inline)

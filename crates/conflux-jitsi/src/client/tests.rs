@@ -712,7 +712,7 @@ async fn jitsi_breakout_move_resolves_real_occupant_jid_and_handles_inbound_move
     assert_eq!(rname, "Room 1");
     assert_eq!(
         jurl.as_deref(),
-        Some(format!("http://127.0.0.1:{port}/br-uuid-1").as_str())
+        Some(format!("http://127.0.0.1:{port}/br-uuid-1?muc=breakout.meet.jitsi").as_str())
     );
 
     let _ = client.leave().await;

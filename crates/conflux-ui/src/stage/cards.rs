@@ -627,7 +627,13 @@ pub(crate) fn position_self_pip(
     // buttons (Enlarge / Hide) are never buried beneath stage overlay controls.
     let top_clear = match corner {
         PipCorner::TopRight => top_base.max(58),
-        PipCorner::TopLeft if stage_is_whiteboard => top_base.max(58),
+        PipCorner::TopLeft if stage_is_whiteboard => {
+            if has_strip && mode == LayoutMode::TopStrip {
+                top_base + 48
+            } else {
+                top_base.max(58)
+            }
+        }
         _ => top_base,
     };
     let bottom_clear = if has_strip && mode == LayoutMode::Speaker {

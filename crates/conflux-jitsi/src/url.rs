@@ -11,6 +11,7 @@ pub struct JitsiMeetingUrl {
     pub jwt: Option<String>,
     pub password: Option<String>,
     pub explicit_ws_url: Option<String>,
+    pub muc_domain_override: Option<String>,
 }
 
 impl std::fmt::Debug for JitsiMeetingUrl {
@@ -94,6 +95,17 @@ impl JitsiMeetingUrl {
             .map(|(_, v)| v.into_owned())
             .filter(|v| !v.is_empty());
 
+        let muc_domain_override = parsed
+            .query_pairs()
+            .find(|(k, _)| k.eq_ignore_ascii_case("muc"))
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+            .filter(|d| {
+                !d.is_empty()
+                    && d.contains('.')
+                    && d.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            });
+
         let is_ws = matches!(parsed.scheme(), "ws" | "wss");
         let explicit_ws_url = if is_ws {
             Some(parsed.as_str().to_string())
@@ -130,6 +142,7 @@ impl JitsiMeetingUrl {
             jwt,
             password,
             explicit_ws_url,
+            muc_domain_override,
         })
     }
 
@@ -138,8 +151,13 @@ impl JitsiMeetingUrl {
     }
 
     /// Builds a joinable breakout room URL preserving custom-domain `jitsi://` routing
-    /// (when the bare `https://` URL would not auto-detect as Jitsi) and forwarding any `?jwt=`.
-    pub fn breakout_join_url(&self, slug: &str) -> String {
+    /// (when the bare `https://` URL would not auto-detect as Jitsi), any `@breakout.<domain>`
+    /// MUC domain override (`?muc=...`), and any `?jwt=`.
+    pub fn breakout_join_url(&self, room_jid_or_slug: &str) -> String {
+        let (slug, muc_domain) = match room_jid_or_slug.split_once('@') {
+            Some((s, d)) => (s, Some(d.trim().to_ascii_lowercase())),
+            None => (room_jid_or_slug, None),
+        };
         let https_url = format!("{}/{slug}", self.origin);
         let base = if Self::match_score(&https_url) == 0 {
             if let Some(rest) = self.origin.strip_prefix("https://") {
@@ -150,11 +168,22 @@ impl JitsiMeetingUrl {
         } else {
             https_url
         };
+        let mut params = Vec::new();
+        if let Some(d) = muc_domain
+            && d.starts_with("breakout.")
+            && d.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            params.push(format!("muc={d}"));
+        }
         if let Some(ref jwt) = self.jwt {
             let encoded: String = url::form_urlencoded::byte_serialize(jwt.as_bytes()).collect();
-            format!("{base}?jwt={encoded}")
-        } else {
+            params.push(format!("jwt={encoded}"));
+        }
+        if params.is_empty() {
             base
+        } else {
+            format!("{base}?{}", params.join("&"))
         }
     }
 
@@ -214,13 +243,21 @@ mod tests {
 
         let custom =
             JitsiMeetingUrl::parse("jitsi://meet.example.com/standup?jwt=tok.123").unwrap();
+        let custom_br = custom.breakout_join_url("room1@breakout.meet.example.com");
         assert_eq!(
-            custom.breakout_join_url("room1"),
-            "jitsi://meet.example.com/room1?jwt=tok.123"
+            custom_br,
+            "jitsi://meet.example.com/room1?muc=breakout.meet.example.com&jwt=tok.123"
         );
+        let parsed_br = JitsiMeetingUrl::parse(&custom_br).unwrap();
+        assert_eq!(parsed_br.room, "room1");
         assert_eq!(
-            u.breakout_join_url("room2"),
-            "https://meet.jit.si/room2?jwt=secret.jwt.val"
+            parsed_br.muc_domain_override.as_deref(),
+            Some("breakout.meet.example.com")
+        );
+        assert_eq!(parsed_br.jwt.as_deref(), Some("tok.123"));
+        assert_eq!(
+            u.breakout_join_url("room2@breakout.meet.jit.si"),
+            "https://meet.jit.si/room2?muc=breakout.meet.jit.si&jwt=secret.jwt.val"
         );
     }
 }

@@ -13,7 +13,12 @@ impl JitsiClient {
             .chars()
             .take(8)
             .collect::<String>();
-        let room_jid = format!("{}@{}", parsed.room, cfg.muc_domain);
+        let muc_domain = parsed
+            .muc_domain_override
+            .as_deref()
+            .filter(|d| d.starts_with("breakout.") && d.ends_with(&format!(".{}", cfg.domain)))
+            .unwrap_or(&cfg.muc_domain);
+        let room_jid = format!("{}@{}", parsed.room, muc_domain);
         let name_clean = if display_name.trim().is_empty() {
             "Fellow Jitster".to_string()
         } else {
@@ -854,7 +859,7 @@ impl JitsiClient {
                                                         }
                                                         s.url
                                                             .as_ref()
-                                                            .map(|u| u.breakout_join_url(slug))
+                                                            .map(|u| u.breakout_join_url(target_jid))
                                                     };
                                                     JitsiEvent::BreakoutMoveRequested {
                                                         room_id,

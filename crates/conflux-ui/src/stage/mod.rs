@@ -74,14 +74,7 @@ pub(crate) fn rebuild_stage(
                 .map(|(_, name)| name.clone())
                 .collect()
         };
-        let popped_webrtc_ss_ssrc = if m.popout_window.is_some() && m.screen_popped_out {
-            m.remote_tiles
-                .iter()
-                .find(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label))
-                .map(|t| t.ssrc)
-        } else {
-            None
-        };
+        let popped_webrtc_ss_ssrc = m.popped_webrtc_screenshare_ssrc();
         let stage_tiles: Vec<RemoteTileData> = if let Some(pop_ssrc) = popped_webrtc_ss_ssrc {
             m.remote_tiles
                 .iter()

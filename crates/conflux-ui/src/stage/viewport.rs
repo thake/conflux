@@ -302,10 +302,21 @@ pub(crate) fn sync_remote_video_viewports(
         return;
     };
     let rdp_inline = m.is_rdp_inline();
+    let popped_ss_ssrc = m.popped_webrtc_screenshare_ssrc();
+    let popped_ss_mid = popped_ss_ssrc.and_then(|s| {
+        m.remote_tiles
+            .iter()
+            .find(|t| t.ssrc == s)
+            .and_then(|t| t.mid.clone())
+    });
+    let stage_tiles: Vec<&crate::state::RemoteTileData> = m
+        .remote_tiles
+        .iter()
+        .filter(|t| popped_ss_ssrc != Some(t.ssrc))
+        .collect();
     let presenter_strip_indices: Vec<usize> =
         if let Some(pw) = m.presenter_window.as_ref().filter(|pw| pw.is_visible()) {
-            let cam_labels: Vec<(usize, &str)> = m
-                .remote_tiles
+            let cam_labels: Vec<(usize, &str)> = stage_tiles
                 .iter()
                 .enumerate()
                 .filter(|(_, t)| !crate::state::is_screen_share_tile(t.ssrc, &t.label))
@@ -330,24 +341,13 @@ pub(crate) fn sync_remote_video_viewports(
             Vec::new()
         };
     let active_speaker_ssrc = m.active_speaker_name.as_deref().and_then(|speaker| {
-        m.remote_tiles
+        stage_tiles
             .iter()
             .find(|t| t.label.eq_ignore_ascii_case(speaker))
             .map(|t| t.ssrc)
     });
-    let popped_ss = if m.popout_window.is_some() && m.screen_popped_out {
-        m.remote_tiles
-            .iter()
-            .find(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label))
-            .map(|t| (t.ssrc, t.mid.clone()))
-    } else {
-        None
-    };
-    let popped_ss_ssrc = popped_ss.as_ref().map(|(s, _)| *s);
-    let tile_refs: Vec<(u32, Option<&str>, bool)> = m
-        .remote_tiles
+    let tile_refs: Vec<(u32, Option<&str>, bool)> = stage_tiles
         .iter()
-        .filter(|t| popped_ss_ssrc != Some(t.ssrc))
         .map(|t| {
             (
                 t.ssrc,
@@ -378,7 +378,7 @@ pub(crate) fn sync_remote_video_viewports(
         m.right_strip_width,
         &tile_refs,
     );
-    if let Some((_, Some(pop_mid))) = popped_ss {
+    if let Some(pop_mid) = popped_ss_mid {
         let s = scale.max(1);
         reports.push((pop_mid, 1920 * s, 1080 * s, true, 1));
     }

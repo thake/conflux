@@ -712,6 +712,14 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
             repark_or_leave(&parked_slot, &ret_gen_ref, expected_ret_gen, main_backend).await;
             return;
         }
+        let main_caps = main_backend.capabilities();
+        let _ = tx_ret
+            .send(UiMsg::BreakoutScoped {
+                session_gen: expected_ret_gen,
+                breakout_gen: my_ret_op_gen,
+                msg: Box::new(UiMsg::CapabilitiesUpdated(main_caps)),
+            })
+            .await;
         if let Some(self_id) = saved_main_self_id {
             let _ = tx_ret
                 .send(UiMsg::BreakoutScoped {
@@ -784,7 +792,6 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
                 media_res = main_backend.start_webrtc_media().await;
             }
         }
-        let main_caps = main_backend.capabilities();
         // Commit main_backend inside `active_slot.lock()` BEFORE awaiting `tx_ret.send(...).await`
         // so a concurrent Leave or breakout switch can never leave `main_backend` overwriting the
         // newer transition or orphaned without `leave()`.
@@ -812,13 +819,6 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
             repark_or_leave(&parked_slot, &ret_gen_ref, expected_ret_gen, stale_b).await;
             return;
         }
-        let _ = tx_ret
-            .send(UiMsg::BreakoutScoped {
-                session_gen: expected_ret_gen,
-                breakout_gen: my_ret_op_gen,
-                msg: Box::new(UiMsg::CapabilitiesUpdated(main_caps)),
-            })
-            .await;
         match media_res {
             Ok(Some(bridge)) => {
                 let _ = tx_ret
