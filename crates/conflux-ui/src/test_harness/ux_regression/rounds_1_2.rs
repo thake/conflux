@@ -659,17 +659,17 @@ pub(super) async fn run_rounds_1_2(
         *ran_cases += 1;
         {
             let mut m = media_u.borrow_mut();
-            m.rdp_active = true;
+            m.stage_content_active = true;
             m.stage_is_whiteboard = true;
             m.fake_screen_sharing = true;
         }
         share_btn_u.emit_clicked();
         tick().await;
         let m = media_u.borrow();
-        if !m.rdp_active || !m.stage_is_whiteboard {
+        if !m.stage_content_active || !m.stage_is_whiteboard {
             failures.push(format!(
-                    "R2.8: stopping local screen share destroyed active whiteboard (rdp_active={}, is_wb={})",
-                    m.rdp_active, m.stage_is_whiteboard
+                    "R2.8: stopping local screen share destroyed active whiteboard (stage_content_active={}, is_wb={})",
+                    m.stage_content_active, m.stage_is_whiteboard
                 ));
         }
     }
@@ -683,7 +683,7 @@ pub(super) async fn run_rounds_1_2(
                 let mut m = media_u.borrow_mut();
                 m.roster_participants = vec![("p1".into(), "Bob".into())];
                 m.remote_tiles.clear();
-                m.rdp_active = false;
+                m.stage_content_active = false;
                 m.stage_is_whiteboard = false;
             }
             pw.show(&media_u);
@@ -761,7 +761,7 @@ pub(super) async fn run_rounds_1_2(
         *ran_cases += 1;
         {
             let mut m = media_u.borrow_mut();
-            m.rdp_active = true;
+            m.stage_content_active = true;
             m.stage_is_whiteboard = true;
             m.hide_whiteboard = false;
             m.screen_zoom = 1.5;

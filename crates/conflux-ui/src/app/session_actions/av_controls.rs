@@ -318,7 +318,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                         return;
                     }
                     Err(e) => {
-                        error!(error = %e, "Failed to start WebRTC/LiveKit webcam sender");
+                        error!(error = %e, "Failed to start WebRTC webcam sender");
                         let _ = tx_cam_err.try_send(UiMsg::ActionErrorToast(crate::i18n::tr_fmt(
                             "media.camera_failed",
                             &[("err", &e.to_string())],

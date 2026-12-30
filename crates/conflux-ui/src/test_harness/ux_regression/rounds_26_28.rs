@@ -74,7 +74,7 @@ pub(super) async fn run_rounds_26_28(
             )))
             .await;
         tick().await;
-        media_u.borrow_mut().rdp_active = true;
+        media_u.borrow_mut().stage_content_active = true;
         h.popout_screen_check.set_active(true);
         tick().await;
 

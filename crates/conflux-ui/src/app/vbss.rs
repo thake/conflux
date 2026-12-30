@@ -40,11 +40,11 @@ pub(crate) fn try_start_vbss_screencast(
             h.abort();
         }
         clear_vbss_state(&mut m, &ctx.rt, &ctx.sfb_media.vbss_gen);
-        let was_rdp = m.rdp_active;
-        m.rdp_active = false;
+        let was_rdp = m.stage_content_active;
+        m.stage_content_active = false;
         if was_rdp {
             m.screen_popped_out = false;
-            m.rdp_resolution = None;
+            m.stage_content_resolution = None;
             m.screen_zoom = 1.0;
         }
         m.screencast = Some(sc);
@@ -148,8 +148,8 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
         ctx.portal_session_gen.fetch_add(1, Ordering::SeqCst);
         m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
         m.auto_unfullscreen_placement_gen = None;
-        m.rdp_active = false;
-        m.rdp_resolution = None;
+        m.stage_content_active = false;
+        m.stage_content_resolution = None;
         m.screen_zoom = 1.0;
         m.screen_popped_out = false;
         m.fake_screen_sharing = false;
@@ -569,7 +569,7 @@ pub(crate) fn handle_vbss_media_ready(
                             prev.abort();
                         }
                         m.vbss_video_rx = Some(rx);
-                        m.rdp_active = true;
+                        m.stage_content_active = true;
                         m.stage_is_whiteboard = false;
                         if !m.screen_popped_out && m.layout_mode == LayoutMode::Gallery {
                             let target = m.settings.pinned_layout_mode();

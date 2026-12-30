@@ -64,7 +64,7 @@ impl MediaState {
     /// Restores the pre-screenshare layout (e.g. `Gallery`) once no remote screen shares remain
     /// and the user has no remaining manual pins.
     pub(crate) fn maybe_restore_layout_after_screenshare(&mut self) -> Option<LayoutMode> {
-        let has_remote_share = (self.rdp_active && !self.stage_is_whiteboard)
+        let has_remote_share = (self.stage_content_active && !self.stage_is_whiteboard)
             || self
                 .remote_tiles
                 .iter()

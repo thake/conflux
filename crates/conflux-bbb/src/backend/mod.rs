@@ -525,8 +525,19 @@ fn map_bbb_event(ev: BbbEvent) -> Option<ConferenceEvent> {
                 bridges.summary()
             };
             let sfu_ready = bridges.uses_sfu();
+            let detail = format!("{} · Media: {}", version.label(), media_str);
+            let ver = version.label().replace("BigBlueButton", "BBB");
+            let transport =
+                if livekit_ready || bridges.summary().to_ascii_lowercase().contains("livekit") {
+                    "LiveKit"
+                } else if sfu_ready {
+                    "SFU"
+                } else {
+                    "WebRTC"
+                };
             ConferenceEvent::ServerInfo {
-                detail: format!("{} · Media: {}", version.label(), media_str),
+                detail,
+                compact_badge: Some(format!("{ver} · {transport}")),
                 media_ready: livekit_ready || sfu_ready,
             }
         }

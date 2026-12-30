@@ -191,7 +191,7 @@ pub(super) async fn run_rounds_24_28(
         h.video_picture.set_paintable(Some(&dummy_paintable()));
         {
             let mut m = media_u.borrow_mut();
-            m.rdp_active = true;
+            m.stage_content_active = true;
             m.stage_is_whiteboard = true;
             m.screen_popped_out = false;
             m.layout_mode = LayoutMode::SideBySide;
@@ -243,7 +243,7 @@ pub(super) async fn run_rounds_24_28(
         h.video_picture.set_paintable(Some(&dummy_paintable()));
         {
             let mut m = media_u.borrow_mut();
-            m.rdp_active = true;
+            m.stage_content_active = true;
             m.stage_is_whiteboard = false;
             m.fake_screen_sharing = true;
         }

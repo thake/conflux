@@ -631,6 +631,7 @@ impl MeetingBackend for LiveKitBackend {
             .send(ConferenceEvent::StateChanged(ConferenceState::Connected));
         let _ = self.events_tx.send(ConferenceEvent::ServerInfo {
             detail: format!("{ver} · Room: {room}"),
+            compact_badge: Some("LiveKit Meet".into()),
             media_ready: true,
         });
         Ok(())

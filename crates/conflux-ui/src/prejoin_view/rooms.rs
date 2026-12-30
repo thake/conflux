@@ -165,40 +165,11 @@ pub(crate) enum PassphraseMode {
     Passcode,
 }
 
-/// Normalizes user-typed meeting links before protocol detection or joining.
-/// Prepends `https://` (or `http://` for loopback hosts) when the user omits the scheme
-/// (e.g. `meet.jit.si/standup` -> `https://meet.jit.si/standup`).
+/// Normalizes user-typed meeting links before protocol detection or joining by delegating
+/// custom-scheme preservation to registered protocol providers and prepending `https://`
+/// (or `http://` for loopback hosts) when the scheme was omitted.
 pub(crate) fn normalize_meeting_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if trimmed.contains("://")
-        || lower.starts_with("lync15:")
-        || lower.starts_with("lync15classic:")
-        || lower.starts_with("sfb:")
-        || lower.starts_with("conf:")
-    {
-        return trimmed.to_string();
-    }
-    let host_part = trimmed
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let is_loopback = host_part == "localhost"
-        || host_part.starts_with("localhost:")
-        || host_part == "127.0.0.1"
-        || host_part.starts_with("127.0.0.1:")
-        || host_part.starts_with("[::1]");
-    if is_loopback {
-        format!("http://{trimmed}")
-    } else if host_part.contains('.') && !trimmed.contains(' ') {
-        format!("https://{trimmed}")
-    } else {
-        trimmed.to_string()
-    }
+    crate::registry::default_registry().normalize_url(raw)
 }
 
 /// Detects from a meeting URL alone whether end-to-end encryption (E2EE) passphrase input
@@ -242,15 +213,10 @@ pub(crate) fn extract_url_e2ee_secret(url: &str) -> Option<String> {
 }
 
 /// Returns `true` when a join error message specifically indicates the server requires a
-/// meeting passcode/access code/PIN (never firing on generic JWT/Matrix/SfB HTTP 401 errors).
+/// meeting passcode/access code/PIN (e.g. `CoreError::PasscodeRequired`).
 pub(crate) fn error_requests_passcode(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("access token")
-        || lower.contains("jwt")
-        || lower.contains("matrix")
-        || lower.contains("guest access")
-        || lower.contains("sessiontoken")
-    {
+    if lower.contains("access token") || lower.contains("jwt") || lower.contains("guest access") {
         return false;
     }
     lower.contains("passcode")
@@ -259,7 +225,6 @@ pub(crate) fn error_requests_passcode(err: &str) -> bool {
         || lower.contains("invalidaccesscode")
         || lower.contains("pin required")
         || lower.contains("room password")
-        || (lower.contains("cms") && (lower.contains("401") || lower.contains("unauthorized")))
 }
 
 /// Appends or replaces the `passcode=` query parameter on a meeting URL (e.g. CMS Web Bridge 3

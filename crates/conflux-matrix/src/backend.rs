@@ -460,6 +460,7 @@ impl MeetingBackend for MatrixBackend {
             .send(ConferenceEvent::CapabilitiesChanged(matrix_capabilities()));
         let _ = self.events_tx.send(ConferenceEvent::ServerInfo {
             detail: "MatrixRTC · Element Call (LiveKit SFU)".into(),
+            compact_badge: Some("MatrixRTC · LiveKit".into()),
             media_ready: true,
         });
         let _ = self

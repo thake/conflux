@@ -161,7 +161,7 @@ pub(super) async fn run_rounds_6_9(
     if crate::test_harness::ux_should_run("R6.3") {
         *ran_cases += 1;
         stack_u.set_visible_child_name("meeting");
-        media_u.borrow_mut().rdp_active = false;
+        media_u.borrow_mut().stage_content_active = false;
         media_u.borrow_mut().screen_capture = None;
         media_u.borrow_mut().fake_screen_sharing = true;
         stats_popover_u.popup();
@@ -252,7 +252,7 @@ pub(super) async fn run_rounds_6_9(
         stack_u.set_visible_child_name("meeting");
         {
             let mut m = media_u.borrow_mut();
-            m.rdp_active = false;
+            m.stage_content_active = false;
             m.screen_capture = None;
             m.webrtc_screen_tx = None;
             m.fake_screen_sharing = false;
@@ -538,7 +538,7 @@ pub(super) async fn run_rounds_6_9(
         };
         {
             let mut m = media_u.borrow_mut();
-            m.rdp_active = false;
+            m.stage_content_active = false;
             m.pinned_ssrcs.clear();
             m.remote_tiles.clear();
             m.remote_tiles.push(crate::state::RemoteTileData {
@@ -711,7 +711,7 @@ pub(super) async fn run_rounds_6_9(
         let (vp_tx, mut vp_rx) = tokio::sync::mpsc::channel::<conflux_core::WebRtcMediaCommand>(16);
         {
             let mut m = media_u.borrow_mut();
-            m.rdp_active = false;
+            m.stage_content_active = false;
             m.pinned_ssrcs.clear();
             m.roster_participants = vec![
                 ("PA_alice".into(), "Alice".into()),

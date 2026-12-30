@@ -312,11 +312,7 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                 match provider.create_backend() {
                     Ok(mut backend) => {
                         let caps = backend.capabilities();
-                        let badge = if provider.protocol_id() == "sfb" {
-                            "SfB 2019 · SRTP".to_string()
-                        } else {
-                            provider.display_name().to_string()
-                        };
+                        let badge = provider.initial_badge().to_string();
                         if let Ok(mut g) = sfb_slot_ref.lock() {
                             *g = conflux_sfb::sfb_client_from_backend(backend.as_ref());
                         }

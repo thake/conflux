@@ -347,6 +347,7 @@ async fn live_bbb_30_sfu_audio_video_and_screenshare() {
         if let Ok(Ok(ConferenceEvent::ServerInfo {
             detail,
             media_ready: ready,
+            ..
         })) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await
         {
             println!("[LIVE-SFU] ServerInfo: {detail} (media_ready={ready})");
@@ -529,6 +530,7 @@ async fn live_bbb_interop_av_and_screenshare() {
         if let Ok(Ok(ConferenceEvent::ServerInfo {
             detail,
             media_ready: ready,
+            ..
         })) = tokio::time::timeout(Duration::from_millis(250), events.recv()).await
         {
             println!("[INTEROP] ServerInfo: {detail} (media_ready={ready})");

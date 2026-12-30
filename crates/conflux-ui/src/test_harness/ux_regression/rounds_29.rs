@@ -1,7 +1,7 @@
 //! Round 29 UX regression cases (real live BBB 3.0 test-drive findings applied across all protocols):
 //! - R29.1: Always-on start-screen mic meter (no visible Test Mic button on Pre-Join; stops on meeting/lobby, auto-restarts on returning to Join).
 //! - R29.2: High-contrast Pre-Join error banner (`.join-status-error` + `⚠` prefix on invalid URL, cleared when typing).
-//! - R29.3: Stale whiteboard `rdp_active=true && stage_is_whiteboard=true` never reports `"Screen Share: ..."` in connection popover, AND screen share uses an independent bitrate controller unaffected by webcam `cameraQualityThresholds`.
+//! - R29.3: Stale whiteboard `stage_content_active=true && stage_is_whiteboard=true` never reports `"Screen Share: ..."` in connection popover, AND screen share uses an independent bitrate controller unaffected by webcam `cameraQualityThresholds`.
 //! - R29.4: Raised-hand `✋` badges render on remote video tiles, avatar tiles, Minimal Presenter Companion tiles, AND local self-view PiP.
 //! - R29.5: Simplified Minimal Presenter Companion prioritizes `recent_speakers`, centers footer `chat_btn`, and "Full Window" restores `main_window`.
 //! - R29.6: Full-monitor share auto-hides `main_window` (keeping app alive) + shows Minimal Mode, and `UiMsg::ScreenCastEndedExternally` cleanly stops share & restores `main_window`.
@@ -86,7 +86,7 @@ pub(super) async fn run_rounds_29(
         h.url_entry.set_text("");
     }
 
-    // R29.3: Whiteboard `rdp_active=true && stage_is_whiteboard=true` must NOT report
+    // R29.3: Whiteboard `stage_content_active=true && stage_is_whiteboard=true` must NOT report
     // `"Screen Share: ..."` in the connection popover, AND screen share must use its own
     // `webrtc_screen_quality` controller unaffected by webcam `cameraQualityThresholds`.
     if crate::test_harness::ux_should_run("R29.3") {
@@ -104,9 +104,9 @@ pub(super) async fn run_rounds_29(
         let (out_tx, _out_rx) = tokio::sync::mpsc::channel(8);
         {
             let mut m = media_u.borrow_mut();
-            m.rdp_active = true;
+            m.stage_content_active = true;
             m.stage_is_whiteboard = true;
-            m.rdp_resolution = Some((1280, 960));
+            m.stage_content_resolution = Some((1280, 960));
             m.webrtc_quality = Some(Arc::clone(&webcam_q));
             m.webrtc_outbound_tx = Some(out_tx);
         }

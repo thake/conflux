@@ -375,7 +375,7 @@ fn schedule_strip_settle(ctx: &StripSettleCtx, delay_ms: u64) {
             let m = media_c.borrow();
             let sw = stage_c.width().max(0) as u32;
             let sh = stage_c.height().max(0) as u32;
-            let rdp_inline = m.is_rdp_inline();
+            let rdp_inline = m.is_stage_content_inline();
             let dock_self = m
                 .docked_self_tile
                 .as_ref()

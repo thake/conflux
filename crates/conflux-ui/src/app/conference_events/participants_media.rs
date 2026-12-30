@@ -689,10 +689,11 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
         }
         ConferenceEvent::ServerInfo {
             detail,
+            compact_badge,
             media_ready,
         } => {
             info!(%detail, media_ready, "Conference server metadata updated");
-            let badge = format_compact_protocol_badge(&detail);
+            let badge = format_compact_protocol_badge(&detail, compact_badge.as_deref());
             if !badge.is_empty() {
                 protocol_badge_for_loop.set_text(&badge);
                 if stack.visible_child_name().as_deref() == Some("meeting") {
@@ -727,62 +728,57 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 let my_ws_gen = ws_gen_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 let tx = tx_for_media.clone();
                 let handle = rt_for_media.spawn(async move {
-                // Wait briefly if join() is still storing the newly-connected backend into active_slot
-                let mut started = false;
-                for _ in 0..80 {
-                    if gen_check.load(std::sync::atomic::Ordering::SeqCst)
-                        != start_gen
-                        || ws_gen_ref
-                            .load(std::sync::atomic::Ordering::SeqCst)
-                            != my_ws_gen
-                    {
-                        return;
-                    }
-                    let guard = backend_slot.lock().await;
-                    if let Some(backend) = guard.as_ref() {
-                        match backend.start_webrtc_media().await {
-                            Ok(Some(bridge)) => {
-                                if gen_check
-                                    .load(std::sync::atomic::Ordering::SeqCst)
-                                    == start_gen
-                                    && ws_gen_ref.load(
-                                        std::sync::atomic::Ordering::SeqCst,
-                                    ) == my_ws_gen
-                                {
-                                    let _ = tx
-                                        .send(UiMsg::WebRtcMediaReady {
-                                            start_gen: my_ws_gen,
-                                            bridge,
-                                        })
-                                        .await;
-                                } else {
-                                    let _ = bridge.cmd_tx.try_send(
-                                        conflux_core::WebRtcMediaCommand::Close,
-                                    );
-                                }
-                                started = true;
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                error!(error = %e, "Failed to start WebRTC/LiveKit media bridge");
-                            }
+                    // Wait briefly if join() is still storing the newly-connected backend into active_slot
+                    let mut started = false;
+                    for _ in 0..80 {
+                        if gen_check.load(std::sync::atomic::Ordering::SeqCst) != start_gen
+                            || ws_gen_ref.load(std::sync::atomic::Ordering::SeqCst) != my_ws_gen
+                        {
+                            return;
                         }
-                        break;
+                        let guard = backend_slot.lock().await;
+                        if let Some(backend) = guard.as_ref() {
+                            match backend.start_webrtc_media().await {
+                                Ok(Some(bridge)) => {
+                                    if gen_check.load(std::sync::atomic::Ordering::SeqCst)
+                                        == start_gen
+                                        && ws_gen_ref.load(std::sync::atomic::Ordering::SeqCst)
+                                            == my_ws_gen
+                                    {
+                                        let _ = tx
+                                            .send(UiMsg::WebRtcMediaReady {
+                                                start_gen: my_ws_gen,
+                                                bridge,
+                                            })
+                                            .await;
+                                    } else {
+                                        let _ = bridge
+                                            .cmd_tx
+                                            .try_send(conflux_core::WebRtcMediaCommand::Close);
+                                    }
+                                    started = true;
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    error!(error = %e, "Failed to start WebRTC media bridge");
+                                }
+                            }
+                            break;
+                        }
+                        drop(guard);
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
-                    drop(guard);
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                if !started
-                    && gen_check.load(std::sync::atomic::Ordering::SeqCst)
-                        == start_gen
-                    && ws_gen_ref.load(std::sync::atomic::Ordering::SeqCst)
-                        == my_ws_gen
-                {
-                    let _ = tx
-                        .send(UiMsg::WebRtcMediaFailed { start_gen: my_ws_gen })
-                        .await;
-                }
-            });
+                    if !started
+                        && gen_check.load(std::sync::atomic::Ordering::SeqCst) == start_gen
+                        && ws_gen_ref.load(std::sync::atomic::Ordering::SeqCst) == my_ws_gen
+                    {
+                        let _ = tx
+                            .send(UiMsg::WebRtcMediaFailed {
+                                start_gen: my_ws_gen,
+                            })
+                            .await;
+                    }
+                });
                 if let Ok(mut g) = webrtc_start_task_for_loop.lock()
                     && let Some(prev) = g.replace(handle)
                 {

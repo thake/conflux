@@ -212,7 +212,7 @@ pub fn run_gtk4_memory_safety_suite(app: &Application) {
         let media_weak = Rc::downgrade(&media);
         {
             let mut m = media.borrow_mut();
-            m.rdp_active = true;
+            m.stage_content_active = true;
             m.screen_popped_out = true;
         }
         crate::stage::sync_popout_window(

@@ -12,15 +12,6 @@ pub(super) fn handle_screen_share_started(
     let rt = Arc::clone(&ctx.rt);
     let share_btn = ctx.meeting.share_btn.clone();
     let status_pill = ctx.header.status_pill.clone();
-    if let Some(sfb_c) = ctx.active_sfb_client()
-        && sfb_c.try_read().ok().is_some_and(|c| c.is_vbss_enabled())
-        && !presenter_id.starts_with('/')
-    {
-        // On VbSS-enabled SfB 2019/SE servers, ignore synthetic `"presenter"` events from
-        // `conversation.activeModalities`; wait for the authoritative `rel="applicationSharer"`
-        // event carrying the participant URI.
-        return;
-    }
     status_pill.set_tooltip_text(Some(&format!("{presenter_name} is sharing their screen")));
     let local_name = {
         let raw = name_entry.text().trim().to_string();
@@ -72,7 +63,7 @@ pub(super) fn handle_screen_share_started(
             m.fake_screen_sharing = false;
             m.stop_screenshare_pipelines_async(&rt);
             if !m.stage_is_whiteboard {
-                m.rdp_active = false;
+                m.stage_content_active = false;
             }
             let unfs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
             (m.presenter_window.clone(), m.webrtc_cmd_tx.clone(), unfs)

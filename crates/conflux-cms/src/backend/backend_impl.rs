@@ -136,6 +136,7 @@ impl MeetingBackend for CmsBackend {
                                     detail: format!(
                                         "Cisco Meeting Server · Meeting {meeting_label}"
                                     ),
+                                    compact_badge: Some("CMS Web Bridge 3".into()),
                                     media_ready: true,
                                 });
                             }
@@ -235,6 +236,11 @@ impl MeetingBackend for CmsBackend {
                         }
                         let _ = tx.send(ConferenceEvent::ServerInfo {
                             detail,
+                            compact_badge: Some(if info.recording_active {
+                                "CMS · Recording".into()
+                            } else {
+                                "CMS Web Bridge 3".into()
+                            }),
                             media_ready: !in_lobby_bg,
                         });
                     }

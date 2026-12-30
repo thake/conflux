@@ -313,7 +313,7 @@ pub(crate) fn sync_remote_video_viewports(
     let Some(cmd_tx) = m.webrtc_cmd_tx.clone() else {
         return;
     };
-    let rdp_inline = m.is_rdp_inline();
+    let rdp_inline = m.is_stage_content_inline();
     let popped_ss_ssrc = m.popped_webrtc_screenshare_ssrc();
     let popped_ss_mid = popped_ss_ssrc.and_then(|s| {
         m.remote_tiles

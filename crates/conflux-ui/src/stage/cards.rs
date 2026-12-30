@@ -48,7 +48,7 @@ pub(crate) fn sync_popout_window(
             .iter()
             .find(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label))
             .map(|t| (t.paintable.clone(), t.label.clone()));
-        let rdp_eligible = m.rdp_active && !(m.stage_is_whiteboard && m.hide_whiteboard);
+        let rdp_eligible = m.stage_content_active && !(m.stage_is_whiteboard && m.hide_whiteboard);
         let target = if !m.screen_popped_out {
             None
         } else if let Some((paintable, lbl)) = webrtc_ss {
@@ -420,7 +420,10 @@ pub(super) fn make_screen_card(
         .css_classes(["video-tile"])
         .build();
     if zoom > 1.05 {
-        let (rdp_w, rdp_h) = media.borrow().rdp_resolution.unwrap_or((1280, 720));
+        let (rdp_w, rdp_h) = media
+            .borrow()
+            .stage_content_resolution
+            .unwrap_or((1280, 720));
         // Scale relative to the larger of the live stage viewport and native slide/screen size so
         // 125%–150%+ always enlarges visibly even on maximized 1080p/1440p/4K displays.
         let stage_w = stage_container.width().max(0) as u32;
@@ -512,7 +515,12 @@ pub(super) fn make_screen_card(
                 let next = (prev + step).clamp(1.0, 3.0);
                 let diff = (next - prev).abs() > 0.01;
                 m.screen_zoom = next;
-                (diff, prev, next, m.rdp_resolution.unwrap_or((1280, 720)))
+                (
+                    diff,
+                    prev,
+                    next,
+                    m.stage_content_resolution.unwrap_or((1280, 720)),
+                )
             };
             if changed {
                 let crossed_threshold = (prev_zoom > 1.05) != (next_zoom > 1.05);
@@ -565,7 +573,7 @@ pub(super) fn make_screen_card(
             let (base_w, base_h) = {
                 let mut m = media_z.borrow_mut();
                 m.screen_zoom = target;
-                m.rdp_resolution.unwrap_or((1280, 720))
+                m.stage_content_resolution.unwrap_or((1280, 720))
             };
             if target > 1.05 {
                 // Only mutate Picture size_request in-place when already wrapped in a ScrolledWindow;

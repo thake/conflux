@@ -652,9 +652,9 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             video_picture.set_paintable(Some(&tex));
             let (became_active, switched_layout) = {
                 let mut m = media.borrow_mut();
-                m.rdp_resolution = Some((frame.width, frame.height));
-                if !m.rdp_active || m.stage_is_whiteboard {
-                    m.rdp_active = true;
+                m.stage_content_resolution = Some((frame.width, frame.height));
+                if !m.stage_content_active || m.stage_is_whiteboard {
+                    m.stage_content_active = true;
                     m.stage_is_whiteboard = false;
                     let switched = if !m.screen_popped_out && m.layout_mode == LayoutMode::Gallery {
                         let target = m.settings.pinned_layout_mode();

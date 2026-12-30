@@ -38,7 +38,7 @@ pub(crate) struct ActiveMeetingState {
     pub(crate) screen_popped_out: bool,
     pub(crate) av_started: bool,
     pub(crate) app_sharing_started: bool,
-    pub(crate) rdp_active: bool,
+    pub(crate) stage_content_active: bool,
     pub(crate) fake_screen_sharing: bool,
     pub(crate) unread_chat_count: usize,
     /// Weak reference to the oldest unread `ListBoxRow` appended while Chat was hidden/unmapped.
@@ -49,7 +49,7 @@ pub(crate) struct ActiveMeetingState {
     pub(crate) recent_speakers: VecDeque<String>,
     pub(crate) connected_since: Option<std::time::Instant>,
     pub(crate) screen_zoom: f64,
-    pub(crate) rdp_resolution: Option<(u32, u32)>,
+    pub(crate) stage_content_resolution: Option<(u32, u32)>,
     pub(crate) ptt_active: bool,
     pub(crate) typing_users: HashMap<String, std::time::Instant>,
     pub(crate) raised_hands: HashSet<String>,
@@ -86,7 +86,7 @@ impl Default for ActiveMeetingState {
             screen_popped_out: false,
             av_started: false,
             app_sharing_started: false,
-            rdp_active: false,
+            stage_content_active: false,
             fake_screen_sharing: false,
             unread_chat_count: 0,
             first_unread_chat_row: None,
@@ -94,7 +94,7 @@ impl Default for ActiveMeetingState {
             recent_speakers: VecDeque::new(),
             connected_since: None,
             screen_zoom: 1.0,
-            rdp_resolution: None,
+            stage_content_resolution: None,
             ptt_active: false,
             typing_users: HashMap::new(),
             raised_hands: HashSet::new(),
@@ -154,14 +154,14 @@ mod tests {
         s.screen_popped_out = true;
         s.av_started = true;
         s.app_sharing_started = true;
-        s.rdp_active = true;
+        s.stage_content_active = true;
         s.fake_screen_sharing = true;
         s.unread_chat_count = 7;
         s.active_speaker_name = Some("Alice".into());
         s.recent_speakers.push_back("Alice".into());
         s.connected_since = Some(std::time::Instant::now());
         s.screen_zoom = 2.5;
-        s.rdp_resolution = Some((1920, 1080));
+        s.stage_content_resolution = Some((1920, 1080));
         s.ptt_active = true;
         s.typing_users
             .insert("Alice".into(), std::time::Instant::now());
@@ -199,14 +199,14 @@ mod tests {
         assert!(!s.screen_popped_out);
         assert!(!s.av_started);
         assert!(!s.app_sharing_started);
-        assert!(!s.rdp_active);
+        assert!(!s.stage_content_active);
         assert!(!s.fake_screen_sharing);
         assert_eq!(s.unread_chat_count, 0);
         assert_eq!(s.active_speaker_name, None);
         assert!(s.recent_speakers.is_empty());
         assert_eq!(s.connected_since, None);
         assert!((s.screen_zoom - 1.0).abs() < f64::EPSILON);
-        assert_eq!(s.rdp_resolution, None);
+        assert_eq!(s.stage_content_resolution, None);
         assert!(!s.ptt_active);
         assert!(s.typing_users.is_empty());
         assert!(s.raised_hands.is_empty());

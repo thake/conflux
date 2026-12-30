@@ -238,7 +238,7 @@ pub(super) async fn run_rounds_31_live(
             m.roster_participants.clear();
             m.raised_hands.clear();
             m.active_reactions.clear();
-            m.rdp_active = false;
+            m.stage_content_active = false;
             m.stage_page = 0;
             m.layout_mode = LayoutMode::Gallery;
             for i in 0..20usize {

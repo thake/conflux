@@ -654,9 +654,9 @@ mod tests {
 
     #[test]
     fn passcode_detection_and_url_rewriting_handle_edge_cases() {
-        // Real passcode prompts
+        // Real passcode prompts (including `CoreError::PasscodeRequired`)
         assert!(error_requests_passcode(
-            "CMS join failed (401 Unauthorized)"
+            "meeting passcode required: CMS 401: Unauthorized"
         ));
         assert!(error_requests_passcode("invalidPasscode"));
         assert!(error_requests_passcode(

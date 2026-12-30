@@ -14,6 +14,7 @@
 
 pub mod command;
 pub mod protocol;
+pub mod registry;
 pub mod resilience;
 
 pub use command::MeetingCommand;

@@ -313,7 +313,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                                 }
                                 Ok(None) => {}
                                 Err(e) => {
-                                    error!(error = %e, "Failed to start deferred WebRTC/LiveKit media bridge");
+                                    error!(error = %e, "Failed to start deferred WebRTC media bridge");
                                 }
                             }
                             break;

@@ -60,7 +60,7 @@ pub(crate) fn rebuild_stage(
         let mut m = media.borrow_mut();
         m.docked_self_tile = None;
         let dock_self = m.should_dock_self_view(self_paintable.is_some());
-        let rdp_inline = m.is_rdp_inline();
+        let rdp_inline = m.is_stage_content_inline();
         let audio_only: Vec<String> = if m.hide_non_video {
             Vec::new()
         } else {

@@ -358,7 +358,7 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
                 .iter()
                 .map(|(id, name, _)| ((*id).to_string(), (*name).to_string()))
                 .collect();
-            m.rdp_active = false;
+            m.stage_content_active = false;
             m.active_speaker_name = Some("Anna Weber".into());
             m.layout_mode = LayoutMode::Gallery;
         }
@@ -435,7 +435,7 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
         // 6. Meeting — Side-by-Side
         {
             let mut m = w.media.borrow_mut();
-            m.rdp_active = true;
+            m.stage_content_active = true;
             m.layout_mode = LayoutMode::SideBySide;
         }
         w.side_by_side_btn.set_active(true);
@@ -471,7 +471,7 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
         // 8. Meeting — People List Drawer
         {
             let mut m = w.media.borrow_mut();
-            m.rdp_active = false;
+            m.stage_content_active = false;
             m.layout_mode = LayoutMode::Gallery;
         }
         w.mod_controls_bar.set_visible(true);
@@ -601,7 +601,7 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
         w.breakout_active_banner.set_visible(true);
         {
             let mut m = w.media.borrow_mut();
-            m.rdp_active = true;
+            m.stage_content_active = true;
             m.stage_is_whiteboard = true;
             m.layout_mode = LayoutMode::SideBySide;
         }

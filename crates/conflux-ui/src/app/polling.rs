@@ -41,15 +41,6 @@ use conflux_media::{
     VideoPipeline, VideoSource, WebRtcAudioPlayer, WebRtcMicSender, WebRtcVideoDecoderTile,
     WebRtcVideoSender, play_sound_cue, play_test_chime, request_wayland_screencast,
 };
-use conflux_sfb::{AppSharingRole, MeetingEvent, MeetingState, NiceIceSession, SrtpKeyMaterial};
-use conflux_sfb::{
-    SharerFrameSource, activate_av_bridges, renegotiate_av_video, run_appsharing_session,
-    start_av_negotiation,
-};
-use conflux_sfb_media::{
-    MultiStreamVideoReceiver, RdpFrame, RemoteVideoStream, ScreenCaptureSource, SrtpAudioTransport,
-    SrtpEndpointConfig, SrtpVideoSender,
-};
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
@@ -203,7 +194,7 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                     if !drag_active {
                         let sw = stage_vp.width().max(0) as u32;
                         let sh = stage_vp.height().max(0) as u32;
-                        let rdp_inline = m.is_rdp_inline();
+                        let rdp_inline = m.is_stage_content_inline();
                         let cap_changed = if is_strip_mode {
                             let dock_self = m
                                 .docked_self_tile
@@ -541,9 +532,9 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                             names.join(", ")
                         ));
                     }
-                } else if m.rdp_active && !m.stage_is_whiteboard {
+                } else if m.stage_content_active && !m.stage_is_whiteboard {
                     let res = m
-                        .rdp_resolution
+                        .stage_content_resolution
                         .map(|(w, h)| format!("{w}x{h}"))
                         .unwrap_or_else(|| "active".into());
                     stats_screen_t.set_text(&format!(
@@ -646,7 +637,7 @@ pub(crate) fn format_diagnostics_hud_text(m: &crate::state::MediaState) -> Strin
         .iter()
         .filter(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label))
         .count()
-        + usize::from(m.rdp_active && !m.stage_is_whiteboard);
+        + usize::from(m.stage_content_active && !m.stage_is_whiteboard);
     let local_sharing = m.webrtc_screen_tx.is_some()
         || m.vbss_video_tx.is_some()
         || m.screen_capture.is_some()

@@ -284,7 +284,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         // `active_slide_for_draw` for when sharing ends.
                         let active_non_wb_rdp = {
                             let m = media_p.borrow();
-                            m.rdp_active && !m.stage_is_whiteboard
+                            m.stage_content_active && !m.stage_is_whiteboard
                         };
                         if active_non_wb_rdp {
                             return;
@@ -292,15 +292,15 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         video_pic_p.set_paintable(Some(&tex));
                         let needs_rebuild = {
                             let mut m = media_p.borrow_mut();
-                            let was_wb = m.rdp_active && m.stage_is_whiteboard;
+                            let was_wb = m.stage_content_active && m.stage_is_whiteboard;
                             let new_res = Some((
                                 crate::presentation::WHITEBOARD_TEX_W as u32,
                                 crate::presentation::WHITEBOARD_TEX_H as u32,
                             ));
-                            let res_changed = m.rdp_resolution != new_res;
-                            m.rdp_active = true;
+                            let res_changed = m.stage_content_resolution != new_res;
+                            m.stage_content_active = true;
                             m.stage_is_whiteboard = true;
-                            m.rdp_resolution = new_res;
+                            m.stage_content_resolution = new_res;
                             !was_wb || (res_changed && m.screen_zoom > 1.05)
                         };
                         if needs_rebuild {
@@ -339,9 +339,9 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     .remote_tiles
                     .iter()
                     .any(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label));
-                m.rdp_active = false;
+                m.stage_content_active = false;
                 m.stage_is_whiteboard = false;
-                m.rdp_resolution = None;
+                m.stage_content_resolution = None;
                 m.screen_zoom = 1.0;
                 if was_wb && !has_webrtc_ss {
                     m.screen_popped_out = false;

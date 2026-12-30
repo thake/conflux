@@ -559,7 +559,8 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                         .remote_tiles
                         .iter()
                         .any(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label));
-                    let has_rdp = m.rdp_active && !(m.stage_is_whiteboard && m.hide_whiteboard);
+                    let has_rdp =
+                        m.stage_content_active && !(m.stage_is_whiteboard && m.hide_whiteboard);
                     has_webrtc_ss || has_rdp
                 };
                 if !has_share {
@@ -790,7 +791,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 if let Some(delta) = zoom_delta {
                     let changed = {
                         let mut m = media_key.borrow_mut();
-                        if m.is_rdp_inline() {
+                        if m.is_stage_content_inline() {
                             let next = match delta {
                                 Some(d) => (m.screen_zoom + d).clamp(1.0, 3.0),
                                 None => 1.0,

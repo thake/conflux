@@ -416,6 +416,7 @@ impl JitsiBackend {
                                     ));
                                     let _ = tx.send(ConferenceEvent::ServerInfo {
                                         detail: "Jitsi Meet · JVB WebRTC".into(),
+                                        compact_badge: Some("Jitsi Meet · JVB WebRTC".into()),
                                         media_ready: true,
                                     });
                                     ConferenceState::Connected

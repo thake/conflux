@@ -942,6 +942,7 @@ async fn cms_initial_start_webrtc_media_sends_stream_selection_on_advertisement(
 fn map_cms_error_preserves_cms_401_marker_for_empty_unauthorized_body() {
     let err = map_cms_error(crate::CmsError::Unauthorized(String::new()));
     let lower = err.to_string().to_ascii_lowercase();
-    assert!(matches!(err, CoreError::Auth(_)));
+    assert!(matches!(err, CoreError::PasscodeRequired(_)));
+    assert!(err.requires_passcode());
     assert!(lower.contains("cms") && lower.contains("401"), "got: {err}");
 }

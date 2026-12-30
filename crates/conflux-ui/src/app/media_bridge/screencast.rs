@@ -270,11 +270,11 @@ pub(super) fn handle_screencast_ready(
                 if let Some(h) = m.rdp_task.take() {
                     h.abort();
                 }
-                let was_rdp = m.rdp_active;
-                m.rdp_active = false;
+                let was_rdp = m.stage_content_active;
+                m.stage_content_active = false;
                 if was_rdp {
                     m.screen_popped_out = false;
-                    m.rdp_resolution = None;
+                    m.stage_content_resolution = None;
                     m.screen_zoom = 1.0;
                 }
                 m.stop_screenshare_pipelines_async(&rt_for_media);

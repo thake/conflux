@@ -226,10 +226,10 @@ impl AppContext {
                 m.stop_screen_audio_async(&self.rt);
                 m.stop_screenshare_pipelines_async(&self.rt);
                 m.fake_screen_sharing = false;
-                let cleared_rdp = if !m.stage_is_whiteboard && m.rdp_active {
-                    m.rdp_active = false;
+                let cleared_rdp = if !m.stage_is_whiteboard && m.stage_content_active {
+                    m.stage_content_active = false;
                     m.screen_popped_out = false;
-                    m.rdp_resolution = None;
+                    m.stage_content_resolution = None;
                     m.screen_zoom = 1.0;
                     true
                 } else {
@@ -566,7 +566,7 @@ impl AppContext {
                 m.hide_whiteboard,
                 m.screen_popped_out,
                 has_ss,
-                m.rdp_active && !m.stage_is_whiteboard,
+                m.stage_content_active && !m.stage_is_whiteboard,
                 m.layout_mode,
                 m.last_rendered_pip_strip,
             )

@@ -98,7 +98,7 @@ pub(super) async fn run_rounds_3_5(
         *ran_cases += 1;
         {
             let mut m = media_u.borrow_mut();
-            m.rdp_active = true;
+            m.stage_content_active = true;
             m.stage_is_whiteboard = true;
             m.hide_whiteboard = false;
             m.screen_zoom = 1.5;
@@ -156,7 +156,7 @@ pub(super) async fn run_rounds_3_5(
         *ran_cases += 1;
         {
             let mut m = media_u.borrow_mut();
-            m.rdp_active = true;
+            m.stage_content_active = true;
             m.stage_is_whiteboard = true;
             m.hide_whiteboard = false;
         }

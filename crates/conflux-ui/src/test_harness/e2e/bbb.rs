@@ -93,7 +93,7 @@ pub(super) async fn run_bbb_e2e(h: TestHarnessHandles, viewer_only: bool, test_l
     for _ in 0..60 {
         tick().await;
         if breakouts_dock_b.property::<bool>("visible")
-            && media_b.borrow().rdp_active
+            && media_b.borrow().stage_content_active
             && video_picture_b.paintable().is_some()
         {
             break;
@@ -112,7 +112,7 @@ pub(super) async fn run_bbb_e2e(h: TestHarnessHandles, viewer_only: bool, test_l
             protocol_badge_b.text()
         ));
     }
-    if !media_b.borrow().rdp_active || video_picture_b.paintable().is_none() {
+    if !media_b.borrow().stage_content_active || video_picture_b.paintable().is_none() {
         fail("Read-only BBB whiteboard slide did not render onto stage");
     }
     // Verify presentation zoom 150% -> 100% never blanks the stage AND hide_whiteboard toggles cleanly

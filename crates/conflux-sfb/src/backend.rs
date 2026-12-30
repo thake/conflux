@@ -55,6 +55,45 @@ impl MeetingProvider for SfbProvider {
         "Skype for Business 2019"
     }
 
+    fn initial_badge(&self) -> &'static str {
+        "SfB 2019 · SRTP"
+    }
+
+    fn owns_custom_scheme(&self, raw_url: &str) -> bool {
+        let lower = raw_url.trim().to_ascii_lowercase();
+        lower.starts_with("lync15:")
+            || lower.starts_with("lync15classic:")
+            || lower.starts_with("lync:")
+            || lower.starts_with("sfb:")
+            || lower.starts_with("conf:")
+    }
+
+    fn unwrap_url_for_host_key(&self, raw_url: &str) -> Option<String> {
+        let mut s = raw_url.trim();
+        let lower_prefix = s.to_ascii_lowercase();
+        let stripped = lower_prefix
+            .strip_prefix("lync15classic:")
+            .or_else(|| lower_prefix.strip_prefix("lync15:"))
+            .or_else(|| lower_prefix.strip_prefix("lync:"))
+            .or_else(|| lower_prefix.strip_prefix("sfb:"))?;
+        s = &s[s.len() - stripped.len()..];
+        if let Some((prefix, query)) = s.split_once('?')
+            && prefix
+                .trim()
+                .trim_start_matches('/')
+                .eq_ignore_ascii_case("confjoin")
+            && let Some(val) = query.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                percent_decode_lossy(k)
+                    .eq_ignore_ascii_case("url")
+                    .then_some(v)
+            })
+        {
+            return Some(percent_decode_lossy(val));
+        }
+        Some(s.to_string())
+    }
+
     fn capabilities(&self) -> Capabilities {
         sfb_capabilities()
     }
@@ -162,6 +201,8 @@ impl SfbBackend {
         let client = MeetingClient::new().map_err(|e| CoreError::Protocol(e.to_string()))?;
         let mut sfb_rx = client.subscribe();
         let moderation_handle = client.moderation_handle();
+        let client = Arc::new(tokio::sync::RwLock::new(client));
+        let client_bg = Arc::clone(&client);
         let caps = Arc::new(std::sync::Mutex::new(sfb_capabilities()));
         let caps_bg = Arc::clone(&caps);
         let (events_tx, _) = broadcast::channel(256);
@@ -188,6 +229,25 @@ impl SfbBackend {
                             let _ = tx.send(ConferenceEvent::CapabilitiesChanged(next_caps));
                         }
                     }
+                    Ok(MeetingEvent::ScreenShareStarted {
+                        presenter_id,
+                        presenter_name,
+                    }) => {
+                        // On VbSS-enabled SfB 2019/SE servers, suppress synthetic `"presenter"`
+                        // events from `conversation.activeModalities` and wait for the
+                        // authoritative `rel="applicationSharer"` event carrying the participant URI.
+                        let vbss_enabled = client_bg
+                            .try_read()
+                            .ok()
+                            .is_some_and(|c| c.is_vbss_enabled());
+                        if vbss_enabled && !presenter_id.starts_with('/') {
+                            continue;
+                        }
+                        let _ = tx.send(ConferenceEvent::ScreenShareStarted {
+                            presenter_id,
+                            presenter_name,
+                        });
+                    }
                     Ok(ev) => {
                         if let Some(mapped) = map_sfb_event(ev) {
                             let _ = tx.send(mapped);
@@ -201,7 +261,7 @@ impl SfbBackend {
             }
         });
         Ok(Self {
-            client: Arc::new(tokio::sync::RwLock::new(client)),
+            client,
             moderation_handle,
             caps,
             events_tx,
@@ -468,4 +528,24 @@ pub fn sfb_client_from_backend(
         .as_any()
         .and_then(|a| a.downcast_ref::<SfbBackend>())
         .map(SfbBackend::sfb_client)
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

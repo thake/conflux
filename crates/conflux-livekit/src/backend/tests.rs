@@ -53,6 +53,7 @@ async fn standalone_livekit_provider_detect_probe_join_media_and_leave() {
                 ConferenceEvent::ServerInfo {
                     detail,
                     media_ready: true,
+                    ..
                 } if detail.contains("conflux-livekit-room") => {
                     saw_media_ready = true;
                 }

@@ -28,6 +28,9 @@ pub enum CoreError {
     #[error("authentication / join failed: {0}")]
     Auth(String),
 
+    #[error("meeting passcode required: {0}")]
+    PasscodeRequired(String),
+
     #[error("protocol error: {0}")]
     Protocol(String),
 
@@ -36,6 +39,14 @@ pub enum CoreError {
 
     #[error("media error: {0}")]
     Media(String),
+}
+
+impl CoreError {
+    /// Returns `true` when this error specifically indicates that the meeting server requires
+    /// a room passcode / access code / PIN before admission.
+    pub fn requires_passcode(&self) -> bool {
+        matches!(self, Self::PasscodeRequired(_))
+    }
 }
 
 /// Protocol-native clickable reaction emoji palette matching each protocol's official client.
@@ -533,6 +544,9 @@ pub enum ConferenceEvent {
     LocalAudioMuted(bool),
     ServerInfo {
         detail: String,
+        /// Optional concise protocol-formatted header badge (e.g. `"BBB 4.0 · LiveKit"`).
+        /// When `None`, the UI falls back to truncating `detail`.
+        compact_badge: Option<String>,
         media_ready: bool,
     },
     /// SfB / UCWA participant video MSI availability change (drives gallery VSR subscriptions).
@@ -759,76 +773,28 @@ pub trait MeetingBackend: Send + Sync {
 pub trait MeetingProvider: Send + Sync {
     fn protocol_id(&self) -> &'static str;
     fn display_name(&self) -> &'static str;
+    /// Short header badge label displayed immediately on join before `ServerInfo` arrives.
+    fn initial_badge(&self) -> &'static str {
+        self.display_name()
+    }
+    /// Returns `true` when `raw_url` already carries a custom non-`scheme://` URI prefix owned
+    /// by this protocol so generic URL normalization leaves it intact without prepending `https://`.
+    fn owns_custom_scheme(&self, _raw_url: &str) -> bool {
+        false
+    }
+    /// Optionally unwraps a protocol-specific launcher/wrapper URI into the underlying HTTP/HTTPS
+    /// or host-bearing URL for stable host-key grouping (e.g. auto-background rules).
+    fn unwrap_url_for_host_key(&self, _raw_url: &str) -> Option<String> {
+        None
+    }
     fn capabilities(&self) -> Capabilities;
     /// Returns `0` if this provider cannot handle `url`, or `1..=100` confidence score.
     fn matches_url(&self, url: &str) -> u8;
     fn create_backend(&self) -> CoreResult<Box<dyn MeetingBackend>>;
 }
 
-/// Registry of all compiled-in conferencing protocol providers.
-pub struct ProtocolRegistry {
-    providers: Vec<Box<dyn MeetingProvider>>,
-}
-
-impl Default for ProtocolRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ProtocolRegistry {
-    pub fn new() -> Self {
-        Self {
-            providers: Vec::new(),
-        }
-    }
-
-    pub fn register(&mut self, provider: Box<dyn MeetingProvider>) {
-        self.providers.push(provider);
-    }
-
-    pub fn providers(&self) -> &[Box<dyn MeetingProvider>] {
-        &self.providers
-    }
-
-    /// Selects the highest-confidence provider matching `url`.
-    pub fn detect(&self, url: &str) -> Option<&dyn MeetingProvider> {
-        self.providers
-            .iter()
-            .filter_map(|p| {
-                let score = p.matches_url(url);
-                (score > 0).then_some((score, p.as_ref()))
-            })
-            .max_by_key(|(score, _)| *score)
-            .map(|(_, p)| p)
-    }
-
-    pub fn create_backend_for_url(&self, url: &str) -> CoreResult<Box<dyn MeetingBackend>> {
-        let provider = self
-            .detect(url)
-            .ok_or_else(|| CoreError::UnsupportedUrl(redact_url_secrets(url)))?;
-        provider.create_backend()
-    }
-}
-
+pub use crate::registry::{ProtocolRegistry, redact_sdp};
 pub use conflux_common::{is_sensitive_url_key, redact_url_secrets};
-
-/// Redacts SDES-SRTP master keys (`a=crypto:`), ICE passwords (`a=ice-pwd:`), and DTLS
-/// passphrases from an SDP blob before writing it to logs or CLI diagnostics.
-pub fn redact_sdp(sdp: &str) -> String {
-    sdp.lines()
-        .map(|line| {
-            if line.starts_with("a=ice-pwd:") {
-                "a=ice-pwd:[REDACTED]"
-            } else if line.starts_with("a=crypto:") {
-                "a=crypto:[REDACTED]"
-            } else {
-                line
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 #[cfg(test)]
 mod reaction_palette_tests {

@@ -323,17 +323,17 @@ pub(super) async fn run_rounds_10_16(
         tick().await;
         tick().await;
         let leaked_tile = !media_u.borrow().remote_tiles.is_empty();
-        let leaked_rdp = media_u.borrow().rdp_active || video_pic_u.paintable().is_some();
+        let leaked_rdp = media_u.borrow().stage_content_active || video_pic_u.paintable().is_some();
         if leaked_tile || leaked_rdp {
             failures.push(format!(
                     "R11.2: Queued media frames after Leave leaked into Green Room (tiles={}, rdp={}, pic={})",
                     media_u.borrow().remote_tiles.len(),
-                    media_u.borrow().rdp_active,
+                    media_u.borrow().stage_content_active,
                     video_pic_u.paintable().is_some()
                 ));
         }
         media_u.borrow_mut().remote_tiles.clear();
-        media_u.borrow_mut().rdp_active = false;
+        media_u.borrow_mut().stage_content_active = false;
         video_pic_u.set_paintable(None::<&gdk::Paintable>);
     }
 

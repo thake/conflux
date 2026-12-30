@@ -97,14 +97,14 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
                 multi_remote_tiles_ok = true;
             }
             if expect_screenshare
-                && m.rdp_active
-                && m.rdp_resolution.is_some()
+                && m.stage_content_active
+                && m.stage_content_resolution.is_some()
                 && video_picture_m.paintable().is_some()
             {
                 screenshare_ok = true;
             }
             if expect_vbss_screen
-                && m.rdp_active
+                && m.stage_content_active
                 && m.vbss_video_rx
                     .as_ref()
                     .is_some_and(|r| r.rx_decoded_frames() > 0)
@@ -129,7 +129,7 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
                 .as_ref()
                 .map(|a| a.rx_decoded_frames())
                 .unwrap_or(0);
-            (rx, m.remote_tiles.len(), m.rdp_resolution)
+            (rx, m.remote_tiles.len(), m.stage_content_resolution)
         };
         info!(
             audio_rx_ok,
@@ -159,7 +159,7 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
         }
         if !screenshare_ok {
             fail(&format!(
-                "Expected live encrypted RDP screen share frame, got rdp_resolution={rdp_res:?}"
+                "Expected live encrypted RDP screen share frame, got stage_content_resolution={rdp_res:?}"
             ));
         }
 

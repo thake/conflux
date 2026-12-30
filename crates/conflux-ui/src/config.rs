@@ -505,71 +505,10 @@ impl UserSettings {
 }
 
 /// Normalizes a conferencing URL into its installation host key (lowercased `host`, preserving
-/// non-default ports like `localhost:8444` while stripping `:80` and `:443`).
+/// non-default ports like `localhost:8444` while stripping `:80` and `:443`), delegating any
+/// protocol-specific launcher URI unwrapping to registered protocol providers.
 pub fn extract_host_key(raw_url: &str) -> Option<String> {
-    let mut s = raw_url.trim();
-    if s.is_empty() {
-        return None;
-    }
-    // Unwrap `lync15:`, `lync15classic:`, `lync:`, `sfb:` wrappers and `confjoin?url=...`
-    let lower_prefix = s.to_ascii_lowercase();
-    if let Some(rest) = lower_prefix
-        .strip_prefix("lync15classic:")
-        .or_else(|| lower_prefix.strip_prefix("lync15:"))
-        .or_else(|| lower_prefix.strip_prefix("lync:"))
-        .or_else(|| lower_prefix.strip_prefix("sfb:"))
-    {
-        s = &s[s.len() - rest.len()..];
-    }
-    let decoded_confjoin: String;
-    if let Some((prefix, query)) = s.split_once('?')
-        && prefix
-            .trim()
-            .trim_start_matches('/')
-            .eq_ignore_ascii_case("confjoin")
-        && let Some(val) = query.split('&').find_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            decode_percent_key(k)
-                .eq_ignore_ascii_case("url")
-                .then_some(v)
-        })
-    {
-        decoded_confjoin = decode_percent_key(val);
-        s = decoded_confjoin.trim();
-    }
-    let after_scheme = if let Some((_, rest)) = s.split_once("://") {
-        rest
-    } else if !s.contains(' ') {
-        let host_part = s.split(['/', '?', '#']).next().unwrap_or("");
-        let lower_hp = host_part.to_ascii_lowercase();
-        if host_part.contains('.')
-            || lower_hp == "localhost"
-            || lower_hp.starts_with("localhost:")
-            || lower_hp.starts_with("[::1]")
-        {
-            s
-        } else {
-            return None;
-        }
-    } else {
-        return None;
-    };
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("").trim();
-    if host_port.is_empty() {
-        return None;
-    }
-    let lower = host_port.to_ascii_lowercase();
-    let normalized = lower
-        .strip_suffix(":443")
-        .or_else(|| lower.strip_suffix(":80"))
-        .unwrap_or(&lower)
-        .to_string();
-    if normalized.is_empty() || normalized.contains(' ') {
-        None
-    } else {
-        Some(normalized)
-    }
+    crate::registry::default_registry().extract_host_key(raw_url)
 }
 
 /// Parses comma/semicolon/whitespace-separated tag input into clean deduplicated lowercase tags.

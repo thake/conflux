@@ -447,44 +447,13 @@ pub(crate) fn attach_moderator_menu(
     row_widget.append(&btn);
 }
 
-/// Formats verbose `ConferenceEvent::ServerInfo` detail strings into a compact header badge
-/// (e.g. `"BigBlueButton 4.0.7 · Media: LiveKit (LiveKit ready)"` -> `"BBB 4.0.7 · LiveKit"`).
-pub(crate) fn format_compact_protocol_badge(detail: &str) -> String {
-    let trimmed = detail.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("matrixrtc") || lower.contains("element call") {
-        return "MatrixRTC · LiveKit".to_string();
+/// Resolves the concise header badge from a `ConferenceEvent::ServerInfo` event, preferring
+/// the protocol-supplied `compact_badge` and falling back to a bounded slice of `detail`.
+pub(crate) fn format_compact_protocol_badge(detail: &str, compact_badge: Option<&str>) -> String {
+    if let Some(badge) = compact_badge.map(str::trim).filter(|s| !s.is_empty()) {
+        return badge.to_string();
     }
-    if lower.contains("cisco meeting server") || lower.starts_with("cms ") {
-        if trimmed.ends_with(" · Recording") {
-            return "CMS · Recording".to_string();
-        }
-        return "CMS Web Bridge 3".to_string();
-    }
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("bigbluebutton") {
-        let ver = trimmed
-            .split('·')
-            .next()
-            .unwrap_or("BBB")
-            .trim()
-            .replace("BigBlueButton", "BBB");
-        let transport = if lower.contains("livekit") {
-            "LiveKit"
-        } else if lower.contains("sfu") || lower.contains("mediasoup") {
-            "SFU"
-        } else {
-            "WebRTC"
-        };
-        return format!("{ver} · {transport}");
-    }
-    if lower.starts_with("livekit") {
-        return "LiveKit Meet".to_string();
-    }
-    trimmed.chars().take(28).collect()
+    detail.trim().chars().take(28).collect()
 }
 
 /// Updates the visible text and tooltip of a [`Button`] whose child is a custom ellipsizing

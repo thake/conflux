@@ -724,8 +724,8 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         let send_click = send_action.clone();
         chat_send_btn.connect_clicked(move |_| send_click());
 
-        // Seed default quick emoji reaction buttons (rebuilt dynamically per protocol capabilities)
-        ctx.rebuild_reaction_buttons(conflux_core::ReactionPalette::Bbb.emojis());
+        // Reaction buttons start empty and are populated dynamically from protocol capabilities.
+        ctx.rebuild_reaction_buttons(&[]);
 
         // Wire Moderator "Mute All" button
         {
